@@ -252,6 +252,20 @@ mod reader_page_tests {
     }
 
     #[test]
+    fn the_links_switch_follows_the_open_message() {
+        let _g = mailview::LINKS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let link = "<p><a href=\"http://example.com/\">x</a></p>";
+        set_current(Some(current_for(prepared(link), false, true)), None);
+        assert!(mailview::links_off());
+        // the next message is text only and not reported: no page is built, the switch must still drop
+        set_current(Some(current_for(Prepared { html: None, text: "t".into(), remote: false, sanitized: String::new() }, false, false)), None);
+        assert!(!mailview::links_off());
+        set_current(Some(current_for(prepared(link), false, true)), None);
+        set_current(None, None);
+        assert!(!mailview::links_off(), "closing the reader turns it off");
+    }
+
+    #[test]
     fn plain_view_reads_the_raw_html_when_the_sanitiser_gives_up() {
         // a body the sanitiser gives up on comes back as its whole escaped source in <pre>
         // (mailview::sanitize_mail_html_opts); the plain text view shows the message's text,
@@ -415,6 +429,8 @@ pub(crate) fn links_off_now() {
 /// open) and the message with its listed attachments, for the page, the remote-content offers and
 /// the local patches (`mail::patch_local`).
 pub(crate) fn set_current(cur: Option<Current>, msg: Option<(Arc<Value>, Vec<Value>)>) {
+    // the click-time link switch follows the message shown: never the one before (also when this one has no HTML page)
+    mailview::set_links_off(cur.as_ref().is_some_and(|c| c.links_off));
     CUR.with(|c| *c.borrow_mut() = cur);
     CUR_MSG.with(|c| *c.borrow_mut() = msg);
 }

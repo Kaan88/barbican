@@ -124,6 +124,12 @@ pub fn all_black(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4).step_by(7).all(|p| p[0] < 4 && p[1] < 4 && p[2] < 4)
 }
 
+/// A frame of the page may only (re)load the message's own `srcdoc` (or start blank); any other
+/// frame navigation (a shadow-root link, a form, a redirect) is cancelled.
+pub fn frame_navigation_allowed(url: &str) -> bool {
+    matches!(url.trim().to_ascii_lowercase().as_str(), "about:srcdoc" | "about:blank")
+}
+
 #[cfg(windows)]
 pub use imp::MailWeb;
 
@@ -138,10 +144,11 @@ mod imp {
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     };
-    use webview2_com::{AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler};
+    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationStartingEventHandler};
+    use windows::core::{Interface, PWSTR};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
@@ -239,6 +246,31 @@ mod imp {
             let mut token = 0i64;
             // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
             let _ = unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) };
+            // SAFETY: COM calls on the UI thread that made the view; the handlers are COM objects the view keeps.
+            unsafe {
+                if let Ok(core) = view.controller().CoreWebView2() {
+                    // wry hooks only the top-level navigation: a frame (the message's own) must never leave its srcdoc
+                    let frames = NavigationStartingEventHandler::create(Box::new(|_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        if !super::frame_navigation_allowed(&take_pwstr(uri)) { args.SetCancel(true)?; }
+                        Ok(())
+                    }));
+                    let mut t = 0i64;
+                    let _ = core.add_FrameNavigationStarting(&frames, &mut t);
+                    // no downloads from a message, and no default context menu (Save image as, Print, Save page as)
+                    if let Ok(c4) = core.cast::<ICoreWebView2_4>() {
+                        let dl = DownloadStartingEventHandler::create(Box::new(|_, args| {
+                            if let Some(args) = args { args.SetCancel(true)?; args.SetHandled(true)?; }
+                            Ok(())
+                        }));
+                        let mut t = 0i64;
+                        let _ = c4.add_DownloadStarting(&dl, &mut t);
+                    }
+                    if let Ok(st) = core.Settings() { let _ = st.SetAreDefaultContextMenusEnabled(false); }
+                }
+            }
             let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view) });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
@@ -363,6 +395,12 @@ impl MailWeb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_may_only_load_its_srcdoc() {
+        assert!(frame_navigation_allowed("about:srcdoc") && frame_navigation_allowed("about:blank"));
+        assert!(!frame_navigation_allowed("https://evil.example/") && !frame_navigation_allowed("data:text/html,x") && !frame_navigation_allowed("javascript:1"));
+    }
 
     #[test]
     fn the_link_policy_at_click_time() {

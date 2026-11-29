@@ -252,6 +252,8 @@ mod tests {
         assert_eq!(d(mail::count_deltas(&[a.clone()], "delete", Some("trash"), false, true)), vec![("inbox".into(), -1, -1), ("trash".into(), 1, 0)], "trash and mark read");
         assert_eq!(d(mail::count_deltas(&[a.clone()], "delete", Some("trash"), true, false)), vec![("inbox".into(), -1, -1)], "for good");
         assert_eq!(d(mail::count_deltas(&[b.clone()], "move:x", Some("x"), false, false)), vec![("inbox".into(), -1, 0), ("work".into(), -1, 0), ("x".into(), 1, 0)]);
+        // already in the target (and in another folder): the target gets nothing added
+        assert_eq!(d(mail::count_deltas(&[b.clone()], "move:work", Some("work"), false, false)), vec![("inbox".into(), -1, 0)]);
         assert!(mail::count_deltas(&[a.clone()], "star", None, false, false).is_empty());
         assert!(mail::count_deltas(&[a], "tag:red", None, false, false).is_empty());
     }

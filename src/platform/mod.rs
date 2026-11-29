@@ -165,6 +165,59 @@ pub fn spell_engine_name() -> &'static str {
     if cfg!(windows) { "the Windows spell checker" } else { "hunspell (when installed)" }
 }
 
+/// Extensions of files that run code (or carry macros, or point at something that does): never
+/// opened from mail without a question.
+const RISKY_EXTENSIONS: &[&str] = &[
+    "exe", "com", "scr", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "msi", "msp", "cpl", "jar", "reg",
+    "docm", "xlsm", "pptm", "pif", "msc", "gadget", "scf", "inf", "ps1xml", "psm1", "wsc", "ws", "dll", "sys", "appx", "msix", "application", "dotm", "xlam", "ppam", "sldm",
+];
+
+/// Whether opening an attachment called `name` could run a program: the denylist (the last
+/// extension, so `invoice.pdf.exe` and a name with trailing dots or spaces, which Windows drops,
+/// count), or on Windows the shell's own verdict for the extension (`AssocIsDangerous`).
+pub fn risky_attachment(name: &str) -> bool {
+    let n = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let Some(ext) = n.rsplit_once('.').map(|(_, e)| e) else { return false };
+    if RISKY_EXTENSIONS.contains(&ext) { return true; }
+    #[cfg(windows)]
+    {
+        let w: Vec<u16> = format!(".{ext}").encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: a NUL-terminated UTF-16 string that outlives the call.
+        return unsafe { windows::Win32::UI::Shell::AssocIsDangerous(windows::core::PCWSTR(w.as_ptr())) }.as_bool();
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// A new, empty folder inside the mail temp folder for one opened file (never an overwrite, never
+/// "file in use" from an earlier open of the same name).
+pub fn fresh_open_dir() -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let base = mail_temp_dir();
+    std::fs::create_dir_all(&base)?;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    loop {
+        let dir = base.join(format!("open-{:x}-{:x}-{}", t, std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Marks a file as coming from the internet (Mark of the Web: the `Zone.Identifier` stream, zone 3),
+/// so Windows' own checks (SmartScreen, Office Protected View) apply to it. A disk without alternate
+/// streams (FAT) gives an error; the caller decides.
+pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    std::fs::write(PathBuf::from(stream), b"[ZoneTransfer]
+ZoneId=3
+")
+}
+
 /// Open a web address or a folder with the system's default handler.
 pub fn open_url(url: &str) {
     #[cfg(windows)]
@@ -453,5 +506,36 @@ mod tests {
         // this process is a test profile: its own names
         assert!(webview_dir().ends_with(Path::new("profiles").join(crate::profile::test_profile()).join("webview")));
         assert!(mail_temp_dir().ends_with(format!("Barbican-{}", crate::profile::test_profile())));
+    }
+
+    #[test]
+    fn risky_attachments() {
+        for n in ["a.exe", "A.SCR", "x.pdf.exe", "setup.msi", "m.docm", "run.ps1", "x.js", "link.lnk", "web.url", "a.exe.", "a.exe ", "r.reg", "t.jar", "q.HTA", "weird name.vbs"] {
+            assert!(risky_attachment(n), "{n}");
+        }
+        for n in ["notes.txt", "photo.jpg", "a.pdf", "noextension", "exe", "report.docx", ".hidden"] {
+            assert!(!risky_attachment(n) || cfg!(windows), "{n}");
+        }
+        assert!(!risky_attachment("noextension") && !risky_attachment("exe"));
+    }
+
+    #[test]
+    fn each_open_gets_its_own_folder_and_the_mark_of_the_web() {
+        let a = fresh_open_dir().unwrap();
+        let b = fresh_open_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with(mail_temp_dir()) && a.is_dir());
+        let f = a.join("x.txt");
+        std::fs::write(&f, b"x").unwrap();
+        if cfg!(windows) {
+            mark_from_internet(&f).unwrap();
+            let mut z = f.as_os_str().to_os_string();
+            z.push(":Zone.Identifier");
+            assert_eq!(std::fs::read_to_string(z).unwrap(), "[ZoneTransfer]
+ZoneId=3
+");
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

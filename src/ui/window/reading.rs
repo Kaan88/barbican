@@ -70,6 +70,8 @@ pub struct Rx {
     pub place: Option<Place>,
     /// The picker's row under the pointer.
     pub hover_pick: Option<usize>,
+    /// The risky attachment (message#index) the user was asked about; the next open of it goes through.
+    pub risky_ok: Option<String>,
 }
 
 /// Where the picker's parts are.
@@ -288,7 +290,9 @@ impl Shell {
         }
         if let (Some(m), Session::Live { client, .. }) = (f.auto_receipt, &self.session) {
             let c = client.clone();
-            std::thread::spawn(move || { let _ = crate::mdn::send(&c, &m, true); });
+            let id = m["id"].as_str().unwrap_or("").to_string();
+            crate::mdn::mark_sent(&id);
+            std::thread::spawn(move || { if crate::mdn::send(&c, &m, true).is_err() { crate::mdn::unmark_sent(&id); } });
         }
     }
 
@@ -407,10 +411,33 @@ impl Shell {
         std::thread::spawn(move || {
             let res = work(&c, &m);
             post::hop(move |sh, cx| {
+                let ok = res.is_ok();
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
-                if crate::reader::set_banner_step(&id, b, s) { sh.refresh_banners(); cx.request_redraw_all(); }
+                let open = crate::reader::set_banner_step(&id, b, s);
+                // the report moved the message to Junk on the server: this side follows
+                if ok && matches!(b, Banner::Phishing) { sh.phishing_done(cx, &id); }
+                if open { sh.refresh_banners(); cx.request_redraw_all(); }
             });
         });
+    }
+
+    /// The phishing report went through (the server marked the message and moved it to Junk): its
+    /// links go off in the open page, and the list and the counts follow the move.
+    fn phishing_done(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let msgs: Vec<Value> = mail::email(id).into_iter().collect();
+        let ids = vec![id.to_string()];
+        let deltas = mail::count_deltas(&msgs, "spam", mail::action_target("spam").as_deref(), false, false);
+        mail::adjust_counts(&deltas);
+        mail::remove_local(&ids);
+        self.mlist.rebuild(mail::list_rows());
+        self.folders_changed(cx);
+        if crate::reader::phishing_reported(id) {
+            crate::links_off_now();
+            if self.reader.html { self.show_page(); }
+        }
+        self.rx.last.push_str(" (moved to Junk)");
+        self.reload_folders();
+        self.sync_list();
     }
 
     fn unsubscribe(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
@@ -440,9 +467,14 @@ impl Shell {
                 match res {
                     Ok((full, prepared)) => {
                         crate::reader::full_body_loaded(&c, &id, full.clone(), prepared.clone());
-                        if off { sh.rx.carry = Some(id.clone()); }
-                        let thread = Vec::new();
-                        sh.show_body(cx, &id, Arc::new(full), thread, Some(prepared), Some(c.clone()));
+                        // only the body is replaced: the thread, the banners and their steps stay
+                        let allow = crate::current_state().is_some_and(|s| s.2);
+                        let atts = full["attachments"].as_array().cloned().unwrap_or_default();
+                        let full = Arc::new(full);
+                        crate::set_current(Some(crate::current_for(prepared, allow, off)), Some((full.clone(), atts)));
+                        sh.rx.msg = Some(full);
+                        if sh.reader.html { sh.show_page(); }
+                        sh.refresh_banners();
                     }
                     Err(e) => { crate::reader::set_banner_step(&id, Banner::FullBody, Step::Failed(e)); sh.refresh_banners(); }
                 }
@@ -875,21 +907,43 @@ impl Shell {
         }
     }
 
-    /// Opens an attachment (OLD main.rs: into the mail temp folder, then the system's app). The
-    /// demo writes the file and says so; it starts no program.
+    /// Opens an attachment: into its own new folder under the mail temp folder, marked as coming
+    /// from the internet, then the system's app. A type that can run a program (`risky_attachment`)
+    /// is only opened when the same press comes a second time (the question stays in the status
+    /// line until then). The demo writes the file and says so; it starts no program.
     pub(super) fn open_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(a) = self.att_value(i) else { return };
         let name = crate::attachments::save_name(&a);
-        let dir = crate::platform::mail_temp_dir();
-        let path = dir.join(&name);
+        let risky = crate::platform::risky_attachment(&name);
+        if risky {
+            let key = format!("{}#{i}", self.reader.guard.current().unwrap_or(""));
+            if self.rx.risky_ok.as_deref() != Some(key.as_str()) {
+                self.rx.risky_ok = Some(key);
+                self.status = format!("{name} can run a program on this computer. Press Open again to open it anyway.");
+                self.rx.last = format!("asked: open {name}");
+                cx.request_redraw_all();
+                return;
+            }
+        }
+        self.rx.risky_ok = None;
+        let write = move |bytes: Vec<u8>, name: &str| -> Result<std::path::PathBuf, String> {
+            let dir = crate::platform::fresh_open_dir().map_err(|e| e.to_string())?;
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            // a file that cannot carry the mark (no alternate streams) is not run if it could run code
+            if let Err(e) = crate::platform::mark_from_internet(&path) {
+                if risky { let _ = std::fs::remove_dir_all(&dir); return Err(format!("the file could not be marked as downloaded: {e}")); }
+            }
+            Ok(path)
+        };
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
                 std::thread::spawn(move || {
-                    let res = Self::att_bytes(Some(&c), &a).and_then(|b| { std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?; std::fs::write(&path, b).map_err(|e| e.to_string()) });
+                    let res = Self::att_bytes(Some(&c), &a).and_then(|b| write(b, &name));
                     post::hop(move |sh, cx| {
                         match res {
-                            Ok(()) => { crate::oauth::open_browser(&path.to_string_lossy()); sh.rx.last = format!("opened {}", path.display()); }
+                            Ok(path) => { crate::oauth::open_browser(&path.to_string_lossy()); sh.rx.last = format!("opened {}", path.display()); }
                             Err(e) => { sh.status = format!("Could not open {name}: {e}"); sh.rx.last = format!("open failed: {e}"); }
                         }
                         cx.request_redraw_all();
@@ -897,8 +951,8 @@ impl Shell {
                 });
             }
             _ => {
-                let res = Self::att_bytes(None, &a).and_then(|b| { std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?; std::fs::write(&path, b).map_err(|e| e.to_string()) });
-                self.rx.last = match res { Ok(()) => format!("open {} (demo: written, not opened)", path.display()), Err(e) => format!("open failed: {e}") };
+                let res = Self::att_bytes(None, &a).and_then(|b| write(b, &name));
+                self.rx.last = match res { Ok(p) => format!("open {} (demo: written, not opened)", p.display()), Err(e) => format!("open failed: {e}") };
                 self.status = format!("Demo: {name} was written to the mail temp folder; it is not opened.");
             }
         }

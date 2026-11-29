@@ -600,4 +600,15 @@ Toolkit asks:
 4. Menu submenus (Tag is a second menu).
 5. A way to draw a painter layer (toast, menu) above a native child without parking it.
 
+U5 review fixes (on e28be68):
+* Attachment open: `platform::risky_attachment` (denylist of the last extension, trailing dots and spaces dropped, plus Windows `AssocIsDangerous`); a risky type is only opened when the same press comes a second time (status-line question, the app's existing confirm pattern, not a modal dialog); every opened file goes in its own `open-*` folder (`platform::fresh_open_dir`: no overwrite, no "in use") and gets `Zone.Identifier` ZoneId=3 (`mark_from_internet`; a risky file that cannot be marked is not opened). The Files view (`files.rs:503`) has its own open path and was not touched.
+* Shadow roots: `sanitize_pass` drops `<template>` tags and every `shadowroot*` attribute; the WebView also cancels any frame navigation that is not `about:srcdoc` / `about:blank` (`add_FrameNavigationStarting`), cancels downloads (`add_DownloadStarting`) and has the default context menu off.
+* Phishing report success: `phishing_done` (reader banner, `links_off_now`, page shown again, move to Junk locally with count deltas, then reload folders and sync the list).
+* LINKS_OFF: `set_current` now sets the switch from the body state (None: off), so it follows the message even without an HTML page.
+* Load full message: only the body is replaced (thread and banner state stay); the automatic receipt is marked sent (`mdn::mark_sent`) before its worker starts and unmarked on failure.
+* `count_deltas`: a message already in the target (among several folders) gets nothing added to it.
+* Notes: opened attachments stay in `%TEMP%\Barbican*\open-*` until sign-out (nothing sweeps them on exit); after "Show images" WebView2's HTTP cache under the profile's webview folder keeps the remote images until sign-out removes that folder.
+* Not done: the Tag menu as a `submenu::Cascade` (available at 30f3dcd, but it needs the window's pointer, key, wake-up and draw routing changed, which cannot be checked without the focused window); a modal confirm dialog for risky files.
+* Checked: `cargo test` "test result: ok. 1362 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"); `cargo build --release`, no warnings. New tests: shadow roots and templates, frame navigation rule, links switch, risky names, fresh folders and the Zone.Identifier stream, receipt marking, count deltas. Not run: the GUI paths (frame cancel, download deny, phishing move) in the demo window.
+
 U6 (compose) needs: `actions::Draft` (kind, to, cc, bcc, subject, the message it answers) is what reply, reply all and forward hand over now; `compose::start` already resets the compose state; mailto links in the page arrive as `LinkAct::Compose`; the reply split menu and `Kind` are in place. The placeholder dialog (`reading::draw_draft`) is to be replaced by the composer.

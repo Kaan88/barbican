@@ -177,6 +177,20 @@ pub fn auto_send_ok(m: &Value) -> bool {
 /// failed flag write from sending a second receipt on the next open.
 static SENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// A receipt for message `id` is being sent: it counts as sent for this run at once, so a body
+/// shown again meanwhile neither asks nor sends a second one. [`unmark_sent`] takes it back when
+/// the send failed.
+pub fn mark_sent(id: &str) {
+    let id = crate::unified::real_id(id);
+    let mut s = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.iter().any(|x| x == id) { s.push(id.to_string()); }
+}
+
+pub fn unmark_sent(id: &str) {
+    let id = crate::unified::real_id(id);
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x != id);
+}
+
 pub fn sent_this_run(id: &str) -> bool { SENT.lock().unwrap().iter().any(|x| x == crate::unified::real_id(id)) }
 
 /// Whether the open message should offer a receipt (Bulwark shouldOfferReadReceipt): it asks for
@@ -238,7 +252,7 @@ pub fn send(c: &crate::jmap::Client, m: &Value, automatic: bool) -> Result<(), S
     // the receipt is out; failing to flag that must not read as a failed send, but it is
     // remembered for this run so the message does not ask (or auto-send) again
     let id = crate::unified::real_id(m["id"].as_str().unwrap_or("")).to_string();
-    SENT.lock().unwrap().push(id.clone());
+    mark_sent(&id);
     if let Err(e) = c.set_keyword(&[id], "$mdnsent", true) { eprintln!("read receipt sent, $MDNSent not set: {e}"); }
     Ok(())
 }
@@ -246,6 +260,15 @@ pub fn send(c: &crate::jmap::Client, m: &Value, automatic: bool) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_in_flight_counts_as_sent_once() {
+        mark_sent("mdn-test-1"); mark_sent("mdn-test-1");
+        assert!(sent_this_run("mdn-test-1"));
+        assert_eq!(SENT.lock().unwrap().iter().filter(|x| *x == "mdn-test-1").count(), 1);
+        unmark_sent("mdn-test-1");
+        assert!(!sent_this_run("mdn-test-1"));
+    }
 
     #[test]
     fn dnt_addresses() {

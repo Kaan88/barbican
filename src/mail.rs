@@ -1495,8 +1495,16 @@ pub fn count_deltas(msgs: &[Value], action: &str, target: Option<&str>, permanen
             _ if moving => {
                 // a message already in the target stays there
                 if target.is_some_and(|t| boxes.len() == 1 && boxes[0] == t) && !permanent { continue; }
-                for b in &boxes { add(b, -1, if unseen { -1 } else { 0 }); }
-                if let (Some(t), false) = (target, permanent) { add(t, 1, if unseen && !read_after { 1 } else { 0 }); }
+                // a message also in the target keeps its place there: nothing is added to it again
+                // (only "trash and mark read" takes it out of the unread count)
+                let target = target.filter(|_| !permanent);
+                let held = target.is_some_and(|t| boxes.iter().any(|b| b == t));
+                for b in boxes.iter().filter(|b| !(held && Some(b.as_str()) == target)) { add(b, -1, if unseen { -1 } else { 0 }); }
+                match (target, held) {
+                    (Some(t), false) => add(t, 1, if unseen && !read_after { 1 } else { 0 }),
+                    (Some(t), true) if unseen && read_after => add(t, 0, -1),
+                    _ => {}
+                }
             }
             _ => {}
         }
