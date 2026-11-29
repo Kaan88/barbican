@@ -19,6 +19,7 @@ use mdshared_ui::infobar::Severity;
 use mdshared_ui::outline::{Node, Outline};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// What a button or key asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +81,12 @@ pub struct Planned {
 pub fn run_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Result<Planned, String> {
     if ids.is_empty() { return Err("Nothing selected.".into()); }
     mail::confirm_action(ids.len(), action)?;
+    Ok(run_confirmed(ids, action, folder, open, selection))
+}
+
+/// [`run_local`] for an action that is not asked about (a notification's button: there is
+/// nowhere to press it again).
+pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
     let action = mail::resolve_toggle(ids, action);
     let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
     let role = mail::mailbox_role(folder);
@@ -89,7 +96,52 @@ pub fn run_local(ids: &[String], action: &str, folder: &str, open: &str, selecti
     let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
     mail::adjust_counts(&deltas);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
-    Ok(Planned { plan, deltas })
+    Planned { plan, deltas }
+}
+
+/// The list's side of a phishing report that went through (the server marked the message and
+/// moved it to Junk): the folder counts follow, and the row leaves the list, unless the folder
+/// shown is Junk, where it stays, marked as reported. True when the row left.
+pub fn phishing_local(id: &str, folder: &str) -> bool {
+    let msgs: Vec<Value> = mail::email(id).into_iter().collect();
+    let deltas = mail::count_deltas(&msgs, "spam", mail::action_target("spam").as_deref(), false, false);
+    mail::adjust_counts(&deltas);
+    mail::mark_phishing_local(id);
+    if mail::mailbox_role(folder) == "junk" { return false; }
+    mail::remove_local(&[id.to_string()]);
+    true
+}
+
+/// A risky attachment may be opened this long after it was asked about at the earliest ...
+pub const RISKY_GAP: Duration = Duration::from_millis(600);
+/// ... and the question goes away after this long.
+pub const RISKY_TTL: Duration = Duration::from_secs(10);
+
+/// The question "Open anyway?" about an attachment that can run a program.
+#[derive(Clone, Debug)]
+pub struct RiskyAsk {
+    /// The message and the attachment's card it is about.
+    pub msg: String,
+    pub index: usize,
+    pub name: String,
+    pub at: Instant,
+    /// The keyboard is on "Open anyway" (else on Cancel).
+    pub on_open: bool,
+}
+
+/// What a press (or Enter) on "Open anyway" does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskyPress { Open, Ignore, Expired }
+
+impl RiskyAsk {
+    /// `clicks`: the host's click count. The second click of a double click, and anything too
+    /// soon after the question showed, is ignored: it was not an answer to it.
+    pub fn press(&self, now: Instant, clicks: u32) -> RiskyPress {
+        let age = now.saturating_duration_since(self.at);
+        if age >= RISKY_TTL { RiskyPress::Expired }
+        else if clicks >= 2 || age < RISKY_GAP { RiskyPress::Ignore }
+        else { RiskyPress::Open }
+    }
 }
 
 /// The server refused: the counts go back (the list is reloaded by the caller).
@@ -295,6 +347,41 @@ mod tests {
         assert_eq!(p.plan.action, "star");
         assert!(p.deltas.is_empty());
         assert_eq!(mail::email("3").unwrap()["keywords"]["$flagged"], json!(true));
+    }
+
+    #[test]
+    fn a_report_moves_the_row_out_except_from_junk() {
+        let _s = crate::settings::CacheScope::new();
+        mail::install_mailboxes("acc", "scope", vec![
+            json!({"id": "inbox", "name": "Inbox", "role": "inbox", "totalEmails": 1, "unreadEmails": 1}),
+            json!({"id": "junk", "name": "Junk", "role": "junk", "totalEmails": 1, "unreadEmails": 1}),
+        ]);
+        let land = |folder: &str| {
+            let load = mail::start_list(json!({"inMailbox": folder}));
+            let page = crate::jmap::ListPage { emails: vec![msg(folder, &[folder], false)], total: 1,
+                threads: Default::default(), query_state: None, email_state: None, thread_state: None, can_calculate_changes: false };
+            mail::list_landed_local(load.generation, page);
+        };
+        let count = |id: &str| mail::folder_rows().into_iter().find(|f| f.id == id).map(|f| (f.total, f.unread));
+        land("junk");
+        assert!(!phishing_local("junk", "junk"), "reported from Junk: the row stays");
+        assert!(mail::email("junk").is_some_and(|m| crate::phish::marked(&m)));
+        assert_eq!(count("junk"), Some((1, 1)));
+        land("inbox");
+        assert!(phishing_local("inbox", "inbox"));
+        assert!(mail::email("inbox").is_none());
+        assert_eq!((count("inbox"), count("junk")), (Some((0, 0)), Some((2, 2))));
+    }
+
+    #[test]
+    fn a_risky_open_needs_a_second_deliberate_press() {
+        let t0 = Instant::now();
+        let q = RiskyAsk { msg: "m".into(), index: 0, name: "invoice.pdf.hta".into(), at: t0, on_open: false };
+        let ms = |n| t0 + Duration::from_millis(n);
+        assert_eq!(q.press(ms(100), 1), RiskyPress::Ignore, "too soon");
+        assert_eq!(q.press(ms(900), 2), RiskyPress::Ignore, "the second click of a double click");
+        assert_eq!(q.press(ms(900), 1), RiskyPress::Open);
+        assert_eq!(q.press(ms(10_000), 1), RiskyPress::Expired);
     }
 
     #[test]

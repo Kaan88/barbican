@@ -422,6 +422,8 @@ pub(crate) fn redecide_remote(auto_images: bool) -> bool {
 
 /// The open message was just reported as phishing: its links go off (draw it again).
 pub(crate) fn links_off_now() {
+    // the click-time switch too: a message with no HTML page has no body state to carry it
+    mailview::set_links_off(true);
     CUR.with(|c| if let Some(c) = c.borrow_mut().as_mut() { drop_links(c); });
 }
 

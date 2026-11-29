@@ -1,0 +1,504 @@
+//! The window's side of the desktop (U5, `ui::desk`): the tray and its menu, close to tray, the
+//! unread badge, what a notification's click or button does, the calendar reminders and the
+//! server's notices (the window-free runners of `reminders` and `notices`).
+use super::*;
+use crate::ui::desk::{self, Desk, ToastDo};
+use crate::{desktop, notices, notify, reminders};
+use std::time::Instant;
+
+/// How long a server notice stays on the status line (at least 3 s).
+const NOTICE_SHOWS: Duration = Duration::from_secs(5);
+
+/// The window's handle, for the taskbar overlay.
+fn hwnd_of(window: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
+
+impl Shell {
+    /// From `App::start`: the notification handler, the installer's quit signal and the tray.
+    pub(super) fn start_desktop(&mut self) {
+        notify::set_handler(|a| { post::hop(move |sh, cx| sh.toast_activated(cx, a)); });
+        // the installer asks a running Barbican to quit, closed to the tray or not
+        crate::platform::start_quit_listener(|| { post::post(Msg::Quit); });
+        self.desk.start(|| { post::hop(|sh, cx| sh.tray_events(cx)); });
+    }
+
+    /// Started at sign-in with "Start in the tray": no window (never in a test's background run).
+    pub(super) fn start_hidden(&mut self, cx: &mut Cx<'_, Msg>) {
+        let args: Vec<String> = std::env::args().collect();
+        if desktop::start_hidden_for(&args, &desktop::Prefs::load(), self.desk.available()) && !self.background {
+            cx.hide_window();
+            self.desk.hidden = true;
+        }
+    }
+
+    // ---------------- the badge ----------------
+
+    fn unread_total(&self) -> i64 {
+        if !self.has_folders() { return 0; }
+        let own = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
+        let others = match &self.session {
+            Session::Demo { account } => (0..demo::accounts().len()).filter(|i| i != account).map(demo::inbox_unread).sum(),
+            Session::Live { .. } => crate::unified::other_logins_unread(),
+            _ => 0,
+        };
+        desk::badge_count(own, others, settings::bool_pref("unreadBadgeAllAccounts", true))
+    }
+
+    pub(super) fn update_badge(&mut self, cx: &mut Cx<'_, Msg>) {
+        let n = self.unread_total();
+        self.desk.set_count(n, hwnd_of(cx.window()));
+    }
+
+    /// The other accounts' counts again (at most once a minute), then the badge.
+    pub(super) fn refresh_other_counts(&self) {
+        crate::unified::refresh_other_logins(Arc::new(|| { post::hop(|sh, cx| sh.update_badge(cx)); }), false);
+    }
+
+    // ---------------- the tray and the window ----------------
+
+    /// The window's close button (and the system's close): to the tray, or quit.
+    pub(super) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.save_layout(cx);
+        let setting = self.desk.close_override.unwrap_or_else(|| desktop::Prefs::load().close_to_tray);
+        if !desk::hides_on_close(setting, self.desk.available()) { return cx.exit(); }
+        self.desk.hidden = true;
+        self.desk.note("window closed to the tray");
+        // a test's background window stays as it is (showing it again would activate it)
+        if !self.background { cx.hide_window(); }
+    }
+
+    /// Shows the window and brings it forward (never a test's background window).
+    pub(super) fn show_main(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.desk.hidden = false;
+        self.desk.note("show window");
+        if !self.background {
+            if cx.hidden() { cx.show_window(); }
+            cx.window().set_minimized(false);
+            cx.window().focus_window();
+        }
+        // the window's taskbar button may be a new one: the overlay again, once it is there
+        self.timers.arm(Timer::Badge, cx.now());
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn badge_timer(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.desk.count = None;
+        self.update_badge(cx);
+    }
+
+    fn tray_events(&mut self, cx: &mut Cx<'_, Msg>) {
+        for e in self.desk.events() {
+            match e {
+                mdshared_ui::tray::Event::Clicked => self.show_main(cx),
+                mdshared_ui::tray::Event::Chosen(id) => self.tray_command(cx, id),
+                mdshared_ui::tray::Event::MiddleClicked => {}
+            }
+        }
+        // the icon is gone (Explorer would not take it back): a hidden window must come back
+        if self.desk.hidden && !self.desk.available() { self.show_main(cx); }
+    }
+
+    pub(super) fn tray_command(&mut self, cx: &mut Cx<'_, Msg>, id: u32) {
+        match id {
+            desk::OPEN => self.show_main(cx),
+            desk::NEW => {
+                self.show_main(cx);
+                self.status = "The composer is not built yet (U6).".into();
+            }
+            desk::CHECK => self.check_mail(cx),
+            desk::QUIT => { self.save_layout(cx); cx.exit(); }
+            _ => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    fn check_mail(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.desk.note("check mail");
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                self.reload_folders();
+                self.sync_list();
+                crate::app::check_new_mail(c);
+                self.refresh_other_counts();
+            }
+            Session::Demo { .. } => self.status = "Demo: there is no new mail to check.".into(),
+            _ => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    // ---------------- notifications ----------------
+
+    pub(super) fn toast_activated(&mut self, cx: &mut Cx<'_, Msg>, a: notify::Activation) {
+        self.desk.note(format!("activated {} {}", a.action, a.context));
+        match desk::toast_do(&a) {
+            ToastDo::Reminder { key, snooze } => self.reminder_answer(cx, &key, snooze),
+            ToastDo::Open(r) => self.open_from_toast(cx, r),
+            ToastDo::Mail { r, action } => self.toast_mail(cx, r, action),
+            ToastDo::Show => self.show_main(cx),
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Archive, Mark as read or Delete on a message's notification: only in the account that got
+    /// it. The folder is the message's own (never the open one, which may be Trash and would
+    /// delete for good).
+    fn toast_mail(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, button: &'static str) {
+        let other = "That message belongs to another account. Click the notification to switch to it.";
+        match &self.session {
+            Session::Live { client, .. } => {
+                if let Err(e) = desktop::mail_action(client, &r, button) { self.status = e.into(); return; }
+            }
+            Session::Demo { account } => {
+                let own = demo::accounts().into_iter().nth(*account).map(|a| a.email);
+                if r.account.is_some() && r.account != own { self.status = other.into(); return; }
+            }
+            // signed out: the buttons do nothing
+            _ => return,
+        }
+        let action = desk::list_action(button);
+        let folder = r.mailbox.clone().or_else(|| mail::role_id("inbox")).unwrap_or_default();
+        let open = self.reader.guard.current().unwrap_or("").to_string();
+        let ids = vec![r.id.clone()];
+        let p = crate::ui::actions::run_confirmed(&ids, action, &folder, &open, &ids);
+        self.desk.note(format!("{} {} in {folder}", p.plan.action, r.id));
+        self.rx.last = format!("{} {} ok", p.plan.action, r.id);
+        self.after_local(cx, &p.plan, &open);
+        if let Session::Live { client, .. } = &self.session {
+            let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
+            std::thread::spawn(move || {
+                let mut plan = plan;
+                // archiving by year or month: a message the list had not loaded has no date yet
+                for (id, at) in plan.received.iter_mut().filter(|(_, at)| at.is_empty()) {
+                    if let Ok(r) = c.call(json!([["Email/get", {"accountId": c.account, "ids": [id], "properties": ["receivedAt"]}, "r"]])) {
+                        if let Some(s) = r[0][1]["list"][0]["receivedAt"].as_str() { *at = s.into(); }
+                    }
+                }
+                let res = mail::apply_remote(&c, &plan);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    if let Err(e) = res {
+                        crate::ui::actions::undo_counts(&deltas);
+                        sh.status = format!("Could not {}: {e}", plan.action);
+                        // the window may be closed: the failure is told where the button was
+                        if !settings::bool_pref("doNotDisturb", false) {
+                            notify::show(notify::Note { id: "action:failed".into(), group: "mail:failed".into(), title: "Barbican".into(), body: sh.status.clone(),
+                                context: String::new(), actions: vec![], sound: false, tone: Default::default() });
+                        }
+                        sh.folders_changed(cx);
+                        sh.reload_list();
+                    }
+                    sh.reload_folders();
+                    sh.sync_list();
+                    cx.request_redraw_all();
+                });
+            });
+        }
+    }
+
+    /// A click on a mail notification: the window comes up, the message's account is shown, then
+    /// its folder, then the message. Without a message id: that account's Inbox.
+    fn open_from_toast(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef) {
+        self.show_main(cx);
+        let (current, signed_in): (String, Vec<String>) = match &self.session {
+            Session::Demo { account } => {
+                let all: Vec<String> = demo::accounts().into_iter().map(|a| a.email).collect();
+                (all.get(*account).cloned().unwrap_or_default(), all)
+            }
+            Session::Live { client, .. } => (crate::unified::login_of(client),
+                crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect()),
+            _ => return,
+        };
+        match notify::plan_account(&r, &current, &signed_in) {
+            notify::AccountPlan::Here => self.open_here(cx, r, false),
+            notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
+            notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
+                (Session::Demo { .. }, Some(i)) => { self.switch_demo(cx, i); self.open_here(cx, r, true); }
+                _ => self.status = format!("That message belongs to {user}; switching accounts is not built yet (U8)."),
+            },
+        }
+    }
+
+    fn view_now(&self, id: &str) -> notify::View {
+        let folders: Vec<String> = mail::folder_rows().into_iter().map(|f| f.id).filter(|i| !i.starts_with("__")).collect();
+        let account = match &self.session {
+            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| a.email).unwrap_or_default(),
+            Session::Live { client, .. } => crate::unified::login_of(client),
+            _ => String::new(),
+        };
+        notify::View {
+            account,
+            folder: self.open.clone().unwrap_or_default(),
+            narrowed: self.searching.is_some(),
+            listed: !id.is_empty() && self.mlist.index_of(id).is_some(),
+            current_mail: self.reader.guard.current().unwrap_or("").to_string(),
+            inbox: mail::role_id("inbox").filter(|i| folders.contains(i)),
+            folders,
+        }
+    }
+
+    /// Where the message is now comes from the list or from the server (it may have moved since
+    /// the notification, or be gone). `fresh`: the account was switched to just now.
+    fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
+        self.view = RailItem::Mail;
+        self.menu = None;
+        let then = self.view_now(&r.id);
+        let v = if fresh { notify::View { folder: String::new(), narrowed: false, listed: false, ..then.clone() } } else { then.clone() };
+        if r.id.is_empty() { return self.finish_open(cx, &r, &v, &notify::Location::Unknown); }
+        let in_boxes = |m: &Value| m["mailboxIds"].as_object().map(|o| notify::Location::In(o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()));
+        if !fresh {
+            if let Some(at) = mail::email(&r.id).as_ref().and_then(in_boxes) { return self.finish_open(cx, &r, &v, &at); }
+        }
+        match &self.session {
+            Session::Demo { .. } => {
+                let at = demo::body(&r.id, self.demo_now).as_ref().and_then(in_boxes).unwrap_or(notify::Location::Gone);
+                self.finish_open(cx, &r, &v, &at);
+            }
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let at = desktop::location(&c, &r, true);
+                    post::hop(move |sh, cx| {
+                        // the user went elsewhere meanwhile: not pulled away
+                        if !sh.is_live(&c) || notify::moved_on(&then, &sh.view_now(&r.id)) { return; }
+                        sh.finish_open(cx, &r, &v, &at);
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_open(&mut self, cx: &mut Cx<'_, Msg>, r: &notify::MailRef, v: &notify::View, at: &notify::Location) {
+        let plan = notify::plan_mail_open(r, v, at);
+        if let Some(f) = &plan.folder { self.open_folder(cx, f); }
+        if let Some(n) = plan.notice { self.status = n.into(); }
+        if plan.open {
+            // opened once its row is there, so it is marked read as a click would
+            if mail::list_loading() { self.desk.open_when_listed = Some(r.id.clone()); } else { self.show_message(cx, &r.id); }
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn show_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        self.desk.note(format!("open {id}"));
+        self.mlist.select_id(id);
+        if self.pane_off { self.reading = true; }
+        self.open_message(cx, id);
+        self.focus.focus(Fid::Reader);
+    }
+
+    // ---------------- calendar reminders ----------------
+
+    /// A session came up: its reminder runner and the notices it has not shown.
+    pub(super) fn start_runners(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Session::Live { client, .. } = &self.session else { return };
+        self.reminders = reminders::Runner::start(client);
+        self.fetch_reminders(cx, false);
+        self.pull_notices();
+        self.timers.arm(Timer::Notices, cx.now());
+        self.refresh_other_counts();
+    }
+
+    pub(super) fn stop_runners(&mut self) {
+        self.reminders = None;
+        self.desk.fetched_at = None;
+        self.desk.notice = None;
+        self.desk.open_when_listed = None;
+        self.timers.cancel(Timer::Reminders);
+        self.timers.cancel(Timer::Notices);
+    }
+
+    /// Reads the events that can remind (`force`: a calendar changed).
+    pub(super) fn fetch_reminders(&mut self, cx: &mut Cx<'_, Msg>, force: bool) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let Some(r) = self.reminders.as_mut() else { return };
+        let c = client.clone();
+        let job = r.fetch_job(now_ms(), force);
+        self.desk.fetched_at = Some(cx.now());
+        // looked again in a minute whatever the read does
+        self.timers.arm(Timer::Reminders, cx.now());
+        std::thread::spawn(move || {
+            let res = reminders::fetch_events(&c, job.from, job.now, job.far_due);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                if sh.reminders.as_mut().is_some_and(|r| r.fetched(job, res, now_ms())) { sh.reminder_tick(cx); }
+            });
+        });
+    }
+
+    pub(super) fn reminder_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.reminders.is_none() { return; }
+        if self.desk.fetched_at.is_none_or(|t| cx.now().saturating_duration_since(t) >= Duration::from_secs(reminders::REFETCH_SECS)) {
+            self.fetch_reminders(cx, false);
+        }
+        let prefs = settings::Settings::load();
+        let (enabled, tasks) = (prefs.bool("calendarNotificationsEnabled", true), prefs.bool("enableCalendarTasks", true));
+        let now = now_ms();
+        let Some(tick) = self.reminders.as_mut().map(|r| r.tick(now, enabled, tasks)) else { return };
+        self.deliver_reminders(cx, &tick.show, &tick.missed, now);
+        self.timers.arm_in(Timer::Reminders, cx.now(), Duration::from_millis(tick.wake_ms.max(500) as u64));
+    }
+
+    pub(super) fn deliver_reminders(&mut self, cx: &mut Cx<'_, Msg>, show: &[reminders::Due], missed: &[reminders::Due], now: i64) {
+        if show.is_empty() && missed.is_empty() { return; }
+        let prefs = settings::Settings::load();
+        let (dnd, sound, tone) = (prefs.bool("doNotDisturb", false), prefs.bool("calendarNotificationSound", true), notify::chosen_tone(&prefs));
+        if !missed.is_empty() {
+            let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
+            self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
+            notices::record(notices::Level::Info, &desk::missed_title(missed.len()), &rows);
+            if let Some(n) = desk::missed_note(missed, dnd) { notify::show(n); }
+        }
+        for d in show {
+            let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
+            self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
+            if let Some(n) = desk::reminder_note(d, dnd, sound, tone, now) { notify::show(n); }
+        }
+        if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
+        cx.request_redraw_all();
+    }
+
+    /// "Open" or "N min" on a reminder's notification.
+    fn reminder_answer(&mut self, cx: &mut Cx<'_, Msg>, key: &str, snooze: Option<i64>) {
+        match snooze {
+            Some(mins) => {
+                if let Some(r) = self.reminders.as_mut() { r.snooze(key, mins, now_ms()); }
+                self.status = format!("Reminder put off by {mins} minutes.");
+                self.reminder_tick(cx);
+            }
+            None => {
+                self.show_main(cx);
+                let due = self.reminders.as_mut().and_then(|r| r.dismiss(key));
+                self.status = match due {
+                    Some(d) => format!("{}: the calendar is not built yet (U8).", if d.title.is_empty() { "(no title)" } else { &d.title }),
+                    None => "The calendar is not built yet (U8).".into(),
+                };
+            }
+        }
+    }
+
+    // ---------------- server notices ----------------
+
+    pub(super) fn pull_notices(&self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        let owner = c.state_key();
+        if !notices::begin_pull(&owner) { return; }
+        std::thread::spawn(move || {
+            let (shares, events) = notices::pull(&c);
+            post::hop(move |sh, _| {
+                let (found, again) = notices::pulled(&owner, shares, events);
+                if !sh.is_live(&c) { return; }
+                if let Some((shares, events)) = found {
+                    notices::queue_events(&owner, &c.account_for(crate::calendar::CAL), &events);
+                    let boxes = mail::mailboxes();
+                    let mail_account = mail::mailboxes_account();
+                    // the calendar and book lists are not loaded yet (U8): their texts go without names
+                    let lists = notices::Lists { mailboxes: &boxes, mail_account: &mail_account, calendars: &[], books: &[], book_account: "" };
+                    notices::queue_shares(&owner, &c.account, &shares, |n| notices::stored_name(n, &lists));
+                }
+                if again { sh.pull_notices(); }
+            });
+        });
+    }
+
+    /// Once a second: the notice shown long enough is acknowledged, the next one goes on the
+    /// status line when the window shows and the line is free.
+    pub(super) fn notices_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some((_, text, since)) = &self.desk.notice {
+            if since.elapsed() < NOTICE_SHOWS { return; }
+            if self.status == *text { self.status.clear(); cx.request_redraw_all(); }
+            if let Some((item, ..)) = self.desk.notice.take() {
+                if let Some(job) = notices::shown(item) { std::thread::spawn(job); }
+            }
+        }
+        // the line is free when it is empty, or has said the same thing for a while
+        if self.desk.status_seen.as_ref().is_none_or(|(s, _)| *s != self.status) {
+            self.desk.status_seen = Some((self.status.clone(), Instant::now()));
+        }
+        let free = self.status.is_empty() || self.desk.status_seen.as_ref().is_some_and(|(_, t)| t.elapsed() >= 2 * NOTICE_SHOWS);
+        let ready = free && !self.desk.hidden && !cx.hidden() && cx.window().is_minimized() != Some(true);
+        let notices::Next::Show(item) = notices::next(ready) else { return };
+        let Some(t) = &item.toast else {
+            // nothing to read (a draft): only acknowledged
+            if let Some(job) = notices::shown(item) { std::thread::spawn(job); }
+            return;
+        };
+        let text = if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) };
+        self.status = text.clone();
+        self.desk.notice = Some((item, text, Instant::now()));
+        cx.request_redraw_all();
+    }
+
+    // ---------------- automation ----------------
+
+    /// `desk`, `tray click|open|new|check`, `window close`, `close-to-tray on|off`,
+    /// `new-mail [N] [dnd]` and `reminder` (the demo's).
+    pub(super) fn desk_command(&mut self, cx: &mut Cx<'_, Msg>, cmd: &str, rest: &str) -> Option<String> {
+        Some(match (cmd, rest) {
+            ("desk", _) => json!({
+                "inert": self.desk.inert,
+                "hidden": self.desk.hidden,
+                "close_to_tray": self.desk.close_override.unwrap_or_else(|| desktop::Prefs::load().close_to_tray),
+                "count": self.desk.count,
+                "tooltip": self.desk.tooltip,
+                "menu": desk::menu().into_iter().map(|i| i.label).collect::<Vec<_>>(),
+                "status": self.status,
+                "log": self.desk.log,
+            }).to_string(),
+            ("tray", "click") => { self.show_main(cx); "ok".into() }
+            ("tray", "open") => { self.tray_command(cx, desk::OPEN); "ok".into() }
+            ("tray", "new") => { self.tray_command(cx, desk::NEW); "ok".into() }
+            ("tray", "check") => { self.tray_command(cx, desk::CHECK); "ok".into() }
+            ("window", "close") => { self.close_window(cx); "ok".into() }
+            ("close-to-tray", "on" | "off") => { self.desk.close_override = Some(rest == "on"); "ok".into() }
+            ("new-mail", _) => self.demo_new_mail(rest),
+            ("reminder", _) => {
+                if !matches!(self.session, Session::Demo { .. }) { return Some("error the demo only".into()); }
+                let now = now_ms();
+                let due = reminders::Due { key: format!("demo-event:alert:{now}"), event: "demo-event".into(), alert: "alert".into(), fire_ms: now,
+                    start_ms: Some(now + 600_000), title: "Design review".into(), calendar: "Work".into(), task: false };
+                self.deliver_reminders(cx, &[due], &[], now);
+                format!("ok {}", self.status)
+            }
+            _ => return None,
+        })
+    }
+
+    /// As if N unread messages of the demo's Inbox had just arrived (`dnd`: under Do not
+    /// disturb), through the new-mail notification's own gate.
+    fn demo_new_mail(&mut self, rest: &str) -> String {
+        let Session::Demo { account } = self.session else { return "error the demo only".into() };
+        let mut words = rest.split_whitespace().peekable();
+        let n: usize = words.peek().and_then(|w| w.parse().ok()).unwrap_or(1);
+        let dnd = rest.split_whitespace().any(|w| w == "dnd");
+        let inbox = demo::inbox(account);
+        let batch: Vec<notify::NewMail> = demo::page(account, &inbox, 0, 60, self.demo_now).emails.iter()
+            .filter(|m| m["keywords"]["$seen"] != true).take(n.clamp(1, 10))
+            .map(|m| notify::NewMail { id: m["id"].as_str().unwrap_or("").into(), mailbox: inbox.clone(), sender: mail::sender(m),
+                subject: m["subject"].as_str().unwrap_or("").into(), preview: m["preview"].as_str().unwrap_or("").into() })
+            .collect();
+        let login = demo::accounts().into_iter().nth(account).map(|a| a.email).unwrap_or_default();
+        let mut prefs = crate::app::NewMailPrefs::of(&settings::Settings::load());
+        prefs.dnd |= dnd;
+        match crate::app::new_mail_note(&prefs, &batch, &login, true) {
+            Some(note) => {
+                let answer = format!("ok shown context={}", note.context);
+                notify::show(note);
+                answer
+            }
+            None => "ok quiet".into(),
+        }
+    }
+
+    pub(super) fn desk_new() -> Desk { Desk::new(crate::automation::enabled()) }
+}

@@ -376,7 +376,6 @@ pub fn mail_note(batch: &[NewMail], account: &str, sound: bool, archive: bool) -
 /// Calendar reminder hook for the calendar: "Team call" / "In 10 min · Personal".
 /// Activations come back with context "event:<id>" and action "open" (or a snooze id
 /// "snooze-5|10|15" the calendar handles).
-#[allow(dead_code)]
 pub fn reminder_note(event_id: &str, fire_ms: i64, title: &str, when: &str, sound: bool) -> Note {
     let mut actions = vec![("open".to_string(), "Open".to_string())];
     for m in [5, 10, 15] { actions.push((format!("snooze-{m}"), format!("{m} min"))); }
@@ -430,10 +429,9 @@ mod sys {
     /// PowerShell's id: Windows shows toasts for it on every machine (what notify-rust uses).
     const POWERSHELL_APP_ID: &str = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
 
-    thread_local! {
-        // the toast objects stay alive while they can still be clicked
-        static LIVE: std::cell::RefCell<Vec<ToastNotification>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
+    /// The toast objects stay alive while they can still be clicked: for the process, not for
+    /// the thread that showed them (a worker that ends at once).
+    static LIVE: Mutex<Vec<ToastNotification>> = Mutex::new(Vec::new());
 
     pub fn app_id() -> &'static str {
         if crate::platform::win::app_id_registered() { crate::platform::win::APP_ID } else { POWERSHELL_APP_ID }
@@ -456,7 +454,7 @@ mod sys {
                 Ok(())
             }))?;
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id()))?.Show(&toast)?;
-            LIVE.with(|l| { let mut l = l.borrow_mut(); l.push(toast); let n = l.len(); if n > 30 { l.drain(..n - 30); } });
+            { let mut l = LIVE.lock().unwrap_or_else(|e| e.into_inner()); l.push(toast); let n = l.len(); if n > 30 { l.drain(..n - 30); } }
             Ok(())
         })();
         if res.is_err() {

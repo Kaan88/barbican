@@ -6,8 +6,10 @@
 //! U4b: the message list (`list`), the reader (`reader_pane`), the search, and the sign-in
 //! screen (`signin`). The account switcher's "Add account", "Manage accounts" and "Unified
 //! inbox" still only say so. U5: the reader's HTML view, banners, actions, menus, picker,
-//! composer placeholder and attachments are in `reading` (window/reading.rs).
+//! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
+//! notifications, reminders and server notices are in `system` (window/system.rs).
 mod reading;
+mod system;
 
 use reading::Pick;
 use super::folder_tree::{FolderTree, Key};
@@ -170,6 +172,10 @@ pub struct Shell {
     /// The reader's HTML view (made on the first HTML message) and the reader's U5 state.
     web: Option<super::webview::MailWeb>,
     rx: reading::Rx,
+    /// Tray, badge and what waits on a notification (`system`).
+    desk: super::desk::Desk,
+    /// The live session's reminder runner.
+    reminders: Option<crate::reminders::Runner>,
 }
 
 /// The line under the list with the reading pane off.
@@ -263,6 +269,8 @@ impl Shell {
             long_bytes: 1_000_000,
             web: None,
             rx: reading::Rx::default(),
+            desk: Shell::desk_new(),
+            reminders: None,
         }
     }
 
@@ -371,6 +379,7 @@ impl Shell {
         mail::forget_list();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
+        self.stop_runners();
         self.clear_mail_view();
         self.accounts.clear();
         self.tree.clear();
@@ -384,6 +393,7 @@ impl Shell {
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
         cx.set_title("Barbican");
+        self.update_badge(cx);
         cx.request_redraw_all();
     }
 
@@ -546,6 +556,8 @@ impl Shell {
         app::watch_push(client, |types| { post::post(Msg::Push(types)); }, move || {
             post::hop(move |sh, cx| sh.push_rejected(cx, &c));
         });
+        self.stop_runners();
+        self.start_runners(cx);
         cx.request_redraw_all();
     }
 
@@ -559,6 +571,7 @@ impl Shell {
         // a folder that went away handed the selection to another: show that one's list
         if self.open.is_some() { self.follow_selection(cx); }
         cx.set_title(&mail::window_title());
+        self.update_badge(cx);
         cx.request_redraw_all();
     }
 
@@ -587,6 +600,7 @@ impl Shell {
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
         let load = mail::start_list(filter);
+        self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
         self.close_reader(cx);
         self.reading = false;
@@ -623,6 +637,7 @@ impl Shell {
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.mlist.replace(mail::list_rows());
+        if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
         cx.request_redraw_all();
     }
 
@@ -899,7 +914,10 @@ impl Shell {
         if r.folders { self.reload_folders(); }
         if r.new_mail {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
+            self.refresh_other_counts();
         }
+        if r.calendar { self.fetch_reminders(cx, true); }
+        if r.notices { self.pull_notices(); }
         // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
         if r.list { self.sync_list(); }
         cx.request_redraw_all();
@@ -1043,7 +1061,7 @@ impl Shell {
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
         match t {
-            Target::Caption(WinButton::Close) => { self.save_layout(cx); cx.exit(); }
+            Target::Caption(WinButton::Close) => self.close_window(cx),
             // both go through `ShowWindow`, which activates: a background window keeps its size
             Target::Caption(WinButton::Max | WinButton::Min) if self.background => {
                 self.status = "maximize/minimize skipped (background window)".into();
@@ -1423,6 +1441,7 @@ impl Shell {
         let rest = rest.trim();
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
+        if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
         Some(match cmd {
             "screenshot" if !rest.is_empty() => match shot::check(rest) {
@@ -2073,7 +2092,11 @@ impl App for Shell {
         self.restore_window(cx);
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
+        self.start_desktop();
+        self.start_hidden(cx);
         if self.demo { self.start_demo(cx); } else { self.start_real(); }
+        // the taskbar button is not there before the window shows: the overlay again after it
+        self.timers.arm(Timer::Badge, cx.now());
         self.after(cx);
     }
 
@@ -2248,7 +2271,7 @@ impl App for Shell {
                 self.system_dark = Some(dark);
                 self.set_theme(cx);
             }
-            Event::CloseRequested => { self.save_layout(cx); cx.exit(); }
+            Event::CloseRequested => self.close_window(cx),
             _ => {}
         }
         self.after(cx);
@@ -2280,6 +2303,10 @@ impl App for Shell {
                     let _ = reply.send("error: no whole frame was drawn within 5 s".into());
                 }
             }
+            Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
+            Some(Timer::Badge) => self.badge_timer(cx),
+            Some(Timer::Reminders) => self.reminder_tick(cx),
+            Some(Timer::Notices) => self.notices_tick(cx),
             // U6+ the others
             Some(_) | None => {}
         }

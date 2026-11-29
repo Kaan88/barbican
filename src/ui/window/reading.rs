@@ -8,7 +8,7 @@
 //! answer or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
 use super::*;
-use crate::ui::actions::{self, Do, Draft, Kind, Picker, ThumbGuard};
+use crate::ui::actions::{self, Do, Draft, Kind, Picker, RiskyAsk, RiskyPress, ThumbGuard};
 use crate::ui::reader_pane::{BannerView, Part, ThreadRow};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
@@ -70,8 +70,8 @@ pub struct Rx {
     pub place: Option<Place>,
     /// The picker's row under the pointer.
     pub hover_pick: Option<usize>,
-    /// The risky attachment (message#index) the user was asked about; the next open of it goes through.
-    pub risky_ok: Option<String>,
+    /// "Open anyway?" about a risky attachment, while it is up.
+    pub risky: Option<RiskyAsk>,
 }
 
 /// Where the picker's parts are.
@@ -188,13 +188,14 @@ impl Shell {
         crate::reader::detach();
         self.rx.msg = None;
         self.rx.closed.clear();
+        self.risky_close();
         if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); }
     }
 
     /// Before the frame is drawn: a popup that just opened over the page takes its still first
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
-        let covered = self.menu.is_some() || self.rx.picker.is_some() || self.rx.draft.is_some();
+        let covered = self.menu.is_some() || self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some();
         let shown = self.rx.place == Some(Place::Shown);
         if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
@@ -257,6 +258,7 @@ impl Shell {
         crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
         self.rx.msg = Some(m.clone());
         self.rx.closed.clear();
+        self.risky_close();
         // a line about the message before (a refused link, an action) goes with it
         self.status.clear();
         match &client {
@@ -404,6 +406,8 @@ impl Shell {
         let Session::Live { client, .. } = &self.session else {
             crate::reader::set_banner_step(id, b, Step::Done(format!("{done} (Demo: nothing was sent.)")));
             self.rx.last.push_str(" (demo)");
+            // the demo's report applies the local move, so it can be seen
+            if matches!(b, Banner::Phishing) && matches!(self.session, Session::Demo { .. }) { self.phishing_done_demo(id); }
             return;
         };
         let (c, m, id, done) = (client.clone(), crate::reader::open_message(), id.to_string(), done.to_string());
@@ -424,20 +428,27 @@ impl Shell {
     /// The phishing report went through (the server marked the message and moved it to Junk): its
     /// links go off in the open page, and the list and the counts follow the move.
     fn phishing_done(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let msgs: Vec<Value> = mail::email(id).into_iter().collect();
-        let ids = vec![id.to_string()];
-        let deltas = mail::count_deltas(&msgs, "spam", mail::action_target("spam").as_deref(), false, false);
-        mail::adjust_counts(&deltas);
-        mail::remove_local(&ids);
-        self.mlist.rebuild(mail::list_rows());
+        self.phishing_applied(id);
         self.folders_changed(cx);
+        self.reload_folders();
+        self.sync_list();
+    }
+
+    /// The demo's report: the same local steps; the folder counts reach the tree after the
+    /// banner's call (it has no `Cx`).
+    fn phishing_done_demo(&mut self, id: &str) {
+        self.phishing_applied(id);
+        post::hop(|sh, cx| { sh.folders_changed(cx); cx.request_redraw_all(); });
+    }
+
+    fn phishing_applied(&mut self, id: &str) {
+        let moved = actions::phishing_local(id, self.open.as_deref().unwrap_or(""));
+        self.mlist.rebuild(mail::list_rows());
         if crate::reader::phishing_reported(id) {
             crate::links_off_now();
             if self.reader.html { self.show_page(); }
         }
-        self.rx.last.push_str(" (moved to Junk)");
-        self.reload_folders();
-        self.sync_list();
+        self.rx.last.push_str(if moved { " (moved to Junk)" } else { " (marked; already in Junk)" });
     }
 
     fn unsubscribe(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
@@ -531,7 +542,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
+    pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
         self.mlist.rebuild(mail::list_rows());
         self.folders_changed(cx);
         if plan.close_reader {
@@ -685,7 +696,6 @@ impl Shell {
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
             Cmd::Tag => { let p = self.pointer; self.rx.menu_for = ids; let ids = std::mem::take(&mut self.rx.menu_for); self.tag_menu_for(cx, ids, p); }
             Cmd::Phish => match crate::reader::ask_phishing() {
-                Ok(()) if self.demo => { self.status = "Demo: reporting phishing needs a server.".into(); }
                 Ok(()) => { self.refresh_banners(); }
                 Err(e) => self.status = e,
             },
@@ -800,10 +810,87 @@ impl Shell {
     pub(super) fn draw_modals(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         self.draw_picker(cx, p);
         self.draw_draft(cx, p);
+        self.draw_risky(cx, p);
+    }
+
+    // ---------------- "Open anyway?" ----------------
+
+    /// The panel, Cancel and Open anyway.
+    fn risky_geo(&self, cx: &Cx<'_, Msg>) -> (Rect, Rect, Rect) {
+        let f = self.frame(cx);
+        let w = 460.0f32.min(f.content.w - 24.0);
+        let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - 100.0).round(), w, 190.0);
+        let open = Rect::new(panel.right() - 16.0 - 128.0, panel.bottom() - 48.0, 128.0, 32.0);
+        let cancel = Rect::new(open.x - 8.0 - 96.0, open.y, 96.0, 32.0);
+        (panel, cancel, open)
+    }
+
+    fn draw_risky(&self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        let Some(q) = &self.rx.risky else { return };
+        let (panel, cancel, open) = self.risky_geo(cx);
+        let pal = self.col.pal;
+        let m = self.m;
+        let (w, h) = cx.size();
+        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
+        p.shadow(panel, 10.0, pal.dark);
+        p.frame(panel, 10.0, pal.popup, pal.line);
+        let wide = panel.w - 40.0;
+        p.text(Face::Semibold, m.text_title, panel.x + 20.0, panel.y + 28.0, "Open this attachment?", pal.text, wide);
+        p.text(Face::Semibold, m.text, panel.x + 20.0, panel.y + 62.0, &q.name, pal.text, wide);
+        p.text(Face::Ui, m.text, panel.x + 20.0, panel.y + 88.0, "This kind of file can run a program on this computer.", pal.text, wide);
+        p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 110.0, "Open it only when you know the sender and expected the file.", pal.muted, wide);
+        for (r, label, kind, on) in [(cancel, "Cancel", button::Kind::Primary, !q.on_open), (open, "Open anyway", button::Kind::Secondary, q.on_open)] {
+            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), ..Default::default() });
+            if on { focus::draw_ring(p, &pal, r, m.radius); }
+        }
+    }
+
+    /// Takes the question down (answered, expired, or another message).
+    pub(super) fn risky_close(&mut self) {
+        if self.rx.risky.take().is_some() { self.timers.cancel(Timer::Risky); }
+    }
+
+    /// "Open anyway", by a press (`clicks`) or Enter (1).
+    pub(super) fn risky_answer(&mut self, cx: &mut Cx<'_, Msg>, clicks: u32) {
+        let Some(q) = self.rx.risky.clone() else { return };
+        match q.press(cx.now(), clicks) {
+            RiskyPress::Ignore => {}
+            RiskyPress::Expired => self.risky_close(),
+            RiskyPress::Open => {
+                self.risky_close();
+                if self.reader.guard.is_open(&q.msg) { self.open_att_confirmed(cx, q.index); }
+            }
+        }
+        cx.request_redraw_all();
     }
 
     /// Events while the picker or the composer placeholder is up: they take them all. True: taken.
     pub(super) fn modal_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.rx.risky.is_some() {
+            match event {
+                // a press beside the buttons does nothing: the second click of a double click lands there
+                Event::Press { x, y, clicks, .. } => {
+                    let (_, cancel, open) = self.risky_geo(cx);
+                    if cancel.contains(*x, *y) { self.risky_close(); }
+                    else if open.contains(*x, *y) { self.risky_answer(cx, *clicks); }
+                }
+                Event::PointerMove { x, y } => { self.pointer = (*x, *y); }
+                Event::Key(k) => {
+                    let on_open = self.rx.risky.as_ref().is_some_and(|q| q.on_open);
+                    match k.name {
+                        Some(KeyName::Escape) => self.risky_close(),
+                        Some(KeyName::Tab | KeyName::Left | KeyName::Right) => { if let Some(q) = self.rx.risky.as_mut() { q.on_open = !on_open; } }
+                        // a held Enter is not an answer
+                        Some(KeyName::Enter) if !k.repeat => { if on_open { self.risky_answer(cx, 1); } else { self.risky_close(); } }
+                        _ => {}
+                    }
+                }
+                Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                _ => return false,
+            }
+            cx.request_redraw_all();
+            return true;
+        }
         if self.rx.draft.is_some() {
             let (panel, close) = self.draft_geo(cx);
             match event {
@@ -907,25 +994,25 @@ impl Shell {
         }
     }
 
-    /// Opens an attachment: into its own new folder under the mail temp folder, marked as coming
-    /// from the internet, then the system's app. A type that can run a program (`risky_attachment`)
-    /// is only opened when the same press comes a second time (the question stays in the status
-    /// line until then). The demo writes the file and says so; it starts no program.
+    /// Opens an attachment. A type that can run a program (`risky_attachment`) is asked about
+    /// first ("Open anyway?").
     pub(super) fn open_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(a) = self.att_value(i) else { return };
         let name = crate::attachments::save_name(&a);
+        if !crate::platform::risky_attachment(&name) { return self.open_att_confirmed(cx, i); }
+        self.rx.last = format!("asked: open {name}");
+        let msg = self.reader.guard.current().unwrap_or("").to_string();
+        self.rx.risky = Some(RiskyAsk { msg, index: i, name, at: cx.now(), on_open: false });
+        self.timers.arm(Timer::Risky, cx.now());
+        cx.request_redraw_all();
+    }
+
+    /// Into its own new folder under the mail temp folder, marked as coming from the internet,
+    /// then the system's app. The demo writes the file and says so; it starts no program.
+    fn open_att_confirmed(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        let Some(a) = self.att_value(i) else { return };
+        let name = crate::attachments::save_name(&a);
         let risky = crate::platform::risky_attachment(&name);
-        if risky {
-            let key = format!("{}#{i}", self.reader.guard.current().unwrap_or(""));
-            if self.rx.risky_ok.as_deref() != Some(key.as_str()) {
-                self.rx.risky_ok = Some(key);
-                self.status = format!("{name} can run a program on this computer. Press Open again to open it anyway.");
-                self.rx.last = format!("asked: open {name}");
-                cx.request_redraw_all();
-                return;
-            }
-        }
-        self.rx.risky_ok = None;
         let write = move |bytes: Vec<u8>, name: &str| -> Result<std::path::PathBuf, String> {
             let dir = crate::platform::fresh_open_dir().map_err(|e| e.to_string())?;
             let path = dir.join(name);
@@ -969,7 +1056,7 @@ impl Shell {
         let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.rx.last = "save cancelled".into(); return };
         let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
         std::thread::spawn(move || {
-            let res = Self::att_bytes(c.as_deref(), &a).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+            let res = Self::att_bytes(c.as_deref(), &a).and_then(|b| crate::platform::save_from_internet(&path, &b).map_err(|e| e.to_string()));
             post::hop(move |sh, cx| {
                 sh.rx.last = match &res { Ok(()) => format!("saved {}", path.display()), Err(e) => format!("save failed: {e}") };
                 sh.status = match res { Ok(()) => format!("Saved {}", path.display()), Err(e) => format!("Could not save {name}: {e}") };
@@ -994,7 +1081,7 @@ impl Shell {
             }
             _ => {
                 let entries: Vec<crate::zip::Entry> = atts.iter().map(|a| crate::zip::Entry { name: crate::attachments::save_name(a), data: Self::att_bytes(None, a).unwrap_or_default() }).collect();
-                let res = crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+                let res = crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|b| crate::platform::save_from_internet(&path, &b).map_err(|e| e.to_string()));
                 self.rx.last = match res { Ok(()) => format!("download all: saved {}", path.display()), Err(e) => format!("download all failed: {e}") };
             }
         }
@@ -1078,6 +1165,7 @@ impl Shell {
             "thread_all": self.reader.thread_all,
             "attachments": self.reader.atts.iter().map(|a| json!({"name": a.name, "size": a.size, "thumb": a.thumb.is_some()})).collect::<Vec<_>>(),
             "last": self.rx.last,
+            "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
             "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
             "menu": self.menu.as_ref().map(|m| m.items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
@@ -1181,13 +1269,15 @@ impl Shell {
                     None => format!("no banner {key} with action {act}"),
                 }
             }
+            "att" if rest == "confirm" => { self.risky_answer(cx, 1); format!("ok {} asked={}", self.rx.last, self.rx.risky.is_some()) }
+            "att" if rest == "cancel" => { self.risky_close(); cx.request_redraw_all(); "ok".into() }
             "att" => {
                 let (what, n) = (args.next().unwrap_or(""), args.next().and_then(|s| s.parse::<usize>().ok()));
                 match (what, n) {
                     ("open", Some(i)) => { self.open_att(cx, i); format!("ok {}", self.rx.last) }
                     ("save", Some(i)) => { self.save_att(cx, i); "ok (the answer is in reader.last when written)".into() }
                     ("all", _) => { self.download_all(cx); format!("ok {}", self.rx.last) }
-                    _ => "usage: att open|save N | att all".into(),
+                    _ => "usage: att open|save N | att all|confirm|cancel".into(),
                 }
             }
             "thread" => match rest {

@@ -333,6 +333,7 @@ dependencies = [
  "image",
  "keyring",
  "mdshared-app",
+ "mdshared-text",
  "mdshared-ui",
  "notify-rust",
  "parley 0.11.1",

@@ -339,6 +339,8 @@ struct State {
     trunc_step: Step,
     /// The message carries `$phishing`: banner, links off (phish.rs).
     phish: bool,
+    /// Loaded with no server (the demo data source): a phishing report still asks and applies here.
+    offline: bool,
     /// "Report phishing…" asked for, confirmed, running.
     phish_step: Step,
     invite: Option<Invite>,
@@ -431,7 +433,7 @@ pub fn loaded_offline(m: &Value, id: &str, invite: Option<Value>) {
     let mdn = crate::mdn::should_offer(m, &[], "ask");
     let from = m["from"][0]["email"].as_str().map(String::from);
     ST.with(|s| {
-        *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), ..Default::default() };
+        *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), offline: true, ..Default::default() };
         if let Some(ev) = invite {
             s.borrow_mut().invite = Some(Invite { loading: false, error: None, ev, method: Method::Request, step: Step::Idle, status: "needs-action".into(), organizer_me: false,
                 mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None });
@@ -704,7 +706,7 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
             Banner::Unsubscribe if s.unsub.is_some() => &mut s.unsub_step,
             Banner::Receipt if s.mdn => &mut s.mdn_step,
             Banner::FullBody if s.trunc => &mut s.trunc_step,
-            Banner::Phishing if s.client.is_some() => &mut s.phish_step,
+            Banner::Phishing if s.client.is_some() || s.offline => &mut s.phish_step,
             Banner::Invite => match s.invite.as_mut() { Some(i) => &mut i.step, None => return false },
             _ => return false,
         };
@@ -739,7 +741,7 @@ pub fn ask_phishing() -> Result<(), String> {
     if ST.with(|s| mail::shared_account(&s.borrow().id).is_some() || s.borrow().msg["__jmap"].is_string()) {
         return Err(crate::phishflow::nothing_text(&crate::phishflow::Plan { ok: vec![], shared: 1, skipped: 0 }));
     }
-    set_step(|s| if s.client.is_some() && !s.phish { s.phish_step = Step::Confirm; });
+    set_step(|s| if (s.client.is_some() || s.offline) && !s.phish { s.phish_step = Step::Confirm; });
     Ok(())
 }
 
@@ -953,7 +955,7 @@ pub fn download_all_to(c: &Client, atts: &[Value], path: &std::path::Path) -> St
     }
     let omitted = atts.len() - entries.len();
     let res = if entries.is_empty() { Err("Nothing could be downloaded.".to_string()) } else {
-        crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|z| std::fs::write(path, z).map_err(|e| e.to_string()))
+        crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|z| crate::platform::save_from_internet(path, &z).map_err(|e| e.to_string()))
     };
     let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
     match res {

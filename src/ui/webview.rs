@@ -186,6 +186,34 @@ mod imp {
         previews: u64,
     }
 
+    /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
+    fn lock_down(view: &WebView) -> windows::core::Result<()> {
+        // SAFETY: COM calls on the UI thread that made the view; the handlers are COM objects the view keeps.
+        unsafe {
+            let core = view.controller().CoreWebView2()?;
+            // wry hooks only the top-level navigation: a frame (the message's own) must never leave its srcdoc
+            let frames = NavigationStartingEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                if !super::frame_navigation_allowed(&take_pwstr(uri)) { args.SetCancel(true)?; }
+                Ok(())
+            }));
+            let mut t = 0i64;
+            core.add_FrameNavigationStarting(&frames, &mut t)?;
+            // no downloads from a message, and no default context menu (Save image as, Print, Save page as)
+            let c4 = core.cast::<ICoreWebView2_4>()?;
+            let dl = DownloadStartingEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args { args.SetCancel(true)?; args.SetHandled(true)?; }
+                Ok(())
+            }));
+            let mut t = 0i64;
+            c4.add_DownloadStarting(&dl, &mut t)?;
+            core.Settings()?.SetAreDefaultContextMenusEnabled(false)?;
+        }
+        Ok(())
+    }
+
     fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
         // SAFETY: a read of the calling thread's keyboard state.
         (unsafe { GetKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
@@ -244,33 +272,11 @@ mod imp {
                 Ok(())
             }));
             let mut token = 0i64;
+            // the view is only used locked down: any step that fails refuses it (the text shows)
+            let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
             // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
-            let _ = unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) };
-            // SAFETY: COM calls on the UI thread that made the view; the handlers are COM objects the view keeps.
-            unsafe {
-                if let Ok(core) = view.controller().CoreWebView2() {
-                    // wry hooks only the top-level navigation: a frame (the message's own) must never leave its srcdoc
-                    let frames = NavigationStartingEventHandler::create(Box::new(|_, args| {
-                        let Some(args) = args else { return Ok(()) };
-                        let mut uri = PWSTR::null();
-                        args.Uri(&mut uri)?;
-                        if !super::frame_navigation_allowed(&take_pwstr(uri)) { args.SetCancel(true)?; }
-                        Ok(())
-                    }));
-                    let mut t = 0i64;
-                    let _ = core.add_FrameNavigationStarting(&frames, &mut t);
-                    // no downloads from a message, and no default context menu (Save image as, Print, Save page as)
-                    if let Ok(c4) = core.cast::<ICoreWebView2_4>() {
-                        let dl = DownloadStartingEventHandler::create(Box::new(|_, args| {
-                            if let Some(args) = args { args.SetCancel(true)?; args.SetHandled(true)?; }
-                            Ok(())
-                        }));
-                        let mut t = 0i64;
-                        let _ = c4.add_DownloadStarting(&dl, &mut t);
-                    }
-                    if let Ok(st) = core.Settings() { let _ = st.SetAreDefaultContextMenusEnabled(false); }
-                }
-            }
+            unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
+            lock_down(&view).map_err(refused)?;
             let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view) });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();

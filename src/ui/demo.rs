@@ -308,7 +308,8 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
 // ---------------- the reader's demo messages (U5) ----------------
 
 /// The newest messages of every Inbox are made for the reader's checks: a newsletter with remote
-/// pictures and a list header, a phishing-like message (reported: links off) with a spam verdict,
+/// pictures and a list header, a phishing-like message (reported: links off) with a spam verdict
+/// and a risky attachment,
 /// a calendar invitation, and a conversation of three whose newest has a picture, a PDF and a
 /// read-receipt request.
 pub const SPECIALS: usize = 6;
@@ -333,8 +334,9 @@ fn special(v: &mut Value, k: usize, me: (&str, &str)) {
             v["preview"] = json!("We noticed unusual sign-in activity. Confirm your details within 24 hours or your account will be suspended.");
             v["keywords"][crate::phish::KEYWORD] = json!(true);
             v["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.4 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"}]);
-            v["hasAttachment"] = json!(false);
-            v["attachments"] = json!([]);
+            // a name that runs a program behind a harmless-looking one (the "Open anyway?" check)
+            v["hasAttachment"] = json!(true);
+            v["attachments"] = json!([{"name": "invoice.pdf.hta", "type": "application/octet-stream", "size": 4_100, "disposition": "attachment", "blobId": "demo-hta-1"}]);
         }
         2 => {
             v["from"] = json!([{"name": "Delia Marsh", "email": "delia@example.org"}]);

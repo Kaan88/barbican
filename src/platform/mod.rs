@@ -170,6 +170,7 @@ pub fn spell_engine_name() -> &'static str {
 const RISKY_EXTENSIONS: &[&str] = &[
     "exe", "com", "scr", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "msi", "msp", "cpl", "jar", "reg",
     "docm", "xlsm", "pptm", "pif", "msc", "gadget", "scf", "inf", "ps1xml", "psm1", "wsc", "ws", "dll", "sys", "appx", "msix", "application", "dotm", "xlam", "ppam", "sldm",
+    "iso", "img", "vhd", "vhdx", "one", "xll", "appref-ms", "settingcontent-ms", "chm", "cab", "py", "pyw",
 ];
 
 /// Whether opening an attachment called `name` could run a program: the denylist (the last
@@ -216,6 +217,15 @@ pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     std::fs::write(PathBuf::from(stream), b"[ZoneTransfer]
 ZoneId=3
 ")
+}
+
+/// Writes a file the user saved from mail and marks it as downloaded ([`mark_from_internet`]).
+/// A disk without alternate streams keeps the file unmarked: the user chose to save it there.
+/// A zip carries the mark to what Explorer extracts from it.
+pub fn save_from_internet(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    let _ = mark_from_internet(path);
+    Ok(())
 }
 
 /// Open a web address or a folder with the system's default handler.
@@ -510,13 +520,29 @@ mod tests {
 
     #[test]
     fn risky_attachments() {
-        for n in ["a.exe", "A.SCR", "x.pdf.exe", "setup.msi", "m.docm", "run.ps1", "x.js", "link.lnk", "web.url", "a.exe.", "a.exe ", "r.reg", "t.jar", "q.HTA", "weird name.vbs"] {
+        for n in ["a.exe", "A.SCR", "x.pdf.exe", "setup.msi", "m.docm", "run.ps1", "x.js", "link.lnk", "web.url", "a.exe.", "a.exe ", "r.reg", "t.jar", "q.HTA", "weird name.vbs",
+            "a.iso", "a.img", "a.vhd", "a.vhdx", "a.one", "a.xll", "a.appref-ms", "a.settingcontent-ms", "a.chm", "a.cab", "a.py", "a.PYW", "invoice.pdf.hta"] {
             assert!(risky_attachment(n), "{n}");
         }
         for n in ["notes.txt", "photo.jpg", "a.pdf", "noextension", "exe", "report.docx", ".hidden"] {
             assert!(!risky_attachment(n) || cfg!(windows), "{n}");
         }
         assert!(!risky_attachment("noextension") && !risky_attachment("exe"));
+    }
+
+    #[test]
+    fn saved_files_carry_the_mark_of_the_web() {
+        let d = fresh_open_dir().unwrap();
+        let f = d.join("saved.zip");
+        std::fs::write(&f, b"older").unwrap();
+        save_from_internet(&f, b"newer").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"newer");
+        if cfg!(windows) {
+            let mut z = f.as_os_str().to_os_string();
+            z.push(":Zone.Identifier");
+            assert!(std::fs::read_to_string(z).unwrap().contains("ZoneId=3"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
