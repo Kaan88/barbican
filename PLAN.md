@@ -142,3 +142,46 @@ Paused 2026-11-26 by the owner, who also stopped DeepSeek delegation. M6 and U1 
   lifetime error, fixed before this run):
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
+
+### AI assistant M6 fix — Stop/timeout writes and sign-out (v11-m6-fix)
+
+- Both review findings were reproduced by tests on the unfixed code before the fix (an approved
+  delete waiting in the transport reached the server after Stop but was reported "Stopped by the
+  user."; four 100 ms timeouts left three workers in the transport at once; a login signed out
+  mid-call still sent `Email/set`).
+- Every tool request now goes through `Target::send` (`src/assistant/tools/mail.rs`): the login's
+  own queue (one assistant request at a time per login; the wait ends with Stop/deadline), the live
+  registry (`Mail::is_live`, `Arc::ptr_eq`, so a new sign-in under the same id is not the old
+  login), then `Ctx::begin(write)`. `begin` and the runner's give-up share one lock: after Stop or
+  the deadline no request starts, and a `/set` (or `create_tag`) already handed to the transport is
+  reported as `OUTCOME_UNKNOWN` on Stop, or 5.2's timeout text on timeout. A change that timed out
+  before sending anything gets `not_sent_text` ("so nothing was changed") instead of 5.2's "it has
+  usually been done" (a deliberate deviation, as that text would be false). A call that finished
+  after sending a change keeps its real result even if Stop raced it.
+- Tool workers are bounded process-wide (`MAX_WORKERS` = 8); a call waits for a slot, and Stop or
+  its deadline ends that wait. A stuck worker keeps its slot until its transport call returns.
+- `Mail::logins` is now `Vec<Arc<Login>>`, read again before each request. `MailStore::sign_out` /
+  `set_logins` change it; `Ctx::invalidate` makes the whole context (and its running workers)
+  refuse further requests with `LOGGED_OUT`. `Login { .. }` literals became `Login::with_id`.
+- Still open: `src/jmap.rs` (not this worker's file) cannot cancel a request already inside
+  `Client::call` — its `maxConcurrentRequests` gate wait, OAuth renewal, the 429/503 retry sleep and
+  the HTTP send. Those are what "outcome unknown" covers. Making them cancellable needs a
+  cancel-aware `Client::call` in `jmap.rs`. M12 must call `MailStore::sign_out`/`set_logins` and
+  `Ctx::invalidate` on logout/account changes. Not verified against a live server.
+- Review follow-up: a call cut short after a change landed (the next chunk's `begin` refused
+  after Stop, the deadline or a sign-out) answers `OUTCOME_UNKNOWN` (or 5.2's timeout text on
+  the deadline), never "Failed: Stopped by the user."; `Wait::Done` carries the `wrote` flag, a
+  write's answer gets no trailing checkpoint in `Target::send`, and a worker that dies after a
+  change answers `OUTCOME_UNKNOWN`. `OUTCOME_UNKNOWN` now fits both a server request and
+  `create_tag`'s settings write. `MailStore::set_logins` keeps the existing `Arc` of a login whose
+  id, base and username are unchanged, so adding an account does not stop a call on another
+  login. (A re-sign-in with the same base and user is therefore kept as the old login; sign out
+  first if the client must be replaced.)
+- For M12: call `Ctx::invalidate` (and `sign_out`) before tearing a client down; `is_live` and
+  the dispatch in `send` are not atomic, so a request already past `is_live` can still go out on
+  it. A login stuck in a transport call holds its queue, so tools that walk every login
+  (`list_folders`, `search_mail` without an account) time out on it until it returns; that is
+  not a regression (they waited on the same blocking client before).
+- Full offline `cargo test` in `target-m6fix`:
+  - `test result: ok. 1281 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.83s`
+  - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.31s`
