@@ -10,7 +10,7 @@ use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::metrics::{dark_from, Colours, Metrics};
 use super::timers::{refresh_for, Change, Timer, Timers};
-use super::{demo, icons, post, shot, Msg};
+use super::{background, demo, icons, post, shot, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::{self, WinButton};
@@ -89,6 +89,8 @@ pub struct Shell {
     theme: String,
     system_dark: Option<bool>,
     demo: bool,
+    /// Automation mode: the window never takes focus or comes to the front (`background`).
+    background: bool,
     session: Session,
     accounts: Vec<Account>,
     active: usize,
@@ -133,6 +135,7 @@ impl Shell {
             theme,
             system_dark,
             demo,
+            background: background::wanted(),
             session: Session::Restoring,
             accounts: Vec::new(),
             active: 0,
@@ -336,7 +339,8 @@ impl Shell {
         let monitors = window_state::monitors(cx.window());
         if let Some(pl) = window_state::restore(&state, &monitors) {
             mdshared_ui::place::set(cx.window(), pl.rect);
-            if pl.maximized { cx.window().set_maximized(true); }
+            // maximizing shows the window activated (`ShowWindow`): not for a background window
+            if pl.maximized && !self.background { cx.window().set_maximized(true); }
         }
     }
 
@@ -411,6 +415,10 @@ impl Shell {
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
         match t {
             Target::Caption(WinButton::Close) => { self.save_layout(cx); cx.exit(); }
+            // both go through `ShowWindow`, which activates: a background window keeps its size
+            Target::Caption(WinButton::Max | WinButton::Min) if self.background => {
+                self.status = "maximize/minimize skipped (background window)".into();
+            }
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
@@ -600,6 +608,7 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.background { background::keep(cx.window(), false); }
         for c in self.timers.take_changes() {
             match c {
                 Change::Set(t, at) => cx.timer_at(t.name(), at),
@@ -695,6 +704,8 @@ impl Shell {
         let (total, loaded) = mail::list_counts();
         json!({
             "demo": self.demo,
+            "background": self.background,
+            "focused": cx.focused(),
             "session": match &self.session {
                 Session::Demo { .. } => "demo", Session::Restoring => "restoring", Session::Live { .. } => "live", Session::SignIn(_) => "sign-in",
             },
@@ -1073,6 +1084,8 @@ impl App for Shell {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
+        // before the host shows the window (after `start`): shown, it must not be activated
+        if self.background { background::keep(cx.window(), true); }
         cx.set_backdrop(Backdrop::Mica, &self.col.pal);
         crate::set_dark(self.dark());
         self.blink = platform::caret_blink_time();
@@ -1122,6 +1135,8 @@ impl App for Shell {
                 if self.focus.is_focused(Fid::Search) && t != Some(Target::Search) { self.focus.blur(); }
                 self.focus.pointer_used();
                 match t {
+                    // maximizes (`ShowWindow`, activating): not in a background window
+                    Some(Target::Title) if clicks == 2 && self.background => {}
                     Some(Target::Title) if clicks == 2 => cx.title_double_click(),
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::SideGrip) if clicks == 2 => { self.side.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }

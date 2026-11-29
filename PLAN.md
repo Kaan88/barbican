@@ -384,5 +384,15 @@ U4b needs: list rows from `mail::list_rows`/`Mail` in the list pane (the `open` 
 `mail::list_counts` are there), paging via `demo::page` / `fetch_list`, `Timer::Search` wired to
 the search field's `Edited`, the reader (WebView is U5), the sign-in screen.
 
+Background windows (owner rule): in automation mode the window never takes focus or comes to the
+front. `ui/background.rs` marks it `WS_EX_NOACTIVATE` and sends it to the bottom of the z-order in
+`start` (before the host shows it) and puts the mark back after every event (winit rewrites the
+extended style). It also skips maximize/minimize, title double-click and a saved maximized
+state, since `ShowWindow` activates. Screenshots come from the drawn frame, so they still work.
+Checked: the foreground window was the same before, during (polled for 4 s) and after launch and
+commands, `WS_EX_NOACTIVATE` set (`u4a-tools/fgcheck.ps1`). Not run: a control with the old exe,
+because it would have taken the owner's focus.
 Toolkit asks: `overlay::Bubble` placed to the side of an anchor (the strip's tips are placed by
-hand); a smaller `Badge::Count` size for the strip/rail corner badges (drawn by hand at 10 px).
+hand); a smaller `Badge::Count` size for the strip/rail corner badges (drawn by hand at 10 px);
+an `active(false)` / background option on `host::Config` (winit's `with_active(false)`: shown with
+`SW_SHOWNOACTIVATE`), so the app need not set the window's style behind winit's back.

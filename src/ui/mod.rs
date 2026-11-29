@@ -11,7 +11,9 @@
 //! * `folder_tree`: the folder rows on `outline::Outline`;
 //! * `timers`: the named debounces and ticks; `post`: the worker -> UI path;
 //! * `demo`: generated accounts, folders and mail (`BARBICAN_DEMO=1`, automation only);
-//! * `shot`: the screenshot writer; `icons`: the line icons.
+//! * `shot`: the screenshot writer; `icons`: the line icons;
+//! * `background`: automation windows never take focus or come to the front.
+pub mod background;
 pub mod demo;
 pub mod folder_tree;
 pub mod icons;
