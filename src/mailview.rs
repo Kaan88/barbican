@@ -147,6 +147,9 @@ pub(crate) fn nav_decision(url: &str, locked: bool) -> Nav {
 
 fn file_sandbox() -> &'static str { sandbox(false) }
 
+/// A message frame's sandbox (the reader's WebView, src/ui/webview.rs).
+pub(crate) fn mail_sandbox(script: bool) -> &'static str { sandbox(script) }
+
 /// A key the email view caught and posts (`flags|key`), to replay in the native window so the
 /// app's shortcuts work with the view focused: the modifiers (c, s, a) and the key. Anything
 /// else the page sends is dropped (None).

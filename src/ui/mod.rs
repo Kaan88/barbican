@@ -14,7 +14,10 @@
 //! * `timers`: the named debounces and ticks; `post`: the worker -> UI path;
 //! * `demo`: generated accounts, folders and mail (`BARBICAN_DEMO=1`, automation only);
 //! * `shot`: the screenshot writer; `icons`: the line icons;
-//! * `background`: automation windows never take focus or come to the front.
+//! * `background`: automation windows never take focus or come to the front;
+//! * `webview`: the reader's HTML view, a WebView2 child (U5); `actions`: what the reader's
+//!   buttons, menus and keys do to the list, the counts and the server (U5).
+pub mod actions;
 pub mod background;
 pub mod demo;
 pub mod folder_tree;
@@ -27,6 +30,7 @@ pub mod reader_pane;
 pub mod shot;
 pub mod signin;
 pub mod timers;
+pub mod webview;
 pub mod window;
 
 use std::collections::HashSet;
@@ -56,7 +60,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .min_size(MIN_SIZE.0, MIN_SIZE.1)
         .app_id("barbican")
         .icon_png(include_bytes!("../../packaging/icons/barbican-64.png"))
-        .dark(shell.dark());
+        .dark(shell.dark())
+        // the reader's HTML view is a WebView2 child (U5, `webview`)
+        .native_children(true);
     let res = mdshared_ui::host::run(config, shell);
     post::close();
     res.map_err(std::io::Error::other)

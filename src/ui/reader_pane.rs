@@ -1,8 +1,13 @@
-//! The reader pane, read-only (U4b; the HTML view, the actions and the banners come in U5): the
-//! open message's header (subject, sender, To, Cc, date), its body as plain text in the
-//! toolkit's `seltext` inside a `scrollarea`, and its attachments listed (name, size, a glyph
-//! for the kind; not openable yet). An HTML message shows its text part, or the text stripped
-//! from its HTML, under a note that the HTML view comes in U5.
+//! The reader pane (U4b, U5): the open message's header (subject, sender, To, Cc, date), the
+//! older messages of its conversation collapsed above it, its banners (toolkit `infobar`), its
+//! body and its attachment cards. A plain-text body is the toolkit's `seltext` inside a
+//! `scrollarea`; an HTML body is the WebView2 child's (`webview`): the pane lays out its slot
+//! (`Reader::web_slot`) and draws a still of the page there when the page is parked (under a
+//! popup, in a screenshot). Where there is no HTML view the text of the HTML shows, with a note.
+//!
+//! The toolbar's buttons and the pane's other parts (banner buttons, attachment cards, the
+//! collapsed conversation rows, Reply all's menu half) are hit-tested here; what they do is the
+//! window's (`window/reading.rs`).
 //!
 //! Two safety rules of the old reader are kept here (PLAN.md, "What U2/U3 must rebuild"):
 //! * the open-sequence guard (OLD msgload.rs OPEN_SEQ): every open takes the next number, and a
@@ -14,7 +19,10 @@
 use super::icons;
 use super::list::draw_tile;
 use super::metrics::{Colours, Metrics};
+use crate::ui_types::Raster;
+use mdshared_ui::controls::{button, menu_button};
 use mdshared_ui::gfx::{Face, Line, Painter, Rect, Rgb};
+use mdshared_ui::infobar::{self, InfoBar, Severity};
 use mdshared_ui::scrollarea::ScrollArea;
 use mdshared_ui::seltext::{self, SelectableText};
 use serde_json::Value;
@@ -163,14 +171,23 @@ pub struct AttRow {
     pub size: String,
     pub bytes: u64,
     pub kind: AttKind,
+    /// Its place in the message's `attachments` (the Value the actions take).
+    pub index: usize,
+    pub blob: String,
+    pub mime: String,
+    /// The picture's thumbnail, once fetched.
+    pub thumb: Option<Raster>,
 }
 
 /// The attachments the reader lists (inline pictures left out when `hide_inline`).
 pub fn atts_of(m: &Value, hide_inline: bool) -> Vec<AttRow> {
-    m["attachments"].as_array().map(|a| a.iter().filter(|x| !(hide_inline && crate::mail::is_inline_image(x))).map(|x| {
+    m["attachments"].as_array().map(|a| a.iter().enumerate().filter(|(_, x)| !(hide_inline && crate::mail::is_inline_image(x))).map(|(index, x)| {
         let name = x["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("attachment").to_string();
         let bytes = x["size"].as_u64().unwrap_or(0);
-        AttRow { kind: AttKind::of(&name, x["type"].as_str().unwrap_or("")), size: crate::human_size(bytes), bytes, name }
+        let mime = x["type"].as_str().unwrap_or("").to_string();
+        let blob = x["blobId"].as_str().unwrap_or("").to_string();
+        let thumb = (!blob.is_empty()).then(|| crate::attachments::cached_thumb(&blob)).flatten();
+        AttRow { kind: AttKind::of(&name, &mime), size: crate::human_size(bytes), bytes, name, index, blob, mime, thumb }
     }).collect()).unwrap_or_default()
 }
 
@@ -188,6 +205,47 @@ pub fn body_of(m: &Value) -> (String, bool) {
     let html = if html.is_empty() { parts("textBody", Some("text/html")) } else { html };
     if !html.is_empty() { return (crate::html_to_text(&html.join("\n")), true); }
     (m["preview"].as_str().unwrap_or("").to_string(), false)
+}
+
+/// A banner over the message, as the pane draws it (`actions::bar_of`): `key` names it for the
+/// window (a `reader` banner id, or `images` / `spam` / `external`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BannerView {
+    pub key: String,
+    pub severity: Severity,
+    pub title: String,
+    pub message: String,
+    /// (id, label, enabled).
+    pub actions: Vec<(String, String, bool)>,
+    pub closable: bool,
+}
+
+/// An older message of the open conversation, collapsed (the mockup's rows).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadRow {
+    pub id: String,
+    pub sender: String,
+    pub initials: String,
+    pub date: String,
+    pub preview: String,
+    pub unread: bool,
+}
+
+/// What a point of the pane is, besides a toolbar button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    /// Banner `n`'s action `i`.
+    Banner(u8, u8),
+    BannerClose(u8),
+    /// The attachment card `n` (opens it) and its save button.
+    Att(u16),
+    AttSave(u16),
+    DownloadAll,
+    /// A collapsed message of the conversation (opens it), and "N more messages".
+    Thread(u16),
+    ThreadMore,
+    /// Reply all's menu half.
+    ReplyMenu,
 }
 
 /// What the pane shows.
@@ -225,8 +283,8 @@ impl Tool {
         }
     }
 
-    /// Whether it works in this read-only reader.
-    pub fn works(self) -> bool { matches!(self, Tool::Back | Tool::Newer | Tool::Older) }
+    /// Whether it does something (all do since U5; print is cut).
+    pub fn works(self) -> bool { true }
 
     /// The label drawn beside the icon (the mockups label Reply and Move).
     fn shown_label(self) -> Option<&'static str> {
@@ -247,6 +305,10 @@ impl ToolbarAt {
 #[derive(Clone, Debug, Default)]
 struct Geo {
     tools: Vec<(Tool, Rect)>,
+    /// The other parts, on screen.
+    parts: Vec<(Part, Rect)>,
+    /// The HTML view's slot, on screen (clipped to the view).
+    web: Option<Rect>,
     /// The scrolled view, on screen.
     view: Rect,
     /// The body's paragraph, in content px.
@@ -273,7 +335,19 @@ pub struct Reader {
     pub layout_ms: Option<f64>,
     pub draw_ms: Option<f64>,
     pub hover: Option<Tool>,
+    pub hover_part: Option<Part>,
     pub selecting: bool,
+    /// The body shows in the HTML view (else as text).
+    pub html: bool,
+    pub banners: Vec<BannerView>,
+    /// The conversation's other messages, oldest first, and whether all are shown.
+    pub thread: Vec<ThreadRow>,
+    pub thread_all: bool,
+    /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
+    pub still: Option<(u32, u32, Vec<u8>)>,
+    pub show_still: bool,
+    /// The page is not on screen yet (loading): the slot says so.
+    pub web_waiting: bool,
 }
 
 impl Default for Reader {
@@ -296,7 +370,15 @@ impl Reader {
             layout_ms: None,
             draw_ms: None,
             hover: None,
+            hover_part: None,
             selecting: false,
+            html: false,
+            banners: Vec::new(),
+            thread: Vec::new(),
+            thread_all: false,
+            still: None,
+            show_still: false,
+            web_waiting: false,
         }
     }
 
@@ -311,6 +393,19 @@ impl Reader {
         self.body.set_text("");
         self.geo.lines_for = None;
         self.scroll.set_offset((0.0, 0.0));
+        self.reset_extras();
+    }
+
+    fn reset_extras(&mut self) {
+        self.html = false;
+        self.banners.clear();
+        self.thread.clear();
+        self.thread_all = false;
+        self.still = None;
+        self.show_still = false;
+        self.web_waiting = false;
+        self.geo.web = None;
+        self.geo.parts.clear();
     }
 
     /// Message `id` is opening; `listed` is the list's copy (the header shows at once). Answers
@@ -325,6 +420,7 @@ impl Reader {
         self.geo.lines_for = None;
         self.shown = Shown::Loading;
         self.scroll.set_offset((0.0, 0.0));
+        self.reset_extras();
         seq
     }
 
@@ -358,12 +454,32 @@ impl Reader {
 
     /// The toolbar button at a point.
     pub fn tool_at(&self, x: f32, y: f32) -> Option<Tool> {
-        self.geo.tools.iter().find(|(_, r)| r.contains(x, y)).map(|(t, _)| *t)
+        self.geo.tools.iter().find(|(t, r)| r.contains(x, y) && !(*t == Tool::ReplyAll && reply_halves(*r).1.contains(x, y))).map(|(t, _)| *t)
+    }
+
+    /// Whether a point is on Reply all's menu half.
+    pub fn on_reply_menu(&self, x: f32, y: f32) -> bool {
+        self.tool_rect(Tool::ReplyAll).is_some_and(|r| reply_halves(r).1.contains(x, y))
     }
 
     pub fn tool_rect(&self, t: Tool) -> Option<Rect> { self.geo.tools.iter().find(|(x, _)| *x == t).map(|(_, r)| *r) }
 
     pub fn view(&self) -> Rect { self.geo.view }
+
+    /// The pane's other part at a point (banner buttons, cards, conversation rows).
+    pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
+        if !self.geo.view.contains(x, y) && !self.geo.tools.iter().any(|(_, r)| r.contains(x, y)) { return None; }
+        self.geo.parts.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+    }
+
+    pub fn part_rect(&self, p: Part) -> Option<Rect> { self.geo.parts.iter().find(|(x, _)| *x == p).map(|(_, r)| *r) }
+
+    /// Where the HTML view goes this frame (on screen, clipped to the view); None when the body
+    /// is not shown in it.
+    pub fn web_slot(&self) -> Option<Rect> { self.geo.web }
+
+    /// Whether a point is on the HTML view's slot.
+    pub fn in_web(&self, x: f32, y: f32) -> bool { self.geo.web.is_some_and(|r| r.contains(x, y)) }
 
     /// A point on screen in the body's own px, when it is over the scrolled view.
     fn in_body(&self, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -373,7 +489,7 @@ impl Reader {
 
     /// A press in the view: starts a selection in the body. True when it was the body's.
     pub fn press(&mut self, x: f32, y: f32, mods: mdshared_ui::keys::Mods, clicks: u32) -> bool {
-        if self.shown != Shown::Ready || self.geo.lines.is_empty() { return false; }
+        if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() { return false; }
         let Some((bx, by)) = self.in_body(x, y) else { return false };
         self.body.press(&self.geo.lines, bx, by, mods, clicks.min(3) as u8);
         self.selecting = true;
@@ -435,6 +551,8 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool) -> Vec<(Tool, Re
     let mut x = bar.x + 12.0;
     let width = |p: &mut Painter, t: Tool| match t.shown_label() {
         Some(l) => 34.0 + p.measure(Face::Ui, m.text, l),
+        // a split button: the action and its menu half
+        None if t == Tool::ReplyAll => btn + menu_button::CHEVRON_W * 0.6,
         None => btn,
     };
     let tools: Vec<Tool> = back.then_some(Tool::Back).into_iter().chain(TOOLS.iter().copied().take(10)).collect();
@@ -455,10 +573,24 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool) -> Vec<(Tool, Re
     out
 }
 
-fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>) {
+/// Reply all's two halves (the action, the menu of reply kinds).
+fn reply_halves(r: Rect) -> (Rect, Rect) {
+    let cw = menu_button::CHEVRON_W * 0.6;
+    (Rect::new(r.x, r.y, r.w - cw, r.h), Rect::new(r.right() - cw, r.y, cw, r.h))
+}
+
+fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool) {
     let pal = cols.pal;
     for (t, r) in tools {
         let ink = if t.works() { pal.text } else { pal.faint };
+        if *t == Tool::ReplyAll {
+            let (main, chev) = reply_halves(*r);
+            if hover == Some(*t) { p.rbox(main, m.radius, pal.hover); }
+            if menu_hover { p.rbox(chev, m.radius, pal.hover); }
+            p.icon(t.icon(), m.icon, main.cx(), main.cy(), ink);
+            p.icon(icons::DOWN, 10.0, chev.cx(), chev.cy(), pal.muted);
+            continue;
+        }
         if t.works() && hover == Some(*t) { p.rbox(*r, m.radius, pal.hover); }
         match t.shown_label() {
             Some(l) => {
@@ -502,7 +634,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         Shown::Many(n) => {
             rd.geo = Geo::default();
             let t = format!("{n} messages selected");
-            centre(p, &[(&t, Face::Semibold, pal.text), ("Actions on a selection come with U5.", Face::Ui, pal.muted)]);
+            centre(p, &[(&t, Face::Semibold, pal.text), ("Archive, delete, move or tag them with the keys or the list's context menu.", Face::Ui, pal.muted)]);
             p.restore(clip);
             return;
         }
@@ -514,61 +646,131 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if top {
         let bar = Rect::new(area.x, area.y, area.w, m.toolbar_h);
         rd.geo.tools = toolbar(p, m, bar, look.back);
-        draw_tools(p, cols, m, &rd.geo.tools, rd.hover);
+        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu));
         p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
         view = Rect::new(area.x, bar.bottom(), area.w, (area.h - m.toolbar_h).max(0.0));
     }
     rd.geo.view = view;
-    // the content, in its own px: subject, (toolbar), sender, note, body, attachments
+    rd.geo.parts.clear();
+    rd.geo.web = None;
+    // the content, in its own px: subject, (toolbar), the conversation's older messages, the
+    // sender, the banners, (a note), the body, the attachments
     let w = view.w;
     let pad = 24.0;
+    let web = rd.html && rd.shown == Shown::Ready;
     let mut y = 16.0;
     let subject_y = y;
     y += 34.0;
     let bar_y = y;
     if !top { y += m.toolbar_h + 4.0; }
+    // the conversation, collapsed: all of it when short or opened, else the first, "N more" and
+    // the last two
+    let row_h = 48.0;
+    let n_thread = rd.thread.len();
+    let entries: Vec<Option<usize>> = if n_thread <= 3 || rd.thread_all { (0..n_thread).map(Some).collect() }
+        else { vec![Some(0), None, Some(n_thread - 2), Some(n_thread - 1)] };
+    let thread_y = y;
+    for e in &entries { y += if e.is_some() { row_h } else { 30.0 }; }
+    if !entries.is_empty() { y += 8.0; }
     let from_y = y;
     let head = rd.head.clone().unwrap_or_default();
     let mut lines_h: f32 = 20.0 + 18.0;
     if !head.cc.is_empty() { lines_h += 18.0; }
     y += lines_h.max(m.reader_avatar) + 16.0;
+    // the banners (toolkit infobar)
+    let bw = (w - 2.0 * pad).max(80.0);
+    // a bar draws two buttons: one with more (the invitation's Accept, Maybe, Decline) gets a
+    // row of its own buttons inside it (a toolkit ask)
+    let row_of = |b: &BannerView| b.actions.len() > 2;
+    let bars: Vec<InfoBar> = rd.banners.iter().map(|b| {
+        let mut bar = InfoBar::new(b.severity, b.title.clone(), b.message.clone()).closable(b.closable);
+        if !row_of(b) { for (i, (_, label, _)) in b.actions.iter().enumerate() { bar = bar.action(i as u32, label.clone()); } }
+        bar
+    }).collect();
+    let mut bar_rects = Vec::new();
+    for (bar, b) in bars.iter().zip(&rd.banners) {
+        let h = bar.height(p, bw) + if row_of(b) { 44.0 } else { 0.0 };
+        bar_rects.push(Rect::new(pad, y, bw, h));
+        y += h + 8.0;
+    }
+    if !bars.is_empty() { y += 4.0; }
     let note_y = y;
-    if rd.from_html && rd.shown == Shown::Ready { y += 40.0; }
+    let note = rd.from_html && !rd.html && rd.shown == Shown::Ready;
+    if note { y += 40.0; }
     let body_x = m.body_x.min((w / 4.0).max(pad));
     let body_w = (w - body_x - pad).max(40.0);
+    let ax = if web { pad } else { body_x };
+    let cols_n = (((w - ax - pad) + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
+    let att_h = if rd.atts.is_empty() { 0.0 } else { 30.0 + rd.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0) };
     let body_y = y;
     let face = Face::Ui;
-    let body_h = match rd.shown {
-        Shown::Ready if !rd.body.text().is_empty() => {
-            rd.fresh = false;
-            p.paragraph_height(face, m.text_body, body_w, rd.body.text())
+    let body_h = if web {
+        // the page scrolls itself: it takes the room the view has left
+        (view.h - body_y - att_h - 40.0).max(240.0)
+    } else {
+        match rd.shown {
+            Shown::Ready if !rd.body.text().is_empty() => {
+                rd.fresh = false;
+                p.paragraph_height(face, m.text_body, body_w, rd.body.text())
+            }
+            _ => 22.0,
         }
-        _ => 22.0,
     };
     y += body_h + 20.0;
     let att_y = y;
-    let cols_n = (((w - body_x - pad) + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
-    if !rd.atts.is_empty() {
-        let rows = rd.atts.len().div_ceil(cols_n);
-        y += 30.0 + rows as f32 * (m.att_h + 10.0);
-    }
+    y += att_h;
     let content_h = y + 16.0;
     rd.scroll.set_view((f64::from(view.w), f64::from(view.h)));
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
-    rd.geo.body = Rect::new(body_x, body_y, body_w, body_h);
+    rd.geo.body = if web { Rect::new(pad / 2.0, body_y, w - pad, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
+    let (ox, oy) = rd.scroll.offset();
+    let (ox, oy) = (ox as f32, oy as f32);
+    let to_screen = move |r: Rect| Rect::new(r.x + view.x - ox, r.y + view.y - oy, r.w, r.h);
 
     let s = rd.scroll.scrolled(p, view);
-    // subject (one line, elided) and the flag
+    // subject (one line, elided), the conversation's size and the flag
     let star_w = if head.flagged { 28.0 } else { 0.0 };
-    p.text(Face::Semibold, m.text_subject, pad, subject_y + 14.0, &head.subject, pal.text, w - 2.0 * pad - star_w);
+    let count = if n_thread > 0 { format!("{} messages", n_thread + 1) } else { String::new() };
+    let count_w = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 16.0 };
+    p.text(Face::Semibold, m.text_subject, pad, subject_y + 14.0, &head.subject, pal.text, w - 2.0 * pad - star_w - count_w);
+    if !count.is_empty() { p.text_right(Face::Ui, m.text_small, w - pad - star_w, subject_y + 14.0, &count, pal.muted); }
     if head.flagged { p.icon(icons::STAR, 16.0, w - pad - 10.0, subject_y + 14.0, [0xc2, 0x8a, 0x00]); }
     if !top {
-        let (ox, oy) = rd.scroll.offset();
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
         let tools = toolbar(p, m, bar, look.back);
-        draw_tools(p, cols, m, &tools, rd.hover);
+        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu));
         // on screen for the hits
-        rd.geo.tools = tools.into_iter().map(|(t, r)| (t, Rect::new(r.x + view.x - ox as f32, r.y + view.y - oy as f32, r.w, r.h))).collect();
+        rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
+    }
+    // the conversation's older messages
+    let mut ty = thread_y;
+    for e in &entries {
+        match e {
+            Some(i) => {
+                let t = &rd.thread[*i];
+                let r = Rect::new(pad, ty, w - 2.0 * pad, row_h - 6.0);
+                let hot = rd.hover_part == Some(Part::Thread(*i as u16));
+                p.frame(r, m.radius + 2.0, if hot { pal.hover } else { pal.pane }, pal.line);
+                let av = Rect::new(r.x + 10.0, r.cy() - 14.0, 28.0, 28.0);
+                draw_tile(p, cols, av, &t.sender, &t.initials);
+                let dw = p.measure(Face::Ui, m.text_small, &t.date);
+                let nf = if t.unread { Face::Semibold } else { Face::Ui };
+                let nw = p.text(nf, m.text, av.right() + 10.0, r.cy(), &t.sender, pal.text, 180.0);
+                let px = av.right() + 22.0 + nw;
+                p.text(Face::Ui, m.text_small, px, r.cy(), &t.preview, pal.muted, (r.right() - dw - 24.0 - px).max(0.0));
+                p.text_right(Face::Ui, m.text_small, r.right() - 10.0, r.cy(), &t.date, pal.muted);
+                rd.geo.parts.push((Part::Thread(*i as u16), to_screen(r)));
+                ty += row_h;
+            }
+            None => {
+                let r = Rect::new(pad, ty, w - 2.0 * pad, 24.0);
+                let hot = rd.hover_part == Some(Part::ThreadMore);
+                if hot { p.rbox(r, m.radius, pal.hover); }
+                p.text_center(Face::Semibold, m.text_small, r, &format!("{} more messages", n_thread - 3), pal.accent);
+                rd.geo.parts.push((Part::ThreadMore, to_screen(r)));
+                ty += 30.0;
+            }
+        }
     }
     // the sender's row
     let av = Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar);
@@ -583,16 +785,51 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     p.text_right(Face::Ui, m.text_small, w - pad, from_y + 10.0, &head.date, pal.muted);
     if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
     if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
-    // the note over a message shown from its HTML
-    if rd.from_html && rd.shown == Shown::Ready {
+    // the banners: the bar's two buttons, and a third beside them (the invitation's Decline)
+    for (i, (bar, r)) in bars.iter().zip(&bar_rects).enumerate() {
+        let hover = match rd.hover_part {
+            Some(Part::Banner(b, a)) if b as usize == i => Some(infobar::Hit::Action(u32::from(a))),
+            Some(Part::BannerClose(b)) if b as usize == i => Some(infobar::Hit::Close),
+            _ => None,
+        };
+        infobar::draw_infobar_with(p, &pal, *r, bar, infobar::Look { hover, high_contrast: look.high_contrast, ..Default::default() });
+        let parts = bar.parts(p, *r);
+        for (id, ar) in &parts.actions { rd.geo.parts.push((Part::Banner(i as u8, *id as u8), to_screen(*ar))); }
+        if let Some(c) = parts.close { rd.geo.parts.push((Part::BannerClose(i as u8), to_screen(c))); }
+        if row_of(&rd.banners[i]) {
+            // right-aligned at the foot of the bar, the first one the primary
+            let acts = &rd.banners[i].actions;
+            let kinds: Vec<button::Kind> = (0..acts.len()).map(|k| if k == 0 { button::Kind::Primary } else { button::Kind::Secondary }).collect();
+            let widths: Vec<f32> = acts.iter().zip(&kinds).map(|((_, l, _), k)| button::width(p, l, *k)).collect();
+            let mut x = r.right() - 12.0 - widths.iter().sum::<f32>() - 8.0 * (acts.len() as f32 - 1.0);
+            let y = r.bottom() - 12.0 - button::HEIGHT;
+            for (k, ((_, label, enabled), kind)) in acts.iter().zip(&kinds).enumerate() {
+                let br = Rect::new(x, y, widths[k], button::HEIGHT);
+                let hot = rd.hover_part == Some(Part::Banner(i as u8, k as u8));
+                button::draw(p, &pal, br, label, *kind, button::Look { hovered: hot, disabled: !enabled, ..Default::default() });
+                rd.geo.parts.push((Part::Banner(i as u8, k as u8), to_screen(br)));
+                x += widths[k] + 8.0;
+            }
+        }
+    }
+    // the note over an HTML message shown as text (no HTML view on this system)
+    if note {
         let r = Rect::new(body_x, note_y, w - body_x - pad, 30.0);
         p.rbox(r, m.radius, pal.bar);
         p.icon(icons::INFO, 14.0, r.x + 16.0, r.cy(), pal.accent);
-        p.text(Face::Ui, m.text_small, r.x + 30.0, r.cy(), "This message is HTML: its text is shown here. The HTML view comes in U5.", pal.muted, r.w - 38.0);
+        p.text(Face::Ui, m.text_small, r.x + 30.0, r.cy(), "This message is HTML: its text is shown here (no HTML view on this system).", pal.muted, r.w - 38.0);
     }
     // the body
     let body_r = rd.geo.body;
     match &rd.shown {
+        Shown::Ready if web => {
+            p.frame(body_r, m.radius, pal.page, pal.line);
+            if rd.web_waiting && !rd.show_still { p.text(Face::Ui, m.text, body_r.x + 12.0, body_r.y + 20.0, "Loading\u{2026}", pal.muted, body_r.w - 24.0); }
+            let sr = to_screen(body_r);
+            let (x0, y0) = (sr.x.max(view.x), sr.y.max(view.y));
+            let (x1, y1) = (sr.right().min(view.right()), sr.bottom().min(view.bottom()));
+            rd.geo.web = (x1 - x0 > 1.0 && y1 - y0 > 1.0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0));
+        }
         Shown::Ready => {
             if rd.body.text().is_empty() {
                 p.text(Face::Ui, m.text, body_x, body_y + 10.0, "This message has no text.", pal.muted, body_w);
@@ -610,26 +847,51 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
         _ => {}
     }
-    // the attachments
+    // the attachment cards: a click opens one, its arrow saves it
     if !rd.atts.is_empty() {
         let total: u64 = rd.atts.iter().map(|a| a.bytes).sum();
         let n = rd.atts.len();
-        p.icon(icons::CLIP, 14.0, body_x + 7.0, att_y + 10.0, pal.muted);
+        p.icon(icons::CLIP, 14.0, ax + 7.0, att_y + 10.0, pal.muted);
         let label = if n == 1 { "1 attachment".to_string() } else { format!("{n} attachments") };
-        let lw = p.text(Face::Semibold, m.text, body_x + 20.0, att_y + 10.0, &label, pal.text, 200.0);
-        p.text(Face::Ui, m.text_small, body_x + 28.0 + lw, att_y + 10.0, &crate::human_size(total), pal.muted, 120.0);
+        let lw = p.text(Face::Semibold, m.text, ax + 20.0, att_y + 10.0, &label, pal.text, 200.0);
+        p.text(Face::Ui, m.text_small, ax + 28.0 + lw, att_y + 10.0, &crate::human_size(total), pal.muted, 120.0);
+        if n > 1 {
+            let dl = "Download all";
+            let dw = p.measure(Face::Semibold, m.text_small, dl) + 16.0;
+            let dr = Rect::new(w - pad - dw, att_y, dw, 20.0);
+            if rd.hover_part == Some(Part::DownloadAll) { p.rbox(dr, m.radius, pal.hover); }
+            p.text_center(Face::Semibold, m.text_small, dr, dl, pal.accent);
+            rd.geo.parts.push((Part::DownloadAll, to_screen(dr)));
+        }
         for (i, a) in rd.atts.iter().enumerate() {
             let (c, r) = (i % cols_n, i / cols_n);
-            let card = Rect::new(body_x + c as f32 * (m.att_w + 12.0), att_y + 30.0 + r as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
-            p.frame(card, m.radius + 2.0, pal.pane, pal.line);
-            let tile = Rect::new(card.x + 10.0, card.cy() - 14.0, 28.0, 28.0);
-            p.rbox(tile, 6.0, a.kind.colour());
-            p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), [255, 255, 255]);
-            p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0, &a.name, pal.text, card.right() - tile.right() - 18.0);
-            p.text(Face::Ui, m.text_small, tile.right() + 10.0, card.cy() + 9.0, &a.size, pal.muted, card.right() - tile.right() - 18.0);
+            let card = Rect::new(ax + c as f32 * (m.att_w + 12.0), att_y + 30.0 + r as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
+            let hot = rd.hover_part == Some(Part::Att(i as u16));
+            p.frame(card, m.radius + 2.0, if hot { pal.hover } else { pal.pane }, pal.line);
+            let side = (card.h - 14.0).min(36.0);
+            let tile = Rect::new(card.x + 8.0, card.cy() - side / 2.0, side, side);
+            match &a.thumb {
+                Some(t) => p.image(t.as_raw(), t.width(), t.height(), tile, 6.0, 1.0),
+                None => {
+                    p.rbox(tile, 6.0, a.kind.colour());
+                    p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), [255, 255, 255]);
+                }
+            }
+            let save = Rect::new(card.right() - 30.0, card.cy() - 12.0, 24.0, 24.0);
+            let tw = (save.x - tile.right() - 14.0).max(10.0);
+            p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0, &a.name, pal.text, tw);
+            p.text(Face::Ui, m.text_small, tile.right() + 10.0, card.cy() + 9.0, &a.size, pal.muted, tw);
+            if rd.hover_part == Some(Part::AttSave(i as u16)) { p.rbox(save, m.radius, pal.line); }
+            p.icon(mdshared_ui::glyph::DOWNLOAD, 14.0, save.cx(), save.cy(), pal.muted);
+            rd.geo.parts.push((Part::AttSave(i as u16), to_screen(save)));
+            rd.geo.parts.push((Part::Att(i as u16), to_screen(card)));
         }
     }
     s.restore(p);
+    // the page's still while the view is parked (a popup over it, a screenshot)
+    if let (true, Some(slot), Some((iw, ih, px))) = (web && rd.show_still, rd.geo.web, rd.still.as_ref()) {
+        p.image(px, *iw, *ih, slot, 0.0, 1.0);
+    }
     p.restore(clip);
     mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);
 }

@@ -1,0 +1,421 @@
+//! The reader's HTML view (U5, K3): a WebView2 child in the reader pane's slot, made with wry
+//! the way the toolkit's `webview_child` example makes it (built hidden as a child, registered
+//! with `Cx::register_child_with_bounds`, placed every frame with `Cx::place_child`, parked when
+//! its slot scrolls out or a popup covers it, pictured with `Cx::capture_child` for the scrim).
+//!
+//! The page is the old reader's shell (`mailview::shell_html`): each message is a sandboxed
+//! `srcdoc` frame with its own CSP (main.rs `current_page`), shown hidden, revealed once laid out.
+//! After the shell loaded, the navigation lock holds: nothing but message frames loads in the
+//! view (`mailview::nav_decision`); a link click goes to the window, which applies the click-time
+//! policy ([`link_action`]: the browser for web links, the composer for mailto, nothing while the
+//! message's links are off).
+//!
+//! Keys: the page posts the app's single-key shortcuts (`key:flags|key`, [`page_key`]); keys
+//! with Ctrl, the F keys and Escape come from the controller's `AcceleratorKeyPressed`
+//! ([`accel_key`]) and are kept from the page, so F6 leaves the view and the shortcuts work
+//! while it has the keyboard.
+//!
+//! Everything the view says goes to the window through `post::hop` as a [`WebEvent`]; nothing
+//! here opens a browser or touches the reader's state itself.
+use mdshared_ui::gfx::Rect;
+use mdshared_ui::keys::{KeyName, Mods};
+
+/// What the view tells the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WebEvent {
+    /// The shell page loaded: the navigation lock holds from now on.
+    Shell,
+    /// The message frame of show `n` is laid out (reveal it).
+    Ready(u64),
+    /// Show `n` is on screen.
+    Revealed(u64),
+    /// A shortcut pressed in the page.
+    Key(KeyName, Mods),
+    /// A link was clicked (or a navigation was refused and wants the browser).
+    Link(String),
+    /// The page's own picture (`CapturePreview`), for request `n`: PNG bytes.
+    Preview(u64, Result<Vec<u8>, String>),
+}
+
+/// What a click on a link does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkAct {
+    /// Opens in the browser.
+    Browser(String),
+    /// Opens the composer with this mailto: link.
+    Compose(String),
+    /// Nothing (the message's links are off, or the scheme is not one we follow).
+    Refuse,
+}
+
+/// The click-time link policy (OLD mailview new-window handler): with the message's links off
+/// (reported as phishing) nothing opens; a web link goes to the browser, a mailto: link to the
+/// composer, anything else nowhere.
+pub fn link_action(url: &str, links_off: bool) -> LinkAct {
+    if links_off { return LinkAct::Refuse; }
+    let u = url.trim();
+    let l = u.to_ascii_lowercase();
+    if l.starts_with("http://") || l.starts_with("https://") { return LinkAct::Browser(u.to_string()); }
+    if crate::mailto::parse(u).is_some() { return LinkAct::Compose(u.to_string()); }
+    LinkAct::Refuse
+}
+
+/// A top-level navigation of the view: whether it may load, and the link it hands the window
+/// instead (`mailview::nav_decision` under the lock; a refused web link still opens in the
+/// browser, unless the links are off).
+pub fn navigation(url: &str, locked: bool, links_off: bool) -> (bool, Option<String>) {
+    match crate::mailview::nav_decision(url, locked) {
+        crate::mailview::Nav::Allow => (true, None),
+        crate::mailview::Nav::Browser if links_off => (false, None),
+        crate::mailview::Nav::Browser => (false, Some(url.trim().to_string())),
+        crate::mailview::Nav::Cancel => (false, None),
+    }
+}
+
+/// A key the page posted (`flags|key`: c Ctrl, s Shift, a Alt), as the window's key.
+pub fn page_key(spec: &str) -> Option<(KeyName, Mods)> {
+    let (flags, key) = spec.split_once('|')?;
+    let name = match key {
+        "Escape" => KeyName::Escape,
+        "Delete" => KeyName::Delete,
+        "F5" => KeyName::F(5),
+        "F9" => KeyName::F(9),
+        k if k.chars().count() == 1 => KeyName::Char(k.chars().next()?),
+        _ => return None,
+    };
+    Some((name, Mods { ctrl: flags.contains('c'), shift: flags.contains('s'), alt: flags.contains('a'), ..Mods::default() }))
+}
+
+/// A key WebView2 raised as an accelerator (virtual key `vk`, the modifiers held): the window's
+/// key when the window takes it (and the page then never sees it). The F keys (F6 leaves the
+/// view), Escape, and Ctrl with a letter or digit are taken, except the page's own editing keys
+/// (copy, select all, cut, paste, undo, redo: the selection in the message is the page's).
+pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName, Mods)> {
+    let mods = Mods { ctrl, shift, alt, ..Mods::default() };
+    let name = match vk {
+        0x1B => KeyName::Escape,
+        0x70..=0x7B => KeyName::F((vk - 0x6F) as u8),
+        0x2E if ctrl || shift || alt => KeyName::Delete,
+        0x41..=0x5A | 0x30..=0x39 if ctrl && !alt => {
+            let c = char::from_u32(vk)?.to_ascii_lowercase();
+            if matches!(c, 'c' | 'a' | 'x' | 'v' | 'z' | 'y') { return None; }
+            KeyName::Char(c)
+        }
+        _ => return None,
+    };
+    Some((name, mods))
+}
+
+/// How the view is placed in a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place { Shown, Parked, Hidden }
+
+/// Where the view goes: hidden with nothing to show, parked (alive, off the window) when its slot
+/// is too small, scrolled out or covered by a popup, else shown.
+pub fn placement(slot: Rect, has_page: bool, covered: bool) -> Place {
+    if !has_page { return Place::Hidden; }
+    if covered || slot.w < 24.0 || slot.h < 24.0 { return Place::Parked; }
+    Place::Shown
+}
+
+/// Whether a captured picture is all black (`PrintWindow` of a covered or occluded
+/// compositor child): then the fallback (`CapturePreview`) is used.
+pub fn all_black(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).step_by(7).all(|p| p[0] < 4 && p[1] < 4 && p[2] < 4)
+}
+
+#[cfg(windows)]
+pub use imp::MailWeb;
+
+#[cfg(windows)]
+mod imp {
+    use super::WebEvent;
+    use crate::ui::{post, Msg};
+    use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
+    use mdshared_ui::gfx::Rect;
+    use mdshared_ui::host::Cx;
+    use std::cell::Cell;
+    use std::num::NonZeroIsize;
+    use std::rc::{Rc, Weak};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    };
+    use webview2_com::{AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler};
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use winit::raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+    use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+    use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
+
+    fn send(ev: WebEvent) { post::hop(move |sh, cx| sh.web_event(cx, ev)); }
+
+    /// The host's bounds and visibility, passed on to wry so the WebView2 controller follows its
+    /// container (the example's adapter).
+    struct WryBounds { webview: Weak<WebView> }
+
+    impl SetBounds for WryBounds {
+        fn set_device_bounds(&self, b: DeviceBounds) -> bool {
+            self.webview.upgrade().is_some_and(|w| {
+                w.set_bounds(wry::Rect { position: PhysicalPosition::new(b.x, b.y).into(), size: PhysicalSize::new(b.width as u32, b.height as u32).into() }).is_ok()
+            })
+        }
+
+        fn set_visible(&self, shown: bool) {
+            if let Some(w) = self.webview.upgrade() { let _ = w.set_visible(shown); }
+        }
+    }
+
+    pub struct MailWeb {
+        view: Rc<WebView>,
+        _adapter: Rc<WryBounds>,
+        _ctx: WebContext,
+        id: ChildId,
+        locked: Rc<Cell<bool>>,
+        /// What waits for the shell page (a show asked for before it loaded).
+        pending: Option<String>,
+        seq: u64,
+        previews: u64,
+    }
+
+    fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+        // SAFETY: a read of the calling thread's keyboard state.
+        (unsafe { GetKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+    }
+
+    impl MailWeb {
+        /// Makes the view, hidden, as a child of the window, and registers it with the host.
+        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> {
+            let locked = Rc::new(Cell::new(false));
+            let lock = locked.clone();
+            let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
+            let view = WebViewBuilder::new_with_web_context(&mut ctx)
+                .with_html(crate::mailview::shell_html())
+                .with_visible(false)
+                .with_focused(false)
+                .with_devtools(false)
+                .with_bounds(wry::Rect { position: LogicalPosition::new(-4000.0, -4000.0).into(), size: LogicalSize::new(100.0, 100.0).into() })
+                .with_ipc_handler(|req: wry::http::Request<String>| {
+                    let b = req.body().as_str();
+                    let ev = if b == "shell" { Some(WebEvent::Shell) }
+                        else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
+                        else if let Some(n) = b.strip_prefix("revealed:") { n.parse().ok().map(WebEvent::Revealed) }
+                        else if let Some(k) = b.strip_prefix("key:") { super::page_key(k).map(|(k, m)| WebEvent::Key(k, m)) }
+                        else { None };
+                    if let Some(ev) = ev { send(ev); }
+                })
+                .with_navigation_handler(move |url| {
+                    let (allow, link) = super::navigation(&url, lock.get(), crate::mailview::links_off());
+                    if let Some(u) = link { send(WebEvent::Link(u)); }
+                    allow
+                })
+                .with_new_window_req_handler(|url, _| {
+                    // never a window of ours: the window applies the click-time policy
+                    send(WebEvent::Link(url));
+                    NewWindowResponse::Deny
+                })
+                .build_as_child(cx.window())
+                .map_err(|e| e.to_string())?;
+            let view = Rc::new(view);
+            // the window's shortcuts while the page has the keyboard
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let mut vk = 0u32;
+                // SAFETY: COM calls on the UI thread that made the view, writing two locals.
+                unsafe {
+                    args.KeyEventKind(&mut kind)?;
+                    args.VirtualKey(&mut vk)?;
+                }
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()); }
+                if let Some((k, m)) = super::accel_key(vk, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
+                    // SAFETY: as above.
+                    unsafe { args.SetHandled(true)?; }
+                    send(WebEvent::Key(k, m));
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
+            let _ = unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) };
+            let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view) });
+            let hwnd = view.hwnd();
+            let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
+            let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: None, seq: 0, previews: 0 })
+        }
+
+        fn run(&mut self, js: String) {
+            if self.locked.get() { let _ = self.view.evaluate_script(&js); } else { self.pending = Some(js); }
+        }
+
+        /// The shell page loaded: the lock holds, and a show that waited goes now.
+        pub fn shell_loaded(&mut self) {
+            self.locked.set(true);
+            if let Some(js) = self.pending.take() { let _ = self.view.evaluate_script(&js); }
+        }
+
+        /// Loads a message page (hidden until laid out). Answers its show number.
+        pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+            self.seq += 1;
+            let js = format!("window.__bb.show({},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+                serde_json::Value::from(crate::mailview::mail_sandbox(script)));
+            self.run(js);
+            self.seq
+        }
+
+        /// Show `n` is laid out: swap it in (a later show wins).
+        pub fn reveal(&mut self, n: u64) {
+            if n == self.seq { let _ = self.view.evaluate_script(&format!("window.__bb.reveal({n})")); }
+        }
+
+        /// The view shows nothing.
+        pub fn blank(&mut self, bg: &str) {
+            self.seq += 1;
+            self.run(format!("window.__bb.blank({})", serde_json::Value::from(bg)));
+        }
+
+        /// Scrolls the message (a key of the reader while the native window has the keyboard).
+        pub fn scroll(&self, key: &str) {
+            let _ = self.view.evaluate_script(&format!("window.__bb.scroll({})", serde_json::Value::from(key)));
+        }
+
+        pub fn seq(&self) -> u64 { self.seq }
+
+        /// Places the view for this frame (draw only).
+        pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: super::Place) {
+            let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
+            let _ = cx.place_child(self.id, slot, vis);
+        }
+
+        /// The page's picture as it is on screen now (before a popup covers it): RGBA, or None
+        /// when the host's capture gave nothing usable (then [`Self::preview`]).
+        pub fn capture(&self, cx: &Cx<'_, Msg>) -> Option<(u32, u32, Vec<u8>)> {
+            let img = cx.capture_child(self.id, CaptureSource::Parent).ok()?;
+            if img.width == 0 || img.height == 0 || super::all_black(&img.rgba) { return None; }
+            Some((img.width, img.height, img.rgba))
+        }
+
+        /// Asks WebView2 for its own picture; it comes back as `WebEvent::Preview(n, png)`.
+        pub fn preview(&mut self) -> Result<u64, String> {
+            self.previews += 1;
+            let n = self.previews;
+            let wv = self.view.webview();
+            // SAFETY: COM calls on the thread that made the view; the stream frees its memory
+            // when released, and WebView2 keeps the handler and stream until it answers.
+            let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true) }.map_err(|e| e.to_string())?;
+            let read = stream.clone();
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
+                let out = res.map_err(|e| e.to_string()).and_then(|()| read_stream(&read).map_err(|e| e.to_string()));
+                send(WebEvent::Preview(n, out));
+                Ok(())
+            }));
+            unsafe { wv.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler) }.map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+
+        /// The keyboard into the page (F6, a click), or back to the window.
+        pub fn focus(&self, into: bool) {
+            let _ = if into { self.view.focus() } else { self.view.focus_parent() };
+        }
+
+        pub fn forget(self, cx: &mut Cx<'_, Msg>) { cx.unregister_child(self.id); }
+    }
+
+    fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
+        // SAFETY: COM calls on a live stream; `out` has `len` bytes of room and `read` is written.
+        unsafe {
+            let mut stat = Default::default();
+            stream.Stat(&mut stat, STATFLAG_NONAME)?;
+            let len = stat.cbSize as usize;
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut out = vec![0u8; len];
+            let mut read = 0u32;
+            stream.Read(out.as_mut_ptr().cast(), len as u32, Some(&mut read)).ok()?;
+            out.truncate(read as usize);
+            Ok(out)
+        }
+    }
+}
+
+/// Elsewhere there is no native child yet (the toolkit registers none on Linux): HTML mail
+/// shows its text.
+#[cfg(not(windows))]
+pub struct MailWeb;
+
+#[cfg(not(windows))]
+impl MailWeb {
+    pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn shell_loaded(&mut self) {}
+    pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
+    pub fn reveal(&mut self, _n: u64) {}
+    pub fn blank(&mut self, _bg: &str) {}
+    pub fn scroll(&self, _key: &str) {}
+    pub fn seq(&self) -> u64 { 0 }
+    pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
+    pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
+    pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }
+    pub fn focus(&self, _into: bool) {}
+    pub fn forget(self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_link_policy_at_click_time() {
+        assert_eq!(link_action("https://example.com/a", false), LinkAct::Browser("https://example.com/a".into()));
+        assert_eq!(link_action(" HTTP://example.com ", false), LinkAct::Browser("HTTP://example.com".into()));
+        assert_eq!(link_action("mailto:ada@example.com?subject=Hi", false), LinkAct::Compose("mailto:ada@example.com?subject=Hi".into()));
+        // links off (reported as phishing): nothing opens, not even mail
+        assert_eq!(link_action("https://example.com/a", true), LinkAct::Refuse);
+        assert_eq!(link_action("mailto:ada@example.com", true), LinkAct::Refuse);
+        for bad in ["javascript:alert(1)", "file:///C:/x", "data:text/html,hi", "ms-settings:", ""] {
+            assert_eq!(link_action(bad, false), LinkAct::Refuse, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_navigation_lock_keeps_the_view_on_the_message() {
+        // before the shell loaded its own page may load
+        assert_eq!(navigation("data:text/html,shell", false, false), (true, None));
+        // locked: only message frames; a web link goes to the browser, the view stays
+        assert_eq!(navigation("about:srcdoc", true, false), (true, None));
+        assert_eq!(navigation("about:blank", true, false), (true, None));
+        assert_eq!(navigation("data:text/html,evil", true, false), (false, None));
+        assert_eq!(navigation("https://evil.example/", true, false), (false, Some("https://evil.example/".into())));
+        assert_eq!(navigation("https://evil.example/", true, true), (false, None), "links off: not even the browser");
+        assert_eq!(navigation("file:///C:/Windows", true, false), (false, None));
+        assert_eq!(navigation("mailto:a@b.c", true, false), (false, None));
+    }
+
+    #[test]
+    fn keys_from_the_page_reach_the_window() {
+        assert_eq!(page_key("|r"), Some((KeyName::Char('r'), Mods::default())));
+        assert_eq!(page_key("s|R"), Some((KeyName::Char('R'), Mods { shift: true, ..Mods::default() })));
+        assert_eq!(page_key("|Escape"), Some((KeyName::Escape, Mods::default())));
+        assert_eq!(page_key("|Delete"), Some((KeyName::Delete, Mods::default())));
+        assert_eq!(page_key("|ArrowLeft"), None);
+        assert_eq!(page_key("nonsense"), None);
+        // accelerators: F6 leaves the view, Ctrl shortcuts reach the window, editing keys stay
+        assert_eq!(accel_key(0x75, false, false, false), Some((KeyName::F(6), Mods::default())));
+        assert_eq!(accel_key(0x75, false, true, false), Some((KeyName::F(6), Mods { shift: true, ..Mods::default() })));
+        assert_eq!(accel_key(0x1B, false, false, false), Some((KeyName::Escape, Mods::default())));
+        assert_eq!(accel_key(0x52, true, true, false), Some((KeyName::Char('r'), Mods { ctrl: true, shift: true, ..Mods::default() })));
+        for editing in [0x43, 0x41, 0x58, 0x56, 0x5A, 0x59] { assert_eq!(accel_key(editing, true, false, false), None); }
+        assert_eq!(accel_key(0x52, false, false, false), None, "a plain letter is the page's (it posts the shortcut itself)");
+    }
+
+    #[test]
+    fn the_view_is_parked_when_covered_or_too_small() {
+        let slot = Rect::new(10.0, 10.0, 400.0, 300.0);
+        assert_eq!(placement(slot, true, false), Place::Shown);
+        assert_eq!(placement(slot, true, true), Place::Parked);
+        assert_eq!(placement(Rect::new(0.0, 0.0, 400.0, 10.0), true, false), Place::Parked);
+        assert_eq!(placement(slot, false, false), Place::Hidden);
+        assert!(all_black(&[0, 0, 0, 255, 1, 2, 3, 255]));
+        assert!(!all_black(&[200, 0, 0, 255]));
+    }
+}

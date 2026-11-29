@@ -421,6 +421,24 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     f
 }
 
+/// The open message is shown with no server behind it (the demo data source, src/ui/demo.rs):
+/// its banners from the message alone (list, read receipt, phishing), and an invitation given
+/// already read (`invite`: the event, answerable). Nothing loads in the background; actions that
+/// need a server are refused by the caller.
+pub fn loaded_offline(m: &Value, id: &str, invite: Option<Value>) {
+    let headers = m["headers"].as_array().cloned().unwrap_or_default();
+    let unsub = header(&headers, "List-Unsubscribe").and_then(|h| parse_unsubscribe(&h, header(&headers, "List-Unsubscribe-Post").as_deref()));
+    let mdn = crate::mdn::should_offer(m, &[], "ask");
+    let from = m["from"][0]["email"].as_str().map(String::from);
+    ST.with(|s| {
+        *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), ..Default::default() };
+        if let Some(ev) = invite {
+            s.borrow_mut().invite = Some(Invite { loading: false, error: None, ev, method: Method::Request, step: Step::Idle, status: "needs-action".into(), organizer_me: false,
+                mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None });
+        }
+    });
+}
+
 /// A calendar invitation to read for the open message.
 pub struct InviteJob {
     client: Arc<Client>,
@@ -694,6 +712,21 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
         true
     })
 }
+
+/// The open message's invitation as the answer needs it: the event and the addresses it is
+/// answered as (None: no invitation read).
+pub fn invite_answer_input() -> Option<(Value, Vec<String>)> {
+    ST.with(|s| s.borrow().invite.as_ref().filter(|i| !i.loading && i.error.is_none()).map(|i| (i.ev.clone(), i.mine.clone())))
+}
+
+/// The open message as the reader state holds it.
+pub fn open_message() -> Value { ST.with(|s| s.borrow().msg.clone()) }
+
+/// "Dismiss" on the list banner: it goes for this message.
+pub fn hide_unsubscribe() { set_step(|s| s.unsub_hidden = true); }
+
+/// "Ignore" on the read-receipt banner: it goes for this message.
+pub fn ignore_receipt() { set_step(|s| s.mdn = false); }
 
 /// The open message's id and client.
 pub fn open_client() -> (String, Option<Arc<Client>>) {

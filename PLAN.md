@@ -574,3 +574,30 @@ sign-out worker against a real keychain, Try again offline (none of these may ru
 Checked: `cargo test` (1345 passed, 2 ignored + 1 passed); `cargo build --release`, no warnings; demo screenshot `u4b-shots\signin-probe2.png`. Not checked: the stuck-form sequence end to end (needs a real SSO), the caret blink on screen (screenshot only).
 
 Last fixes: `jmap::api_url_ok` now needs exactly the base's scheme, host and port (no suffix rule; co.uk, github.io safe) and `url_template` (upload, download, event source) applies it too, so item 7's "other session URLs not checked" no longer holds. `drop_orphan` stops the session services while still holding the Shared lock. Checked: cargo test 1345 passed; release build, no warnings.
+
+## U5
+
+Built (reader on mdshared-ui 30f3dcd, `native_children(true)`):
+* `src/ui/webview.rs`: the HTML view is a hidden, unfocused wry =0.57.2 child (`build_as_child`, `register_child_with_bounds`), fed by `msgload::fetch_for_open` + `prepared_body`. One shell page; each message is revealed by sequence number (`ready:N` / `revealed:N` over IPC). Link policy (`link_action`: browser / compose for mailto / refuse), navigation lock (`navigation` over `mailview::nav_decision`), links-off carried from the open page (`actions::links_off_at_open`). Shortcuts in the page come back through `AcceleratorKeyPressed` (`accel_key`; copy, select all, cut, paste, undo and redo stay with the page). Screenshots composite `CapturePreview`, so they hold the real page.
+* Menus, the move picker and the composer placeholder over the page: the child is parked and a still from `capture_child(Parent)` is drawn in its place (`reading::web_before_draw`).
+* Banners on the infobar: remote images blocked (Show images, Always from this sender), phishing, spam verdict, read receipt (Send receipt, Ignore), invitation (Accept, Maybe, Decline), list unsubscribe (Unsubscribe, Dismiss). Bars with more than 2 actions draw their own button row.
+* `src/ui/actions.rs` + `src/ui/window/reading.rs`: reply, reply all (split button with a menu), forward open a draft placeholder (`actions::draft_for` over `compose::start`); archive, delete, move (picker over the folder tree), tag, read/unread, star, spam, phishing report. Local first (`run_local`: confirm, toggle, `mail::count_deltas`/`adjust_counts`, `apply_local`), then `apply_remote` on a worker; a failure undoes the counts and reloads. Context menus on the reader and the list; More menu.
+* Attachments: cards with thumbnails behind `ThumbGuard` (signed in, one at a time, failures remembered), open (temp file), save (`automation::save_file`), Download all (zip).
+* Thread view: first message, "N more", last two; a row opens that message.
+* Keyboard: the mail shortcuts in list and reader, F6 into the page, Escape closes menus, picker and draft.
+* Demo: six special Inbox messages (newsletter with remote images on 127.0.0.1:9, phishing, invitation, a three-message thread with an image, a PDF and a receipt request). Automation: `reader`, `act`, `tool`, `reply-menu`, `ctx`, `menu-pick`, `picker`, `move`, `tag`, `tag-menu`, `compose`, `draft close`, `banner`, `att`, `thread`, `link`, `web-key`, `web-nav`.
+* Layout deviation from the mockups: the HTML view is a fixed slot with its own scroll bar under the header and banners, not one scroll for the whole reader.
+
+Checked: `cargo test`: "test result: ok. 1356 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"); `cargo build --release`, no warnings. Unit tests for link policy, navigation, links-off carry-over, banner steps, action to write mapping, reply recipients, count updates (`run_local` against an installed cache), the picker and the thumbnail guard. In the background demo app (never focused): screenshots in `scratch-u5\shots\` (u5-1 images blocked, u5-2 images shown, u5-3 phishing, u5-4 menu over the page, u5-5 thread + attachments, u5-6 invitation, u5-7 composer placeholder, u5-8 move picker), all real pixels (page through CapturePreview, the still through capture_child). Counts moved as expected (Inbox unread 23 to 22 on open; archive 1200 to 1201, Inbox 1800 to 1798).
+Network: before the demo used loopback, "Show images" made WebView2 try images.news.example.net (a reserved name) once. The demo now points at 127.0.0.1:9, so nothing leaves the machine.
+
+Not checked: the live paths (`fetch_for_open`, `apply_remote`, invite answer, receipt, phishing report, unsubscribe, load full message) against a real server; the source view and attached .eml in the UI; F6 into the page in a focused window (the test window never takes focus); a real mouse over the page; save to a user-chosen place.
+
+Toolkit asks:
+1. InfoBar with more than 2 actions (the invitation has 3; Barbican draws its own row).
+2. Thumbnails from bytes or a blob (the toolkit's thumbs take a path).
+3. Capture of a child that is covered or off screen (now the still must be taken before the cover).
+4. Menu submenus (Tag is a second menu).
+5. A way to draw a painter layer (toast, menu) above a native child without parking it.
+
+U6 (compose) needs: `actions::Draft` (kind, to, cc, bcc, subject, the message it answers) is what reply, reply all and forward hand over now; `compose::start` already resets the compose state; mailto links in the page arrive as `LinkAct::Compose`; the reply split menu and `Kind` are in place. The placeholder dialog (`reading::draw_draft`) is to be replaced by the composer.

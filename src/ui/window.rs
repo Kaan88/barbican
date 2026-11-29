@@ -3,9 +3,13 @@
 //! it, and draws it. Work that blocks (a restore, a folder or list load) runs on a worker and
 //! comes back through `post::hop`; the window never waits.
 //!
-//! U4b: the message list (`list`), the read-only reader (`reader_pane`), the search, and the
-//! sign-in screen (`signin`). The account switcher's "Add account", "Manage accounts" and
-//! "Unified inbox" still only say so; the reader's actions come in U5.
+//! U4b: the message list (`list`), the reader (`reader_pane`), the search, and the sign-in
+//! screen (`signin`). The account switcher's "Add account", "Manage accounts" and "Unified
+//! inbox" still only say so. U5: the reader's HTML view, banners, actions, menus, picker,
+//! composer placeholder and attachments are in `reading` (window/reading.rs).
+mod reading;
+
+use reading::Pick;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
@@ -67,6 +71,8 @@ enum Target {
     ListRow(usize),
     /// A button of the reader's toolbar.
     Tool(Tool),
+    /// Another part of the reader (banner buttons, cards, conversation rows).
+    Part(rp::Part),
     /// A part of the sign-in form.
     Sign(signin::Part),
 }
@@ -137,7 +143,7 @@ pub struct Shell {
     pointer: (f32, f32),
     /// Where the last pointer move was (a scrollbar widens as the pointer comes in).
     last_move: (f32, f32),
-    menu: Option<Menu<Acct>>,
+    menu: Option<Menu<Pick>>,
     timers: Timers,
     push_types: HashSet<String>,
     blink: Option<Duration>,
@@ -161,6 +167,9 @@ pub struct Shell {
     srv: crate::server_settings::Shared,
     /// The size of the demo's long message (`long BYTES`).
     long_bytes: usize,
+    /// The reader's HTML view (made on the first HTML message) and the reader's U5 state.
+    web: Option<super::webview::MailWeb>,
+    rx: reading::Rx,
 }
 
 /// The line under the list with the reading pane off.
@@ -252,6 +261,8 @@ impl Shell {
             signin: SignIn::default(),
             srv: Default::default(),
             long_bytes: 1_000_000,
+            web: None,
+            rx: reading::Rx::default(),
         }
     }
 
@@ -746,6 +757,7 @@ impl Shell {
     /// mark are dropped.
     fn close_reader(&mut self, _cx: &mut Cx<'_, Msg>) {
         self.reader.clear(self.mlist.selected_count());
+        self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
     }
@@ -776,24 +788,23 @@ impl Shell {
         match &self.session {
             Session::Demo { .. } => {
                 let m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
-                let res = m.ok_or_else(|| "The demo has no such message.".to_string());
-                self.reader.landed(seq, id, res.as_ref().map_err(|e| e.clone()), &me, hide_inline);
-                self.mark_when_shown(cx, id, plan);
+                let thread = self.listed_thread(id);
+                let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
+                self.message_landed(cx, seq, id, res, plan, hide_inline, None);
             }
             Session::Live { client, .. } => {
                 let c = client.clone();
                 let id = id.to_string();
+                // the HTML, its inline pictures and the conversation (U5: no longer text only)
+                let want_thread = crate::msgload::threading(&settings::snapshot());
                 std::thread::spawn(move || {
-                    // text only until U5 shows HTML: no inline images, no prepared HTML
-                    let res = crate::msgload::fetch_plain(&c, &id);
+                    let res = crate::msgload::fetch_for_open(&c, &id, want_thread).map(|(m, t)| {
+                        let prepared = crate::msgload::prepared_body(&c, &id, &m);
+                        (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))
+                    });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        let me = sh.me();
-                        let res = res.as_ref().map(|m| m.as_ref()).map_err(|e| e.clone());
-                        if sh.reader.landed(seq, &id, res, &me, hide_inline) {
-                            sh.mark_when_shown(cx, &id, plan);
-                            cx.request_redraw_all();
-                        }
+                        sh.message_landed(cx, seq, &id, res, plan, hide_inline, Some(c.clone()));
                     });
                 });
             }
@@ -807,7 +818,7 @@ impl Shell {
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
         match plan {
-            MarkRead::Now => self.mark_read(id),
+            MarkRead::Now => self.mark_read(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
             MarkRead::Never => {}
         }
@@ -815,7 +826,12 @@ impl Shell {
 
     /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
     /// the list state only). The row goes back to unread when the server does not take it.
-    fn mark_read(&mut self, id: &str) {
+    fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        // the folder counts follow at once (they did not before U5)
+        let deltas = mail::email(id).filter(|m| m["keywords"]["$seen"].as_bool() != Some(true))
+            .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
+        mail::adjust_counts(&deltas);
+        if !deltas.is_empty() { self.folders_changed(cx); }
         mail::mark_read_local(&mut self.mlist.rows, id);
         if let Session::Live { client, .. } = &self.session {
             let c = client.clone();
@@ -824,6 +840,8 @@ impl Shell {
                 if let Err(e) = crate::msgload::mark_seen(&c, &id) {
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        crate::ui::actions::undo_counts(&deltas);
+                        sh.folders_changed(cx);
                         mail::mark_unread_local(&mut sh.mlist.rows, &id);
                         sh.status = format!("Could not mark the message read: {e}");
                         cx.request_redraw_all();
@@ -870,7 +888,7 @@ impl Shell {
             Tool::Back => self.back_to_list(cx),
             Tool::Newer => self.step_message(cx, false),
             Tool::Older => self.step_message(cx, true),
-            t => self.status = format!("{} comes in U5 (this reader is read-only).", t.label()),
+            t => self.reader_tool(cx, t),
         }
         cx.request_redraw_all();
     }
@@ -940,7 +958,9 @@ impl Shell {
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
         if !self.pane_off && self.list.hit(f.content, Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
         if self.reader_shown() && f.reader.contains(x, y) {
+            if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
             if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
+            if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
         }
         if self.list_shown() {
             let body = self.list_body(&f);
@@ -988,6 +1008,8 @@ impl Shell {
             Target::TreeRow(i) => self.tree.outline.rect(side.tree, self.m.row_pitch, self.tree_scroll, i)?,
             Target::ListRow(r) => self.mlist.row_rect(self.list_body(&f), r)?,
             Target::Tool(t) => self.reader.tool_rect(t)?.inset(-2.0),
+            Target::Part(rp::Part::ReplyMenu) => self.reader.tool_rect(Tool::ReplyAll)?.inset(-2.0),
+            Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
             Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip => return None,
         })
@@ -1041,6 +1063,7 @@ impl Shell {
                 if let Some(Key::Folder(id)) = self.tree.strip().get(i).cloned() { self.open_folder(cx, &id); }
             }
             Target::Tool(t) => self.tool(cx, t),
+            Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             _ => {}
         }
@@ -1066,24 +1089,28 @@ impl Shell {
     }
 
     fn open_menu(&mut self, anchor: Rect, high_contrast: bool) {
-        let mut items: Vec<MarkedItem<Acct>> = self.accounts.iter().enumerate().map(|(i, a)| {
+        let mut items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, a)| {
             let label = if a.email != a.name { format!("{}  ({})", a.name, a.email) } else { a.name.clone() };
             let hint = if a.unread > 0 { a.unread.to_string() } else { String::new() };
-            Item::new(Acct::Switch(i), menu::escape_access(&label)).hint(hint).radio(i == self.active)
+            Item::new(Pick::Acct(Acct::Switch(i)), menu::escape_access(&label)).hint(hint).radio(i == self.active)
         }).collect();
-        items.push(Item::new(Acct::Add, "Add account").icon(icons::PLUS).sep().into());
-        items.push(Item::new(Acct::Manage, "Manage accounts").icon(icons::GEAR).into());
-        items.push(Item::new(Acct::Unified, "Unified inbox").checked(crate::unified::enabled()).into());
+        items.push(Item::new(Pick::Acct(Acct::Add), "Add account").icon(icons::PLUS).sep().into());
+        items.push(Item::new(Pick::Acct(Acct::Manage), "Manage accounts").icon(icons::GEAR).into());
+        items.push(Item::new(Pick::Acct(Acct::Unified), "Unified inbox").checked(crate::unified::enabled()).into());
         if let Some(a) = self.accounts.get(self.active) {
-            items.push(Item::new(Acct::SignOut, menu::escape_access(&format!("Sign out of {}", a.email))).icon(icons::SIGN_OUT).sep().into());
+            items.push(Item::new(Pick::Acct(Acct::SignOut), menu::escape_access(&format!("Sign out of {}", a.email))).icon(icons::SIGN_OUT).sep().into());
         }
         let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(260.0);
         m.set_high_contrast(high_contrast);
         self.menu = Some(m);
     }
 
-    fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Acct) {
+    fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
         self.menu = None;
+        let a = match a {
+            Pick::Acct(a) => a,
+            Pick::Do(c) => return self.mail_cmd(cx, c),
+        };
         match a {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
@@ -1122,7 +1149,15 @@ impl Shell {
         let focused = self.focus.focused();
         let plain = k.mods == Mods::default();
         match name {
-            KeyName::F(6) => { self.focus.key_used(); self.focus.next_group(k.mods.shift); }
+            KeyName::F(6) => {
+                self.focus.key_used();
+                self.focus.next_group(k.mods.shift);
+                // into the page when the reader's group is reached with an HTML message (a
+                // background window gives no native focus: it would activate the window)
+                if self.focus.is_focused(Fid::Reader) && self.reader.html && !self.background {
+                    if let Some(w) = &self.web { w.focus(true); self.rx.web_focus = true; }
+                }
+            }
             KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
             // Bulwark's "/" puts the keyboard in the search field
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
@@ -1209,6 +1244,7 @@ impl Shell {
     /// Keys in the message list: the cursor moves (with Shift the selection runs), Ctrl+A
     /// selects all, Enter opens (full width with the pane off).
     fn list_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
+        if self.mail_key(cx, name, mods, true) { return; }
         let nav = match name {
             KeyName::Up => Nav::Up,
             KeyName::Down => Nav::Down,
@@ -1241,8 +1277,13 @@ impl Shell {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.body.key(name, mods) { mail::copy_to_clipboard(&t); }
             return;
         }
+        if self.mail_key(cx, name, mods, false) { return; }
         match name {
             KeyName::Backspace if self.reading => self.back_to_list(cx),
+            // the page scrolls itself
+            KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html => {
+                if let Some(w) = &self.web { w.scroll(&format!("{name:?}")); }
+            }
             _ => { self.reader.scroll.key(name.clone(), mods); }
         }
     }
@@ -1381,9 +1422,12 @@ impl Shell {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
         Some(match cmd {
             "screenshot" if !rest.is_empty() => match shot::check(rest) {
+                // the page's pixels are WebView2's: its own picture is drawn in first
+                Ok(path) if self.shot_waits(path.clone(), reply) => return None,
                 Ok(path) => {
                     self.shots.push((path, reply.clone()));
                     // answered with the next whole frame, or with an error when none comes
@@ -1437,7 +1481,7 @@ impl Shell {
             "folder" if self.tree.folder(rest).is_some() => { self.open_folder(cx, rest); "ok".into() }
             "folder" => format!("no folder {rest}"),
             "account" => match rest.parse::<usize>() {
-                Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Acct::Switch(i)); "ok".into() }
+                Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
                 _ => "usage: account N".into(),
             },
             "menu" => {
@@ -1911,6 +1955,7 @@ impl Shell {
                 high_contrast: hc,
             };
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
+            self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
         if !self.pane_off {
@@ -2033,6 +2078,10 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.modal_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         if self.menu.is_none() && self.search_event(cx, &event) {
             self.after(cx);
             return;
@@ -2122,6 +2171,26 @@ impl App for Shell {
                 }
                 cx.request_redraw_all();
             }
+            // the context menu of a list row (the selection) or of the open message
+            Event::Press { x, y, button: Button::Right, .. } if self.menu.is_none() => {
+                match self.target(cx, x, y) {
+                    Some(Target::ListRow(r)) => {
+                        if !self.mlist.sel.contains(r) { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
+                        self.focus.focus(Fid::List);
+                        self.context_menu(cx, (x, y), true);
+                    }
+                    _ if self.reader_shown() && f.reader.contains(x, y) && self.reader.is_ready() => {
+                        self.focus.focus(Fid::Reader);
+                        self.context_menu(cx, (x, y), false);
+                    }
+                    _ => {}
+                }
+            }
+            Event::ChildFocus(child) => {
+                self.rx.web_focus = child.is_some();
+                if child.is_some() { self.focus.focus(Fid::Reader); }
+                cx.request_redraw_all();
+            }
             Event::Release { x, y, button: Button::Left } => {
                 if let Some(m) = &self.menu {
                     if m.contains(x, y) {
@@ -2202,7 +2271,7 @@ impl App for Shell {
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
             Some(Timer::MarkRead) => {
                 if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
-                    self.mark_read(&id);
+                    self.mark_read(cx, &id);
                     if let Some(r) = self.mlist.index_of(&id).and_then(|i| self.mlist.row_rect(self.list_body(&self.frame(cx)), i)) { cx.request_redraw(r); }
                 }
             }
@@ -2241,6 +2310,8 @@ impl App for Shell {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        // a popup that just opened over the page: its still first, before the frame is shown
+        self.web_before_draw(cx);
         let (w, h) = cx.size();
         let f = self.frame(cx);
         let pal = self.col.pal;
@@ -2282,6 +2353,7 @@ impl App for Shell {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }
+        self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         // the automation channel's screenshots: a frame that drew the whole window
@@ -2297,10 +2369,14 @@ impl App for Shell {
                 }
                 // spent: when it fires it is no longer ours (`Timers::fired`)
                 self.timers.cancel(Timer::Shot);
+                self.shots_done();
+                cx.request_redraw_all();
             } else {
                 cx.request_redraw_all();
             }
         }
+        // the HTML view in its slot (shown, parked under a popup, hidden)
+        self.place_web(cx, &f);
     }
 }
 

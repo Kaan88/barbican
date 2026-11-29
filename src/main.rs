@@ -411,6 +411,25 @@ pub(crate) fn links_off_now() {
     CUR.with(|c| if let Some(c) = c.borrow_mut().as_mut() { drop_links(c); });
 }
 
+/// The reader (U5, src/ui/window/reading.rs) shows message `m`: its body state (None: nothing
+/// open) and the message with its listed attachments, for the page, the remote-content offers and
+/// the local patches (`mail::patch_local`).
+pub(crate) fn set_current(cur: Option<Current>, msg: Option<(Arc<Value>, Vec<Value>)>) {
+    CUR.with(|c| *c.borrow_mut() = cur);
+    CUR_MSG.with(|c| *c.borrow_mut() = msg);
+}
+
+/// "Show images" for the open message: its remote content loads. True when the page must be
+/// shown again (it had remote content that was blocked).
+pub(crate) fn allow_images_now() -> bool {
+    CUR.with(|c| c.borrow_mut().as_mut().is_some_and(|c| { let was = c.allow; c.allow = true; c.remote && !was }))
+}
+
+/// The open body: (it is HTML, it has remote content, the remote content loads, its links are off).
+pub(crate) fn current_state() -> Option<(bool, bool, bool, bool)> {
+    CUR.with(|c| c.borrow().as_ref().map(|c| (c.html.is_some(), c.remote, c.allow, c.links_off)))
+}
+
 /// The open message's reader page: the document, whether it carries our script, and its colour.
 pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, &'static str)> {
     let a = a11y::A11y::from(prefs, a11y::System::detect());

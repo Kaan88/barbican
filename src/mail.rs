@@ -1473,6 +1473,71 @@ fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Resul
     Ok(())
 }
 
+/// How an action on `msgs` (their `mailboxIds` and `$seen` as they are before it) changes the
+/// folder counts: (mailbox id, total change, unread change), one entry per folder. A move (archive,
+/// trash, junk, back to the inbox, a folder) takes each message out of every folder it is in and
+/// into `target` (when known; read there with `read_after`, the "trash and mark read" delete);
+/// a permanent delete only takes them out; read / unread change the unread count of every folder
+/// the message is in. Pure (the window applies it with [`adjust_counts`]).
+pub fn count_deltas(msgs: &[Value], action: &str, target: Option<&str>, permanent: bool, read_after: bool) -> Vec<(String, i64, i64)> {
+    let mut out: Vec<(String, i64, i64)> = Vec::new();
+    let mut add = |id: &str, t: i64, u: i64| {
+        if t == 0 && u == 0 { return; }
+        match out.iter_mut().find(|x| x.0 == id) { Some(x) => { x.1 += t; x.2 += u; } None => out.push((id.to_string(), t, u)) }
+    };
+    let moving = matches!(action, "delete" | "archive" | "spam" | "notspam") || action.starts_with("move:");
+    for m in msgs {
+        let unseen = m["keywords"]["$seen"].as_bool() != Some(true);
+        let boxes: Vec<String> = m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+        match action {
+            "read" if unseen => for b in &boxes { add(b, 0, -1); },
+            "unread" if !unseen => for b in &boxes { add(b, 0, 1); },
+            _ if moving => {
+                // a message already in the target stays there
+                if target.is_some_and(|t| boxes.len() == 1 && boxes[0] == t) && !permanent { continue; }
+                for b in &boxes { add(b, -1, if unseen { -1 } else { 0 }); }
+                if let (Some(t), false) = (target, permanent) { add(t, 1, if unseen && !read_after { 1 } else { 0 }); }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The loaded folders take count changes ([`count_deltas`]) at once: the tree, the window title
+/// and the account's unread badge follow without waiting for the server (the next folder load
+/// replaces them with the server's own).
+pub fn adjust_counts(deltas: &[(String, i64, i64)]) {
+    BOXES.with(|b| {
+        let mut b = b.borrow_mut();
+        for (id, t, u) in deltas {
+            if let Some(m) = b.list.iter_mut().find(|m| m["id"] == id.as_str()) {
+                let total = (m["totalEmails"].as_i64().unwrap_or(0) + t).max(0);
+                let unread = (m["unreadEmails"].as_i64().unwrap_or(0) + u).clamp(0, total.max(0));
+                m["totalEmails"] = json!(total);
+                m["unreadEmails"] = json!(unread);
+            }
+        }
+    });
+}
+
+/// The loaded folder with role `role` (inbox, archive, trash, junk), if there is one.
+pub fn role_folder(role: &str) -> Option<String> {
+    BOXES.with(|b| b.borrow().list.iter().find(|m| m["role"] == role).and_then(|m| m["id"].as_str().map(String::from)))
+}
+
+/// The folder an action puts messages in, when it moves them (None: it does not, or that
+/// folder is not loaded).
+pub fn action_target(action: &str) -> Option<String> {
+    match action {
+        "archive" => role_folder("archive"),
+        "delete" => role_folder("trash"),
+        "spam" => role_folder("junk"),
+        "notspam" => role_folder("inbox"),
+        a => a.strip_prefix("move:").map(String::from),
+    }
+}
+
 /// Mark the row as read locally (the reader opened it).
 pub fn mark_read_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(true));

@@ -1,0 +1,1156 @@
+//! The reader's U5 half of the window: the HTML view (`webview`), the banners and what their
+//! buttons do, the actions (toolbar, context menus, keys) through `actions::run_local` and the
+//! server write on a worker, the composer placeholder, the "Move to" picker, the tag menu, the
+//! attachment cards (open, save, thumbnails), the conversation rows, the still of the page under
+//! a popup or in a screenshot, and the automation channel's reader probes.
+//!
+//! In the demo nothing leaves the process: a link, an unsubscribe, a receipt, an invitation
+//! answer or "open attachment" say what they would do (and the probes record it), so a test run
+//! starts no browser and no other program.
+use super::*;
+use crate::ui::actions::{self, Do, Draft, Kind, Picker, ThumbGuard};
+use crate::ui::reader_pane::{BannerView, Part, ThreadRow};
+use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
+use crate::reader::{Banner, Step};
+use mdshared_ui::controls::button;
+use mdshared_ui::infobar::Severity;
+
+/// What the window's menu is for: the account switcher, or a mail command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick { Acct(Acct), Do(Cmd) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cmd {
+    Compose(Kind),
+    Mail(String),
+    Move,
+    Tag,
+    Phish,
+    DownloadAll,
+    OpenAtt(usize),
+    SaveAtt(usize),
+}
+
+/// Why the page's own picture was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose { Cover, Shot }
+
+/// The reader's U5 state in the window.
+#[derive(Default)]
+pub struct Rx {
+    /// The open message as fetched.
+    pub msg: Option<Arc<Value>>,
+    /// The page's show number, and the one on screen.
+    pub seq: u64,
+    pub revealed: u64,
+    pub shell_ready: bool,
+    pub web_error: Option<String>,
+    /// The next show of this message keeps its links off (a reload, an attached .eml).
+    pub carry: Option<String>,
+    /// Banners closed for the open message.
+    pub closed: HashSet<String>,
+    /// The last action and how it went (the probes).
+    pub last: String,
+    pub draft: Option<Draft>,
+    pub picker: Option<Picker>,
+    pub thumbs: ThumbGuard,
+    /// Links clicked in the page and what was done with them.
+    pub links: Vec<String>,
+    /// A popup covers the page (it is parked, its still drawn).
+    pub covered: bool,
+    /// How the last still was made.
+    pub capture: String,
+    pub preview: Option<(u64, Purpose)>,
+    /// Screenshots that wait for the page's picture.
+    pub shots: Vec<(PathBuf, Sender<String>)>,
+    /// The page has the keyboard.
+    pub web_focus: bool,
+    /// The messages the open mail menu acts on.
+    pub menu_for: Vec<String>,
+    pub place: Option<Place>,
+    /// The picker's row under the pointer.
+    pub hover_pick: Option<usize>,
+}
+
+/// Where the picker's parts are.
+struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect }
+
+const PICK_ROW: f32 = 30.0;
+
+impl Shell {
+    // ---------------- the HTML view ----------------
+
+    /// The view, made on first use. False: there is none here (the text shows).
+    fn web_ok(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if self.web.is_none() && self.rx.web_error.is_none() {
+            match MailWeb::create(cx) {
+                Ok(w) => self.web = Some(w),
+                Err(e) => self.rx.web_error = Some(e),
+            }
+        }
+        self.web.is_some()
+    }
+
+    /// What the view said.
+    pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
+        match ev {
+            WebEvent::Shell => {
+                self.rx.shell_ready = true;
+                if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
+            }
+            WebEvent::Ready(n) => { if let Some(w) = self.web.as_mut() { w.reveal(n); } }
+            WebEvent::Revealed(n) => {
+                if n == self.rx.seq {
+                    self.rx.revealed = n;
+                    self.reader.web_waiting = false;
+                    cx.request_redraw_all();
+                }
+            }
+            WebEvent::Key(KeyName::F(6), mods) => {
+                // F6 leaves the page for the next pane
+                self.focus.key_used();
+                self.focus.next_group(mods.shift);
+                self.rx.web_focus = false;
+                if let Some(w) = &self.web { w.focus(false); }
+                cx.request_redraw_all();
+            }
+            WebEvent::Key(name, mods) => {
+                let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
+                self.focus.focus(Fid::Reader);
+                self.key(cx, KeyPress { name: Some(name), mods, text, repeat: false });
+            }
+            WebEvent::Link(url) => self.follow_link(cx, &url),
+            WebEvent::Preview(n, res) => {
+                let Some((want, purpose)) = self.rx.preview else { return };
+                if want != n { return; }
+                self.rx.preview = None;
+                match res.ok().and_then(|png| image::load_from_memory(&png).ok()).map(|i| i.to_rgba8()) {
+                    Some(img) => {
+                        self.reader.still = Some((img.width(), img.height(), img.into_raw()));
+                        self.reader.show_still = true;
+                        if purpose == Purpose::Cover { self.rx.capture = "CapturePreview (WebView2's own picture; capture_child gave none)".into(); }
+                    }
+                    None => self.rx.capture = "no picture: CapturePreview failed".into(),
+                }
+                if purpose == Purpose::Shot {
+                    self.shots.append(&mut self.rx.shots);
+                    if !self.timers.is_armed(Timer::Shot) { self.timers.arm(Timer::Shot, cx.now()); }
+                }
+                cx.request_redraw_all();
+            }
+        }
+    }
+
+    /// The click-time link policy: the browser, the composer, or nothing (links off).
+    fn follow_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str) {
+        match webview::link_action(url, crate::mailview::links_off()) {
+            LinkAct::Browser(u) if self.demo => {
+                self.rx.links.push(format!("browser {u}"));
+                self.status = format!("Demo: this would open in the browser: {u}");
+            }
+            LinkAct::Browser(u) => { self.rx.links.push(format!("browser {u}")); crate::oauth::open_browser(&u); }
+            LinkAct::Compose(u) => {
+                self.rx.links.push(format!("compose {u}"));
+                let m = crate::mailto::parse(&u);
+                self.rx.draft = Some(Draft {
+                    kind: "New message".into(),
+                    to: m.as_ref().map(|m| m.to.join(", ")).unwrap_or_default(),
+                    cc: m.as_ref().map(|m| m.cc.join(", ")).unwrap_or_default(),
+                    bcc: m.as_ref().map(|m| m.bcc.join(", ")).unwrap_or_default(),
+                    subject: m.map(|m| m.subject).unwrap_or_default(),
+                    of: String::new(),
+                });
+            }
+            LinkAct::Refuse => {
+                self.rx.links.push(format!("refused {url}"));
+                if crate::mailview::links_off() { self.status = "The links of this message are turned off.".into(); }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Shows the open body (`main.rs current_page`: sanitised, its CSP, remote content by the
+    /// policy) in the view.
+    fn show_page(&mut self) {
+        let prefs = settings::snapshot();
+        let Some((html, script, bg)) = crate::current_page(&prefs) else { return };
+        if let Some(w) = self.web.as_mut() {
+            self.rx.seq = w.show(&html, script, bg);
+            self.reader.web_waiting = true;
+        }
+    }
+
+    /// Nothing is open: the page, the body state and the banners' state go.
+    pub(super) fn reader_closed(&mut self) {
+        crate::set_current(None, None);
+        crate::reader::detach();
+        self.rx.msg = None;
+        self.rx.closed.clear();
+        if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); }
+    }
+
+    /// Before the frame is drawn: a popup that just opened over the page takes its still first
+    /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
+    pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
+        let covered = self.menu.is_some() || self.rx.picker.is_some() || self.rx.draft.is_some();
+        let shown = self.rx.place == Some(Place::Shown);
+        if covered && !self.rx.covered && shown && self.reader.html {
+            let img = self.web.as_ref().and_then(|w| w.capture(cx));
+            match img {
+                Some(i) => {
+                    self.reader.still = Some(i);
+                    self.reader.show_still = true;
+                    self.rx.capture = "capture_child (Parent): real pixels".into();
+                }
+                None => {
+                    self.rx.capture = "capture_child gave none: CapturePreview asked".into();
+                    if let Some(n) = self.web.as_mut().and_then(|w| w.preview().ok()) { self.rx.preview = Some((n, Purpose::Cover)); }
+                }
+            }
+        }
+        if !covered && self.rx.covered && self.rx.shots.is_empty() { self.reader.show_still = false; }
+        self.rx.covered = covered;
+    }
+
+    /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
+    pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
+        let Some(w) = self.web.as_ref() else { return };
+        let on = self.reader_shown() && self.view == RailItem::Mail && self.reader.html && self.reader.is_ready();
+        let mut slot = if on { self.reader.web_slot() } else { None };
+        // the status line over the foot of the content stays readable
+        if let (Some(s), false) = (slot.as_mut(), self.status.is_empty()) {
+            let top = f.content.bottom() - 48.0;
+            if s.bottom() > top { s.h = (top - s.y).max(0.0); }
+        }
+        let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), self.rx.covered);
+        w.place(cx, slot.unwrap_or_default(), place);
+        self.rx.place = Some(place);
+    }
+
+    // ---------------- opening ----------------
+
+    /// The open's load landed: the reader takes it, then the page, the banners, the
+    /// conversation and the thumbnails.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn message_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, id: &str, res: Result<(Arc<Value>, Vec<Value>, Option<crate::Prepared>), String>,
+        plan: MarkRead, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
+        let me = self.me();
+        let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
+        if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
+        match res {
+            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client),
+            Err(_) => self.reader_closed(),
+        }
+        self.mark_when_shown(cx, id, plan);
+        cx.request_redraw_all();
+    }
+
+    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>) {
+        let carried = self.rx.carry.take().is_some_and(|c| c == id);
+        let links_off = actions::links_off_at_open(&m, carried);
+        let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
+        let allow = crate::allow_remote(false, &m);
+        let atts = m["attachments"].as_array().cloned().unwrap_or_default();
+        let has_html = prepared.html.is_some();
+        crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
+        self.rx.msg = Some(m.clone());
+        self.rx.closed.clear();
+        // a line about the message before (a refused link, an action) goes with it
+        self.status.clear();
+        match &client {
+            Some(c) => {
+                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot());
+                self.followup(f);
+            }
+            None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
+        }
+        // the conversation's other messages, oldest first
+        let mut thread = thread;
+        thread.sort_by(|a, b| a["receivedAt"].as_str().unwrap_or("").cmp(b["receivedAt"].as_str().unwrap_or("")));
+        self.reader.thread = if thread.len() > 1 {
+            crate::msgload::thread_rows(id, &thread).into_iter().filter(|t| !t.current).map(|t| ThreadRow {
+                initials: rp::initials(&t.sender), id: t.id, sender: t.sender, date: t.date, preview: t.preview, unread: t.unread,
+            }).collect()
+        } else { Vec::new() };
+        self.reader.html = has_html && self.web_ok(cx);
+        if self.reader.html { self.show_page(); }
+        self.refresh_banners();
+        self.want_thumbs();
+    }
+
+    /// The background work a shown message starts (an invitation to read, an automatic receipt).
+    fn followup(&mut self, f: crate::reader::Followup) {
+        if let Some(job) = f.invite {
+            std::thread::spawn(move || {
+                let r = crate::reader::load_invite(job);
+                post::hop(move |sh, cx| { if crate::reader::invite_loaded(r) { sh.refresh_banners(); cx.request_redraw_all(); } });
+            });
+        }
+        if let (Some(m), Session::Live { client, .. }) = (f.auto_receipt, &self.session) {
+            let c = client.clone();
+            std::thread::spawn(move || { let _ = crate::mdn::send(&c, &m, true); });
+        }
+    }
+
+    /// The conversation of `id` among the loaded rows (the demo; the server path fetches it).
+    pub(super) fn listed_thread(&self, id: &str) -> Vec<Value> {
+        let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
+        self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect()
+    }
+
+    // ---------------- banners ----------------
+
+    /// The open message's banners: the spam verdict, remote images blocked, then the reader's
+    /// (phishing, long message, invitation, read receipt, mailing list).
+    pub(crate) fn refresh_banners(&mut self) {
+        let mut v: Vec<BannerView> = Vec::new();
+        if let Some(m) = self.rx.msg.clone() {
+            let headers = m["headers"].as_array().cloned().unwrap_or_default();
+            if let Some(sp) = crate::spam::analyze(&headers).filter(|s| s.verdict != "clean" && !self.rx.closed.contains("spam")) {
+                let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+                let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Move to Junk") };
+                v.push(BannerView {
+                    key: "spam".into(),
+                    severity: if sp.verdict == "spam" { Severity::Error } else { Severity::Warning },
+                    title: if sp.verdict == "spam" { "Spam verdict: this message is likely spam".into() } else { "Spam verdict: this message looks suspicious".into() },
+                    message: sp.detail.clone(),
+                    actions: vec![(a.into(), l.into(), true)],
+                    closable: true,
+                });
+            }
+        }
+        if let Some((true, true, false, _)) = crate::current_state() {
+            if !self.rx.closed.contains("images") {
+                let o = crate::images_offers(false);
+                let mut acts = Vec::new();
+                if o.load_once { acts.push(("show".to_string(), "Show images".to_string(), true)); }
+                if o.trust { acts.push(("trust".to_string(), "Always from this sender".to_string(), true)); }
+                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Privacy)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
+                v.push(BannerView { key: "images".into(), severity: Severity::Warning, title: "Remote images are blocked".into(), message: message.into(), actions: acts, closable: true });
+            }
+        }
+        for b in crate::reader::current_banners() {
+            if self.rx.closed.contains(&b.id) { continue; }
+            let (severity, title, message, actions) = actions::bar_of(&b);
+            v.push(BannerView { key: b.id.clone(), severity, title, message, actions, closable: false });
+        }
+        self.reader.banners = v;
+    }
+
+    /// A banner's button.
+    pub(super) fn banner_action(&mut self, cx: &mut Cx<'_, Msg>, bi: usize, ai: usize) {
+        let Some(b) = self.reader.banners.get(bi).cloned() else { return };
+        let Some((act, label, enabled)) = b.actions.get(ai).cloned() else { return };
+        if !enabled { return; }
+        let id = self.reader.guard.current().unwrap_or("").to_string();
+        self.rx.last = format!("banner {} {act}", b.key);
+        let step = |b: Banner, s: Step| { crate::reader::set_banner_step(&id, b, s); };
+        match (b.key.as_str(), act.as_str()) {
+            ("images", "show") => {
+                if crate::allow_images_now() { self.show_page(); }
+                self.rx.closed.insert("images".into());
+            }
+            ("images", "trust") => {
+                let from = self.rx.msg.as_ref().and_then(|m| m["from"][0]["email"].as_str().map(String::from)).unwrap_or_default();
+                if crate::allow_images_now() { self.show_page(); }
+                self.rx.closed.insert("images".into());
+                if self.demo {
+                    self.status = format!("Demo: images from {from} would load from now on (not remembered).");
+                } else {
+                    let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+                    let on = crate::trustbook::setting_on(&settings::snapshot());
+                    let done: crate::trustbook::Finished = Arc::new(|msg: Option<String>| { post::hop(move |sh, cx| { if let Some(t) = msg { sh.status = t; } cx.request_redraw_all(); }); });
+                    crate::trustbook::trust_sender(done, c, from, on);
+                }
+            }
+            ("spam", a) => { let a = a.to_string(); self.act(cx, vec![id.clone()], &a); }
+            ("unsub", "start") => step(Banner::Unsubscribe, Step::Confirm),
+            ("unsub", "cancel") => step(Banner::Unsubscribe, Step::Idle),
+            ("unsub", "dismiss") => crate::reader::hide_unsubscribe(),
+            ("unsub", "confirm") => self.unsubscribe(cx, &id),
+            ("mdn", "send") => self.on_server(&id, Banner::Receipt, "Read receipt sent.", |c, m| crate::mdn::send(c, m, false)),
+            ("mdn", "ignore") => crate::reader::ignore_receipt(),
+            ("invite", st @ ("accepted" | "tentative" | "declined")) => {
+                let st = st.to_string();
+                let input = crate::reader::invite_answer_input();
+                let said = format!("You answered: {label}.");
+                self.on_server(&id, Banner::Invite, &said, move |c, _| {
+                    let (ev, mine) = input.ok_or("The invitation is not read yet.")?;
+                    crate::invite::answer(c, &ev, &mine, &st).map(|_| ())
+                });
+            }
+            ("phish", "confirm") => {
+                let setup = crate::phish::setup_from_settings();
+                self.on_server(&id, Banner::Phishing, "Reported as phishing.", move |c, m| {
+                    let s = setup.ok_or("Phishing reports are not set up (Settings > Mail).")?;
+                    crate::phish::report(c, m, &s).map_err(|e| match e { crate::phish::Failure::NotReported(e) | crate::phish::Failure::NotMoved(e) => e })
+                });
+            }
+            ("phish", _) => step(Banner::Phishing, Step::Idle),
+            ("trunc", "full") => self.load_full(cx, &id),
+            _ => self.status = format!("{label}: not available here."),
+        }
+        self.refresh_banners();
+        cx.request_redraw_all();
+    }
+
+    /// A banner action that writes to the server: busy, then done or failed (the demo says what
+    /// it would have done and sends nothing).
+    fn on_server(&mut self, id: &str, b: Banner, done: &str, work: impl FnOnce(&jmap::Client, &Value) -> Result<(), String> + Send + 'static) {
+        let Session::Live { client, .. } = &self.session else {
+            crate::reader::set_banner_step(id, b, Step::Done(format!("{done} (Demo: nothing was sent.)")));
+            self.rx.last.push_str(" (demo)");
+            return;
+        };
+        let (c, m, id, done) = (client.clone(), crate::reader::open_message(), id.to_string(), done.to_string());
+        crate::reader::set_banner_step(&id, b, Step::Busy);
+        std::thread::spawn(move || {
+            let res = work(&c, &m);
+            post::hop(move |sh, cx| {
+                let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
+                if crate::reader::set_banner_step(&id, b, s) { sh.refresh_banners(); cx.request_redraw_all(); }
+            });
+        });
+    }
+
+    fn unsubscribe(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        use crate::reader::UnsubHow;
+        match crate::reader::unsub_how() {
+            Some(UnsubHow::Post(url)) => self.on_server(id, Banner::Unsubscribe, "Unsubscribed.", move |_, _| crate::reader::one_click_post(&url)),
+            Some(UnsubHow::Browser(url)) => {
+                self.follow_link(cx, &url);
+                crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Done("The unsubscribe page was opened in the browser.".into()));
+            }
+            Some(UnsubHow::Mail { to, subject, body }) => self.on_server(id, Banner::Unsubscribe, "The unsubscribe email was sent.", move |c, m| crate::reader::send_unsubscribe(c, m, to, subject, body)),
+            Some(UnsubHow::Invalid(e)) => { crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Failed(e)); }
+            None => {}
+        }
+    }
+
+    /// "Load full message": the body again, its links kept off when they were.
+    fn load_full(&mut self, _cx: &mut Cx<'_, Msg>, id: &str) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let (c, id, m) = (client.clone(), id.to_string(), self.rx.msg.clone().unwrap_or_default());
+        crate::reader::set_banner_step(&id, Banner::FullBody, Step::Busy);
+        let off = crate::current_state().is_some_and(|s| s.3);
+        std::thread::spawn(move || {
+            let res = crate::reader::fetch_full_body(&c, &id, &m);
+            post::hop(move |sh, cx| {
+                if !sh.reader.guard.is_open(&id) { return; }
+                match res {
+                    Ok((full, prepared)) => {
+                        crate::reader::full_body_loaded(&c, &id, full.clone(), prepared.clone());
+                        if off { sh.rx.carry = Some(id.clone()); }
+                        let thread = Vec::new();
+                        sh.show_body(cx, &id, Arc::new(full), thread, Some(prepared), Some(c.clone()));
+                    }
+                    Err(e) => { crate::reader::set_banner_step(&id, Banner::FullBody, Step::Failed(e)); sh.refresh_banners(); }
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    // ---------------- actions ----------------
+
+    /// The open message's id, or the list's selection.
+    fn targets(&self, from_list: bool) -> Vec<String> {
+        if from_list {
+            self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
+        } else {
+            self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default()
+        }
+    }
+
+    /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
+    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
+        if ids.is_empty() { return; }
+        let folder = self.open.clone().unwrap_or_default();
+        let open = self.reader.guard.current().unwrap_or("").to_string();
+        match actions::run_local(&ids, action, &folder, &open, &ids) {
+            Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
+            Ok(p) => {
+                self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
+                self.status.clear();
+                self.after_local(cx, &p.plan, &open);
+                if let Session::Live { client, .. } = &self.session {
+                    let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
+                    std::thread::spawn(move || {
+                        let res = mail::apply_remote(&c, &plan);
+                        post::hop(move |sh, cx| {
+                            if !sh.is_live(&c) { return; }
+                            match res {
+                                Ok(()) => { sh.reload_folders(); sh.sync_list(); }
+                                Err(e) => {
+                                    actions::undo_counts(&deltas);
+                                    sh.status = format!("Could not {}: {e}", plan.action);
+                                    sh.rx.last = format!("{} failed: {e}", plan.action);
+                                    sh.folders_changed(cx);
+                                    sh.reload_list();
+                                    sh.reload_folders();
+                                }
+                            }
+                            cx.request_redraw_all();
+                        });
+                    });
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
+        self.mlist.rebuild(mail::list_rows());
+        self.folders_changed(cx);
+        if plan.close_reader {
+            match plan.open_next.clone() {
+                Some(next) => { self.mlist.select_id(&next); self.open_message(cx, &next); }
+                None if self.reading => self.back_to_list(cx),
+                None => self.close_reader(cx),
+            }
+        } else if let Some(m) = (!open.is_empty()).then(|| mail::email(open)).flatten() {
+            // the header follows a star; the banners a spam move
+            if let Some(h) = self.reader.head.as_mut() { h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true); }
+        }
+    }
+
+    /// The composer placeholder for `kind` of the open message (or the list's single selection).
+    pub(super) fn compose(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, from_list: bool) {
+        let id = self.targets(from_list).first().cloned();
+        let m = match (&self.rx.msg, &id) {
+            (Some(m), Some(i)) if m["id"] == i.as_str() => Some(m.as_ref().clone()),
+            (_, Some(i)) => mail::email(i),
+            _ => None,
+        };
+        let Some(m) = m else { self.status = "Open a message to answer it.".into(); return };
+        let login = match &self.session {
+            Session::Live { user, .. } => user.clone(),
+            _ => self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(),
+        };
+        let d = actions::draft_for(kind, &m, &login, &self.me());
+        self.rx.last = format!("compose {} to={} cc={} subject={}", d.kind, d.to, d.cc, d.subject);
+        self.rx.draft = Some(d);
+        cx.request_redraw_all();
+    }
+
+    /// A toolbar button.
+    pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
+        let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
+        let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
+        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        match t {
+            Tool::Move => self.open_picker(cx, false),
+            Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
+            Tool::More => { let r = self.reader.tool_rect(Tool::More).unwrap_or_default(); self.more_menu(cx, (r.right(), r.bottom())); }
+            t => match actions::tool_action(t, flagged, unread, junk) {
+                Some(Do::Compose(k)) => self.compose(cx, k, false),
+                Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a); }
+                None => {}
+            },
+        }
+    }
+
+    /// A mail key (r, R, a, f, s, e, #, Delete, u, I, !) in the list or the reader. True: taken.
+    pub(super) fn mail_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods, from_list: bool) -> bool {
+        if mods.ctrl || mods.alt { return false; }
+        let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
+        match actions::key_do(&text) {
+            Some(Do::Compose(k)) => self.compose(cx, k, from_list),
+            Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
+            None => return false,
+        }
+        true
+    }
+
+    // ---------------- menus ----------------
+
+    fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
+        let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(220.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// The context menu of the open message (`from_list`: of the list's selection) at a point.
+    pub(super) fn context_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), from_list: bool) {
+        let ids = self.targets(from_list);
+        let Some(first) = ids.first().and_then(|i| mail::email(i)).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone())) else { return };
+        let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
+        let unread = first["keywords"]["$seen"].as_bool() != Some(true);
+        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        let one = ids.len() == 1;
+        let d = |c: Cmd| Pick::Do(c);
+        let mut items = Vec::new();
+        if one {
+            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"));
+            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"));
+            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"));
+        }
+        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").sep());
+        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete"));
+        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO));
+        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG));
+        items.push(Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" }).sep());
+        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S"));
+        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!"));
+        if one && !from_list { items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep()); }
+        self.mail_menu(cx, at, ids, items);
+    }
+
+    fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
+        let ids = self.targets(false);
+        let d = |c: Cmd| Pick::Do(c);
+        let mut items = vec![
+            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO),
+            Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG),
+            Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
+        ];
+        if self.reader.atts.len() > 1 { items.push(Item::new(d(Cmd::DownloadAll), "&Download all attachments").icon(mdshared_ui::glyph::DOWNLOAD).sep()); }
+        let mut m = Menu::new(items, at.0, at.1, true).access_keys(true).min_width(220.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// Reply all's menu half: the three ways to answer.
+    pub(super) fn reply_menu(&mut self, cx: &mut Cx<'_, Msg>) {
+        let r = self.reader.tool_rect(Tool::ReplyAll).unwrap_or_default();
+        let d = |k: Kind| Pick::Do(Cmd::Compose(k));
+        let items = vec![
+            Item::new(d(Kind::Reply), "&Reply").icon(icons::REPLY).hint("R"),
+            Item::new(d(Kind::ReplyAll), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
+            Item::new(d(Kind::Forward), "&Forward").icon(icons::FWD).hint("F"),
+        ];
+        let ids = self.targets(false);
+        self.mail_menu(cx, (r.x, r.bottom()), ids, items);
+    }
+
+    /// The tags, checked where the first message has them (Bulwark's "Tag as…", numbered).
+    pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
+        let ids = self.targets(from_list);
+        let first = ids.first().and_then(|i| mail::email(i));
+        let items: Vec<Item<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
+            let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
+            let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
+            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).checked(on).icon(icons::TAG);
+            if i < 9 { it = it.hint((i + 1).to_string()); }
+            it
+        }).collect();
+        if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
+        self.mail_menu(cx, at, ids, items);
+    }
+
+    /// A mail command chosen from a menu.
+    pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
+        let ids = std::mem::take(&mut self.rx.menu_for);
+        let from_list = ids.len() != 1 || self.reader.guard.current() != ids.first().map(String::as_str);
+        match c {
+            Cmd::Compose(k) => self.compose(cx, k, from_list),
+            Cmd::Mail(a) => self.act(cx, ids, &a),
+            Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
+            Cmd::Tag => { let p = self.pointer; self.rx.menu_for = ids; let ids = std::mem::take(&mut self.rx.menu_for); self.tag_menu_for(cx, ids, p); }
+            Cmd::Phish => match crate::reader::ask_phishing() {
+                Ok(()) if self.demo => { self.status = "Demo: reporting phishing needs a server.".into(); }
+                Ok(()) => { self.refresh_banners(); }
+                Err(e) => self.status = e,
+            },
+            Cmd::DownloadAll => self.download_all(cx),
+            Cmd::OpenAtt(i) => self.open_att(cx, i),
+            Cmd::SaveAtt(i) => self.save_att(cx, i),
+        }
+        cx.request_redraw_all();
+    }
+
+    fn tag_menu_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, at: (f32, f32)) {
+        let from_list = self.reader.guard.current() != ids.first().map(String::as_str);
+        self.tag_menu(cx, from_list, at);
+    }
+
+    // ---------------- the "Move to" picker ----------------
+
+    pub(super) fn open_picker(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool) {
+        let ids = self.targets(from_list);
+        self.open_picker_for(cx, ids);
+    }
+
+    fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+        if ids.is_empty() { return; }
+        let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
+        let current = self.open.clone().unwrap_or_default();
+        self.rx.picker = Some(Picker::new(&rows, &current, ids));
+        cx.request_redraw_all();
+    }
+
+    /// The picker's choice: the messages move there.
+    fn picker_move(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(p) = self.rx.picker.take() else { return };
+        if let Some(to) = p.chosen().cloned() { self.act(cx, p.ids, &format!("move:{to}")); }
+        cx.request_redraw_all();
+    }
+
+    fn picker_geo(&self, cx: &Cx<'_, Msg>) -> Option<PickerGeo> {
+        let p = self.rx.picker.as_ref()?;
+        let f = self.frame(cx);
+        let w = 380.0f32.min(f.content.w - 24.0);
+        let h = 460.0f32.min(f.content.h - 24.0);
+        let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h);
+        let list = Rect::new(panel.x + 12.0, panel.y + 52.0, panel.w - 24.0, panel.h - 52.0 - 56.0);
+        let rows = p.outline.visible().iter().enumerate().map(|(i, _)| (i, Rect::new(list.x, list.y + i as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
+            .filter(|(_, r)| r.bottom() > list.y && r.y < list.bottom()).collect();
+        let ok = Rect::new(panel.right() - 12.0 - 96.0, panel.bottom() - 44.0, 96.0, 32.0);
+        let cancel = Rect::new(ok.x - 8.0 - 96.0, ok.y, 96.0, 32.0);
+        Some(PickerGeo { panel, list, rows, cancel, ok })
+    }
+
+    fn draw_picker(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        let Some(g) = self.picker_geo(cx) else { return };
+        let Some(pk) = self.rx.picker.as_ref() else { return };
+        let pal = self.col.pal;
+        let m = self.m;
+        let (w, h) = cx.size();
+        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
+        p.shadow(g.panel, 10.0, pal.dark);
+        p.frame(g.panel, 10.0, pal.popup, pal.line);
+        let n = pk.ids.len();
+        let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
+        p.text(Face::Semibold, m.text_title, g.panel.x + 16.0, g.panel.y + 26.0, &title, pal.text, g.panel.w - 32.0);
+        let clip = p.clip(g.list);
+        let sel = pk.outline.selected_index();
+        for (i, r) in &g.rows {
+            let row = &pk.outline.visible()[*i];
+            if sel == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.selection); }
+            else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
+            let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
+            let x = r.x + 10.0 + row.depth as f32 * m.indent;
+            if !icon.is_empty() { p.icon(icon, m.icon, x + 8.0, r.cy(), pal.text); }
+            p.text(Face::Ui, m.text, x + 24.0, r.cy(), &name, pal.text, r.right() - x - 30.0);
+        }
+        p.restore(clip);
+        for (r, label, kind) in [(g.cancel, "Cancel", button::Kind::Secondary), (g.ok, "Move", button::Kind::Primary)] {
+            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), disabled: label == "Move" && sel.is_none(), ..Default::default() });
+        }
+    }
+
+    // ---------------- the composer placeholder ----------------
+
+    fn draft_geo(&self, cx: &Cx<'_, Msg>) -> (Rect, Rect) {
+        let f = self.frame(cx);
+        let w = 520.0f32.min(f.content.w - 24.0);
+        let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - 140.0).round(), w, 280.0);
+        (panel, Rect::new(panel.right() - 16.0 - 96.0, panel.bottom() - 48.0, 96.0, 32.0))
+    }
+
+    fn draw_draft(&self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        let Some(d) = &self.rx.draft else { return };
+        let (panel, close) = self.draft_geo(cx);
+        let pal = self.col.pal;
+        let m = self.m;
+        let (w, h) = cx.size();
+        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
+        p.shadow(panel, 10.0, pal.dark);
+        p.frame(panel, 10.0, pal.popup, pal.line);
+        p.text(Face::Semibold, m.text_title, panel.x + 20.0, panel.y + 28.0, &d.kind, pal.text, panel.w - 40.0);
+        p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 52.0, "The composer comes in U6. It will open with:", pal.muted, panel.w - 40.0);
+        let mut y = panel.y + 86.0;
+        for (k, v) in [("To", &d.to), ("Cc", &d.cc), ("Bcc", &d.bcc), ("Subject", &d.subject)] {
+            if v.is_empty() && k != "To" && k != "Subject" { continue; }
+            p.text(Face::Semibold, m.text, panel.x + 20.0, y, k, pal.muted, 70.0);
+            p.text(Face::Ui, m.text, panel.x + 96.0, y, if v.is_empty() { "\u{2014}" } else { v }, pal.text, panel.w - 116.0);
+            y += 28.0;
+        }
+        button::draw(p, &pal, close, "Close", button::Kind::Primary, button::Look { hovered: close.contains(self.pointer.0, self.pointer.1), ..Default::default() });
+    }
+
+    /// The picker and the composer placeholder over the window (after the content, before the menu).
+    pub(super) fn draw_modals(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        self.draw_picker(cx, p);
+        self.draw_draft(cx, p);
+    }
+
+    /// Events while the picker or the composer placeholder is up: they take them all. True: taken.
+    pub(super) fn modal_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.rx.draft.is_some() {
+            let (panel, close) = self.draft_geo(cx);
+            match event {
+                Event::Press { x, y, .. } if close.contains(*x, *y) || !panel.contains(*x, *y) => { self.rx.draft = None; }
+                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; }
+                Event::PointerMove { x, y } => { self.pointer = (*x, *y); }
+                Event::Key(_) | Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                _ => return false,
+            }
+            cx.request_redraw_all();
+            return true;
+        }
+        if self.rx.picker.is_none() { return false; }
+        let Some(g) = self.picker_geo(cx) else { return false };
+        match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                self.rx.hover_pick = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)).map(|(i, _)| *i);
+            }
+            Event::Press { x, y, clicks, .. } => {
+                if !g.panel.contains(*x, *y) || g.cancel.contains(*x, *y) { self.rx.picker = None; }
+                else if g.ok.contains(*x, *y) { self.picker_move(cx); }
+                else if let Some((i, _)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
+                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| r.id.clone()));
+                    if let (Some(p), Some(id)) = (self.rx.picker.as_mut(), id) { p.outline.select(&id); }
+                    if *clicks == 2 { self.picker_move(cx); }
+                }
+            }
+            Event::Wheel { dy, .. } => {
+                if let Some(p) = self.rx.picker.as_mut() {
+                    let max = (p.outline.visible().len() as f32 * PICK_ROW - g.list.h).max(0.0);
+                    p.scroll = (p.scroll - dy).clamp(0.0, max);
+                }
+            }
+            Event::Key(k) => match &k.name {
+                Some(KeyName::Escape) => self.rx.picker = None,
+                Some(KeyName::Enter) => self.picker_move(cx),
+                Some(n) => {
+                    let key = match n {
+                        KeyName::Up => outline::Key::Up, KeyName::Down => outline::Key::Down, KeyName::Home => outline::Key::Home, KeyName::End => outline::Key::End,
+                        KeyName::Left => outline::Key::Left, KeyName::Right => outline::Key::Right, KeyName::PageUp => outline::Key::PageUp, KeyName::PageDown => outline::Key::PageDown,
+                        _ => return true,
+                    };
+                    let page = (g.list.h / PICK_ROW) as usize;
+                    if let Some(p) = self.rx.picker.as_mut() {
+                        p.outline.key(key, page);
+                        if let Some(i) = p.outline.selected_index() {
+                            let top = i as f32 * PICK_ROW;
+                            if top < p.scroll { p.scroll = top; }
+                            if top + PICK_ROW > p.scroll + g.list.h { p.scroll = top + PICK_ROW - g.list.h; }
+                        }
+                    }
+                }
+                None => {}
+            },
+            Event::Release { .. } | Event::Text(_) => {}
+            _ => return false,
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    // ---------------- the pane's parts ----------------
+
+    /// A press on a part of the pane (banner buttons, cards, conversation rows, Reply all's menu).
+    pub(super) fn reader_part(&mut self, cx: &mut Cx<'_, Msg>, part: Part) {
+        match part {
+            Part::Banner(b, a) => self.banner_action(cx, b as usize, a as usize),
+            Part::BannerClose(b) => {
+                if let Some(v) = self.reader.banners.get(b as usize) { self.rx.closed.insert(v.key.clone()); }
+                self.refresh_banners();
+            }
+            Part::Att(i) => self.open_att(cx, i as usize),
+            Part::AttSave(i) => self.save_att(cx, i as usize),
+            Part::DownloadAll => self.download_all(cx),
+            Part::Thread(i) => {
+                if let Some(id) = self.reader.thread.get(i as usize).map(|t| t.id.clone()) {
+                    if self.mlist.index_of(&id).is_some() { self.mlist.select_id(&id); }
+                    self.open_message(cx, &id);
+                }
+            }
+            Part::ThreadMore => self.reader.thread_all = true,
+            Part::ReplyMenu => self.reply_menu(cx),
+        }
+        cx.request_redraw_all();
+    }
+
+    // ---------------- attachments ----------------
+
+    fn att_value(&self, i: usize) -> Option<Value> {
+        let a = self.reader.atts.get(i)?;
+        let m = self.rx.msg.as_ref()?;
+        Some(m["attachments"].get(a.index)?.clone())
+    }
+
+    /// The bytes of attachment `a`: the demo's own, or a download (blocking: a worker).
+    fn att_bytes(c: Option<&jmap::Client>, a: &Value) -> Result<Vec<u8>, String> {
+        match c {
+            Some(c) => crate::tnef::fetch(c, a),
+            None => Ok(demo::blob_bytes(a["blobId"].as_str().unwrap_or(""), a["name"].as_str().unwrap_or(""))),
+        }
+    }
+
+    /// Opens an attachment (OLD main.rs: into the mail temp folder, then the system's app). The
+    /// demo writes the file and says so; it starts no program.
+    pub(super) fn open_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        let Some(a) = self.att_value(i) else { return };
+        let name = crate::attachments::save_name(&a);
+        let dir = crate::platform::mail_temp_dir();
+        let path = dir.join(&name);
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let res = Self::att_bytes(Some(&c), &a).and_then(|b| { std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?; std::fs::write(&path, b).map_err(|e| e.to_string()) });
+                    post::hop(move |sh, cx| {
+                        match res {
+                            Ok(()) => { crate::oauth::open_browser(&path.to_string_lossy()); sh.rx.last = format!("opened {}", path.display()); }
+                            Err(e) => { sh.status = format!("Could not open {name}: {e}"); sh.rx.last = format!("open failed: {e}"); }
+                        }
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+            _ => {
+                let res = Self::att_bytes(None, &a).and_then(|b| { std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?; std::fs::write(&path, b).map_err(|e| e.to_string()) });
+                self.rx.last = match res { Ok(()) => format!("open {} (demo: written, not opened)", path.display()), Err(e) => format!("open failed: {e}") };
+                self.status = format!("Demo: {name} was written to the mail temp folder; it is not opened.");
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Saves an attachment where the user says (a save dialog; the automation channel's
+    /// queued path).
+    pub(super) fn save_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        let Some(a) = self.att_value(i) else { return };
+        let name = crate::attachments::save_name(&a);
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+        let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
+        let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.rx.last = "save cancelled".into(); return };
+        let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+        std::thread::spawn(move || {
+            let res = Self::att_bytes(c.as_deref(), &a).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+            post::hop(move |sh, cx| {
+                sh.rx.last = match &res { Ok(()) => format!("saved {}", path.display()), Err(e) => format!("save failed: {e}") };
+                sh.status = match res { Ok(()) => format!("Saved {}", path.display()), Err(e) => format!("Could not save {name}: {e}") };
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
+    }
+
+    fn download_all(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(m) = self.rx.msg.clone() else { return };
+        let atts: Vec<Value> = self.reader.atts.iter().filter_map(|a| m["attachments"].get(a.index).cloned()).collect();
+        let name = crate::reader::bundle_name(m["subject"].as_str().unwrap_or(""));
+        let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { self.rx.last = "save cancelled".into(); return };
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let said = crate::reader::download_all_to(&c, &atts, &path);
+                    post::hop(move |sh, cx| { sh.rx.last = format!("download all: {said}"); sh.status = said; cx.request_redraw_all(); });
+                });
+            }
+            _ => {
+                let entries: Vec<crate::zip::Entry> = atts.iter().map(|a| crate::zip::Entry { name: crate::attachments::save_name(a), data: Self::att_bytes(None, a).unwrap_or_default() }).collect();
+                let res = crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+                self.rx.last = match res { Ok(()) => format!("download all: saved {}", path.display()), Err(e) => format!("download all failed: {e}") };
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The thumbnails the cards lack (the guard decides; a fetch per blob, on a worker).
+    fn want_thumbs(&mut self) {
+        let on = settings::bool_pref("attachmentImagePreviewsEnabled", true);
+        let login = self.login_key();
+        let Some(m) = self.rx.msg.clone() else { return };
+        for a in self.reader.atts.clone() {
+            let Some(v) = m["attachments"].get(a.index).cloned() else { continue };
+            if !self.rx.thumbs.want(&login, &v, on) { continue; }
+            match &self.session {
+                Session::Live { client, .. } => {
+                    let (c, login) = (client.clone(), login.clone());
+                    std::thread::spawn(move || {
+                        let r = crate::attachments::fetch_thumb(&c, &a.blob, &a.name, &a.mime);
+                        post::hop(move |sh, cx| { sh.thumb_landed(&login, &a.blob, r); cx.request_redraw_all(); });
+                    });
+                }
+                _ => {
+                    let r = crate::attachments::thumbnail(&demo::blob_bytes(&a.blob, &a.name));
+                    self.thumb_landed(&login, &a.blob, r);
+                }
+            }
+        }
+    }
+
+    fn thumb_landed(&mut self, login: &str, blob: &str, r: Option<crate::ui_types::Raster>) {
+        if let Some(t) = self.rx.thumbs.landed(login, blob, r) {
+            for a in self.reader.atts.iter_mut().filter(|a| a.blob == blob) { a.thumb = Some(t.clone()); }
+        }
+    }
+
+    /// Whose thumbnails these are (a result for another login is not shown).
+    fn login_key(&self) -> String {
+        match &self.session { Session::Live { user, .. } => user.clone(), Session::Demo { account } => format!("demo:{account}"), _ => String::new() }
+    }
+
+    // ---------------- screenshots ----------------
+
+    /// A screenshot is asked for while the page is on screen: the painter has no page pixels,
+    /// so WebView2's own picture is drawn in the slot first. False: nothing to wait for.
+    pub(super) fn shot_waits(&mut self, path: PathBuf, reply: &Sender<String>) -> bool {
+        if !(self.reader.html && self.rx.place == Some(Place::Shown)) && !(self.rx.covered && self.reader.html && self.reader.still.is_none()) { return false; }
+        let Some(n) = self.web.as_mut().and_then(|w| w.preview().ok()) else { return false };
+        self.rx.preview = Some((n, Purpose::Shot));
+        self.rx.shots.push((path, reply.clone()));
+        true
+    }
+
+    /// The shots were written: the page shows itself again.
+    pub(super) fn shots_done(&mut self) {
+        if !self.rx.covered { self.reader.show_still = false; }
+    }
+
+    // ---------------- the automation channel ----------------
+
+    /// The reader's probe (`reader`).
+    pub(super) fn reader_probe(&self, cx: &Cx<'_, Msg>) -> Value {
+        let st = crate::current_state();
+        let folder = self.open.clone().unwrap_or_default();
+        let counts = mail::folder_rows().into_iter().find(|f| f.id == folder).map(|f| json!({"total": f.total, "unread": f.unread}));
+        json!({
+            "id": self.reader.guard.current(),
+            "shown": match &self.reader.shown { rp::Shown::Ready => "ready".to_string(), rp::Shown::Loading => "loading".into(), rp::Shown::Failed(e) => format!("failed: {e}"), rp::Shown::Empty => "empty".into(), rp::Shown::Many(n) => format!("{n} selected") },
+            "subject": self.reader.head.as_ref().map(|h| h.subject.clone()),
+            "flagged": self.reader.head.as_ref().map(|h| h.flagged),
+            "html": self.reader.html,
+            "web": {
+                "made": self.web.is_some(), "error": self.rx.web_error, "shell": self.rx.shell_ready, "seq": self.rx.seq, "revealed": self.rx.revealed,
+                "waiting": self.reader.web_waiting, "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
+                "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "focus": self.rx.web_focus,
+            },
+            "remote": st.map(|s| s.1), "images": st.map(|s| s.2), "links_off": st.map(|s| s.3),
+            "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,
+                "actions": b.actions.iter().map(|a| json!({"id": a.0, "label": a.1, "enabled": a.2})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "thread": self.reader.thread.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            "thread_all": self.reader.thread_all,
+            "attachments": self.reader.atts.iter().map(|a| json!({"name": a.name, "size": a.size, "thumb": a.thumb.is_some()})).collect::<Vec<_>>(),
+            "last": self.rx.last,
+            "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
+            "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
+            "menu": self.menu.as_ref().map(|m| m.items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
+            "links": self.rx.links,
+            "folder_counts": counts,
+            "inbox_unread": self.accounts.get(self.active).map(|a| a.unread),
+            "status": self.status,
+            "focus": self.focus.focused().map(|f| format!("{f:?}")),
+            "size": cx.size(),
+        })
+    }
+
+    /// The reader's automation commands. None: not one of them.
+    pub(super) fn reader_command(&mut self, cx: &mut Cx<'_, Msg>, cmd: &str, rest: &str) -> Option<String> {
+        let mut args = rest.split_whitespace();
+        Some(match cmd {
+            "reader" => self.reader_probe(cx).to_string(),
+            "act" => {
+                let action = args.next().unwrap_or("");
+                let ids: Vec<String> = args.map(String::from).collect();
+                let ids = if ids.is_empty() { self.targets(false) } else { ids };
+                if action.is_empty() || ids.is_empty() { return Some("usage: act ACTION [ID..] (the open message by default)".into()); }
+                self.act(cx, ids, action);
+                format!("ok {}", self.rx.last)
+            }
+            "tool" => {
+                let t = match rest { "reply" => Tool::Reply, "reply-all" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
+                    "spam" => Tool::Spam, "move" => Tool::Move, "tag" => Tool::Tag, "unread" => Tool::Unread, "star" => Tool::Star, "more" => Tool::More, _ => return Some("usage: tool reply|reply-all|forward|archive|delete|spam|move|tag|unread|star|more".into()) };
+                self.reader_tool(cx, t);
+                format!("ok {}", self.rx.last)
+            }
+            "reply-menu" => { self.reply_menu(cx); "ok".into() }
+            "ctx" => {
+                let from_list = rest == "list";
+                let at = if from_list {
+                    self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&self.frame(cx)), r)).map(|r| (r.x + 80.0, r.cy())).unwrap_or(self.pointer)
+                } else { self.reader.web_slot().or(Some(self.reader.view())).map(|r| (r.x + 60.0, r.y + 40.0)).unwrap_or(self.pointer) };
+                self.context_menu(cx, at, from_list);
+                "ok".into()
+            }
+            "menu-pick" => {
+                let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
+                let want = rest.trim().to_lowercase();
+                let i = rest.trim().parse::<usize>().ok().or_else(|| m.items.iter().position(|it| it.label.replace('&', "").to_lowercase().starts_with(&want)));
+                let Some(i) = i else { return Some(format!("no item {rest}")) };
+                let r = m.row_rect(i);
+                m.pointer(r.cx(), r.cy());
+                // not laid out where the pointer went: the keyboard's way down to it
+                if m.chosen() != m.items.get(i).map(|it| it.id.clone()) {
+                    m.pointer(-1.0, -1.0);
+                    for _ in 0..=i { m.step(true); }
+                }
+                match m.chosen() {
+                    Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
+                    None => "that item cannot be chosen".into(),
+                }
+            }
+            "picker" => match rest {
+                "" => { self.open_picker(cx, false); "ok".into() }
+                "move" => { self.picker_move(cx); format!("ok {}", self.rx.last) }
+                "cancel" => { self.rx.picker = None; cx.request_redraw_all(); "ok".into() }
+                id => match self.rx.picker.as_mut() {
+                    Some(p) if p.outline.contains(&id.to_string()) => { p.outline.select(&id.to_string()); cx.request_redraw_all(); "ok".into() }
+                    Some(_) => format!("no folder {id} in the picker"),
+                    None => "no picker (picker opens it)".into(),
+                },
+            },
+            "move" => {
+                let to = rest.trim();
+                if self.tree.folder(to).is_none() { return Some(format!("no folder {to}")); }
+                let ids = self.targets(false);
+                self.act(cx, ids, &format!("move:{to}"));
+                format!("ok {}", self.rx.last)
+            }
+            "tag" => {
+                let id = rest.trim();
+                let ids = self.targets(false);
+                let on = ids.first().and_then(|i| mail::email(i)).is_some_and(|m| m["keywords"][format!("$label:{id}").as_str()].as_bool() == Some(true));
+                self.act(cx, ids, &format!("{}:{id}", if on { "untag" } else { "tag" }));
+                format!("ok {}", self.rx.last)
+            }
+            "tag-menu" => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); "ok".into() }
+            "compose" => {
+                let k = match rest { "reply" => Kind::Reply, "reply-all" => Kind::ReplyAll, "forward" => Kind::Forward, _ => return Some("usage: compose reply|reply-all|forward".into()) };
+                self.compose(cx, k, false);
+                format!("ok {}", self.rx.last)
+            }
+            "draft" if rest == "close" => { self.rx.draft = None; cx.request_redraw_all(); "ok".into() }
+            "banner" => {
+                let (key, act) = (args.next().unwrap_or(""), args.next().unwrap_or(""));
+                let found = self.reader.banners.iter().enumerate().find(|(_, b)| b.key == key)
+                    .and_then(|(bi, b)| b.actions.iter().position(|a| a.0 == act).map(|ai| (bi, ai)));
+                match found {
+                    Some((bi, ai)) => { self.banner_action(cx, bi, ai); format!("ok {}", self.rx.last) }
+                    None if act == "close" => {
+                        self.rx.closed.insert(key.to_string());
+                        self.refresh_banners();
+                        cx.request_redraw_all();
+                        "ok".into()
+                    }
+                    None => format!("no banner {key} with action {act}"),
+                }
+            }
+            "att" => {
+                let (what, n) = (args.next().unwrap_or(""), args.next().and_then(|s| s.parse::<usize>().ok()));
+                match (what, n) {
+                    ("open", Some(i)) => { self.open_att(cx, i); format!("ok {}", self.rx.last) }
+                    ("save", Some(i)) => { self.save_att(cx, i); "ok (the answer is in reader.last when written)".into() }
+                    ("all", _) => { self.download_all(cx); format!("ok {}", self.rx.last) }
+                    _ => "usage: att open|save N | att all".into(),
+                }
+            }
+            "thread" => match rest {
+                "more" => { self.reader_part(cx, Part::ThreadMore); "ok".into() }
+                n => match n.parse::<u16>() { Ok(i) => { self.reader_part(cx, Part::Thread(i)); format!("ok {:?}", self.reader.guard.current()) } Err(_) => "usage: thread N|more".into() },
+            },
+            "link" => { self.follow_link(cx, rest.trim()); format!("ok {}", self.rx.links.last().cloned().unwrap_or_default()) }
+            "web-key" => match mdshared_ui::keys::parse(rest) {
+                Some(chord) => { self.web_event(cx, WebEvent::Key(chord.key, chord.mods)); "ok".into() }
+                None => format!("unknown key {rest}"),
+            },
+            "web-nav" => {
+                let (allow, link) = webview::navigation(rest.trim(), self.rx.shell_ready, crate::mailview::links_off());
+                if let Some(u) = link { self.follow_link(cx, &u); }
+                format!("allow {allow}")
+            }
+            _ => return None,
+        })
+    }
+}
