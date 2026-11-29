@@ -3,12 +3,15 @@
 //! it, and draws it. Work that blocks (a restore, a folder or list load) runs on a worker and
 //! comes back through `post::hop`; the window never waits.
 //!
-//! U4a: the message list and the reader are labelled empty panes (U4b fills them), the sign-in
-//! screen is a placeholder that shows the restore's status line, and the account switcher's
-//! "Add account", "Manage accounts", "Unified inbox" and "Sign out" only say so.
+//! U4b: the message list (`list`), the read-only reader (`reader_pane`), the search, and the
+//! sign-in screen (`signin`). The account switcher's "Add account", "Manage accounts" and
+//! "Unified inbox" still only say so; the reader's actions come in U5.
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
+use super::list::{self as mlist, Hit, MessageList};
 use super::metrics::{dark_from, Colours, Metrics};
+use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
+use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
 use super::{background, demo, icons, post, shot, Msg};
 use crate::{app, jmap, mail, settings};
@@ -24,6 +27,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{self, Item, MarkedItem, Menu};
 use mdshared_ui::outline;
 use mdshared_ui::overlay::Bubble;
+use mdshared_ui::rows::Nav;
 use mdshared_ui::splitter::{self, Axis, Side, Splitter};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::{glyph, pane, platform, window_state};
@@ -37,8 +41,10 @@ use std::time::Duration;
 /// What has the keyboard: the panes F6 moves between (`G*`) and the stops inside them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fid {
-    GTitle, GRail, GSide, GList, GReader,
+    GTitle, GRail, GSide, GList, GReader, GSign,
     Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
+    /// A part of the sign-in form.
+    Sign(signin::Part),
 }
 
 /// What the pointer is over.
@@ -57,6 +63,20 @@ enum Target {
     Strip(usize),
     SideGrip,
     ListGrip,
+    /// A row of the message list, by its position.
+    ListRow(usize),
+    /// A button of the reader's toolbar.
+    Tool(Tool),
+    /// A part of the sign-in form.
+    Sign(signin::Part),
+}
+
+/// Where the list's rows come from in the demo (the server path keeps its own filter).
+#[derive(Clone, Debug, PartialEq)]
+enum DemoList {
+    Folder(String),
+    /// A search's hits, as (folder, index) pairs (`demo::search`).
+    Search(Vec<(String, usize)>),
 }
 
 /// The account switcher's items.
@@ -106,18 +126,76 @@ pub struct Shell {
     search: FramedField,
     search_input: FieldInput,
     over_clear: bool,
-    ime: bool,
+    /// The text field the input method is pointed at.
+    ime: Option<Fid>,
+    /// A sign-out is running on its worker.
+    signing_out: bool,
     focus: Focus<Fid>,
     hover: Option<Target>,
     pressed: Option<Target>,
     /// Where the pointer was last (the wheel scrolls what is under it).
     pointer: (f32, f32),
+    /// Where the last pointer move was (a scrollbar widens as the pointer comes in).
+    last_move: (f32, f32),
     menu: Option<Menu<Acct>>,
     timers: Timers,
     push_types: HashSet<String>,
     blink: Option<Duration>,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
+    /// The message list, the reader and how they are placed (Settings > Reading pane:
+    /// right, or off, where an opened message takes the list's place until Back).
+    mlist: MessageList,
+    reader: Reader,
+    pane_off: bool,
+    /// The pane is off and a message took the list's place.
+    reading: bool,
+    toolbar: ToolbarAt,
+    /// The search the list shows (None: the folder's own list).
+    searching: Option<String>,
+    /// The demo's clock (fixed at its start, so the dates and pages agree) and its list.
+    demo_now: i64,
+    demo_list: Option<DemoList>,
+    /// The sign-in form and the server settings a sign-out resets.
+    signin: SignIn,
+    srv: crate::server_settings::Shared,
+    /// The size of the demo's long message (`long BYTES`).
+    long_bytes: usize,
+}
+
+/// The line under the list with the reading pane off.
+const HINT_H: f32 = 28.0;
+
+/// Whether two rectangles overlap (a pane is drawn only where the frame's damage reaches).
+fn meets(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// The smallest rectangle around both.
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
+/// What the search field's text asks of the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchStep {
+    /// The same search, or no search and no text: nothing.
+    Nothing,
+    /// The text was emptied: the folder's own list again.
+    Restore,
+    Run(String),
+}
+
+/// The step for the field's `text` when `running` is the search the list shows.
+fn search_step(text: &str, running: Option<&str>) -> SearchStep {
+    let t = text.trim();
+    match running {
+        _ if t.is_empty() && running.is_none() => SearchStep::Nothing,
+        Some(_) if t.is_empty() => SearchStep::Restore,
+        Some(r) if r == t => SearchStep::Nothing,
+        _ => SearchStep::Run(t.to_string()),
+    }
 }
 
 impl Shell {
@@ -150,17 +228,30 @@ impl Shell {
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: FieldInput::new(),
             over_clear: false,
-            ime: false,
+            ime: None,
+            signing_out: false,
             focus: Focus::new(),
             hover: None,
             pressed: None,
             pointer: (0.0, 0.0),
+            last_move: (-1.0, -1.0),
             menu: None,
             timers: Timers::new(),
             push_types: HashSet::new(),
             blink: None,
             shots: Vec::new(),
             status: String::new(),
+            mlist: MessageList::new(mail::row_height(&settings::Settings::load()), m.list_head),
+            reader: Reader::new(),
+            pane_off: settings::str_pref("mailLayout", "split") == "focus",
+            reading: false,
+            toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
+            searching: None,
+            demo_now: 0,
+            demo_list: None,
+            signin: SignIn::default(),
+            srv: Default::default(),
+            long_bytes: 1_000_000,
         }
     }
 
@@ -168,7 +259,45 @@ impl Shell {
 
     fn frame(&self, cx: &Cx<'_, Msg>) -> Frame {
         let (w, h) = cx.size();
-        layout::frame(w, h, &self.m, &self.side, &self.list)
+        let mut f = layout::frame(w, h, &self.m, &self.side, &self.list);
+        // the reading pane off: the list (or the message opened from it) has the whole content
+        if self.pane_off {
+            f.list = f.content;
+            f.reader = f.content;
+            f.list_grip = Rect::default();
+        }
+        // signed out: the title row has no search
+        if self.signed_out() { f.search = None; }
+        f
+    }
+
+    fn signed_out(&self) -> bool { matches!(self.session, Session::SignIn(_)) }
+
+    /// The list pane's rows, under its head.
+    fn list_body(&self, f: &Frame) -> Rect {
+        // with the pane off a line at the foot says how a message opens
+        let foot = if self.pane_off { HINT_H } else { 0.0 };
+        Rect::new(f.list.x, f.list.y + self.m.pane_head, f.list.w, (f.list.h - self.m.pane_head - foot).max(0.0))
+    }
+
+    /// Whether the list pane is drawn (the mail view, signed in, no message over it).
+    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading }
+
+    /// Whether the reader is drawn.
+    fn reader_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading) }
+
+    /// The live session's client, when `c` is still it (a worker's answer for a session that
+    /// ended or was replaced meanwhile is dropped).
+    fn is_live(&self, c: &Arc<jmap::Client>) -> bool {
+        matches!(&self.session, Session::Live { client, .. } if Arc::ptr_eq(client, c))
+    }
+
+    /// The user's own addresses, for "me" in the reader's header.
+    fn me(&self) -> Vec<String> {
+        match self.session {
+            Session::Demo { account } => demo::accounts().get(account).map(|a| vec![a.email.clone()]).unwrap_or_default(),
+            _ => crate::my_addrs(&self.shared),
+        }
     }
 
     fn folded(&self) -> bool { self.side.collapsed() == Some(Side::A) }
@@ -176,6 +305,7 @@ impl Shell {
     // ---------------- the session: demo and real ----------------
 
     fn start_demo(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.demo_now = chrono::Utc::now().timestamp();
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account { name: a.name, email: a.email, unread: demo::inbox_unread(i) }).collect();
         self.switch_demo(cx, 0);
@@ -190,6 +320,7 @@ impl Shell {
         self.tree.clear();
         self.open = None;
         self.tree_scroll = 0.0;
+        self.clear_mail_view();
         self.folders_changed(cx);
         self.open_folder(cx, &demo::inbox(account));
     }
@@ -205,28 +336,173 @@ impl Shell {
                 app::Startup::Unreadable(msg) => { post::hop(move |sh, cx| sh.sign_in_needed(cx, msg)); return; }
                 app::Startup::Form => { post::hop(|sh, cx| sh.sign_in_needed(cx, String::new())); return; }
             };
-            let gen = app::session_gen();
-            let Some((res, v)) = app::restore_connect(v, false, Some(source), gen) else { return };
-            let c = match res {
-                Ok(c) => c,
-                Err((msg, _)) => { post::hop(move |sh, cx| sh.sign_in_needed(cx, msg)); return; }
-            };
-            let server = v["server"].as_str().unwrap_or("").to_string();
-            let user = v["user"].as_str().unwrap_or("").to_string();
-            let (remember, origin) = app::restored_remember(&v);
-            let Some(session) = app::begin_session(&st, c, &server, &user, remember, origin, gen) else { return };
-            let load = mail::fetch_mailboxes(&session.client, None);
-            let names = app::account_names();
-            post::hop(move |sh, cx| sh.session_up(cx, session, load, names));
+            restore_worker(&st, v, Some(source));
         });
     }
 
+    /// "Try again" on the form after a restore that could not reach the server: the saved
+    /// sign-in as the store has it now.
+    fn retry_restore(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(v) = app::retry_value() else {
+            self.signin.retry = false;
+            self.signin.status = "Nothing saved to try again; sign in.".into();
+            return;
+        };
+        self.session = Session::Restoring;
+        self.signin.retry = false;
+        cx.set_title("Barbican");
+        let st = self.shared.clone();
+        std::thread::spawn(move || restore_worker(&st, v, None));
+    }
+
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
-        self.session = Session::SignIn(status);
+        // the list of the session that ended, and every page of it still on its way
+        mail::forget_list();
+        self.timers.cancel(Timer::Push);
+        self.push_types.clear();
+        self.clear_mail_view();
         self.accounts.clear();
         self.tree.clear();
         self.open = None;
+        // the form, with the last server and user filled in (login.txt, as the old form did)
+        let last = std::fs::read_to_string(crate::config_path()).unwrap_or_default();
+        let mut lines = last.lines();
+        let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
+        self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
+        if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
+        self.session = Session::SignIn(status);
+        self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
+        cx.set_title("Barbican");
         cx.request_redraw_all();
+    }
+
+    /// The list, the search and the reader go back to empty (another account, a sign-out).
+    fn clear_mail_view(&mut self) {
+        self.mlist.replace(Vec::new());
+        self.reader.clear(0);
+        self.reading = false;
+        self.searching = None;
+        self.demo_list = None;
+        self.search.field_mut().set_text("");
+        self.timers.cancel(Timer::Search);
+        self.timers.cancel(Timer::MarkRead);
+    }
+
+    /// The server turned the session's push down (its sign-in was revoked): the session is
+    /// over here too. Not `app::sign_out`, which wipes what the account left on this computer;
+    /// the user signs in again and keeps it.
+    fn push_rejected(&mut self, cx: &mut Cx<'_, Msg>, c: &Arc<jmap::Client>) {
+        if !self.is_live(c) { return; }
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) { *g = None; }
+        }
+        // what runs for the session stops (live sync, settings sync, the admin binding, the
+        // other accounts' pool); the account's data on this computer stays
+        app::end_session_keep_data();
+        self.sign_in_needed(cx, "The server turned the saved sign-in down; sign in again.".into());
+    }
+
+    /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
+    /// just shows the form.
+    fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        match &self.session {
+            Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
+            Session::Live { user, .. } => {
+                // the wipe and the keychain take a while: a worker does them, the UI thread hears
+                if self.signing_out { return; }
+                self.signing_out = true;
+                self.status = "Signing out\u{2026}".into();
+                let (user, st, srv) = (user.clone(), self.shared.clone(), self.srv.clone());
+                std::thread::spawn(move || {
+                    let out = app::sign_out(&st, &srv, &user);
+                    post::hop(move |sh, cx| {
+                        sh.signing_out = false;
+                        match out {
+                            Some(out) => sh.sign_in_needed(cx, out.status),
+                            None => sh.status = "The sign-out did not apply: the session changed meanwhile.".into(),
+                        }
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The sign-in form asked for `a`: the demo answers at once (the password "demo"); the
+    /// server path signs in on a worker, then brings the session up as a restore does.
+    fn sign_in(&mut self, cx: &mut Cx<'_, Msg>, a: Attempt) {
+        if self.demo {
+            let res = match &a {
+                Attempt::Form { pass, .. } if pass == "demo" => Ok(()),
+                Attempt::Form { .. } => Err("Wrong username, password or 2FA code (the demo's password is \"demo\").".to_string()),
+                Attempt::Sso { .. } => Err("Single sign-on is not available in the demo.".to_string()),
+            };
+            let ok = res.is_ok();
+            self.signin.landed(res);
+            if ok { self.start_demo(cx); self.focus.focus(Fid::List); }
+            cx.request_redraw_all();
+            return;
+        }
+        let st = self.shared.clone();
+        let gen = app::session_gen();
+        std::thread::spawn(move || {
+            // an answer for an attempt that was cancelled (or ended by a sign-out) is dropped
+            let fail = move |e: String| {
+                post::hop(move |sh, cx| {
+                    if app::is_current(gen) { sh.signin.landed(Err(e)); cx.request_redraw_all(); }
+                });
+            };
+            let (server, user, (res, remember)) = match a {
+                Attempt::Form { mut server, user, pass, totp, remember, discover } => {
+                    if discover {
+                        // the host is found WITHOUT the password; only then does it go there
+                        match jmap::probe(&server) {
+                            Ok(host) => {
+                                if !app::is_current(gen) { return; }
+                                server = host.clone();
+                                post::hop(move |sh, cx| { if app::is_current(gen) { sh.signin.resolved(&host); cx.request_redraw_all(); } });
+                            }
+                            Err(e) => return fail(e),
+                        }
+                    }
+                    let r = app::sign_in_form(&server, &user, &pass, &totp, remember);
+                    (server, user, r)
+                }
+                Attempt::Sso { server, user, remember } => { let r = app::sign_in_sso(&server, &user, "", remember); (server, user, r) }
+            };
+            let c = match res {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let Some(session) = app::begin_session(&st, c, &server, &user, remember, crate::oauth::Origin::SignIn, gen) else {
+                return fail("Signed out meanwhile.".into());
+            };
+            let load = mail::fetch_mailboxes(&session.client, None);
+            let names = app::account_names();
+            post::hop(move |sh, cx| {
+                if !app::is_current(gen) {
+                    // cancelled or ended between begin_session and here: let the session go
+                    sh.drop_orphan(&session.client);
+                    return;
+                }
+                sh.signin.landed(Ok(()));
+                sh.session_up(cx, session, load, names);
+                sh.focus.focus(Fid::List);
+            });
+        });
+    }
+
+    /// A session `begin_session` made came up after the form let go of it: the client held
+    /// for it is dropped and what runs for it stops (its data stays).
+    fn drop_orphan(&mut self, c: &Arc<jmap::Client>) {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
+            *g = None;
+            drop(g);
+            app::end_session_keep_data();
+        }
     }
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
@@ -247,8 +523,9 @@ impl Shell {
             }
             Err(e) => self.status = format!("Could not load the folders: {e}"),
         }
-        app::watch_push(client, |types| { post::post(Msg::Push(types)); }, || {
-            post::hop(|sh, cx| sh.sign_in_needed(cx, "The server turned the saved sign-in down; sign in again.".into()));
+        let c = client.clone();
+        app::watch_push(client, |types| { post::post(Msg::Push(types)); }, move || {
+            post::hop(move |sh, cx| sh.push_rejected(cx, &c));
         });
         cx.request_redraw_all();
     }
@@ -274,27 +551,143 @@ impl Shell {
         }
     }
 
-    /// Opens a folder: selects it in the tree and loads its first page into the list state.
+    /// Opens a folder: selects it in the tree and loads its first page into the list state. A
+    /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
-        let load = mail::start_list(crate::folder_filter_for(Some(id.to_string()), None));
+        if self.searching.take().is_some() || !self.search.text().is_empty() {
+            self.search.field_mut().set_text("");
+            self.timers.cancel(Timer::Search);
+        }
+        self.load_list(cx, crate::folder_filter_for(Some(id.to_string()), None), Some(DemoList::Folder(id.to_string())));
+    }
+
+    /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
+    /// first page comes from the demo at once or from the server on a worker.
+    fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        let load = mail::start_list(filter);
+        self.mlist.replace(Vec::new());
+        self.close_reader(cx);
+        self.reading = false;
         match &self.session {
             Session::Demo { account } => {
-                let now = chrono::Utc::now().timestamp();
-                mail::list_landed_local(load.generation, demo::page(*account, id, 0, load.page, now));
+                let account = *account;
+                let page = match &demo_list {
+                    Some(DemoList::Search(hits)) => demo::search_page(account, hits, 0, load.page, self.demo_now),
+                    Some(DemoList::Folder(id)) => demo::page(account, id, 0, load.page, self.demo_now),
+                    None => demo::page(account, "", 0, 0, self.demo_now),
+                };
+                self.demo_list = demo_list;
+                mail::list_landed_local(load.generation, page);
+                self.list_landed(cx);
             }
             Session::Live { client, .. } => {
                 let c = client.clone();
                 std::thread::spawn(move || {
                     let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first);
-                    post::hop(move |_, cx| { mail::list_loaded(&c, load.generation, res); cx.request_redraw_all(); });
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        if let Some(r) = mail::list_loaded(&c, load.generation, res) {
+                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}"); }
+                            sh.list_landed(cx);
+                        }
+                    });
                 });
             }
             _ => {}
         }
         cx.request_redraw_all();
+    }
+
+    /// A new list's first page is in the list state: the rows from the top.
+    fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.mlist.replace(mail::list_rows());
+        cx.request_redraw_all();
+    }
+
+    /// The same list changed (a page, a sync, a mark): the rows again, the place kept.
+    fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.mlist.rebuild(mail::list_rows());
+        // the open message left the list (moved, deleted elsewhere): the reader closes
+        if let Some(id) = self.reader.guard.current().map(String::from) {
+            if self.mlist.index_of(&id).is_none() && !self.reading { self.close_reader(cx); }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The view came near the end of the loaded rows: the next page.
+    fn more_if_near_end(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.mlist.near_end() || !mail::has_more() || mail::list_loading() { return; }
+        let Some(m) = mail::start_more() else { return };
+        match (&self.session, &self.demo_list) {
+            (Session::Demo { account }, Some(src)) => {
+                let n = mail::page_size();
+                let page = match src {
+                    DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now),
+                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now),
+                };
+                self.more_landed(cx, &m, Ok(page));
+            }
+            (Session::Live { client, .. }, _) => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let res = mail::fetch_more(&c, &m);
+                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.more_landed(cx, &m, res); } });
+                });
+            }
+            _ => { let _ = mail::more_loaded(&m, Err("no source".into())); }
+        }
+    }
+
+    fn more_landed(&mut self, cx: &mut Cx<'_, Msg>, m: &mail::MoreLoad, res: mail::Page) {
+        match mail::more_loaded(m, res).0 {
+            mail::MoreLanded::Dropped => {}
+            mail::MoreLanded::Append(start) => {
+                // the rows are taken, not copied; the ones there keep their places
+                if !self.mlist.append_with(|rows| mail::append_rows(rows, start)) { self.mlist.rebuild(mail::list_rows()); }
+                cx.request_redraw_all();
+            }
+            mail::MoreLanded::Rebuild => self.list_changed(cx),
+        }
+    }
+
+    /// Brings the list up to date after a push (server path): what changed when the states
+    /// allow it, else a reload of what is loaded. The place, the selection and the open
+    /// message stay (no reveal, no reset).
+    fn sync_list(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        match mail::start_sync(&c) {
+            mail::SyncStart::Skip => {}
+            mail::SyncStart::Full => self.reload_list(),
+            mail::SyncStart::Delta(job) => {
+                std::thread::spawn(move || {
+                    let res = mail::fetch_delta(&c, &job);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        let (full, again) = mail::sync_landed(&c, job, res);
+                        sh.list_changed(cx);
+                        if full { sh.reload_list(); } else if again { sh.sync_list(); }
+                    });
+                });
+            }
+        }
+    }
+
+    fn reload_list(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        let Some(job) = mail::start_reload() else { return };
+        std::thread::spawn(move || {
+            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                mail::reload_landed(&c, &job, res);
+                sh.list_changed(cx);
+            });
+        });
     }
 
     /// Reload the folders after a push (live session).
@@ -305,9 +698,173 @@ impl Shell {
         std::thread::spawn(move || {
             let Ok(load) = mail::fetch_mailboxes(&c, since) else { return };
             post::hop(move |sh, cx| {
-                if mail::mailboxes_loaded(&c, load).is_some() { sh.folders_changed(cx); }
+                if sh.is_live(&c) && mail::mailboxes_loaded(&c, load).is_some() { sh.folders_changed(cx); }
             });
         });
+    }
+
+    // ---------------- search ----------------
+
+    /// The search field's debounce ran out (or Enter): the text's results replace the list,
+    /// or the folder's own list comes back when the text was emptied.
+    fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
+        self.timers.cancel(Timer::Search);
+        match search_step(self.search.text(), self.searching.as_deref()) {
+            SearchStep::Nothing => {}
+            SearchStep::Restore => {
+                self.searching = None;
+                if let Some(id) = self.open.clone() { self.open_folder(cx, &id); }
+            }
+            SearchStep::Run(text) => {
+                // the history is the profile's: not written by the demo
+                if record && !self.demo { crate::search_ui::searched(&text); }
+                self.searching = Some(text.clone());
+                let filter = crate::folder_filter_for(self.open.clone(), Some(text.clone()));
+                let hits = match self.session { Session::Demo { account } => Some(DemoList::Search(demo::search(account, &text, self.demo_now))), _ => None };
+                self.load_list(cx, filter, hits);
+            }
+        }
+    }
+
+    /// Escape in the search field: the text goes, and with it the results.
+    fn clear_search(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.search.field_mut().set_text("");
+        self.run_search(cx, false);
+    }
+
+    // ---------------- the reader ----------------
+
+    /// Nothing open (another list, a selection of several): the pending loads and the delayed
+    /// mark are dropped.
+    fn close_reader(&mut self, _cx: &mut Cx<'_, Msg>) {
+        self.reader.clear(self.mlist.selected_count());
+        self.timers.cancel(Timer::MarkRead);
+        self.timers.cancel(Timer::Open);
+    }
+
+    /// The list's selection changed: one message opens (with the pane on), several show their
+    /// count, none empties the reader.
+    fn selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.pane_off { return; }
+        match self.mlist.single().map(|m| m.id.clone()) {
+            Some(id) if self.reader.guard.is_open(&id) => {}
+            Some(id) => self.open_message(cx, &id),
+            None => self.close_reader(cx),
+        }
+    }
+
+    /// Opens message `id` in the reader: the list's copy for the header at once, the full
+    /// message from the demo or a worker, and the mark as read by the setting.
+    fn open_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
+        let me = self.me();
+        let seq = self.reader.opening(id, listed.as_ref(), &me);
+        self.timers.cancel(Timer::MarkRead);
+        self.timers.cancel(Timer::Open);
+        let unseen = listed.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
+        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), unseen);
+        let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
+        // the mark waits for the message to show: one that fails to load is not marked read
+        match &self.session {
+            Session::Demo { .. } => {
+                let m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
+                let res = m.ok_or_else(|| "The demo has no such message.".to_string());
+                self.reader.landed(seq, id, res.as_ref().map_err(|e| e.clone()), &me, hide_inline);
+                self.mark_when_shown(cx, id, plan);
+            }
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                let id = id.to_string();
+                std::thread::spawn(move || {
+                    // text only until U5 shows HTML: no inline images, no prepared HTML
+                    let res = crate::msgload::fetch_plain(&c, &id);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        let me = sh.me();
+                        let res = res.as_ref().map(|m| m.as_ref()).map_err(|e| e.clone());
+                        if sh.reader.landed(seq, &id, res, &me, hide_inline) {
+                            sh.mark_when_shown(cx, &id, plan);
+                            cx.request_redraw_all();
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The open message's body landed: the mark as read the setting asked for starts now, and
+    /// only if it loaded and is still the one open.
+    fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
+        if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
+        match plan {
+            MarkRead::Now => self.mark_read(id),
+            MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
+            MarkRead::Never => {}
+        }
+    }
+
+    /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
+    /// the list state only). The row goes back to unread when the server does not take it.
+    fn mark_read(&mut self, id: &str) {
+        mail::mark_read_local(&mut self.mlist.rows, id);
+        if let Session::Live { client, .. } = &self.session {
+            let c = client.clone();
+            let id = id.to_string();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::msgload::mark_seen(&c, &id) {
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        mail::mark_unread_local(&mut sh.mlist.rows, &id);
+                        sh.status = format!("Could not mark the message read: {e}");
+                        cx.request_redraw_all();
+                    });
+                }
+            });
+        }
+    }
+
+    /// The message after (`older`) or before the open one in the list, opened.
+    fn step_message(&mut self, cx: &mut Cx<'_, Msg>, older: bool) {
+        let at = self.reader.guard.current().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
+        let to = match at {
+            Some(i) if older => i + 1,
+            Some(i) => match i.checked_sub(1) { Some(j) => j, None => return },
+            None => 0,
+        };
+        let Some(id) = self.mlist.rows.get(to).map(|r| r.id.clone()) else { return };
+        self.mlist.select_id(&id);
+        self.open_message(cx, &id);
+        self.more_if_near_end(cx);
+    }
+
+    /// The pane is off: the selected message takes the list's place.
+    fn open_full(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
+        self.reading = true;
+        self.open_message(cx, &id);
+        self.focus.focus(Fid::Reader);
+    }
+
+    /// Back from a message shown in the list's place.
+    fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.reading { return; }
+        self.reading = false;
+        self.close_reader(cx);
+        if let Some(r) = self.mlist.sel.cursor() { self.mlist.reveal(r); }
+        self.focus.focus(Fid::List);
+        cx.request_redraw_all();
+    }
+
+    fn tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        match t {
+            Tool::Back => self.back_to_list(cx),
+            Tool::Newer => self.step_message(cx, false),
+            Tool::Older => self.step_message(cx, true),
+            t => self.status = format!("{} comes in U5 (this reader is read-only).", t.label()),
+        }
+        cx.request_redraw_all();
     }
 
     fn push_fired(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -317,12 +874,9 @@ impl Shell {
         if r.new_mail {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
         }
-        if r.list {
-            if let Some(id) = self.tree.selected_folder().map(String::from) {
-                // U4b keeps the list in step with `Email/queryChanges`; until then a reload
-                if matches!(self.session, Session::Live { .. }) { self.open_folder(cx, &id); }
-            }
-        }
+        // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
+        if r.list { self.sync_list(); }
+        cx.request_redraw_all();
     }
 
     // ---------------- layout state ----------------
@@ -373,8 +927,19 @@ impl Shell {
         // the search field's hit comes before the title row's, which takes the rest of the row
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
+        // signed out: the form is all there is under the title row
+        if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
-        if self.list.hit(f.content, Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if !self.pane_off && self.list.hit(f.content, Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if self.reader_shown() && f.reader.contains(x, y) {
+            if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
+        }
+        if self.list_shown() {
+            let body = self.list_body(&f);
+            if body.contains(x, y) && x < body.right() - 8.0 {
+                if let Some(Hit::Row(r)) = self.mlist.hit(body, x, y) { return Some(Target::ListRow(r)); }
+            }
+        }
         if f.rail.contains(x, y) {
             return layout::rail_items(f.rail, &self.m).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
         }
@@ -396,6 +961,40 @@ impl Shell {
     }
 
     fn has_folders(&self) -> bool { matches!(self.session, Session::Demo { .. } | Session::Live { .. }) }
+
+    /// Where target `t` is drawn, for a redraw of it alone. None: it reaches further (a tip,
+    /// a grip's whole line) and the window is drawn again.
+    fn target_rect(&self, cx: &Cx<'_, Msg>, t: Target) -> Option<Rect> {
+        let (w, _) = cx.size();
+        let f = self.frame(cx);
+        let side = layout::side_parts(f.side, &self.m);
+        let strip = layout::strip_parts(f.side, &self.m);
+        Some(match t {
+            // nothing on them changes with the pointer
+            Target::Title | Target::Search => Rect::default(),
+            Target::Caption(b) => layout::caption(w, match b { WinButton::Close => 0, WinButton::Max => 1, _ => 2 }),
+            Target::Rail(i) => layout::rail_items(f.rail, &self.m).into_iter().find(|(x, _)| *x == i)?.1,
+            Target::Head if !self.folded() => side.head,
+            Target::Compose => if self.folded() { strip.compose } else { side.compose },
+            Target::Fold => if self.folded() { strip.unfold } else { side.fold },
+            Target::TreeRow(i) => self.tree.outline.rect(side.tree, self.m.row_pitch, self.tree_scroll, i)?,
+            Target::ListRow(r) => self.mlist.row_rect(self.list_body(&f), r)?,
+            Target::Tool(t) => self.reader.tool_rect(t)?.inset(-2.0),
+            Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip => return None,
+        })
+    }
+
+    /// The pointer left target `old` for `new`: both are drawn again, and only they.
+    fn redraw_targets(&self, cx: &mut Cx<'_, Msg>, old: Option<Target>, new: Option<Target>) {
+        let rects: Vec<Option<Rect>> = [old, new].into_iter().flatten().map(|t| self.target_rect(cx, t)).collect();
+        if rects.iter().any(|r| r.is_none()) { return cx.request_redraw_all(); }
+        let mut all: Option<Rect> = None;
+        for r in rects.into_iter().flatten().filter(|r| r.w > 0.0 && r.h > 0.0) {
+            all = Some(all.map_or(r, |a| union(a, r)));
+        }
+        if let Some(r) = all { cx.request_redraw(r); }
+    }
 
     /// Scrolls the tree so the selected row shows.
     fn reveal_selection(&mut self, cx: &Cx<'_, Msg>) {
@@ -423,16 +1022,18 @@ impl Shell {
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
                 let r = layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
-                if let Some(r) = r { self.open_menu(r); }
+                if let Some(r) = r { self.open_menu(r, cx.high_contrast()); }
             }
             Target::Rail(i) if i.is_view() => { self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
-            Target::Head => { let r = layout::side_parts(self.frame(cx).side, &self.m).head; self.open_menu(r); }
+            Target::Head => { let r = layout::side_parts(self.frame(cx).side, &self.m).head; self.open_menu(r, cx.high_contrast()); }
             Target::Compose => self.status = "The composer is not built yet (U6).".into(),
             Target::Fold => self.toggle_fold(cx),
             Target::Strip(i) => {
                 if let Some(Key::Folder(id)) = self.tree.strip().get(i).cloned() { self.open_folder(cx, &id); }
             }
+            Target::Tool(t) => self.tool(cx, t),
+            Target::Sign(p) => self.sign_part(cx, p),
             _ => {}
         }
         cx.request_redraw_all();
@@ -456,7 +1057,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn open_menu(&mut self, anchor: Rect) {
+    fn open_menu(&mut self, anchor: Rect, high_contrast: bool) {
         let mut items: Vec<MarkedItem<Acct>> = self.accounts.iter().enumerate().map(|(i, a)| {
             let label = if a.email != a.name { format!("{}  ({})", a.name, a.email) } else { a.name.clone() };
             let hint = if a.unread > 0 { a.unread.to_string() } else { String::new() };
@@ -469,7 +1070,7 @@ impl Shell {
             items.push(Item::new(Acct::SignOut, menu::escape_access(&format!("Sign out of {}", a.email))).icon(icons::SIGN_OUT).sep().into());
         }
         let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(260.0);
-        m.set_high_contrast(false);
+        m.set_high_contrast(high_contrast);
         self.menu = Some(m);
     }
 
@@ -479,11 +1080,11 @@ impl Shell {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
                 Session::Demo { .. } => self.switch_demo(cx, i),
-                _ => self.status = "Switching to another saved account comes with the sign-in screen (U4b).".into(),
+                _ => self.status = "Switching to another saved account comes with account management (not built yet).".into(),
             },
             Acct::Add | Acct::Manage => self.status = "Accounts are managed on the sign-in screen and in Settings (not built yet).".into(),
             Acct::Unified => self.status = "The unified inbox is turned on in Settings (not built yet).".into(),
-            Acct::SignOut => self.status = "Sign out comes with the sign-in screen (U4b).".into(),
+            Acct::SignOut => self.sign_out(cx),
         }
         cx.request_redraw_all();
     }
@@ -516,10 +1117,20 @@ impl Shell {
             KeyName::F(6) => { self.focus.key_used(); self.focus.next_group(k.mods.shift); }
             KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
             // Bulwark's "/" puts the keyboard in the search field
-            KeyName::Char('/') if plain && focused != Some(Fid::Search) => { self.focus.focus(Fid::Search); self.focus.key_used(); }
-            KeyName::Escape if focused == Some(Fid::Search) => { self.focus.focus(Fid::Tree); }
-            KeyName::Escape => self.status.clear(),
+            KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
+            // Escape in the search field clears it (the folder's list comes back), then leaves it
+            KeyName::Escape if focused == Some(Fid::Search) => {
+                if self.search.text().is_empty() && self.searching.is_none() { self.focus.focus(Fid::List); } else { self.clear_search(cx); }
+            }
+            KeyName::Escape if self.reading => self.back_to_list(cx),
+            KeyName::Escape if !self.status.is_empty() => self.status.clear(),
+            KeyName::Escape if focused == Some(Fid::List) && self.searching.is_some() => self.clear_search(cx),
+            KeyName::Escape => {}
             _ => match focused {
+                Some(Fid::List) => self.list_key(cx, &name, k.mods),
+                Some(Fid::Reader) => self.reader_key(cx, &name, k.mods),
+                Some(Fid::Sign(p)) => self.sign_key(cx, p, &name),
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
                 Some(Fid::Rail(it)) => match name {
@@ -587,6 +1198,122 @@ impl Shell {
         if let Some(Key::Folder(id)) = strip.get(to).cloned() { self.open_folder(cx, &id); }
     }
 
+    /// Keys in the message list: the cursor moves (with Shift the selection runs), Ctrl+A
+    /// selects all, Enter opens (full width with the pane off).
+    fn list_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
+        let nav = match name {
+            KeyName::Up => Nav::Up,
+            KeyName::Down => Nav::Down,
+            KeyName::Home => Nav::Home,
+            KeyName::End => Nav::End,
+            KeyName::PageUp => Nav::PageUp,
+            KeyName::PageDown => Nav::PageDown,
+            KeyName::Char('a') | KeyName::Char('A') if mods.ctrl => {
+                self.mlist.select_all();
+                return self.selection_changed(cx);
+            }
+            KeyName::Enter | KeyName::Space if self.pane_off => return self.open_full(cx),
+            KeyName::Enter => {
+                if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
+                return;
+            }
+            _ => return,
+        };
+        if self.mlist.key(nav, mods.shift).is_some() {
+            // holding an arrow key passes many rows: the message opens when the cursor rests
+            self.timers.arm(Timer::Open, cx.now());
+            self.more_if_near_end(cx);
+        }
+    }
+
+    /// Keys in the reader: Ctrl+C copies the selected text, Ctrl+A selects it all, the
+    /// arrows and pages scroll, Backspace goes back when the message took the list's place.
+    fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
+        if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
+            if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.body.key(name, mods) { mail::copy_to_clipboard(&t); }
+            return;
+        }
+        match name {
+            KeyName::Backspace if self.reading => self.back_to_list(cx),
+            _ => { self.reader.scroll.key(name.clone(), mods); }
+        }
+    }
+
+    /// A part of the sign-in form was pressed (or Enter / Space on it).
+    fn sign_part(&mut self, cx: &mut Cx<'_, Msg>, p: signin::Part) {
+        use signin::Part;
+        if self.signin.busy && !matches!(p, Part::Field(_) | Part::Cancel) { return; }
+        match p {
+            Part::Cancel => {
+                // lets the browser wait go: its answer is dropped
+                if self.signin.sso_busy { app::cancel_pending(); self.signin.cancel(); self.focus.focus(Fid::Sign(Part::Sso)); }
+            }
+            Part::Retry => self.retry_restore(cx),
+            Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
+            Part::ShowPassword => self.signin.toggle_password(),
+            Part::Remember => self.signin.remember = !self.signin.remember,
+            Part::CodeLink => {
+                self.signin.show_code = !self.signin.show_code;
+                let to = if self.signin.show_code { Part::Field(signin::Field::Code) } else { Part::Field(signin::Field::Password) };
+                self.focus.focus(Fid::Sign(to));
+            }
+            Part::SignIn => { if let Ok(a) = self.signin.submit() { self.sign_in(cx, a); } }
+            Part::Sso => {
+                if let Ok(a) = self.signin.sso() {
+                    self.focus.focus(Fid::Sign(Part::Cancel));
+                    self.sign_in(cx, a);
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Keys on the sign-in form that its fields did not take: Enter signs in (from a field or
+    /// the button), Space or Enter presses the part with the keyboard.
+    fn sign_key(&mut self, cx: &mut Cx<'_, Msg>, p: signin::Part, name: &KeyName) {
+        use signin::Part;
+        match (p, name) {
+            (Part::Field(_), KeyName::Enter) => self.sign_part(cx, Part::SignIn),
+            (Part::Field(_), _) => {}
+            (p, KeyName::Enter | KeyName::Space) => self.sign_part(cx, p),
+            _ => {}
+        }
+    }
+
+    /// The sign-in form's fields get the first refusal of an event while signed out; true
+    /// when one took it.
+    fn signin_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        use signin::Part;
+        if self.signin.busy { return false; }
+        // the show-password button lies over the password field: its press is not the field's
+        if let Event::Press { x, y, .. } = event {
+            if self.signin.part_at(*x, *y) == Some(Part::ShowPassword) { return false; }
+        }
+        for f in self.signin.shown() {
+            let focused = self.focus.is_focused(Fid::Sign(Part::Field(f)));
+            // not drawn yet (the form just came up): the focused field still takes the keys
+            let Some(r) = self.signin.rect(Part::Field(f)).or(focused.then(Rect::default)) else { continue };
+            let (field, input) = &mut self.signin.fields[f as usize];
+            let outcome = field.on_event(cx, input, r, focused, event);
+            match outcome {
+                FieldOutcome::Focus => {
+                    self.focus.focus(Fid::Sign(Part::Field(f)));
+                    self.focus.pointer_used();
+                    cx.request_redraw_all();
+                }
+                // the server line under the email follows what is typed
+                FieldOutcome::Edited => {
+                    if f == signin::Field::Email { self.signin.email_edited(); }
+                    if self.signin.error { self.signin.error = false; self.signin.status.clear(); }
+                    cx.request_redraw_all();
+                }
+                _ => {}
+            }
+            if outcome.taken() { return true; }
+        }
+        false
+    }
+
     /// The search field's first refusal of an event; true when it took it.
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
@@ -609,17 +1336,26 @@ impl Shell {
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.background { background::keep(cx.window(), false); }
+        // the stops follow the state now, not only at the next frame (a key before it lands on
+        // what is there)
+        let has_search = self.frame(cx).search.is_some();
+        self.declare_focus(has_search);
         for c in self.timers.take_changes() {
             match c {
                 Change::Set(t, at) => cx.timer_at(t.name(), at),
                 Change::Cancel(t) => { cx.cancel_timer(t.name()); }
             }
         }
-        let want = self.focus.is_focused(Fid::Search) && cx.focused();
+        // never on the password or the code: an input method must not see (or keep) a secret
+        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if want != self.ime {
             self.ime = want;
-            let caret = self.frame(cx).search.map(|r| self.search.text_rect(r));
-            cx.set_ime_focus(if want { caret } else { None });
+            let caret = match want {
+                Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
+                Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
+                _ => None,
+            };
+            cx.set_ime_focus(caret);
         }
     }
 
@@ -632,11 +1368,16 @@ impl Shell {
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
         let mut args = rest.split_whitespace();
         Some(match cmd {
-            "screenshot" if !rest.is_empty() => {
-                self.shots.push((PathBuf::from(rest), reply.clone()));
-                cx.request_redraw_all();
-                return None;
-            }
+            "screenshot" if !rest.is_empty() => match shot::check(rest) {
+                Ok(path) => {
+                    self.shots.push((path, reply.clone()));
+                    // answered with the next whole frame, or with an error when none comes
+                    if !self.timers.is_armed(Timer::Shot) { self.timers.arm(Timer::Shot, cx.now()); }
+                    cx.request_redraw_all();
+                    return None;
+                }
+                Err(e) => format!("error {e}"),
+            },
             "screenshot" => "usage: screenshot PATH".into(),
             "shell" => self.describe(cx).to_string(),
             "fold" => {
@@ -690,10 +1431,73 @@ impl Shell {
                 } else {
                     layout::side_parts(self.frame(cx).side, &self.m).head
                 };
-                self.open_menu(r);
+                self.open_menu(r, cx.high_contrast());
                 cx.request_redraw_all();
                 "ok".into()
             }
+            // the message list and the reader (U4b)
+            "select" => match self.row_arg(rest) {
+                Some(r) => {
+                    self.mlist.click(r, Mods::default());
+                    self.mlist.reveal(r);
+                    self.focus.focus(Fid::List);
+                    self.selection_changed(cx);
+                    self.more_if_near_end(cx);
+                    cx.request_redraw_all();
+                    format!("ok {}", self.mlist.rows[r].id)
+                }
+                None => "usage: select N|ID (a row of the list)".into(),
+            },
+            "open" => match self.row_arg(rest) {
+                Some(r) => {
+                    let id = self.mlist.rows[r].id.clone();
+                    self.mlist.select_id(&id);
+                    if self.pane_off { self.open_full(cx); } else { self.open_message(cx, &id); }
+                    format!("ok {id}")
+                }
+                None => "usage: open N|ID".into(),
+            },
+            "scroll-list" => match num(args.next()) {
+                Some(dy) => {
+                    self.mlist.scroll_by(-dy);
+                    self.more_if_near_end(cx);
+                    cx.request_redraw_all();
+                    format!("ok {}", self.mlist.scroll())
+                }
+                None => "usage: scroll-list DY (px, positive scrolls down)".into(),
+            },
+            "back" => { self.back_to_list(cx); "ok".into() }
+            "search" => {
+                self.search.field_mut().set_text(rest);
+                self.run_search(cx, false);
+                format!("ok {} found", mail::list_counts().0)
+            }
+            "pane" if ["right", "off"].contains(&rest) => {
+                self.pane_off = rest == "off";
+                self.reading = false;
+                self.close_reader(cx);
+                if !self.pane_off { self.selection_changed(cx); }
+                cx.request_redraw_all();
+                format!("pane {rest}")
+            }
+            "pane" => "usage: pane right|off".into(),
+            "toolbar" if ["top", "below-subject"].contains(&rest) => {
+                self.toolbar = ToolbarAt::from_setting(rest);
+                cx.request_redraw_all();
+                format!("toolbar {}", self.toolbar.setting())
+            }
+            "toolbar" => "usage: toolbar top|below-subject".into(),
+            "signin" if self.demo => { self.sign_in_needed(cx, String::new()); "ok".into() }
+            "signin" => "signin: the demo only".into(),
+            "long" if self.demo => {
+                self.long_bytes = rest.parse::<usize>().unwrap_or(1_000_000).clamp(1, 20_000_000);
+                self.reader.layout_ms = None;
+                self.open_message(cx, demo::LONG_ID);
+                "ok (the layout time is in `shell` as reader_layout_ms after the next frame)".into()
+            }
+            "long" => "long: the demo only".into(),
+            // the demo reaches no server at all: not the update feed either
+            "update-check" if self.demo => "refused: no update check in demo mode".into(),
             _ => crate::automation::command(line),
         })
     }
@@ -702,7 +1506,7 @@ impl Shell {
     fn describe(&self, cx: &Cx<'_, Msg>) -> Value {
         let (w, h) = cx.size();
         let (total, loaded) = mail::list_counts();
-        json!({
+        let mut v = json!({
             "demo": self.demo,
             "background": self.background,
             "focused": cx.focused(),
@@ -729,7 +1533,45 @@ impl Shell {
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
             "menu": self.menu.is_some(),
             "timers": super::timers::Timer::ALL.iter().filter(|t| self.timers.is_armed(**t)).map(|t| t.name()).collect::<Vec<_>>(),
-        })
+        });
+        // the list and the reader (U4b): a second object, the macro's recursion has a limit
+        let more = json!({
+            "searching": self.searching,
+            "list_rows": self.mlist.rows.len(),
+            "list_scroll": self.mlist.scroll(),
+            "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
+            "list_headings": self.mlist.headings().iter().map(|(h, n)| json!([h, n])).collect::<Vec<_>>(),
+            "selected": self.mlist.sel.iter().map(|i| self.mlist.rows.get(i).map(|r| r.id.clone()).unwrap_or_default()).collect::<Vec<_>>(),
+            "unread_selected": self.mlist.single().map(|m| m.unread),
+            "pane": if self.pane_off { "off" } else { "right" },
+            "reading": self.reading,
+            "toolbar": self.toolbar.setting(),
+            "reader": match &self.reader.shown {
+                rp::Shown::Empty => "empty".to_string(), rp::Shown::Many(n) => format!("{n} selected"), rp::Shown::Loading => "loading".into(),
+                rp::Shown::Ready => "ready".into(), rp::Shown::Failed(e) => format!("failed: {e}"),
+            },
+            "reader_id": self.reader.guard.current(),
+            "reader_subject": self.reader.head.as_ref().map(|h| h.subject.clone()),
+            "reader_html": self.reader.from_html,
+            "reader_attachments": self.reader.atts.len(),
+            "reader_chars": self.reader.body.text().len(),
+            "reader_layout_ms": self.reader.layout_ms,
+            "reader_draw_ms": self.reader.draw_ms,
+            "mark_pending": self.reader.mark.0,
+            "signin": self.signed_out().then(|| json!({"busy": self.signin.busy, "status": self.signin.status, "error": self.signin.error, "code": self.signin.show_code})),
+        });
+        if let (Some(a), Value::Object(b)) = (v.as_object_mut(), more) { a.extend(b); }
+        v
+    }
+
+    /// A row of the list named by its position or its message id.
+    fn row_arg(&self, s: &str) -> Option<usize> {
+        let s = s.trim();
+        match s.parse::<usize>() {
+            Ok(i) if i < self.mlist.rows.len() => Some(i),
+            Ok(_) => None,
+            Err(_) => self.mlist.index_of(s),
+        }
     }
 
     // ---------------- drawing ----------------
@@ -737,18 +1579,34 @@ impl Shell {
     fn declare_focus(&mut self, has_search: bool) {
         let folded = self.folded();
         let has_folders = self.has_folders();
+        let (list, reader) = (self.list_shown(), self.reader_shown());
+        let sign: Vec<signin::Part> = if self.signed_out() {
+            let mut v: Vec<signin::Part> = Vec::new();
+            for fld in self.signin.shown() {
+                v.push(signin::Part::Field(fld));
+                if fld == signin::Field::Password { v.push(signin::Part::ShowPassword); }
+            }
+            if self.signin.retry { v.insert(0, signin::Part::Retry); }
+            v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }, signin::Part::CodeLink]);
+            v
+        } else { Vec::new() };
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
-        for it in RailItem::TOP.iter().chain(RailItem::FOOT.iter()) { f.add_in_group(Fid::GRail, Fid::Rail(*it)); }
+        // signed out the form is the only thing under the title row
+        for p in &sign { f.add_in_group(Fid::GSign, Fid::Sign(*p)); }
+        if sign.is_empty() {
+            for it in RailItem::TOP.iter().chain(RailItem::FOOT.iter()) { f.add_in_group(Fid::GRail, Fid::Rail(*it)); }
+        }
         if has_folders {
             if !folded { f.add_in_group(Fid::GSide, Fid::Head); }
             f.add_in_group(Fid::GSide, Fid::Compose);
             f.add_in_group(Fid::GSide, Fid::Tree);
             f.add_in_group(Fid::GSide, Fid::Fold);
         }
-        f.add_in_group(Fid::GList, Fid::List);
-        f.add_in_group(Fid::GReader, Fid::Reader);
+        // the list and the reader only where they are drawn
+        if list { f.add_in_group(Fid::GList, Fid::List); }
+        if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         f.end_frame();
     }
 
@@ -773,8 +1631,11 @@ impl Shell {
                 let r = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
                 Some(row_box(r, &self.m))
             }
+            // the list's ring is the cursor row's own (drawn with the rows)
+            Fid::List if self.mlist.sel.cursor().is_some() => None,
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
+            // the form's fields and buttons draw their own focus
             _ => None,
         }
     }
@@ -1007,7 +1868,7 @@ impl Shell {
         tip.draw(p, &self.col.pal);
     }
 
-    fn draw_content(&mut self, p: &mut Painter, f: &Frame) {
+    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool) {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.content, pal.page);
@@ -1018,34 +1879,72 @@ impl Shell {
                 y += 22.0;
             }
         };
-        match &self.session {
-            Session::Restoring => return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]),
-            Session::SignIn(status) => {
-                let status = if status.is_empty() { "No saved sign-in." } else { status.as_str() };
-                return centre(p, f.content, &[
-                    ("Sign in", Face::Semibold, pal.text),
-                    (status, Face::Ui, pal.muted),
-                    ("The sign-in screen is a placeholder in this preview (U4a).", Face::Ui, pal.faint),
-                ]);
-            }
-            _ => {}
+        if let Session::Restoring = &self.session {
+            return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]);
         }
         if self.view != RailItem::Mail {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
-        // the list pane: its head with the folder's name, the rest empty until U4b
+        if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
+        if self.reader_shown() && meets(damage, f.reader) {
+            let look = rp::Look {
+                toolbar: self.toolbar,
+                back: self.reading,
+                focused: self.focus.is_focused(Fid::Reader) && focused,
+                pointer_in: f.reader.contains(self.pointer.0, self.pointer.1),
+                high_contrast: hc,
+            };
+            self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
+            rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
+        }
+        if !self.pane_off {
+            let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
+            splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
+        }
+        // a line for what is not built yet (the reader's actions), over the foot of the content
+        if !self.status.is_empty() {
+            let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
+            let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 44.0, w, 30.0);
+            p.shadow(r, 6.0, pal.dark);
+            p.frame(r, 6.0, pal.popup, pal.line);
+            p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
+        }
+    }
+
+    /// The list pane: its head (the folder's name or the search, the counts), the rows.
+    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame) {
+        let pal = self.col.pal;
+        let m = self.m;
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
-        let name = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
-        p.text(Face::Semibold, m.text_title, head.x + 14.0, head.cy(), &name, pal.text, head.w - 28.0);
+        p.fill(f.list, pal.page);
+        let name = match &self.searching {
+            Some(t) => format!("Results for \u{201c}{t}\u{201d}"),
+            None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
+        };
         let (total, loaded) = mail::list_counts();
-        let counts = if mail::list_loading() { "Loading\u{2026}".to_string() } else { format!("{} messages, the first {} loaded", fmt_count(total), fmt_count(loaded)) };
-        let body = Rect::new(f.list.x, head.bottom(), f.list.w, (f.list.h - m.pane_head).max(0.0));
-        centre(p, body, &[("Message list (U4b)", Face::Semibold, pal.muted), (&counts, Face::Ui, pal.faint)]);
-        let status = if self.status.is_empty() { "Nothing open" } else { self.status.as_str() };
-        centre(p, f.reader, &[("Reader (U4b)", Face::Semibold, pal.muted), (status, Face::Ui, pal.faint)]);
-        let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
-        splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
+        let counts = if mail::list_loading() && loaded == 0 { "Loading\u{2026}".to_string() }
+            else if self.mlist.selected_count() > 1 { format!("{} selected", self.mlist.selected_count()) }
+            else { format!("{} messages", fmt_count(total)) };
+        let cw = p.text_right(Face::Ui, m.text_small, head.right() - 14.0, head.cy(), &counts, pal.muted);
+        p.text(Face::Semibold, m.text_title, head.x + 14.0, head.cy(), &name, pal.text, head.w - 28.0 - cw - 8.0);
+        p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
+        let body = self.list_body(f);
+        if self.mlist.rows.is_empty() {
+            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
+            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
+            if self.pane_off && self.searching.is_none() { return; }
+        }
+        let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
+        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
+        let pointer_in = body.contains(self.pointer.0, self.pointer.1);
+        mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
+        if self.pane_off {
+            // the focus layout's hint, as the mockup has it
+            let r = Rect::new(body.x, body.bottom(), body.w, HINT_H);
+            p.fill(r, pal.bar);
+            p.text_center(Face::Ui, m.text_small, r, "Enter or a double click opens the message full width; Esc goes back to the list.", pal.muted);
+        }
     }
 }
 
@@ -1079,6 +1978,28 @@ fn folder_icon(code: &str) -> &'static str {
     }
 }
 
+/// Restores a remembered session (blocking: a worker thread) and brings it up, or shows the form
+/// with why not, and "Try again" when the server was only not reached.
+fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate::secrets::Source>) {
+    let gen = app::session_gen();
+    let Some((res, v)) = app::restore_connect(v, false, source, gen) else { return };
+    let c = match res {
+        Ok(c) => c,
+        Err((msg, rejected)) => {
+            let retry = !rejected && app::retry_value().is_some();
+            post::hop(move |sh, cx| { sh.sign_in_needed(cx, msg); sh.signin.retry = retry; });
+            return;
+        }
+    };
+    let server = v["server"].as_str().unwrap_or("").to_string();
+    let user = v["user"].as_str().unwrap_or("").to_string();
+    let (remember, origin) = app::restored_remember(&v);
+    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { return };
+    let load = mail::fetch_mailboxes(&session.client, None);
+    let names = app::account_names();
+    post::hop(move |sh, cx| sh.session_up(cx, session, load, names));
+}
+
 impl App for Shell {
     type Message = Msg;
 
@@ -1101,6 +2022,10 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        if self.menu.is_none() && self.signed_out() && self.signin_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         let (w, h) = cx.size();
         let f = self.frame(cx);
         let body = layout::body(w, h, &self.m);
@@ -1115,14 +2040,30 @@ impl App for Shell {
                 if let Some(m) = self.menu.as_mut() {
                     if m.pointer(x, y) { cx.request_redraw_all(); }
                 }
+                // a selection being dragged out in the reader's body
+                if self.reader.selecting && self.reader.drag(x, y) { cx.request_redraw(f.reader); }
                 let t = self.target(cx, x, y);
-                if t != self.hover { self.hover = t; cx.request_redraw_all(); }
+                if t != self.hover {
+                    let old = std::mem::replace(&mut self.hover, t);
+                    self.redraw_targets(cx, old, t);
+                }
+                // the scrollbars widen under the pointer
+                let (lx, ly) = self.last_move;
+                if self.list_body(&f).contains(x, y) != self.list_body(&f).contains(lx, ly) { cx.request_redraw(f.list); }
+                if f.reader.contains(x, y) != f.reader.contains(lx, ly) { cx.request_redraw(f.reader); }
+                self.last_move = (x, y);
                 let over_clear = f.search.and_then(|r| self.search.clear_rect(r)).is_some_and(|c| c.contains(x, y));
                 if over_clear != self.over_clear { self.over_clear = over_clear; cx.request_redraw_all(); }
                 let grip = self.side.dragging() || self.list.dragging() || matches!(t, Some(Target::SideGrip | Target::ListGrip));
-                cx.set_cursor(if grip { Cursor::ResizeEw } else if t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() { Cursor::Text } else { Cursor::Default });
+                let in_text = self.signed_out() && matches!(t, Some(Target::Sign(signin::Part::Field(_))));
+                let in_body = self.reader_shown() && self.reader.shown == rp::Shown::Ready && self.reader.view().contains(x, y) && t.is_none();
+                let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting;
+                cx.set_cursor(if grip { Cursor::ResizeEw } else if text { Cursor::Text } else { Cursor::Default });
             }
-            Event::PointerLeave => { self.hover = None; cx.request_redraw_all(); }
+            Event::PointerLeave => {
+                let old = self.hover.take();
+                self.redraw_targets(cx, old, None);
+            }
             Event::Press { x, y, button: Button::Left, clicks } => {
                 if let Some(m) = &self.menu {
                     if !m.contains(x, y) { self.menu = None; cx.request_redraw_all(); }
@@ -1138,7 +2079,15 @@ impl App for Shell {
                     // maximizes (`ShowWindow`, activating): not in a background window
                     Some(Target::Title) if clicks == 2 && self.background => {}
                     Some(Target::Title) if clicks == 2 => cx.title_double_click(),
+                    // the window is moved by the user's hand only: a synthetic press in a
+                    // background window must not start the system's move loop
+                    Some(Target::Title) if self.background => {}
                     Some(Target::Title) => cx.drag_window(),
+                    Some(Target::ListRow(r)) => {
+                        self.focus.focus(Fid::List);
+                        self.mlist.click(r, cx.mods());
+                        if clicks == 2 && self.pane_off && self.mlist.single().is_some() { self.open_full(cx); } else { self.selection_changed(cx); }
+                    }
                     Some(Target::SideGrip) if clicks == 2 => { self.side.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
                     Some(Target::SideGrip) => { self.side.press(body, Axis::Horizontal, x, y); }
                     Some(Target::ListGrip) if clicks == 2 => { self.list.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
@@ -1150,8 +2099,10 @@ impl App for Shell {
                         self.pressed = Some(t);
                     }
                     None => {
-                        if f.list.contains(x, y) { self.focus.focus(Fid::List); }
-                        else if f.reader.contains(x, y) { self.focus.focus(Fid::Reader); }
+                        if self.reader_shown() && f.reader.contains(x, y) {
+                            self.focus.focus(Fid::Reader);
+                            self.reader.press(x, y, cx.mods(), clicks);
+                        } else if self.list_shown() && f.list.contains(x, y) { self.focus.focus(Fid::List); }
                     }
                 }
                 cx.request_redraw_all();
@@ -1172,27 +2123,38 @@ impl App for Shell {
                     self.timers.arm(Timer::SaveLayout, cx.now());
                     cx.request_redraw_all();
                 }
+                if self.reader.release() { cx.request_redraw(f.reader); }
                 if let Some(t) = self.pressed.take() {
                     if self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
                     cx.request_redraw_all();
                 }
             }
-            Event::Wheel { dy, .. } => {
+            Event::Wheel { dx, dy, .. } => {
+                let (px, py) = self.pointer;
+                let tree = layout::side_parts(f.side, &self.m).tree;
                 if let Some(m) = self.menu.as_mut() {
                     if m.scroll_by(-dy) { cx.request_redraw_all(); }
-                } else if self.has_folders() && !self.folded() {
-                    let tree = layout::side_parts(f.side, &self.m).tree;
-                    if tree.contains(self.pointer.0, self.pointer.1) {
-                        self.scroll_tree(dy, tree.h);
-                        cx.request_redraw_all();
+                } else if self.list_shown() && self.list_body(&f).contains(px, py) {
+                    if self.mlist.scroll_by(dy) {
+                        self.hover = self.target(cx, px, py);
+                        cx.request_redraw(f.list);
+                        self.more_if_near_end(cx);
                     }
+                } else if self.reader_shown() && f.reader.contains(px, py) {
+                    if self.reader.wheel(dx, dy) { cx.request_redraw(f.reader); }
+                } else if self.has_folders() && !self.folded() && tree.contains(px, py) {
+                    self.scroll_tree(dy, tree.h);
+                    self.hover = self.target(cx, px, py);
+                    cx.request_redraw(f.side);
                 }
             }
             Event::Key(k) => self.key(cx, k),
             Event::PressLost { .. } => {
                 self.search_input.cancel();
+                for (_, input) in self.signin.fields.iter_mut() { input.cancel(); }
                 self.side.release();
                 self.list.release();
+                self.reader.release();
                 self.pressed = None;
                 cx.request_redraw_all();
             }
@@ -1212,10 +2174,29 @@ impl App for Shell {
         if let Some(r) = self.frame(cx).search {
             if self.search.on_timer(cx, &mut self.search_input, r, name).taken() { return self.after(cx); }
         }
+        for f in self.signin.shown() {
+            let Some(r) = self.signin.rect(signin::Part::Field(f)) else { continue };
+            let (field, input) = &mut self.signin.fields[f as usize];
+            if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
+        }
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
-            // U4b runs the search; U6+ the others
+            // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
+            Some(Timer::Search) => self.run_search(cx, false),
+            Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
+            Some(Timer::MarkRead) => {
+                if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
+                    self.mark_read(&id);
+                    if let Some(r) = self.mlist.index_of(&id).and_then(|i| self.mlist.row_rect(self.list_body(&self.frame(cx)), i)) { cx.request_redraw(r); }
+                }
+            }
+            Some(Timer::Shot) => {
+                for (_, reply) in std::mem::take(&mut self.shots) {
+                    let _ = reply.send("error: no whole frame was drawn within 5 s".into());
+                }
+            }
+            // U6+ the others
             Some(_) | None => {}
         }
         self.after(cx);
@@ -1247,15 +2228,34 @@ impl App for Shell {
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let (w, h) = cx.size();
         let f = self.frame(cx);
-        self.declare_focus(f.search.is_some());
         let pal = self.col.pal;
         p.fill(damage, pal.page);
-        self.draw_title(cx, p, &f);
-        self.draw_rail(cx, p, &f);
-        self.draw_sidebar(cx, p, &f);
-        let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
-        splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
-        self.draw_content(p, &f);
+        // each part is drawn only where the damage reaches it (the painter's clip is the damage)
+        if meets(damage, f.title) { self.draw_title(cx, p, &f); }
+        if self.signed_out() {
+            let area = Rect::new(0.0, f.title.bottom(), w, (h - f.title.h).max(0.0));
+            let look = signin::Look {
+                focus: match self.focus.focused() { Some(Fid::Sign(p)) => Some(p), _ => None },
+                ring: self.focus.focused().is_some_and(|id| self.focus.ring_visible(id)),
+                hover: match self.hover { Some(Target::Sign(p)) => Some(p), _ => None },
+                pressed: match self.pressed { Some(Target::Sign(p)) => Some(p), _ => None },
+                caret_on: cx.focused(),
+                high_contrast: cx.high_contrast(),
+                demo_hint: self.demo.then_some("Demo: any email, the password \u{201c}demo\u{201d}."),
+            };
+            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
+        } else {
+            if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
+            if meets(damage, f.side) || meets(damage, f.side_grip) {
+                self.draw_sidebar(cx, p, &f);
+                let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
+                splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
+            }
+            if meets(damage, f.content) {
+                let (focused, hc) = (cx.focused(), cx.high_contrast());
+                self.draw_content(p, &f, damage, focused, hc);
+            }
+        }
         // the keyboard's place, when the keyboard was used last
         if let Some(id) = self.focus.focused().filter(|id| *id != Fid::Search && self.focus.ring_visible(*id)) {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
@@ -1274,6 +2274,8 @@ impl App for Shell {
                     };
                     let _ = reply.send(answer);
                 }
+                // spent: when it fires it is no longer ours (`Timers::fired`)
+                self.timers.cancel(Timer::Shot);
             } else {
                 cx.request_redraw_all();
             }
@@ -1283,6 +2285,33 @@ impl App for Shell {
 
 #[cfg(test)]
 mod tests {
+    use super::{search_step, SearchStep, Timer, Timers};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_search_waits_for_the_typing_to_pause() {
+        // every key moves the search's deadline: one search for a burst of typing
+        let t0 = Instant::now();
+        let mut t = Timers::new();
+        for k in 0..5u64 { t.arm(Timer::Search, t0 + Duration::from_millis(k * 100)); }
+        assert_eq!(t.deadline(Timer::Search), Some(t0 + Duration::from_millis(400 + 300)));
+        assert_eq!(t.fired(Timer::Search.name(), t0 + Duration::from_millis(700)), Some(Timer::Search));
+        assert_eq!(t.fired(Timer::Search.name(), t0 + Duration::from_millis(800)), None, "once");
+        // a search cancelled (Enter ran it, Escape cleared it) does not run again when its turn comes
+        t.arm(Timer::Search, t0);
+        t.cancel(Timer::Search);
+        assert_eq!(t.fired(Timer::Search.name(), t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn what_the_search_text_asks_of_the_list() {
+        assert_eq!(search_step("  ", None), SearchStep::Nothing);
+        assert_eq!(search_step(" invoice ", None), SearchStep::Run("invoice".into()));
+        assert_eq!(search_step("invoice", Some("invoice")), SearchStep::Nothing, "the same search does not run twice");
+        assert_eq!(search_step("invoice 2", Some("invoice")), SearchStep::Run("invoice 2".into()));
+        assert_eq!(search_step("", Some("invoice")), SearchStep::Restore, "emptied: the folder's own list");
+    }
+
     #[test]
     fn avatar_letters_are_word_initials() {
         assert_eq!(super::initials("Robin Ashgrove"), "RA");

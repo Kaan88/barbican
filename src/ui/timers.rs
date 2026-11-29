@@ -31,13 +31,20 @@ pub enum Timer {
     Reminders,
     /// The notices queue asked again (`notices::next`: "ask again in a second").
     Notices,
+    /// The open message marked read once it has been open for the "Mark as read" delay
+    /// (`markAsReadDelay`), if it is still the one open.
+    MarkRead,
+    /// A keyboard move in the list paused: the message under the cursor opens.
+    Open,
+    /// A screenshot the automation channel asked for that no whole frame has answered yet.
+    Shot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 7] = [Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices];
+    pub const ALL: [Timer; 10] = [Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -50,6 +57,9 @@ impl Timer {
             Timer::Autosave => "barbican.autosave",
             Timer::Reminders => "barbican.reminders",
             Timer::Notices => "barbican.notices",
+            Timer::MarkRead => "barbican.mark-read",
+            Timer::Open => "barbican.open",
+            Timer::Shot => "barbican.shot",
         }
     }
 
@@ -64,15 +74,19 @@ impl Timer {
             Timer::Autosave => crate::autosave::TICK,
             Timer::Reminders => Duration::from_secs(60),
             Timer::Notices => Duration::from_secs(1),
+            // the caller names the delay (the setting); this is the "after 3 seconds" choice
+            Timer::MarkRead => Duration::from_secs(3),
+            Timer::Open => Duration::from_millis(120),
+            Timer::Shot => Duration::from_secs(5),
         }
     }
 
     pub fn policy(self) -> Policy {
         match self {
             Timer::Push => Policy::Coalesce,
-            Timer::SaveLayout | Timer::Search | Timer::ServerWrite => Policy::Debounce,
+            Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::Shot => Policy::Once,
         }
     }
 }

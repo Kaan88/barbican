@@ -107,6 +107,28 @@ fn fetch_session(http: &reqwest::blocking::Client, base: &str, auth: &str) -> Re
     Ok((status, resp.json().map_err(e)?))
 }
 
+/// What a probe of `/.well-known/jmap` without credentials says: a JMAP server answers 200, or
+/// asks for credentials (401, Stalwart's answer); anything else is not one. Returns the host.
+pub fn probe_verdict(base: &str, status: u16) -> Result<String, String> {
+    let host = base.split("://").nth(1).unwrap_or(base).trim_end_matches('/').to_string();
+    match status {
+        200 | 401 => Ok(host),
+        s => Err(format!("No JMAP server found at {host} (/.well-known/jmap answered {s}). Enter your server's address.")),
+    }
+}
+
+/// Finds the server for a sign-in whose address was not typed: asks `/.well-known/jmap` on
+/// `server` WITHOUT credentials (blocking), so the password goes nowhere before the host is known
+/// to be a JMAP server. The DNS SRV lookup (`_jmap._tcp`) is not done: nothing here resolves SRV.
+pub fn probe(server: &str) -> R<String> {
+    let base = normalize_base(server);
+    let http = http_client(Some(std::time::Duration::from_secs(10)))?;
+    let resp = crate::redirect::send(&format!("{base}/.well-known/jmap"), true,
+        |u| http.get(u).header("Accept", "application/json"))
+        .map_err(|e| format!("Could not reach {}: {e} Enter your server's address.", base.split("://").nth(1).unwrap_or(&base)))?;
+    probe_verdict(&base, resp.status().as_u16())
+}
+
 /// With BARBICAN_JMAP_TRACE=<file>, append each request's method names and the response
 /// method names (no arguments, no data) for diagnosing sync behaviour.
 fn trace(calls: &Value, resp: &Value) {
@@ -1979,6 +2001,14 @@ pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "typ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probe_without_credentials_accepts_a_jmap_server_only() {
+        assert_eq!(probe_verdict("https://example.com", 401).unwrap(), "example.com");
+        assert_eq!(probe_verdict("https://example.com", 200).unwrap(), "example.com");
+        assert!(probe_verdict("https://example.com", 404).unwrap_err().contains("No JMAP server"));
+        assert!(probe_verdict("https://example.com", 500).is_err());
+    }
 
     #[test]
     fn a_cleared_password_is_rejected_without_a_request() {

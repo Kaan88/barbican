@@ -396,3 +396,166 @@ Toolkit asks: `overlay::Bubble` placed to the side of an anchor (the strip's tip
 hand); a smaller `Badge::Count` size for the strip/rail corner badges (drawn by hand at 10 px);
 an `active(false)` / background option on `host::Config` (winit's `with_active(false)`: shown with
 `SW_SHOWNOACTIVATE`), so the app need not set the window's style behind winit's back.
+
+## U4b — message list, reader, search, sign-in (v13-u4b)
+
+Built (in `src/ui/`):
+* `list.rs`: the message list on `sections` + `select::Selection`. Rows come from
+  `mail::list_rows`, grouped under their date headings (`Mail::header`: Today, Yesterday, a
+  weekday, a month), and the headings stick. The row height is the density setting
+  (`mail::row_height`). A row shows the unread dot, bold text while unread, the avatar tile,
+  attachment and star marks, the conversation-size pill, the preview, tag dots and the code chip.
+  Keys: Up/Down/Home/End/PageUp/PageDown, Shift to extend, Ctrl+A. Mouse: click, Ctrl-click,
+  Shift-click. `rebuild` keeps the top row and its offset and the selection by message id
+  (paging, sync, marks); `replace` starts a new list at the top. The next page is asked for
+  within 15 rows of the end (`demo::page` / `demo::search_page`, or `mail::fetch_more`), then
+  `append_rows`.
+* `reader_pane.rs`, read-only:
+  * The header: subject, star, the sender's tile, name and address, the date, To and Cc (your
+    own addresses show as "me").
+  * The plain-text body in `seltext` inside a `scrollarea` (select, Ctrl+C/Ctrl+A, wheel and
+    keys scroll). An HTML-only message shows `html_to_text` under the note "The HTML view comes in
+    U5".
+  * Attachment cards: name, size, a glyph for the type. They do not open.
+  * The toolbar at the top or under the subject. Only Back, Newer and Older work; the other
+    buttons say "comes in U5".
+  * `OpenGuard` is the OPEN_SEQ rule: a load that lands for an earlier open, or for another
+    message, is dropped.
+  * `mark_plan`/`PendingMark` follow `markAsReadDelay`: 0 marks at once (the row locally, the
+    server on a worker), N ms marks only if the message is still open (`Timer::MarkRead`), -1
+    never; a message that is already read is not marked again.
+* `signin.rs`: the form from the mockup:
+  * fields: email, server (empty means the email's domain, with a "found from your email
+    domain" line), password with a show/hide button, and the authenticator code behind its link;
+  * Remember me, Sign in, and Sign in with single sign-on;
+  * the real path runs `app::sign_in_form`/`sign_in_sso` on a worker, then `begin_session`,
+    `fetch_mailboxes` and `session_up`. The demo accepts the password "demo";
+  * a failure keeps what was typed but clears the one-time code. Tests use a fake transport.
+  * "Sign in with an access token" is left out: there is no token sign-in to call.
+  * Sign out in the account menu now works (`app::sign_out` on the real path; the form in the
+    demo).
+* `window.rs`:
+  * Search: the field's `Edited` arms `Timer::Search` (300 ms debounce), then
+    `folder_filter_for` runs and the results replace the list. Enter runs the search now and
+    records it in the history (not in the demo). Escape clears it and the folder's list comes
+    back. Opening a folder ends the search.
+  * Reading pane setting (`mailLayout`; `focus` means off): with the pane off, the list takes the
+    whole content, and Enter or a double click opens the message in its place; Esc, Back or
+    Backspace returns. "Bottom" is cut.
+  * Toolbar position (`toolbarPosition`): top or below-subject.
+  * New automation commands: `select N|ID`, `open N|ID`, `scroll-list DY`, `back`, `search
+    TEXT`, `pane right|off`, `toolbar top|below-subject`, `signin`, `long BYTES` (all demo-safe).
+    `shell` reports the list, reader and sign-in state.
+* `demo.rs`: message bodies (every sixth is HTML only), Cc lines, 1-3 attachments, a search over
+  all of an account's folders, and a long message for the timing.
+
+U4a review fixes:
+1. Fixed: demo asked for but not allowed now exits with an error (`main::start_decision`, tested)
+   and never falls back to the real profile.
+2. Fixed: a second start on the same profile (`first_of_profile` false, not automation) prints
+   "already running" and exits. The running window is not raised: there is no IPC for that.
+3. Fixed: `screenshot` accepts only an absolute `.png` with no `..`, under `config_dir()` or
+   `BARBICAN_SHOTS_DIR` (`shot::allowed_path`, tested).
+4. Fixed: in background mode a title press does not call `drag_window`.
+5. Fixed: `background::keep` sends the window to HWND_BOTTOM again whenever it had to put the
+   mark back.
+6. Fixed: every worker result (folders, list, page, sync, reload, message, push rejection) is
+   checked with `is_live`, which compares the client by `Arc::ptr_eq`. `sign_in_needed` calls
+   `mail::forget_list`.
+7. Fixed in its minimal form: a rejected push clears `shared` (only if it is the same client),
+   cancels `Timer::Push`, forgets the list and resets the view. It does not go through
+   `app::sign_out`, because that wipes the account's local data on what may be a revoked token.
+8. Fixed: a push runs `sync_list` (`start_sync`, then delta or `reload_list`) without reveal or
+   reset, so the place and the selection stay.
+9. Partly fixed: pointer hover on rows, the tree, rail, captions, the reader toolbar and the
+   sign-in parts redraws only those rects. Scrolling the list, reader or tree redraws only that
+   pane. `draw` skips panes outside the damage. State changes still call `request_redraw_all`.
+10. Fixed: focus stops are declared in `after()`, after every event, timer and message, and no
+    longer in `draw`. List and Reader are declared only where they are drawn; the sign-in form
+    has its own group.
+11. Fixed:
+    * `layout::save` writes a temp file and renames it (tested);
+    * the menu uses `cx.high_contrast()`;
+    * a pending screenshot gets an error after 5 s (`Timer::Shot`);
+    * `update-check` is refused in demo mode.
+
+Checked: `cargo test` (1335 passed, 2 ignored + 1 passed); `cargo build --release`, no warnings.
+New tests cover list grouping, sticky headings, keys, clicks, page-append anchoring and
+near-end paging; the search debounce and search steps; the open-sequence guard; the mark-read
+delay; HTML text; the sign-in model with a fake transport; the demo bodies and search; the
+screenshot path check; the start decision; and the atomic layout save.
+
+Screenshots: `barbican-wt\u4b-shots\`, demo, background window, foreground unchanged on every
+run (`u4b-tools\shots.ps1`):
+* list-reader-light, list-reader-dark, list-multi-dark;
+* pane-off-list, pane-off-open;
+* search-results;
+* signin-light, signin-error, signin-dark;
+* toolbar-below-subject, long-1mb.
+
+Long mail: a 1 MB plain-text body takes 265 ms for its first frame in a release build (cold
+shaping, its lines and the paint). It takes 36 ms when opened again (the shaping is cached),
+and 0.9 ms for a later frame (the lines are kept until the width or the text changes).
+
+Not verified:
+* the real sign-in, restore, push sync, fetch and mark against a server (no live servers);
+* SSO in the browser;
+* IME in the sign-in fields;
+* `markAsReadDelay` other than the default 0 in the app (unit-tested only);
+* a real mouse wheel or drag selection (automation has no wheel or drag command);
+* Linux.
+
+Toolkit asks:
+* `sections`: append rows to a group without rebuilding everything (today every page means a
+  full rebuild);
+* `seltext`: virtualised lines or a draw that takes the kept lines, because a 1 MB body costs
+  about 265 ms the first time;
+* `FramedField::on_event` routes keys only with a drawn rect; it should take keys before the
+  first draw;
+* a caret blink for fields drawn outside `Cx` (`signin` uses a steady caret).
+
+Placeholders: the reader's actions, the HTML view, opening and saving attachments, the
+conversation strip, local updates of the folder unread counts after a mark, Add/Manage accounts
+and switching between saved accounts.
+
+U5 needs:
+* the WebView for HTML (`prepare_message_body` is already used in `msgload`), shown where the
+  text body is now;
+* the toolbar actions (`Tool` and the selection's ids are there) and the attachment actions;
+* the remote-content and phishing banners;
+* the thread view (`msgload::fetch_for_open` with `want_thread`).
+
+### U4b review fixes
+
+1. Fixed: with Server empty the form probes `https://<domain>/.well-known/jmap` WITHOUT credentials
+   (`jmap::probe`: 200 or 401 = a JMAP server), shows the host in the Server field ("Found ..."),
+   and only then sends the password. The hint says "Will try <domain> (no password sent yet)"
+   until probed. DNS SRV `_jmap._tcp` is NOT done: the code has no resolver and none was added.
+2. Fixed: `signin::check_secure` refuses `http://` (and other schemes) unless the host is
+   localhost, 127.x or ::1, in `submit` and `sso`. `jmap::normalize_base` still allows http for
+   restored sessions.
+3. Fixed: single sign-on shows Cancel in place of its button; it calls `app::cancel_pending`
+   (generation bump), which also ends `oauth::sign_in`'s wait, and `signin.cancel()`. A worker's
+   answer for an older generation is dropped.
+4. Fixed: `app::end_session_keep_data()` (gen bump, `admin::bind_session(None)`,
+   `livesync::forget_all`, `settings_sync::stop` (no flush), `unified::clear`) on a rejected push.
+5. Fixed: the sign-in hop no longer returns on `!signed_out()`: it brings the session up when its
+   generation is current, and lets the session go (`drop_orphan`) when it is not.
+6. Fixed: the mark as read (now or timed) starts only once the body landed Ok and is still open;
+   a failed `mark_seen` puts the row back to unread (`mail::mark_unread_local`) and says so.
+7. Fixed: keyboard moves arm `Timer::Open` (120 ms debounce); Enter, click, Newer/Older open at
+   once. Opens use `msgload::fetch_plain` (cache or raw body; no inline images, no HTML prep, and
+   nothing half-made is cached). U5 must go back to `fetch_for_open` for the HTML view.
+8. Fixed: the input method is only for Email, Server and Search (never Password or Code).
+9. Fixed: sign-out runs on a worker (`signing_out` guards a second press), hops back with status.
+10. Fixed: paging uses `MessageList::append_with` (rows taken with `mem::take`, no clone, no id
+    map, selection and place untouched); `rebuild` stays for reloads.
+11. Fixed: `Attempt` Debug hides password and code; `shot::allowed_path` resolves the existing
+    parent (links) before the prefix check; "Try again" link on the form after a restore that
+    only could not reach the server (`restore_worker`, shared with start-up).
+Left for later: `login.txt` (plain file, still read for the form), the second-instance message on
+non-Windows, scrollbar thumb dragging.
+Checked: `cargo test` (1342 passed, 2 ignored + 1 passed); `cargo build --release`, no warnings;
+screenshot `u4b-shots\signin-probe.png` (demo, background window, foreground unchanged).
+Not checked: the probe and sign-in against a real server, SSO cancel in a real browser, the
+sign-out worker against a real keychain, Try again offline (none of these may run here).

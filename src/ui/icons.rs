@@ -60,3 +60,39 @@ pub const RELOAD: &str = "M11.9 4.1A5.5 5.5 0 1 0 13.5 8M12.5 1.5v3h-3";
 pub const TAG: &str = "M2 2.5v5l6.5 6.5 5-5L7 2.5zM4.6 5a.5 .5 0 1 0 1 0a.5 .5 0 1 0-1 0z";
 /// examples/purge_mockup.rs
 pub const SHIELD: &str = "M8 1.8l5.2 1.9v4c0 3.2-2.2 5.5-5.2 6.6-3-1.1-5.2-3.4-5.2-6.6v-4z";
+/// invented
+pub const CLIP: &str = "M13 7.5L8 12.5a3 3 0 0 1-4.3-4.3l5.5-5.5a2 2 0 0 1 2.8 2.8L6.6 10.9a1 1 0 0 1-1.4-1.4l4.7-4.7";
+/// toolkit glyph.rs
+pub const BACK: &str = "M13 8H3M7 4L3 8l4 4";
+/// invented
+pub const REPLY: &str = "M6.5 4L2.5 8l4 4M2.5 8h6.5a4.5 4.5 0 0 1 4.5 4.5";
+/// invented
+pub const REPLY_ALL: &str = "M8.5 4L4.5 8l4 4M4.5 8h5a4 4 0 0 1 4 4M5 4L1 8l4 4";
+/// invented
+pub const FWD: &str = "M9.5 4l4 4-4 4M13.5 8H7a4.5 4.5 0 0 0-4.5 4.5";
+/// invented
+pub const MOVE_TO: &str = "M1.5 12V4a1 1 0 0 1 1-1h3.2l1.5 1.5h5.3a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1zM5.5 9h5M8.5 7l2 2-2 2";
+/// invented
+pub const UNREAD: &str = "M2.5 4.5h7M2.5 8h11M2.5 11.5h11M11.5 4.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
+/// toolkit glyph.rs
+pub const UP: &str = "M3.5 10.2L8 5.7l4.5 4.5";
+/// toolkit glyph.rs
+pub const DOWN: &str = "M3.5 5.8L8 10.3l4.5-4.5";
+/// invented
+pub const PDF: &str = "M8 14.5H4a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5h5L12.5 5v9a.5 .5 0 0 1-.5 .5zM9 1.5V5h3.5M5.5 11.5c1.5-.8 3.3-3.6 3-5.3-.2-1-1.3-.8-1.2 .2.2 1.6 1.7 3.4 3.4 3.6 1 .1 1-.9 0-1-1.6-.2-4.2 1-5.2 2.5";
+/// invented
+pub const SHEET: &str = "M8 14.5H4a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5h5L12.5 5v9a.5 .5 0 0 1-.5 .5zM9 1.5V5h3.5M5.5 8h5M5.5 10.5h5M8 7v6";
+/// toolkit glyph.rs
+pub const IMAGE: &str = "M2.5 2.5h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM1.8 11.6l3.4-3.4 2.9 2.9 2-2 4.1 4.1M9.5 5.7a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0z";
+/// toolkit glyph.rs
+pub const DOC: &str = "M4 1.5h5L12.5 5v9a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5zM9 1.5V5h3.5";
+/// invented
+pub const ZIP: &str = "M3.5 1.5h9a.5 .5 0 0 1 .5 .5v12a.5 .5 0 0 1-.5 .5h-9a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5zM8 1.5v1.5M8 4h1M7 5.5h1M8 7h1M7 8.5h1M7 10.5h2v2H7z";
+/// invented
+pub const EYE: &str = "M1.5 8C3.3 5 5.5 3.5 8 3.5S12.7 5 14.5 8C12.7 11 10.5 12.5 8 12.5S3.3 11 1.5 8zM6 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0z";
+/// invented
+pub const EYE_OFF: &str = "M2 2l12 12M6.6 3.7A6.6 6.6 0 0 1 8 3.5c2.5 0 4.7 1.5 6.5 4.5-.6 1-1.2 1.8-1.9 2.5M10.3 11.9c-.7 .4-1.5 .6-2.3 .6-2.5 0-4.7-1.5-6.5-4.5 .6-1 1.3-1.9 2.1-2.6M6.6 6.6a2 2 0 0 0 2.8 2.8";
+/// invented
+pub const BUILDING: &str = "M3 14.5v-12h7v12M10 6h3v8.5M1.5 14.5h13M5 5h1M7.5 5h.5M5 7.5h1M7.5 7.5h.5M5 10h1M7.5 10h.5";
+/// toolkit glyph.rs
+pub const INFO: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 7.3v3.9M7.825 4.9a.175 .175 0 1 0 .35 0a.175 .175 0 1 0-.35 0z";

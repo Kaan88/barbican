@@ -236,6 +236,21 @@ pub fn before_switch(srv: &server_settings::Shared) {
     settings_sync::flush();
 }
 
+/// Sign-in or switch work in flight (the browser wait of single sign-on among it) is let go: its
+/// result is dropped (`is_current`) and the single sign-on's wait ends.
+pub fn cancel_pending() { SESSION_GEN.fetch_add(1, Ordering::SeqCst); }
+
+/// The session ended without a sign-out: the server turned its sign-in down. What it left on
+/// this computer stays (the user signs in again and keeps it); everything that runs for the
+/// session stops. The caller drops the client it holds (`Shared`).
+pub fn end_session_keep_data() {
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+    admin::bind_session(None);
+    livesync::forget_all();
+    settings_sync::stop();
+    unified::clear();
+}
+
 /// A sign-out that applied: the line the form shows, and whether it was the last account.
 pub struct SignedOut {
     pub status: String,

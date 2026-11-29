@@ -65,6 +65,20 @@ pub struct Metrics {
     pub text_title: f32,
     /// A pane's head (pane.rs HEAD).
     pub pane_head: f32,
+    /// The message list: a date heading's height and the avatar tile in a row (the row's own
+    /// height is the density setting's, `mail::row_height`).
+    pub list_head: f32,
+    pub list_avatar: f32,
+    /// The reader: its toolbar, the sender's avatar, the subject's size, the body's text size
+    /// and where the body starts (lined up with the sender's name, as in the mockups).
+    pub toolbar_h: f32,
+    pub reader_avatar: f32,
+    pub text_subject: f32,
+    pub text_body: f32,
+    pub body_x: f32,
+    /// An attachment card.
+    pub att_w: f32,
+    pub att_h: f32,
 }
 
 impl Metrics {
@@ -110,6 +124,15 @@ impl Metrics {
         text_label: 11.0,
         text_title: 14.0,
         pane_head: mdshared_ui::pane::HEAD,
+        list_head: 28.0,
+        list_avatar: 32.0,
+        toolbar_h: 44.0,
+        reader_avatar: 40.0,
+        text_subject: 20.0,
+        text_body: 14.0,
+        body_x: 76.0,
+        att_w: 220.0,
+        att_h: 52.0,
     };
 }
 

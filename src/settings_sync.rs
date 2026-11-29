@@ -750,6 +750,13 @@ fn end() {
     with_state(|st| st.activate(None));
 }
 
+/// The session ended without a sign-out (its sign-in was turned down): nothing more goes to or
+/// comes from the account, and what waits is not flushed (the server would refuse it).
+pub fn stop() {
+    if frozen() { return; }
+    end();
+}
+
 fn current(gen: u64) -> bool { GEN.load(std::sync::atomic::Ordering::SeqCst) == gen }
 
 /// Run `f` on a worker thread that pulls wait for (see [`wait_flushes`]).

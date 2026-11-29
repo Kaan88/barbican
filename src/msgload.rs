@@ -139,6 +139,15 @@ pub fn fetch_for_open(c: &jmap::Client, id: &str, want_thread: bool) -> Result<(
     fetch(c, id, mail::shared_account(id).as_ref(), want_thread, false)
 }
 
+/// The message for a reader that shows text only (U4b; the HTML view is U5): the cached copy, else
+/// the body as the server has it. No inline images are fetched and no HTML is prepared, and
+/// nothing half-made goes into the cache for the HTML view to find later (blocking: a worker).
+pub fn fetch_plain(c: &jmap::Client, id: &str) -> Result<Arc<Value>, String> {
+    let acct = c.state_key();
+    if let Some(m) = bodycache::with(|b| b.get(&acct, id)) { return Ok(m); }
+    c.email_body(unified::real_id(id)).map(Arc::new)
+}
+
 /// A row of the conversation strip.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadMsg {

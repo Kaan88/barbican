@@ -186,8 +186,11 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str) -> Result<Token
 
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(300);
+    // a Cancel on the form (or a sign-out) bumps the session generation: the wait ends
+    let started = crate::app::session_gen();
     let (code, got_state) = loop {
         if Instant::now() > deadline { return Err("Sign-in timed out.".into()); }
+        if !crate::app::is_current(started) { return Err("Sign-in cancelled.".into()); }
         match listener.accept() {
             Ok((mut sock, _)) => {
                 let _ = sock.set_nonblocking(false);

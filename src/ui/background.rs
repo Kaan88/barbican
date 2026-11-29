@@ -38,7 +38,9 @@ pub fn keep(window: &winit::window::Window, first: bool) -> bool {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | flag);
             changed = true;
         }
-        if first {
+        // a lost mark means winit showed or restyled the window, which may have raised it:
+        // back to the bottom then too, not only at the first call
+        if first || changed {
             let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }

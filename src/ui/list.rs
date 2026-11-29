@@ -1,0 +1,523 @@
+//! The message list pane: the rows of the open folder or search (`mail::list_rows`, the same
+//! rows the server path and the demo fill), grouped under their date headings (Today,
+//! Yesterday, a weekday, a month: `Mail::header`) on the toolkit's `sections`, whose headings
+//! stick while their group scrolls. The selection is the toolkit's `select::Selection` over the
+//! rows' positions (a heading is never selected); `sections` answers the geometry, the keys'
+//! moves and the scrollbar.
+//!
+//! A rebuild (a page appended, a push, a mark) keeps the place: the row at the top of the view
+//! and how far into it, and the selection, are held by message id across it. A new list (another
+//! folder, a search) starts at the top with nothing selected.
+//!
+//! The drawing follows the approved mockups (mail-3pane, Regular density): the unread dot, the
+//! avatar tile, the sender and time, the subject (both bold while unread) with the conversation's
+//! size, the preview, and the attachment, star and tag marks.
+use super::metrics::{Colours, Metrics};
+use super::icons;
+use crate::mail::Mail;
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
+use mdshared_ui::keys::Mods;
+use mdshared_ui::rows::Nav;
+use mdshared_ui::sections::{Entry, Sections};
+use mdshared_ui::select::Selection;
+use mdshared_ui::theme::Palette;
+use std::collections::HashMap;
+
+/// How close to the end of the loaded rows the view may come before the next page is asked for.
+pub const MORE_AHEAD: usize = 15;
+
+/// A group of rows under one heading (none: a list with no date groups).
+#[derive(Clone, Debug, PartialEq)]
+struct Group {
+    heading: Option<String>,
+    first: usize,
+    len: usize,
+}
+
+/// What a point in the list is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Row(usize),
+    Heading(usize),
+}
+
+pub struct MessageList {
+    pub rows: Vec<Mail>,
+    sections: Sections,
+    groups: Vec<Group>,
+    /// Each row's index in `sections`.
+    entry_of_row: Vec<usize>,
+    pub sel: Selection,
+    row_h: f32,
+    head_h: f32,
+}
+
+impl MessageList {
+    pub fn new(row_h: f32, head_h: f32) -> MessageList {
+        MessageList {
+            rows: Vec::new(),
+            sections: Sections::new(0.0, row_h),
+            groups: Vec::new(),
+            entry_of_row: Vec::new(),
+            sel: Selection::new(),
+            row_h,
+            head_h,
+        }
+    }
+
+    pub fn row_h(&self) -> f32 { self.row_h }
+
+    /// The list's rows are another list's now (a folder, a search): at the top, nothing
+    /// selected.
+    pub fn replace(&mut self, rows: Vec<Mail>) {
+        self.sel.reset();
+        self.sections.scroll = 0.0;
+        self.layout(rows);
+    }
+
+    /// The same list, rebuilt (a page appended, a reload, a mark): the row at the top and the
+    /// selection stay on their messages.
+    pub fn rebuild(&mut self, rows: Vec<Mail>) {
+        // the place: the first row at or below the top of the view, and its distance from it
+        let place = self.top_row().map(|r| {
+            let e = self.entry_of_row[r];
+            (self.rows[r].id.clone(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
+        });
+        let old_ids: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
+        self.layout(rows);
+        let new_of: HashMap<&str, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+        self.sel.remap(|i| old_ids.get(i).and_then(|id| new_of.get(id.as_str()).copied()));
+        if let Some((id, off)) = place {
+            if let Some(&r) = new_of.get(id.as_str()) {
+                let to = self.sections.top(self.entry_of_row[r]) + off;
+                self.sections.scroll = self.sections.clamp_scroll(to);
+            }
+        }
+    }
+
+    /// A page was added after the rows there are: `add` appends it to the rows (taken, not
+    /// copied). False, with the rows as they were: they were not what `add` expected, and the
+    /// caller rebuilds from the whole list. The rows already there keep their places, so the
+    /// selection and the scroll need no remapping.
+    pub fn append_with(&mut self, add: impl FnOnce(&mut Vec<Mail>) -> bool) -> bool {
+        let mut rows = std::mem::take(&mut self.rows);
+        let before = rows.len();
+        let ok = add(&mut rows);
+        if !ok || rows.len() < before { rows.truncate(before); self.rows = rows; return false; }
+        self.layout(rows);
+        true
+    }
+
+    /// Groups `rows` under their headings and lays them out (the scroll is kept as a number).
+    fn layout(&mut self, rows: Vec<Mail>) {
+        let scroll = self.sections.scroll;
+        let view = self.sections.view;
+        self.groups = group(&rows);
+        self.sections = Sections::new(view, self.row_h);
+        self.entry_of_row = Vec::with_capacity(rows.len());
+        let mut at = 0;
+        for g in &self.groups {
+            self.sections.add_group(g.len, g.heading.as_ref().map(|_| self.head_h));
+            if g.heading.is_some() { at += 1; }
+            for _ in 0..g.len { self.entry_of_row.push(at); at += 1; }
+        }
+        // every row is one height (the density's): measured as such, so nothing moves later
+        for &e in &self.entry_of_row { self.sections.set_height(e, self.row_h); }
+        self.rows = rows;
+        self.sections.scroll = self.sections.clamp_scroll(scroll);
+    }
+
+    /// The viewport's height (every frame and after a resize).
+    pub fn set_view(&mut self, h: f32) {
+        self.sections.view = h.max(0.0);
+        self.sections.scroll = self.sections.clamp_scroll(self.sections.scroll);
+    }
+
+    pub fn scroll(&self) -> f64 { self.sections.clamp_scroll(self.sections.scroll) }
+
+    /// Moves the view by `dy` px (a wheel's positive `dy` scrolls up). True when it moved.
+    pub fn scroll_by(&mut self, dy: f32) -> bool {
+        let before = self.scroll();
+        self.sections.scroll = self.sections.clamp_scroll(before - f64::from(dy));
+        self.scroll() != before
+    }
+
+    pub fn set_scroll(&mut self, to: f64) { self.sections.scroll = self.sections.clamp_scroll(to); }
+
+    fn row_of_entry(&self, e: usize) -> Option<usize> {
+        match self.sections.entry(e)? {
+            Entry::Row { group, row } => Some(self.groups.get(group)?.first + row),
+            Entry::Heading(_) => None,
+        }
+    }
+
+    /// The first row at or below the top of the view.
+    fn top_row(&self) -> Option<usize> {
+        let a = self.sections.anchor()?;
+        (a.entry..self.sections.len()).find_map(|e| self.row_of_entry(e))
+    }
+
+    /// What is under `(x, y)` in the list's `area`.
+    pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
+        let e = self.sections.entry_at(area, x, y)?;
+        match self.sections.entry(e)? {
+            Entry::Heading(g) => Some(Hit::Heading(g)),
+            Entry::Row { .. } => self.row_of_entry(e).map(Hit::Row),
+        }
+    }
+
+    /// Where row `r` is drawn in `area` (on screen or not).
+    pub fn row_rect(&self, area: Rect, r: usize) -> Option<Rect> {
+        self.entry_of_row.get(r).map(|&e| self.sections.rect(area, e))
+    }
+
+    /// The rows the view shows, first to last.
+    pub fn visible_rows(&self) -> Vec<usize> {
+        self.sections.visible().into_iter().filter_map(|e| self.row_of_entry(e)).collect()
+    }
+
+    /// The view has come within `MORE_AHEAD` rows of the end of what is loaded.
+    pub fn near_end(&self) -> bool {
+        let last = self.visible_rows().last().copied();
+        !self.rows.is_empty() && last.is_some_and(|l| l + MORE_AHEAD >= self.rows.len())
+    }
+
+    /// Scrolls so row `r` shows whole (under its sticky heading).
+    pub fn reveal(&mut self, r: usize) {
+        if let Some(&e) = self.entry_of_row.get(r) { self.sections.scroll = self.sections.reveal(e); }
+    }
+
+    /// Where a key moves the cursor, as a row.
+    pub fn nav(&self, nav: Nav) -> Option<usize> {
+        let cursor = self.sel.cursor().and_then(|r| self.entry_of_row.get(r).copied());
+        self.sections.nav(cursor, nav).and_then(|e| self.row_of_entry(e))
+    }
+
+    /// A key moved the cursor: the row is selected (with Shift, the run from the anchor) and
+    /// shown. Answers the row.
+    pub fn key(&mut self, nav: Nav, extend: bool) -> Option<usize> {
+        let r = self.nav(nav)?;
+        self.sel.move_to(r, extend);
+        self.reveal(r);
+        Some(r)
+    }
+
+    /// A click on row `r` with these modifiers: alone, Ctrl adds or removes, Shift a run.
+    pub fn click(&mut self, r: usize, mods: Mods) {
+        if r < self.rows.len() { self.sel.click(r, mods); }
+    }
+
+    pub fn select_all(&mut self) { self.sel.select_all(self.rows.len()); }
+
+    /// The one selected row's message (what the reader opens).
+    pub fn single(&self) -> Option<&Mail> { self.sel.single().and_then(|r| self.rows.get(r)) }
+
+    pub fn selected_count(&self) -> usize { self.sel.len() }
+
+    pub fn index_of(&self, id: &str) -> Option<usize> { self.rows.iter().position(|r| r.id == id) }
+
+    /// Selects the row of message `id` alone and shows it.
+    pub fn select_id(&mut self, id: &str) -> bool {
+        let Some(r) = self.index_of(id) else { return false };
+        self.sel.select_only(r);
+        self.reveal(r);
+        true
+    }
+
+    /// The headings as laid out (for the automation channel): text and number of rows.
+    pub fn headings(&self) -> Vec<(String, usize)> {
+        self.groups.iter().filter_map(|g| g.heading.clone().map(|h| (h, g.len))).collect()
+    }
+
+    pub fn thumb(&self, area: Rect) -> Option<(Rect, Rect)> { self.sections.thumb(area) }
+}
+
+/// The rows' groups: a new group at every row with a heading. Rows before the first heading
+/// (none when date groups are off) form one group without one.
+fn group(rows: &[Mail]) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if !r.header.is_empty() || out.is_empty() {
+            out.push(Group { heading: (!r.header.is_empty()).then(|| r.header.clone()), first: i, len: 0 });
+        }
+        if let Some(g) = out.last_mut() { g.len += 1; }
+    }
+    out
+}
+
+// ---------------- drawing ----------------
+
+/// How the list is drawn just now, from the window's state.
+pub struct Look {
+    /// The row under the pointer and whether it is pressed.
+    pub hover: Option<usize>,
+    pub pressed: bool,
+    /// The list has the keyboard (the cursor row gets a ring when the keyboard was used last).
+    pub ring: bool,
+}
+
+fn col(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
+
+/// A rounded avatar tile with the sender's letters, as the mockups draw it.
+pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: &str) {
+    p.rbox(r, (r.w * 0.2).round(), cols.tile(name));
+    let size = (r.w * 0.4).round().max(10.0);
+    p.text_center(Face::Semibold, size, r, letters, [255, 255, 255]);
+}
+
+/// Draws the rows the view shows in `area`, the sticky heading over them and the scrollbar.
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, pointer_in: bool) {
+    let pal = cols.pal;
+    list.set_view(area.h);
+    let clip = p.clip(area);
+    p.fill(area, pal.page);
+    for e in list.sections.visible() {
+        let r = list.sections.rect(area, e);
+        match list.sections.entry(e) {
+            Some(Entry::Heading(g)) => draw_heading(p, &pal, m, r, list.groups.get(g).and_then(|g| g.heading.as_deref()).unwrap_or("")),
+            Some(Entry::Row { .. }) => {
+                let Some(i) = list.row_of_entry(e) else { continue };
+                let selected = list.sel.contains(i);
+                let hot = look.hover == Some(i);
+                let cursor = look.ring && list.sel.cursor() == Some(i);
+                draw_row(p, cols, m, r, &list.rows[i], selected, hot, hot && look.pressed, cursor);
+            }
+            None => {}
+        }
+    }
+    if let Some((e, r)) = list.sections.sticky(area) {
+        if let Some(Entry::Heading(g)) = list.sections.entry(e) {
+            let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
+            draw_heading(p, &pal, m, r, &text);
+        }
+    }
+    p.restore(clip);
+    if let Some((track, thumb)) = list.thumb(Rect::new(area.right() - 8.0, area.y, 8.0, area.h)) {
+        mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, pointer_in);
+    }
+}
+
+fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
+    p.fill(r, pal.page);
+    p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() + 2.0, text, pal.muted, r.w - 32.0);
+}
+
+#[allow(clippy::too_many_arguments)] // drawing call: a rectangle, the row and its state
+fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, selected: bool, hot: bool, pressed: bool, cursor: bool) {
+    let pal = cols.pal;
+    let b = Rect::new(r.x + 6.0, r.y + 1.0, r.w - 14.0, r.h - 2.0);
+    if selected {
+        p.rbox(b, m.radius, pal.on);
+        p.rbox(Rect::new(b.x, b.y + 4.0, 3.0, b.h - 8.0), 1.5, pal.accent);
+    } else if hot {
+        p.rbox(b, m.radius, if pressed { pal.press } else { pal.hover });
+    } else if row.row_tint.alpha() > 0 {
+        p.rbox(b, m.radius, mix(pal.page, col(row.row_tint), row.row_tint.alpha() as f32 / 255.0));
+    }
+    if cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
+    let compact = r.h < 70.0;
+    let lines = if compact { 2.0 } else { 3.0 };
+    let line = 19.0;
+    let top = r.y + ((r.h - lines * line) / 2.0).round();
+    let y1 = top + line / 2.0;
+    let y2 = y1 + line;
+    let y3 = y2 + line;
+    // the unread dot and the avatar
+    let av = Rect::new(b.x + 14.0, top + 2.0, m.list_avatar, m.list_avatar);
+    if row.unread { p.rbox(Rect::new(b.x + 4.0, av.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    // the letters of the first two words, as the reader and the switcher draw them
+    draw_tile(p, cols, av, &row.sender, &super::reader_pane::initials(&row.sender));
+    let x = av.right() + 12.0;
+    let right = b.right() - 10.0;
+    let strong = if row.unread { Face::Semibold } else { Face::Ui };
+    // line 1: sender, the marks, the time
+    let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
+    let mut mx = right - tw - 8.0;
+    if row.flagged {
+        p.icon(icons::STAR, 13.0, mx - 6.0, y1, [0xc2, 0x8a, 0x00]);
+        mx -= 18.0;
+    }
+    if row.attach {
+        p.icon(icons::CLIP, 13.0, mx - 6.0, y1, pal.muted);
+        mx -= 18.0;
+    }
+    let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
+    p.text(strong, m.text, x, y1, &sender, if row.draft { pal.danger } else { pal.text }, mx - x - 4.0);
+    // line 2: subject and the conversation's size
+    let mut sx = right;
+    if row.threads > 1 {
+        let n = row.threads.to_string();
+        let w = (p.measure(Face::Ui, m.text_label, &n) + 10.0).max(18.0);
+        let pill = Rect::new(right - w, y2 - 8.0, w, 16.0);
+        p.frame(pill, 8.0, pal.page, pal.line);
+        p.text_center(Face::Ui, m.text_label, pill, &n, pal.muted);
+        sx = pill.x - 6.0;
+    }
+    p.text(strong, m.text, x, y2, &row.subject, pal.text, sx - x);
+    if compact { return; }
+    // line 3: preview and tag dots
+    let mut px = right;
+    for c in row.tags.iter().take(4).rev() {
+        p.rbox(Rect::new(px - 8.0, y3 - 4.0, 8.0, 8.0), 4.0, col(*c));
+        px -= 12.0;
+    }
+    if !row.code.is_empty() {
+        let w = p.measure(Face::Semibold, m.text_small, &row.code) + 12.0;
+        let chip = Rect::new(px - w, y3 - 9.0, w, 18.0);
+        p.rbox(chip, 9.0, pal.on);
+        p.text_center(Face::Semibold, m.text_small, chip, &row.code, pal.text);
+        px = chip.x - 6.0;
+    }
+    p.text(Face::Ui, m.text_small, x, y3, &row.preview, pal.muted, px - x);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(spec: &[(&str, usize)]) -> Vec<Mail> {
+        let mut out = Vec::new();
+        for (h, n) in spec {
+            for k in 0..*n {
+                out.push(Mail { id: format!("{h}-{k}"), header: if k == 0 { h.to_string() } else { String::new() }, sender: "Ada".into(), ..Default::default() });
+            }
+        }
+        out
+    }
+
+    fn list(spec: &[(&str, usize)], view: f32) -> MessageList {
+        let mut l = MessageList::new(80.0, 28.0);
+        l.set_view(view);
+        l.replace(rows(spec));
+        l
+    }
+
+    #[test]
+    fn rows_fall_under_their_date_headings() {
+        let l = list(&[("Today", 3), ("Yesterday", 2), ("Monday", 4)], 400.0);
+        assert_eq!(l.headings(), vec![("Today".into(), 3), ("Yesterday".into(), 2), ("Monday".into(), 4)]);
+        // headings and rows in one index space, the rows keep their positions
+        let area = Rect::new(0.0, 0.0, 300.0, 400.0);
+        assert_eq!(l.hit(area, 10.0, 10.0), Some(Hit::Heading(0)));
+        assert_eq!(l.hit(area, 10.0, 28.0 + 1.0), Some(Hit::Row(0)));
+        assert_eq!(l.hit(area, 10.0, 28.0 + 3.0 * 80.0 + 1.0), Some(Hit::Heading(1)));
+        assert_eq!(l.row_rect(area, 3).map(|r| r.y), Some(28.0 * 2.0 + 3.0 * 80.0));
+        // no date groups: one group, no heading
+        let flat = list(&[("", 5)], 400.0);
+        assert!(flat.headings().is_empty());
+        assert_eq!(flat.hit(area, 10.0, 1.0), Some(Hit::Row(0)));
+    }
+
+    #[test]
+    fn the_heading_of_the_group_on_top_sticks() {
+        let mut l = list(&[("Today", 10), ("Yesterday", 10)], 300.0);
+        l.set_scroll(28.0 + 5.0 * 80.0);
+        let area = Rect::new(0.0, 0.0, 300.0, 300.0);
+        assert_eq!(l.hit(area, 10.0, 5.0), Some(Hit::Heading(0)), "Today stays on top while its rows scroll");
+        // the cursor never stops on a heading
+        l.sel.select_only(9);
+        assert_eq!(l.nav(Nav::Down), Some(10), "from the last of Today to the first of Yesterday");
+    }
+
+    #[test]
+    fn keys_move_and_extend_the_selection() {
+        let mut l = list(&[("Today", 3), ("Yesterday", 3)], 200.0);
+        assert_eq!(l.key(Nav::Down, false), Some(0), "no cursor: Down starts at the first row");
+        assert_eq!(l.key(Nav::Down, false), Some(1));
+        assert_eq!(l.single().map(|m| m.id.as_str()), Some("Today-1"));
+        assert_eq!(l.key(Nav::Down, true), Some(2));
+        assert_eq!(l.key(Nav::Down, true), Some(3));
+        assert_eq!(l.selected_count(), 3, "Shift runs from the anchor across the heading");
+        assert!(l.single().is_none());
+        assert_eq!(l.key(Nav::End, false), Some(5));
+        assert_eq!(l.selected_count(), 1);
+        assert!(l.scroll() > 0.0, "End shows the last row");
+        assert_eq!(l.key(Nav::Home, false), Some(0));
+        assert_eq!(l.scroll(), 0.0);
+        assert_eq!(l.key(Nav::Up, false), Some(0), "at the top Up stays");
+        // a page moves by the view
+        let r = l.key(Nav::PageDown, false).unwrap();
+        assert!(r >= 2, "{r}");
+    }
+
+    #[test]
+    fn clicks_select_one_add_with_ctrl_and_run_with_shift() {
+        let mut l = list(&[("Today", 6)], 600.0);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let shift = Mods { shift: true, ..Mods::default() };
+        l.click(1, Mods::default());
+        l.click(3, ctrl);
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1, 3]);
+        l.click(5, shift);
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![3, 4, 5], "Shift from the last Ctrl click");
+        l.click(2, Mods::default());
+        assert_eq!(l.single().map(|m| m.id.as_str()), Some("Today-2"));
+        l.select_all();
+        assert_eq!(l.selected_count(), 6);
+        l.click(99, Mods::default());
+        assert_eq!(l.selected_count(), 6, "a row that is not there changes nothing");
+    }
+
+    #[test]
+    fn a_page_appended_keeps_the_place_and_the_selection() {
+        let mut l = list(&[("Today", 30)], 400.0);
+        l.set_scroll(28.0 + 12.0 * 80.0 + 30.0);
+        l.click(14, Mods::default());
+        let top_before = l.visible_rows()[0];
+        let at = l.scroll();
+        // the next page lands: rows of the same day, then an older group
+        l.rebuild(rows(&[("Today", 40), ("March", 20)]));
+        assert_eq!(l.visible_rows()[0], top_before);
+        assert_eq!(l.scroll(), at, "nothing moves on screen");
+        assert_eq!(l.single().map(|m| m.id.as_str()), Some("Today-14"));
+        // new mail on top (a reload after a push): the same messages stay on screen
+        let mut fresh = rows(&[("Today", 2)]);
+        for m in &mut fresh { m.id = format!("new-{}", m.id); }
+        let mut more = rows(&[("Today", 40), ("March", 20)]);
+        more[0].header.clear();
+        fresh.extend(more);
+        l.rebuild(fresh);
+        assert_eq!(l.rows[l.visible_rows()[0]].id, format!("Today-{top_before}"));
+        assert_eq!(l.single().map(|m| m.id.as_str()), Some("Today-14"), "the selection follows its message");
+        // a message that left the list leaves the selection
+        let gone: Vec<Mail> = rows(&[("Today", 10)]);
+        l.rebuild(gone);
+        assert_eq!(l.selected_count(), 0);
+    }
+
+    #[test]
+    fn a_page_is_appended_in_place() {
+        let mut l = list(&[("Today", 30)], 400.0);
+        l.set_scroll(28.0 + 12.0 * 80.0 + 30.0);
+        l.click(14, Mods::default());
+        let (top, at) = (l.visible_rows()[0], l.scroll());
+        let ok = l.append_with(|rows| {
+            rows.extend(rows_of_march());
+            true
+        });
+        assert!(ok && l.rows.len() == 50);
+        assert_eq!(l.visible_rows()[0], top);
+        assert_eq!(l.scroll(), at);
+        assert_eq!(l.single().map(|m| m.id.as_str()), Some("Today-14"));
+        assert_eq!(l.headings().len(), 2);
+        // a refused append leaves the rows as they were
+        assert!(!l.append_with(|rows| { rows.push(Mail::default()); false }));
+        assert_eq!(l.rows.len(), 50);
+    }
+
+    fn rows_of_march() -> Vec<Mail> { rows(&[("March", 20)]) }
+
+    #[test]
+    fn the_next_page_is_wanted_near_the_end() {
+        let mut l = list(&[("Today", 50)], 400.0);
+        assert!(!l.near_end());
+        l.set_scroll(f64::MAX);
+        assert!(l.near_end());
+        // a new list starts at the top with nothing selected
+        l.click(3, Mods::default());
+        l.replace(rows(&[("Today", 50)]));
+        assert_eq!(l.scroll(), 0.0);
+        assert_eq!(l.selected_count(), 0);
+        assert!(MessageList::new(80.0, 28.0).visible_rows().is_empty());
+    }
+}

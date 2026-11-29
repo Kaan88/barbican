@@ -1047,6 +1047,11 @@ pub struct MoreLoad {
     unified: Option<HashMap<String, usize>>,
 }
 
+impl MoreLoad {
+    /// Where the page starts in the list (a source that is not a server pages by it: the demo).
+    pub fn pos(&self) -> usize { self.pos }
+}
+
 /// Start loading the next page; None while one loads or when everything is loaded. UI thread.
 pub fn start_more() -> Option<MoreLoad> {
     LIST.with(|l| {
@@ -1472,6 +1477,12 @@ fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Resul
 pub fn mark_read_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(true));
     if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = false; }
+}
+
+/// Undoes [`mark_read_local`] (the server did not take the mark).
+pub fn mark_unread_local(rows: &mut [Mail], id: &str) {
+    patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(false));
+    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = true; }
 }
 
 /// Previews often pad with invisible characters (zero-width, soft hyphen, combining grapheme

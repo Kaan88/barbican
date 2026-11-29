@@ -9,6 +9,8 @@
 //! * `layout`: where everything goes, and the sizes kept between runs;
 //! * `metrics`: every size and colour, in one value;
 //! * `folder_tree`: the folder rows on `outline::Outline`;
+//! * `list`: the message list on `sections` (U4b); `reader_pane`: the read-only reader (U4b);
+//! * `signin`: the sign-in screen (U4b);
 //! * `timers`: the named debounces and ticks; `post`: the worker -> UI path;
 //! * `demo`: generated accounts, folders and mail (`BARBICAN_DEMO=1`, automation only);
 //! * `shot`: the screenshot writer; `icons`: the line icons;
@@ -18,9 +20,12 @@ pub mod demo;
 pub mod folder_tree;
 pub mod icons;
 pub mod layout;
+pub mod list;
 pub mod metrics;
 pub mod post;
+pub mod reader_pane;
 pub mod shot;
+pub mod signin;
 pub mod timers;
 pub mod window;
 

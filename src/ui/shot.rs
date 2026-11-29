@@ -3,6 +3,49 @@
 //! `bmp`); the chrome marked for the backdrop carries a key in its alpha, so the picture is
 //! written opaque, as the window looks without Mica behind it.
 
+/// Where a `screenshot PATH` may write: a `.png` file under the profile's folder (`config`) or
+/// under the folder `BARBICAN_SHOTS_DIR` names (`shots`), with no `..` in the path. The answer
+/// is the path to write, or why not. The automation channel listens on localhost only, but a
+/// line must still not be able to put a file anywhere the user can write.
+pub fn allowed_path(path: &str, config: &std::path::Path, shots: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    use std::path::{Component, Path};
+    let p = Path::new(path.trim());
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { return Err("a screenshot is a .png file".into()); }
+    if !p.is_absolute() { return Err("give the screenshot's full path".into()); }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) { return Err("no .. in a screenshot's path".into()); }
+    // the folder the file lands in, with links resolved: a link under the allowed folder that
+    // points elsewhere does not carry the file out
+    let real = resolve(p);
+    let under = |root: &Path| !root.as_os_str().is_empty() && root.is_absolute() && p.starts_with(root) && real.starts_with(resolve(root));
+    if under(config) || shots.is_some_and(under) { Ok(p.to_path_buf()) } else {
+        Err(format!("screenshots go under {} or BARBICAN_SHOTS_DIR", config.display()))
+    }
+}
+
+/// `p` with its parent folder (the longest part that exists) made real: links followed, `\?\` and
+/// short names settled. A path with nothing existing keeps its spelling.
+fn resolve(p: &std::path::Path) -> std::path::PathBuf {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            let mut out = real;
+            for part in rest.iter().rev() { out.push(part); }
+            return out;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(up), Some(name)) => { rest.push(name.to_os_string()); at = up; }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `allowed_path` with this process's folders.
+pub fn check(path: &str) -> Result<std::path::PathBuf, String> {
+    let shots = std::env::var_os("BARBICAN_SHOTS_DIR").map(std::path::PathBuf::from);
+    allowed_path(path, &crate::config_dir(), shots.as_deref())
+}
+
 /// Writes `w` x `h` premultiplied BGRA pixels to `path` as an opaque RGBA PNG.
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
     let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or("too large")?;
@@ -49,5 +92,37 @@ mod tests {
         assert!(write_png(p, 2, 2, &[0; 8]).is_err());
         assert!(write_png(p, 0, 0, &[]).is_err());
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn a_link_under_the_allowed_folder_does_not_lead_out() {
+        let base = crate::platform::config_dir().join("shot-link-test");
+        let (cfg, out) = (base.join("cfg"), base.join("out"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(allowed_path(cfg.join("new").join("a.png").to_str().unwrap(), &cfg, None).is_ok(), "a folder not made yet is fine");
+        // a directory link needs a privilege on Windows: without it the check cannot be run here
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&out, cfg.join("lnk")).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&out, cfg.join("lnk")).is_ok();
+        if linked {
+            assert!(allowed_path(cfg.join("lnk").join("a.png").to_str().unwrap(), &cfg, None).is_err());
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_screenshot_goes_only_where_it_may() {
+        let cfg = std::path::Path::new(r"C:\p\Barbican-test");
+        let shots = std::path::Path::new(r"C:\shots");
+        assert!(allowed_path(r"C:\p\Barbican-test\a.png", cfg, None).is_ok());
+        assert!(allowed_path(r"C:\shots\x\b.PNG", cfg, Some(shots)).is_ok());
+        assert!(allowed_path(r"C:\shots\b.png", cfg, None).is_err(), "no shots folder set");
+        assert!(allowed_path(r"C:\p\Barbican-test\a.exe", cfg, None).is_err(), "not a picture");
+        assert!(allowed_path(r"C:\p\Barbican-test\..\..\Windows\a.png", cfg, None).is_err());
+        assert!(allowed_path(r"C:\Users\me\Desktop\a.png", cfg, Some(shots)).is_err());
+        assert!(allowed_path("a.png", cfg, None).is_err(), "relative");
+        assert!(allowed_path(r"C:\p\Barbican-testing\a.png", cfg, None).is_err(), "a sibling that starts alike");
     }
 }

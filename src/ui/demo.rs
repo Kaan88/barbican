@@ -215,6 +215,7 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     if r % 11 == 0 && role != "sent" { keywords.insert("$answered".into(), json!(true)); }
     if role == "drafts" { keywords.insert("$draft".into(), json!(true)); }
     let attach = r % 5 == 0;
+    let files: Vec<Value> = if attach { attachments_of(r) } else { Vec::new() };
     let subject = pick(&SUBJECTS, r / 13);
     json!({
         "id": id,
@@ -230,8 +231,127 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
         "sentAt": at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "size": 2_000 + r % 180_000,
         "hasAttachment": attach,
-        "attachments": if attach { json!([{"name": "Budget-2026.xlsx", "type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "size": 64_000, "disposition": "attachment"}]) } else { json!([]) },
+        "attachments": files,
     })
+}
+
+/// The files a message with attachments carries: one to three of a few kinds.
+fn attachments_of(r: u64) -> Vec<Value> {
+    const FILES: [(&str, &str, u64); 5] = [
+        ("Budget-2026.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 64_000),
+        ("Q3-agenda-draft.pdf", "application/pdf", 182_000),
+        ("lake-house.jpg", "image/jpeg", 1_240_000),
+        ("notes.txt", "text/plain", 2_300),
+        ("photos.zip", "application/zip", 8_400_000),
+    ];
+    let n = 1 + (r / 7 % 3) as usize;
+    (0..n).map(|i| {
+        let (name, ty, size) = FILES[((r / 11) as usize + i * 2) % FILES.len()];
+        json!({"name": name, "type": ty, "size": size, "disposition": "attachment", "blobId": format!("demo-blob-{i}")})
+    }).collect()
+}
+
+const PARAGRAPHS: [&str; 6] = [
+    "I went through the notes from last time and put the open points at the top, so we can deal with them first and keep the rest short.",
+    "If anything is missing, add it to the shared file before Wednesday evening. The numbers in column F are still estimates; Basil will have the real ones by Friday.",
+    "The room on the third floor is free from nine. Bring a laptop if you want to show something; the screen there takes HDMI and nothing else.",
+    "One more thing: the old address stops working at the end of the month. Anything that still goes there should be moved over before then.",
+    "No rush on this. Next week is fine, as long as it is before the 14th.",
+    "Let me know if the times do not work for you and I will move things around.",
+];
+
+/// Message `id` (as the list names it) with what the reader shows: its body parts and values,
+/// a Cc line now and then, as Email/get with the body properties returns it. Every sixth
+/// message is HTML only, as a newsletter is, so the reader's text fallback is seen. None for an
+/// id the demo did not make.
+pub fn body(id: &str, now: i64) -> Option<Value> {
+    if id == LONG_ID { return None; }
+    let (mailbox, k) = id.rsplit_once("-m")?;
+    let k: usize = k.parse().ok()?;
+    let account: usize = mailbox.strip_prefix('a')?.split('-').next()?.parse().ok()?;
+    if k >= total(account, mailbox) { return None; }
+    let mut m = message(account, mailbox, k, now);
+    let r = seed(account, mailbox, k, 3);
+    let from = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+    let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)].0.split(' ').next().unwrap_or("").to_string();
+    let paras: Vec<&str> = (0..2 + (r % 3) as usize).map(|i| PARAGRAPHS[((r / 3) as usize + i) % PARAGRAPHS.len()]).collect();
+    let preview = m["preview"].as_str().unwrap_or("").to_string();
+    if r % 6 == 0 {
+        let mut html = format!("<html><head><style>p{{margin:0 0 12px}}</style></head><body><p>Hi {me},</p><p>{preview}</p>");
+        for p in &paras { html.push_str(&format!("<p>{p}</p>")); }
+        html.push_str(&format!("<p>Thanks,<br>{from}</p></body></html>"));
+        m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
+        // no text alternative: JMAP lists the HTML part as the text body too
+        m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
+        m["bodyValues"] = json!({"1": {"value": html}});
+    } else {
+        let mut text = format!("Hi {me},\n\n{preview}\n\n");
+        for p in &paras { text.push_str(p); text.push_str("\n\n"); }
+        text.push_str(&format!("Thanks,\n{from}\n\n> On an earlier day, {me} wrote:\n> Could you send this a day or two early this time?"));
+        m["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+        m["htmlBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+        m["bodyValues"] = json!({"1": {"value": text}});
+    }
+    if r % 4 == 1 {
+        let name = pick(&PEOPLE, r / 5);
+        m["cc"] = json!([{"name": name, "email": format!("{}@example.org", name.split(' ').next().unwrap_or("x").to_lowercase())}]);
+    }
+    Some(m)
+}
+
+/// The id of the made-up long message (`long_message`).
+pub const LONG_ID: &str = "demo-long";
+
+/// A plain-text message about `bytes` long (numbered lines of prose), for timing the reader on
+/// long mail. Not in any folder.
+pub fn long_message(bytes: usize, now: i64) -> Value {
+    let mut text = String::with_capacity(bytes + 200);
+    let mut i = 0;
+    while text.len() < bytes {
+        text.push_str(&format!("{:05} {}\n", i, PARAGRAPHS[i % PARAGRAPHS.len()]));
+        i += 1;
+    }
+    let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    json!({
+        "id": LONG_ID, "threadId": LONG_ID, "keywords": {"$seen": true},
+        "from": [{"name": "Example Logs", "email": "logs@example.net"}], "to": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
+        "subject": format!("A long message ({} KB)", text.len() / 1024), "preview": "00000", "receivedAt": at, "sentAt": at,
+        "size": text.len(), "hasAttachment": false, "attachments": [],
+        "textBody": [{"partId": "1", "type": "text/plain"}], "htmlBody": [{"partId": "1", "type": "text/plain"}],
+        "bodyValues": {"1": {"value": text}},
+    })
+}
+
+/// The messages of an account a search for `text` finds (in the subject, the preview, the
+/// sender's name or address, any case), newest first, as (folder, index) pairs. An empty search
+/// finds nothing.
+pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
+    let needle = text.trim().to_lowercase();
+    if needle.is_empty() { return Vec::new(); }
+    let mut hits: Vec<(i64, String, usize)> = Vec::new();
+    for (key, ..) in tree_of(account) {
+        let id = mailbox_id(account, key);
+        for k in 0..total(account, &id) {
+            let m = message(account, &id, k, now);
+            let hay = [&m["subject"], &m["preview"], &m["from"][0]["name"], &m["from"][0]["email"]];
+            if hay.iter().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&needle))) {
+                let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
+                hits.push((at, id.clone(), k));
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
+/// A page of search results (`search`), as `page` makes one of a folder.
+pub fn search_page(account: usize, hits: &[(String, usize)], pos: usize, n: usize, now: i64) -> ListPage {
+    let emails: Vec<Value> = hits.iter().skip(pos).take(n).map(|(id, k)| message(account, id, *k, now)).collect();
+    let mut threads: HashMap<String, usize> = HashMap::new();
+    for m in &emails {
+        *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
+    }
+    ListPage { emails, total: hits.len(), threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
 }
 
 /// A page of a folder's list, newest first, as the server path's first page arrives
@@ -329,5 +449,44 @@ mod tests {
             let e = m["from"][0]["email"].as_str().unwrap();
             assert!(e.ends_with("example.com") || e.ends_with("example.org") || e.ends_with("example.net"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_message_opens_with_its_body_and_files() {
+        let inbox = inbox(0);
+        let (mut plain, mut html, mut files) = (0, 0, 0);
+        for k in 0..60 {
+            let id = format!("{inbox}-m{k}");
+            let m = body(&id, NOW).unwrap();
+            assert_eq!(m["id"], id.as_str());
+            let (text, from_html) = crate::ui::reader_pane::body_of(&m);
+            assert!(!text.is_empty() && !text.contains('<'), "{id}: {text}");
+            if from_html { html += 1 } else { plain += 1 }
+            if m["hasAttachment"] == true {
+                files += 1;
+                assert!(!m["attachments"].as_array().unwrap().is_empty());
+            }
+        }
+        assert!(plain > 30 && html > 3 && files > 3, "{plain} {html} {files}");
+        assert!(body("a0-inbox-m999999", NOW).is_none());
+        assert!(body("nonsense", NOW).is_none());
+        let long = long_message(100_000, NOW);
+        assert!(crate::ui::reader_pane::body_of(&long).0.len() >= 100_000);
+    }
+
+    #[test]
+    fn a_search_finds_across_the_folders_newest_first() {
+        let hits = search(0, "invoice", NOW);
+        assert!(!hits.is_empty());
+        let p = search_page(0, &hits, 0, 20, NOW);
+        assert_eq!(p.total, hits.len());
+        for m in &p.emails {
+            let hay = format!("{} {} {} {}", m["subject"], m["preview"], m["from"][0]["name"], m["from"][0]["email"]).to_lowercase();
+            assert!(hay.contains("invoice"), "{hay}");
+        }
+        let times: Vec<&str> = p.emails.iter().map(|m| m["receivedAt"].as_str().unwrap()).collect();
+        assert!(times.windows(2).all(|w| w[0] >= w[1]));
+        assert!(search(0, "  ", NOW).is_empty());
+        assert!(search(0, "zzzz-nothing", NOW).is_empty());
     }
 }
