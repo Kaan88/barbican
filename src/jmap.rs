@@ -65,10 +65,35 @@ impl Drop for Permit<'_> {
 pub fn normalize_base(server: &str) -> String {
     let mut base = server.trim().trim_end_matches('/').to_string();
     if let Some(i) = base.find("/.well-known/jmap") { base.truncate(i); }
-    if !base.starts_with("http") {
+    // anything that is not exactly http:// or https:// (any case) is a host: https:// goes before it
+    let lower = base.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
         base = format!("https://{base}");
     }
     base
+}
+
+/// https, or http to this computer (a test server): the only addresses credentials go to.
+pub fn secure_or_loopback(u: &reqwest::Url) -> bool {
+    let host = u.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
+    match u.scheme() {
+        "https" => !host.is_empty(),
+        "http" => host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()),
+        _ => false,
+    }
+}
+
+/// Whether the session's `apiUrl` may be sent the Authorization header: https (or loopback http),
+/// on the base's own host or a host under the same two-label domain (`jmap.example.com` for
+/// `mail.example.com`).
+pub fn api_url_ok(base: &str, api: &str) -> Result<(), String> {
+    let (Ok(b), Ok(a)) = (reqwest::Url::parse(base), reqwest::Url::parse(api)) else { return Err("The server's API address is not valid.".into()) };
+    if !secure_or_loopback(&a) { return Err("The server's API address is not https; the request was not sent.".into()); }
+    let (bh, ah) = (b.host_str().unwrap_or("").to_ascii_lowercase(), a.host_str().unwrap_or("").to_ascii_lowercase());
+    let tail = |h: &str| h.rsplit('.').take(2).collect::<Vec<_>>().join(".");
+    if bh == ah || (bh.contains('.') && bh.parse::<std::net::IpAddr>().is_err() && tail(&bh) == tail(&ah)) { Ok(()) } else {
+        Err(format!("The server's API address is on another host ({ah}); the request was not sent."))
+    }
 }
 
 /// A session URL may be relative to the server (Stalwart answers absolute ones).
@@ -109,12 +134,16 @@ fn fetch_session(http: &reqwest::blocking::Client, base: &str, auth: &str) -> Re
 
 /// What a probe of `/.well-known/jmap` without credentials says: a JMAP server answers 200, or
 /// asks for credentials (401, Stalwart's answer); anything else is not one. Returns the host.
-pub fn probe_verdict(base: &str, status: u16) -> Result<String, String> {
+pub fn probe_verdict(base: &str, status: u16, www_authenticate: Option<&str>, body: Option<&Value>) -> Result<String, String> {
     let host = base.split("://").nth(1).unwrap_or(base).trim_end_matches('/').to_string();
-    match status {
-        200 | 401 => Ok(host),
-        s => Err(format!("No JMAP server found at {host} (/.well-known/jmap answered {s}). Enter your server's address.")),
-    }
+    let looks_like_jmap = match status {
+        // asks for Basic or Bearer credentials, as a JMAP server does
+        401 => www_authenticate.map(str::to_ascii_lowercase).is_some_and(|h| h.contains("basic") || h.contains("bearer")),
+        // a session resource: JSON with the core capability
+        200 => body.is_some_and(|b| b["capabilities"]["urn:ietf:params:jmap:core"].is_object()),
+        s => return Err(format!("No JMAP server found at {host} (/.well-known/jmap answered {s}). Enter your server's address.")),
+    };
+    if looks_like_jmap { Ok(host) } else { Err(format!("{host} answered, but it does not look like a JMAP server. Enter your server's address.")) }
 }
 
 /// Finds the server for a sign-in whose address was not typed: asks `/.well-known/jmap` on
@@ -126,7 +155,10 @@ pub fn probe(server: &str) -> R<String> {
     let resp = crate::redirect::send(&format!("{base}/.well-known/jmap"), true,
         |u| http.get(u).header("Accept", "application/json"))
         .map_err(|e| format!("Could not reach {}: {e} Enter your server's address.", base.split("://").nth(1).unwrap_or(&base)))?;
-    probe_verdict(&base, resp.status().as_u16())
+    let status = resp.status().as_u16();
+    let www = resp.headers().get(reqwest::header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).map(String::from);
+    let body: Option<Value> = if status == 200 { resp.json().ok() } else { None };
+    probe_verdict(&base, status, www.as_deref(), body.as_ref())
 }
 
 /// With BARBICAN_JMAP_TRACE=<file>, append each request's method names and the response
@@ -404,6 +436,7 @@ impl Client {
         }
         self.renew_if_due()?;
         let api = absolute(&self.base, self.live.read().unwrap()["apiUrl"].as_str().unwrap_or(""));
+        api_url_ok(&self.base, &api)?;
         // the header this request goes out with: a password change may swap it while we wait
         let send_with = |auth: String| {
             let _p = self.requests.enter();
@@ -2004,10 +2037,36 @@ mod tests {
 
     #[test]
     fn a_probe_without_credentials_accepts_a_jmap_server_only() {
-        assert_eq!(probe_verdict("https://example.com", 401).unwrap(), "example.com");
-        assert_eq!(probe_verdict("https://example.com", 200).unwrap(), "example.com");
-        assert!(probe_verdict("https://example.com", 404).unwrap_err().contains("No JMAP server"));
-        assert!(probe_verdict("https://example.com", 500).is_err());
+        let session = json!({"capabilities": {"urn:ietf:params:jmap:core": {}}});
+        assert_eq!(probe_verdict("https://example.com", 401, Some("Basic realm=\"x\""), None).unwrap(), "example.com");
+        assert_eq!(probe_verdict("https://example.com", 401, Some("bearer"), None).unwrap(), "example.com");
+        assert!(probe_verdict("https://example.com", 401, None, None).is_err(), "a bare 401 is any web server");
+        assert!(probe_verdict("https://example.com", 401, Some("Negotiate"), None).is_err());
+        assert_eq!(probe_verdict("https://example.com", 200, None, Some(&session)).unwrap(), "example.com");
+        assert!(probe_verdict("https://example.com", 200, None, Some(&json!({"hello": 1}))).is_err(), "a 200 page is not a session");
+        assert!(probe_verdict("https://example.com", 200, None, None).is_err());
+        assert!(probe_verdict("https://example.com", 404, Some("Basic"), None).unwrap_err().contains("No JMAP server"));
+        assert!(probe_verdict("https://example.com", 500, None, None).is_err());
+    }
+
+    #[test]
+    fn credentials_go_only_to_an_https_api_on_the_servers_own_domain() {
+        let b = "https://mail.example.com";
+        assert!(api_url_ok(b, "https://mail.example.com/jmap/").is_ok());
+        assert!(api_url_ok(b, "https://jmap.example.com/api").is_ok(), "same domain");
+        assert!(api_url_ok(b, "http://mail.example.com/jmap/").unwrap_err().contains("not https"));
+        assert!(api_url_ok(b, "https://evil.test/jmap/").unwrap_err().contains("another host"));
+        assert!(api_url_ok(b, "https://example.com.evil.test/x").is_err());
+        assert!(api_url_ok("http://127.0.0.1:8080", "http://127.0.0.1:8080/api").is_ok(), "a test server on this computer");
+        assert!(api_url_ok("http://127.0.0.1:8080", "http://10.0.0.5/api").is_err());
+    }
+
+    #[test]
+    fn a_host_is_https_unless_it_says_http_exactly() {
+        assert_eq!(normalize_base("example.com/"), "https://example.com");
+        assert_eq!(normalize_base("HTTP://localhost:8080"), "HTTP://localhost:8080");
+        assert_eq!(normalize_base("http:mail.example.com"), "https://http:mail.example.com");
+        assert_eq!(normalize_base("httpbin.example.com"), "https://httpbin.example.com");
     }
 
     #[test]

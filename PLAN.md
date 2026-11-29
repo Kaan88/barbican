@@ -559,3 +559,16 @@ Checked: `cargo test` (1342 passed, 2 ignored + 1 passed); `cargo build --releas
 screenshot `u4b-shots\signin-probe.png` (demo, background window, foreground unchanged).
 Not checked: the probe and sign-in against a real server, SSO cancel in a real browser, the
 sign-out worker against a real keychain, Try again offline (none of these may run here).
+
+### U4b re-review fixes
+
+1. Fixed: each sign-in attempt has a number (`SignIn::attempt`); its answers land through `landed_for`/`resolved_for` while it is the current one, whatever the session generation did. The generation only decides whether a session comes up; an orphan is let go by `drop_orphan` -> `app::stop_session_services` (no generation bump). The early return after the probe now lands "Sign-in cancelled." too.
+2. Fixed: `window::sign_in` passes its generation through `app::sign_in_sso` to `oauth::sign_in`, checked before the metadata is used, before `open_browser` and in the wait loop.
+3. Fixed: `check_secure` normalizes like the client (`jmap::normalize_base`, which now adds https:// unless the text starts with http:// or https://, any case), parses with `Url`, rejects a scheme anywhere but in front, and accepts https or loopback http only (`jmap::secure_or_loopback`). An email domain with `: / \ @ ? #` gives no server.
+4. Fixed: the probe needs a 401 with WWW-Authenticate naming Basic or Bearer, or a 200 JSON with `capabilities["urn:ietf:params:jmap:core"]`.
+5. Fixed: the sign-in is remembered only after the UI hop took it (`app::confirm_sign_in`, on a worker); `begin_session` gets `None`. login.txt is still written by `begin_session` (it only prefills the form).
+6. Fixed: `shot::allowed_path` refuses a final part that is a link (`symlink_metadata`).
+7. Fixed: `jmap::api_url_ok` before every API request: https (or loopback http) and the base's own host or one under the same two-label domain. Other session URLs (upload, download, event source) are not checked yet.
+8. Fixed: the sign-in fields blink (`blink_caret` with `("signin", i)`), `cx.animating` while one is focused.
+9. Fixed: `sync_ime` marks the input method handled only once the field has a rect; it also runs at the end of a signed-out frame.
+Checked: `cargo test` (1345 passed, 2 ignored + 1 passed); `cargo build --release`, no warnings; demo screenshot `u4b-shots\signin-probe2.png`. Not checked: the stuck-form sequence end to end (needs a real SSO), the caret blink on screen (screenshot only).

@@ -161,7 +161,11 @@ pub fn open_browser(url: &str) {
 }
 
 /// Run the interactive browser sign-in. Blocks until the browser comes back (5 minutes max).
-pub fn sign_in(base: &str, account: &str, fallback_client: &str) -> Result<Tokens, String> {
+/// `gen`: the session generation the sign-in belongs to (`app::session_gen`); a Cancel or a
+/// sign-out bumps it, and the sign-in then stops before the browser opens or while it waits.
+pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Result<Tokens, String> {
+    let cancelled = || !crate::app::is_current(gen);
+    if cancelled() { return Err("Sign-in cancelled.".into()); }
     let meta = discover(base, account)?;
     // fixed port so a pre-registered client can list an exact redirect URI
     let listener = TcpListener::bind("127.0.0.1:8791").or_else(|_| TcpListener::bind("127.0.0.1:0")).map_err(|e| e.to_string())?;
@@ -182,15 +186,14 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str) -> Result<Token
     if !meta.scope.is_empty() { params.push(("scope", meta.scope.clone())); }
     if !account.trim().is_empty() { params.push(("login_hint", account.trim().to_string())); }
     let url = Url::parse_with_params(&meta.authorization, &params).map_err(|e| e.to_string())?;
+    if cancelled() { return Err("Sign-in cancelled.".into()); }
     open_browser(url.as_str());
 
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(300);
-    // a Cancel on the form (or a sign-out) bumps the session generation: the wait ends
-    let started = crate::app::session_gen();
     let (code, got_state) = loop {
         if Instant::now() > deadline { return Err("Sign-in timed out.".into()); }
-        if !crate::app::is_current(started) { return Err("Sign-in cancelled.".into()); }
+        if cancelled() { return Err("Sign-in cancelled.".into()); }
         match listener.accept() {
             Ok((mut sock, _)) => {
                 let _ = sock.set_nonblocking(false);

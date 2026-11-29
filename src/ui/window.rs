@@ -447,12 +447,13 @@ impl Shell {
         }
         let st = self.shared.clone();
         let gen = app::session_gen();
+        // every answer lands for this attempt (`landed_for`) while it is the current one, whatever
+        // the session generation did meanwhile; the generation only decides whether a session
+        // comes up
+        let id = self.signin.attempt;
         std::thread::spawn(move || {
-            // an answer for an attempt that was cancelled (or ended by a sign-out) is dropped
             let fail = move |e: String| {
-                post::hop(move |sh, cx| {
-                    if app::is_current(gen) { sh.signin.landed(Err(e)); cx.request_redraw_all(); }
-                });
+                post::hop(move |sh, cx| { sh.signin.landed_for(id, Err(e)); cx.request_redraw_all(); });
             };
             let (server, user, (res, remember)) = match a {
                 Attempt::Form { mut server, user, pass, totp, remember, discover } => {
@@ -460,9 +461,9 @@ impl Shell {
                         // the host is found WITHOUT the password; only then does it go there
                         match jmap::probe(&server) {
                             Ok(host) => {
-                                if !app::is_current(gen) { return; }
+                                if !app::is_current(gen) { return fail("Sign-in cancelled.".into()); }
                                 server = host.clone();
-                                post::hop(move |sh, cx| { if app::is_current(gen) { sh.signin.resolved(&host); cx.request_redraw_all(); } });
+                                post::hop(move |sh, cx| { if sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); } });
                             }
                             Err(e) => return fail(e),
                         }
@@ -470,24 +471,29 @@ impl Shell {
                     let r = app::sign_in_form(&server, &user, &pass, &totp, remember);
                     (server, user, r)
                 }
-                Attempt::Sso { server, user, remember } => { let r = app::sign_in_sso(&server, &user, "", remember); (server, user, r) }
+                Attempt::Sso { server, user, remember } => { let r = app::sign_in_sso(&server, &user, "", remember, gen); (server, user, r) }
             };
             let c = match res {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
-            let Some(session) = app::begin_session(&st, c, &server, &user, remember, crate::oauth::Origin::SignIn, gen) else {
+            // not remembered yet: only a sign-in the form still wants is saved (see the hop)
+            let Some(session) = app::begin_session(&st, c, &server, &user, None, crate::oauth::Origin::SignIn, gen) else {
                 return fail("Signed out meanwhile.".into());
             };
             let load = mail::fetch_mailboxes(&session.client, None);
             let names = app::account_names();
             post::hop(move |sh, cx| {
-                if !app::is_current(gen) {
+                let mine = sh.signin.attempt == id;
+                if !mine || !app::is_current(gen) {
                     // cancelled or ended between begin_session and here: let the session go
                     sh.drop_orphan(&session.client);
+                    if mine { sh.signin.landed_for(id, Err("The sign-in was interrupted; try again.".into())); cx.request_redraw_all(); }
                     return;
                 }
-                sh.signin.landed(Ok(()));
+                let (c, user, server) = (session.client.clone(), session.user.clone(), server);
+                std::thread::spawn(move || app::confirm_sign_in(&c, &user, &server, remember, gen));
+                sh.signin.landed_for(id, Ok(()));
                 sh.session_up(cx, session, load, names);
                 sh.focus.focus(Fid::List);
             });
@@ -501,7 +507,7 @@ impl Shell {
         if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
             *g = None;
             drop(g);
-            app::end_session_keep_data();
+            app::stop_session_services();
         }
     }
 
@@ -1347,16 +1353,23 @@ impl Shell {
             }
         }
         // never on the password or the code: an input method must not see (or keep) a secret
+        self.sync_ime(cx);
+    }
+
+    /// The input method follows the focus (search, email, server). It is told only once the
+    /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
+    /// the next event or frame sends it.
+    fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
-        if want != self.ime {
-            self.ime = want;
-            let caret = match want {
-                Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
-                Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
-                _ => None,
-            };
-            cx.set_ime_focus(caret);
-        }
+        if want == self.ime { return; }
+        let caret = match want {
+            Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
+            Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
+            _ => None,
+        };
+        if want.is_some() && caret.is_none() { return; }
+        self.ime = want;
+        cx.set_ime_focus(caret);
     }
 
     // ---------------- automation ----------------
@@ -2243,7 +2256,13 @@ impl App for Shell {
                 high_contrast: cx.high_contrast(),
                 demo_hint: self.demo.then_some("Demo: any email, the password \u{201c}demo\u{201d}."),
             };
-            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
+            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look, cx.anim(), self.blink);
+            if cx.focused() {
+                if let Some(Fid::Sign(part @ signin::Part::Field(_))) = self.focus.focused() {
+                    if let Some(r) = self.signin.rect(part) { cx.animating(r); }
+                }
+            }
+            self.sync_ime(cx);
         } else {
             if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
             if meets(damage, f.side) || meets(damage, f.side_grip) {

@@ -15,6 +15,8 @@ pub fn allowed_path(path: &str, config: &std::path::Path, shots: Option<&std::pa
     if p.components().any(|c| matches!(c, Component::ParentDir)) { return Err("no .. in a screenshot's path".into()); }
     // the folder the file lands in, with links resolved: a link under the allowed folder that
     // points elsewhere does not carry the file out
+    // the file itself may be a link (to somewhere else, or to a file to overwrite)
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) { return Err("a screenshot's file may not be a link".into()); }
     let real = resolve(p);
     let under = |root: &Path| !root.as_os_str().is_empty() && root.is_absolute() && p.starts_with(root) && real.starts_with(resolve(root));
     if under(config) || shots.is_some_and(under) { Ok(p.to_path_buf()) } else {
@@ -108,6 +110,14 @@ mod tests {
         let linked = std::os::unix::fs::symlink(&out, cfg.join("lnk")).is_ok();
         if linked {
             assert!(allowed_path(cfg.join("lnk").join("a.png").to_str().unwrap(), &cfg, None).is_err());
+        }
+        // a link as the file itself
+        #[cfg(windows)]
+        let flink = std::os::windows::fs::symlink_file(out.join("x.png"), cfg.join("f.png")).is_ok();
+        #[cfg(unix)]
+        let flink = std::os::unix::fs::symlink(out.join("x.png"), cfg.join("f.png")).is_ok();
+        if flink {
+            assert!(allowed_path(cfg.join("f.png").to_str().unwrap(), &cfg, None).is_err());
         }
         let _ = std::fs::remove_dir_all(base);
     }

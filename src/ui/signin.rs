@@ -52,16 +52,14 @@ impl std::fmt::Debug for Attempt {
 
 /// Sign-in goes over https; plain http only to this computer (a test server).
 pub fn check_secure(server: &str) -> Result<(), String> {
+    const NO: &str = "Sign in over https: an address starting with http:// is only allowed for localhost.";
     let s = server.trim().to_ascii_lowercase();
-    let Some((scheme, rest)) = s.split_once("://") else { return Ok(()) };
-    if scheme == "https" { return Ok(()); }
-    let loopback = scheme == "http" && {
-        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
-        let host = if let Some(v6) = auth.strip_prefix('[') { v6.split(']').next().unwrap_or("") } else { auth.split(':').next().unwrap_or("") };
-        host == "localhost" || host == "::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
-    };
-    if loopback { Ok(()) } else { Err("Sign in over https: an address starting with http:// is only allowed for localhost.".into()) }
+    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
+    // a scheme anywhere but in front (`http:host`, `http:/host`, `ftp://host`) is not an address
+    if rest.contains("://") || rest.contains("http:") || rest.contains("https:") { return Err(NO.into()); }
+    // what the connection will use: the same text the client normalizes, parsed
+    let url = reqwest::Url::parse(&crate::jmap::normalize_base(server)).map_err(|_| "That server address is not valid.".to_string())?;
+    if crate::jmap::secure_or_loopback(&url) { Ok(()) } else { Err(NO.into()) }
 }
 
 pub struct SignIn {
@@ -70,6 +68,8 @@ pub struct SignIn {
     pub show_code: bool,
     pub remember: bool,
     pub busy: bool,
+    /// The number of the attempt that is running (or ran last): an answer lands only for it.
+    pub attempt: u64,
     /// The busy attempt is single sign-on in the browser (Cancel is offered).
     pub sso_busy: bool,
     /// The host the email's domain was probed to (no credentials sent), shown in the server line.
@@ -91,7 +91,8 @@ impl Default for SignIn {
 pub fn server_for(server: &str, email: &str) -> Option<String> {
     let s = server.trim();
     if !s.is_empty() { return Some(s.to_string()); }
-    let domain = email.trim().rsplit_once('@').map(|(_, d)| d.trim()).filter(|d| d.contains('.') && !d.contains(char::is_whitespace))?;
+    let domain = email.trim().rsplit_once('@').map(|(_, d)| d.trim())
+        .filter(|d| d.contains('.') && !d.contains(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '\\' | '@' | '?' | '#')))?;
     Some(domain.to_ascii_lowercase())
 }
 
@@ -103,7 +104,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, sso_busy: false, resolved: None, retry: false, status: String::new(), error: false, parts: Vec::new() }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, retry: false, status: String::new(), error: false, parts: Vec::new() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -140,6 +141,7 @@ impl SignIn {
         if pass.is_empty() { return self.fail("Enter your password."); }
         let totp = if self.show_code { self.text(Field::Code).trim().to_string() } else { String::new() };
         self.busy = true;
+        self.attempt += 1;
         self.error = false;
         self.status = "Signing in\u{2026}".into();
         Ok(Attempt::Form { server, user, pass, totp, remember: self.remember, discover: !typed })
@@ -154,6 +156,7 @@ impl SignIn {
         };
         if let Err(e) = check_secure(&server) { return self.fail(&e); }
         self.busy = true;
+        self.attempt += 1;
         self.sso_busy = true;
         self.error = false;
         self.status = "Continue in your browser\u{2026}".into();
@@ -175,7 +178,26 @@ impl SignIn {
 
     /// Cancel pressed while single sign-on waits in the browser.
     pub fn cancel(&mut self) {
-        if self.sso_busy { self.landed(Err("Sign-in cancelled.".into())); }
+        if self.sso_busy {
+            // the cancelled attempt's answer, whenever it comes, is nobody's
+            self.attempt += 1;
+            self.landed(Err("Sign-in cancelled.".into()));
+        }
+    }
+
+    /// The answer of attempt `id`: shown (true) only while it is the current attempt, so a late
+    /// answer of a cancelled one can neither show nor leave a newer attempt waiting.
+    pub fn landed_for(&mut self, id: u64, res: Result<(), String>) -> bool {
+        if id != self.attempt { return false; }
+        self.landed(res);
+        true
+    }
+
+    /// `resolved`, for attempt `id` only.
+    pub fn resolved_for(&mut self, id: u64, host: &str) -> bool {
+        if id != self.attempt { return false; }
+        self.resolved(host);
+        true
     }
 
     /// The email's domain answered at `host` (probed without credentials): the form shows it, and
@@ -230,7 +252,7 @@ pub struct Look<'a> {
 }
 
 /// Draws the form in `area` (the window under the title row) and lays out its parts.
-pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>) {
+pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>, anim: &mut mdshared_ui::anim::Animator, blink: Option<std::time::Duration>) {
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
     let c = card(area, f.show_code);
@@ -268,7 +290,8 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         y += 18.0;
         let r = Rect::new(x, y, w, fh);
         let lk = field::Look { focused: focused(Part::Field(fld)), high_contrast: look.high_contrast, disabled: f.busy, ..field::Look::default() };
-        field::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, look.caret_on && lk.focused);
+        let caret = f.fields[fld as usize].0.field_mut().blink_caret(anim, ("signin", fld as usize), blink, look.caret_on && lk.focused);
+        field::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, caret);
         f.parts.push((Part::Field(fld), r));
         if fld == Field::Password {
             let eye = Rect::new(r.right() - 30.0, r.y + 4.0, 24.0, r.h - 8.0);
@@ -409,6 +432,16 @@ mod tests {
         assert!(check_secure("HTTP://localhost.evil.com").is_err());
         assert!(check_secure("http://localhost@evil.com").is_err());
         assert!(check_secure("ftp://localhost").is_err());
+        assert!(check_secure("http:mail.example.com").is_err());
+        assert!(check_secure("http:/mail.example.com").is_err());
+        assert!(check_secure("https:/mail.example.com").is_err());
+        assert!(check_secure("https://http:evil.com").is_err());
+        assert!(check_secure("HtTp://mail.example.com").is_err());
+        assert_eq!(server_for("", "robin@http:evil.com"), None);
+        assert_eq!(server_for("", "robin@evil.com/x"), None);
+        let mut g = SignIn::new("", "robin@http:evil.com");
+        g.set_text(Field::Password, "x");
+        assert!(g.submit().is_err() && !g.busy);
         let mut f = SignIn::new("http://mail.example.com", "robin@example.com");
         f.set_text(Field::Password, "x");
         assert!(f.submit().is_err() && f.error && !f.busy);
@@ -436,6 +469,28 @@ mod tests {
         f.submit().unwrap();
         f.cancel();
         assert!(f.busy);
+    }
+
+    #[test]
+    fn a_cancelled_attempt_cannot_leave_the_next_one_waiting() {
+        let mut f = SignIn::new("sso.example.com", "robin@example.com");
+        f.sso().unwrap();
+        let sso = f.attempt;
+        f.cancel();
+        assert!(!f.busy);
+        f.set_text(Field::Server, "");
+        f.set_text(Field::Password, "right");
+        let a = f.submit().unwrap();
+        let pw = f.attempt;
+        assert_ne!(sso, pw);
+        // the cancelled one's answer arrives late: it shows nothing and changes nothing
+        assert!(!f.landed_for(sso, Err("Signed out meanwhile.".into())));
+        assert!(f.busy && !f.error);
+        assert!(!f.resolved_for(sso, "other.example"));
+        assert_eq!(f.text(Field::Server), "");
+        // the current one's answer always lands, whatever the session generation did meanwhile
+        assert!(f.landed_for(pw, fake(&a)));
+        assert!(!f.busy && !f.error);
     }
 
     #[test]
