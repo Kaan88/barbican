@@ -572,3 +572,5 @@ sign-out worker against a real keychain, Try again offline (none of these may ru
 8. Fixed: the sign-in fields blink (`blink_caret` with `("signin", i)`), `cx.animating` while one is focused.
 9. Fixed: `sync_ime` marks the input method handled only once the field has a rect; it also runs at the end of a signed-out frame.
 Checked: `cargo test` (1345 passed, 2 ignored + 1 passed); `cargo build --release`, no warnings; demo screenshot `u4b-shots\signin-probe2.png`. Not checked: the stuck-form sequence end to end (needs a real SSO), the caret blink on screen (screenshot only).
+
+Last fixes: `jmap::api_url_ok` now needs exactly the base's scheme, host and port (no suffix rule; co.uk, github.io safe) and `url_template` (upload, download, event source) applies it too, so item 7's "other session URLs not checked" no longer holds. `drop_orphan` stops the session services while still holding the Shared lock. Checked: cargo test 1345 passed; release build, no warnings.

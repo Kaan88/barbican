@@ -83,16 +83,17 @@ pub fn secure_or_loopback(u: &reqwest::Url) -> bool {
     }
 }
 
-/// Whether the session's `apiUrl` may be sent the Authorization header: https (or loopback http),
-/// on the base's own host or a host under the same two-label domain (`jmap.example.com` for
-/// `mail.example.com`).
+/// Whether a URL the session names (`apiUrl`, upload, download, event source) may be sent the
+/// Authorization header: the base's own scheme (https, or http on loopback), host and port.
 pub fn api_url_ok(base: &str, api: &str) -> Result<(), String> {
     let (Ok(b), Ok(a)) = (reqwest::Url::parse(base), reqwest::Url::parse(api)) else { return Err("The server's API address is not valid.".into()) };
     if !secure_or_loopback(&a) { return Err("The server's API address is not https; the request was not sent.".into()); }
-    let (bh, ah) = (b.host_str().unwrap_or("").to_ascii_lowercase(), a.host_str().unwrap_or("").to_ascii_lowercase());
-    let tail = |h: &str| h.rsplit('.').take(2).collect::<Vec<_>>().join(".");
-    if bh == ah || (bh.contains('.') && bh.parse::<std::net::IpAddr>().is_err() && tail(&bh) == tail(&ah)) { Ok(()) } else {
-        Err(format!("The server's API address is on another host ({ah}); the request was not sent."))
+    // exactly the base's scheme, host and port: a suffix rule would leak the header to another
+    // customer of co.uk, github.io or herokuapp.com
+    let same = a.scheme() == b.scheme() && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default();
+    if same { Ok(()) } else {
+        Err(format!("The server's API address is not the server's own ({}); the request was not sent.", a.host_str().unwrap_or("")))
     }
 }
 
@@ -548,7 +549,9 @@ impl Client {
 
     fn url_template(&self, key: &str) -> Option<String> {
         let u = self.live.read().unwrap()[key].as_str()?.to_string();
-        Some(absolute(&self.base, &u))
+        let url = absolute(&self.base, &u);
+        api_url_ok(&self.base, &url).ok()?;
+        Some(url)
     }
 
     /// Whether the server is Stalwart (its `urn:stalwart:jmap` capability).
@@ -2053,9 +2056,13 @@ mod tests {
     fn credentials_go_only_to_an_https_api_on_the_servers_own_domain() {
         let b = "https://mail.example.com";
         assert!(api_url_ok(b, "https://mail.example.com/jmap/").is_ok());
-        assert!(api_url_ok(b, "https://jmap.example.com/api").is_ok(), "same domain");
+        assert!(api_url_ok(b, "https://jmap.example.com/api").is_err(), "another host, same domain");
+        assert!(api_url_ok(b, "https://mail.example.com:8443/api").is_err(), "another port");
+        assert!(api_url_ok(b, "https://mail.example.com:443/api").is_ok(), "the default port spelled out");
+        assert!(api_url_ok("https://mail.example.co.uk", "https://evil.co.uk/api").is_err());
+        assert!(api_url_ok("https://alice.github.io", "https://bob.github.io/api").is_err());
         assert!(api_url_ok(b, "http://mail.example.com/jmap/").unwrap_err().contains("not https"));
-        assert!(api_url_ok(b, "https://evil.test/jmap/").unwrap_err().contains("another host"));
+        assert!(api_url_ok(b, "https://evil.test/jmap/").unwrap_err().contains("not the server's own"));
         assert!(api_url_ok(b, "https://example.com.evil.test/x").is_err());
         assert!(api_url_ok("http://127.0.0.1:8080", "http://127.0.0.1:8080/api").is_ok(), "a test server on this computer");
         assert!(api_url_ok("http://127.0.0.1:8080", "http://10.0.0.5/api").is_err());

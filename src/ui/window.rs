@@ -506,8 +506,10 @@ impl Shell {
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
             *g = None;
-            drop(g);
+            // under the lock: the next sign-in's begin_session cannot come in between and have
+            // its services stopped
             app::stop_session_services();
+            drop(g);
         }
     }
 
