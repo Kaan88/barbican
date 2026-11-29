@@ -1,0 +1,56 @@
+//! The window (docs/UI-TOOLKIT-EVAL.md U4), on the owner's toolkit `mdshared-ui` (its `host`:
+//! one undecorated window, its loop, its timers and the worker proxy). U4a is the shell: the
+//! title row with the search field, the rail, the sidebar with the account switcher and the
+//! folder tree (folding to an icon strip), the splitters, light and dark, the window's place,
+//! the timer service, the worker -> UI path, the demo data source and the automation channel's
+//! window commands. The message list and the reader are labelled empty panes until U4b.
+//!
+//! * `window`: the `host::App` (events, drawing, the automation commands);
+//! * `layout`: where everything goes, and the sizes kept between runs;
+//! * `metrics`: every size and colour, in one value;
+//! * `folder_tree`: the folder rows on `outline::Outline`;
+//! * `timers`: the named debounces and ticks; `post`: the worker -> UI path;
+//! * `demo`: generated accounts, folders and mail (`BARBICAN_DEMO=1`, automation only);
+//! * `shot`: the screenshot writer; `icons`: the line icons.
+pub mod demo;
+pub mod folder_tree;
+pub mod icons;
+pub mod layout;
+pub mod metrics;
+pub mod post;
+pub mod shot;
+pub mod timers;
+pub mod window;
+
+use std::collections::HashSet;
+
+/// The window's size at first and its least size, logical px.
+pub const SIZE: (f32, f32) = (1280.0, 800.0);
+pub const MIN_SIZE: (f32, f32) = (720.0, 480.0);
+
+/// What a worker (or the automation listener) hands the UI thread (see `post`).
+pub enum Msg {
+    /// A line of the automation channel and where its answer goes.
+    Automation(String, std::sync::mpsc::Sender<String>),
+    /// Work for the UI thread: a load that landed, a session that came up.
+    Run(Box<dyn FnOnce(&mut window::Shell, &mut mdshared_ui::host::Cx<'_, Msg>) + Send>),
+    /// Data types a push StateChange named (coalesced by `timers::Timer::Push`).
+    Push(HashSet<String>),
+    /// End the program (the automation channel's `tray quit`).
+    Quit,
+}
+
+/// Opens the window and runs it until it closes. `demo`: the demo data source instead of the
+/// remembered session (see `demo::enabled`).
+pub fn run(demo: bool) -> std::io::Result<()> {
+    let shell = window::Shell::new(demo);
+    let config = mdshared_ui::host::Config::new("Barbican")
+        .size(SIZE.0, SIZE.1)
+        .min_size(MIN_SIZE.0, MIN_SIZE.1)
+        .app_id("barbican")
+        .icon_png(include_bytes!("../../packaging/icons/barbican-64.png"))
+        .dark(shell.dark());
+    let res = mdshared_ui::host::run(config, shell);
+    post::close();
+    res.map_err(std::io::Error::other)
+}

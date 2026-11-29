@@ -1,9 +1,8 @@
 //! Barbican: a mail, calendar and contacts client for Stalwart. The UI is being rebuilt on the
-//! owner's toolkit (docs/UI-TOOLKIT-EVAL.md, U2-U4); until it lands the executable has no window:
-//! it hands a mailto: link to a running Barbican, installs an approved update, serves the opt-in
-//! automation channel, and otherwise says that the UI is not built yet.
-// A GUI app: no console window opens with it (mailto: and update starts included); the
-// not-built-yet line goes to the console of a parent that has one (platform::attach_parent_console).
+//! owner's toolkit (docs/UI-TOOLKIT-EVAL.md, U4 onwards; `src/ui`): the executable hands a
+//! mailto: link to a running Barbican, installs an approved update, and otherwise opens the
+//! window (with the opt-in automation channel when asked for).
+// A GUI app: no console window opens with it (mailto: and update starts included).
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 // Much of the logic waits for the new UI to call it again.
 #![allow(dead_code)]
@@ -111,6 +110,8 @@ mod notices;
 mod motion;
 // plain view data the logic hands to the UI (docs/UI-TOOLKIT-EVAL.md, U1)
 mod ui_types;
+// the window (docs/UI-TOOLKIT-EVAL.md, U4)
+mod ui;
 
 use chrono::{DateTime, Local};
 use serde_json::{json, Value};
@@ -737,9 +738,7 @@ fn main() -> std::io::Result<()> {
     // a mailto: link from the OS while Barbican already runs: hand it over and quit
     let link = instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
-    // the opt-in automation channel (a test profile only)
-    if automation::enabled() { return automation::serve(); }
-    platform::attach_parent_console();
-    println!("Barbican's new UI is not built yet.");
-    Ok(())
+    // the window; the opt-in automation channel (a test profile only) is served from it, and
+    // the demo data source runs only there (ui::demo::enabled)
+    ui::run(ui::demo::enabled())
 }

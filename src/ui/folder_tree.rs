@@ -1,0 +1,291 @@
+//! The sidebar's folder tree on the toolkit's `outline::Outline` (decisions.md: "do NOT build our
+//! own"). The rows come from `mail::folder_rows` (the same rows for a server's folders and the
+//! demo's), which lists every folder depth first with its depth; this module turns them into
+//! the outline's parents and children and keeps the labels, icons and counts in its own table
+//! under the same ids, as the outline asks. What is open and what is selected live in the
+//! outline and survive a reload by id.
+//!
+//! The shape follows the mockups (shell-sidebar-expanded): the system folders (and "All inboxes",
+//! "Scheduled") at the top, then a "Folders" section holding the user's own top-level folders,
+//! then a "Tags" section when there are tags. A folder's own subfolders stay under it, a system
+//! folder's included. Every folder starts open, as the old sidebar did; the sections too.
+use crate::mail::{Folder, Tag};
+use mdshared_ui::outline::{Node, Outline};
+use std::collections::{HashMap, HashSet};
+
+/// A section heading in the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Section { Folders, Tags }
+
+impl Section {
+    pub fn label(self) -> &'static str {
+        match self { Section::Folders => "Folders", Section::Tags => "Tags" }
+    }
+}
+
+/// A node of the tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Folder(String),
+    Tag(String),
+    Section(Section),
+}
+
+#[derive(Default)]
+pub struct FolderTree {
+    pub outline: Outline<Key>,
+    folders: HashMap<String, Folder>,
+    tags: HashMap<String, Tag>,
+    /// Every node seen so far: a node seen for the first time is opened.
+    seen: HashSet<Key>,
+}
+
+impl FolderTree {
+    pub fn new() -> FolderTree { FolderTree::default() }
+
+    /// Takes the folder rows (`mail::folder_rows`, every folder listed, depth first) and the tag
+    /// rows. `system` says which top-level folders sit at the top rather than in "Folders".
+    pub fn sync(&mut self, rows: &[Folder], tags: &[Tag], system: impl Fn(&Folder) -> bool) {
+        // parents from the depths: the row's parent is the nearest row above it one level up
+        let mut stack: Vec<String> = Vec::new();
+        let mut kids: HashMap<Option<Key>, Vec<Key>> = HashMap::new();
+        let mut order: Vec<Key> = Vec::new();
+        let mut roots: Vec<Key> = Vec::new();
+        let mut user: Vec<Key> = Vec::new();
+        for f in rows {
+            let d = f.depth.max(0) as usize;
+            stack.truncate(d);
+            let key = Key::Folder(f.id.clone());
+            match stack.last() {
+                // a row deeper than one below the last is a gap in the list: under the last row
+                Some(p) => kids.entry(Some(Key::Folder(p.clone()))).or_default().push(key.clone()),
+                None if system(f) => roots.push(key.clone()),
+                None => user.push(key.clone()),
+            }
+            stack.push(f.id.clone());
+            order.push(key);
+        }
+        if !user.is_empty() {
+            roots.push(Key::Section(Section::Folders));
+            kids.insert(Some(Key::Section(Section::Folders)), user);
+        }
+        if !tags.is_empty() {
+            roots.push(Key::Section(Section::Tags));
+            kids.insert(Some(Key::Section(Section::Tags)), tags.iter().map(|t| Key::Tag(t.id.clone())).collect());
+        }
+        self.folders = rows.iter().map(|f| (f.id.clone(), f.clone())).collect();
+        self.tags = tags.iter().map(|t| (t.id.clone(), t.clone())).collect();
+
+        // top down: the roots, the sections, then every folder in list order (a parent before
+        // its children); a node that lost its children is answered with none
+        self.outline.set_children(None, roots.iter().cloned().map(Node::leaf));
+        let parents = roots.iter().filter(|k| matches!(k, Key::Section(_))).cloned().chain(order.iter().cloned());
+        for p in parents.collect::<Vec<_>>() {
+            let list = kids.remove(&Some(p.clone())).unwrap_or_default();
+            if list.is_empty() && !self.outline.has_children(&p) { continue; }
+            self.outline.set_children(Some(&p), list.into_iter().map(Node::leaf));
+        }
+        // what is new opens (a section, a folder with subfolders); what was there keeps its state
+        let all: Vec<Key> = roots.into_iter().chain(order).chain(self.tags.keys().map(|t| Key::Tag(t.clone()))).collect();
+        for k in all {
+            if self.seen.insert(k.clone()) && self.outline.has_children(&k) { self.outline.expand(&k); }
+        }
+        // a selection that went away (the folder was deleted) leaves nothing selected
+        if let Some(sel) = self.outline.selected().cloned() {
+            if !self.outline.contains(&sel) { self.outline.deselect(); }
+        }
+    }
+
+    /// Forgets everything (sign-out, another account).
+    pub fn clear(&mut self) {
+        self.outline.clear();
+        self.folders.clear();
+        self.tags.clear();
+        self.seen.clear();
+    }
+
+    pub fn folder(&self, id: &str) -> Option<&Folder> { self.folders.get(id) }
+
+    pub fn tag(&self, id: &str) -> Option<&Tag> { self.tags.get(id) }
+
+    /// Selects a folder (opening what is above it). False when it is not in the tree.
+    pub fn select_folder(&mut self, id: &str) -> bool {
+        let k = Key::Folder(id.to_string());
+        if !self.outline.contains(&k) { return false; }
+        self.outline.reveal(&k);
+        self.outline.select(&k).is_some()
+    }
+
+    /// The selected folder's id.
+    pub fn selected_folder(&self) -> Option<&str> {
+        match self.outline.selected() { Some(Key::Folder(id)) => Some(id), _ => None }
+    }
+
+    /// What the folded strip shows, top to bottom: the system folders, the user's top-level
+    /// folders, then the tags (the mockup's shell-sidebar-folded).
+    pub fn strip(&self) -> Vec<Key> {
+        let mut out = Vec::new();
+        for k in self.outline.children(None) {
+            match k {
+                Key::Section(_) => out.extend(self.outline.children(Some(k)).iter().cloned()),
+                k => out.push(k.clone()),
+            }
+        }
+        out
+    }
+
+    /// The unread count shown for a node (folders only; a folded parent adds its subtree's, as
+    /// Bulwark's sidebar does for a collapsed folder).
+    pub fn unread(&self, k: &Key) -> i64 {
+        let Key::Folder(id) = k else { return 0 };
+        let own = self.folders.get(id).map(|f| f.unread as i64).unwrap_or(0);
+        if self.outline.is_expanded(k) || !self.outline.has_children(k) { return own; }
+        let mut sum = own;
+        let mut todo: Vec<Key> = self.outline.children(Some(k)).to_vec();
+        while let Some(c) = todo.pop() {
+            if let Key::Folder(cid) = &c { sum += self.folders.get(cid).map(|f| f.unread as i64).unwrap_or(0); }
+            todo.extend(self.outline.children(Some(&c)).iter().cloned());
+        }
+        sum
+    }
+
+    /// A node's label.
+    pub fn label(&self, k: &Key) -> String {
+        match k {
+            Key::Folder(id) => self.folders.get(id).map(|f| f.name.clone()).unwrap_or_default(),
+            Key::Tag(id) => self.tags.get(id).map(|t| t.name.clone()).unwrap_or_default(),
+            Key::Section(s) => s.label().to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::outline::Key as K;
+
+    fn f(id: &str, depth: i32, unread: i32) -> Folder {
+        Folder { id: id.into(), name: id.to_uppercase(), depth, unread, ..Default::default() }
+    }
+
+    fn system(x: &Folder) -> bool { ["inbox", "sent", "trash", "__scheduled"].contains(&x.id.as_str()) }
+
+    fn ids(t: &FolderTree) -> Vec<(String, usize)> {
+        t.outline.visible().iter().map(|r| (match &r.id { Key::Folder(s) | Key::Tag(s) => s.clone(), Key::Section(s) => s.label().into() }, r.depth)).collect()
+    }
+
+    fn rows() -> Vec<Folder> {
+        vec![f("inbox", 0, 3), f("team", 1, 1), f("sent", 0, 0), f("__scheduled", 0, 0), f("trash", 0, 0),
+             f("projects", 0, 2), f("q3", 1, 0), f("offsite", 1, 4), f("venue", 2, 1), f("receipts", 0, 0)]
+    }
+
+    #[test]
+    fn rows_become_a_tree_with_a_folders_section() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        let s = |x: &str, d| (x.to_string(), d);
+        assert_eq!(ids(&t), vec![s("inbox", 0), s("team", 1), s("sent", 0), s("__scheduled", 0), s("trash", 0),
+            s("Folders", 0), s("projects", 1), s("q3", 2), s("offsite", 2), s("venue", 3), s("receipts", 1)]);
+        assert_eq!(t.label(&Key::Folder("q3".into())), "Q3");
+        assert!(t.outline.wanted().is_empty(), "every listing is known: nothing is asked for late");
+    }
+
+    #[test]
+    fn tags_get_their_own_section() {
+        let mut t = FolderTree::new();
+        let tag = Tag { id: "work".into(), name: "Work".into(), ..Default::default() };
+        t.sync(&rows(), &[tag], system);
+        let v = ids(&t);
+        assert_eq!(&v[v.len() - 2..], &[("Tags".to_string(), 0), ("work".to_string(), 1)]);
+        assert_eq!(t.strip().last(), Some(&Key::Tag("work".into())));
+    }
+
+    #[test]
+    fn a_reload_keeps_what_is_open_and_selected() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        assert!(t.select_folder("offsite"));
+        t.outline.collapse(&Key::Folder("projects".into()));
+        assert_eq!(t.unread(&Key::Folder("projects".into())), 2 + 4 + 1, "a folded folder shows its subtree's unread");
+        // the outline moves a selection that folding hid to the folded folder, as a tree view does
+        assert_eq!(t.selected_folder(), Some("projects"));
+        // the server sends the tree again with a new folder and new counts
+        let mut again = rows();
+        again.push(f("travel", 0, 0));
+        again[0].unread = 9;
+        t.sync(&again, &[], system);
+        assert!(!t.outline.is_expanded(&Key::Folder("projects".into())), "still folded");
+        assert_eq!(t.selected_folder(), Some("projects"), "still selected");
+        assert_eq!(t.folder("inbox").unwrap().unread, 9);
+        assert!(ids(&t).contains(&("travel".to_string(), 1)));
+        // selecting a folder inside a folded one opens the way to it
+        assert!(t.select_folder("venue"));
+        assert!(t.outline.is_expanded(&Key::Folder("projects".into())));
+    }
+
+    #[test]
+    fn a_deleted_folder_leaves_the_tree_and_the_selection() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        t.select_folder("venue");
+        let fewer: Vec<Folder> = rows().into_iter().filter(|x| x.id != "venue" && x.id != "offsite").collect();
+        t.sync(&fewer, &[], system);
+        assert!(!t.outline.contains(&Key::Folder("venue".into())));
+        // the outline hands the selection to a neighbour (the shell then opens that folder)
+        assert!(t.selected_folder().is_some_and(|s| s != "venue" && s != "offsite"));
+        assert!(!t.select_folder("venue"));
+        // a folder that lost its only child loses its chevron
+        let no_team: Vec<Folder> = rows().into_iter().filter(|x| x.id != "team").collect();
+        t.sync(&no_team, &[], system);
+        assert!(!t.outline.has_children(&Key::Folder("inbox".into())));
+    }
+
+    #[test]
+    fn a_folder_moved_to_another_parent_follows() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        // receipts moves under projects
+        let moved = vec![f("inbox", 0, 3), f("team", 1, 1), f("sent", 0, 0), f("__scheduled", 0, 0), f("trash", 0, 0),
+             f("projects", 0, 2), f("q3", 1, 0), f("offsite", 1, 4), f("venue", 2, 1), f("receipts", 1, 0)];
+        t.sync(&moved, &[], system);
+        assert_eq!(t.outline.parent(&Key::Folder("receipts".into())), Some(&Key::Folder("projects".into())));
+    }
+
+    #[test]
+    fn tree_keys_move_through_the_rows() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        t.select_folder("inbox");
+        assert!(t.outline.key(K::Down, 10));
+        assert_eq!(t.selected_folder(), Some("team"));
+        assert!(t.outline.key(K::Left, 10), "Left goes to the parent");
+        assert_eq!(t.selected_folder(), Some("inbox"));
+        assert!(t.outline.key(K::Left, 10), "Left on an open folder closes it");
+        assert!(!t.outline.is_expanded(&Key::Folder("inbox".into())));
+        assert!(t.outline.key(K::Right, 10));
+        assert!(t.outline.is_expanded(&Key::Folder("inbox".into())));
+    }
+
+    #[test]
+    fn the_strip_lists_system_then_own_folders() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        let strip: Vec<String> = t.strip().iter().map(|k| t.label(k)).collect();
+        assert_eq!(strip, ["INBOX", "SENT", "__SCHEDULED", "TRASH", "PROJECTS", "RECEIPTS"]);
+    }
+
+    #[test]
+    fn the_real_rows_feed_it() {
+        // the folder rows of the demo's tree, through the same `mail::folder_rows` as a server's
+        crate::mail::install_mailboxes("demo0", "scope", super::super::demo::mailboxes(0));
+        let rows = crate::mail::folder_rows();
+        let mut t = FolderTree::new();
+        t.sync(&rows, &[], |x| x.id.starts_with("__") || !crate::mail::mailbox_role(&x.id).is_empty());
+        assert_eq!(t.outline.children(None).first(), Some(&Key::Folder("a0-inbox".into())));
+        assert_eq!(t.outline.parent(&Key::Folder("a0-venue".into())), Some(&Key::Folder("a0-offsite".into())));
+        assert_eq!(t.outline.parent(&Key::Folder("a0-projects".into())), Some(&Key::Section(Section::Folders)));
+        assert_eq!(t.outline.parent(&Key::Folder("a0-team".into())), Some(&Key::Folder("a0-inbox".into())));
+        assert!(t.folder("a0-inbox").is_some_and(|x| x.unread > 0));
+        crate::mail::install_mailboxes("", "", vec![]);
+    }
+}

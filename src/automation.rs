@@ -1,6 +1,8 @@
 //! Test automation over loopback, enabled only when BARBICAN_AUTOMATION=1 (a test profile).
-//! Listens on 127.0.0.1:<BARBICAN_AUTOMATION_PORT|8792> for one command per line, answered on
-//! the calling thread. With no window there is nothing to click or capture; what is left:
+//! Listens on 127.0.0.1:<BARBICAN_AUTOMATION_PORT|8792> for one command per line; each line is
+//! handed to the window's UI thread (`ui::post`) and answered from there. The window's own
+//! commands are in `ui::window` (`screenshot PATH`, `shell`, `fold`, `theme`, `click`, `hover`,
+//! `key`, `type`, `resize`, `folder`, `account`, `menu`); the others are here:
 //!   pick PATH[|PATH...]  (answer the next file-open picker with these files instead of a dialog)
 //!   save PATH / savepick PATH (answer the next save-file dialog with this path)
 //!   rx-banners           (the open message's reader banners as JSON)
@@ -42,43 +44,36 @@ pub fn enabled() -> bool {
 /// How long a client waits for a command's answer before it reads "timeout".
 const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A line read by the listener, and where its answer goes (`None`: quit).
-type Request = (Option<String>, std::sync::mpsc::Sender<String>);
-
-/// Serve the channel: the listener runs on its own thread and hands each line to this thread,
-/// where the commands run (they use this thread's state, as the UI thread's would), answering
-/// "timeout" after [`ANSWER_WAIT`]. Returns after `tray quit`.
-pub fn serve() -> std::io::Result<()> {
+/// Starts the listener on its own thread: each line goes to the window's UI thread, which
+/// answers it ("timeout" after [`ANSWER_WAIT`]); `tray quit` ends the program.
+pub fn listen() {
     let port = std::env::var("BARBICAN_AUTOMATION_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8792);
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    let (tx, rx) = std::sync::mpsc::channel::<Request>();
-    std::thread::spawn(move || listen(listener, tx));
-    for (line, reply) in rx {
-        let Some(line) = line else { return Ok(()) };
-        let _ = reply.send(command(&line));
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => { std::thread::spawn(move || serve(listener)); }
+        Err(e) => eprintln!("automation: cannot listen on port {port}: {e}"),
     }
-    Ok(())
 }
 
-fn listen(listener: TcpListener, tx: std::sync::mpsc::Sender<Request>) {
+fn serve(listener: TcpListener) {
     for stream in listener.incoming().flatten() {
         let Ok(mut out) = stream.try_clone() else { continue };
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            let (rtx, rrx) = std::sync::mpsc::channel();
             if line.trim() == "tray quit" {
                 // answered before the process ends
                 let _ = writeln!(out, "ok");
-                let _ = tx.send((None, rtx));
+                crate::ui::post::post(crate::ui::Msg::Quit);
                 return;
             }
-            if tx.send((Some(line), rtx)).is_err() { return; }
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            if !crate::ui::post::post(crate::ui::Msg::Automation(line, rtx)) { return; }
             let answer = rrx.recv_timeout(ANSWER_WAIT).unwrap_or_else(|_| "timeout".into());
             if writeln!(out, "{answer}").is_err() { break; }
         }
     }
 }
 
-fn command(line: &str) -> String {
+/// A command that is not the window's (UI thread).
+pub fn command(line: &str) -> String {
     let a: Vec<_> = line.trim().splitn(2, ' ').collect();
     let args: Vec<_> = a.get(1).copied().unwrap_or("").split_whitespace().collect();
     match a[0] {

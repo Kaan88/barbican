@@ -342,3 +342,47 @@ app has no GUI until U4 (accepted by the owner).
 - Full offline `cargo test` in `target-m6fix`:
   - `test result: ok. 1281 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.83s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.31s`
+
+## U4a — the window shell on mdshared-ui (v12-u4a)
+
+Built: `src/ui/` on `mdshared-ui` (git dep, rev 30f3dcd, feature `host`; `mdshared-app` and a
+pinned `winit =0.30.13` beside it). `main` now always opens the window (`ui::run`); the
+automation listener (`automation::listen`) no longer answers on its own thread but posts each line
+to the UI thread (`ui::post`, `Msg::Automation`) and waits up to 10 s.
+* `window.rs`: the `host::App` — undecorated window, title row (mark, search `FramedField` hit-tested
+  before `Target::Title` with `chrome::DRAG_MIN` kept, caption buttons, Mica), rail, sidebar (account
+  head + `menu_button`-style menu with radio accounts, Compose, folder tree, fold button), icon strip,
+  splitters, F6 groups (`focus.add_in_group`/`next_group`), light/dark, automation commands.
+* `folder_tree.rs`: `mail::folder_rows()` -> `outline::Outline<Key>` (system folders as roots,
+  user folders under "Folders", tags under "Tags"); folded parents show the subtree's unread.
+* `layout.rs`: every rect from one `Metrics` (`metrics.rs`); splitters (sidebar `collapses_to` 48 px
+  strip), saved with the window place in `config_dir()/shell.json` (profile-local, not settings).
+* `timers.rs`: named UI-thread timers (`barbican.push` 700 ms coalesce, `save-layout`, `search`,
+  `server-write`, `autosave`, `reminders`, `notices`); only push and save-layout are armed so far.
+* `post.rs`: worker -> UI outbox (bounded 256, oldest dropped, buffered until the proxy attaches).
+* `demo.rs`: `BARBICAN_DEMO=1` only with `BARBICAN_AUTOMATION=1` and a non-default profile:
+  3 accounts, nested folders, ~6000 deterministic messages fed through `mail::install_mailboxes` /
+  `mail::list_landed_local` (the same BOXES/LIST state the real path fills). No network, no vault.
+* Real path: `app::startup` -> `restore_connect` -> `begin_session` -> `fetch_mailboxes` on a worker,
+  then the tree. No session: a labelled sign-in placeholder.
+
+Decisions: the toolkit's `window_state` replaces `src/winstate.rs` for the window place (the old
+file is untouched and now unused by the window). Screenshots are written from the painter's bitmap
+inside `draw`, opaque (the Mica key in the alpha is dropped).
+
+Placeholders (U4b and later): message list and reader panes (labelled, show counts), sign-in
+screen, account switching on the real path (demo only), Add/Manage accounts, Unified inbox, Sign
+out, Compose, Calendar/Contacts/Files/Notifications/Settings views ("not built yet"); the `theme`
+automation command does not persist. Nested tags are shown flat.
+
+Not verified: the real restore path against a server (no live servers allowed), push refresh
+end to end, IME in the search field, placement across monitors/DPI changes, Linux.
+Checked: `cargo test` (1314 passed, 2 ignored + 1 passed), `cargo build --release`, no warnings;
+screenshots light/dark/folded/menu in `barbican-wt\u4a-shots\`.
+
+U4b needs: list rows from `mail::list_rows`/`Mail` in the list pane (the `open` folder and
+`mail::list_counts` are there), paging via `demo::page` / `fetch_list`, `Timer::Search` wired to
+the search field's `Edited`, the reader (WebView is U5), the sign-in screen.
+
+Toolkit asks: `overlay::Bubble` placed to the side of an anchor (the strip's tips are placed by
+hand); a smaller `Badge::Count` size for the strip/rail corner badges (drawn by hand at 10 px).
