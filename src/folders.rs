@@ -75,7 +75,7 @@ pub fn count_text(mode: CountMode, unread: i64, total: i64) -> String {
 // ---------------- icons (folderIcons) ----------------
 
 /// The icons Bulwark's folder menu offers (folder-settings.tsx ICON_CHOICES :64-82) with the glyph
-/// Barbican draws for each (see Icons.for-glyph in ui/theme.slint).
+/// Barbican draws for each (Segoe Fluent Icons code points).
 pub const ICON_CHOICES: [(&str, &str); 18] = [
     ("Folder", "\u{E8B7}"), ("Star", "\u{E734}"), ("Heart", "\u{EB51}"), ("Bookmark", "\u{E8A4}"), ("Tag", "\u{E8EC}"),
     ("Flag", "\u{E7C1}"), ("Briefcase", "\u{E821}"), ("Users", "\u{E716}"), ("Bell", "\u{EA8F}"), ("Zap", "\u{E945}"),

@@ -88,16 +88,11 @@ pub fn forget_memory() {
     crate::bodycache::with(|c| c.clear());
 }
 
-/// The button, from the UI thread: forget the caches in memory first (pictures still being fetched
-/// are cancelled, so none can write into the folder after it is gone), then delete the folders on
-/// a thread of its own. `done` runs back on the UI thread with the [`Report`]; the caller loads
-/// the view again from the server (folders, list, calendar, contacts) there.
-pub fn refresh(config: PathBuf, done: impl FnOnce(Report) + Send + 'static) {
+/// Call on the thread that owns the avatar cache. Invalidate in-flight requests
+/// before removing the disk cache so late results cannot repopulate it.
+pub fn refresh(config: &Path) -> Report {
     forget_memory();
-    std::thread::spawn(move || {
-        let report = clear_in(&config);
-        let _ = slint::invoke_from_event_loop(move || done(report));
-    });
+    clear_in(config)
 }
 
 #[cfg(test)]

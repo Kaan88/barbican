@@ -6,6 +6,28 @@ use crate::oauth::Remembered;
 use serde_json::Value;
 use std::time::Duration;
 
+/// One attempt to open a remembered session. The caller owns retry and session lifetime.
+pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
+    let server = v["server"].as_str().unwrap_or("");
+    let user = v["user"].as_str().unwrap_or("");
+    if v["kind"] == "oauth" {
+        let t = crate::oauth::Tokens {
+            access: String::new(),
+            refresh: v["refresh"].as_str().map(String::from),
+            expires: None,
+            token_endpoint: v["endpoint"].as_str().unwrap_or("").into(),
+            client_id: v["client"].as_str().unwrap_or("").into(),
+            user: user.to_owned(),
+        };
+        crate::jmap::Client::connect_oauth(&server, t)
+    } else if let Some(e) = crate::jmap::cleared_password_rejection(&v) {
+        // a password that was cleared (two-step sign-in was turned on): nothing to try
+        Err(e)
+    } else {
+        crate::jmap::Client::connect(&server, &user, v["pass"].as_str().unwrap_or(""), "")
+    }
+}
+
 /// Seconds to wait before retry 1, 2, 3 and 4 of a restore at start-up that failed for a
 /// reason other than the server turning the sign-in down.
 const RETRY_SECONDS: [u64; 4] = [2, 5, 15, 30];

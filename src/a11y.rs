@@ -1,5 +1,5 @@
 //! Bulwark's Settings > Accessibility (lib/accessibility-settings.ts, lib/mail-reading.ts,
-//! lib/cvd-palette.ts) applied natively: the app chrome through Slint globals, the message
+//! lib/cvd-palette.ts) applied natively: the message
 //! body through CSS (and a hash-allowed script for text sizing) in the reader's HTML.
 
 /// Bulwark ACCESSIBILITY_DEFAULTS (same keys and values as prefs.json stores them).

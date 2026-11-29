@@ -268,52 +268,29 @@ pub fn fetch(c: &Client, a: &Value) -> Result<Vec<u8>, String> {
     parse(&parent).attachments.into_iter().nth(idx).map(|f| f.data).ok_or_else(|| "The attachment is no longer in the winmail.dat.".into())
 }
 
-/// After a message is shown: decode its winmail.dat (when small enough) and list the files in it
-/// after the others. The winmail.dat itself is dropped from the list once it yielded files
-/// (Bulwark hides the chip then). Runs in the background; a message opened meanwhile is left alone.
-pub fn expand(u: &crate::AppWindow, c: std::sync::Arc<Client>, id: &str, atts: &[Value]) {
-    use slint::ComponentHandle;
-    // which message these attachments belong to: the outer message and an attached .eml opened
-    // from it share the open mail id, so the identity is the shown message's own id and blob id
-    let Some(shown) = crate::CUR_MSG.with(|x| x.borrow().as_ref().map(|(m, _)| shown_key(m))) else { return };
-    let real_html = crate::CUR_MSG.with(|x| x.borrow().as_ref().is_some_and(|(m, _)| has_real_html_body(m)));
+/// Decode eligible winmail.dat files on the caller's worker. The result belongs
+/// to `shown_key(message)`; check that identity before replacing the reader state.
+pub fn expand(c: &Client, message: &Value, atts: &[Value]) -> (Option<Shown>, Vec<Value>) {
+    let real_html = has_real_html_body(message);
     let found: Vec<(usize, String)> = atts.iter().enumerate()
         .filter(|(_, a)| a.get("tnef").is_none() && is_tnef(a["name"].as_str().unwrap_or(""), a["type"].as_str().unwrap_or("")))
         .filter(|(_, a)| a["size"].as_u64().unwrap_or(0) as usize <= MAX_PARSE_BYTES)
         .filter_map(|(i, a)| Some((i, a["blobId"].as_str().filter(|b| !b.is_empty())?.to_string())))
         .collect();
-    if found.is_empty() { return; }
-    let (w, id, atts) = (u.as_weak(), id.to_string(), atts.to_vec());
-    std::thread::spawn(move || {
-        let mut all: Vec<Value> = vec![];
-        let mut hide = std::collections::HashSet::new();
-        let mut shown_body: Option<Shown> = None;
-        for (i, blob) in &found {
-            let Ok(bytes) = c.download(blob, "winmail.dat", "application/ms-tnef") else { continue };
-            if bytes.len() > MAX_PARSE_BYTES { continue; }
-            let t = parse(&bytes);
-            if shown_body.is_none() { shown_body = body_to_show(real_html, &t); }
-            if t.attachments.is_empty() { continue; }
-            hide.insert(*i);
-            all.extend(t.attachments.iter().enumerate().map(|(n, a)| synthetic(blob, n, a)));
-        }
-        if all.is_empty() && shown_body.is_none() { return; }
-        let all_empty = all.is_empty();
-        let list: Vec<Value> = atts.iter().enumerate().filter(|(i, _)| !hide.contains(i)).map(|(_, a)| a.clone()).chain(all).collect();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            // another message (or the attached one, or the outer one after Back) is shown now
-            let now = crate::CUR_MSG.with(|x| x.borrow().as_ref().map(|(m, _)| shown_key(m)));
-            if !still_shown(&shown, now.as_deref()) { return; }
-            if let Some(b) = shown_body { show_body(&u, b); }
-            if all_empty { return; }
-            let rows: Vec<crate::Att> = list.iter().enumerate().map(|(i, a)| crate::Att {
-                name: a["name"].as_str().unwrap_or("attachment").into(), size: crate::human_size(a["size"].as_u64().unwrap_or(0)).into(), index: i as i32,
-            }).collect();
-            u.set_attachments(slint::ModelRc::new(slint::VecModel::from(rows)));
-            crate::attachments::show(&u, c, &id, &list);
-            crate::CUR_MSG.with(|x| if let Some((_, a)) = x.borrow_mut().as_mut() { *a = list; });
-        });
-    });
+    let mut all: Vec<Value> = vec![];
+    let mut hide = std::collections::HashSet::new();
+    let mut shown_body: Option<Shown> = None;
+    for (i, blob) in &found {
+        let Ok(bytes) = c.download(blob, "winmail.dat", "application/ms-tnef") else { continue };
+        if bytes.len() > MAX_PARSE_BYTES { continue; }
+        let t = parse(&bytes);
+        if shown_body.is_none() { shown_body = body_to_show(real_html, &t); }
+        if t.attachments.is_empty() { continue; }
+        hide.insert(*i);
+        all.extend(t.attachments.iter().enumerate().map(|(n, a)| synthetic(blob, n, a)));
+    }
+    let list = atts.iter().enumerate().filter(|(i, _)| !hide.contains(i)).map(|(_, a)| a.clone()).chain(all).collect();
+    (shown_body, list)
 }
 
 /// Whether the body on screen is no real body, so the winmail.dat's may replace it. Under RFC 8621
@@ -324,21 +301,16 @@ fn body_replaceable(html: Option<&str>, text: &str) -> bool {
     html.map_or(true, html_effectively_empty) && html_effectively_empty(text)
 }
 
-/// Put the winmail.dat's body on screen through the normal render path (sanitiser, remote-content
-/// policy, links-off for phishing). Only replaces a body that is empty: the message's own, not a
-/// "View source" page.
-fn show_body(u: &crate::AppWindow, b: Shown) {
-    let replaced = crate::CUR.with(|c| {
-        let mut c = c.borrow_mut();
-        let Some(cur) = c.as_mut() else { return false };
-        if !body_replaceable(cur.html.as_deref(), &cur.text) { return false; }
-        match b {
-            Shown::Html(h) => { cur.remote = crate::has_remote_images(&h); cur.html = Some(h); cur.sanitized = None; }
-            Shown::Text(t) => { cur.remote = false; cur.html = None; cur.text = t; cur.sanitized = None; }
-        }
-        true
-    });
-    if replaced { crate::render_current(u); }
+/// Apply a decoded body only when it can replace the current one. Invalidate
+/// the sanitized copy; the normal reader policy applies to the replacement.
+pub(crate) fn apply_body(cur: &mut crate::Current, body: Shown) -> bool {
+    if !body_replaceable(cur.html.as_deref(), &cur.text) { return false; }
+    match body {
+        Shown::Html(h) => { cur.remote = crate::has_remote_images(&h); cur.html = Some(h); }
+        Shown::Text(t) => { cur.remote = false; cur.html = None; cur.text = t; }
+    }
+    cur.sanitized = None;
+    true
 }
 
 #[cfg(test)]

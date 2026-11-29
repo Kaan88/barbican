@@ -630,14 +630,13 @@ pub fn remove(c: &Client, entry: &str, gen: u64) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- called from the UI thread
+// ---------------------------------------------------------------- started from the UI thread
 
-use crate::AppWindow;
-
-fn finished(u: &AppWindow) {
-    crate::redecide_remote(u);
-    if u.get_show_settings() { u.invoke_settings_search(u.get_settings_query()); }
-}
+/// Called on the worker thread when a background step ends, with what to tell the user (if
+/// anything). The caller then decides again whether the open message's images load and redraws
+/// the settings page, after hopping to the UI thread: view state is thread-local there and empty
+/// on the worker (the workers here read shared statics and the live settings only).
+pub type Finished = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// Whether the device's untagged list may be filed into `c`'s book (see [`sole_remembered`]).
 fn single_account(c: &Client) -> bool {
@@ -654,7 +653,7 @@ impl Drop for Running { fn drop(&mut self) { LOADING.store(false, Ordering::SeqC
 /// current session's (a timer armed before a sign-out or switch), while a load is already running
 /// (a forced one then runs once more afterwards) and, unless `force`, when this account's book
 /// was read in the last ten seconds.
-pub fn refresh(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, force: bool) {
+pub fn refresh(done: Finished, c: Arc<Client>, force: bool) {
     if !setting_on(&crate::settings::snapshot()) || !current(&c) { return; }
     if force { failed().clear(); }
     {
@@ -676,11 +675,7 @@ pub fn refresh(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, force: bool)
                 // the secret store and the session pool are read here, not on the UI thread
                 let single = single_account(&c);
                 let res = load(&c, true, gen, single).err().filter(|e| first_time(e));
-                let w2 = w.clone();
-                let _ = w2.upgrade_in_event_loop(move |u| {
-                    if let Some(e) = res { crate::mail::show_toast(&u, &format!("Trusted senders address book: {e}"), false); }
-                    finished(&u);
-                });
+                done(res.map(|e| format!("Trusted senders address book: {e}")));
                 ask = AGAIN.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
             // a forced refresh asked for just as the loop ended is not lost
@@ -705,7 +700,7 @@ pub fn refresh(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, force: bool)
 
 /// "Trust sender" in the reader (and the settings page's additions): trusted at once for the open
 /// message by the caller; this files the address in the background and says how it went.
-pub fn trust_sender(w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>, entry: String, settings_on: bool) {
+pub fn trust_sender(done: Finished, c: Option<Arc<Client>>, entry: String, settings_on: bool) {
     let gen = generation();
     std::thread::spawn(move || {
         let addr = sender_key(&entry);
@@ -722,10 +717,7 @@ pub fn trust_sender(w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>,
             Err(e) if e == STALE => None,
             Err(e) => Some(e),
         };
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if let Some(m) = msg { crate::mail::show_toast(&u, &m, false); }
-            finished(&u);
-        });
+        done(msg);
     });
 }
 
@@ -734,16 +726,13 @@ pub fn trust_sender(w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>,
 /// that joined meanwhile is never removed; an edit typed for another account or an earlier
 /// session is dropped with a message. Removals need this account's book to have been read; without
 /// that they are refused and said so.
-pub fn apply_pending(w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>) {
+pub fn apply_pending(done: Finished, c: Option<Arc<Client>>) {
     let (gen, key) = (generation(), cache().key.clone());
     let (snapshot, text) = match take_staged(&key, gen) {
         Ok(x) => x,
         Err(None) => return,
         Err(Some(why)) => {
-            if let Some(u) = w.upgrade() {
-                crate::mail::show_toast(&u, &format!("Not saved: {why}. Review the list and save again."), false);
-                finished(&u);
-            }
+            done(Some(format!("Not saved: {why}. Review the list and save again.")));
             return;
         }
     };
@@ -786,7 +775,7 @@ pub fn apply_pending(w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>
             }
         }
         let msg = if stale { None } else if notes.is_empty() { Some("Trusted senders saved".to_string()) } else { Some(format!("Some changes were not saved: {}", notes.join("; "))) };
-        let _ = w.upgrade_in_event_loop(move |u| { if let Some(m) = msg { crate::mail::show_toast(&u, &m, false); } finished(&u); });
+        done(msg);
     });
 }
 
@@ -794,14 +783,14 @@ pub fn apply_pending(w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>
 /// are copied to the device's list, each tagged with its account (the book is not touched), after
 /// reading the book if it has not been read yet; when that is not possible the user is told that
 /// nothing was copied. On: read the book and file the device's list.
-pub fn toggled(on: bool, w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Client>>) {
+pub fn toggled(on: bool, done: Finished, c: Option<Arc<Client>>) {
     if on {
-        if let Some(c) = c { refresh(w, c, true); }
+        if let Some(c) = c { refresh(done, c, true); }
         return;
     }
     let gen = generation();
     let Some(c) = c else {
-        if let Some(u) = w.upgrade() { crate::mail::show_toast(&u, "Turned off. There is no connection to the address book, so its senders were not copied to this computer.", false); }
+        done(Some("Turned off. There is no connection to the address book, so its senders were not copied to this computer.".into()));
         return;
     };
     std::thread::spawn(move || {
@@ -817,7 +806,7 @@ pub fn toggled(on: bool, w: crate::ui_types::Weak<AppWindow>, c: Option<Arc<Clie
             (false, Err(e)) if live(gen) => Some(format!("Turned off, but the address book could not be read ({e}), so its senders were not copied to this computer.")),
             _ => None,
         };
-        let _ = w.upgrade_in_event_loop(move |u| { if let Some(m) = msg { crate::mail::show_toast(&u, &m, false); } finished(&u); });
+        done(msg);
     });
 }
 

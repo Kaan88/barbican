@@ -1,43 +1,19 @@
-//! Calendar app: JMAP for Calendars (CalendarEvent / Calendar), Day / Week / Month / Agenda /
-//! Tasks views, mini month, calendar visibility, client-side recurrence expansion on each
+//! Calendar logic: JMAP for Calendars (CalendarEvent / Calendar), the ranges and layout of the
+//! Day / Week / Month / Agenda / Tasks views, client-side recurrence expansion on each
 //! event's own clock (recurrence.rs, like Bulwark's expansion fallback), calendars shared with
 //! the user from other accounts (with per-viewer colours, Bulwark sharedCalendarColors), the
 //! contact birthday calendar and task chips. The editor lives in cal_editor.rs, reminders in
 //! reminders.rs, agenda / tasks / import / subscriptions in cal_extra.rs.
 use crate::jmap::Client;
 use crate::recurrence::{self, parse_local};
-use crate::{AppWindow, CalCell, CalDetail, CalEvent, CalGuest, CalItem, CalSum, MiniDay};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{json, Value};
-use crate::listsync::{sync_into, sync_seq};
-use slint::{ComponentHandle, ModelRc, VecModel};
 use crate::ui_types::Color;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 pub const HOUR_PX: f32 = 56.0;
 pub const CAL: &str = "urn:ietf:params:jmap:calendars";
 pub const BIRTHDAY_CAL: &str = "__birthday-calendar__";
-
-#[derive(Default)]
-struct State {
-    anchor: Option<NaiveDate>,
-    view: i32, // 0 day, 1 week, 2 month, 3 agenda, 4 tasks
-    calendars: Vec<Value>,
-    hidden: HashSet<String>,
-    events: Vec<Occ>,
-    /// the events (not tasks or birthdays) a year ahead, from the same expansion: the summary
-    /// tiles and the context panel read this instead of expanding on the UI thread
-    ahead: Vec<Occ>,
-    query: String,
-    /// the day columns on screen (day/week), for a click on column N
-    columns: Vec<NaiveDate>,
-    // the event shown in the context panel (design: guests / details beside the grid)
-    selected: Option<String>,
-    /// the all-day strip of the day and week header shows every row (see `allday`)
-    allday_open: bool,
-}
 
 /// One thing on the grid: an occurrence of an event, a task's due date or a birthday.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,13 +35,6 @@ pub struct Occ {
     /// 0 event, 1 task, 2 birthday
     pub kind: u8,
     pub done: bool,
-}
-
-thread_local! {
-    static ST: RefCell<State> = RefCell::new(State::default());
-    static RAW: RefCell<Arc<Vec<Value>>> = RefCell::new(Arc::new(Vec::new()));
-    /// Which range expansions may still be drawn (see [`Landings`]).
-    static LAND: RefCell<Landings> = RefCell::new(Landings::default());
 }
 
 /// Which range expansions may still be drawn. Each ask takes a number; a result is drawn only
@@ -125,7 +94,9 @@ pub fn hex_color(s: &str) -> Option<Color> {
 /// Bulwark sharedCalendarColorKey: `${localAccount}|${account}|${id}`.
 pub fn shared_color_key(user: &str, account: &str, id: &str) -> String { format!("{user}|{account}|{id}") }
 
-fn color_for(cals: &[Value], id: &str) -> Color {
+/// The colour a calendar is drawn in: the per-viewer colour of a shared one, else its own
+/// (snapped to the meaning tints), else one of the palette by position.
+pub fn color_for(cals: &[Value], id: &str) -> Color {
     if id == BIRTHDAY_CAL {
         return hex_color(&crate::settings::str_pref("birthdayCalendarColor", "#eab308")).unwrap_or(Color::from_rgb_u8(0xea, 0xb3, 0x08));
     }
@@ -135,51 +106,39 @@ fn color_for(cals: &[Value], id: &str) -> Color {
     snap(c.and_then(|c| c["color"].as_str()).and_then(hex_color).unwrap_or_else(|| Color::from_argb_encoded(0xff000000 | PALETTE[i % PALETTE.len()])))
 }
 
-pub fn calendar_color_of(id: &str) -> Color { ST.with(|s| color_for(&s.borrow().calendars, id)) }
-
-fn anchor() -> NaiveDate {
-    ST.with(|s| s.borrow().anchor).unwrap_or_else(|| Local::now().date_naive())
-}
-
-pub fn view() -> i32 { ST.with(|s| s.borrow().view) }
-
 /// Calendar display prefs (Bulwark keys: firstDayOfWeek, showWeekNumbers, calendarLimitHours,
 /// calendarDayStartHour/EndHour, calendarHideNonWorkingDays + calendarWorkingDays,
 /// showTimeInMonthView, calendarTintedEvents).
-struct CalPrefs {
-    first_dow: u32, // 0 = Sunday, 1 = Monday, 6 = Saturday (Date.getDay numbering)
-    week_numbers: bool,
-    hour_from: i32,
-    hour_to: i32,
-    hide_non_working: bool,
-    working: Vec<u32>,
-    time_in_month: bool,
-    tinted: bool,
-    h12: bool,
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalPrefs {
+    pub first_dow: u32, // 0 = Sunday, 1 = Monday, 6 = Saturday (Date.getDay numbering)
+    pub week_numbers: bool,
+    pub hour_from: i32,
+    pub hour_to: i32,
+    pub hide_non_working: bool,
+    pub working: Vec<u32>,
+    pub time_in_month: bool,
+    pub tinted: bool,
+    pub h12: bool,
     /// calendarMonthTimedEvents: 0 bar, 1 coloured text, 2 dot and text
-    month_timed: i32,
+    pub month_timed: i32,
     /// calendarFreeScroll
-    free_scroll: bool,
+    pub free_scroll: bool,
     /// calendarHoverPreview delay in ms; -1 = off
-    hover_delay: i32,
+    pub hover_delay: i32,
     /// calendarNarrowWeekAllDays
-    narrow_all_days: bool,
+    pub narrow_all_days: bool,
     /// enableCalendarTasks, showTasksOnCalendar, showTasksApp, showBirthdayCalendar
-    tasks: bool,
-    tasks_on_calendar: bool,
-    tasks_app: bool,
-    birthdays: bool,
+    pub tasks: bool,
+    pub tasks_on_calendar: bool,
+    pub tasks_app: bool,
+    pub birthdays: bool,
 }
 
-thread_local! {
-    /// The calendar pane is under 1000px wide (from the window, see `cal-narrow`).
-    static NARROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Days the week view shows: all seven, or three at a time in a narrow pane (Bulwark,
-/// like Google Calendar) unless calendarNarrowWeekAllDays.
-fn week_days_shown() -> i64 {
-    if NARROW.with(|n| n.get()) && !cal_prefs().narrow_all_days { 3 } else { 7 }
+/// Days the week view shows: all seven, or three at a time in a narrow pane (under 1000px wide;
+/// Bulwark, like Google Calendar) unless calendarNarrowWeekAllDays.
+pub fn week_days_shown(narrow: bool) -> i64 {
+    if narrow && !cal_prefs().narrow_all_days { 3 } else { 7 }
 }
 
 /// Bulwark calendarHoverPreview values.
@@ -192,7 +151,7 @@ fn month_timed(v: &str) -> i32 {
     match v { "text" => 1, "dot" => 2, _ => 0 }
 }
 
-fn cal_prefs() -> CalPrefs {
+pub fn cal_prefs() -> CalPrefs {
     let p = crate::settings::Settings::load();
     let limit = p.bool("calendarLimitHours", false);
     let start = p.int("calendarDayStartHour", 8).clamp(0, 23) as i32;
@@ -221,7 +180,8 @@ fn cal_prefs() -> CalPrefs {
     }
 }
 
-fn week_start(d: NaiveDate) -> NaiveDate {
+/// The first day of the week `d` is in (firstDayOfWeek).
+pub fn week_start(d: NaiveDate) -> NaiveDate {
     let first = cal_prefs().first_dow;
     let dow = d.weekday().num_days_from_sunday();
     d - Duration::days(((dow + 7 - first) % 7) as i64)
@@ -234,17 +194,18 @@ pub fn fmt_time(t: NaiveDateTime, h12: bool) -> String {
 pub fn h12() -> bool { crate::settings::str_pref("timeFormat", "24h") == "12h" }
 
 /// The day columns of the Day / Week view: every date of the range [from, to).
-fn day_columns(from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
+pub fn day_columns(from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
     (0..(to - from).num_days().max(1)).map(|i| from + Duration::days(i)).collect()
 }
 
 pub const AGENDA_DAYS: i64 = 30;
 
-fn range() -> (NaiveDate, NaiveDate) {
-    let (a, view) = (anchor(), ST.with(|s| s.borrow().view));
+/// The dates [from, to) a view (0 day, 1 week, 2 month, 3 agenda, 4 tasks) shows around `a`;
+/// `narrow`: the pane is under 1000px wide.
+pub fn range_of(a: NaiveDate, view: i32, narrow: bool) -> (NaiveDate, NaiveDate) {
     match view {
         0 => (a, a + Duration::days(1)),
-        1 if week_days_shown() < 7 => (a, a + Duration::days(week_days_shown())),
+        1 if week_days_shown(narrow) < 7 => (a, a + Duration::days(week_days_shown(narrow))),
         1 => { let s = week_start(a); (s, s + Duration::days(7)) }
         3 => (a, a + Duration::days(AGENDA_DAYS)),
         _ => {
@@ -252,6 +213,41 @@ fn range() -> (NaiveDate, NaiveDate) {
             let s = week_start(first);
             (s, s + Duration::days(42))
         }
+    }
+}
+
+/// Where a navigation `how` ("today", "prev", "next", "mini-prev", "mini-next", "rerender" or a
+/// date) moves the anchor `a` of `view`.
+pub fn nav_anchor(a: NaiveDate, view: i32, how: &str, narrow: bool) -> NaiveDate {
+    match how {
+        "today" => Local::now().date_naive(),
+        "prev" => match view { 0 => a - Duration::days(1), 1 => a - Duration::days(week_days_shown(narrow)), 3 => a - Duration::days(AGENDA_DAYS), _ => (a.with_day(1).unwrap() - Duration::days(1)).with_day(1).unwrap() },
+        "next" => match view { 0 => a + Duration::days(1), 1 => a + Duration::days(week_days_shown(narrow)), 3 => a + Duration::days(AGENDA_DAYS), _ => (a.with_day(28).unwrap() + Duration::days(7)).with_day(1).unwrap() },
+        // the pane changed width: same dates, drawn again
+        "rerender" => a,
+        "mini-prev" => (a.with_day(1).unwrap() - Duration::days(1)).with_day(1).unwrap(),
+        "mini-next" => (a.with_day(28).unwrap() + Duration::days(7)).with_day(1).unwrap(),
+        d => NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or(a),
+    }
+}
+
+/// The header title of a view's range: "Monday 16 November", "16 – 22 November",
+/// "Nov 16 – Dec 15, 2026", "Tasks", "November 2026".
+pub fn range_title(view: i32, a: NaiveDate, from: NaiveDate, to: NaiveDate, week_numbers: bool) -> String {
+    match view {
+        0 => {
+            let t = a.format("%A %-d %B").to_string();
+            if week_numbers { format!("{t}  ·  Week {}", a.iso_week().week()) } else { t }
+        }
+        // design: "16 – 22 November", "30 November – 6 December"
+        1 => {
+            let last = to - Duration::days(1);
+            if from.month() == last.month() { format!("{} – {}", from.day(), last.format("%-d %B")) }
+            else { format!("{} – {}", from.format("%-d %B"), last.format("%-d %B")) }
+        }
+        3 => format!("{} – {}", from.format("%b %-d"), (to - Duration::days(1)).format("%b %-d, %Y")),
+        4 => "Tasks".to_string(),
+        _ => a.format("%B %Y").to_string(),
     }
 }
 
@@ -305,88 +301,62 @@ pub const EVENT_PROPS: [&str; 34] = ["id", "@type", "uid", "title", "description
 
 // ---------------- loading ----------------
 
-pub fn load(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    if !c.has(CAL) { return; }
-    // this load's number: a slower one that lands late changes nothing
-    let gen = crate::livesync::begin_load(crate::livesync::View::Calendar);
-    std::thread::spawn(move || {
-        let tz = crate::agent::local_tz();
-        let primary = c.account_for(CAL);
-        let owner = c.state_key();
-        let mut states: Vec<(String, String, String)> = vec![];
-        // whether every calendar account was read and gave its states: push can only keep the view
-        // fresh when it was (a skipped or failed account leaves it to a full load next visit)
-        let mut complete = true;
-        let res: Result<(Vec<Value>, Vec<Value>), String> = (|| {
-            let mut cals = vec![];
-            let mut events = vec![];
-            let colors = crate::settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(json!({}));
-            for (acc, name, is_primary) in calendar_accounts(&c) {
-                let r = c.request(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": CAL_PROPS}, "c"]]))?;
-                if r.first().is_none_or(|x| x[0] == "error") {
-                    if is_primary { return Err(crate::jmap::method_error(&r.first().map(|x| x[1].clone()).unwrap_or(json!({})))); }
-                    complete = false;
-                    continue;
-                }
-                let mut list = r[0][1]["list"].as_array().cloned().unwrap_or_default();
-                list.sort_by_key(|x| (x["sortOrder"].as_i64().unwrap_or(0), x["name"].as_str().unwrap_or("").to_lowercase()));
-                for cal in list { cals.push(prepare_calendar(cal, &c.username, &primary, &acc, (!is_primary).then_some(name.as_str()), &colors)); }
-                // live updates (livesync): the states the view is read at, the events' taken before
-                // their read; kept only once this account's read went through
-                let ev_state = crate::livesync::state_of(&c, "CalendarEvent", &acc);
-                let cal_state = r[0][1]["state"].as_str().map(String::from);
-                // every id (paged), then the events in maxObjectsInGet chunks: one back-referenced
-                // CalendarEvent/get of 5000 ids is over Stalwart's limit (requestTooLarge)
-                let ids = match c.query_all("CalendarEvent/query", &acc, json!({"timeZone": tz})) {
-                    Ok(ids) => ids,
-                    Err(e) if is_primary => return Err(e),
-                    Err(_) => { complete = false; continue; }
-                };
-                let props = json!(EVENT_PROPS.to_vec());
-                let got = match c.get_all("CalendarEvent/get", &acc, &ids, Some(&props)) {
-                    Ok(v) => v,
-                    Err(e) if is_primary => return Err(e),
-                    Err(_) => { complete = false; continue; }
-                };
-                for mut e in got {
-                    namespace_event(&mut e, &primary, &acc);
-                    events.push(e);
-                }
-                if let (Some(cs), Some(es)) = (cal_state, ev_state) {
-                    states.push(("Calendar".to_string(), acc.clone(), cs));
-                    states.push(("CalendarEvent".to_string(), acc.clone(), es));
-                } else {
-                    complete = false;
-                }
-            }
-            Ok((cals, events))
-        })();
-        let w2 = w.clone();
-        let c2 = c.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            // signed out or switched meanwhile, or a newer load of this view has started: this
-            // one's data is dropped whole, before anything is put on screen or recorded
-            if !crate::livesync::landing(crate::livesync::View::Calendar, &owner, gen) { return; }
-            match res {
-                Ok((cals, events)) => {
-                    ST.with(|s| s.borrow_mut().calendars = cals);
-                    RAW.with(|r| *r.borrow_mut() = Arc::new(events));
-                    rebuild(&u);
-                    render_tasks(&u);
-                    // the birthday cards (when the calendar is on) are read through one place, so
-                    // a slow read cannot overwrite newer cards set meanwhile
-                    crate::cal_extra::ensure_people(&u, c2.clone(), false);
-                    crate::cal_extra::after_load(&u, w2, c2);
-                    crate::livesync::loaded(&u, crate::livesync::View::Calendar, &owner, &states, complete, gen);
-                }
-                Err(e) => {
-                    // nothing could be read: the view is not reused again until a load lands
-                    crate::livesync::load_failed(crate::livesync::View::Calendar, &owner, gen);
-                    crate::mail::show_error(&u, &format!("Calendar: {e}"));
-                }
-            }
-        });
-    });
+/// What a full load read: the calendars and events of every calendar account (ids namespaced),
+/// the (type, account, state) each read was taken at, and whether every account was read and gave
+/// its states (push can only keep the data fresh when it was).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loaded { pub cals: Vec<Value>, pub events: Vec<Value>, pub states: Vec<(String, String, String)>, pub complete: bool }
+
+/// Read every calendar and event of every calendar account (blocking: call off the UI thread).
+/// A shared account that fails is skipped (the load is then not complete); the primary account
+/// failing is an error.
+pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
+    let tz = crate::agent::local_tz();
+    let primary = c.account_for(CAL);
+    let mut states: Vec<(String, String, String)> = vec![];
+    let mut complete = true;
+    let mut cals = vec![];
+    let mut events = vec![];
+    let colors = crate::settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(json!({}));
+    for (acc, name, is_primary) in calendar_accounts(c) {
+        let r = c.request(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": CAL_PROPS}, "c"]]))?;
+        if r.first().is_none_or(|x| x[0] == "error") {
+            if is_primary { return Err(crate::jmap::method_error(&r.first().map(|x| x[1].clone()).unwrap_or(json!({})))); }
+            complete = false;
+            continue;
+        }
+        let mut list = r[0][1]["list"].as_array().cloned().unwrap_or_default();
+        list.sort_by_key(|x| (x["sortOrder"].as_i64().unwrap_or(0), x["name"].as_str().unwrap_or("").to_lowercase()));
+        for cal in list { cals.push(prepare_calendar(cal, &c.username, &primary, &acc, (!is_primary).then_some(name.as_str()), &colors)); }
+        // live updates (livesync): the states the data is read at, the events' taken before
+        // their read; kept only once this account's read went through
+        let ev_state = crate::livesync::state_of(c, "CalendarEvent", &acc);
+        let cal_state = r[0][1]["state"].as_str().map(String::from);
+        // every id (paged), then the events in maxObjectsInGet chunks: one back-referenced
+        // CalendarEvent/get of 5000 ids is over Stalwart's limit (requestTooLarge)
+        let ids = match c.query_all("CalendarEvent/query", &acc, json!({"timeZone": tz})) {
+            Ok(ids) => ids,
+            Err(e) if is_primary => return Err(e),
+            Err(_) => { complete = false; continue; }
+        };
+        let props = json!(EVENT_PROPS.to_vec());
+        let got = match c.get_all("CalendarEvent/get", &acc, &ids, Some(&props)) {
+            Ok(v) => v,
+            Err(e) if is_primary => return Err(e),
+            Err(_) => { complete = false; continue; }
+        };
+        for mut e in got {
+            namespace_event(&mut e, &primary, &acc);
+            events.push(e);
+        }
+        if let (Some(cs), Some(es)) = (cal_state, ev_state) {
+            states.push(("Calendar".to_string(), acc.clone(), cs));
+            states.push(("CalendarEvent".to_string(), acc.clone(), es));
+        } else {
+            complete = false;
+        }
+    }
+    Ok(Loaded { cals, events, states, complete })
 }
 
 /// The calendar properties the view loads (and a live delta fetches).
@@ -426,17 +396,6 @@ pub fn apply_deltas(cals: &mut Vec<Value>, events: &mut Vec<Value>, accounts: &[
     }
 }
 
-/// Live update (livesync): apply the deltas, then redraw as a full load does (tasks, the Tasks
-/// view, subscriptions of calendars that went). `colors` were read on the worker thread.
-pub fn apply_live(u: &AppWindow, c: &Arc<Client>, ds: &[crate::livesync::Applied], colors: &Value) {
-    let accounts = calendar_accounts(c);
-    let primary = c.account_for(CAL);
-    ST.with(|s| RAW.with(|r| apply_deltas(&mut s.borrow_mut().calendars, Arc::make_mut(&mut r.borrow_mut()), &accounts, &primary, &c.username, colors, ds)));
-    rebuild(u);
-    render_tasks(u);
-    crate::cal_extra::after_load(u, u.as_weak(), c.clone());
-}
-
 /// Give an event of another account namespaced ids (its own and its calendars').
 pub fn namespace_event(e: &mut Value, primary: &str, acc: &str) {
     let raw = e["id"].as_str().unwrap_or("").to_string();
@@ -452,9 +411,9 @@ pub fn namespace_event(e: &mut Value, primary: &str, acc: &str) {
 }
 
 /// Every event (not task / birthday) occurrence between `f` and `t`, sorted by start: the summary
-/// tiles and the context panel read a year of these, so it is built on the worker and kept in the
-/// state (`State::ahead`) rather than expanded on the UI thread.
-fn events_between(events: &[Value], people: &[Value], cp: &CalPrefs, f: NaiveDateTime, t: NaiveDateTime) -> Vec<Occ> {
+/// tiles and the context panel read a year of these, so it is built on a worker rather than
+/// expanded on the UI thread.
+pub fn events_between(events: &[Value], people: &[Value], cp: &CalPrefs, f: NaiveDateTime, t: NaiveDateTime) -> Vec<Occ> {
     let end = if t.time() == chrono::NaiveTime::MIN { t.date() } else { t.date() + Duration::days(1) };
     let mut occ: Vec<Occ> = expand(events, people, cp, f.date(), end).into_iter().filter(|o| o.kind == 0).collect();
     occ.retain(|o| o.end > f && o.start < t);
@@ -478,10 +437,10 @@ pub fn occurrences_in(events: &[Value], from: NaiveDate, to: NaiveDate) -> Vec<O
     expand(events, &people[..], &cp, from, to)
 }
 
-/// [`occurrences_in`] without reading any thread-local state: `people` are the birthday cards and
-/// `cp` the calendar prefs, both read by the caller (off the UI thread), so a worker can run this
-/// and the recurrence results (RRULE, EXDATE, overrides, time zones) stay identical.
-fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> Vec<Occ> {
+/// [`occurrences_in`] without reading any shared state: `people` are the birthday cards and
+/// `cp` the calendar prefs, both read by the caller, so a worker can run this and the recurrence
+/// results (RRULE, EXDATE, overrides, time zones) stay identical.
+pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> Vec<Occ> {
     let (f, t) = (from.and_hms_opt(0, 0, 0).unwrap(), to.and_hms_opt(0, 0, 0).unwrap());
     let mut occ = vec![];
     for e in events {
@@ -529,216 +488,8 @@ fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to
     occ
 }
 
-/// Whether the range expansion numbered `gen` is still the newest ask: only its result is drawn.
-/// The start and the landing of an expansion, and the glance tile that follows a landing.
-pub fn rebuild(u: &AppWindow) {
-    NARROW.with(|n| n.set(u.get_cal_narrow()));
-    let (from, to) = range();
-    let now = Local::now().naive_local();
-    let gen = LAND.with(|l| l.borrow_mut().begin());
-    // the snapshot is shared with the worker, not copied: a range change must not clone every event
-    let events = RAW.with(|r| Arc::clone(&r.borrow()));
-    // the birthday cards and the prefs are thread-local, so read them here (UI thread) first;
-    // the cards are shared with the worker, not copied
-    let cp = cal_prefs();
-    let people = if cp.birthdays { crate::cal_extra::people() } else { Default::default() };
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        // the range on screen, and the year the summary tiles look at: both off the UI thread
-        let occ = expand(&events, &people[..], &cp, from, to);
-        let ahead = events_between(&events, &people[..], &cp, now - Duration::days(1), now + Duration::days(366));
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if !LAND.with(|l| l.borrow_mut().land(gen)) { return; }
-            ST.with(|s| { let mut s = s.borrow_mut(); s.events = occ; s.ahead = ahead; });
-            render(&u);
-            // the mail tile counts what was just drawn (it is not part of the grid's render)
-            crate::glance::calendar(&u);
-            LAND.with(|l| l.borrow_mut().glance_refreshed());
-        });
-    });
-}
-
-/// The loaded events whose title contains `q`, as one line of JSON (automation probe).
-pub fn dump(q: &str) -> String {
-    let q = q.to_lowercase();
-    RAW.with(|r| Value::Array(r.borrow().iter().filter(|e| e["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&q))).cloned().collect()).to_string())
-}
-
-pub fn with_raw<T>(f: impl FnOnce(&[Value]) -> T) -> T { RAW.with(|r| f(&r.borrow())) }
-pub fn raw_event(id: &str) -> Option<Value> { RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).cloned()) }
-pub fn calendars() -> Vec<Value> { ST.with(|s| s.borrow().calendars.clone()) }
-pub fn calendar(id: &str) -> Option<Value> { ST.with(|s| s.borrow().calendars.iter().find(|c| c["id"] == id).cloned()) }
-pub fn hidden() -> HashSet<String> { ST.with(|s| s.borrow().hidden.clone()) }
-
-// ---------------- rendering ----------------
-
-pub fn render(u: &AppWindow) {
-    NARROW.with(|n| n.set(u.get_cal_narrow()));
-    let today = Local::now().date_naive();
-    let a = anchor();
-    let (from, to) = range();
-    let cp = cal_prefs();
-    u.set_cal_hover_delay(cp.hover_delay);
-    u.set_cal_free_scroll(cp.free_scroll);
-    {
-        let x = u.global::<crate::CalX>();
-        x.set_tasks_enabled(cp.tasks);
-        x.set_tasks_app(cp.tasks && cp.tasks_app);
-        let mut names: Vec<crate::ui_types::SharedString> = ["Day", "Week", "Month", "Agenda"].into_iter().map(Into::into).collect();
-        if cp.tasks && !cp.tasks_app { names.push("Tasks".into()); }
-        x.set_view_names(ModelRc::new(VecModel::from(names)));
-    }
-    {
-        let ws = week_start(today);
-        let names: Vec<crate::ui_types::SharedString> = (0..7).map(|i| (ws + Duration::days(i)).format("%a").to_string().into()).collect();
-        let short: Vec<crate::ui_types::SharedString> = names.iter().map(|n| n.chars().next().map(|c| c.to_string()).unwrap_or_default().into()).collect();
-        sync_seq(&u.get_cal_weekdays(), names, |m| u.set_cal_weekdays(m));
-        sync_seq(&u.get_cal_weekdays_short(), short, |m| u.set_cal_weekdays_short(m));
-        u.set_cal_show_weeknums(cp.week_numbers);
-        u.set_cal_hour_from(cp.hour_from);
-        u.set_cal_hour_to(cp.hour_to);
-        u.global::<crate::Prefs>().set_cal_tinted(cp.tinted);
-        u.global::<crate::Prefs>().set_cal_h12(cp.h12);
-        let mini_first = week_start(a.with_day(1).unwrap());
-        let nums: Vec<crate::ui_types::SharedString> = (0..6).map(|w| (mini_first + Duration::days(w * 7 + 3)).iso_week().week().to_string().into()).collect();
-        sync_seq(&u.get_cal_week_nums(), nums, |m| u.set_cal_week_nums(m));
-    }
-    PENDING.with(|p| *p.borrow_mut() = pending_ids(&crate::my_addrs_cached()));
-    // the agenda and tasks views read the calendar state themselves: they render after the
-    // borrow below is released (a nested borrow panics)
-    let mut deferred: Option<(i32, Vec<Occ>, Vec<Value>)> = None;
-    ST.with(|s| {
-        let mut s = s.borrow_mut();
-        let q = s.query.to_lowercase();
-        let visible: Vec<Occ> = s.events.iter()
-            .filter(|o| !s.hidden.contains(&o.calendar))
-            .filter(|o| q.is_empty() || o.title.to_lowercase().contains(&q) || o.location.to_lowercase().contains(&q))
-            .cloned().collect();
-        // the day buckets for the grid views, built once so the cells never scan every event
-        let buckets: HashMap<NaiveDate, Vec<Occ>> = if matches!(s.view, 0 | 1 | 2) { bucket_by_day(&visible, from, to) } else { HashMap::new() };
-        u.set_cal_view(s.view);
-        u.set_cal_title(match s.view {
-            0 => {
-                let t = a.format("%A %-d %B").to_string();
-                if cp.week_numbers { format!("{t}  ·  Week {}", a.iso_week().week()) } else { t }
-            }
-            // design: "16 – 22 November", "30 November – 6 December"
-            1 => {
-                let last = to - Duration::days(1);
-                if from.month() == last.month() { format!("{} – {}", from.day(), last.format("%-d %B")) }
-                else { format!("{} – {}", from.format("%-d %B"), last.format("%-d %B")) }
-            }
-            3 => format!("{} – {}", from.format("%b %-d"), (to - Duration::days(1)).format("%b %-d, %Y")),
-            4 => "Tasks".to_string(),
-            _ => a.format("%B %Y").to_string(),
-        }.into());
-        // calendars list (and the birthday calendar while it is on)
-        let mut cals: Vec<CalItem> = s.calendars.iter().map(|c| {
-            let id = c["id"].as_str().unwrap_or("");
-            let name = c["name"].as_str().unwrap_or("Calendar");
-            let name = match c["_owner"].as_str() { Some(o) if !o.is_empty() => format!("{name} ({o})"), _ => name.to_string() };
-            CalItem { id: id.into(), name: name.into(), color: color_for(&s.calendars, id), visible: !s.hidden.contains(id) }
-        }).collect();
-        if cp.birthdays {
-            cals.push(CalItem { id: BIRTHDAY_CAL.into(), name: "Birthdays".into(), color: color_for(&s.calendars, BIRTHDAY_CAL), visible: !s.hidden.contains(BIRTHDAY_CAL) });
-        }
-        sync_into(&u.get_calendars(), cals, |c| c.id.clone(), |a, b| a == b, |m| u.set_calendars(m));
-        // mini month
-        let first = a.with_day(1).unwrap();
-        let ms = week_start(first);
-        let mini: Vec<MiniDay> = (0..42).map(|i| {
-            let d = ms + Duration::days(i);
-            MiniDay { day: d.day() as i32, in_month: d.month() == a.month(), today: d == today, selected: if s.view == 4 { crate::cal_extra::task_day() == Some(d) } else { d >= from && d < to && s.view != 2 && s.view != 3 },
-                date: d.format("%Y-%m-%d").to_string().into(), busy: visible.iter().any(|o| o.kind == 0 && o.start.date() <= d && o.end.date() >= d) }
-        }).collect();
-        sync_into(&u.get_mini_month(), mini, |d| d.date.clone(), |a, b| a == b, |m| u.set_mini_month(m));
-        u.set_mini_title(a.format("%B %Y").to_string().into());
-        match s.view {
-            2 => {
-                let cells: Vec<CalCell> = (0..42).map(|i| {
-                    let d = from + Duration::days(i);
-                    let evs: &[Occ] = buckets.get(&d).map(|v| v.as_slice()).unwrap_or(&[]);
-                    let items: Vec<CalEvent> = evs.iter().take(4).map(|o| {
-                        let mut e = ev(o, &s.calendars, 0, 0.0, 0.0, 1, cp.h12);
-                        // Bulwark: only the start time, and only with showTimeInMonthView
-                        e.time = if cp.time_in_month && !o.all_day && o.start.date() == d { fmt_time(o.start, cp.h12).into() } else { "".into() };
-                        // calendarMonthTimedEvents: all-day and multi-day events stay bars
-                        let timed = !o.all_day && (o.end - o.start).num_hours() < 24;
-                        e.style = if timed { cp.month_timed } else { 0 };
-                        e
-                    }).collect();
-                    CalCell {
-                        day: d.day() as i32, date: d.format("%Y-%m-%d").to_string().into(), in_month: d.month() == a.month(), today: d == today,
-                        events: ModelRc::new(VecModel::from(items)),
-                        more: if evs.len() > 4 { format!("+{} more", evs.len() - 4).into() } else { "".into() },
-                    }
-                }).collect();
-                sync_into(&u.get_cal_cells(), cells, |c| c.date.clone(), |a, b| a.day == b.day && a.date == b.date && a.in_month == b.in_month && a.today == b.today && a.more == b.more && crate::listsync::rows_eq(&a.events, &b.events), |m| u.set_cal_cells(m));
-            }
-            3 => deferred = Some((3, visible.clone(), s.calendars.clone())),
-            4 => deferred = Some((4, vec![], vec![])),
-            _ => {
-                // one column per day of the loaded range (three in a narrow pane)
-                let mut dates: Vec<NaiveDate> = day_columns(from, to);
-                if s.view == 1 && cp.hide_non_working {
-                    let kept: Vec<NaiveDate> = dates.iter().copied().filter(|d| cp.working.contains(&d.weekday().num_days_from_sunday())).collect();
-                    if !kept.is_empty() { dates = kept; }
-                }
-                s.columns = dates.clone();
-                let all_by_day: Vec<Vec<CalEvent>> = dates.iter().enumerate().map(|(i, &d)| {
-                    buckets.get(&d).map(|v| v.as_slice()).unwrap_or(&[]).iter()
-                        .filter(|o| o.all_day || (o.end - o.start).num_hours() >= 24)
-                        .map(|o| ev(o, &s.calendars, i as i32, 0.0, 0.0, 1, cp.h12)).collect()
-                }).collect();
-                // at most three rows, the rest behind "+N more" until the strip is expanded (D-M4-08)
-                let strip = crate::allday::layout(&all_by_day.iter().map(|v| v.len()).collect::<Vec<_>>(), s.allday_open);
-                let heads: Vec<CalCell> = dates.iter().zip(all_by_day).enumerate().map(|(i, (&d, mut all))| {
-                    all.truncate(strip.shown[i]);
-                    CalCell { day: d.day() as i32, date: d.format("%a").to_string().into(), in_month: true, today: d == today,
-                        events: ModelRc::new(VecModel::from(all)), more: crate::allday::more_label(strip.more[i]).into() }
-                }).collect();
-                u.set_cal_allday_h(strip.height);
-                u.set_cal_allday_expandable(strip.expandable);
-                u.set_cal_allday_open(s.allday_open && strip.expandable);
-                u.set_cal_allday_extra(strip.extra_rows as i32);
-                sync_into(&u.get_cal_days(), heads, |c| format!("{}{}", c.day, c.date), |a, b| a.day == b.day && a.date == b.date && a.in_month == b.in_month && a.today == b.today && a.more == b.more && crate::listsync::rows_eq(&a.events, &b.events), |m| u.set_cal_days(m));
-                // timed events with simple overlap columns
-                let mut timed: Vec<CalEvent> = vec![];
-                let off = cp.hour_from as f32 * HOUR_PX;
-                for (i, &d) in dates.iter().enumerate() {
-                    let day_ev: Vec<&Occ> = buckets.get(&d).map(|v| v.as_slice()).unwrap_or(&[]).iter()
-                        .filter(|o| !o.all_day && (o.end - o.start).num_hours() < 24 && o.start.date() == d).collect();
-                    let mut lanes: Vec<NaiveDateTime> = vec![];
-                    let mut placed: Vec<(usize, &Occ)> = vec![];
-                    for o in &day_ev {
-                        let lane = lanes.iter().position(|end| *end <= o.start).unwrap_or_else(|| { lanes.push(o.start); lanes.len() - 1 });
-                        lanes[lane] = o.end;
-                        placed.push((lane, o));
-                    }
-                    let n = lanes.len().max(1);
-                    for (lane, o) in placed {
-                        let top = (o.start.time().num_seconds_from_midnight() as f32 / 3600.0) * HOUR_PX - off;
-                        let h = ((o.end - o.start).num_minutes().max(20) as f32 / 60.0) * HOUR_PX;
-                        let mut e = ev(o, &s.calendars, i as i32, top, h, n as i32, cp.h12);
-                        e.lane = lane as i32;
-                        timed.push(e);
-                    }
-                }
-                sync_into(&u.get_cal_events(), timed, |e| format!("{}|{}|{}", e.id, e.col, e.date), |a, b| a == b, |m| u.set_cal_events(m));
-            }
-        }
-    });
-    summary(u);
-    detail(u);
-    match deferred {
-        Some((3, visible, cals)) => crate::cal_extra::render_agenda(u, &visible, from, to, &cals, cp.h12),
-        Some((4, _, _)) => crate::cal_extra::render_tasks_view(u),
-        _ => {}
-    }
-}
-
 /// The last day an occurrence shows on (its start day when it ends where it starts).
-fn covers_last(o: &Occ) -> NaiveDate {
+pub fn covers_last(o: &Occ) -> NaiveDate {
     if o.end > o.start { (o.end - Duration::seconds(1)).date() } else { o.start.date() }
 }
 
@@ -767,112 +518,26 @@ pub fn bucket_by_day(occ: &[Occ], from: NaiveDate, to: NaiveDate) -> HashMap<Nai
     m
 }
 
-fn ev(o: &Occ, cals: &[Value], col: i32, top: f32, h: f32, lanes: i32, h12: bool) -> CalEvent {
-    CalEvent {
-        id: o.id.as_str().into(),
-        title: o.title.as_str().into(),
-        time: if o.all_day { "".into() } else { format!("{}–{}", fmt_time(o.start, h12), fmt_time(o.end, h12)).into() },
-        location: o.location.as_str().into(),
-        color: color_for(cals, &o.calendar),
-        col, top, height: h, lane: 0, lanes,
-        date: o.start.format("%Y-%m-%d").to_string().into(),
-        style: 0,
-        invite: PENDING.with(|p| p.borrow().contains(&o.id)),
-        past: o.end <= Local::now().naive_local(),
-        when: when_text(o, h12).into(),
+/// Overlap columns of one day's timed occurrences (in start order): each one's lane, and how many
+/// lanes the day needs.
+pub fn place_lanes(day: &[&Occ]) -> (Vec<usize>, usize) {
+    let mut lanes: Vec<NaiveDateTime> = vec![];
+    let mut placed = vec![];
+    for o in day {
+        let lane = lanes.iter().position(|end| *end <= o.start).unwrap_or_else(|| { lanes.push(o.start); lanes.len() - 1 });
+        lanes[lane] = o.end;
+        placed.push(lane);
     }
+    (placed, lanes.len().max(1))
 }
 
-/// The date of day column `col` on screen (day / week view).
-pub fn column_date(col: i32) -> Option<NaiveDate> {
-    ST.with(|s| s.borrow().columns.get(col.max(0) as usize).copied())
+/// Where a timed occurrence sits in the day grid: (top, height) in pixels, the day starting at
+/// `hour_from`.
+pub fn grid_place(o: &Occ, hour_from: i32) -> (f32, f32) {
+    let top = (o.start.time().num_seconds_from_midnight() as f32 / 3600.0) * HOUR_PX - hour_from as f32 * HOUR_PX;
+    let h = ((o.end - o.start).num_minutes().max(20) as f32 / 60.0) * HOUR_PX;
+    (top, h)
 }
-
-// ---------------- navigation ----------------
-
-pub fn nav(u: &AppWindow, c: Arc<Client>, how: &str) {
-    NARROW.with(|n| n.set(u.get_cal_narrow()));
-    let reload = ST.with(|s| {
-        let mut s = s.borrow_mut();
-        let a = s.anchor.unwrap_or_else(|| Local::now().date_naive());
-        if s.view == 4 && (how == "task-day-clear" || NaiveDate::parse_from_str(how, "%Y-%m-%d").is_ok()) { crate::cal_extra::toggle_task_day(how); }
-        s.anchor = Some(match how {
-            "today" => Local::now().date_naive(),
-            "prev" => match s.view { 0 => a - Duration::days(1), 1 => a - Duration::days(week_days_shown()), 3 => a - Duration::days(AGENDA_DAYS), _ => (a.with_day(1).unwrap() - Duration::days(1)).with_day(1).unwrap() },
-            "next" => match s.view { 0 => a + Duration::days(1), 1 => a + Duration::days(week_days_shown()), 3 => a + Duration::days(AGENDA_DAYS), _ => (a.with_day(28).unwrap() + Duration::days(7)).with_day(1).unwrap() },
-            // the pane changed width (cal-narrow): same dates, drawn again
-            "rerender" => a,
-            "mini-prev" => (a.with_day(1).unwrap() - Duration::days(1)).with_day(1).unwrap(),
-            "mini-next" => (a.with_day(28).unwrap() + Duration::days(7)).with_day(1).unwrap(),
-            d => NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or(a),
-        });
-        // the events are all loaded; only a first visit or an explicit refresh fetches
-        RAW.with(|r| r.borrow().is_empty())
-    });
-    rebuild(u);
-    if reload { load(u.as_weak(), c); }
-}
-
-pub fn set_view(u: &AppWindow, c: Arc<Client>, v: i32) {
-    ST.with(|s| s.borrow_mut().view = v);
-    rebuild(u);
-    load(u.as_weak(), c);
-}
-
-/// Draw the calendar and fetch only when the cache does not already hold this login's data kept
-/// fresh by push (livesync keeps it fresh in between). App switch: a cached visit still does what
-/// a load used to do beside reading the events — it expands the range again (the day or the view
-/// may have moved), keeps the subscriptions due a refresh going and makes sure the birthday cards
-/// are there.
-pub fn switch_to(u: &AppWindow, c: Arc<Client>) {
-    render(u);
-    if crate::livesync::cache_current(crate::livesync::View::Calendar, &c) {
-        rebuild(u);
-        crate::cal_extra::after_load_light(u, c.clone());
-        crate::cal_extra::ensure_people(u, c, false);
-        return;
-    }
-    load(u.as_weak(), c);
-}
-
-/// The all-day strip's "+N" / "less" toggle (Bulwark `isAllDayExpanded`).
-pub fn toggle_allday(u: &AppWindow) {
-    ST.with(|s| { let mut s = s.borrow_mut(); s.allday_open = !s.allday_open; });
-    render(u);
-}
-
-pub fn toggle_calendar(u: &AppWindow, id: &str) {
-    ST.with(|s| { let mut s = s.borrow_mut(); if !s.hidden.remove(id) { s.hidden.insert(id.to_string()); } });
-    render(u);
-}
-
-pub fn search(u: &AppWindow, q: &str) {
-    ST.with(|s| s.borrow_mut().query = q.to_string());
-    render(u);
-}
-
-// ---------------- editing (cal_editor.rs) ----------------
-
-/// Open the event dialog: `id` empty for a new event at `date` (and optional hour); "#N" for a
-/// new event in day column N; "task:ID" opens the task editor.
-pub fn edit(u: &AppWindow, id: &str, date: &str, hour: i32) {
-    if let Some(t) = id.strip_prefix("task:") { crate::cal_extra::open_task(u, t); return; }
-    if let Some(col) = id.strip_prefix('#') {
-        let d = col.parse().ok().and_then(column_date).unwrap_or_else(anchor);
-        crate::cal_editor::open_new(u, d, hour, 0, false, "");
-        return;
-    }
-    if id.is_empty() {
-        let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap_or_else(|_| anchor());
-        crate::cal_editor::open_new(u, d, hour, 0, false, "");
-        return;
-    }
-    crate::cal_editor::open_existing(u, id);
-}
-
-pub fn save(u: &AppWindow, c: Arc<Client>) { crate::cal_editor::save(u, c); }
-
-pub fn delete(u: &AppWindow, c: Arc<Client>) { crate::cal_editor::delete(u, c); }
 
 #[cfg(test)]
 mod tests {
@@ -1142,29 +807,6 @@ pub fn sidebar_tasks(sorted: &[Value]) -> (usize, usize) {
 /// A due date (YYYY-MM-DD) before today on a task not yet done.
 pub fn task_overdue(due: &str, done: bool, today: &str) -> bool { !done && !due.is_empty() && due < today }
 
-pub fn render_tasks(u: &AppWindow) {
-    let mut tasks: Vec<Value> = RAW.with(|r| r.borrow().iter().filter(|e| is_task(e)).cloned().collect());
-    tasks.sort_by_key(|t| (t["progress"] == "completed", t["due"].as_str().unwrap_or("9999").to_string()));
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let (shown, more) = sidebar_tasks(&tasks);
-    let rows: Vec<crate::TaskRow> = tasks.iter().take(shown).map(|t| {
-        let due = t["due"].as_str().map(|d| d[..10.min(d.len())].to_string()).unwrap_or_default();
-        let done = t["progress"] == "completed";
-        crate::TaskRow {
-            id: t["id"].as_str().unwrap_or("").into(),
-            title: t["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)").into(),
-            overdue: task_overdue(&due, done, &today),
-            due: due.into(),
-            done,
-        }
-    }).collect();
-    u.set_cal_open_tasks(rows.iter().filter(|t| !t.done).count() as i32);
-    sync_into(&u.get_cal_tasks(), rows, |t| t.id.clone(), |a, b| a == b, |m| u.set_cal_tasks(m));
-    crate::glance::calendar(u);
-    u.global::<crate::CalX>().set_sidebar_more(more as i32);
-    if view() == 4 { crate::cal_extra::render_tasks_view(u); }
-}
-
 pub fn new_uid() -> String {
     let mut b = [0u8; 16];
     let _ = getrandom::getrandom(&mut b);
@@ -1173,85 +815,36 @@ pub fn new_uid() -> String {
 }
 
 /// Where a new task goes (Bulwark defaultTaskList): the default calendar of the user's own
-/// account, else its first one.
-pub fn default_task_list() -> Option<String> {
-    ST.with(|s| {
-        let s = s.borrow();
-        let own: Vec<&Value> = s.calendars.iter().filter(|c| c["_shared"] != true && !crate::cal_extra::is_subscription(c["id"].as_str().unwrap_or(""))).collect();
-        own.iter().find(|c| c["isDefault"] == true).or(own.first()).and_then(|c| c["id"].as_str().map(String::from))
-    })
+/// account, else its first one (subscription calendars, `subs`, are never a task list).
+pub fn default_task_list(cals: &[Value], subs: &[String]) -> Option<String> {
+    let own: Vec<&Value> = cals.iter().filter(|c| c["_shared"] != true && !subs.iter().any(|s| c["id"] == s.as_str())).collect();
+    own.iter().find(|c| c["isDefault"] == true).or(own.first()).and_then(|c| c["id"].as_str().map(String::from))
 }
 
-pub fn add_task(u: &AppWindow, c: Arc<Client>, title: &str, due: &str) {
-    let title = title.trim().to_string();
-    if title.is_empty() { return; }
-    let Some(cal) = default_task_list() else { crate::mail::show_toast(u, "No calendar to add the task to.", false); return };
+/// A quick task: its title and, for a YYYY-MM-DD `due`, an all-day due date. `None` for an empty title.
+pub fn new_task(title: &str, due: &str) -> Option<Value> {
+    let title = title.trim();
+    if title.is_empty() { return None; }
     let mut task = json!({"@type": "Task", "uid": new_uid(), "title": title, "progress": "needs-action"});
     let due = due.trim();
     if due.len() == 10 { task["due"] = json!(format!("{due}T00:00:00")); task["showWithoutTime"] = json!(true); }
-    create_in(u, c, &cal, task, "Task not added");
+    Some(task)
 }
 
-/// Create one CalendarEvent (event or task) in calendar `cal` (namespaced id), then reload.
-pub fn create_in(u: &AppWindow, c: Arc<Client>, cal: &str, mut obj: Value, what: &str) {
-    let (acc, raw_cal) = server_ref(&c, cal);
+/// Create one CalendarEvent (event or task) in calendar `cal` (namespaced id). Blocking.
+pub fn create_in(c: &Client, cal: &str, mut obj: Value) -> Result<(), String> {
+    let (acc, raw_cal) = server_ref(c, cal);
     obj["calendarIds"] = json!({ raw_cal: true });
-    let (w, what) = (u.as_weak(), what.to_string());
-    std::thread::spawn(move || {
-        let res = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false, "create": {"t": obj}}, "s"]]))
-            .and_then(|r| if r[0][1]["created"]["t"].is_object() { Ok(()) } else { Err(crate::jmap::set_error(&r[0][1]["notCreated"]["t"])) });
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| match res {
-            Ok(()) => load(w2, c),
-            Err(e) => crate::mail::show_error(&u, &format!("{what}: {e}")),
-        });
-    });
+    c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false, "create": {"t": obj}}, "s"]]))
+        .and_then(|r| if r[0][1]["created"]["t"].is_object() { Ok(()) } else { Err(crate::jmap::set_error(&r[0][1]["notCreated"]["t"])) })
 }
 
-pub fn toggle_task(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let done = RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).map(|e| e["progress"] == "completed")).unwrap_or(false);
-    let progress = if done { "needs-action" } else { "completed" };
-    RAW.with(|r| if let Some(e) = Arc::make_mut(&mut r.borrow_mut()).iter_mut().find(|e| e["id"] == id) { e["progress"] = json!(progress); });
-    render_tasks(u);
-    rebuild(u);
-    let (w, id) = (u.as_weak(), id.to_string());
-    std::thread::spawn(move || {
-        let (acc, sid) = server_ref(&c, &id);
-        if let Err(e) = c.update("CalendarEvent/set", &acc, vec![(sid, json!({"progress": progress}))]).and_then(|(_, b)| if b.is_empty() { Ok(()) } else { Err(b.join("; ")) }) {
-            let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_toast(&u, &format!("Task not updated: {e}"), false));
-        }
-    });
-}
-
-// ---------------- context-menu helpers ----------------
-
-pub fn event_title(id: &str) -> String {
-    let id = base_id(id);
-    RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).and_then(|e| e["title"].as_str().map(String::from))).unwrap_or_default()
-}
-
-pub fn task_done(id: &str) -> bool {
-    RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).map(|e| e["progress"] == "completed")).unwrap_or(false)
-}
-
-/// (index in the editor's calendar list, name, visible, is default)
-pub fn calendar_info(id: &str) -> Option<(usize, String, bool, bool)> {
-    ST.with(|s| {
-        let s = s.borrow();
-        let i = s.calendars.iter().position(|c| c["id"] == id)?;
-        let c = &s.calendars[i];
-        Some((i, c["name"].as_str().unwrap_or("Calendar").to_string(), !s.hidden.contains(id), c["isDefault"] == true))
-    })
-}
-
-pub fn calendar_color(id: &str) -> Option<String> {
-    ST.with(|s| s.borrow().calendars.iter().find(|c| c["id"] == id).and_then(|c| c["_color"].as_str().or(c["color"].as_str()).map(|x| x.to_lowercase())))
-}
+// ---------------- writes ----------------
 
 /// A calendar's colour: on the server for the user's own calendars; for one shared with the
 /// user only for them (Bulwark sharedCalendarColors, keyed by login, account and calendar).
-pub fn set_color(u: &AppWindow, c: Arc<Client>, id: &str, color: &str) {
-    let Some(cal) = calendar(id) else { return };
+/// Blocking for an own calendar.
+pub fn set_color(c: &Client, cal: &Value, color: &str) -> Result<(), String> {
     if cal["_shared"] == true {
         let key = shared_color_key(&c.username, cal["_acc"].as_str().unwrap_or(""), cal["_rid"].as_str().unwrap_or(""));
         crate::settings::update_pref("sharedCalendarColors", |v| {
@@ -1259,81 +852,42 @@ pub fn set_color(u: &AppWindow, c: Arc<Client>, id: &str, color: &str) {
             map[key] = json!(color);
             map
         });
-        ST.with(|s| if let Some(x) = s.borrow_mut().calendars.iter_mut().find(|x| x["id"] == id) { x["_color"] = json!(color); });
-        rebuild(u);
-        return;
+        return Ok(());
     }
-    set_call(u, c, "Calendar/set", json!({"update": {id: {"color": color}}}), "Colour not changed");
+    let id = cal["id"].as_str().unwrap_or("");
+    set_call(c, "Calendar/set", json!({"update": {id: {"color": color}}}))
 }
 
-/// Run a CalendarEvent/Calendar set call in the background, then reload. Ids in
-/// update/destroy may be namespaced: the call goes to their account.
-pub fn set_call(u: &AppWindow, c: Arc<Client>, method: &str, args: Value, what: &str) {
-    let (w, method, what) = (u.as_weak(), method.to_string(), what.to_string());
-    std::thread::spawn(move || {
-        let mut a = args;
-        // the account of the first id named, and server ids for all of them
-        let first = a["update"].as_object().and_then(|o| o.keys().next().cloned())
-            .or_else(|| a["destroy"].as_array().and_then(|d| d.first()).and_then(|x| x.as_str().map(String::from)));
-        let acc = first.as_deref().map(|f| server_ref(&c, f).0).unwrap_or_else(|| c.account_for(CAL));
-        if let Some(o) = a["update"].as_object() {
-            let m: serde_json::Map<String, Value> = o.iter().map(|(k, v)| (split_ns(k).1, v.clone())).collect();
-            a["update"] = Value::Object(m);
+/// Run a CalendarEvent/Calendar set call (blocking). Ids in update/destroy may be namespaced:
+/// the call goes to their account.
+pub fn set_call(c: &Client, method: &str, args: Value) -> Result<(), String> {
+    let mut a = args;
+    // the account of the first id named, and server ids for all of them
+    let first = a["update"].as_object().and_then(|o| o.keys().next().cloned())
+        .or_else(|| a["destroy"].as_array().and_then(|d| d.first()).and_then(|x| x.as_str().map(String::from)));
+    let acc = first.as_deref().map(|f| server_ref(c, f).0).unwrap_or_else(|| c.account_for(CAL));
+    if let Some(o) = a["update"].as_object() {
+        let m: serde_json::Map<String, Value> = o.iter().map(|(k, v)| (split_ns(k).1, v.clone())).collect();
+        a["update"] = Value::Object(m);
+    }
+    if let Some(d) = a["destroy"].as_array() {
+        a["destroy"] = Value::Array(d.iter().filter_map(|x| x.as_str()).map(|x| json!(split_ns(x).1)).collect());
+    }
+    a["accountId"] = json!(acc);
+    c.call(json!([[method, a, "s"]])).and_then(|r| {
+        let o = &r[0][1];
+        for k in ["notCreated", "notUpdated", "notDestroyed"] {
+            if let Some(m) = o[k].as_object() { if let Some(e) = m.values().next() { return Err(crate::jmap::set_error(e)); } }
         }
-        if let Some(d) = a["destroy"].as_array() {
-            a["destroy"] = Value::Array(d.iter().filter_map(|x| x.as_str()).map(|x| json!(split_ns(x).1)).collect());
-        }
-        a["accountId"] = json!(acc);
-        let res = c.call(json!([[method, a, "s"]])).and_then(|r| {
-            let o = &r[0][1];
-            for k in ["notCreated", "notUpdated", "notDestroyed"] {
-                if let Some(m) = o[k].as_object() { if let Some(e) = m.values().next() { return Err(crate::jmap::set_error(e)); } }
-            }
-            Ok(())
-        });
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| match res {
-            Ok(()) => load(w2, c),
-            // re-read on failure too, so an optimistic change the server refused is undone
-            Err(e) => { crate::mail::show_error(&u, &format!("{what}: {e}")); load(w2, c); }
-        });
-    });
-}
-
-pub fn set_task_due(u: &AppWindow, c: Arc<Client>, id: &str, due: chrono::NaiveDate) {
-    let d = format!("{}T00:00:00", due.format("%Y-%m-%d"));
-    RAW.with(|r| if let Some(e) = Arc::make_mut(&mut r.borrow_mut()).iter_mut().find(|e| e["id"] == id) { e["due"] = json!(d); e["showWithoutTime"] = json!(true); });
-    render_tasks(u);
-    set_call(u, c, "CalendarEvent/set", json!({"update": {id: {"due": d, "showWithoutTime": true}}}), "Task not updated");
-}
-
-pub fn task_has_due(id: &str) -> bool {
-    RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).is_some_and(|e| e["due"].is_string()))
-}
-
-pub fn clear_task_due(u: &AppWindow, c: Arc<Client>, id: &str) {
-    RAW.with(|r| if let Some(e) = Arc::make_mut(&mut r.borrow_mut()).iter_mut().find(|e| e["id"] == id) { if let Some(o) = e.as_object_mut() { o.remove("due"); } });
-    render_tasks(u);
-    set_call(u, c, "CalendarEvent/set", json!({"update": {id: {"due": null}}}), "Task not updated");
-}
-
-pub fn delete_task(u: &AppWindow, c: Arc<Client>, id: &str) {
-    RAW.with(|r| Arc::make_mut(&mut r.borrow_mut()).retain(|e| e["id"] != id));
-    render_tasks(u);
-    rebuild(u);
-    set_call(u, c, "CalendarEvent/set", json!({"destroy": [id]}), "Task not deleted");
+        Ok(())
+    })
 }
 
 // ---------------- invitations & export ----------------
 
 /// The user's own participant in an event and its answer (Bulwark getUserParticipantId):
 /// matched by calendarAddress / email against the login and identities.
-pub fn my_participation(id: &str, mine: &[String]) -> Option<(String, String)> {
-    let id = base_id(id);
-    RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).and_then(|e| participation_in(e, mine)))
-}
-
-fn participation_in(e: &Value, mine: &[String]) -> Option<(String, String)> {
+pub fn participation_in(e: &Value, mine: &[String]) -> Option<(String, String)> {
     let ps = e["participants"].as_object()?;
     let is_me = |p: &Value| {
         let addr = participant_email(p);
@@ -1350,14 +904,24 @@ pub fn participant_email(p: &Value) -> String {
         .map(|a| a.trim().trim_start_matches("mailto:").trim_start_matches("MAILTO:").to_string()).unwrap_or_default()
 }
 
-/// Answer an invitation: patch the participant's participationStatus and let the server send the iTIP REPLY.
-pub fn rsvp(u: &AppWindow, c: Arc<Client>, id: &str, pid: &str, status: &str) {
+/// Answer an invitation in the loaded copy of the events (`events`, the view's raw events), so
+/// the answer shows at once; then send it with [`rsvp`]. False when the event is not loaded.
+pub fn rsvp_local(events: &mut [Value], id: &str, pid: &str, status: &str) -> bool {
+    let id = base_id(id);
+    match events.iter_mut().find(|e| e["id"] == id) {
+        Some(e) => { e["participants"][pid]["participationStatus"] = json!(status); true }
+        None => false,
+    }
+}
+
+/// Answer an invitation: patch the participant's participationStatus and let the server send the
+/// iTIP REPLY (blocking). The loaded copy is patched first with [`rsvp_local`].
+pub fn rsvp(c: &Client, id: &str, pid: &str, status: &str) -> Result<(), String> {
     let id = base_id(id).to_string();
     let esc = pid.replace('~', "~0").replace('/', "~1");
-    RAW.with(|r| if let Some(e) = Arc::make_mut(&mut r.borrow_mut()).iter_mut().find(|e| e["id"] == id) { e["participants"][pid]["participationStatus"] = json!(status); });
     let mut patch = serde_json::Map::new();
     patch.insert(format!("participants/{esc}/participationStatus"), json!(status));
-    set_call(u, c, "CalendarEvent/set", json!({"update": {id: Value::Object(patch)}, "sendSchedulingMessages": true}), "Answer not sent");
+    set_call(c, "CalendarEvent/set", json!({"update": {id: Value::Object(patch)}, "sendSchedulingMessages": true}))
 }
 
 fn ics_escape(s: &str) -> String {
@@ -1380,10 +944,9 @@ fn ics_fold(line: &str) -> String {
 
 fn ics_local(s: &str) -> String { s.replace(['-', ':'], "").chars().take(15).collect() }
 
-/// One event as an iCalendar file (Bulwark downloadEventICS).
-pub fn event_ics(id: &str) -> Option<(String, String)> {
-    let id = base_id(id);
-    let e = RAW.with(|r| r.borrow().iter().find(|e| e["id"] == id).cloned())?;
+/// One event as an iCalendar file (Bulwark downloadEventICS): (file name, text).
+pub fn event_ics(e: &Value) -> (String, String) {
+    let id = e["id"].as_str().unwrap_or("");
     let mut l: Vec<String> = vec!["BEGIN:VCALENDAR".into(), "VERSION:2.0".into(), "PRODID:-//Barbican//EN".into(), "CALSCALE:GREGORIAN".into(), "BEGIN:VEVENT".into()];
     l.push(format!("UID:{}", e["uid"].as_str().unwrap_or(id)));
     l.push(format!("DTSTAMP:{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")));
@@ -1393,7 +956,7 @@ pub fn event_ics(id: &str) -> Option<(String, String)> {
     if all_day {
         l.push(format!("DTSTART;VALUE=DATE:{}", ics_local(start).chars().take(8).collect::<String>()));
         if let Some(st) = parse_local(start) {
-            let d = recurrence::event_duration(&e);
+            let d = recurrence::event_duration(e);
             let end = (st + if d.num_days() < 1 { Duration::days(1) } else { d }).date();
             l.push(format!("DTEND;VALUE=DATE:{}", end.format("%Y%m%d")));
         }
@@ -1439,37 +1002,32 @@ pub fn event_ics(id: &str) -> Option<(String, String)> {
     }
     l.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
     let title = e["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("event");
-    Some((format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(x)).collect()))
+    (format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(x)).collect())
 }
 
 // ---------------- mail glance (summary tiles, sender panel) ----------------
 
-/// Today's events for the mail summary tile: how many, and the next one still to come
-/// ("Stand-up 10:30"). None until the calendar has loaded a range that covers today.
-pub fn glance_today() -> Option<(usize, String)> {
-    let today = Local::now().date_naive();
-    let (from, to) = range();
-    if today < from || today >= to { return None; }
-    let now = Local::now().naive_local();
-    let h12 = cal_prefs().h12;
-    ST.with(|s| {
-        let s = s.borrow();
-        if s.calendars.is_empty() { return None; }
-        let on: Vec<&Occ> = s.events.iter()
-            .filter(|o| !s.hidden.contains(&o.calendar))
-            .filter(|o| o.start.date() <= today && (o.end.date() > today || o.start.date() == today))
-            .collect();
-        let next = on.iter().find(|o| o.end > now && !o.all_day).or(on.iter().find(|o| o.all_day))
-            .map(|o| if o.all_day { o.title.clone() } else { format!("{} {}", o.title, fmt_time(o.start, h12)) })
-            .unwrap_or_default();
-        Some((on.len(), next))
-    })
+/// Today's events for the mail summary tile: how many of `occ` (expanded over `range`, the drawn
+/// range [from, to)) are on today outside `hidden` calendars, and the next one still to come
+/// ("Stand-up 10:30"). None (no tile) when no calendar is loaded or the range misses today.
+pub fn glance_today(occ: &[Occ], hidden: &HashSet<String>, range: (NaiveDate, NaiveDate), calendars_loaded: bool, now: NaiveDateTime, h12: bool) -> Option<(usize, String)> {
+    let today = now.date();
+    if !calendars_loaded || today < range.0 || today >= range.1 { return None; }
+    let on: Vec<&Occ> = occ.iter()
+        .filter(|o| !hidden.contains(&o.calendar))
+        .filter(|o| o.start.date() <= today && (o.end.date() > today || o.start.date() == today))
+        .collect();
+    let next = on.iter().find(|o| o.end > now && !o.all_day).or(on.iter().find(|o| o.all_day))
+        .map(|o| if o.all_day { o.title.clone() } else { format!("{} {}", o.title, fmt_time(o.start, h12)) })
+        .unwrap_or_default();
+    Some((on.len(), next))
 }
 
-/// Open tasks for the summary tile: how many, and the first by due date ("Title · 2026-11-20").
-pub fn glance_tasks() -> Option<(usize, String)> {
-    if ST.with(|s| s.borrow().calendars.is_empty()) { return None; }
-    let mut open: Vec<Value> = RAW.with(|r| r.borrow().iter().filter(|e| is_task(e) && e["progress"] != "completed").cloned().collect());
+/// Open tasks for the summary tile: how many, and the first by due date ("Title · Fri 20 Nov").
+/// None (no tile) when no calendar is loaded.
+pub fn glance_tasks(events: &[Value], calendars_loaded: bool) -> Option<(usize, String)> {
+    if !calendars_loaded { return None; }
+    let mut open: Vec<&Value> = events.iter().filter(|e| is_task(e) && e["progress"] != "completed").collect();
     open.sort_by_key(|t| t["due"].as_str().unwrap_or("9999").to_string());
     let next = open.first().map(|t| {
         let title = t["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)");
@@ -1481,44 +1039,39 @@ pub fn glance_tasks() -> Option<(usize, String)> {
     Some((open.len(), next))
 }
 
-/// The next loaded event (from now) with this address among its participants: ("Thu 14:00", title).
-pub fn next_with(email: &str) -> Option<(String, String)> {
+/// The next event of `occ` (from `now`) with this address among its participants (looked up in
+/// `events`): ("Thu 14:00", title).
+pub fn next_with(events: &[Value], occ: &[Occ], email: &str, now: NaiveDateTime, h12: bool) -> Option<(String, String)> {
     if email.is_empty() { return None; }
     let e = email.to_lowercase();
-    let with: HashSet<String> = RAW.with(|r| r.borrow().iter().filter(|ev| {
+    let with: HashSet<String> = events.iter().filter(|ev| {
         ev["participants"].as_object().is_some_and(|ps| ps.values().any(|p| {
             p["email"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&e))
                 || p["sendTo"]["imip"].as_str().is_some_and(|x| x.to_lowercase().trim_start_matches("mailto:") == e)
         }))
-    }).filter_map(|ev| ev["id"].as_str().map(String::from)).collect());
+    }).filter_map(|ev| ev["id"].as_str().map(String::from)).collect();
     if with.is_empty() { return None; }
-    let now = Local::now().naive_local();
-    let h12 = cal_prefs().h12;
-    ST.with(|s| s.borrow().events.iter().filter(|o| o.end > now && with.contains(&o.id)).min_by_key(|o| o.start)
-        .map(|o| (format!("{} {}", o.start.format("%a"), if o.all_day { "all day".to_string() } else { fmt_time(o.start, h12) }), o.title.clone())))
+    occ.iter().filter(|o| o.end > now && with.contains(&o.id)).min_by_key(|o| o.start)
+        .map(|o| (format!("{} {}", o.start.format("%a"), if o.all_day { "all day".to_string() } else { fmt_time(o.start, h12) }), o.title.clone()))
 }
 
-// ---------------- design: summary tiles, meaning tints, the event context panel ----------------
+// ---------------- summary tiles, the event context panel ----------------
 
-thread_local! {
-    /// Events with an invitation the user has not answered (drawn amber with a border).
-    static PENDING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-}
-
-fn pending_ids(mine: &[String]) -> HashSet<String> {
+/// Events with an invitation the user (`mine`: their addresses) has not answered.
+pub fn pending_ids(events: &[Value], mine: &[String]) -> HashSet<String> {
     if mine.is_empty() { return HashSet::new(); }
-    RAW.with(|r| r.borrow().iter()
+    events.iter()
         .filter(|e| participation_in(e, mine).is_some_and(|(_, st)| st == "needs-action"))
-        .filter_map(|e| e["id"].as_str().map(String::from)).collect())
+        .filter_map(|e| e["id"].as_str().map(String::from)).collect()
 }
 
-fn dur_text(mins: i64) -> String {
+pub fn dur_text(mins: i64) -> String {
     match (mins / 60, mins % 60) { (0, m) => format!("{m} m"), (h, 0) => format!("{h} h"), (h, m) => format!("{h} h {m} m") }
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String { if n == 1 { format!("1 {one}") } else { format!("{n} {many}") } }
+pub fn plural(n: usize, one: &str, many: &str) -> String { if n == 1 { format!("1 {one}") } else { format!("{n} {many}") } }
 
-fn when_text(o: &Occ, h12: bool) -> String {
+pub fn when_text(o: &Occ, h12: bool) -> String {
     let day = o.start.format("%a %-d %b").to_string();
     if o.all_day { format!("{day} · all day") } else { format!("{day} · {} – {}", fmt_time(o.start, h12), fmt_time(o.end, h12)) }
 }
@@ -1526,7 +1079,7 @@ fn when_text(o: &Occ, h12: bool) -> String {
 /// The range summary the tiles and the Nordic line show: how many events (not tasks or birthdays —
 /// a due date or a birthday is not an event) are visible in the range, and how many minutes of them
 /// are timed. Pure, so the counting is tested directly.
-fn range_summary(events: &[Occ], hidden: &HashSet<String>, f: NaiveDateTime, t: NaiveDateTime) -> (usize, i64) {
+pub fn range_summary(events: &[Occ], hidden: &HashSet<String>, f: NaiveDateTime, t: NaiveDateTime) -> (usize, i64) {
     let inr: Vec<&Occ> = events.iter()
         .filter(|o| o.kind == 0 && !hidden.contains(&o.calendar) && o.start < t && o.end > f)
         .collect();
@@ -1534,59 +1087,8 @@ fn range_summary(events: &[Occ], hidden: &HashSet<String>, f: NaiveDateTime, t: 
     (inr.len(), mins)
 }
 
-/// The three Bento summary tiles (and the Nordic sidebar line), from the loaded range only:
-/// the next event to come, what this day / week / month holds, and unanswered invitations.
-fn summary(u: &AppWindow) {
-    let now = Local::now().naive_local();
-    let (from, to) = range();
-    let h12 = cal_prefs().h12;
-    let view = ST.with(|s| s.borrow().view);
-    ST.with(|s| {
-        let s = s.borrow();
-        // the drawn range (the worker's expansion) and the year it also built: right straight
-        // after a view / range change, and "next up" is the next event overall, not only here
-        let (f, t) = (from.and_hms_opt(0, 0, 0).unwrap(), to.and_hms_opt(0, 0, 0).unwrap());
-        let ahead = &s.ahead;
-        // next up
-        let next = ahead.iter().filter(|o| !s.hidden.contains(&o.calendar) && !o.all_day && o.start >= now).min_by_key(|o| o.start);
-        u.set_cal_sum_next(match next {
-            Some(o) => {
-                let m = (o.start - now).num_minutes();
-                let when = if m < 60 { format!("in {} min", m.max(1)) } else if o.start.date() == now.date() { format!("in {}", dur_text(m - m % 60)) } else { o.start.format("%a %-d %b").to_string() };
-                CalSum { label: format!("Next up · {when}").into(), value: o.title.as_str().into(),
-                    sub: if o.location.is_empty() { fmt_time(o.start, h12) } else { format!("{} · {}", fmt_time(o.start, h12), o.location) }.into(), id: o.id.as_str().into() }
-            }
-            None => CalSum { label: "Next up".into(), value: "Nothing coming".into(), sub: "No upcoming events".into(), id: "".into() },
-        });
-        // what the range holds (events only: tasks and birthdays are not events)
-        let (count, mins) = range_summary(&s.events, &s.hidden, f, t);
-        let label = match view { 0 => "This day", 1 => "This week", _ => "This month" };
-        u.set_cal_sum_range(CalSum { label: label.into(), value: plural(count, "event", "events").into(),
-            sub: if mins > 0 { format!("{} scheduled", dur_text(mins)) } else { "Nothing timed".to_string() }.into(), id: "".into() });
-        let wk = if view == 1 { format!("Week {} · ", from.iso_week().week()) } else { String::new() };
-        u.set_cal_side_line(format!("{wk}{}{}", plural(count, "event", "events"), if mins > 0 { format!(" · {} scheduled", dur_text(mins)) } else { String::new() }).into());
-        // invitations still to answer (upcoming ones)
-        let pend = PENDING.with(|p| p.borrow().clone());
-        let mut inv: Vec<&Occ> = ahead.iter().filter(|o| !s.hidden.contains(&o.calendar) && o.end > now && pend.contains(&o.base)).collect();
-        inv.sort_by_key(|o| o.start);
-        let mut seen = HashSet::new();
-        inv.retain(|o| seen.insert(o.id.clone()));
-        u.set_cal_sum_inv(match inv.first() {
-            Some(o) => CalSum { label: "Invitations".into(), value: format!("{} to answer", inv.len()).into(),
-                sub: format!("{} · {}", o.title, o.start.format("%a")).into(), id: o.id.as_str().into() },
-            None => CalSum { label: "Invitations".into(), value: "None to answer".into(), sub: "You're all caught up".into(), id: "".into() },
-        });
-    });
-}
-
-/// Show an event in the context panel (empty id: back to the automatic choice).
-pub fn select(u: &AppWindow, id: &str) {
-    ST.with(|s| s.borrow_mut().selected = if id.is_empty() { None } else { Some(id.to_string()) });
-    // only the panel: the grid models stay, so a double click on the same event still opens it
-    detail(u);
-}
-
-fn guest_status(p: &Value) -> (&'static str, i32) {
+/// A guest's answer as shown, with its tone (0 neutral, 1 accepted, 2 no reply yet).
+pub fn guest_status(p: &Value) -> (&'static str, i32) {
     if p["roles"]["owner"] == true { return ("Organizer", 0); }
     match p["participationStatus"].as_str().unwrap_or("needs-action") {
         "accepted" => ("Accepted", 1),
@@ -1597,117 +1099,28 @@ fn guest_status(p: &Value) -> (&'static str, i32) {
     }
 }
 
-/// Fill the context panel: the selected event, or else the next one to come in the loaded range.
-fn detail(u: &AppWindow) {
-    let now = Local::now().naive_local();
-    let h12 = cal_prefs().h12;
-    let mine = crate::my_addrs_cached();
-    let pick: Option<Occ> = ST.with(|s| {
-        let s = s.borrow();
-        match &s.selected {
-            Some(id) => {
-                let all: Vec<&Occ> = s.events.iter().filter(|o| &o.id == id).collect();
-                all.iter().find(|o| o.end > now).or(all.last()).map(|o| (*o).clone()).or_else(|| {
-                    // chosen from a summary tile: may lie outside the loaded range
-                    s.ahead.iter().find(|o| &o.id == id).cloned()
-                })
-            }
-            // nothing chosen: the next event to come, else the last one that has ended
-            None => {
-                let vis = || s.events.iter().filter(|o| !s.hidden.contains(&o.calendar));
-                vis().filter(|o| o.end > now).min_by_key(|o| o.start).or_else(|| vis().max_by_key(|o| o.end)).cloned()
-            }
-        }
-    });
-    let Some(o) = pick else {
-        u.set_cal_has_sel(false);
-        u.set_cal_guests(ModelRc::new(VecModel::from(Vec::<CalGuest>::new())));
-        return;
-    };
-    let raw = RAW.with(|r| r.borrow().iter().find(|e| e["id"] == o.base.as_str()).cloned()).unwrap_or(Value::Null);
-    let (cal_name, color) = ST.with(|s| {
-        let s = s.borrow();
-        let n = s.calendars.iter().find(|c| c["id"] == o.calendar.as_str()).and_then(|c| c["name"].as_str()).unwrap_or("Calendar").to_string();
-        // "Stalwart Calendar (mail@example.com)": the account part is noise in the panel header
-        let n = match n.rfind(" (") { Some(i) if n.ends_with(')') && i > 0 => n[..i].to_string(), _ => n };
-        (n, color_for(&s.calendars, &o.calendar))
-    });
-    let my = participation_in(&raw, &mine);
-    let mut guests: Vec<CalGuest> = vec![];
-    let mut organizer = String::new();
-    if let Some(ps) = raw["participants"].as_object() {
-        let mut list: Vec<&Value> = ps.values().collect();
-        list.sort_by_key(|p| (p["roles"]["owner"] != true, p["name"].as_str().unwrap_or("").to_lowercase()));
-        for p in list {
-            let addr = Some(participant_email(p)).unwrap_or_default();
-            let me = !addr.is_empty() && mine.iter().any(|m| m.eq_ignore_ascii_case(&addr));
-            let name = p["name"].as_str().filter(|n| !n.trim().is_empty()).map(String::from).unwrap_or_else(|| addr.clone());
-            if p["roles"]["owner"] == true && organizer.is_empty() { organizer = if me { "you".into() } else { name.clone() }; }
-            let (status, tone) = guest_status(p);
-            let shown = if me { "You".to_string() } else { name.clone() };
-            let ini: String = shown.split(|c: char| c.is_whitespace() || c == '@' || c == '.').filter(|w| !w.is_empty()).take(2)
-                .filter_map(|w| w.chars().next()).flat_map(|c| c.to_uppercase()).collect();
-            guests.push(CalGuest { name: shown.into(), email: addr.as_str().into(), initials: ini.into(), status: status.into(), tone, me, color: crate::mail::tint(&addr) });
-        }
-    }
-    let repeat = match raw["recurrenceRules"][0]["frequency"].as_str() {
-        Some("daily") => "Repeats every day", Some("weekly") => "Repeats every week", Some("monthly") => "Repeats every month",
-        Some("yearly") => "Repeats every year", Some(_) => "Repeats", None => "Does not repeat",
-    };
-    // other visible events at the same time (an overlap check on what is loaded, not a free/busy lookup)
-    let clash: Vec<String> = ST.with(|s| {
-        let s = s.borrow();
-        s.events.iter().filter(|x| !s.hidden.contains(&x.calendar) && x.id != o.id && !x.all_day && !o.all_day && x.start < o.end && x.end > o.start)
-            .map(|x| x.title.clone()).collect()
-    });
-    let conflict = match clash.len() {
-        0 if o.all_day => String::new(),
-        0 => "No other events at this time.".to_string(),
-        1 => format!("Overlaps with {}.", clash[0]),
-        n => format!("Overlaps with {} and {} more.", clash[0], n - 1),
-    };
-    let desc = raw["description"].as_str().unwrap_or("").trim().lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect::<Vec<_>>().join(" ");
-    u.set_cal_sel(CalDetail {
-        id: o.id.as_str().into(), title: o.title.as_str().into(), when: when_text(&o, h12).into(),
-        date: o.start.format("%A %-d %B").to_string().into(),
-        time: if o.all_day { "All day".to_string() } else { format!("{} – {}", fmt_time(o.start, h12), fmt_time(o.end, h12)) }.into(),
-        location: o.location.as_str().into(), calendar: cal_name.into(), color, repeat: repeat.into(),
-        status: my.map(|(_, st)| st).unwrap_or_default().into(), organizer: organizer.into(), conflict: conflict.into(),
-        description: desc.into(), past: o.end <= now,
-    });
-    sync_seq(&u.get_cal_guests(), guests, |m| u.set_cal_guests(m));
-    u.set_cal_has_sel(true);
-}
+// ---------------- drag and drop ----------------
 
-/// Answer the invitation shown in the context panel.
-pub fn rsvp_selected(u: &AppWindow, c: Arc<Client>, status: &str, mine: &[String]) {
-    let id = u.get_cal_sel().id.to_string();
-    let Some((pid, _)) = my_participation(&id, mine) else { return };
-    rsvp(u, c, &id, &pid, status);
-    render(u);
-}
-
-// ---------------- drag and drop (src/dnd.rs) ----------------
-
-/// An event's length (all-day events without one last a day; raw_event is above).
+/// An event's length (all-day events without one last a day).
 pub fn duration_of(e: &Value) -> Duration { crate::recurrence::event_duration(e) }
 
-/// Apply a moved event to what is shown right away, then expand the range again so the summary
-/// tiles and the next push agree with it (the reload after the server write confirms).
-pub fn patch_local(u: &AppWindow, id: &str, patch: &Value) {
-    // an expansion started before the move must not draw over it
-    LAND.with(|l| l.borrow_mut().invalidate());
-    RAW.with(|r| {
-        if let Some(e) = Arc::make_mut(&mut r.borrow_mut()).iter_mut().find(|e| e["id"] == id) {
-            if let Some(o) = patch.as_object() { for (k, v) in o { e[k] = v.clone(); } }
-        }
-    });
-    let Some(e) = raw_event(id) else { return };
-    let Some(start) = e["start"].as_str().and_then(parse_local) else { return };
-    let end = start + duration_of(&e);
-    ST.with(|s| {
-        for o in s.borrow_mut().events.iter_mut().filter(|o| o.id == id) { o.start = start; o.end = end; }
-    });
-    // the expansion that was dropped is replaced by one from the moved events
-    rebuild(u);
+#[cfg(test)]
+mod glance_tests {
+    use super::*;
+
+    #[test]
+    fn no_tile_without_calendars_or_outside_the_range_and_rsvp_shows_at_once() {
+        let now = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let wk = (NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(), NaiveDate::from_ymd_opt(2026, 11, 23).unwrap());
+        let hidden = HashSet::new();
+        assert_eq!(glance_today(&[], &hidden, wk, false, now, false), None);
+        assert_eq!(glance_today(&[], &hidden, (wk.1, wk.1 + Duration::days(7)), true, now, false), None);
+        assert_eq!(glance_today(&[], &hidden, wk, true, now, false), Some((0, String::new())));
+        assert_eq!(glance_tasks(&[], false), None);
+        assert_eq!(glance_tasks(&[], true), Some((0, String::new())));
+        let mut evs = vec![json!({"id": "e1", "participants": {"p1": {"participationStatus": "needs-action"}}})];
+        assert!(rsvp_local(&mut evs, "e1|2026-11-20", "p1", "accepted"));
+        assert_eq!(evs[0]["participants"]["p1"]["participationStatus"], "accepted");
+        assert!(!rsvp_local(&mut evs, "e2", "p1", "accepted"));
+    }
 }

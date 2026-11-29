@@ -3,6 +3,11 @@
 Smooth and modern, but **never in the way**: nobody waits for an animation. Motion only
 decorates a change that has already happened.
 
+> The rules and timings below are the reference for the new UI. The sections on tokens, building
+> blocks and the frame probe describe the previous implementation, which has been removed from the
+> code (`ui/theme.slint`, `src/listsync.rs`, `tools/motion.py` no longer exist); `src/motion.rs` keeps
+> the reduce-motion preference logic.
+
 ## Rules (mandatory everywhere)
 
 1. **Input is never gated by animation.** Selection, open/close, navigation and data changes

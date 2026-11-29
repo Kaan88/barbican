@@ -103,7 +103,7 @@ pub fn serve(listener: TcpListener, token: String, greet: String, on_link: impl 
                 if writeln!(stream, "{greet}").is_ok() {
                     if let Ok(read) = stream.try_clone() {
                         match read_request(read, &token) {
-                            // the link is kept until it opens (mailto::dispatch waits for a sign-in)
+                            // the receiver owns the link once it acknowledges it
                             Some(url) => { on_link(url); let _ = writeln!(stream, "ok"); }
                             None => { let _ = writeln!(stream, "no"); }
                         }
@@ -118,7 +118,7 @@ pub fn serve(listener: TcpListener, token: String, greet: String, on_link: impl 
 thread_local! { static MINE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) }; }
 
 /// Listen for links from later launches and record where (this instance becomes the target).
-pub fn listen() {
+pub fn listen(on_link: impl Fn(String) + Send + Sync + 'static) {
     let (Some(token), Some(greet)) = (random_hex(), random_hex()) else { return };
     let greet = format!("barbican {greet}");
     let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else { return };
@@ -128,7 +128,7 @@ pub fn listen() {
     let data = serde_json::json!({"port": port, "token": token, "greet": greet, "pid": pid});
     if std::fs::write(file(), data.to_string()).is_err() { return; }
     MINE.with(|m| *m.borrow_mut() = Some(Endpoint { port, token: token.clone(), greet: greet.clone(), pid }));
-    serve(listener, token, greet, crate::mailto::request);
+    serve(listener, token, greet, on_link);
 }
 
 /// Clean exit: remove the file when it still points at this instance (a later instance may

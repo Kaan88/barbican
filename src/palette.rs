@@ -7,9 +7,6 @@
 //! calendar and files; scope chips; recent searches; five rows per kind; Enter opens a hit).
 
 use crate::gsearch::{self, Hit, Parsed, Scope};
-use crate::{AppWindow, PaletteRow, Pd, Shared};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 // stroke icons, 24 x 24 path data in the style of design/mockups (`I`)
@@ -179,436 +176,155 @@ pub fn filter(cmds: &[Cmd], needle: &str) -> Vec<Cmd> {
     cmds.iter().filter(|c| command_matches(needle, &c.label, &c.keywords)).cloned().collect()
 }
 
-// ---------------- UI state ----------------
+// ---------------- palette rows ----------------
 
-#[derive(Default)]
-struct State {
-    mode: String,
-    cmds: Vec<Cmd>,
-    /// rows on screen: what each runs (command id, or "hit:<n>", or "recent:<query>")
-    actions: Vec<String>,
-    hits: HashMap<&'static str, Vec<Hit>>,
-    loading: Vec<&'static str>,
-    errors: Vec<String>,
-    parsed: Parsed,
-    generation: u64,
-    shown: Vec<Hit>,
+/// One row of the palette list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaletteRow {
+    pub header: String,
+    pub icon: String,
+    pub label: String,
+    pub hint: String,
+    pub sub: String,
+    pub action: String,
 }
-
-thread_local! {
-    static ST: RefCell<State> = RefCell::new(State::default());
-    static DEBOUNCE: crate::ui_types::Timer = crate::ui_types::Timer::default();
-    static STATE: RefCell<Option<Shared>> = const { RefCell::new(None) };
-}
-
-fn kind_key(s: Scope) -> &'static str { s.name() }
 
 fn row(header: &str, icon: &str, label: &str, hint: &str, sub: &str, action: &str) -> PaletteRow {
     PaletteRow { header: header.into(), icon: icon.into(), label: label.into(), hint: hint.into(), sub: sub.into(), action: action.into() }
 }
 
-fn context(u: &AppWindow, st: &Shared) -> Ctx {
-    let c = st.lock().unwrap().clone();
-    let has = |cap: &str| c.as_ref().is_some_and(|c| c.has(cap));
-    let cur = u.get_current_mail().to_string();
-    let m = crate::mail::email(&cur);
-    let in_junk = m.as_ref().and_then(|m| m["mailboxIds"].as_object().map(|o| o.keys().any(|k| crate::mail::mailbox_role(k) == "junk"))).unwrap_or(false);
-    let adv = u.get_show_advanced_settings();
-    let tabs = u.get_settings_tabs();
-    let mut settings_tabs: Vec<(String, String)> = (0..tabs.row_count()).filter_map(|i| tabs.row_data(i)).map(|t| (t.id.to_string(), t.label.to_string())).collect();
-    if settings_tabs.is_empty() {
-        let t = crate::settings::Settings::load().tabs(adv);
-        settings_tabs = (0..t.row_count()).filter_map(|i| t.row_data(i)).map(|t| (t.id.to_string(), t.label.to_string())).collect();
+/// What the palette lists: the rows, what each runs (command id, "hit:<n>", "recent:<query>",
+/// or "" for a header-only row), the hits behind "hit:<n>", the empty-list text and the status.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    pub rows: Vec<PaletteRow>,
+    pub actions: Vec<String>,
+    pub shown: Vec<Hit>,
+    pub empty: String,
+    pub status: String,
+}
+
+/// The search in progress: hits by kind as they land, the kinds still loading, the errors.
+#[derive(Clone, Debug, Default)]
+pub struct SearchState {
+    pub hits: HashMap<&'static str, Vec<Hit>>,
+    pub loading: Vec<&'static str>,
+    pub errors: Vec<String>,
+    pub parsed: Parsed,
+}
+
+fn kind_key(s: Scope) -> &'static str { s.name() }
+
+/// Commands mode: the matching commands, a header on the first of each group.
+pub fn command_listing(cmds: &[Cmd], q: &str) -> Listing {
+    let mut l = Listing::default();
+    let mut last = String::new();
+    for c in filter(cmds, q) {
+        let header = if c.group != last { last = c.group.clone(); c.group.clone() } else { String::new() };
+        l.rows.push(row(&header, c.icon, &c.label, &c.shortcut, "", &c.id));
+        l.actions.push(c.id.clone());
     }
-    Ctx {
-        app: u.get_app(),
-        settings_open: u.get_show_settings(),
-        settings_tab: u.get_settings_tab().to_string(),
-        settings_tabs,
-        has_mail: !cur.is_empty(),
-        mail_unread: m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true)),
-        mail_flagged: u.get_r_flagged(),
-        in_junk,
-        cal_view: u.get_cal_view(),
-        in_trash: u.get_fl_in_trash(),
-        calendars: has("urn:ietf:params:jmap:calendars"),
-        contacts: has("urn:ietf:params:jmap:contacts"),
-        files: has("urn:ietf:params:jmap:filenode"),
-        admin: u.get_admin_enabled(),
-        dark: u.global::<crate::Theme>().get_dark(),
-        single_keys: crate::a11y::A11y::load().single_keys,
-        accounts: crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect(),
-        account: u.get_account().to_string(),
-    }
+    if l.rows.is_empty() { l.empty = "No matching commands".into(); }
+    l
 }
 
-/// Open the palette: "commands" (Ctrl+K) or "search" (Search everything).
-pub fn open(u: &AppWindow, mode: &str) {
-    let Some(st) = STATE.with(|s| s.borrow().clone()) else { return };
-    let pd = u.global::<Pd>();
-    let cmds = commands(&context(u, &st));
-    ST.with(|s| { let mut s = s.borrow_mut(); s.mode = mode.into(); s.cmds = cmds; s.generation += 1; s.hits.clear(); s.loading.clear(); s.errors.clear(); s.parsed = Parsed::default(); });
-    pd.set_palette_mode(mode.into());
-    pd.set_palette_query("".into());
-    pd.set_palette_scope("all".into());
-    pd.set_palette_status("".into());
-    pd.set_palette_active(if mode == "commands" { 0 } else { -1 });
-    rebuild(u);
-    pd.set_palette_open(true);
-    pd.set_palette_focus(pd.get_palette_focus() + 1);
-}
-
-pub fn close(u: &AppWindow) {
-    let pd = u.global::<Pd>();
-    if !pd.get_palette_open() { return; }
-    pd.set_palette_open(false);
-    ST.with(|s| s.borrow_mut().generation += 1);
-    u.invoke_focus_keys();
-}
-
-fn rebuild(u: &AppWindow) {
-    let pd = u.global::<Pd>();
-    let q = pd.get_palette_query().to_string();
-    let mut rows: Vec<PaletteRow> = vec![];
-    let mut actions: Vec<String> = vec![];
-    ST.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.mode == "commands" {
-            let mut last = String::new();
-            for c in filter(&s.cmds, &q) {
-                let header = if c.group != last { last = c.group.clone(); c.group.clone() } else { String::new() };
-                rows.push(row(&header, c.icon, &c.label, &c.shortcut, "", &c.id));
-                actions.push(c.id.clone());
-            }
-            pd.set_palette_empty(if rows.is_empty() { "No matching commands".into() } else { "".into() });
-        } else {
-            let trimmed = q.trim();
-            let mut shown = vec![];
-            if trimmed.is_empty() {
-                let recent = crate::search_history::load();
-                for (i, r) in recent.iter().enumerate() {
-                    rows.push(row(if i == 0 { "Recent searches" } else { "" }, I_CLOCK, r, "", "", &format!("recent:{r}")));
-                    actions.push(format!("recent:{r}"));
-                }
-                pd.set_palette_empty(if recent.is_empty() { "Search mail, contacts, events and files. Try from:, subject:, has:attachment, after:2026-01-01.".into() } else { "".into() });
-            } else {
-                let scope = s.parsed.scope;
-                for kind in [Scope::Mail, Scope::Contacts, Scope::Calendar, Scope::Files] {
-                    if scope != Scope::All && scope != kind { continue; }
-                    let key = kind_key(kind);
-                    let hits = s.hits.get(key).cloned().unwrap_or_default();
-                    let loading = s.loading.contains(&key);
-                    if hits.is_empty() && !loading { continue; }
-                    let label = match kind { Scope::Mail => "Mail", Scope::Contacts => "Contacts", Scope::Calendar => "Calendar", _ => "Files" };
-                    let head = format!("{label}  {}{}", hits.len(), if loading { "  …" } else { "" });
-                    let icon = match kind { Scope::Mail => I_MAIL, Scope::Contacts => I_PEOPLE, Scope::Calendar => I_CAL, _ => I_FILE };
-                    if hits.is_empty() {
-                        rows.push(row(&head, "", "", "", "", ""));
-                        actions.push(String::new());
-                        continue;
-                    }
-                    for (i, h) in hits.iter().take(gsearch::ROWS_PER_KIND).enumerate() {
-                        let date = h.date.get(..10).unwrap_or("");
-                        let icon = if kind == Scope::Files && h.place == h.id { I_FOLDER } else { icon };
-                        rows.push(row(if i == 0 { &head } else { "" }, icon, &h.title, if kind == Scope::Mail || kind == Scope::Files { date } else { "" }, &h.subtitle, &format!("hit:{}", shown.len())));
-                        actions.push(format!("hit:{}", shown.len()));
-                        shown.push(h.clone());
-                    }
-                }
-                let busy = !s.loading.is_empty();
-                pd.set_palette_empty(if rows.is_empty() && !busy { format!("No results for “{trimmed}”").into() } else { "".into() });
-                pd.set_palette_status(if busy { "Searching…".into() } else if !s.errors.is_empty() { s.errors.join(" · ").into() } else { "".into() });
-            }
-            s.shown = shown;
+/// Search mode: recent searches for an empty query, else up to ROWS_PER_KIND hits per kind in
+/// the query's scope, each kind headed by its count ("…" while it loads).
+pub fn search_listing(s: &SearchState, q: &str, recent: &[String]) -> Listing {
+    let mut l = Listing::default();
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        for (i, r) in recent.iter().enumerate() {
+            l.rows.push(row(if i == 0 { "Recent searches" } else { "" }, I_CLOCK, r, "", "", &format!("recent:{r}")));
+            l.actions.push(format!("recent:{r}"));
         }
-        s.actions = actions;
-    });
-    let n = rows.len() as i32;
-    if pd.get_palette_active() >= n { pd.set_palette_active(n - 1); }
-    pd.set_palette_rows(ModelRc::new(VecModel::from(rows)));
-}
-
-/// The text changed: filter the commands, or search (debounced, like the server pass).
-pub fn edited(u: &AppWindow, text: &str) {
-    let pd = u.global::<Pd>();
-    pd.set_palette_query(text.into());
-    let mode = ST.with(|s| s.borrow().mode.clone());
-    if mode == "commands" {
-        pd.set_palette_active(0);
-        rebuild(u);
-        return;
+        if recent.is_empty() { l.empty = "Search mail, contacts, events and files. Try from:, subject:, has:attachment, after:2026-01-01.".into(); }
+        return l;
     }
-    pd.set_palette_active(-1);
-    let scope = gsearch::parse(text).scope;
-    pd.set_palette_scope(scope.name().into());
-    let w = u.as_weak();
-    let text = text.to_string();
-    DEBOUNCE.with(|t| t.start(crate::ui_types::TimerMode::SingleShot, std::time::Duration::from_millis(250), move || {
-        if let Some(u) = w.upgrade() { search(&u, &text); }
-    }));
-    if text_is_empty(&pd.get_palette_query()) { ST.with(|s| { let mut s = s.borrow_mut(); s.hits.clear(); s.loading.clear(); s.errors.clear(); }); rebuild(u); }
+    let scope = s.parsed.scope;
+    for kind in [Scope::Mail, Scope::Contacts, Scope::Calendar, Scope::Files] {
+        if scope != Scope::All && scope != kind { continue; }
+        let key = kind_key(kind);
+        let hits = s.hits.get(key).cloned().unwrap_or_default();
+        let loading = s.loading.contains(&key);
+        if hits.is_empty() && !loading { continue; }
+        let label = match kind { Scope::Mail => "Mail", Scope::Contacts => "Contacts", Scope::Calendar => "Calendar", _ => "Files" };
+        let head = format!("{label}  {}{}", hits.len(), if loading { "  …" } else { "" });
+        let icon = match kind { Scope::Mail => I_MAIL, Scope::Contacts => I_PEOPLE, Scope::Calendar => I_CAL, _ => I_FILE };
+        if hits.is_empty() {
+            l.rows.push(row(&head, "", "", "", "", ""));
+            l.actions.push(String::new());
+            continue;
+        }
+        for (i, h) in hits.iter().take(gsearch::ROWS_PER_KIND).enumerate() {
+            let date = h.date.get(..10).unwrap_or("");
+            let icon = if kind == Scope::Files && h.place == h.id { I_FOLDER } else { icon };
+            let n = l.shown.len();
+            l.rows.push(row(if i == 0 { &head } else { "" }, icon, &h.title, if kind == Scope::Mail || kind == Scope::Files { date } else { "" }, &h.subtitle, &format!("hit:{n}")));
+            l.actions.push(format!("hit:{n}"));
+            l.shown.push(h.clone());
+        }
+    }
+    let busy = !s.loading.is_empty();
+    if l.rows.is_empty() && !busy { l.empty = format!("No results for “{trimmed}”"); }
+    l.status = if busy { "Searching…".into() } else { s.errors.join(" · ") };
+    l
 }
 
-fn text_is_empty(s: &str) -> bool { s.trim().is_empty() }
-
-/// Fan the query out to each kind on its own thread; each publishes when it lands.
-fn search(u: &AppWindow, text: &str) {
-    let Some(st) = STATE.with(|s| s.borrow().clone()) else { return };
-    let Some(c) = st.lock().unwrap().clone() else { return };
-    let p = gsearch::parse(text);
-    let kinds: Vec<Scope> = [Scope::Mail, Scope::Contacts, Scope::Calendar, Scope::Files].into_iter()
+/// The kinds a query searches: those in its scope that the account has (`has` a capability)
+/// and that the query asks something of.
+pub fn search_kinds(p: &Parsed, has: impl Fn(&str) -> bool) -> Vec<Scope> {
+    [Scope::Mail, Scope::Contacts, Scope::Calendar, Scope::Files].into_iter()
         .filter(|k| p.scope == Scope::All || p.scope == *k)
         .filter(|k| match k {
-            Scope::Contacts => c.has("urn:ietf:params:jmap:contacts"),
-            Scope::Calendar => c.has("urn:ietf:params:jmap:calendars"),
-            Scope::Files => c.has("urn:ietf:params:jmap:filenode"),
+            Scope::Contacts => has("urn:ietf:params:jmap:contacts"),
+            Scope::Calendar => has("urn:ietf:params:jmap:calendars"),
+            Scope::Files => has("urn:ietf:params:jmap:filenode"),
             _ => true,
         })
-        .filter(|k| if *k == Scope::Files { !p.terms.is_empty() } else { gsearch::has_remote_query(&p, *k) })
-        .collect();
-    let gen = ST.with(|s| {
-        let mut s = s.borrow_mut();
-        s.generation += 1;
-        s.parsed = p.clone();
-        s.hits.clear();
-        s.errors.clear();
-        s.loading = kinds.iter().map(|k| kind_key(*k)).collect();
-        s.generation
-    });
-    rebuild(u);
-    // folder names for mail hits, read on this thread
-    let names: HashMap<String, String> = {
-        let f = u.get_folders();
-        (0..f.row_count()).filter_map(|i| f.row_data(i)).map(|f| (f.id.to_string(), f.name.to_string())).collect()
+        .filter(|k| if *k == Scope::Files { !p.terms.is_empty() } else { gsearch::has_remote_query(p, *k) })
+        .collect()
+}
+
+/// One kind's ranked hits. `roles` maps a role to its mailbox id, `prefer` lists the folders
+/// whose copy of a message wins, `names` maps a mailbox id to its name. Blocking.
+pub fn search_kind(c: &crate::jmap::Client, kind: Scope, p: &Parsed, roles: &HashMap<String, String>, prefer: &[String],
+    names: &HashMap<String, String>) -> Result<Vec<Hit>, String> {
+    let res = match kind {
+        Scope::Mail => gsearch::search_mail(c, p, roles, prefer, |id| names.get(id).cloned().unwrap_or_default()),
+        Scope::Contacts => gsearch::search_contacts(c, p),
+        Scope::Calendar => gsearch::search_events(c, p),
+        _ => gsearch::file_nodes(c).map(|n| gsearch::filter_files(&n, p)),
     };
-    let roles: HashMap<String, String> = ["inbox", "trash", "junk", "sent", "drafts", "archive"].iter()
-        .filter_map(|r| crate::mail::role_id(r).map(|id| (r.to_string(), id))).collect();
-    let prefer: Vec<String> = vec![u.get_current_folder().to_string(), roles.get("inbox").cloned().unwrap_or_default()];
-    for kind in kinds {
-        let (c, p, w, names, roles, prefer) = (c.clone(), p.clone(), u.as_weak(), names.clone(), roles.clone(), prefer.clone());
-        std::thread::spawn(move || {
-            let res = match kind {
-                Scope::Mail => gsearch::search_mail(&c, &p, &roles, &prefer, |id| names.get(id).cloned().unwrap_or_default()),
-                Scope::Contacts => gsearch::search_contacts(&c, &p),
-                Scope::Calendar => gsearch::search_events(&c, &p),
-                _ => gsearch::file_nodes(&c).map(|n| gsearch::filter_files(&n, &p)),
-            };
-            let _ = w.upgrade_in_event_loop(move |u| {
-                ST.with(|s| {
-                    let mut s = s.borrow_mut();
-                    if s.generation != gen { return; }
-                    let key = kind_key(kind);
-                    s.loading.retain(|k| *k != key);
-                    match res {
-                        Ok(h) => { let ranked = gsearch::rank(h, &s.parsed); s.hits.insert(key, ranked); }
-                        Err(e) => s.errors.push(format!("{key}: {e}")),
-                    }
-                });
-                rebuild(&u);
-            });
-        });
+    res.map(|h| gsearch::rank(h, p))
+}
+
+/// Records one kind's result in the search state (an error as "<kind>: <error>").
+pub fn landed(s: &mut SearchState, kind: Scope, res: Result<Vec<Hit>, String>) {
+    let key = kind_key(kind);
+    s.loading.retain(|k| *k != key);
+    match res {
+        Ok(h) => { s.hits.insert(key, h); }
+        Err(e) => s.errors.push(format!("{key}: {e}")),
     }
 }
 
-/// A scope chip: rewrite the query's `in:` operator and search again.
-pub fn set_scope(u: &AppWindow, scope: &str) {
-    let pd = u.global::<Pd>();
-    let q = gsearch::with_scope(&pd.get_palette_query(), Scope::from_name(scope));
-    pd.set_palette_scope(scope.into());
-    pd.set_palette_query(q.clone().into());
-    pd.set_palette_text_req(pd.get_palette_text_req() + 1);
-    if q.trim().is_empty() { rebuild(u); } else { search(u, &q); }
-}
-
-pub fn move_active(u: &AppWindow, d: i32) {
-    let pd = u.global::<Pd>();
-    let actions = ST.with(|s| s.borrow().actions.clone());
+/// The highlighted row after an arrow key: wraps around and skips header-only rows.
+pub fn next_active(actions: &[String], active: i32, d: i32) -> i32 {
     let n = actions.len() as i32;
-    if n == 0 { return; }
-    let mut i = pd.get_palette_active();
+    if n == 0 { return active; }
+    let mut i = active;
     for _ in 0..n {
         i = if i < 0 { if d > 0 { 0 } else { n - 1 } } else { (i + d).rem_euclid(n) };
         if !actions[i as usize].is_empty() { break; }
     }
-    pd.set_palette_active(i);
+    i
 }
 
-/// Enter: run the highlighted row; with none highlighted in search, open the best hit.
-pub fn enter(u: &AppWindow) {
-    let pd = u.global::<Pd>();
-    let i = pd.get_palette_active();
-    let actions = ST.with(|s| s.borrow().actions.clone());
-    let pick = if i >= 0 { actions.get(i as usize).cloned() } else { actions.iter().find(|a| a.starts_with("hit:")).cloned() };
-    match pick {
-        Some(a) if !a.is_empty() => run(u, &a),
-        _ => {
-            let q = pd.get_palette_query().to_string();
-            if ST.with(|s| s.borrow().mode == "search") { crate::search_history::add(&q); }
-            close(u);
-        }
-    }
-}
-
-pub fn run_row(u: &AppWindow, i: i32) {
-    let a = ST.with(|s| s.borrow().actions.get(i.max(0) as usize).cloned());
-    if let Some(a) = a.filter(|a| !a.is_empty()) { run(u, &a); }
-}
-
-fn run(u: &AppWindow, action: &str) {
-    let Some(st) = STATE.with(|s| s.borrow().clone()) else { return };
-    let pd = u.global::<Pd>();
-    if let Some(q) = action.strip_prefix("recent:") {
-        // a recent search fills the box and runs
-        pd.set_palette_query(q.into());
-        pd.set_palette_text_req(pd.get_palette_text_req() + 1);
-        search(u, q);
-        return;
-    }
-    if let Some(n) = action.strip_prefix("hit:") {
-        let hit = ST.with(|s| s.borrow().shown.get(n.parse::<usize>().unwrap_or(usize::MAX)).cloned());
-        let q = pd.get_palette_query().to_string();
-        crate::search_history::add(&q);
-        close(u);
-        if let Some(h) = hit { open_hit(u, &st, &h); }
-        return;
-    }
-    close(u);
-    run_command(u, &st, action);
-}
-
-fn go_app(u: &AppWindow, a: i32) {
-    u.set_show_settings(false);
-    u.set_app(a);
-    u.invoke_app_changed(a);
-}
-
-pub fn run_command(u: &AppWindow, st: &Shared, id: &str) {
-    let c = st.lock().unwrap().clone();
-    if let Some(tab) = id.strip_prefix("settings:") { u.invoke_settings_open_tab(tab.into()); return; }
-    if let Some(user) = id.strip_prefix("account:") { u.invoke_switch_account(user.into()); return; }
-    if let Some(a) = id.strip_prefix("mail:") { u.invoke_act(a.into()); return; }
-    match id {
-        "go:mail" => go_app(u, 0),
-        "go:calendar" => go_app(u, 1),
-        "go:contacts" => go_app(u, 2),
-        "go:files" => go_app(u, 3),
-        "go:admin" => go_app(u, 4),
-        "go:settings" => u.invoke_open_settings(),
-        "compose" => u.invoke_compose_new(),
-        "search" => { if u.get_app() != 0 || u.get_show_settings() { go_app(u, 0); } u.invoke_focus_search(); }
-        "search-everything" => open(u, "search"),
-        "theme" => {
-            let dark = u.global::<crate::Theme>().get_dark();
-            // the same setting Settings > Appearance writes (options: light, dark, system)
-            u.invoke_settings_set_select("theme".into(), if dark { 0 } else { 1 });
-        }
-        "shortcuts" => {
-            let tab = if u.get_show_settings() { 0 } else { match u.get_app() { 1 => 1, 2 => 2, 3 => 3, _ => 0 } };
-            crate::shortcuts::show_help(u, tab);
-        }
-        "a11y" => { u.set_settings_tab("accessibility".into()); u.invoke_open_settings(); }
-        "sign-out" => u.invoke_sign_out(),
-        "cal:new" => u.invoke_cal_edit("".into(), "".into(), -1),
-        "cal:search" => pd_focus(u),
-        "cal:today" => u.invoke_cal_nav("today".into()),
-        "cal:view0" => u.invoke_cal_set_view(0),
-        "cal:view1" => u.invoke_cal_set_view(1),
-        "cal:view2" => u.invoke_cal_set_view(2),
-        "cal:refresh" => if let Some(c) = c { crate::calendar::load(u.as_weak(), c); },
-        "ct:new" => u.invoke_ct_new(),
-        "ct:group" => u.invoke_ct_new_group(),
-        "fl:upload" => u.invoke_fl_upload(),
-        "fl:upload-folder" => u.invoke_fl_upload_folder(),
-        "fl:new-folder" => { crate::ctxmenu::request(u, "files-bg", ""); crate::ctxmenu::pick(u, st, "new-folder"); }
-        "fl:trash" => if let Some(c) = c { crate::files::open(u, c, crate::files::TRASH_LOC); },
-        "fl:empty-trash" => { crate::ctxmenu::request(u, "files-bg", ""); crate::ctxmenu::pick(u, st, "ask:empty-trash"); }
-        "fl:refresh" => if let Some(c) = c { crate::files::reload(u, c); },
-        _ => {}
-    }
-}
-
-fn pd_focus(u: &AppWindow) {
-    let pd = u.global::<Pd>();
-    pd.set_focus_req(pd.get_focus_req() + 1);
-}
-
-thread_local! { static PENDING: crate::ui_types::Timer = crate::ui_types::Timer::default(); }
-
-/// Run `f` once `ready()` holds (an app loading its data), checking every 150 ms for 8 s.
-fn when_ready(u: &AppWindow, ready: impl Fn() -> bool + 'static, f: impl Fn(&AppWindow) + 'static) {
-    let w = u.as_weak();
-    let started = std::time::Instant::now();
-    if ready() { f(u); return; }
-    PENDING.with(|t| t.start(crate::ui_types::TimerMode::Repeated, std::time::Duration::from_millis(150), move || {
-        let Some(u) = w.upgrade() else { return };
-        if ready() { PENDING.with(|t| t.stop()); f(&u); }
-        else if started.elapsed() > std::time::Duration::from_secs(8) { PENDING.with(|t| t.stop()); }
-    }));
-}
-
-/// Open a hit where it lives (lib/global-search/open-hit.ts).
-fn open_hit(u: &AppWindow, st: &Shared, h: &Hit) {
-    let Some(c) = st.lock().unwrap().clone() else { return };
-    match h.kind {
-        Scope::Mail => {
-            if u.get_app() != 0 || u.get_show_settings() { go_app(u, 0); }
-            // show its folder, then the message
-            if !h.place.is_empty() && u.get_current_folder().as_str() != h.place {
-                u.set_current_tag("".into());
-                u.set_current_folder(h.place.clone().into());
-                u.invoke_select_folder(h.place.clone().into());
-            }
-            // open it once the folder's list has it (or right away when already listed)
-            let id = h.id.clone();
-            let id2 = id.clone();
-            let w = u.as_weak();
-            let listed = move || w.upgrade().is_some_and(|u| { let m = u.get_mails(); (0..m.row_count()).any(|i| m.row_data(i).is_some_and(|r| r.id == id.as_str())) });
-            let opened = std::rc::Rc::new(std::cell::Cell::new(false));
-            let o2 = opened.clone();
-            when_ready(u, listed, move |u| { o2.set(true); u.set_current_mail(id2.clone().into()); u.invoke_open_mail(id2.clone().into()); });
-            // not in the list at all (e.g. beyond the first page): open it anyway
-            if !opened.get() { let (w, id) = (u.as_weak(), h.id.clone()); crate::ui_types::Timer::single_shot(std::time::Duration::from_secs(9), move || {
-                if let (false, Some(u)) = (opened.get(), w.upgrade()) { u.set_current_mail(id.clone().into()); u.invoke_open_mail(id.into()); }
-            }); }
-        }
-        Scope::Contacts => {
-            if u.get_app() != 2 { go_app(u, 2); }
-            let id = h.id.clone();
-            let id2 = id.clone();
-            when_ready(u, move || crate::contacts::has_card(&id), move |u| { u.set_ct_editing(false); u.invoke_ct_select(id2.clone().into()); });
-        }
-        Scope::Calendar => {
-            if u.get_app() != 1 { go_app(u, 1); }
-            if !h.place.is_empty() { crate::calendar::nav(u, c, &h.place); }
-            let id = h.id.clone();
-            let id2 = id.clone();
-            when_ready(u, move || !crate::calendar::event_title(&id).is_empty(), move |u| u.invoke_cal_edit(id2.clone().into(), "".into(), -1));
-        }
-        _ => {
-            if u.get_app() != 3 { u.set_show_settings(false); u.set_app(3); }
-            crate::files::open(u, c, &h.place);
-            if h.place != h.id { u.global::<Pd>().set_file_sel(h.id.clone().into()); }
-        }
-    }
-}
-
-pub fn wire(u: &AppWindow, st: Shared) {
-    STATE.with(|s| *s.borrow_mut() = Some(st));
-    let pd = u.global::<Pd>();
-    let w = u.as_weak();
-    pd.on_palette_edited(move |t| { if let Some(u) = w.upgrade() { edited(&u, &t); } });
-    let w = u.as_weak();
-    pd.on_palette_move(move |d| { if let Some(u) = w.upgrade() { move_active(&u, d); } });
-    let w = u.as_weak();
-    pd.on_palette_enter(move || { if let Some(u) = w.upgrade() { enter(&u); } });
-    let w = u.as_weak();
-    pd.on_palette_run(move |i| { if let Some(u) = w.upgrade() { run_row(&u, i); } });
-    let w = u.as_weak();
-    pd.on_palette_close(move || { if let Some(u) = w.upgrade() { close(&u); } });
-    let w = u.as_weak();
-    pd.on_palette_set_scope(move |s| { if let Some(u) = w.upgrade() { set_scope(&u, &s); } });
-    let w = u.as_weak();
-    pd.on_open_search_everything(move || { if let Some(u) = w.upgrade() { open(&u, "search"); } });
+/// Enter: the highlighted row's action; with none highlighted, the best hit.
+pub fn enter_action(actions: &[String], active: i32) -> Option<String> {
+    let pick = if active >= 0 { actions.get(active as usize).cloned() } else { actions.iter().find(|a| a.starts_with("hit:")).cloned() };
+    pick.filter(|a| !a.is_empty())
 }
 
 #[cfg(test)]

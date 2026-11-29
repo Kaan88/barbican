@@ -7,10 +7,8 @@
 //! dropped, and a write checks it goes to the account the page showed, so nothing typed for one
 //! account is saved in another.
 use crate::jmap::Client;
-use crate::SRow;
+use crate::ui_types::SettingRow;
 use serde_json::{json, Value};
-use slint::{ModelRc, VecModel};
-use crate::ui_types::SharedString;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -198,7 +196,7 @@ fn ordered_identities(k: &Cache) -> Vec<Value> {
     crate::identities::ordered(&k.identities, &k.owner_user, pref.as_deref())
 }
 
-fn identity_form_rows(k: &Cache, out: &mut Vec<SRow>) {
+fn identity_form_rows(k: &Cache, out: &mut Vec<SettingRow>) {
     let Some(x) = k.id_form.as_ref() else { return };
     let editing = !x.id.is_empty();
     if k.id_busy {
@@ -240,7 +238,7 @@ fn identity_form_rows(k: &Cache, out: &mut Vec<SRow>) {
 }
 
 /// The masked addresses section of the Password & sign-in page, once the server has them.
-fn masked_rows(k: &Cache) -> Vec<SRow> {
+fn masked_rows(k: &Cache) -> Vec<SettingRow> {
     use crate::masked::PAGE_SIZE;
     let mut out = vec![row("section", "", "Masked addresses", "Receive mail without sharing your main address. Disabling an address rejects new mail to it. These addresses cannot be used to send mail.", "", false)];
     match k.masked_state {
@@ -374,9 +372,9 @@ const NR_FIELDS: [&str; 7] = ["from", "to", "cc", "subject", "body", "attachment
 const NR_CMPS: [&str; 6] = ["contains", "not_contains", "is", "starts_with", "ends_with", "domain_is"];
 const NR_ACTS: [&str; 7] = ["move", "copy", "mark_read", "star", "add_label", "forward", "discard"];
 
-fn sel(key: &str, label: &str, opts: &[&str], idx: i32) -> SRow {
+fn sel(key: &str, label: &str, opts: &[&str], idx: i32) -> SettingRow {
     let mut r = row("select", key, label, "", "", false);
-    r.options = ModelRc::new(VecModel::from(opts.iter().map(|o| SharedString::from(*o)).collect::<Vec<_>>()));
+    r.options = opts.iter().map(|o| String::from(*o)).collect::<Vec<_>>();
     r.index = idx;
     r
 }
@@ -437,14 +435,14 @@ fn keep_vacation(g: &mut Cache, old: Cache) {
     (g.vac_sync_dirty, g.fwd_typed, g.vac_off_failed) = (old.vac_sync_dirty, old.fwd_typed, old.vac_off_failed);
 }
 
-fn s(v: &str) -> SharedString { SharedString::from(v) }
-fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SRow {
-    SRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: ModelRc::new(VecModel::from(Vec::<SharedString>::new())), index: 0, on, text: s(text) }
+fn s(v: &str) -> String { String::from(v) }
+fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SettingRow {
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on, text: s(text) }
 }
 
 /// The Account page's storage lines (Bulwark account-settings.tsx "Storage usage"): a "meter" row
 /// with the used / limit text, a percentage and a bar (`index` is the percent, -1: no bar).
-fn quota_rows(list: &[Value]) -> Vec<SRow> {
+fn quota_rows(list: &[Value]) -> Vec<SettingRow> {
     crate::quota::entries(list).into_iter().map(|e| {
         let mut r = row("meter", "", &e.label, &e.detail, &e.text, false);
         r.index = e.percent.map_or(-1, |p| p as i32);
@@ -687,7 +685,7 @@ pub fn security_answered_empty(cache: &Shared) -> bool {
 
 /// Rows for server-backed pages; `None` for pages this module doesn't own. `prefs` are the
 /// settings the caller holds: nothing here takes their lock again.
-pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SRow>> {
+pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
     if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
@@ -713,7 +711,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else {
                 if k.rules.is_empty() { out.push(row("value", "", "No rules yet", "", "", false)); }
-                // one row per rule (ui/pim-filters.slint FilterRuleRow): on/off, edit, reorder,
+                // one row per rule: on/off, edit, reorder,
                 // run on existing mail, delete; rules run top to bottom
                 for r in &k.rules {
                     let id = r["id"].as_str().unwrap_or("");
@@ -1335,7 +1333,7 @@ fn first_load(account: &str) -> bool {
     SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(account.to_string())
 }
 
-fn vacation_rows(k: &Cache, mut out: Vec<SRow>, block_on: bool) -> Vec<SRow> {
+fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>, block_on: bool) -> Vec<SettingRow> {
     use crate::vacation as vac;
     out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away. Shared with Bulwark.", "", false));
     // another account's reply is never shown (an edit would write it to this one)
@@ -1827,7 +1825,7 @@ mod tests {
         assert!(r.iter().any(|x| x.label.as_str() == "Ann" && x.desc.as_str().starts_with("ann@example.test")));
     }
 
-    fn keys(r: &[SRow]) -> Vec<String> { r.iter().filter(|x| x.kind.as_str() == "button").map(|x| format!("{}={}", x.key, x.text)).collect() }
+    fn keys(r: &[SettingRow]) -> Vec<String> { r.iter().filter(|x| x.kind.as_str() == "button").map(|x| format!("{}={}", x.key, x.text)).collect() }
 
     fn identities_page() -> Shared {
         let c = Shared::default();

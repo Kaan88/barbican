@@ -329,120 +329,77 @@ pub fn export_tree(plan: &[(PlanFolder, Vec<MsgRef>)], root: &std::path::Path, m
     Ok(all)
 }
 
-/// "Export all mail…": ask for a folder, make a new "Mail export <date>" folder in it, and write
-/// every folder of the account there (see `export_tree`), in the background with a running count.
-pub fn start_all(u: &crate::AppWindow, c: std::sync::Arc<Client>, mbox: bool) {
-    use slint::ComponentHandle;
-    if RUNNING.load(Ordering::Relaxed) { crate::mail::show_toast(u, "An export is already running.", false); return; }
-    let Some(target) = rfd::FileDialog::new().set_title("Choose where to put the exported mail").pick_folder() else { return };
-    RUNNING.store(true, Ordering::Relaxed);
+pub fn export_account(c: &Client, target: &std::path::Path, mbox: bool, progress: &mut dyn FnMut(usize, usize)) -> Result<String, String> {
+    if RUNNING.swap(true, Ordering::AcqRel) { return Err("An export is already running.".into()); }
+    let _running = RunningGuard;
     CANCEL.store(false, Ordering::Relaxed);
-    crate::mail::show_toast(u, "Reading the folders…", false);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let _running = RunningGuard;
-        let mut shown = String::new();
-        let mut skipped = 0usize;
-        let res = (|| -> Result<Outcome, String> {
-            let boxes = c.mailboxes()?;
-            let plan = folder_plan(&boxes);
-            skipped = boxes.len().saturating_sub(plan.len());
-            let mut listed = Vec::with_capacity(plan.len());
-            for f in plan {
-                if CANCEL.load(Ordering::Relaxed) { return Ok(Outcome { cancelled: true, ..Default::default() }); }
-                let refs = list_refs(&c, &f.id)?;
-                listed.push((f, refs));
-            }
-            if listed.iter().all(|(_, r)| r.is_empty()) { return Err("The account has no messages.".into()); }
-            let root = make_dir(&target, &format!("Mail export {}", chrono::Local::now().format("%Y-%m-%d"))).map_err(|e| format!("Could not create the folder: {e}"))?;
-            shown = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let mut fetch = |r: &MsgRef| c.download(&r.blob_id, "message.eml", "message/rfc822").and_then(|b| if b.len() > MAX_MESSAGE { Err("A message is too large.".into()) } else { Ok(b) });
-            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            let w2 = w.clone();
-            let mut progress = move |done: usize, total: usize| {
-                if done != total && last.elapsed() < std::time::Duration::from_millis(250) { return; }
-                last = std::time::Instant::now();
-                let msg = format!("Exporting… {done} of {total} messages");
-                let _ = w2.upgrade_in_event_loop(move |u| u.set_toast(msg.into()));
-            };
-            let r = export_tree(&listed, &root, mbox, &mut fetch, &CANCEL, &mut progress);
-            // only the folder this export made is ever removed again
-            if !matches!(&r, Ok(o) if !o.cancelled) { let _ = std::fs::remove_dir_all(&root); }
-            r
-        })();
-        let msg = match res {
-            Ok(o) if skipped > 0 && !o.cancelled => format!("{}; {skipped} folders left out (nested too deep or in a loop)", summary(&o, &shown)),
-            Ok(o) => summary(&o, &shown),
-            Err(e) => format!("Could not export: {e}"),
-        };
-        let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_toast(&u, &msg, false));
-    });
+    let mut shown = String::new();
+    let mut skipped = 0usize;
+    let res = (|| -> Result<Outcome, String> {
+        let boxes = c.mailboxes()?;
+        let plan = folder_plan(&boxes);
+        skipped = boxes.len().saturating_sub(plan.len());
+        let mut listed = Vec::with_capacity(plan.len());
+        for f in plan {
+            if CANCEL.load(Ordering::Relaxed) { return Ok(Outcome { cancelled: true, ..Default::default() }); }
+            let refs = list_refs(&c, &f.id)?;
+            listed.push((f, refs));
+        }
+        if listed.iter().all(|(_, r)| r.is_empty()) { return Err("The account has no messages.".into()); }
+        let root = make_dir(&target, &format!("Mail export {}", chrono::Local::now().format("%Y-%m-%d"))).map_err(|e| format!("Could not create the folder: {e}"))?;
+        shown = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let mut fetch = |r: &MsgRef| c.download(&r.blob_id, "message.eml", "message/rfc822").and_then(|b| if b.len() > MAX_MESSAGE { Err("A message is too large.".into()) } else { Ok(b) });
+        let r = export_tree(&listed, &root, mbox, &mut fetch, &CANCEL, progress);
+        // only the folder this export made is ever removed again
+        if !matches!(&r, Ok(o) if !o.cancelled) { let _ = std::fs::remove_dir_all(&root); }
+        r
+    })();
+    let msg = match res {
+        Ok(o) if skipped > 0 && !o.cancelled => format!("{}; {skipped} folders left out (nested too deep or in a loop)", summary(&o, &shown)),
+        Ok(o) => summary(&o, &shown),
+        Err(e) => return Err(format!("Could not export: {e}")),
+    };
+    Ok(msg)
 }
 
-/// "Export folder…" on a folder: ask where, then export in the background with a running count.
-/// `mbox` writes one .mbox file, otherwise a new folder of .eml files is made in the chosen folder.
-pub fn start(u: &crate::AppWindow, c: std::sync::Arc<Client>, mailbox: &str, folder_name: &str, mbox: bool) {
-    use slint::ComponentHandle;
-    if RUNNING.load(Ordering::Relaxed) { crate::mail::show_toast(u, "An export is already running.", false); return; }
-    let target = if mbox {
-        crate::automation::save_file(&format!("{}.mbox", safe_name(folder_name, "Folder", 80)), "mbox", &["mbox"])
-    } else {
-        // the folder to make the export folder in; the export folder itself is made in the thread
-        rfd::FileDialog::new().set_title("Choose where to put the .eml files").pick_folder()
-    };
-    let Some(target) = target else { return };
-    let folder_name = folder_name.to_string();
-    RUNNING.store(true, Ordering::Relaxed);
+pub fn export_folder(c: &Client, target: &std::path::Path, mailbox: &str, folder_name: &str, mbox: bool, progress: &mut dyn FnMut(usize, usize)) -> Result<String, String> {
+    if RUNNING.swap(true, Ordering::AcqRel) { return Err("An export is already running.".into()); }
+    let _running = RunningGuard;
     CANCEL.store(false, Ordering::Relaxed);
-    crate::mail::show_toast(u, "Reading the folder…", false);
-    let (w, mailbox) = (u.as_weak(), mailbox.to_string());
-    std::thread::spawn(move || {
-        // cleared however the thread ends, a panic included
-        let _running = RunningGuard;
-        let mut shown = target.clone();
-        let res = (|| -> Result<Outcome, String> {
-            let refs = list_refs(&c, &mailbox)?;
-            if refs.is_empty() { return Err("The folder has no messages.".into()); }
-            let mut fetch = |r: &MsgRef| c.download(&r.blob_id, "message.eml", "message/rfc822").and_then(|b| if b.len() > MAX_MESSAGE { Err("A message is too large.".into()) } else { Ok(b) });
-            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            let w2 = w.clone();
-            let mut progress = move |done: usize, total: usize| {
-                // a toast per message would flood the event loop on a big folder
-                if done != total && last.elapsed() < std::time::Duration::from_millis(250) { return; }
-                last = std::time::Instant::now();
-                let msg = format!("Exporting… {done} of {total} messages");
-                let _ = w2.upgrade_in_event_loop(move |u| u.set_toast(msg.into()));
-            };
-            if mbox {
-                // written beside the chosen file and moved over it at the end, so a cancel or a
-                // failure never destroys a file the user chose to replace
-                let mut part = target.clone().into_os_string();
-                part.push(".part");
-                let part = std::path::PathBuf::from(part);
-                let file = std::fs::File::create(&part).map_err(|e| format!("Could not create the file: {e}"))?;
-                let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-                let r = export_mbox(&refs, &mut fetch, &mut out, &CANCEL, &mut progress).and_then(|o| out.flush().map(|_| o).map_err(|e| e.to_string()));
-                drop(out);
-                match &r {
-                    Ok(o) if !o.cancelled => std::fs::rename(&part, &target).map_err(|e| { let _ = std::fs::remove_file(&part); format!("Could not write the file: {e}") })?,
-                    _ => { let _ = std::fs::remove_file(&part); }
-                }
-                r
-            } else {
-                // only a folder this export made is ever removed again
-                let dir = make_dir(&target, &folder_name).map_err(|e| format!("Could not create the folder: {e}"))?;
-                shown = dir.clone();
-                let r = export_eml(&refs, &mut fetch, &dir, &CANCEL, &mut progress);
-                if !matches!(&r, Ok(o) if !o.cancelled) { let _ = std::fs::remove_dir_all(&dir); }
-                r
+    let mut shown = target.to_path_buf();
+    let res = (|| -> Result<Outcome, String> {
+        let refs = list_refs(&c, &mailbox)?;
+        if refs.is_empty() { return Err("The folder has no messages.".into()); }
+        let mut fetch = |r: &MsgRef| c.download(&r.blob_id, "message.eml", "message/rfc822").and_then(|b| if b.len() > MAX_MESSAGE { Err("A message is too large.".into()) } else { Ok(b) });
+        if mbox {
+            // written beside the chosen file and moved over it at the end, so a cancel or a
+            // failure never destroys a file the user chose to replace
+            let mut part = target.to_path_buf().into_os_string();
+            part.push(".part");
+            let part = std::path::PathBuf::from(part);
+            let file = std::fs::File::create(&part).map_err(|e| format!("Could not create the file: {e}"))?;
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+            let r = export_mbox(&refs, &mut fetch, &mut out, &CANCEL, progress).and_then(|o| out.flush().map(|_| o).map_err(|e| e.to_string()));
+            drop(out);
+            match &r {
+                Ok(o) if !o.cancelled => std::fs::rename(&part, &target).map_err(|e| { let _ = std::fs::remove_file(&part); format!("Could not write the file: {e}") })?,
+                _ => { let _ = std::fs::remove_file(&part); }
             }
-        })();
-        let msg = match res {
-            Ok(o) => summary(&o, &shown.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-            Err(e) => format!("Could not export: {e}"),
-        };
-        let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_toast(&u, &msg, false));
-    });
+            r
+        } else {
+            // only a folder this export made is ever removed again
+            let dir = make_dir(&target, &folder_name).map_err(|e| format!("Could not create the folder: {e}"))?;
+            shown = dir.clone();
+            let r = export_eml(&refs, &mut fetch, &dir, &CANCEL, progress);
+            if !matches!(&r, Ok(o) if !o.cancelled) { let _ = std::fs::remove_dir_all(&dir); }
+            r
+        }
+    })();
+    let msg = match res {
+        Ok(o) => summary(&o, &shown.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+        Err(e) => return Err(format!("Could not export: {e}")),
+    };
+    Ok(msg)
 }
 
 #[cfg(test)]

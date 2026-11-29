@@ -3,17 +3,14 @@
 //! components/files/upload-conflict-dialog.tsx) and a new text file (G-018,
 //! components/files/new-file-dialog.tsx), with the server's naming rules
 //! (lib/file-name-rules.ts). The pure parts come first and are tested; the flows below them
-//! drive ui/files-dialogs.slint (`FilesX`). Node helpers and the view are in src/files.rs.
+//! run an upload, a zip download and a new file against the server. Node helpers and the
+//! listing are in src/files.rs.
 use crate::files::{acc_of, is_dir, key, mime, parent_key, raw_id};
 use crate::jmap::Client;
-use crate::{AppWindow, FilesX};
 use serde_json::{json, Value};
-use slint::ComponentHandle;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
 
@@ -339,90 +336,49 @@ pub fn count_files(root: &std::path::Path) -> usize {
 
 // ---------------------------------------------------------------- flows
 
-/// An upload waiting for its conflicts to be answered.
-enum Job {
+/// An upload: files picked on disk, or a folder with everything in it.
+pub enum Job {
     Files(Vec<PathBuf>),
     Folder(PathBuf),
 }
 
-struct Pending { c: Arc<Client>, job: Job, cwd: String, asking: Asking }
-
-thread_local! {
-    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
-    /// The new-file dialog's folder and the server's naming rules there.
-    static NEWFILE: RefCell<Option<(Arc<Client>, String, Option<NameRules>)>> = const { RefCell::new(None) };
-}
-
-static ZIP_RUNNING: AtomicBool = AtomicBool::new(false);
-static ZIP_CANCEL: AtomicBool = AtomicBool::new(false);
-
-fn no_trash(u: &AppWindow, cwd: &str) -> bool {
-    if cwd == crate::files::TRASH_LOC { crate::mail::show_toast(u, "Nothing can be added to the trash.", false); return false; }
-    true
-}
-
 fn file_name(p: &std::path::Path, fallback: &str) -> String { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| fallback.into()) }
 
-/// Upload files into the folder on screen, asking first about each name that is taken.
-pub fn upload_files(u: &AppWindow, c: Arc<Client>) {
-    let cwd = crate::files::cwd();
-    if !no_trash(u, &cwd) { return; }
-    let Some(files) = crate::automation::pick_files() else { return };
-    let incoming: Vec<Conflict> = files.iter().map(|f| Conflict { name: file_name(f, "file"), kind: Kind::File }).collect();
-    start(u, c, Job::Files(files), cwd, &incoming);
-}
-
-/// Upload a folder from disk with everything in it (Bulwark uploadFolder); a folder of the
-/// same name asks first: Replace merges into it.
-pub fn upload_folder(u: &AppWindow, c: Arc<Client>) {
-    let cwd = crate::files::cwd();
-    if !no_trash(u, &cwd) { return; }
-    let Some(root) = rfd::FileDialog::new().pick_folder() else { return };
-    let incoming = [Conflict { name: file_name(&root, "Folder"), kind: Kind::Folder }];
-    start(u, c, Job::Folder(root), cwd, &incoming);
-}
-
-fn start(u: &AppWindow, c: Arc<Client>, job: Job, cwd: String, incoming: &[Conflict]) {
-    let conflicts = find_conflicts(incoming, &existing_entries(&crate::files::children(&cwd)));
-    if conflicts.is_empty() { run(u, c, job, cwd, HashMap::new()); return; }
-    PENDING.with(|p| *p.borrow_mut() = Some(Pending { c, job, cwd, asking: Asking::new(conflicts) }));
-    show_question(u);
-}
-
-fn show_question(u: &AppWindow) {
-    let x = u.global::<FilesX>();
-    let q = PENDING.with(|p| p.borrow().as_ref().and_then(|p| p.asking.current().map(|(c, left)| (c.clone(), left))));
-    match q {
-        Some((c, left)) => {
-            x.set_conflict_name(c.name.into());
-            x.set_conflict_folder(c.kind == Kind::Folder);
-            x.set_conflict_remaining(left as i32);
-            // each question starts unticked
-            x.set_conflict_all(false);
-            x.set_conflict_open(true);
-        }
-        None => x.set_conflict_open(false),
+/// The names an upload puts right into the target folder (the files, or the folder's top), to
+/// ask about with [`find_conflicts`] and [`Asking`].
+pub fn incoming(job: &Job) -> Vec<Conflict> {
+    match job {
+        Job::Files(files) => files.iter().map(|f| Conflict { name: file_name(f, "file"), kind: Kind::File }).collect(),
+        Job::Folder(root) => vec![Conflict { name: file_name(root, "Folder"), kind: Kind::Folder }],
     }
 }
 
-/// The dialog's answer: a choice (and whether it covers the rest), or "" to call it all off.
-pub fn answer(u: &AppWindow, choice: &str, all: bool) {
-    let Some(choice) = Choice::parse(choice) else {
-        PENDING.with(|p| p.borrow_mut().take());
-        u.global::<FilesX>().set_conflict_open(false);
-        crate::mail::show_toast(u, "Upload cancelled", false);
-        return;
+/// What an upload into folder `cwd` meets there, read from the files held in memory before the
+/// upload runs off the UI thread.
+pub struct UploadTarget {
+    pub draft: bool,
+    pub acc: String,
+    pub parent: Option<String>,
+    pub existing: Vec<(String, bool, String)>,
+    pub taken: HashSet<String>,
+    /// What is in the account already, for a folder merged into another (Replace).
+    pub ix: ChildIndex,
+}
+
+pub fn upload_target(job: &Job, cwd: &str, choices: &HashMap<String, Choice>) -> Result<UploadTarget, String> {
+    no_trash(cwd)?;
+    let kids = crate::files::children(cwd);
+    let (acc, parent) = crate::files::target(cwd);
+    let ix = match job {
+        Job::Folder(root) if choices.get(&file_name(root, "Folder")) == Some(&Choice::Replace) => crate::files::with_nodes(|n| child_index(n, &acc)),
+        _ => ChildIndex::new(),
     };
-    let finished = PENDING.with(|p| {
-        let mut p = p.borrow_mut();
-        let Some(pd) = p.as_mut() else { return None };
-        pd.asking.answer(choice, all);
-        if pd.asking.done() { p.take() } else { None }
-    });
-    match finished {
-        Some(pd) => { u.global::<FilesX>().set_conflict_open(false); run(u, pd.c, pd.job, pd.cwd, pd.asking.choices); }
-        None => show_question(u),
-    }
+    Ok(UploadTarget { draft: crate::files::draft18(), acc, parent, existing: existing_entries(&kids), taken: taken_names(&kids), ix })
+}
+
+/// Nothing is uploaded or created in the Trash view (Bulwark).
+pub fn no_trash(cwd: &str) -> Result<(), String> {
+    if cwd == crate::files::TRASH_LOC { Err("Nothing can be added to the trash.".into()) } else { Ok(()) }
 }
 
 fn report(done: usize, skipped: usize, failed: &[String]) -> String {
@@ -432,79 +388,67 @@ fn report(done: usize, skipped: usize, failed: &[String]) -> String {
     msg
 }
 
-fn run(u: &AppWindow, c: Arc<Client>, job: Job, cwd: String, choices: HashMap<String, Choice>) {
-    let draft = crate::files::draft18();
-    let kids = crate::files::children(&cwd);
-    let (existing, taken) = (existing_entries(&kids), taken_names(&kids));
-    let (acc, parent) = crate::files::target(&cwd);
-    // a folder merged into another looks up what is there already
-    let ix = match &job {
-        Job::Folder(root) if choices.get(&file_name(root, "Folder")) == Some(&Choice::Replace) => crate::files::with_nodes(|n| child_index(n, &acc)),
-        _ => ChildIndex::new(),
+/// Run an upload with the answers to its conflicts (blocking); returns the message to show.
+/// One file that fails is noted and the rest go on (D-M5-C06).
+pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<String, Choice>) -> String {
+    let (draft, acc, parent, existing, taken, ix) = (t.draft, &t.acc, &t.parent, &t.existing, &t.taken, &t.ix);
+    let (mut done, mut skipped, mut failed) = (0usize, 0usize, vec![]);
+    let put = |path: &std::path::Path, name: &str| -> Result<String, String> {
+        let t = crate::compose::mime_for(name);
+        std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| c.upload_to(acc, b, t)).map(|(blob, _)| blob)
     };
-    let w = u.as_weak();
-    crate::mail::show_toast(u, if matches!(job, Job::Folder(_)) { "Uploading folder…" } else { "Uploading…" }, false);
-    std::thread::spawn(move || {
-        let (mut done, mut skipped, mut failed) = (0usize, 0usize, vec![]);
-        let put = |path: &std::path::Path, name: &str| -> Result<String, String> {
-            let t = crate::compose::mime_for(name);
-            std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| c.upload_to(&acc, b, t)).map(|(blob, _)| blob)
-        };
-        let res: Result<(), String> = (|| {
-            match job {
-                Job::Files(files) => {
-                    let names: Vec<String> = files.iter().map(|f| file_name(f, "file")).collect();
-                    for ((f, name), step) in files.iter().zip(&names).zip(plan_file_uploads(&names, &existing, &taken, &choices)) {
-                        // one file that fails is noted and the rest go on (D-M5-C06)
-                        let r = match step {
-                            Step::Skip => { skipped += 1; continue; }
-                            Step::Replace(id) => put(f, name).and_then(|blob| replace_blob(&c, &acc, &id, &blob)),
-                            Step::Create(new) => put(f, name).and_then(|blob| crate::files::create_in(&c, draft, &acc, parent.as_deref(), &new, Some((&blob, crate::compose::mime_for(name)))).map(|_| ())),
-                        };
-                        match r { Ok(()) => done += 1, Err(e) => failed.push(format!("{name}: {e}")) }
-                    }
-                }
-                Job::Folder(root) => {
-                    let top = file_name(&root, "Folder");
-                    let existing_dir = existing.iter().find(|e| e.1 && e.0 == top).map(|e| e.2.clone());
-                    let (top_id, merged) = match (choices.get(&top), existing_dir) {
-                        (Some(Choice::Skip), _) => { skipped += count_files(&root); return Ok(()); }
-                        (Some(Choice::Replace), Some(id)) => (id, true),
-                        _ => (crate::files::create_in(&c, draft, &acc, parent.as_deref(), &numbered_name(&top, &taken), None)?, false),
+    let res: Result<(), String> = (|| {
+        match job {
+            Job::Files(files) => {
+                let names: Vec<String> = files.iter().map(|f| file_name(f, "file")).collect();
+                for ((f, name), step) in files.iter().zip(&names).zip(plan_file_uploads(&names, existing, taken, choices)) {
+                    let r = match step {
+                        Step::Skip => { skipped += 1; continue; }
+                        Step::Replace(id) => put(f, name).and_then(|blob| replace_blob(c, acc, &id, &blob)),
+                        Step::Create(new) => put(f, name).and_then(|blob| crate::files::create_in(c, draft, acc, parent.as_deref(), &new, Some((&blob, crate::compose::mime_for(name)))).map(|_| ())),
                     };
-                    // breadth-first: each directory is there before what is inside it; a merged
-                    // folder reuses its subfolders and replaces files of the same name
-                    let mut queue = vec![(root.clone(), top_id, merged)];
-                    while let Some((dir, id, merged)) = queue.pop() {
-                        let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).collect();
-                        entries.sort_by_key(|e| e.file_name());
-                        for e in entries {
-                            let name = e.file_name().to_string_lossy().to_string();
-                            let Ok(ft) = e.file_type() else { continue };
-                            if ft.is_symlink() { continue; }
-                            let there = |d: bool| if merged { child_named(&ix, &id, &name, d) } else { None };
-                            if ft.is_dir() {
-                                match there(true).map(|x| Ok((x, true))).unwrap_or_else(|| crate::files::create_in(&c, draft, &acc, Some(&id), &name, None).map(|x| (x, false))) {
-                                    Ok((sub, m)) => queue.push((e.path(), sub, m)),
-                                    Err(err) => failed.push(format!("{name}: {err}")),
-                                }
-                            } else {
-                                let t = crate::compose::mime_for(&name);
-                                let r = put(&e.path(), &name).and_then(|blob| match there(false) {
-                                    Some(old) => replace_blob(&c, &acc, &old, &blob),
-                                    None => crate::files::create_in(&c, draft, &acc, Some(&id), &name, Some((&blob, t))).map(|_| ()),
-                                });
-                                match r { Ok(()) => done += 1, Err(err) => failed.push(format!("{name}: {err}")) }
+                    match r { Ok(()) => done += 1, Err(e) => failed.push(format!("{name}: {e}")) }
+                }
+            }
+            Job::Folder(root) => {
+                let top = file_name(&root, "Folder");
+                let existing_dir = existing.iter().find(|e| e.1 && e.0 == top).map(|e| e.2.clone());
+                let (top_id, merged) = match (choices.get(&top), existing_dir) {
+                    (Some(Choice::Skip), _) => { skipped += count_files(&root); return Ok(()); }
+                    (Some(Choice::Replace), Some(id)) => (id, true),
+                    _ => (crate::files::create_in(c, draft, acc, parent.as_deref(), &numbered_name(&top, taken), None)?, false),
+                };
+                // breadth-first: each directory is there before what is inside it; a merged
+                // folder reuses its subfolders and replaces files of the same name
+                let mut queue = vec![(root.clone(), top_id, merged)];
+                while let Some((dir, id, merged)) = queue.pop() {
+                    let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).collect();
+                    entries.sort_by_key(|e| e.file_name());
+                    for e in entries {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        let Ok(ft) = e.file_type() else { continue };
+                        if ft.is_symlink() { continue; }
+                        let there = |d: bool| if merged { child_named(ix, &id, &name, d) } else { None };
+                        if ft.is_dir() {
+                            match there(true).map(|x| Ok((x, true))).unwrap_or_else(|| crate::files::create_in(c, draft, acc, Some(&id), &name, None).map(|x| (x, false))) {
+                                Ok((sub, m)) => queue.push((e.path(), sub, m)),
+                                Err(err) => failed.push(format!("{name}: {err}")),
                             }
+                        } else {
+                            let t = crate::compose::mime_for(&name);
+                            let r = put(&e.path(), &name).and_then(|blob| match there(false) {
+                                Some(old) => replace_blob(c, acc, &old, &blob),
+                                None => crate::files::create_in(c, draft, acc, Some(&id), &name, Some((&blob, t))).map(|_| ()),
+                            });
+                            match r { Ok(()) => done += 1, Err(err) => failed.push(format!("{name}: {err}")) }
                         }
                     }
                 }
             }
-            Ok(())
-        })();
-        let msg = match res { Err(e) => format!("Upload failed: {e}"), Ok(()) => report(done, skipped, &failed) };
-        let _ = w.upgrade_in_event_loop(move |u| { crate::mail::show_toast(&u, &msg, false); refresh_after(&u, c); });
-    });
+        }
+        Ok(())
+    })();
+    match res { Err(e) => format!("Upload failed: {e}"), Ok(()) => report(done, skipped, &failed) }
 }
 
 /// A part file beside `target` that is not there yet: "<target>.part", then "<target>.1.part"…
@@ -544,62 +488,23 @@ pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, cancel: &AtomicBool,
     Ok(())
 }
 
-/// However the zip thread ends (a panic included), the card closes and the next zip may start,
-/// both on the UI thread after anything the thread queued before.
-struct ZipDone { w: crate::ui_types::Weak<AppWindow>, msg: Option<(String, bool)> }
-impl Drop for ZipDone {
-    fn drop(&mut self) {
-        let msg = self.msg.take().unwrap_or_else(|| ("Couldn't download the zip.".into(), true));
-        let r = self.w.upgrade_in_event_loop(move |u| {
-            u.global::<FilesX>().set_zip_open(false);
-            ZIP_RUNNING.store(false, Ordering::SeqCst);
-            if msg.1 { crate::mail::show_error(&u, &msg.0) } else { crate::mail::show_toast(&u, &msg.0, false) }
-        });
-        // no event loop any more: nothing to show, but never stay "running"
-        if r.is_err() { ZIP_RUNNING.store(false, Ordering::SeqCst); }
+/// Download a plan as one zip at `target`, streamed from the server as it is written (Bulwark
+/// downloadZip); blocking. The message to show, and whether it is an error.
+pub fn download_zip(c: &Client, plan: &ZipPlan, target: &std::path::Path, zip_name: &str, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> (String, bool) {
+    let mut fetch = |f: &ZipFile, out: &mut dyn std::io::Write| c.download_to(&f.acc, &f.blob, &f.name, &f.mime, out);
+    match save_zip(plan, target, cancel, &mut fetch, progress) {
+        Ok(()) => (format!("Saved {zip_name}"), false),
+        Err(_) if cancel.load(Ordering::SeqCst) => ("Download cancelled".into(), false),
+        Err(e) => (format!("Couldn't download {zip_name}: {e}"), true),
     }
 }
 
-/// Download nodes (folders with everything below them) as one zip, written to disk as it is
-/// fetched, with a progress card that can cancel it (Bulwark downloadZip / handleDownloadZip).
-pub fn download_zip(u: &AppWindow, c: Arc<Client>, keys: Vec<String>, zip_name: String) {
-    if ZIP_RUNNING.load(Ordering::SeqCst) { crate::mail::show_toast(u, "A zip download is already running.", false); return; }
-    let plan = crate::files::with_nodes(|n| plan_zip(n, &keys));
-    if let Some(p) = plan_problem(&plan) { crate::mail::show_error(u, &format!("Couldn't download {zip_name}: {p}")); return; }
-    let Some(path) = rfd::FileDialog::new().set_file_name(crate::sanitize_name(&zip_name)).add_filter("Zip", &["zip"]).save_file() else { return };
-    ZIP_RUNNING.store(true, Ordering::SeqCst);
-    ZIP_CANCEL.store(false, Ordering::SeqCst);
-    let x = u.global::<FilesX>();
-    x.set_zip_title(format!("Preparing {zip_name}").into());
-    x.set_zip_current("".into());
-    x.set_zip_progress(0.0);
-    x.set_zip_open(true);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let mut done = ZipDone { w: w.clone(), msg: None };
-        let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let mut progress = move |p: f32, cur: &str| {
-            if p < 1.0 && last.elapsed() < std::time::Duration::from_millis(150) { return; }
-            last = std::time::Instant::now();
-            let cur = cur.to_string();
-            let _ = w.upgrade_in_event_loop(move |u| { let x = u.global::<FilesX>(); x.set_zip_progress(p); x.set_zip_current(cur.into()); });
-        };
-        let mut fetch = |f: &ZipFile, out: &mut dyn std::io::Write| c.download_to(&f.acc, &f.blob, &f.name, &f.mime, out);
-        let res = save_zip(&plan, &path, &ZIP_CANCEL, &mut fetch, &mut progress);
-        done.msg = Some(match res {
-            Ok(()) => (format!("Saved {zip_name}"), false),
-            Err(_) if ZIP_CANCEL.load(Ordering::SeqCst) => ("Download cancelled".into(), false),
-            Err(e) => (format!("Couldn't download {zip_name}: {e}"), true),
-        });
-    });
-}
-
-/// "Download as zip" for a folder, or for everything in the folder on screen (`keys` empty).
-pub fn download_zip_of(u: &AppWindow, c: Arc<Client>, keys: &[String]) {
+/// "Download as zip" for nodes, or for everything in the folder on screen (`keys` empty): the
+/// plan and the zip's name, or why there is nothing to download.
+pub fn zip_of(keys: &[String]) -> Result<(ZipPlan, String), String> {
     let (keys, names, folder) = if keys.is_empty() {
         let kids = crate::files::children(&crate::files::cwd());
-        let names = u.get_crumb_names();
-        let folder = slint::Model::row_count(&names).checked_sub(1).and_then(|i| slint::Model::row_data(&names, i)).map(|s| s.to_string()).unwrap_or_default();
+        let folder = crate::files::crumbs().last().map(|c| c.1.clone()).unwrap_or_default();
         (kids.iter().map(key).collect::<Vec<_>>(), kids.iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>(), folder)
     } else {
         let names = crate::files::with_nodes(|nodes| {
@@ -608,76 +513,42 @@ pub fn download_zip_of(u: &AppWindow, c: Arc<Client>, keys: &[String]) {
         });
         (keys.to_vec(), names, String::new())
     };
-    if names.is_empty() { crate::mail::show_toast(u, "There is nothing to download.", false); return; }
-    download_zip(u, c, keys, zip_name(&names, &folder));
+    if names.is_empty() { return Err("There is nothing to download.".into()); }
+    let name = zip_name(&names, &folder);
+    let plan = crate::files::with_nodes(|n| plan_zip(n, &keys));
+    if let Some(p) = plan_problem(&plan) { return Err(format!("Couldn't download {name}: {p}")); }
+    Ok((plan, name))
 }
 
-pub fn cancel_zip() { ZIP_CANCEL.store(true, Ordering::SeqCst); }
-
-/// Open "New text file" for the folder on screen.
-pub fn open_new_file(u: &AppWindow, c: Arc<Client>) {
-    let cwd = crate::files::cwd();
-    if !no_trash(u, &cwd) { return; }
-    let (acc, _) = crate::files::target(&cwd);
-    // a shared account may publish no rules of its own: the user's own files account's then
-    let rules = rules_from(&c.session["accounts"][&acc]["accountCapabilities"][CAP])
-        .or_else(|| rules_from(&c.session["accounts"][&c.account_for(CAP)]["accountCapabilities"][CAP]));
-    NEWFILE.with(|n| *n.borrow_mut() = Some((c, cwd, rules)));
-    let x = u.global::<FilesX>();
-    x.set_newfile_name(default_new_file_name().into());
-    x.set_newfile_error("".into());
-    x.set_newfile_ok(true);
-    x.set_newfile_open(true);
+/// The naming rules for new nodes in account `acc`: a shared account may publish no rules of
+/// its own, then the user's own files account's apply.
+pub fn rules_for(c: &Client, acc: &str) -> Option<NameRules> {
+    rules_from(&c.session["accounts"][acc]["accountCapabilities"][CAP])
+        .or_else(|| rules_from(&c.session["accounts"][&c.account_for(CAP)]["accountCapabilities"][CAP]))
 }
 
-pub fn new_file_edited(u: &AppWindow, typed: &str) {
-    let err = NEWFILE.with(|n| n.borrow().as_ref().map(|(_, _, r)| new_file_error(typed, r.as_ref()))).unwrap_or_default();
-    let x = u.global::<FilesX>();
-    x.set_newfile_ok(err.is_empty() && !typed.trim().is_empty());
-    x.set_newfile_error(err.into());
-}
-
-/// Create the empty text file (Bulwark createFile: an empty text/plain blob, then the node);
-/// a name taken in the folder gets a number, like an upload kept beside another.
-pub fn new_file_create(u: &AppWindow, typed: &str) {
+/// A new text file `typed` in folder `cwd`: (name, draft-18 shape, account, parent raw id). A name
+/// the server would refuse is an error; a name taken in the folder gets a number, like an upload
+/// kept beside another.
+pub fn new_file_plan(c: &Client, cwd: &str, typed: &str) -> Result<(String, bool, String, Option<String>), String> {
+    no_trash(cwd)?;
     let name = typed.trim().to_string();
-    let Some((c, cwd, rules)) = NEWFILE.with(|n| n.borrow().clone()) else { return };
-    if name.is_empty() { return; }
-    if let Some(p) = name_problem(&name, rules.as_ref()) { u.global::<FilesX>().set_newfile_error(problem_text(&p).into()); return; }
-    NEWFILE.with(|n| n.borrow_mut().take());
-    u.global::<FilesX>().set_newfile_open(false);
-    let name = numbered_name(&name, &taken_names(&crate::files::children(&cwd)));
-    let draft = crate::files::draft18();
-    let (acc, parent) = crate::files::target(&cwd);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let r = c.upload_to(&acc, vec![], "text/plain").and_then(|(blob, _)| create_text_node(&c, draft, &acc, parent.as_deref(), &name, &blob));
-        let _ = w.upgrade_in_event_loop(move |u| {
-            match r { Ok(_) => crate::mail::show_toast(&u, "File created", false), Err(e) => crate::mail::show_error(&u, &format!("Couldn't create the file: {e}")) }
-            refresh_after(&u, c);
-        });
-    });
+    if name.is_empty() { return Err(String::new()); }
+    let (acc, parent) = crate::files::target(cwd);
+    if let Some(p) = name_problem(&name, rules_for(c, &acc).as_ref()) { return Err(problem_text(&p)); }
+    let name = numbered_name(&name, &taken_names(&crate::files::children(cwd)));
+    Ok((name, crate::files::draft18(), acc, parent))
 }
 
-/// Read the files again once an upload or a new file is done, in whatever folder is on screen
-/// now (the one it went into, or the one the user went to meanwhile): never a jump back.
-fn refresh_after(u: &AppWindow, c: Arc<Client>) { crate::files::reload(u, c); }
+/// Create the empty text file (Bulwark createFile: an empty text/plain blob, then the node).
+pub fn create_new_file(c: &Client, draft: bool, acc: &str, parent: Option<&str>, name: &str) -> Result<String, String> {
+    let (blob, _) = c.upload_to(acc, vec![], "text/plain")?;
+    create_text_node(c, draft, acc, parent, name, &blob)
+}
 
 /// The node of a new text file, its blob uploaded already.
 pub fn create_text_node(c: &Client, draft: bool, acc: &str, parent: Option<&str>, name: &str, blob: &str) -> Result<String, String> {
     crate::files::create_in(c, draft, acc, parent, name, Some((blob, "text/plain")))
-}
-
-/// The dialogs' callbacks.
-pub fn wire(ui: &AppWindow) {
-    let x = ui.global::<FilesX>();
-    let w = ui.as_weak();
-    x.on_conflict_answer(move |c, all| { if let Some(u) = w.upgrade() { answer(&u, &c, all); } });
-    x.on_zip_cancel(cancel_zip);
-    let w = ui.as_weak();
-    x.on_newfile_edited(move |t| { if let Some(u) = w.upgrade() { new_file_edited(&u, &t); } });
-    let w = ui.as_weak();
-    x.on_newfile_create(move |t| { if let Some(u) = w.upgrade() { new_file_create(&u, &t); } });
 }
 
 #[cfg(test)]
@@ -807,7 +678,7 @@ mod tests {
 
     #[test]
     fn replace_and_create_request_shapes() {
-        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let s2 = seen.clone();
         let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
             s2.lock().unwrap_or_else(|e| e.into_inner()).push(calls.clone());

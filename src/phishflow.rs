@@ -16,10 +16,8 @@
 //! to an address a message names, and links of a reported message are turned off.
 use crate::jmap::Client;
 use crate::phish::{self, Failure, Setup};
-use crate::{mail, AppWindow, Shared};
+use crate::mail;
 use serde_json::Value;
-use std::cell::{Cell, RefCell};
-use slint::ComponentHandle;
 use std::sync::Arc;
 
 /// What a selection holds, for "Report phishing".
@@ -130,38 +128,10 @@ pub fn prepare(ids: &[String]) -> Ask {
 /// A reported message to take back.
 pub struct UndoItem { pub client: Arc<Client>, pub id: String, pub origin: String }
 
-thread_local! {
-    /// The Undo the toast on screen offers: its text and what it takes back.
-    static UNDO: RefCell<Option<(String, Vec<UndoItem>)>> = const { RefCell::new(None) };
-    static BUSY: Cell<bool> = const { Cell::new(false) };
-}
-
-/// A new toast replaced the one that offered Undo.
-pub fn clear_undo() { UNDO.with(|x| *x.borrow_mut() = None); }
-
-/// Show `text` with an Undo that moves `items` back.
-pub fn offer_undo(u: &AppWindow, text: &str, items: Vec<UndoItem>) {
-    mail::show_toast(u, text, !items.is_empty());
-    if !items.is_empty() { UNDO.with(|x| *x.borrow_mut() = Some((text.to_string(), items))); }
-}
-
-/// The Undo button (or key) was used: takes the reported messages back when the toast of a report
-/// is the one on screen. Returns whether it was one (otherwise the send's Undo applies).
-pub fn undo(u: &AppWindow) -> bool {
-    let Some((text, items)) = UNDO.with(|x| x.borrow_mut().take()) else { return false };
-    // the toast ran out, was closed or replaced: this Undo is gone, the send's applies
-    if u.get_toast().as_str() != text { return false; }
-    u.set_toast("".into());
-    let clients: Vec<Arc<Client>> = items.iter().map(|i| i.client.clone()).collect();
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let back = items.iter().filter(|i| undo_one(i).is_ok()).count();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            mail::show_toast(&u, &undone_text(back), false);
-            if back > 0 { mail::refresh_after(&u, clients); }
-        });
-    });
-    true
+/// Take the reported messages back (to the folder they were in, `$junk` and `$phishing`
+/// cleared); returns how many went back. Blocking: run off the UI thread.
+pub fn undo_all(items: &[UndoItem]) -> usize {
+    items.iter().filter(|i| undo_one(i).is_ok()).count()
 }
 
 fn undo_one(i: &UndoItem) -> Result<(), String> {
@@ -179,35 +149,36 @@ fn undo_one(i: &UndoItem) -> Result<(), String> {
 
 // ---------------------------------------------------------------- the run
 
-struct Job { row: String, client: Arc<Client>, msg: Value, origin: Option<String> }
+pub struct Job { row: String, client: Arc<Client>, msg: Value, origin: Option<String> }
 
-/// The confirmed report of `ids`: one report per message, each filed in Junk, one toast.
-pub fn run(u: &AppWindow, st: &Shared, ids: Vec<String>) {
-    let Some(setup) = phish::setup_from_settings() else { mail::show_toast(u, NO_ADDRESS, false); return };
-    if BUSY.with(|b| b.get()) { mail::show_toast(u, "Still reporting. Wait for it to finish.", false); return; }
-    let p = plan(&rows_of(&ids));
-    if p.ok.is_empty() { mail::show_toast(u, &nothing_text(&p), false); return; }
+/// The jobs of the confirmed report of `ids` (`client_for` gives a listed row's client), and
+/// the reasons of rows that cannot even be tried. Err: what to say instead (no address, nothing
+/// to report).
+pub fn jobs(ids: &[String], client_for: impl Fn(&str) -> Option<Arc<Client>>) -> Result<(Setup, Vec<Job>, Vec<String>), String> {
+    let Some(setup) = phish::setup_from_settings() else { return Err(NO_ADDRESS.into()) };
+    let p = plan(&rows_of(ids));
+    if p.ok.is_empty() { return Err(nothing_text(&p)); }
     let mut jobs = vec![];
     let mut failed: Vec<String> = vec![];
     for row in p.ok {
-        let (Some(mut msg), Some(client)) = (mail::email(&row), crate::client_for(st, &row)) else { failed.push("The account is not connected.".into()); continue };
+        let (Some(mut msg), Some(client)) = (mail::email(&row), client_for(&row)) else { failed.push("The account is not connected.".into()); continue };
         let origin = phish::origin_mailbox(&msg);
         msg["id"] = Value::String(crate::unified::real_id(&row).to_string());
         jobs.push(Job { row, client, msg, origin });
     }
-    BUSY.with(|b| b.set(true));
-    mail::show_toast(u, &format!("Reporting {} message{}…", jobs.len(), if jobs.len() == 1 { "" } else { "s" }), false);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let done = report_jobs(&setup, jobs);
-        let _ = w.upgrade_in_event_loop(move |u| finish(&u, &setup, done, failed));
-    });
+    Ok((setup, jobs, failed))
+}
+
+/// The toast shown while the reports go out.
+pub fn reporting_text(n: usize) -> String {
+    format!("Reporting {n} message{}…", if n == 1 { "" } else { "s" })
 }
 
 /// One report's result.
-struct Done { row: String, client: Arc<Client>, id: String, origin: Option<String>, res: Result<(), Failure>, skipped: bool }
+pub struct Done { row: String, client: Arc<Client>, id: String, origin: Option<String>, res: Result<(), Failure>, skipped: bool }
 
-fn report_jobs(setup: &Setup, jobs: Vec<Job>) -> Vec<Done> {
+/// Send one report per job and file each in Junk. Blocking: run off the UI thread.
+pub fn report_jobs(setup: &Setup, jobs: Vec<Job>) -> Vec<Done> {
     jobs.into_iter().map(|j| {
         let id = j.msg["id"].as_str().unwrap_or("").to_string();
         // judged by this login's own folders, before anything is sent (the list's roles are the
@@ -222,9 +193,21 @@ fn report_jobs(setup: &Setup, jobs: Vec<Job>) -> Vec<Done> {
     }).collect()
 }
 
-fn finish(u: &AppWindow, setup: &Setup, done: Vec<Done>, mut failed: Vec<String>) {
-    BUSY.with(|b| b.set(false));
-    let (mut filed, mut undo, mut not_moved, mut skipped) = (vec![], vec![], vec![], 0usize);
+/// What a finished run comes to.
+pub struct Outcome {
+    /// The toast.
+    pub text: String,
+    /// Rows filed in Junk, with their clients.
+    pub filed: Vec<(Arc<Client>, String)>,
+    /// Rows reported but not moved: they carry `$phishing` alone.
+    pub not_moved: Vec<String>,
+    /// What the toast's Undo takes back.
+    pub undo: Vec<UndoItem>,
+}
+
+/// Sum up the results of a run (`failed`: the reasons of rows that could not be tried).
+pub fn outcome(setup: &Setup, done: Vec<Done>, mut failed: Vec<String>) -> Outcome {
+    let (mut filed, mut undo, mut not_moved, mut reasons, mut skipped) = (vec![], vec![], vec![], vec![], 0usize);
     for d in done {
         if d.skipped { skipped += 1; continue; }
         match d.res {
@@ -232,22 +215,16 @@ fn finish(u: &AppWindow, setup: &Setup, done: Vec<Done>, mut failed: Vec<String>
                 filed.push((d.client.clone(), d.row.clone()));
                 if let Some(origin) = d.origin { undo.push(UndoItem { client: d.client, id: d.id, origin }); }
             }
-            Err(Failure::NotMoved(e)) => {
-                mail::mark_phishing_local(&d.row);
-                crate::reader::phishing_reported(u, &d.row);
-                not_moved.push(e);
-            }
+            Err(Failure::NotMoved(e)) => { not_moved.push(d.row); reasons.push(e); }
             Err(Failure::NotReported(e)) => failed.push(e),
         }
     }
-    let moved = filed.len();
-    if !filed.is_empty() { mail::phishing_filed_all(u, &filed); }
-    let mut text = outcome_text(&setup.address, moved, &not_moved, &failed);
+    let mut text = outcome_text(&setup.address, filed.len(), &reasons, &failed);
     if skipped > 0 {
         let note = format!("{skipped} sent, draft or scheduled message{} left out.", if skipped == 1 { " was" } else { "s were" });
         text = if text.is_empty() { note } else { format!("{text} {note}") };
     }
-    offer_undo(u, &text, undo);
+    Outcome { text, filed, not_moved, undo }
 }
 
 #[cfg(test)]

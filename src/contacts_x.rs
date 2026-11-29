@@ -4,15 +4,10 @@
 //! photos (data: URIs and Stalwart 1.0 blob media), anniversaries, related people, vCard import
 //! and export, duplicates and merge, and the server directory (RFC 9670 principals).
 use crate::jmap::Client;
-use crate::{AppWindow, CtDupe, CtField, CtLine, CtX};
+use crate::ui_types::Raster;
 use serde_json::{json, Map, Value};
-use slint::{ComponentHandle, ModelRc, VecModel};
-use crate::ui_types::{Image, Rgba8Pixel, SharedPixelBuffer, SharedString};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
-pub type ClientSlot = Arc<Mutex<Option<Arc<Client>>>>;
 const CAP: &str = "urn:ietf:params:jmap:contacts";
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -31,26 +26,15 @@ pub struct Field {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Default)]
-enum PhotoEdit { #[default] Unchanged, New(String, Vec<u8>), Removed }
-
-#[derive(Default)]
-struct Ed {
-    orig: Option<Value>,
-    fields: Vec<Field>,
-    photo: PhotoEdit,
-}
+/// A photo edit in the contact form.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PhotoEdit { #[default] Unchanged, New(String, Vec<u8>), Removed }
 
 #[derive(Default)]
 struct St {
-    ed: Ed,
-    photos: HashMap<String, Option<SharedPixelBuffer<Rgba8Pixel>>>,
-    import: Vec<Value>,
-    import_dupes: Vec<usize>,
     directory: Vec<Value>,
     dir_loaded: bool,
     has_principals: bool,
-    groups: Vec<Vec<String>>,
 }
 
 thread_local! { static S: RefCell<St> = RefCell::new(St::default()); }
@@ -68,7 +52,7 @@ pub const RELATIONS: [(&str, &str); 13] = [("contact", "Contact"), ("spouse", "S
 fn ctx_index(c: &Value) -> i32 { if c["private"] == true { 0 } else if c["work"] == true { 1 } else { 2 } }
 fn ctx_value(i: i32) -> Value { match i { 0 => json!({"private": true}), 1 => json!({"work": true}), _ => Value::Null } }
 
-fn kinds_for(f: &Field) -> (Vec<String>, Vec<String>) {
+pub fn kinds_for(f: &Field) -> (Vec<String>, Vec<String>) {
     let with_label = |mut v: Vec<String>| { if let Some(l) = &f.label { v.push(l.clone()); } v };
     match f.section.as_str() {
         "email" | "address" | "url" | "im" => (with_label(CONTEXTS.iter().map(|s| s.to_string()).collect()), vec![]),
@@ -423,6 +407,17 @@ pub fn next_occurrence(month: u32, day: u32, today: chrono::NaiveDate) -> Option
     })
 }
 
+/// One line of the detail card: its section heading, label, value, the action a click takes
+/// ("mail", "tel", "url" or none) and a tint ("rose" for a date coming up).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CtLine {
+    pub section: String,
+    pub label: String,
+    pub value: String,
+    pub act: String,
+    pub tint: String,
+}
+
 fn line(section: &str, label: &str, value: &str, act: &str, tint: &str) -> CtLine {
     CtLine { section: section.into(), label: label.into(), value: value.into(), act: act.into(), tint: tint.into() }
 }
@@ -474,7 +469,7 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
     v
 }
 
-fn subtitle(c: &Value) -> String {
+pub fn subtitle(c: &Value) -> String {
     let title = entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default();
     let role = entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default();
     let org = entries(c, "organizations").first().map(|(_, o)| {
@@ -484,7 +479,6 @@ fn subtitle(c: &Value) -> String {
     [title, role, org].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-fn to_model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::new(VecModel::from(v)) }
 
 /// Whether bytes are a picture this app will decode: at most `MAX_IMAGE_BYTES`, and at most
 /// `MAX_IMAGE_PIXELS` by the size in its header, which is read before any pixel is allocated
@@ -507,11 +501,11 @@ fn load_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     reader.decode().map_err(|e| format!("Not an image: {e}"))
 }
 
-fn decode_image(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+fn decode_image(bytes: &[u8]) -> Option<Raster> {
     let img = load_checked(bytes).ok()?;
     let img = if img.width() > 256 || img.height() > 256 { img.thumbnail(256, 256) } else { img };
     let rgba = img.to_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height()))
+    Some(Raster::new(rgba))
 }
 
 fn photo_entry(c: &Value) -> Option<Value> {
@@ -532,70 +526,21 @@ fn photo_bytes(c: Option<&Client>, card: &Value) -> Option<Vec<u8>> {
     c.download_from(&c.account_for(CAP), blob, "photo", p["mediaType"].as_str().unwrap_or("image/jpeg")).ok().filter(|b| b.len() <= crate::vcard::MAX_IMAGE_BYTES)
 }
 
-/// Show a card (or a directory entry) in the detail card; photos load in the background.
-pub fn show(u: &AppWindow, card: Option<&Value>, client: Option<Arc<Client>>) {
-    let g = u.global::<CtX>();
-    let today = chrono::Local::now().date_naive();
-    g.set_directory_entry(false);
-    let Some(c) = card else {
-        g.set_lines(to_model(vec![])); g.set_subtitle("".into()); g.set_chips(to_model(vec![])); g.set_has_photo(false);
-        load_editor(u, None);
-        return;
-    };
-    g.set_lines(to_model(detail_lines(c, today)));
-    g.set_subtitle(subtitle(c).into());
-    let mut chips: Vec<SharedString> = c["keywords"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| SharedString::from(k.as_str())).collect()).unwrap_or_default();
-    if c["kind"].as_str().is_some_and(|k| k != "individual") { chips.insert(0, SharedString::from(match c["kind"].as_str() { Some("org") => "Organisation", Some("group") => "Group", Some(k) => k, None => "" })); }
-    g.set_chips(to_model(chips));
-    let id = c["id"].as_str().unwrap_or("").to_string();
-    let cached = S.with(|s| s.borrow().photos.get(&id).cloned());
-    match cached {
-        Some(Some(buf)) => { g.set_photo(Image::from_rgba8(buf)); g.set_has_photo(true); }
-        Some(None) => g.set_has_photo(false),
-        None => {
-            g.set_has_photo(false);
-            if photo_entry(c).is_some() {
-                let (w, card, id2) = (u.as_weak(), c.clone(), id.clone());
-                std::thread::spawn(move || {
-                    let buf = photo_bytes(client.as_deref(), &card).and_then(|b| decode_image(&b));
-                    let _ = w.upgrade_in_event_loop(move |u| {
-                        S.with(|s| s.borrow_mut().photos.insert(id2.clone(), buf.clone()));
-                        if u.get_ct_id() == id2.as_str() {
-                            if let Some(b) = buf { u.global::<CtX>().set_photo(Image::from_rgba8(b.clone())); u.global::<CtX>().set_has_photo(true);
-                                u.global::<CtX>().set_edit_photo(Image::from_rgba8(b)); u.global::<CtX>().set_edit_has_photo(true); }
-                        }
-                    });
-                });
-            } else {
-                S.with(|s| s.borrow_mut().photos.insert(id.clone(), None));
-            }
-        }
-    }
-    load_editor(u, Some(c));
+/// The chips over a card's detail: its kind when it is not a person, then its categories.
+pub fn chips(c: &Value) -> Vec<String> {
+    let mut chips: Vec<String> = c["keywords"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+    if c["kind"].as_str().is_some_and(|k| k != "individual") { chips.insert(0, match c["kind"].as_str() { Some("org") => "Organisation", Some("group") => "Group", Some(k) => k, None => "" }.to_string()); }
+    chips
 }
 
-fn render_fields(u: &AppWindow) {
-    let rows: Vec<CtField> = S.with(|s| s.borrow().ed.fields.iter().map(|f| {
-        let (k1, k2) = kinds_for(f);
-        CtField { section: f.section.as_str().into(), key: f.key.clone().unwrap_or_default().into(), kind: f.kind, kinds: to_model(k1.into_iter().map(SharedString::from).collect()),
-            kind2: f.kind2, kinds2: to_model(k2.into_iter().map(SharedString::from).collect()), a: f.a.as_str().into(), b: f.b.as_str().into(), c: f.c.as_str().into(), d: f.d.as_str().into(), e: f.e.as_str().into() }
-    }).collect());
-    u.global::<CtX>().set_fields(to_model(rows));
+/// A card's photo, decoded and at most 256 px (from its data: URI, or its blob on the server).
+pub fn load_photo(client: Option<&Client>, card: &Value) -> Option<Raster> {
+    photo_bytes(client, card).and_then(|b| decode_image(&b))
 }
 
-fn books_model(u: &AppWindow) {
-    let books = crate::contacts::books();
-    let names: Vec<SharedString> = books.iter().map(|b| SharedString::from(b["name"].as_str().unwrap_or("Address book"))).collect();
-    let def = books.iter().position(|b| b["isDefault"] == true).unwrap_or(0) as i32;
-    let g = u.global::<CtX>();
-    g.set_books(to_model(names));
-    g.set_book(def);
-    g.set_import_book(def);
-}
-
-/// Fill the form from a card (None: empty form for a new contact).
-pub fn load_editor(u: &AppWindow, card: Option<&Value>) {
-    let g = u.global::<CtX>();
+/// The form and its entries for a card (None: an empty form for a new contact, with an empty
+/// email and an empty mobile phone entry).
+pub fn editor_of(card: Option<&Value>) -> (Form, Vec<Field>) {
     let empty = json!({});
     let c = card.unwrap_or(&empty);
     let comp = |kinds: &[&str]| c["name"]["components"].as_array().and_then(|a| a.iter().find(|x| x["kind"].as_str().is_some_and(|k| kinds.contains(&k))))
@@ -604,36 +549,23 @@ pub fn load_editor(u: &AppWindow, card: Option<&Value>) {
     let surname = comp(&["surname"]);
     // a card with only a full name: it goes into the first-name field
     if given.is_empty() && surname.is_empty() && c["name"]["components"].as_array().is_none_or(|a| a.is_empty()) { given = c["name"]["full"].as_str().unwrap_or("").to_string(); }
-    g.set_prefix(comp(&["title", "prefix"]).into());
-    g.set_given(given.into());
-    g.set_middle(comp(&["given2", "middle", "additional"]).into());
-    g.set_surname(surname.into());
-    g.set_suffix(comp(&["generation", "suffix"]).into());
-    g.set_nickname(entries(c, "nicknames").first().and_then(|(_, n)| n["name"].as_str().map(String::from)).unwrap_or_default().into());
     let org = entries(c, "organizations").first().map(|(_, o)| o.clone()).unwrap_or(Value::Null);
-    g.set_org(org["name"].as_str().unwrap_or("").into());
-    g.set_dept(org["units"][0]["name"].as_str().unwrap_or("").into());
-    g.set_job_title(entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default().into());
-    g.set_role(entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default().into());
-    g.set_notes(entries(c, "notes").first().and_then(|(_, n)| n["note"].as_str().map(String::from)).unwrap_or_default().into());
-    g.set_is_new(card.is_none());
-    g.set_status("".into());
+    let form = Form {
+        prefix: comp(&["title", "prefix"]),
+        given,
+        middle: comp(&["given2", "middle", "additional"]),
+        surname,
+        suffix: comp(&["generation", "suffix"]),
+        nickname: entries(c, "nicknames").first().and_then(|(_, n)| n["name"].as_str().map(String::from)).unwrap_or_default(),
+        org: org["name"].as_str().unwrap_or("").into(),
+        dept: org["units"][0]["name"].as_str().unwrap_or("").into(),
+        job_title: entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
+        role: entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
+        notes: entries(c, "notes").first().and_then(|(_, n)| n["note"].as_str().map(String::from)).unwrap_or_default(),
+    };
     let mut fields = fields_of(c);
     if card.is_none() { fields.push(Field { section: "email".into(), ..Default::default() }); fields.push(Field { section: "phone".into(), kind: 1, ..Default::default() }); }
-    S.with(|s| { let mut s = s.borrow_mut(); s.ed = Ed { orig: card.cloned(), fields, photo: PhotoEdit::Unchanged }; });
-    let id = c["id"].as_str().unwrap_or("").to_string();
-    match S.with(|s| s.borrow().photos.get(&id).cloned().flatten()) {
-        Some(b) if card.is_some() => { g.set_edit_photo(Image::from_rgba8(b)); g.set_edit_has_photo(true); }
-        _ => g.set_edit_has_photo(false),
-    }
-    books_model(u);
-    render_fields(u);
-}
-
-fn form(u: &AppWindow) -> Form {
-    let g = u.global::<CtX>();
-    Form { prefix: g.get_prefix().into(), given: g.get_given().into(), middle: g.get_middle().into(), surname: g.get_surname().into(), suffix: g.get_suffix().into(),
-        nickname: g.get_nickname().into(), org: g.get_org().into(), dept: g.get_dept().into(), job_title: g.get_job_title().into(), role: g.get_role().into(), notes: g.get_notes().into() }
+    (form, fields)
 }
 
 /// Shrink a picked image to at most 512 px and encode it as JPEG (Bulwark image-shrink).
@@ -645,91 +577,75 @@ pub fn shrink_photo(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
     Ok(("image/jpeg".into(), out.into_inner()))
 }
 
-fn save(u: &AppWindow, c: Arc<Client>) {
-    let f = form(u);
-    let (orig, fields, photo) = S.with(|s| { let s = s.borrow(); (s.ed.orig.clone(), s.ed.fields.clone(), s.ed.photo.clone()) });
-    let mut card = match build_card(orig.as_ref(), &f, &fields) { Ok(c) => c, Err(e) => { u.global::<CtX>().set_status(e.into()); return } };
+/// Save the form: the card built from `orig` (None: a new contact, created in `book`, else the
+/// default address book) with the photo edit applied (a blob where the server takes one, else
+/// inline as a data: URI). The saved card's id.
+pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field], photo: &PhotoEdit, book: Option<String>) -> Result<String, String> {
+    let mut card = build_card(orig, f, fields)?;
     let has_name = !card["name"].is_null() || !card["organizations"].is_null();
     let has_email = !card["emails"].is_null();
-    if !has_name && !has_email { u.global::<CtX>().set_status("Add a name, an organisation or an email address.".into()); return; }
+    if !has_name && !has_email { return Err("Add a name, an organisation or an email address.".into()); }
     // media: photo edits; other media kept
-    let mut media: Map<String, Value> = orig.as_ref().and_then(|o| o["media"].as_object().cloned()).unwrap_or_default();
+    let mut media: Map<String, Value> = orig.and_then(|o| o["media"].as_object().cloned()).unwrap_or_default();
     let photo_key = media.iter().find(|(_, m)| m["kind"] == "photo").map(|(k, _)| k.clone());
-    let new_photo = match &photo {
+    let new_photo = match photo {
         PhotoEdit::Unchanged => None,
         PhotoEdit::Removed => { if let Some(k) = &photo_key { media.remove(k); } None }
         PhotoEdit::New(mime, bytes) => Some((photo_key.clone().unwrap_or_else(|| free_key(&media, "m")), mime.clone(), bytes.clone())),
     };
-    let id = orig.as_ref().and_then(|o| o["id"].as_str().map(String::from));
-    let book_idx = u.global::<CtX>().get_book();
-    let book = crate::contacts::books().get(book_idx.max(0) as usize).and_then(|b| b["id"].as_str().map(String::from));
-    let w = u.as_weak();
-    u.global::<CtX>().set_status("Saving…".into());
-    std::thread::spawn(move || {
-        let acc = c.account_for(CAP);
-        let write = |card: &Map<String, Value>| -> Result<String, String> {
-            let r = match &id {
-                Some(id) => c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): card }}, "s"]]))?,
-                None => {
-                    let mut cc = card.clone();
-                    cc.retain(|_, v| !v.is_null());
-                    cc.insert("@type".into(), json!("Card"));
-                    cc.insert("version".into(), json!("1.0"));
-                    cc.insert("uid".into(), json!(new_uid()));
-                    let b = book.clone().or_else(|| crate::contacts::default_book_for(&c));
-                    let Some(b) = b else { return Err("No address book".into()) };
-                    cc.insert("addressBookIds".into(), json!({ b: true }));
-                    c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": cc}}, "s"]]))?
+    let id = orig.and_then(|o| o["id"].as_str().map(String::from));
+    let acc = c.account_for(CAP);
+    let write = |card: &Map<String, Value>| -> Result<String, String> {
+        let r = match &id {
+            Some(id) => c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): card }}, "s"]]))?,
+            None => {
+                let mut cc = card.clone();
+                cc.retain(|_, v| !v.is_null());
+                cc.insert("@type".into(), json!("Card"));
+                cc.insert("version".into(), json!("1.0"));
+                cc.insert("uid".into(), json!(new_uid()));
+                let b = book.clone().or_else(|| crate::contacts::default_book_for(c));
+                let Some(b) = b else { return Err("No address book".into()) };
+                cc.insert("addressBookIds".into(), json!({ b: true }));
+                c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": cc}}, "s"]]))?
+            }
+        };
+        if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+        for k in ["notCreated", "notUpdated"] {
+            if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) {
+                let props = e["properties"].as_array().map(|p| p.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+                return Err(format!("{}{}", crate::jmap::set_error(e), if props.starts_with("media") { "\u{1}media" } else { "" }));
+            }
+        }
+        Ok(r[0][1]["created"]["c"]["id"].as_str().map(String::from).or(id.clone()).unwrap_or_default())
+    };
+    let res = match new_photo {
+        None => { card.insert("media".into(), if media.is_empty() { Value::Null } else { Value::Object(media) }); write(&card) }
+        Some((key, mime, bytes)) => {
+            use base64::Engine;
+            let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+            // Stalwart 1.0 keeps photos as blobs; 0.16 refuses blobIds in media: retry inline
+            let blob = c.upload(bytes.clone(), &mime).ok().map(|b| b.0);
+            let mut with = media.clone();
+            let res = match blob {
+                Some(b) => {
+                    with.insert(key.clone(), json!({"@type": "Media", "kind": "photo", "blobId": b, "mediaType": mime}));
+                    card.insert("media".into(), Value::Object(with));
+                    write(&card)
                 }
+                None => Err("\u{1}media".into()),
             };
-            if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-            for k in ["notCreated", "notUpdated"] {
-                if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) {
-                    let props = e["properties"].as_array().map(|p| p.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
-                    return Err(format!("{}{}", crate::jmap::set_error(e), if props.starts_with("media") { "\u{1}media" } else { "" }));
+            match res {
+                Err(e) if e.ends_with("\u{1}media") => {
+                    media.insert(key, json!({"@type": "Media", "kind": "photo", "uri": uri, "mediaType": mime}));
+                    card.insert("media".into(), Value::Object(media));
+                    write(&card)
                 }
+                r => r,
             }
-            Ok(r[0][1]["created"]["c"]["id"].as_str().map(String::from).or(id.clone()).unwrap_or_default())
-        };
-        let res = match new_photo {
-            None => { card.insert("media".into(), if media.is_empty() { Value::Null } else { Value::Object(media) }); write(&card) }
-            Some((key, mime, bytes)) => {
-                use base64::Engine;
-                let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
-                // Stalwart 1.0 keeps photos as blobs; 0.16 refuses blobIds in media: retry inline
-                let blob = c.upload(bytes.clone(), &mime).ok().map(|b| b.0);
-                let mut with = media.clone();
-                let res = match blob {
-                    Some(b) => {
-                        with.insert(key.clone(), json!({"@type": "Media", "kind": "photo", "blobId": b, "mediaType": mime}));
-                        card.insert("media".into(), Value::Object(with));
-                        write(&card)
-                    }
-                    None => Err("\u{1}media".into()),
-                };
-                match res {
-                    Err(e) if e.ends_with("\u{1}media") => {
-                        media.insert(key, json!({"@type": "Media", "kind": "photo", "uri": uri, "mediaType": mime}));
-                        card.insert("media".into(), Value::Object(media));
-                        write(&card)
-                    }
-                    r => r,
-                }
-            }
-        };
-        let new_photo_buf = match &photo { PhotoEdit::New(_, b) => decode_image(b), _ => None };
-        let removed = matches!(photo, PhotoEdit::Removed);
-        let _ = w.upgrade_in_event_loop(move |u| match res {
-            Ok(id) => {
-                S.with(|s| { let mut s = s.borrow_mut(); if removed { s.photos.insert(id.clone(), None); } else if let Some(b) = new_photo_buf { s.photos.insert(id.clone(), Some(b)); } else { s.photos.remove(&id); } });
-                u.global::<CtX>().set_status("".into());
-                u.set_ct_editing(false);
-                crate::mail::show_toast(&u, "Contact saved", false);
-                crate::contacts::reload_then_select(&u, c, &id);
-            }
-            Err(e) => u.global::<CtX>().set_status(e.trim_end_matches("\u{1}media").to_string().into()),
-        });
-    });
+        }
+    };
+    res.map_err(|e| e.trim_end_matches("\u{1}media").to_string())
 }
 
 // ---------------- duplicates ----------------
@@ -746,55 +662,58 @@ fn card_summary(c: &Value) -> String {
     bits.join(" · ")
 }
 
-pub fn render_dupes(u: &AppWindow) {
-    let groups = dupe_groups();
+/// A card's row in the duplicates view: its group, a summary, whether the merge keeps it and
+/// whether it is the first of its group.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CtDupe {
+    pub group: i32,
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub keep: bool,
+    pub first: bool,
+}
+
+/// The duplicates view's rows for these groups (from `dupe_groups`).
+pub fn dupe_rows(groups: &[Vec<Value>]) -> Vec<CtDupe> {
     let mut rows = vec![];
-    let mut ids = vec![];
     for (gi, g) in groups.iter().enumerate() {
         let keep = crate::contact_merge::plan(g).map(|p| p.keep["id"].clone()).unwrap_or(Value::Null);
-        ids.push(g.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect::<Vec<_>>());
         for (i, c) in g.iter().enumerate() {
-            rows.push(CtDupe { group: gi as i32, id: c["id"].as_str().unwrap_or("").into(), name: crate::contacts::display_name(c).into(), detail: card_summary(c).into(), keep: c["id"] == keep, first: i == 0 });
+            rows.push(CtDupe { group: gi as i32, id: c["id"].as_str().unwrap_or("").into(), name: crate::contacts::display_name(c), detail: card_summary(c), keep: c["id"] == keep, first: i == 0 });
         }
     }
-    S.with(|s| s.borrow_mut().groups = ids);
-    let g = u.global::<CtX>();
-    g.set_dupe_groups(groups.len() as i32);
-    g.set_dupes(to_model(rows));
+    rows
 }
 
 pub fn dupe_ids() -> std::collections::HashSet<String> {
     dupe_groups().into_iter().flatten().filter_map(|c| c["id"].as_str().map(String::from)).collect()
 }
 
-fn merge(u: &AppWindow, c: Arc<Client>, group: i32) {
-    let ids = S.with(|s| s.borrow().groups.get(group as usize).cloned()).unwrap_or_default();
-    let cards: Vec<Value> = crate::contacts::cards().into_iter().filter(|x| x["id"].as_str().is_some_and(|i| ids.iter().any(|y| y == i))).collect();
-    let Some(plan) = crate::contact_merge::plan(&cards).filter(|_| cards.len() > 1) else { return };
-    let moves = crate::contact_merge::group_moves(&crate::contacts::groups(), &plan.keep, &plan.others);
+/// What merging a duplicate group sends: the kept card's patch and the groups' new member maps
+/// (`groups`: the loaded group cards), and the cards to destroy. `None`: nothing to merge.
+pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Option<(Map<String, Value>, Vec<Value>)> {
+    let plan = crate::contact_merge::plan(cards).filter(|_| cards.len() > 1)?;
+    let moves = crate::contact_merge::group_moves(groups, &plan.keep, &plan.others);
     let keep_id = plan.keep["id"].as_str().unwrap_or("").to_string();
     let mut update = Map::new();
-    if !plan.patch.is_empty() { update.insert(keep_id.clone(), Value::Object(plan.patch.clone())); }
+    if !plan.patch.is_empty() { update.insert(keep_id, Value::Object(plan.patch.clone())); }
     for (gid, members) in moves { update.insert(gid, json!({"members": members})); }
-    let destroy: Vec<Value> = plan.others.iter().map(|o| o["id"].clone()).collect();
-    let w = u.as_weak();
-    u.global::<CtX>().set_dupe_status("Merging…".into());
-    std::thread::spawn(move || {
-        let acc = c.account_for(CAP);
-        // update first: a failed update leaves every card in place
-        let res = c.call(json!([["ContactCard/set", {"accountId": acc, "update": update}, "u"]])).and_then(|r| {
-            if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-            if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
-            let d = c.call(json!([["ContactCard/set", {"accountId": acc, "destroy": destroy}, "d"]]))?;
-            if let Some(e) = d[0][1]["notDestroyed"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
-            Ok(())
-        });
-        let _ = w.upgrade_in_event_loop(move |u| {
-            u.global::<CtX>().set_dupe_status(match &res { Ok(()) => "Merged.".into(), Err(e) => format!("Not merged: {e}").into() });
-            S.with(|s| s.borrow_mut().photos.remove(&keep_id));
-            crate::contacts::reload_then(&u, c, |u| render_dupes(u));
-        });
-    });
+    Some((update, plan.others.iter().map(|o| o["id"].clone()).collect()))
+}
+
+/// Merge a duplicate group into the card the merge plan keeps: the kept card patched and the
+/// groups (`groups`: the loaded group cards, `contacts::groups` on the UI thread) moved over first
+/// (a failed update leaves every card in place), then the others destroyed.
+pub fn merge(c: &Client, cards: &[Value], groups: &[Value]) -> Result<(), String> {
+    let Some((update, destroy)) = merge_plan(cards, groups) else { return Ok(()) };
+    let acc = c.account_for(CAP);
+    let r = c.call(json!([["ContactCard/set", {"accountId": acc, "update": update}, "u"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
+    let d = c.call(json!([["ContactCard/set", {"accountId": acc, "destroy": destroy}, "d"]]))?;
+    if let Some(e) = d[0][1]["notDestroyed"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
+    Ok(())
 }
 
 // ---------------- import / export ----------------
@@ -828,12 +747,21 @@ pub fn export_file_name(display_name: &str) -> String {
     format!("{stem}.vcf")
 }
 
-fn start_import(u: &AppWindow) {
-    let Some(files) = crate::automation::pick_files() else { return };
+/// vCard files read for import: the cards (at most `MAX_CARDS`), the indexes of those already
+/// in the address books, and the summary line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportPlan {
+    pub cards: Vec<Value>,
+    pub dupes: Vec<usize>,
+    pub summary: String,
+}
+
+/// Read vCard files for import; Err with the message to show when none holds a contact.
+pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
     let mut cards = vec![];
     let mut names = vec![];
     let mut notes: Vec<String> = vec![];
-    for f in &files {
+    for f in files {
         // at most 4 bytes a character: a bigger file is above the limit whatever it holds
         let bytes = match read_capped(f, crate::vcard::MAX_FILE_CHARS * 4) {
             Ok(Some(b)) => b,
@@ -847,25 +775,17 @@ fn start_import(u: &AppWindow) {
         if !note.is_empty() { notes.push(note); }
         names.push(f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     }
-    let g = u.global::<CtX>();
     notes.dedup();
     if cards.is_empty() {
-        let msg = if notes.is_empty() { "No contacts found in that file. Pick a .vcf (vCard) file.".to_string() } else { notes.join(" ") };
-        crate::mail::show_toast(u, &msg, false);
-        return;
+        return Err(if notes.is_empty() { "No contacts found in that file. Pick a .vcf (vCard) file.".to_string() } else { notes.join(" ") });
     }
     // all the files together stay within the card limit too
     if cards.len() > crate::vcard::MAX_CARDS { cards.truncate(crate::vcard::MAX_CARDS); notes.push(format!("Only the first {} contacts were read.", crate::vcard::MAX_CARDS)); }
     let dupes = crate::vcard::detect_duplicates(&crate::contacts::cards(), &cards);
     let n = cards.len();
-    books_model(u);
-    g.set_import_title("Import contacts".into());
     let note = if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) };
-    g.set_import_summary(format!("{n} contact{} in {}.{note}", if n == 1 { "" } else { "s" }, names.join(", ")).into());
-    g.set_import_dupes(dupes.len() as i32);
-    g.set_import_skip_dupes(true);
-    S.with(|s| { let mut s = s.borrow_mut(); s.import = cards; s.import_dupes = dupes; });
-    g.set_import_open(true);
+    let summary = format!("{n} contact{} in {}.{note}", if n == 1 { "" } else { "s" }, names.join(", "));
+    Ok(ImportPlan { cards, dupes, summary })
 }
 
 /// The cards to create: duplicates left out when asked, every card in `book`, a uid for
@@ -881,42 +801,30 @@ pub fn import_batch(cards: &[Value], dupes: &[usize], skip: bool, book: &str) ->
     }).collect()
 }
 
-fn run_import(u: &AppWindow, c: Arc<Client>) {
-    let g = u.global::<CtX>();
-    let skip = g.get_import_skip_dupes();
-    let book = crate::contacts::books().get(g.get_import_book().max(0) as usize).and_then(|b| b["id"].as_str().map(String::from));
-    let (cards, dupes) = S.with(|s| { let s = s.borrow(); (s.import.clone(), s.import_dupes.clone()) });
-    g.set_import_busy(true);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let acc = c.account_for(CAP);
-        let res: Result<(usize, Vec<String>), String> = (|| {
-            let book = book.or_else(|| crate::contacts::default_book_for(&c)).ok_or("No address book to import into")?;
-            let batch = import_batch(&cards, &dupes, skip, &book);
-            let (mut ok, mut bad) = (0, vec![]);
-            for chunk in batch.chunks(c.max_set().min(100)) {
-                let create: Map<String, Value> = chunk.iter().enumerate().map(|(i, x)| (format!("i{i}"), x.clone())).collect();
-                let r = c.call(json!([["ContactCard/set", {"accountId": acc, "create": create}, "s"]]))?;
-                if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-                ok += r[0][1]["created"].as_object().map(|m| m.len()).unwrap_or(0);
-                if let Some(m) = r[0][1]["notCreated"].as_object() { bad.extend(m.values().map(crate::jmap::set_error)); }
-            }
-            Ok((ok, bad))
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let g = u.global::<CtX>();
-            g.set_import_busy(false);
-            g.set_import_open(false);
-            let msg = match res {
-                Ok((n, bad)) if bad.is_empty() => format!("Imported {n} contact{}", if n == 1 { "" } else { "s" }),
-                Ok((n, bad)) => format!("Imported {n}; {} not imported: {}", bad.len(), bad.first().cloned().unwrap_or_default()),
-                Err(e) => format!("Import failed: {e}"),
-            };
-            crate::mail::show_toast(&u, &msg, false);
-            S.with(|s| s.borrow_mut().import.clear());
-            crate::contacts::reload_then(&u, c, |_| {});
-        });
-    });
+/// Create the imported cards in `book` (else the default book), in chunks: (created, the
+/// errors of those refused).
+pub fn import_cards(c: &Client, cards: &[Value], dupes: &[usize], skip: bool, book: Option<String>) -> Result<(usize, Vec<String>), String> {
+    let acc = c.account_for(CAP);
+    let book = book.or_else(|| crate::contacts::default_book_for(c)).ok_or("No address book to import into")?;
+    let batch = import_batch(cards, dupes, skip, &book);
+    let (mut ok, mut bad) = (0, vec![]);
+    for chunk in batch.chunks(c.max_set().min(100)) {
+        let create: Map<String, Value> = chunk.iter().enumerate().map(|(i, x)| (format!("i{i}"), x.clone())).collect();
+        let r = c.call(json!([["ContactCard/set", {"accountId": acc, "create": create}, "s"]]))?;
+        if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+        ok += r[0][1]["created"].as_object().map(|m| m.len()).unwrap_or(0);
+        if let Some(m) = r[0][1]["notCreated"].as_object() { bad.extend(m.values().map(crate::jmap::set_error)); }
+    }
+    Ok((ok, bad))
+}
+
+/// The message after an import.
+pub fn import_message(res: &Result<(usize, Vec<String>), String>) -> String {
+    match res {
+        Ok((n, bad)) if bad.is_empty() => format!("Imported {n} contact{}", if *n == 1 { "" } else { "s" }),
+        Ok((n, bad)) => format!("Imported {n}; {} not imported: {}", bad.len(), bad.first().cloned().unwrap_or_default()),
+        Err(e) => format!("Import failed: {e}"),
+    }
 }
 
 /// Blob photos turned into data: URIs so the vCard carries the bytes (Bulwark
@@ -941,27 +849,20 @@ fn inline_media(c: &Client, cards: &mut [Value]) {
     }
 }
 
-fn export(u: &AppWindow, c: Option<Arc<Client>>, cards: Vec<Value>, name: &str) {
-    if cards.is_empty() { crate::mail::show_toast(u, "No contacts to export", false); return; }
-    let Some(path) = crate::automation::save_file(name, "vCard", &["vcf"]) else { return };
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let mut cards = cards;
-        if let Some(c) = &c { inline_media(c, &mut cards); }
-        let n = cards.len();
-        let res = std::fs::write(&path, crate::vcard::generate(&cards));
-        let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_toast(&u, &match res {
-            Ok(()) => format!("Exported {n} contact{} to {}", if n == 1 { "" } else { "s" }, path.display()),
-            Err(e) => format!("Export failed: {e}"),
-        }, false));
-    });
+/// Write cards to a vCard file, blob photos inlined; the number written.
+pub fn write_vcards(c: Option<&Client>, mut cards: Vec<Value>, path: &std::path::Path) -> Result<usize, String> {
+    if cards.is_empty() { return Err("No contacts to export".into()); }
+    if let Some(c) = c { inline_media(c, &mut cards); }
+    std::fs::write(path, crate::vcard::generate(&cards)).map_err(|e| format!("Export failed: {e}"))?;
+    Ok(cards.len())
 }
 
-/// Export the contacts the list shows (all, or the open address book, group or category).
-pub fn export_all(u: &AppWindow, c: Option<Arc<Client>>) {
+/// The contacts an export of the list takes (all, or the open address book, group or
+/// category); with nothing picked the groups go too.
+pub fn export_cards() -> Vec<Value> {
     let mut cards = crate::contacts::shown_cards();
     if crate::contacts::current_filter().is_empty() { cards.extend(crate::contacts::groups()); }
-    export(u, c, cards, "contacts.vcf");
+    cards
 }
 
 // ---------------- directory (RFC 9670 principals) ----------------
@@ -1001,28 +902,23 @@ pub fn fetch_directory(c: &Client) -> Result<(Vec<Value>, bool), String> {
     Ok((all, false))
 }
 
-pub fn load_directory(u: &AppWindow, c: Arc<Client>) {
-    let g = u.global::<CtX>();
-    if S.with(|s| s.borrow().dir_loaded) { return; }
-    g.set_dir_status("Loading the directory…".into());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = fetch_directory(&c);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let g = u.global::<CtX>();
-            match res {
-                Ok((mut list, restricted)) => {
-                    list.retain(|p| p["type"] != "resource" || p["email"].is_string());
-                    list.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_lowercase());
-                    g.set_dir_status(if list.is_empty() { "The directory is empty, or your server does not list it.".into() }
-                        else if restricted { "Your server only shows the accounts you already know (directory queries are off).".into() } else { "".into() });
-                    S.with(|s| { let mut s = s.borrow_mut(); s.directory = list; s.dir_loaded = true; });
-                }
-                Err(e) => g.set_dir_status(format!("The directory could not be loaded: {e}").into()),
-            }
-            crate::contacts::render(&u);
-        });
-    });
+/// The directory was loaded already (UI thread): no need to read it again.
+pub fn directory_loaded() -> bool { S.with(|s| s.borrow().dir_loaded) }
+
+/// Read the server directory (blocking): people and groups, resources only with an address, by
+/// name, with the note to show over it (empty when none). Keep it with [`set_directory`].
+pub fn load_directory(c: &Client) -> Result<(Vec<Value>, String), String> {
+    let (mut list, restricted) = fetch_directory(c).map_err(|e| format!("The directory could not be loaded: {e}"))?;
+    list.retain(|p| p["type"] != "resource" || p["email"].is_string());
+    list.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_lowercase());
+    let note = if list.is_empty() { "The directory is empty, or your server does not list it." }
+        else if restricted { "Your server only shows the accounts you already know (directory queries are off)." } else { "" };
+    Ok((list, note.into()))
+}
+
+/// Keep the directory [`load_directory`] read (UI thread).
+pub fn set_directory(list: Vec<Value>) {
+    S.with(|s| { let mut s = s.borrow_mut(); s.directory = list; s.dir_loaded = true; });
 }
 
 pub fn directory() -> Vec<Value> { S.with(|s| s.borrow().directory.clone()) }
@@ -1037,128 +933,27 @@ pub fn principal_card(p: &Value) -> Value {
     c
 }
 
-pub fn show_principal(u: &AppWindow, id: &str) {
-    let Some(p) = directory().into_iter().find(|p| p["id"] == id) else { return };
-    let card = principal_card(&p);
-    let g = u.global::<CtX>();
-    g.set_lines(to_model(detail_lines(&card, chrono::Local::now().date_naive())));
-    g.set_subtitle(match p["type"].as_str() { Some("group") => "Group on this server", Some("location") => "Location", Some("resource") => "Resource", _ => "Account on this server" }.into());
-    g.set_chips(to_model(vec![SharedString::from("Directory")]));
-    g.set_has_photo(false);
-    g.set_directory_entry(true);
+/// The subtitle of a directory entry's detail.
+pub fn principal_subtitle(p: &Value) -> &'static str {
+    match p["type"].as_str() { Some("group") => "Group on this server", Some("location") => "Location", Some("resource") => "Resource", _ => "Account on this server" }
 }
 
-fn add_from_directory(u: &AppWindow, c: Arc<Client>) {
-    let id = u.get_ct_id().to_string();
-    let Some(p) = directory().into_iter().find(|p| format!("dir:{}", p["id"].as_str().unwrap_or("")) == id) else { return };
-    let mut card = principal_card(&p);
+/// The directory entry for "dir:ID" or the bare id (UI thread).
+pub fn directory_entry(id: &str) -> Option<Value> {
+    let pid = id.strip_prefix("dir:").unwrap_or(id);
+    directory().into_iter().find(|p| p["id"] == pid)
+}
+
+/// Add directory entry `p` ([`directory_entry`]) to the default address book.
+pub fn add_from_directory(c: &Client, p: &Value) -> Result<(), String> {
+    let mut card = principal_card(p);
     if let Some(o) = card.as_object_mut() { o.remove("addresses"); if o.get("kind") == Some(&json!("individual")) { o.remove("kind"); } }
-    let book = crate::contacts::default_book_for(&c);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let acc = c.account_for(CAP);
-        let res = (|| {
-            let b = book.ok_or("No address book")?;
-            card["@type"] = json!("Card"); card["version"] = json!("1.0"); card["uid"] = json!(new_uid()); card["addressBookIds"] = json!({ b: true });
-            let r = c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": card}}, "s"]]))?;
-            if let Some(e) = r[0][1]["notCreated"]["c"].as_object() { return Err(crate::jmap::set_error(&Value::Object(e.clone()))); }
-            Ok(())
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            crate::mail::show_toast(&u, &match res { Ok(()) => "Added to your contacts".to_string(), Err(e) => format!("Not added: {e}") }, false);
-            crate::contacts::reload_then(&u, c, |_| {});
-        });
-    });
-}
-
-// ---------------- wiring ----------------
-
-fn act(u: &AppWindow, c: Option<Arc<Client>>, kind: &str, value: &str) {
-    match kind {
-        "mail" => if let Some(c) = c { crate::compose::open(u, c, crate::compose::ComposeKind::New, None); u.set_c_to(value.into()); },
-        "url" => { if value.starts_with("http://") || value.starts_with("https://") { crate::oauth::open_browser(value); } }
-        "tel" => { u.global::<CtX>().set_status("".into()); crate::oauth::open_browser(&format!("tel:{}", value.replace(' ', ""))); }
-        _ => {}
-    }
-}
-
-pub fn wire(ui: &AppWindow, st: ClientSlot) {
-    let g = ui.global::<CtX>();
-    let client = move |st: &ClientSlot| st.lock().unwrap().clone();
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_act(move |k, v| act(&w.unwrap(), client(&s), &k, &v));
-    let w = ui.as_weak();
-    g.on_add_field(move |section| {
-        let u = w.unwrap();
-        S.with(|s| {
-            let mut s = s.borrow_mut();
-            let kind = match section.as_str() { "phone" => 1, "email" | "address" | "url" | "im" => 0, _ => 0 };
-            // insert after the section's last entry so the order stays as shown
-            let at = s.ed.fields.iter().rposition(|f| f.section == section.as_str()).map(|i| i + 1).unwrap_or(s.ed.fields.len());
-            s.ed.fields.insert(at, Field { section: section.to_string(), kind, ..Default::default() });
-        });
-        render_fields(&u);
-    });
-    let w = ui.as_weak();
-    g.on_remove_field(move |i| { S.with(|s| { let mut s = s.borrow_mut(); if (i as usize) < s.ed.fields.len() { s.ed.fields.remove(i as usize); } }); render_fields(&w.unwrap()); });
-    g.on_set_field(move |i, part, v| S.with(|s| {
-        if let Some(f) = s.borrow_mut().ed.fields.get_mut(i as usize) {
-            let v = v.to_string();
-            match part.as_str() { "a" => f.a = v, "b" => f.b = v, "c" => f.c = v, "d" => f.d = v, "e" => f.e = v, _ => {} }
-        }
-    }));
-    let w = ui.as_weak();
-    g.on_set_kind(move |i, k, k2| { S.with(|s| if let Some(f) = s.borrow_mut().ed.fields.get_mut(i as usize) { f.kind = k; f.kind2 = k2; }); render_fields(&w.unwrap()); });
-    let w = ui.as_weak();
-    g.on_pick_photo(move || {
-        let u = w.unwrap();
-        let Some(files) = crate::automation::pick_files() else { return };
-        // a file above the limit is refused on its size, before it is read
-        let Some(bytes) = files.first().and_then(|f| read_capped(f, crate::vcard::MAX_IMAGE_BYTES).transpose()) else { return };
-        let bytes = match bytes { Ok(b) => b, Err(e) => { u.global::<CtX>().set_status(e.into()); return } };
-        match shrink_photo(&bytes) {
-            Ok((mime, jpeg)) => {
-                if let Some(buf) = decode_image(&jpeg) { u.global::<CtX>().set_edit_photo(Image::from_rgba8(buf)); u.global::<CtX>().set_edit_has_photo(true); }
-                S.with(|s| s.borrow_mut().ed.photo = PhotoEdit::New(mime, jpeg));
-            }
-            Err(e) => u.global::<CtX>().set_status(e.into()),
-        }
-    });
-    let w = ui.as_weak();
-    g.on_clear_photo(move || { S.with(|s| s.borrow_mut().ed.photo = PhotoEdit::Removed); w.unwrap().global::<CtX>().set_edit_has_photo(false); });
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_save(move || { if let Some(c) = client(&s) { save(&w.unwrap(), c); } });
-    let w = ui.as_weak();
-    g.on_cancel(move || { let u = w.unwrap(); u.set_ct_editing(false); let id = u.get_ct_id(); u.invoke_ct_select(id); });
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_merge(move |grp| { if let Some(c) = client(&s) { merge(&w.unwrap(), c, grp); } });
-    let w = ui.as_weak();
-    g.on_open(move |id| w.unwrap().invoke_ct_select(id));
-    let w = ui.as_weak();
-    g.on_import_file(move || start_import(&w.unwrap()));
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_import_run(move || { if let Some(c) = client(&s) { run_import(&w.unwrap(), c); } });
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_export_all(move || export_all(&w.unwrap(), client(&s)));
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_export_one(move || {
-        let u = w.unwrap();
-        let id = u.get_ct_id().to_string();
-        let Some(card) = crate::contacts::cards().into_iter().chain(crate::contacts::groups()).find(|c| c["id"] == id.as_str()) else { return };
-        let name = export_file_name(&crate::contacts::display_name(&card));
-        export(&u, client(&s), vec![card], &name);
-    });
-    let (w, s) = (ui.as_weak(), st.clone());
-    g.on_add_from_directory(move || { if let Some(c) = client(&s) { add_from_directory(&w.unwrap(), c); } });
-}
-
-/// Settings > Contacts buttons.
-pub fn settings_button(u: &AppWindow, c: Option<Arc<Client>>, key: &str) -> bool {
-    match key {
-        "contacts.import" => { start_import(u); true }
-        "contacts.export" => { export_all(u, c); true }
-        _ => false,
-    }
+    let b = crate::contacts::default_book_for(c).ok_or("No address book")?;
+    let acc = c.account_for(CAP);
+    card["@type"] = json!("Card"); card["version"] = json!("1.0"); card["uid"] = json!(new_uid()); card["addressBookIds"] = json!({ b: true });
+    let r = c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": card}}, "s"]]))?;
+    if let Some(e) = r[0][1]["notCreated"]["c"].as_object() { return Err(crate::jmap::set_error(&Value::Object(e.clone()))); }
+    Ok(())
 }
 
 #[cfg(test)]

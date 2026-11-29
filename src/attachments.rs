@@ -3,13 +3,10 @@
 //! 10 MB shows its own picture, fetched and scaled down in the background (and kept for the
 //! session), anything else its kind.
 use crate::jmap::Client;
-use crate::{AppWindow, AttCard};
+use crate::ui_types::Raster;
 use serde_json::Value;
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use crate::ui_types::{SharedPixelBuffer, Rgba8Pixel};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Bulwark fetches thumbnails for image attachments up to this size.
 const MAX_PREVIEW_BYTES: u64 = 10_000_000;
@@ -18,7 +15,7 @@ const THUMB: u32 = 80;
 const CACHE_MAX: usize = 200;
 
 thread_local! {
-    static THUMBS: RefCell<HashMap<String, SharedPixelBuffer<Rgba8Pixel>>> = RefCell::new(HashMap::new());
+    static THUMBS: RefCell<HashMap<String, Raster>> = RefCell::new(HashMap::new());
 }
 
 /// "report.final.pdf" -> ("report.final", "PDF"); a leading dot or none gives no extension.
@@ -138,26 +135,14 @@ pub fn reader_name(i: usize) -> Option<String> {
     crate::CUR_MSG.with(|x| x.borrow().as_ref().and_then(|(_, atts)| atts.get(i).and_then(|a| a["name"].as_str().map(String::from))))
 }
 
-/// Give attachment `i` of the open message a new name: the reader's chips and cards show it
-/// and saved copies (Save as, Download all) use it; the message on the server is untouched.
-pub fn rename_in_reader(u: &AppWindow, i: usize, new: &str) {
+/// Give attachment `i` of the open message a new name: saved copies (Save as, Download all)
+/// use it; the message on the server is untouched.
+pub fn rename_in_reader(i: usize, new: &str) {
     crate::CUR_MSG.with(|x| {
         if let Some((_, atts)) = x.borrow_mut().as_mut() {
             if let Some(a) = atts.get_mut(i) { a["name"] = Value::String(new.to_string()); a["renamed"] = Value::Bool(true); }
         }
     });
-    let rows = u.get_attachments();
-    for k in 0..rows.row_count() {
-        if let Some(mut r) = rows.row_data(k) {
-            if r.index == i as i32 { r.name = new.into(); rows.set_row_data(k, r); }
-        }
-    }
-    let cards = u.get_att_cards();
-    for k in 0..cards.row_count() {
-        if let Some(mut c) = cards.row_data(k) {
-            if c.index == i as i32 { let (stem, ext) = split_name(new); c.stem = stem.into(); c.ext = ext.into(); cards.set_row_data(k, c); }
-        }
-    }
 }
 
 /// An image the app can draw a thumbnail of (the image crate's decoders), within the size cap.
@@ -180,61 +165,68 @@ pub fn summary(atts: &[Value]) -> String {
 }
 
 /// Decode an image and scale it to fill a square thumbnail (cropping the overflow).
-pub fn thumbnail(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+pub fn thumbnail(bytes: &[u8]) -> Option<Raster> {
     let img = image::load_from_memory(bytes).ok()?;
     let t = img.resize_to_fill(THUMB, THUMB, image::imageops::FilterType::Triangle).to_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(t.as_raw(), t.width(), t.height()))
+    Some(Raster::new(t))
 }
 
-/// Fill the reader's attachment cards for message `id` (the open one), then fetch the image
-/// thumbnails it lacks. `atts` are the listed attachments in Att index order.
-pub fn show(u: &AppWindow, c: Arc<Client>, id: &str, atts: &[Value]) {
+/// One attachment card: the name split into stem and kind, the size, and the thumbnail once
+/// there is one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttCard {
+    pub index: i32,
+    pub stem: String,
+    pub ext: String,
+    pub size: String,
+    pub thumb: Option<Raster>,
+    pub has_thumb: bool,
+}
+
+/// The reader's attachment cards for `atts` (listed attachments in Att index order), with the
+/// thumbnails already fetched this session; empty when the cards are not wanted (the setting
+/// is off or no file is an image).
+pub fn cards(atts: &[Value]) -> Vec<AttCard> {
     let enabled = crate::settings::bool_pref("attachmentImagePreviewsEnabled", true);
-    if !wanted(atts, enabled) {
-        u.set_att_cards(ModelRc::default());
-        return;
-    }
-    let cards: Vec<AttCard> = atts.iter().enumerate().map(|(i, a)| {
+    if !wanted(atts, enabled) { return vec![]; }
+    atts.iter().enumerate().map(|(i, a)| {
         let (stem, ext) = split_name(a["name"].as_str().unwrap_or("attachment"));
-        let cached = a["blobId"].as_str().and_then(|b| THUMBS.with(|t| t.borrow().get(b).cloned()));
+        let cached = a["blobId"].as_str().and_then(cached_thumb);
         AttCard {
             index: i as i32,
-            stem: stem.into(),
-            ext: ext.into(),
-            size: crate::human_size(a["size"].as_u64().unwrap_or(0)).into(),
+            stem,
+            ext,
+            size: crate::human_size(a["size"].as_u64().unwrap_or(0)),
             has_thumb: cached.is_some(),
-            thumb: cached.map(crate::ui_types::Image::from_rgba8).unwrap_or_default(),
+            thumb: cached,
         }
-    }).collect();
-    u.set_att_summary(summary(atts).into());
-    u.set_att_cards(ModelRc::new(VecModel::from(cards)));
-    let todo: Vec<(usize, String, String, String)> = atts.iter().enumerate()
+    }).collect()
+}
+
+/// A thumbnail fetched earlier this session.
+pub fn cached_thumb(blob: &str) -> Option<Raster> { THUMBS.with(|t| t.borrow().get(blob).cloned()) }
+
+/// Keep a fetched thumbnail for the session (UI thread).
+pub fn remember_thumb(blob: String, buf: Raster) {
+    THUMBS.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() >= CACHE_MAX { t.clear(); }
+        t.insert(blob, buf);
+    });
+}
+
+/// The thumbnails `atts` still lacks: (index, blobId, name, type) of each previewable image.
+pub fn thumbs_to_fetch(atts: &[Value]) -> Vec<(usize, String, String, String)> {
+    atts.iter().enumerate()
         .filter(|(_, a)| previewable(a))
         .filter_map(|(i, a)| Some((i, a["blobId"].as_str()?.to_string(), a["name"].as_str().unwrap_or("image").to_string(), a["type"].as_str().unwrap_or("").to_string())))
-        .filter(|(_, b, _, _)| THUMBS.with(|t| !t.borrow().contains_key(b)))
-        .collect();
-    if todo.is_empty() { return; }
-    let (w, id) = (u.as_weak(), id.to_string());
-    std::thread::spawn(move || {
-        for (i, blob, name, mime) in todo {
-            let Some(buf) = c.download(&blob, &name, &mime).ok().and_then(|b| thumbnail(&b)) else { continue };
-            let (id, blob) = (id.clone(), blob.clone());
-            let _ = w.upgrade_in_event_loop(move |u| {
-                THUMBS.with(|t| {
-                    let mut t = t.borrow_mut();
-                    if t.len() >= CACHE_MAX { t.clear(); }
-                    t.insert(blob, buf.clone());
-                });
-                if u.get_current_mail().as_str() != id { return; }
-                let m = u.get_att_cards();
-                if let Some(mut card) = m.row_data(i) {
-                    card.thumb = crate::ui_types::Image::from_rgba8(buf);
-                    card.has_thumb = true;
-                    m.set_row_data(i, card);
-                }
-            });
-        }
-    });
+        .filter(|(_, b, _, _)| cached_thumb(b).is_none())
+        .collect()
+}
+
+/// Download one image attachment and scale it to a thumbnail (blocking: a worker thread).
+pub fn fetch_thumb(c: &Client, blob: &str, name: &str, mime: &str) -> Option<Raster> {
+    c.download(blob, name, mime).ok().and_then(|b| thumbnail(&b))
 }
 
 #[cfg(test)]

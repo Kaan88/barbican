@@ -1,9 +1,26 @@
 //! Stalwart administration (feature: entering an admin API key enables a separate Admin tab).
 //! Stalwart 1.0 exposes management objects over JMAP (capability `urn:stalwart:jmap`,
 //! types prefixed `x:`), authorised with `Authorization: Bearer <api key or token>`.
-use crate::{AdminRow, AppWindow};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, ModelRc, VecModel};
+
+/// One row of an admin table: an object id and up to four display columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdminRow {
+    pub id: String,
+    pub c1: String,
+    pub c2: String,
+    pub c3: String,
+    pub c4: String,
+}
+
+/// A loaded admin page: column titles, rows, overview tiles (label, value) and a note.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdminPage {
+    pub cols: Vec<String>,
+    pub rows: Vec<AdminRow>,
+    pub tiles: Vec<(String, String)>,
+    pub note: String,
+}
 
 const CAP: &str = "urn:stalwart:jmap";
 
@@ -61,6 +78,8 @@ pub struct Admin {
     api: String,
     key: String,
     account: Option<String>,
+    /// The raw objects of the last `list`, for picking columns when the known ones are empty.
+    last: std::cell::RefCell<Vec<Value>>,
 }
 
 impl Admin {
@@ -73,6 +92,7 @@ impl Admin {
         Some(Admin {
             http: reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().ok()?,
             api, key, account: c.session["primaryAccounts"][CAP].as_str().map(String::from),
+            last: Default::default(),
         })
     }
 
@@ -95,8 +115,7 @@ impl Admin {
     /// query + get of an x: type.
     pub fn list(&self, ty: &str, limit: usize, sort: Option<Value>) -> Result<(usize, Vec<Value>), String> {
         let r = self.list_inner(ty, limit, sort)?;
-        let copy = r.1.clone();
-        LAST_SEND.lock().unwrap().replace(copy);
+        *self.last.borrow_mut() = r.1.clone();
         Ok(r)
     }
 
@@ -138,175 +157,136 @@ pub fn subs(section: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Load an admin section: overview, accounts, domains, queue, logs, reports, tasks, cluster, actions.
-pub fn load(u: &AppWindow, c: std::sync::Arc<crate::jmap::Client>, section: &str) {
-    if section == "overview" {
-        crate::dashboard::load(u, c, u.get_dash_tab().max(0) as usize, u.get_dash_range().clamp(0, 3) as usize);
-        return;
-    }
-    let w = u.as_weak();
-    let section = section.to_string();
-    // sub-page: keep the current one when it belongs to this section, else the first
-    let sl = subs(&section);
-    let cur = u.get_admin_sub().to_string();
-    let sub = if sl.iter().any(|(k, _)| *k == cur) { cur } else { sl.first().map(|(k, _)| k.to_string()).unwrap_or_default() };
-    u.set_admin_sub(sub.clone().into());
-    crate::listsync::sync_into(&u.get_admin_subs(), sl.iter().map(|(k, l)| row(k, [l.to_string(), String::new(), String::new(), String::new()])).collect::<Vec<_>>(), |r| r.id.clone(), |a, b| a == b, |m| u.set_admin_subs(m));
-    u.set_admin_note("".into());
-    // a different page: drop the previous page's rows/columns so they never show under the new title
-    {
-        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-        let key = format!("{section}/{sub}");
-        let mut last = LAST.lock().unwrap();
-        if *last != key {
-            u.set_admin_rows(ModelRc::default());
-            u.set_admin_cols(ModelRc::default());
-            *last = key;
-        }
-    }
-    u.set_admin_status("Loading…".into());
-    std::thread::spawn(move || {
-        let Some(a) = Admin::new(&c) else {
-            let _ = w.upgrade_in_event_loop(|u| u.set_admin_status("Add a Stalwart admin API key in Settings → Admin.".into()));
-            return;
-        };
-        let mut note = String::new();
-        let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {
-            Ok(match section.as_str() {
-                "accounts" => {
-                    let doms: std::collections::HashMap<String, String> = a.list("Domain", 500, None).map(|(_, d)| d.iter()
-                        .filter_map(|x| Some((x["id"].as_str()?.to_string(), x["name"].as_str()?.to_string()))).collect()).unwrap_or_default();
-                    let (_, l) = a.list("Account", 500, None)?;
-                    let l: Vec<Value> = l.into_iter().map(|mut x| {
-                        let d = x["domainId"].as_str().and_then(|i| doms.get(i)).cloned().unwrap_or_default();
-                        if !d.is_empty() { x["domainId"] = json!(d.clone()); x["name"] = json!(format!("{}@{d}", x["name"].as_str().unwrap_or(""))); }
-                        x
-                    }).collect();
-                    (vec!["Name".into(), "Domain".into(), "Type".into(), "Quota".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["domainId"]), s(&x["@type"]), s(&x["quota"])])).collect(), vec![])
-                }
-                "domains" => {
-                    let (_, l) = a.list("Domain", 500, None)?;
-                    (vec!["Domain".into(), "Description".into(), "".into(), "".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["description"]), String::new(), String::new()])).collect(), vec![])
-                }
-                "queue" => {
-                    let (_, l) = a.list("QueuedMessage", 500, None)?;
-                    (vec!["Recipients".into(), "From".into(), "Next retry".into(), "Size".into()],
-                     l.iter().map(|x| {
-                         let rc = x["recipients"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                         row(x["id"].as_str().unwrap_or(""), [rc, s(&x["returnPath"]), when(&x["nextRetry"]), crate::human_size(x["size"].as_u64().unwrap_or(0))])
-                     }).collect(), vec![])
-                }
-                "logs" => {
-                    let (_, l) = a.list("Log", 200, Some(json!([{"property": "timestamp", "isAscending": false}])))
-                        .or_else(|_| a.list("Log", 200, None))
-                        .map_err(|e| if e.contains("serverUnavailable") || e.contains("unavailable") {
-                            "Logs are not available: the server has no log store configured (Settings → Telemetry → Logging in Stalwart).".to_string()
-                        } else { e })?;
-                    (vec!["Time".into(), "Level".into(), "Event".into(), "Details".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [when(&x["timestamp"]), s(&x["level"]), s(&x["event"]), s(&x["details"])])).collect(), vec![])
-                }
-                "reports" => {
-                    let (_, l) = a.list("DmarcExternalReport", 200, None)?;
-                    (vec!["Reporter".into(), "Received".into(), "Period".into(), "Expires".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [
-                         s(&x["from"]), when(&x["receivedAt"]),
-                         format!("{} – {}", when(&x["report"]["dateRangeStart"]), when(&x["report"]["dateRangeEnd"])),
-                         when(&x["expiresAt"]),
-                     ])).collect(), vec![])
-                }
-                // Tasks: x:Task ("Scheduled"), its "Failed" view (filter status = Failed) and
-                // x:IndexQueueStatus, as in Stalwart's WebUI navigation (Management → Tasks).
-                "tasks" if sub == "index" => {
-                    note = "Search index processing per account and index.".into();
-                    let (_, l) = a.list("IndexQueueStatus", 500, None)?;
-                    (vec!["Index".into(), "Partition".into(), "Queued (updates / deletions)".into(), "Status".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), index_row(x))).collect(), vec![])
-                }
-                "tasks" => {
-                    let failed = sub == "failed";
-                    note = if failed { "Background tasks that failed permanently and need operator action." } else { "Background tasks scheduled for execution, soonest first." }.into();
-                    let mut q = json!({"limit": 500, "calculateTotal": true});
-                    if failed { q["filter"] = json!({"status": "Failed"}); } else { q["sort"] = json!([{"property": "due", "isAscending": true}]); }
-                    let r = a.call("x:Task/query", q)?;
-                    let ids = r["ids"].clone();
-                    let l = if ids.as_array().is_none_or(|v| v.is_empty()) { vec![] } else {
-                        a.call("x:Task/get", json!({"ids": ids}))?["list"].as_array().cloned().unwrap_or_default()
-                    };
-                    LAST_SEND.lock().unwrap().replace(l.clone());
-                    (vec!["Task type".into(), "Due".into(), "Status".into(), "Details".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), task_row(x))).collect(), vec![])
-                }
-                // Cluster: x:ClusterNode (Management → Cluster) and x:ClusterRole (Settings → Cluster → Roles);
-                // the x:Coordinator singleton tells whether clustering is on.
-                "cluster" if sub == "roles" => {
-                    note = "Cluster node roles with their enabled tasks and listeners.".into();
-                    let (_, l) = a.list("ClusterRole", 500, None)?;
-                    (vec!["Name".into(), "Description".into(), "Tasks".into(), "Listeners".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["description"]), group_summary(&x["tasks"]), group_summary(&x["listeners"])])).collect(), vec![])
-                }
-                "cluster" => {
-                    let coord = a.call("x:Coordinator/get", json!({"ids": ["singleton"]})).ok()
-                        .and_then(|r| r["list"][0]["@type"].as_str().map(String::from));
-                    note = match coord.as_deref() {
-                        Some("Disabled") => "Coordinator: disabled (this server runs as a single node).".into(),
-                        Some(t) => format!("Coordinator: {}. Nodes with their last lease renewal and status.", coordinator_label(t)),
-                        None => "Nodes in the cluster with their last lease renewal and status.".into(),
-                    };
-                    let r = a.call("x:ClusterNode/query", json!({"limit": 500, "sort": [{"property": "nodeId", "isAscending": true}]}))?;
-                    let ids = r["ids"].clone();
-                    let l = if ids.as_array().is_none_or(|v| v.is_empty()) { vec![] } else {
-                        a.call("x:ClusterNode/get", json!({"ids": ids}))?["list"].as_array().cloned().unwrap_or_default()
-                    };
-                    (vec!["Node ID".into(), "Hostname".into(), "Last renewal".into(), "Status".into()],
-                     l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), node_row(x))).collect(), vec![])
-                }
-                "actions" => {
-                    note = "Server management actions (x:Action). Each one asks before it runs.".into();
-                    (vec!["Action".into(), "Group".into(), "Input".into(), "".into()],
-                     ACTIONS.iter().map(|(k, label, _)| {
-                         let (g, n) = split_label(label);
-                         let how = if form_fields(k).is_empty() { "" } else { "Asks for input" };
-                         row(k, [n.to_string(), g.to_string(), how.to_string(), String::new()])
-                     }).collect(), vec![])
-                }
-                _ => {
-                    let mut tiles = vec![];
-                    for (label, ty) in [("Domains", "Domain"), ("Accounts", "Account"), ("Queued messages", "QueuedMessage"), ("DMARC reports", "DmarcExternalReport")] {
-                        let n = a.call(&format!("x:{ty}/query"), json!({"limit": 0, "calculateTotal": true}))
-                            .map(|r| r["total"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()))
-                            .unwrap_or_else(|e| format!("— ({e})"));
-                        tiles.push((label.to_string(), n));
-                    }
-                    (vec![], vec![], tiles)
-                }
-            })
-        })();
-        let last = LAST_SEND.lock().unwrap().take().unwrap_or_default();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            // a late answer for a page the user already left is dropped
-            if u.get_admin_section().as_str() != section || u.get_admin_sub().as_str() != sub { return; }
-            match res {
-                Ok((cols, rows, tiles)) => {
-                    LAST.with(|l| *l.borrow_mut() = last);
-                    let (cols, rows) = if !rows.is_empty() && rows.iter().all(|r| r.c1.is_empty() && r.c2.is_empty()) {
-                        LAST.with(|l| auto_columns(&l.borrow()))
-                    } else { (cols, rows) };
-                    // incremental: a refresh keeps the hovered row and the scroll position
-                    crate::listsync::sync_into(&u.get_admin_cols(), cols.into_iter().map(Into::into).collect::<Vec<crate::ui_types::SharedString>>(), |c| c.clone(), |a, b| a == b, |m| u.set_admin_cols(m));
-                    crate::listsync::sync_into(&u.get_admin_rows(), rows, |r| format!("{}{}", r.id, r.c1), |a, b| a == b, |m| u.set_admin_rows(m));
-                    crate::listsync::sync_into(&u.get_admin_tiles(), tiles.into_iter().map(|(a, b)| AdminRow { id: "".into(), c1: a.into(), c2: b.into(), c3: "".into(), c4: "".into() }).collect::<Vec<_>>(), |r| r.c1.clone(), |a, b| a == b, |m| u.set_admin_tiles(m));
-                    u.set_admin_note(note.into());
-                    u.set_admin_status("".into());
-                }
-                Err(e) => {
-                    u.set_admin_rows(ModelRc::default());
-                    u.set_admin_status(e.into());
-                }
+/// The sub-page to show for `section`: `current` when it belongs to the section, else the first.
+pub fn pick_sub(section: &str, current: &str) -> String {
+    let sl = subs(section);
+    if sl.iter().any(|(k, _)| *k == current) { current.to_string() } else { sl.first().map(|(k, _)| k.to_string()).unwrap_or_default() }
+}
+
+/// Fetch an admin section (accounts, domains, queue, logs, reports, tasks, cluster, actions; anything
+/// else gives the overview tiles) with its sub-page (see `pick_sub`). Blocking: call off the UI thread.
+pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Result<AdminPage, String> {
+    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → Admin.".to_string())?;
+    let mut note = String::new();
+    let mut raw: Option<Vec<Value>> = None;
+    let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {
+        Ok(match section {
+            "accounts" => {
+                let doms: std::collections::HashMap<String, String> = a.list("Domain", 500, None).map(|(_, d)| d.iter()
+                    .filter_map(|x| Some((x["id"].as_str()?.to_string(), x["name"].as_str()?.to_string()))).collect()).unwrap_or_default();
+                let (_, l) = a.list("Account", 500, None)?;
+                let l: Vec<Value> = l.into_iter().map(|mut x| {
+                    let d = x["domainId"].as_str().and_then(|i| doms.get(i)).cloned().unwrap_or_default();
+                    if !d.is_empty() { x["domainId"] = json!(d.clone()); x["name"] = json!(format!("{}@{d}", x["name"].as_str().unwrap_or(""))); }
+                    x
+                }).collect();
+                (vec!["Name".into(), "Domain".into(), "Type".into(), "Quota".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["domainId"]), s(&x["@type"]), s(&x["quota"])])).collect(), vec![])
             }
-        });
-    });
+            "domains" => {
+                let (_, l) = a.list("Domain", 500, None)?;
+                (vec!["Domain".into(), "Description".into(), "".into(), "".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["description"]), String::new(), String::new()])).collect(), vec![])
+            }
+            "queue" => {
+                let (_, l) = a.list("QueuedMessage", 500, None)?;
+                (vec!["Recipients".into(), "From".into(), "Next retry".into(), "Size".into()],
+                 l.iter().map(|x| {
+                     let rc = x["recipients"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                     row(x["id"].as_str().unwrap_or(""), [rc, s(&x["returnPath"]), when(&x["nextRetry"]), crate::human_size(x["size"].as_u64().unwrap_or(0))])
+                 }).collect(), vec![])
+            }
+            "logs" => {
+                let (_, l) = a.list("Log", 200, Some(json!([{"property": "timestamp", "isAscending": false}])))
+                    .or_else(|_| a.list("Log", 200, None))
+                    .map_err(|e| if e.contains("serverUnavailable") || e.contains("unavailable") {
+                        "Logs are not available: the server has no log store configured (Settings → Telemetry → Logging in Stalwart).".to_string()
+                    } else { e })?;
+                (vec!["Time".into(), "Level".into(), "Event".into(), "Details".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [when(&x["timestamp"]), s(&x["level"]), s(&x["event"]), s(&x["details"])])).collect(), vec![])
+            }
+            "reports" => {
+                let (_, l) = a.list("DmarcExternalReport", 200, None)?;
+                (vec!["Reporter".into(), "Received".into(), "Period".into(), "Expires".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [
+                     s(&x["from"]), when(&x["receivedAt"]),
+                     format!("{} – {}", when(&x["report"]["dateRangeStart"]), when(&x["report"]["dateRangeEnd"])),
+                     when(&x["expiresAt"]),
+                 ])).collect(), vec![])
+            }
+            // Tasks: x:Task ("Scheduled"), its "Failed" view (filter status = Failed) and
+            // x:IndexQueueStatus, as in Stalwart's WebUI navigation (Management → Tasks).
+            "tasks" if sub == "index" => {
+                note = "Search index processing per account and index.".into();
+                let (_, l) = a.list("IndexQueueStatus", 500, None)?;
+                (vec!["Index".into(), "Partition".into(), "Queued (updates / deletions)".into(), "Status".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), index_row(x))).collect(), vec![])
+            }
+            "tasks" => {
+                let failed = sub == "failed";
+                note = if failed { "Background tasks that failed permanently and need operator action." } else { "Background tasks scheduled for execution, soonest first." }.into();
+                let mut q = json!({"limit": 500, "calculateTotal": true});
+                if failed { q["filter"] = json!({"status": "Failed"}); } else { q["sort"] = json!([{"property": "due", "isAscending": true}]); }
+                let r = a.call("x:Task/query", q)?;
+                let ids = r["ids"].clone();
+                let l = if ids.as_array().is_none_or(|v| v.is_empty()) { vec![] } else {
+                    a.call("x:Task/get", json!({"ids": ids}))?["list"].as_array().cloned().unwrap_or_default()
+                };
+                raw = Some(l.clone());
+                (vec!["Task type".into(), "Due".into(), "Status".into(), "Details".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), task_row(x))).collect(), vec![])
+            }
+            // Cluster: x:ClusterNode (Management → Cluster) and x:ClusterRole (Settings → Cluster → Roles);
+            // the x:Coordinator singleton tells whether clustering is on.
+            "cluster" if sub == "roles" => {
+                note = "Cluster node roles with their enabled tasks and listeners.".into();
+                let (_, l) = a.list("ClusterRole", 500, None)?;
+                (vec!["Name".into(), "Description".into(), "Tasks".into(), "Listeners".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["description"]), group_summary(&x["tasks"]), group_summary(&x["listeners"])])).collect(), vec![])
+            }
+            "cluster" => {
+                let coord = a.call("x:Coordinator/get", json!({"ids": ["singleton"]})).ok()
+                    .and_then(|r| r["list"][0]["@type"].as_str().map(String::from));
+                note = match coord.as_deref() {
+                    Some("Disabled") => "Coordinator: disabled (this server runs as a single node).".into(),
+                    Some(t) => format!("Coordinator: {}. Nodes with their last lease renewal and status.", coordinator_label(t)),
+                    None => "Nodes in the cluster with their last lease renewal and status.".into(),
+                };
+                let r = a.call("x:ClusterNode/query", json!({"limit": 500, "sort": [{"property": "nodeId", "isAscending": true}]}))?;
+                let ids = r["ids"].clone();
+                let l = if ids.as_array().is_none_or(|v| v.is_empty()) { vec![] } else {
+                    a.call("x:ClusterNode/get", json!({"ids": ids}))?["list"].as_array().cloned().unwrap_or_default()
+                };
+                (vec!["Node ID".into(), "Hostname".into(), "Last renewal".into(), "Status".into()],
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), node_row(x))).collect(), vec![])
+            }
+            "actions" => {
+                note = "Server management actions (x:Action). Each one asks before it runs.".into();
+                (vec!["Action".into(), "Group".into(), "Input".into(), "".into()],
+                 ACTIONS.iter().map(|(k, label, _)| {
+                     let (g, n) = split_label(label);
+                     let how = if form_fields(k).is_empty() { "" } else { "Asks for input" };
+                     row(k, [n.to_string(), g.to_string(), how.to_string(), String::new()])
+                 }).collect(), vec![])
+            }
+            _ => {
+                let mut tiles = vec![];
+                for (label, ty) in [("Domains", "Domain"), ("Accounts", "Account"), ("Queued messages", "QueuedMessage"), ("DMARC reports", "DmarcExternalReport")] {
+                    let n = a.call(&format!("x:{ty}/query"), json!({"limit": 0, "calculateTotal": true}))
+                        .map(|r| r["total"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()))
+                        .unwrap_or_else(|e| format!("— ({e})"));
+                    tiles.push((label.to_string(), n));
+                }
+                (vec![], vec![], tiles)
+            }
+        })
+    })();
+    let (cols, rows, tiles) = res?;
+    // the known columns came out empty: pick them from what the server actually returned
+    let (cols, rows) = if !rows.is_empty() && rows.iter().all(|r| r.c1.is_empty() && r.c2.is_empty()) {
+        auto_columns(&raw.unwrap_or_else(|| a.last.take()))
+    } else { (cols, rows) };
+    Ok(AdminPage { cols, rows, tiles, note })
 }
 
 // ---------------------------------------------------------------- tasks, cluster
@@ -475,51 +455,13 @@ pub fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
-thread_local! {
-    static FORM: std::cell::RefCell<(String, std::collections::HashMap<String, String>)> = std::cell::RefCell::new(Default::default());
-}
-
-/// A click on an action: open its form, or the confirmation for actions without input.
-pub fn action_open(u: &AppWindow, id: &str) {
-    let Some((_, label, desc)) = ACTIONS.iter().find(|(k, _, _)| *k == id) else { return };
-    FORM.with(|f| *f.borrow_mut() = (id.to_string(), Default::default()));
-    let fields = form_fields(id);
-    u.set_admin_dlg_title(split_label(label).1.into());
-    u.set_admin_dlg_text((*desc).into());
-    u.set_admin_dlg_fields(ModelRc::new(VecModel::from(fields.iter().map(|(k, l, kind)| row(k, [l.to_string(), String::new(), kind.to_string(), String::new()])).collect::<Vec<_>>())));
-    u.set_admin_dlg_result(ModelRc::default());
-    u.set_admin_dlg(if fields.is_empty() { "confirm".into() } else { "form".into() });
-}
-
-pub fn action_edit(key: &str, value: &str) {
-    FORM.with(|f| { f.borrow_mut().1.insert(key.to_string(), value.to_string()); });
-}
-
-/// Run the confirmed action (form submitted or "Execute" pressed): x:Action/set create.
-pub fn action_execute(u: &AppWindow, c: std::sync::Arc<crate::jmap::Client>) {
-    let (id, values) = FORM.with(|f| f.borrow().clone());
-    if id.is_empty() { return; }
-    let payload = action_payload(&id, &values);
-    u.set_admin_dlg("running".into());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = Admin::new(&c).ok_or("No admin key".to_string())
-            .and_then(|a| a.call("x:Action/set", json!({"create": {"action-0": payload}})))
-            .and_then(|r| action_result(&r));
-        let _ = w.upgrade_in_event_loop(move |u| {
-            match res {
-                Ok(l) => {
-                    u.set_admin_dlg_text(if l.is_empty() { "The action completed.".into() } else { "The action completed:".into() });
-                    u.set_admin_dlg_result(ModelRc::new(VecModel::from(l.into_iter().map(|(k, v)| row("", [k, v, String::new(), String::new()])).collect::<Vec<_>>())));
-                }
-                Err(e) => {
-                    u.set_admin_dlg_text(format!("The action failed: {e}").into());
-                    u.set_admin_dlg_result(ModelRc::default());
-                }
-            }
-            u.set_admin_dlg("result".into());
-        });
-    });
+/// Run an action with its form values (x:Action/set create) and return its result lines.
+/// Blocking: call off the UI thread.
+pub fn execute_action(c: &crate::jmap::Client, id: &str, values: &std::collections::HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
+    let payload = action_payload(id, values);
+    Admin::new(c).ok_or("No admin key".to_string())
+        .and_then(|a| a.call("x:Action/set", json!({"create": {"action-0": payload}})))
+        .and_then(|r| action_result(&r))
 }
 
 /// Lines of an x:Action/set answer, or its error.
@@ -534,21 +476,10 @@ pub fn action_result(r: &Value) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-// Delete a queued message (cancels delivery).
-pub fn delete_queued(u: &AppWindow, c: std::sync::Arc<crate::jmap::Client>, id: &str) {
-    let w = u.as_weak();
-    let id = id.to_string();
-    std::thread::spawn(move || {
-        let res = Admin::new(&c).ok_or("No admin key".to_string()).and_then(|a| a.call("x:QueuedMessage/set", json!({"destroy": [id]})));
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if let Err(e) = res { crate::mail::show_error(&u, &e); }
-            load(&u, c, "queue");
-        });
-    });
+/// Delete a queued message (cancels delivery). Blocking: call off the UI thread.
+pub fn delete_queued(c: &crate::jmap::Client, id: &str) -> Result<(), String> {
+    Admin::new(c).ok_or("No admin key".to_string()).and_then(|a| a.call("x:QueuedMessage/set", json!({"destroy": [id]}))).map(|_| ())
 }
-
-static LAST_SEND: std::sync::Mutex<Option<Vec<Value>>> = std::sync::Mutex::new(None);
-thread_local! { static LAST: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
 fn short(v: &Value) -> String {
     let t = match v {

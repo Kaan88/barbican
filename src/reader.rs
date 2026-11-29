@@ -5,14 +5,13 @@
 //! invitations (CalendarEvent/parse), attached messages (Email/parse) and the notice for
 //! bodies the server cut off (`isTruncated`).
 //!
-//! The banners live in `RX.banners` (ui/reader.slint); main.rs calls `clear` when a message
-//! starts loading and `loaded` once it is shown. Menus come through ctxmenu.rs (kind "reader",
-//! the attachment menu) and `act` (actions "rx:*" from the list's More menu).
+//! The reader's state for the open message lives in `ST`: `detach` drops it when a message starts
+//! loading and `loaded` fills it once it is shown; `banners` turns it into the banners to draw.
+//! The blocking parts (fetching, sending, saving) are functions a worker thread calls.
 use crate::invite::{self, Method};
 use crate::jmap::Client;
-use crate::{mail, AppWindow, CtxItem, RxAction, RxBannerData, Shared, RX};
+use crate::mail;
 use serde_json::{json, Value};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -287,8 +286,13 @@ pub fn source_shown(text: &str) -> (&str, bool) {
 
 // ---------------------------------------------------------------- state
 
+/// Where a banner's action stands (its buttons and text follow it).
 #[derive(Default, Clone, PartialEq, Debug)]
-enum Step { #[default] Idle, Confirm, Busy, Done(String), Failed(String) }
+pub enum Step { #[default] Idle, Confirm, Busy, Done(String), Failed(String) }
+
+/// A banner whose action has steps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Banner { Unsubscribe, Receipt, FullBody, Phishing, Invite }
 
 struct Invite {
     loading: bool,
@@ -346,28 +350,11 @@ struct State {
 
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
-    static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
-    /// Test messages made through the automation channel (example-org only), for clean-up.
-    #[cfg(feature = "automation-writes")]
-    static TEST_IDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Wire the banner callback (once, at start-up).
-pub fn wire(u: &AppWindow, st: Shared) {
-    SHARED.with(|s| *s.borrow_mut() = Some(st.clone()));
-    let w = u.as_weak();
-    u.global::<RX>().on_action(move |b, a| { if let Some(u) = w.upgrade() { banner_action(&u, &st, &b, &a); } });
-}
-
-/// A message starts loading: drop the previous one's banners and views.
-pub fn clear(u: &AppWindow) {
-    detach();
-    refresh(u);
 }
 
 /// Nothing may act on the message on screen from here on: its state (banners, source view, the
 /// reply target) goes now, before its replacement has arrived, so a late result for it finds
-/// nothing to act on. The window's rows are the caller's to drop (msgload.rs).
+/// nothing to act on.
 pub fn detach() {
     ST.with(|s| *s.borrow_mut() = State::default());
 }
@@ -377,8 +364,19 @@ fn is_open(id: &str) -> bool { ST.with(|s| s.borrow().id == id) }
 /// The reader's state is that of `id` (it is the message on screen).
 pub fn is_showing(id: &str) -> bool { is_open(id) }
 
-/// The open message is shown: work out its banners and start what loads in the background.
-pub fn loaded(u: &AppWindow, c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot) {
+/// What a shown message starts in the background (see [`loaded`]).
+#[derive(Default)]
+pub struct Followup {
+    /// "Always send" read receipts: the message to send one for (its id the server's own).
+    pub auto_receipt: Option<Value>,
+    /// The calendar invitation to read ([`load_invite`]).
+    pub invite: Option<InviteJob>,
+    /// The Files folders are wanted for "Save to Files" ([`load_files`]).
+    pub files: bool,
+}
+
+/// The open message is shown: work out its banners and what loads in the background.
+pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot) -> Followup {
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
     let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
     let shared = mail::shared_account(id).is_some();
@@ -397,77 +395,136 @@ pub fn loaded(u: &AppWindow, c: Arc<Client>, m: &Value, id: &str, prefs: &crate:
             s.invite = Some(Invite { loading: true, error: None, ev: Value::Null, method: Method::Unknown, step: Step::Idle, status: String::new(), organizer_me: false, mine: vec![], trust: None, sender: None, from_me: false, cancel: None, proposal: None });
         }
     });
-    refresh(u);
+    let mut f = Followup::default();
     if auto {
-        let (c2, mut m2, w) = (c.clone(), m.clone(), u.as_weak());
+        let mut m2 = m.clone();
         m2["id"] = json!(crate::unified::real_id(id));
-        std::thread::spawn(move || {
-            if let Err(e) = crate::mdn::send(&c2, &m2, true) {
-                let _ = w.upgrade_in_event_loop(move |u| mail::show_toast(&u, &format!("Read receipt could not be sent: {e}"), false));
-            }
-        });
+        f.auto_receipt = Some(m2);
     }
     if let Some(part) = invite_part {
-        let (c2, w, id2) = (c.clone(), u.as_weak(), id.to_string());
-        let blob = part["blobId"].as_str().unwrap_or("").to_string();
-        // the message's own login answers: its addresses, not the active login's
-        let active = crate::my_addrs_cached();
-        let from = m["from"][0]["email"].as_str().map(String::from);
         // only the results our server wrote count; a header that is there but not ours reads as "present, unverified"
         let trust = trust_of(m, &c);
-        let (auth, has_auth) = (trust.results.clone(), trust.present);
-        std::thread::spawn(move || {
-            let mut mine = if other_login {
-                c2.identities().unwrap_or_default().iter().filter_map(|i| i["email"].as_str().map(String::from)).collect()
-            } else { active };
-            mine.push(c2.username.clone());
-            let res = invite::parse(&c2, &blob).and_then(|(ev, m)| {
-                // the stored copy carries the answer already given
-                let stored = ev["uid"].as_str().and_then(|uid| invite::stored(&c2, uid).ok().flatten());
-                let status = stored.as_ref().and_then(|s| invite::my_participant(s, &mine)).or_else(|| invite::my_participant(&ev, &mine)).map(|p| p.1).unwrap_or_default();
-                // what a cancellation removes or a counter proposal changes, read from the calendar
-                let zone = iana_time_zone::get_timezone().unwrap_or_default();
-                let (mut cancel, mut proposal) = (None, None);
-                if matches!(m, Method::Cancel | Method::Counter) {
-                    if let Some(all) = ev["uid"].as_str().and_then(|uid| invite::stored_all(&c2, uid).ok()) {
-                        if m == Method::Cancel { cancel = Some(invite::cancel_plan(&all, &ev, from.as_deref())); }
-                        else { proposal = invite::proposal(&all, &ev, from.as_deref(), &mine, &zone); }
-                    }
-                }
-                Ok((ev, m, status, cancel, proposal))
-            });
-            let _ = w.upgrade_in_event_loop(move |u| {
-                if !is_open(&id2) { return; }
-                ST.with(|s| if let Some(inv) = s.borrow_mut().invite.as_mut() {
-                    inv.loading = false;
-                    match res {
-                        Ok((ev, m, status, cancel, proposal)) => {
-                            inv.organizer_me = invite::i_organize(&ev, &mine);
-                            // a message the user sent is not assessed (Bulwark: !userIsSender)
-                            let from_me = from.as_deref().is_some_and(|f| mine.iter().any(|x| x.eq_ignore_ascii_case(f)));
-                            inv.trust = if from_me { None } else { invite::trust(&ev, &m, from.as_deref(), &auth, has_auth, &mine) };
-                            inv.sender = from.clone(); inv.from_me = from_me; inv.cancel = cancel; inv.proposal = proposal;
-                            inv.ev = ev; inv.method = m; inv.status = status; inv.mine = mine;
-                        }
-                        Err(e) => inv.error = Some(e),
-                    }
-                });
-                refresh(&u);
-            });
+        f.invite = Some(InviteJob {
+            client: c.clone(),
+            id: id.to_string(),
+            blob: part["blobId"].as_str().unwrap_or("").to_string(),
+            other_login,
+            // the message's own login answers: its addresses, not the active login's
+            active: crate::my_addrs_cached(),
+            from: m["from"][0]["email"].as_str().map(String::from),
+            auth: trust.results.clone(),
+            has_auth: trust.present,
         });
     }
-    if m["attachments"].as_array().is_some_and(|a| !a.is_empty()) && c.has(FILES_CAP) { load_files(u, c); }
+    f.files = m["attachments"].as_array().is_some_and(|a| !a.is_empty()) && c.has(FILES_CAP)
+        && ST.with(|s| { let mut s = s.borrow_mut(); let want = !s.files_loading && s.files.is_none(); if want { s.files_loading = true; } want });
+    f
+}
+
+/// A calendar invitation to read for the open message.
+pub struct InviteJob {
+    client: Arc<Client>,
+    id: String,
+    blob: String,
+    other_login: bool,
+    active: Vec<String>,
+    from: Option<String>,
+    auth: Vec<crate::auth::AuthResult>,
+    has_auth: bool,
+}
+
+/// What reading an invitation found.
+pub struct InviteRead {
+    id: String,
+    mine: Vec<String>,
+    from: Option<String>,
+    auth: Vec<crate::auth::AuthResult>,
+    has_auth: bool,
+    res: Result<(Value, Method, String, Option<invite::CancelPlan>, Option<invite::Proposal>), String>,
+}
+
+/// Read an invitation (blocking: a worker thread): the event, the answer already given, and
+/// what a cancellation removes or a counter proposal changes in the calendar.
+pub fn load_invite(j: InviteJob) -> InviteRead {
+    let c2 = &j.client;
+    let mut mine = if j.other_login {
+        c2.identities().unwrap_or_default().iter().filter_map(|i| i["email"].as_str().map(String::from)).collect()
+    } else { j.active };
+    mine.push(c2.username.clone());
+    let from = j.from;
+    let res = invite::parse(c2, &j.blob).and_then(|(ev, m)| {
+        // the stored copy carries the answer already given
+        let stored = ev["uid"].as_str().and_then(|uid| invite::stored(c2, uid).ok().flatten());
+        let status = stored.as_ref().and_then(|s| invite::my_participant(s, &mine)).or_else(|| invite::my_participant(&ev, &mine)).map(|p| p.1).unwrap_or_default();
+        // what a cancellation removes or a counter proposal changes, read from the calendar
+        let zone = iana_time_zone::get_timezone().unwrap_or_default();
+        let (mut cancel, mut proposal) = (None, None);
+        if matches!(m, Method::Cancel | Method::Counter) {
+            if let Some(all) = ev["uid"].as_str().and_then(|uid| invite::stored_all(c2, uid).ok()) {
+                if m == Method::Cancel { cancel = Some(invite::cancel_plan(&all, &ev, from.as_deref())); }
+                else { proposal = invite::proposal(&all, &ev, from.as_deref(), &mine, &zone); }
+            }
+        }
+        Ok((ev, m, status, cancel, proposal))
+    });
+    InviteRead { id: j.id, mine, from, auth: j.auth, has_auth: j.has_auth, res }
+}
+
+/// An invitation was read: its banner shows it (UI thread). False when the message is no longer open.
+pub fn invite_loaded(r: InviteRead) -> bool {
+    if !is_open(&r.id) { return false; }
+    let InviteRead { mine, from, auth, has_auth, res, .. } = r;
+    ST.with(|s| if let Some(inv) = s.borrow_mut().invite.as_mut() {
+        inv.loading = false;
+        match res {
+            Ok((ev, m, status, cancel, proposal)) => {
+                inv.organizer_me = invite::i_organize(&ev, &mine);
+                // a message the user sent is not assessed (Bulwark: !userIsSender)
+                let from_me = from.as_deref().is_some_and(|f| mine.iter().any(|x| x.eq_ignore_ascii_case(f)));
+                inv.trust = if from_me { None } else { invite::trust(&ev, &m, from.as_deref(), &auth, has_auth, &mine) };
+                inv.sender = from.clone(); inv.from_me = from_me; inv.cancel = cancel; inv.proposal = proposal;
+                inv.ev = ev; inv.method = m; inv.status = status; inv.mine = mine;
+            }
+            Err(e) => inv.error = Some(e),
+        }
+    });
+    true
 }
 
 // ---------------------------------------------------------------- banners
 
+/// A button of a banner (`style`: 0 plain, 1 primary, 2 quiet).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RxAction {
+    pub id: String,
+    pub label: String,
+    pub style: i32,
+    pub enabled: bool,
+}
+
+/// A banner above the open message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RxBannerData {
+    pub id: String,
+    pub tone: String,
+    pub icon: String,
+    pub kicker: String,
+    pub title: String,
+    pub detail: String,
+    pub extra: String,
+    pub actions: Vec<RxAction>,
+}
+
 fn act(id: &str, label: &str, style: i32) -> RxAction { RxAction { id: id.into(), label: label.into(), style, enabled: true } }
 fn act_off(id: &str, label: &str, style: i32) -> RxAction { RxAction { enabled: false, ..act(id, label, style) } }
 
+#[allow(clippy::too_many_arguments)]
 fn banner(id: &str, tone: &str, icon: &str, kicker: &str, title: &str, detail: &str, extra: &str, actions: Vec<RxAction>) -> RxBannerData {
-    RxBannerData { id: id.into(), tone: tone.into(), icon: icon.into(), kicker: kicker.into(), title: title.into(), detail: detail.into(), extra: extra.into(),
-        actions: ModelRc::new(VecModel::from(actions)) }
+    RxBannerData { id: id.into(), tone: tone.into(), icon: icon.into(), kicker: kicker.into(), title: title.into(), detail: detail.into(), extra: extra.into(), actions }
 }
+
+/// The banners of the open message.
+pub fn current_banners() -> Vec<RxBannerData> { ST.with(|s| banners(&s.borrow())) }
 
 fn banners(s: &State) -> Vec<RxBannerData> {
     let mut v = vec![];
@@ -611,308 +668,160 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
     banner("invite", tone, "\u{E787}", kicker, title, &detail, &extra.join("  ·  "), actions)
 }
 
-/// Put the banners of the open message on screen.
-pub fn refresh(u: &AppWindow) {
-    let v = ST.with(|s| banners(&s.borrow()));
-    u.global::<RX>().set_banners(ModelRc::new(VecModel::from(v)));
-}
+// ---------------------------------------------------------------- what the banners do
 
-fn set_step(u: &AppWindow, f: impl FnOnce(&mut State)) {
+/// A step of a banner changed (the banners are drawn again by the caller).
+fn set_step(f: impl FnOnce(&mut State)) {
     ST.with(|s| f(&mut s.borrow_mut()));
-    refresh(u);
 }
 
-fn banner_action(u: &AppWindow, st: &Shared, b: &str, a: &str) {
-    let id = ST.with(|s| s.borrow().id.clone());
-    match (b, a) {
-        ("att", "zip") => download_all(u, st),
-        ("source", "copy") => {
-            let t = ST.with(|s| if let View::Source { full, .. } = &s.borrow().view { full.clone() } else { String::new() });
-            let ok = mail::copy_to_clipboard(&t);
-            mail::show_toast(u, if ok { "Source copied" } else { "Could not copy the source" }, false);
-        }
-        ("source", "save") => save_eml(u, st),
-        ("source", "close") => close_view(u),
-        ("eml", "back") => { let cur = u.get_current_mail(); if !cur.is_empty() { u.invoke_open_mail(cur); } }
-        ("trunc", "full") => load_full_body(u),
-        ("mdn", "ignore") => {
-            // $MDNSent is the RFC 3503 flag every client honours: the request is suppressed everywhere
-            let c = ST.with(|s| s.borrow().client.clone());
-            set_step(u, |s| s.mdn = false);
-            if let Some(c) = c { std::thread::spawn(move || { let _ = c.set_keyword(&[crate::unified::real_id(&id).to_string()], "$mdnsent", true); }); }
-        }
-        ("mdn", "send") => {
-            let (c, m) = ST.with(|s| (s.borrow().client.clone(), s.borrow().msg.clone()));
-            let Some(c) = c else { return };
-            set_step(u, |s| s.mdn_step = Step::Busy);
-            let w = u.as_weak();
-            std::thread::spawn(move || {
-                let mut m = m;
-                m["id"] = json!(crate::unified::real_id(&id));
-                let res = crate::mdn::send(&c, &m, false);
-                let _ = w.upgrade_in_event_loop(move |u| {
-                    if !is_open(&id) { return; }
-                    set_step(&u, |s| s.mdn_step = match res { Ok(()) => Step::Done("Read receipt sent.".into()), Err(e) => Step::Failed(e) });
-                });
-            });
-        }
-        ("phish", "cancel" | "dismiss") => set_step(u, |s| s.phish_step = Step::Idle),
-        ("phish", "confirm") => report_phishing(u),
-        ("unsub", "start") => set_step(u, |s| s.unsub_step = Step::Confirm),
-        ("unsub", "cancel") => set_step(u, |s| s.unsub_step = Step::Idle),
-        ("unsub", "dismiss") => set_step(u, |s| s.unsub_hidden = true),
-        ("unsub", "confirm") => unsubscribe(u, st),
-        ("invite", status) if matches!(status, "accepted" | "tentative" | "declined") => {
-            // the login the message belongs to answers (the unified inbox mixes logins)
-            let got = ST.with(|s| { let s = s.borrow(); s.invite.as_ref().map(|i| (i.ev.clone(), i.mine.clone())).zip(s.client.clone()) });
-            let Some(((ev, mine), c)) = got else { return };
-            let status = status.to_string();
-            set_step(u, |s| if let Some(i) = s.invite.as_mut() { i.step = Step::Busy; });
-            let w = u.as_weak();
-            std::thread::spawn(move || {
-                let res = invite::answer(&c, &ev, &mine, &status);
-                let _ = w.upgrade_in_event_loop(move |u| {
-                    if !is_open(&id) { return; }
-                    set_step(&u, |s| if let Some(i) = s.invite.as_mut() {
-                        match res {
-                            Ok(_) => { i.status = status.clone(); i.step = Step::Done("Response sent".into()); }
-                            Err(e) => i.step = Step::Failed(e),
-                        }
-                    });
-                    if u.get_app() == 1 { u.invoke_cal_nav("".into()); }
-                });
-            });
-        }
-        ("invite", "remove" | "apply") => {
-            // the login the message belongs to writes to its calendar
-            let got = ST.with(|s| { let s = s.borrow(); s.invite.as_ref().map(|i| (i.ev.clone(), i.mine.clone(), i.sender.clone())).zip(s.client.clone()) });
-            let Some(((ev, mine, sender), c)) = got else { return };
-            let removing = a == "remove";
-            set_step(u, |s| if let Some(i) = s.invite.as_mut() { i.step = Step::Busy; });
-            let w = u.as_weak();
-            std::thread::spawn(move || {
-                let zone = iana_time_zone::get_timezone().unwrap_or_default();
-                let res = if removing { invite::remove_cancelled(&c, &ev, sender.as_deref()) } else { invite::apply_proposal(&c, &ev, sender.as_deref(), &mine, &zone) };
-                let _ = w.upgrade_in_event_loop(move |u| {
-                    if !is_open(&id) { return; }
-                    set_step(&u, |s| if let Some(i) = s.invite.as_mut() {
-                        match res {
-                            Ok(t) => { i.cancel = None; i.proposal = None; i.step = Step::Done(t); }
-                            Err(e) => {
-                                // the event went away or got newer since the mail was opened: stop offering the removal
-                                if removing { if let (Some(r), Some(p)) = (invite::removal_after_error(&e), i.cancel.as_mut()) { p.removal = r; } }
-                                i.step = Step::Failed(e);
-                            }
-                        }
-                    });
-                    if u.get_app() == 1 { u.invoke_cal_nav("".into()); }
-                });
-            });
-        }
-        _ => {}
+/// Banner `b` of message `id` moved to `step` (UI thread; a worker's result hops here first).
+/// False, and nothing changes, when `id` is no longer the open message (a late result for a
+/// message the user left) or it shows no such banner; else draw the banners again.
+pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
+    if id.is_empty() || !is_open(id) { return false; }
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let slot = match b {
+            Banner::Unsubscribe if s.unsub.is_some() => &mut s.unsub_step,
+            Banner::Receipt if s.mdn => &mut s.mdn_step,
+            Banner::FullBody if s.trunc => &mut s.trunc_step,
+            Banner::Phishing if s.client.is_some() => &mut s.phish_step,
+            Banner::Invite => match s.invite.as_mut() { Some(i) => &mut i.step, None => return false },
+            _ => return false,
+        };
+        *slot = step;
+        true
+    })
+}
+
+/// The open message's id and client.
+pub fn open_client() -> (String, Option<Arc<Client>>) {
+    ST.with(|s| (s.borrow().id.clone(), s.borrow().client.clone()))
+}
+
+/// "Report phishing…" asked for from a menu: the banner asks to confirm. Err: what to say
+/// instead (a shared account's message cannot be reported from here).
+pub fn ask_phishing() -> Result<(), String> {
+    if ST.with(|s| mail::shared_account(&s.borrow().id).is_some() || s.borrow().msg["__jmap"].is_string()) {
+        return Err(crate::phishflow::nothing_text(&crate::phishflow::Plan { ok: vec![], shared: 1, skipped: 0 }));
     }
+    set_step(|s| if s.client.is_some() && !s.phish { s.phish_step = Step::Confirm; });
+    Ok(())
 }
 
-/// The confirmed "Report phishing": one report to the address in Settings, then the message goes to
-/// Junk with `$phishing` and is shown with its links off.
-fn report_phishing(u: &AppWindow) {
-    let (c, mut m, id) = ST.with(|s| (s.borrow().client.clone(), s.borrow().msg.clone(), s.borrow().id.clone()));
-    let (Some(c), Some(setup)) = (c, crate::phish::setup_from_settings()) else { return };
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
-    if mail::shared_account(&id).is_some() {
-        set_step(u, |s| s.phish_step = Step::Idle);
-        mail::show_toast(u, &crate::phishflow::nothing_text(&crate::phishflow::Plan { ok: vec![], shared: 1, skipped: 0 }), false);
-        return;
-    }
-    if !crate::phish::is_reportable(&m, &roles) { set_step(u, |s| s.phish_step = Step::Idle); return; }
-    set_step(u, |s| s.phish_step = Step::Busy);
-    let origin = crate::phish::origin_mailbox(&m);
-    m["id"] = json!(crate::unified::real_id(&id));
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let real = crate::unified::real_id(&id).to_string();
-        let res = crate::phish::report(&c, &m, &setup);
-        // reported but not filed: the keyword alone still turns the links off
-        if matches!(res, Err(crate::phish::Failure::NotMoved(_))) { let _ = c.set_keyword(&[real], crate::phish::KEYWORD, true); }
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let addr = setup.address.clone();
-            match res {
-                Ok(()) => {
-                    if is_open(&id) { set_step(&u, |s| { s.phish = true; s.phish_step = Step::Idle; }); }
-                    mail::phishing_filed(&u, c.clone(), &id);
-                    // Undo takes it back to the folder it was in (Bulwark phishing-report-host.tsx)
-                    let undo = origin.map(|origin| crate::phishflow::UndoItem { client: c, id: crate::unified::real_id(&id).to_string(), origin }).into_iter().collect();
-                    crate::phishflow::offer_undo(&u, &crate::phishflow::outcome_text(&addr, 1, &[], &[]), undo);
-                }
-                Err(crate::phish::Failure::NotMoved(e)) => {
-                    if is_open(&id) {
-                        // the keyword is set: the message shows its banner and its links go off
-                        set_step(&u, |s| { s.phish = true; s.phish_step = Step::Idle; });
-                        crate::links_off_now(&u);
-                    }
-                    mail::mark_phishing_local(&id);
-                    mail::show_toast(&u, &format!("Reported to {addr}, but the message could not be moved to Junk: {e}"), false);
-                }
-                Err(crate::phish::Failure::NotReported(e)) => {
-                    if is_open(&id) { set_step(&u, |s| s.phish_step = Step::Failed(e)); }
-                }
-            }
-        });
-    });
+/// A message reported elsewhere was marked `$phishing` (its move to Junk failed or it is in
+/// Junk now): when it is the open one, its banner shows. True when it is the open one (its links
+/// go off now).
+pub fn phishing_reported(id: &str) -> bool {
+    if !is_open(id) { return false; }
+    set_step(|s| { s.phish = true; s.phish_step = Step::Idle; });
+    true
 }
 
-/// A message reported from a list menu was only marked (its move to Junk failed): when it is the
-/// open one, its banner shows and its links go off now.
-pub fn phishing_reported(u: &AppWindow, id: &str) {
-    if !is_open(id) { return; }
-    set_step(u, |s| { s.phish = true; s.phish_step = Step::Idle; });
-    crate::links_off_now(u);
+/// How "Unsubscribe" goes for the open message.
+#[derive(Debug, PartialEq)]
+pub enum UnsubHow {
+    /// RFC 8058 one-click POST to this URL ([`one_click_post`]).
+    Post(String),
+    /// Open this page in the browser.
+    Browser(String),
+    /// Send this unsubscribe mail ([`send_unsubscribe`]).
+    Mail { to: String, subject: Option<String>, body: Option<String> },
+    /// Nothing can be done: why.
+    Invalid(String),
 }
 
-fn unsubscribe(u: &AppWindow, st: &Shared) {
-    let (unsub, m, id) = ST.with(|s| (s.borrow().unsub.clone(), s.borrow().msg.clone(), s.borrow().id.clone()));
-    let Some(un) = unsub else { return };
-    let trust = ST.with(|s| s.borrow().client.clone()).map(|c| trust_of(&m, &c)).unwrap_or_default();
-    if un.prefers_http() {
+/// How to unsubscribe from the open message's list: one click only when the sender's own aligned
+/// DKIM signature vouches for the message, else the page; a mailto link sends a mail.
+pub fn unsub_how() -> Option<UnsubHow> {
+    let (unsub, m, c) = ST.with(|s| (s.borrow().unsub.clone(), s.borrow().msg.clone(), s.borrow().client.clone()));
+    let un = unsub?;
+    let trust = c.map(|c| trust_of(&m, &c)).unwrap_or_default();
+    Some(if un.prefers_http() {
         let url = un.http.clone().unwrap_or_default();
-        if !valid_unsub_url(&url) { set_step(u, |s| s.unsub_step = Step::Failed("The link is not a web address.".into())); return; }
-        if un.one_click && dkim_pass(&trust, m["from"][0]["email"].as_str().unwrap_or("")) {
-            set_step(u, |s| s.unsub_step = Step::Busy);
-            let w = u.as_weak();
-            std::thread::spawn(move || {
-                let res = one_click_post(&url);
-                let _ = w.upgrade_in_event_loop(move |u| {
-                    if !is_open(&id) { return; }
-                    set_step(&u, |s| s.unsub_step = match res { Ok(()) => Step::Done("Unsubscribed".into()), Err(e) => Step::Failed(e) });
-                });
-            });
-        } else {
-            crate::oauth::open_browser(&url);
-            set_step(u, |s| s.unsub_step = Step::Done("Unsubscribe page opened in your browser".into()));
+        if !valid_unsub_url(&url) { UnsubHow::Invalid("The link is not a web address.".into()) }
+        else if un.one_click && dkim_pass(&trust, m["from"][0]["email"].as_str().unwrap_or("")) { UnsubHow::Post(url) }
+        else { UnsubHow::Browser(url) }
+    } else {
+        match un.mailto.as_deref().and_then(unsubscribe_mailto) {
+            Some((to, subject, body)) => UnsubHow::Mail { to, subject, body },
+            None => UnsubHow::Invalid("The unsubscribe address is not valid.".into()),
         }
-        return;
-    }
-    let Some((to, subject, body)) = un.mailto.as_deref().and_then(unsubscribe_mailto) else {
-        set_step(u, |s| s.unsub_step = Step::Failed("The unsubscribe address is not valid.".into()));
-        return;
-    };
-    let Some(c) = crate::login_for(st, &id) else { return };
-    set_step(u, |s| s.unsub_step = Step::Busy);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        // from the identity the newsletter reached
-        let from = c.identities().ok().and_then(|ids| crate::mdn::pick_identity(&ids, &m).and_then(|i| i["email"].as_str().map(String::from))).unwrap_or_default();
-        let o = crate::jmap::Outgoing { from, to, subject: subject.unwrap_or_else(|| "Unsubscribe".into()), text: body.unwrap_or_default(), ..Default::default() };
-        let res = c.send_message(&o).map(|_| ());
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if !is_open(&id) { return; }
-            set_step(&u, |s| s.unsub_step = match res { Ok(()) => Step::Done("Unsubscribe email sent".into()), Err(e) => Step::Failed(e) });
-        });
+    })
+}
+
+/// Send the unsubscribe mail for message `m` from the identity the newsletter reached (blocking).
+pub fn send_unsubscribe(c: &Client, m: &Value, to: String, subject: Option<String>, body: Option<String>) -> Result<(), String> {
+    let from = c.identities().ok().and_then(|ids| crate::mdn::pick_identity(&ids, m).and_then(|i| i["email"].as_str().map(String::from))).unwrap_or_default();
+    let o = crate::jmap::Outgoing { from, to, subject: subject.unwrap_or_else(|| "Unsubscribe".into()), text: body.unwrap_or_default(), ..Default::default() };
+    c.send_message(&o).map(|_| ())
+}
+
+/// "Load full message" (blocking): the whole body of message `m` (row `id`), cid images inlined,
+/// prepared (joined once, sanitised) off the UI thread.
+pub fn fetch_full_body(c: &Client, id: &str, m: &Value) -> Result<(Value, crate::Prepared), String> {
+    let values = c.refetch_body_values(crate::unified::real_id(id))?;
+    let mut m = m.clone();
+    crate::jmap::apply_refetched_bodies(&mut m, values);
+    crate::inline_cid_images(c, &mut m);
+    let prepared = crate::prepare_message_body(&m);
+    Ok((m, prepared))
+}
+
+/// The whole body of the open message arrived: a reopen from the cache gets it too, already
+/// prepared, and the long-message notice goes when nothing is cut any more (UI thread).
+pub fn full_body_loaded(c: &Client, id: &str, m: Value, prepared: crate::Prepared) {
+    if !is_open(id) { return; }
+    crate::CUR_MSG.with(|x| if let Some((cm, _)) = x.borrow_mut().as_mut() { Arc::make_mut(cm)["bodyValues"] = m["bodyValues"].clone(); });
+    crate::bodycache::with(|b| { b.set_bodies(&c.state_key(), id, &m); b.put_prepared(&c.state_key(), id, std::sync::Arc::new(prepared)); });
+    set_step(|s| { s.trunc = displayed_truncated(&m); s.trunc_step = Step::Idle; s.msg = m; });
+}
+
+/// The message source (blocking): its text and the raw bytes (Save .eml writes those, so an
+/// 8-bit message stays byte-identical for its signatures).
+pub fn fetch_source(c: &Client, blob: &str) -> Result<(String, Arc<Vec<u8>>), String> {
+    c.download(blob, "message.eml", "message/rfc822").map(|b| (String::from_utf8_lossy(&b).to_string(), Arc::new(b)))
+}
+
+/// The page the source view shows (the first SOURCE_DISPLAY_LIMIT bytes), and whether it is cut.
+pub fn source_page(full: &str) -> (String, String, bool) {
+    let (shown, cut) = source_shown(full);
+    let html = format!("<pre style=\"font-family:Consolas,'Cascadia Mono',monospace;font-size:12px;white-space:pre-wrap;word-break:break-all;margin:0\">{}</pre>", crate::esc(shown));
+    (html, shown.to_string(), cut)
+}
+
+/// The source view opens for message `id`, keeping `stash` (the message's own body) to go back to.
+/// A second "View source" keeps the body stashed the first time.
+pub fn source_opened(id: &str, raw: Arc<Vec<u8>>, full: String, cut: bool, stash: Option<crate::Current>) -> bool {
+    if !is_open(id) { return false; }
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let stash = match std::mem::take(&mut s.view) { View::Source { stash: old, .. } => old, _ => stash };
+        s.view = View::Source { raw, full, cut, stash };
     });
+    true
 }
 
-fn load_full_body(u: &AppWindow) {
-    let (c, id) = ST.with(|s| (s.borrow().client.clone(), s.borrow().id.clone()));
-    let Some(c) = c else { return };
-    set_step(u, |s| s.trunc_step = Step::Busy);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let real = crate::unified::real_id(&id).to_string();
-        let res = c.refetch_body_values(&real);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if !is_open(&id) { return; }
-            match res {
-                Ok(values) => {
-                    let mut m = ST.with(|s| s.borrow().msg.clone());
-                    crate::jmap::apply_refetched_bodies(&mut m, values);
-                    let (c2, w2, id2) = (c.clone(), u.as_weak(), id.clone());
-                    std::thread::spawn(move || {
-                        crate::inline_cid_images(&c2, &mut m);
-                        // the whole body is prepared (joined once, sanitised) here, off the UI thread
-                        let prepared = crate::prepare_message_body(&m);
-                        let _ = w2.upgrade_in_event_loop(move |u| {
-                            if !is_open(&id2) { return; }
-                            // the same sanitising and remote-content policy as any message: the body
-                            // goes through show_message_body (render_current), never around it; an
-                            // already granted "Load images" stays granted
-                            let allowed = crate::CUR.with(|c| c.borrow().as_ref().is_some_and(|c| c.allow));
-                            // a message marked phishing keeps its links off (the refetched copy may lack $phishing)
-                            let off = crate::CUR.with(|c| c.borrow().as_ref().is_some_and(|c| c.links_off)) || ST.with(|s| s.borrow().phish);
-                            show_message_body(&u, &m, off, prepared.clone());
-                            if allowed {
-                                crate::CUR.with(|c| if let Some(c) = c.borrow_mut().as_mut() { c.allow = true; });
-                                crate::render_current(&u);
-                            }
-                            crate::CUR_MSG.with(|x| if let Some((cm, _)) = x.borrow_mut().as_mut() { Arc::make_mut(cm)["bodyValues"] = m["bodyValues"].clone(); });
-                            // a reopen from the cache gets the whole body too, already prepared
-                            crate::bodycache::with(|b| { b.set_bodies(&c2.state_key(), &id2, &m); b.put_prepared(&c2.state_key(), &id2, std::sync::Arc::new(prepared)); });
-                            set_step(&u, |s| { s.trunc = displayed_truncated(&m); s.trunc_step = Step::Idle; s.msg = m; });
-                        });
-                    });
-                }
-                Err(e) => set_step(&u, |s| s.trunc_step = Step::Failed(e)),
-            }
-        });
-    });
-}
-
-/// Show a message's body in the reader (as main.rs does when a message opens).
-fn show_message_body(u: &AppWindow, m: &Value, links_off: bool, prepared: crate::Prepared) {
-    let links_off = links_off || crate::phish::marked(m);
-    let allow = crate::allow_remote(u, m);
-    crate::CUR.with(|c| *c.borrow_mut() = Some(crate::current_for(prepared, allow, links_off)));
-    crate::render_current(u);
-}
-
-// ---------------------------------------------------------------- source and attached messages
-
-fn view_source(u: &AppWindow) {
-    let (c, m, id) = ST.with(|s| (s.borrow().client.clone(), s.borrow().msg.clone(), s.borrow().id.clone()));
-    let (Some(c), Some(blob)) = (c, m["blobId"].as_str().map(String::from)) else { mail::show_toast(u, "The source is not available.", false); return };
-    mail::show_toast(u, "Loading the source…", false);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = c.download(&blob, "message.eml", "message/rfc822").map(|b| (String::from_utf8_lossy(&b).to_string(), Arc::new(b)));
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if !is_open(&id) { return; }
-            match res {
-                Ok((full, raw)) => {
-                    if u.get_toast().as_str() == "Loading the source…" { u.set_toast("".into()); }
-                    let (shown, cut) = source_shown(&full);
-                    let html = format!("<pre style=\"font-family:Consolas,'Cascadia Mono',monospace;font-size:12px;white-space:pre-wrap;word-break:break-all;margin:0\">{}</pre>", crate::esc(shown));
-                    let shown = shown.to_string();
-                    let stash = crate::CUR.with(|c| c.borrow_mut().take());
-                    ST.with(|s| {
-                        let mut s = s.borrow_mut();
-                        // a second "View source" keeps the message's own body stashed
-                        let stash = match std::mem::take(&mut s.view) { View::Source { stash: old, .. } => old, _ => stash };
-                        s.view = View::Source { raw, full, cut, stash };
-                    });
-                    crate::CUR.with(|c| *c.borrow_mut() = Some(crate::Current { html: Some(html), text: shown, remote: false, allow: false, links_off: ST.with(|s| crate::phish::marked(&s.borrow().msg)), sanitized: None }));
-                    crate::render_current(&u);
-                    refresh(&u);
-                }
-                Err(e) => mail::show_error(&u, &format!("Could not load the source: {e}")),
-            }
-        });
-    });
-}
-
-fn close_view(u: &AppWindow) {
+/// The source view closes: the body it stashed, with its links off when the message was reported
+/// as phishing meanwhile (`links_off`: the shown copy had them off). None: not in the source view.
+pub fn close_source(links_off: bool) -> Option<Option<crate::Current>> {
     let view = ST.with(|s| std::mem::take(&mut s.borrow_mut().view));
     match view {
         View::Source { stash, .. } => {
-            // reported as phishing while its source was shown: the body comes back with its
-            // links off, not with the copy it was stashed as
-            let off = ST.with(|s| s.borrow().phish) || crate::CUR.with(|c| c.borrow().as_ref().is_some_and(|c| c.links_off));
-            crate::CUR.with(|c| *c.borrow_mut() = crate::restore_stashed(stash, off));
-            crate::render_current(u);
-            refresh(u);
+            let off = ST.with(|s| s.borrow().phish) || links_off;
+            Some(crate::restore_stashed(stash, off))
         }
-        View::Eml { .. } => { let cur = u.get_current_mail(); if !cur.is_empty() { u.invoke_open_mail(cur); } }
-        View::Message => {}
+        other => { ST.with(|s| s.borrow_mut().view = other); None }
     }
 }
+
+/// The text of the source view (Copy source).
+pub fn source_text() -> String {
+    ST.with(|s| if let View::Source { full, .. } = &s.borrow().view { full.clone() } else { String::new() })
+}
+
+// ---------------------------------------------------------------- attached messages
 
 /// Open an attached message (message/rfc822 or .eml) in the reader with Email/parse.
 pub fn is_message_attachment(a: &Value) -> bool {
@@ -920,26 +829,13 @@ pub fn is_message_attachment(a: &Value) -> bool {
     t == "message/rfc822" || t == "message/global" || a["name"].as_str().is_some_and(|n| n.to_lowercase().ends_with(".eml"))
 }
 
-pub fn open_eml(u: &AppWindow, c: Arc<Client>, a: Value) {
-    let Some(blob) = a["blobId"].as_str().map(String::from) else { return };
-    let id = u.get_current_mail().to_string();
-    mail::show_toast(u, "Opening the attached message…", false);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = parse_eml(&c, &blob).map(|mut m| {
-            crate::inline_cid_images(&c, &mut m);
-            let prepared = crate::prepare_message_body(&m);
-            (m, prepared)
-        });
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if u.get_current_mail().as_str() != id { return; }
-            if u.get_toast().as_str() == "Opening the attached message…" { u.set_toast("".into()); }
-            match res {
-                Ok((m, prepared)) => show_parsed(&u, &m, prepared),
-                Err(e) => mail::show_error(&u, &format!("Could not open the attached message: {e}")),
-            }
-        });
-    });
+/// Read an attached message (blocking): Email/parse, cid images inlined, the body prepared.
+pub fn fetch_eml(c: &Client, blob: &str) -> Result<(Value, crate::Prepared), String> {
+    parse_eml(c, blob).map(|mut m| {
+        crate::inline_cid_images(c, &mut m);
+        let prepared = crate::prepare_message_body(&m);
+        (m, prepared)
+    })
 }
 
 /// Email/parse of a message blob (RFC 8621 §4.9) with what the reader shows.
@@ -963,127 +859,102 @@ pub fn parse_eml_in(c: &Client, acc: &str, blob: &str) -> Result<Value, String> 
     Ok(m)
 }
 
-fn show_parsed(u: &AppWindow, m: &Value, prepared: crate::Prepared) {
-    let f = &m["from"][0];
+/// The header an attached message shows (its sender's names as written: no "me", no server vouches
+/// for it, so no avatar host).
+pub fn parsed_header(m: &Value) -> crate::msgload::Header {
     let from = mail::sender(m);
-    let email = f["email"].as_str().unwrap_or("").to_string();
-    u.set_r_email(email.into());
-    u.set_r_initials(crate::initials(&from).into());
-    u.set_r_color(mail::tint(&from));
-    u.set_r_flagged(false);
     let names = |k: &str| m[k].as_array().map(|a| a.iter().map(|x| x["name"].as_str().filter(|n| !n.is_empty()).or(x["email"].as_str()).unwrap_or("").to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     let mut to = names("to");
     let cc = names("cc");
     if !cc.is_empty() { to = format!("{to}  ·  Cc: {cc}"); }
-    u.set_r_to(to.into());
     let subject = m["subject"].as_str().unwrap_or("").to_string();
-    u.set_r_subject(if subject.is_empty() { "(no subject)".into() } else { subject.clone().into() });
-    u.set_r_from(from.into());
-    u.set_r_external(crate::message_external(m));
-    u.set_r_date(mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default().into());
-    u.set_thread_msgs(ModelRc::default());
-    u.set_spam_verdict("".into());
-    u.set_spam_detail("".into());
     let hide_inline = crate::settings::bool_pref("hideInlineImageAttachments", true);
     let atts: Vec<Value> = m["attachments"].as_array().cloned().unwrap_or_default().into_iter().filter(|a| !(hide_inline && mail::is_inline_image(a))).collect();
-    let rows: Vec<crate::Att> = atts.iter().enumerate().map(|(i, a)| crate::Att {
-        name: a["name"].as_str().unwrap_or("attachment").into(), size: crate::human_size(a["size"].as_u64().unwrap_or(0)).into(), index: i as i32,
+    let att_rows = atts.iter().enumerate().map(|(i, a)| crate::msgload::Att {
+        name: a["name"].as_str().unwrap_or("attachment").into(), size: crate::human_size(a["size"].as_u64().unwrap_or(0)), index: i as i32,
     }).collect();
-    u.set_attachments(ModelRc::new(VecModel::from(rows)));
-    crate::CUR_MSG.with(|x| *x.borrow_mut() = Some((Arc::new(m.clone()), atts.clone())));
-    if let Some(c) = ST.with(|s| s.borrow().client.clone()) { crate::tnef::expand(u, c, u.get_current_mail().as_str(), &atts); }
-    // the outer message's brand badge and logo are not the inner sender's: no server vouches for
-    // an attached message, so neither is shown for it
-    mail::set_reader_avatar(u, Some(m), "");
-    // an attached message inside a reported one keeps the links off
-    let links_off = crate::CUR.with(|c| c.borrow().as_ref().is_some_and(|c| c.links_off));
-    show_message_body(u, m, links_off, prepared);
-    ST.with(|s| s.borrow_mut().view = View::Eml { subject });
-    refresh(u);
+    crate::msgload::Header {
+        email: m["from"][0]["email"].as_str().unwrap_or("").to_string(),
+        external: crate::message_external(m),
+        from,
+        to,
+        subject: if subject.is_empty() { "(no subject)".into() } else { subject },
+        date: mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+        flagged: false,
+        atts,
+        att_rows,
+        thread_id: None,
+        thread: vec![],
+    }
+}
+
+/// An attached message is shown in the reader: the banner offers the way back.
+pub fn eml_opened(subject: &str) {
+    ST.with(|s| s.borrow_mut().view = View::Eml { subject: subject.to_string() });
 }
 
 // ---------------------------------------------------------------- saving
 
-fn save_eml(u: &AppWindow, st: &Shared) {
-    let (c, m, id) = ST.with(|s| (s.borrow().client.clone(), s.borrow().msg.clone(), s.borrow().id.clone()));
-    let Some(c) = c.or_else(|| crate::client_for(st, &id)) else { return };
-    // Bulwark emailExportFilename by the Downloads settings
-    let name = crate::sanitize_name(&crate::dlnames::eml_save_name(&m));
-    let Some(path) = crate::automation::save_file(&name, "", &[]) else { return };
-    let blob = m["blobId"].as_str().unwrap_or("").to_string();
-    // the copy shown in the source view saves without a second download
-    // (the raw bytes, not the text: an 8-bit message must stay byte-identical for its signatures)
-    let have = ST.with(|s| if let View::Source { raw, .. } = &s.borrow().view { Some(raw.clone()) } else { None });
-    let (w, st2) = (u.as_weak(), st.clone());
-    std::thread::spawn(move || {
-        let res = match have { Some(t) => Ok(t.to_vec()), None => c.download(&blob, &name, "message/rfc822") }
-            .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
-        let ok = res.is_ok();
-        let msg = match res { Ok(()) => format!("Saved {name}"), Err(e) => format!("Could not save: {e}") };
-        let _ = w.upgrade_in_event_loop(move |u| {
-            mail::show_toast(&u, &msg, false);
-            // "After export" (postExportAction): archive or delete the saved message
-            if let Some(a) = crate::dlnames::post_export().filter(|_| ok && !id.is_empty()) { crate::apply_routed(&u, &st2, vec![id], a); }
-        });
-    });
+/// Save the open message as .eml at `path` (blocking): the bytes the source view already holds,
+/// or a download of `blob`.
+pub fn save_eml_to(c: &Client, blob: &str, name: &str, raw: Option<Arc<Vec<u8>>>, path: &std::path::Path) -> Result<(), String> {
+    match raw { Some(t) => Ok(t.to_vec()), None => c.download(blob, name, "message/rfc822") }
+        .and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()))
 }
 
-/// Download every listed attachment into one zip (Bulwark handleDownloadAllAttachments): a
-/// failed attachment is left out and counted, the rest still bundle.
-fn download_all(u: &AppWindow, st: &Shared) {
-    let Some((m, atts)) = crate::CUR_MSG.with(|x| x.borrow().clone()) else { return };
-    if atts.is_empty() { return; }
-    let id = u.get_current_mail().to_string();
-    let Some(c) = ST.with(|s| s.borrow().client.clone()).or_else(|| crate::client_for(st, &id)) else { return };
-    let Some(path) = crate::automation::save_file(&bundle_name(m["subject"].as_str().unwrap_or("")), "", &[]) else { return };
-    mail::show_toast(u, &format!("Downloading {} attachments…", atts.len()), false);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let names = crate::zip::unique_names(&atts.iter().map(crate::attachments::copy_name).collect::<Vec<_>>(), "attachment");
-        let mut entries = vec![];
-        for (a, name) in atts.iter().zip(names) {
-            if let Ok(data) = crate::tnef::fetch(&c, a) {
-                entries.push(crate::zip::Entry { name, data });
-            }
+/// The raw bytes the source view holds, if it is open.
+pub fn source_raw() -> Option<Arc<Vec<u8>>> {
+    ST.with(|s| if let View::Source { raw, .. } = &s.borrow().view { Some(raw.clone()) } else { None })
+}
+
+/// Download every listed attachment into one zip at `path` (Bulwark handleDownloadAllAttachments;
+/// blocking): a failed attachment is left out and counted, the rest still bundle. Returns what
+/// to tell the user.
+pub fn download_all_to(c: &Client, atts: &[Value], path: &std::path::Path) -> String {
+    let names = crate::zip::unique_names(&atts.iter().map(crate::attachments::copy_name).collect::<Vec<_>>(), "attachment");
+    let mut entries = vec![];
+    for (a, name) in atts.iter().zip(names) {
+        if let Ok(data) = crate::tnef::fetch(c, a) {
+            entries.push(crate::zip::Entry { name, data });
         }
-        let omitted = atts.len() - entries.len();
-        let res = if entries.is_empty() { Err("Nothing could be downloaded.".to_string()) } else {
-            crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|z| std::fs::write(&path, z).map_err(|e| e.to_string()))
-        };
-        let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        let msg = match res {
-            Ok(()) if omitted > 0 => format!("Saved {file}. {omitted} attachment{} could not be added.", if omitted == 1 { "" } else { "s" }),
-            Ok(()) => format!("Saved {file}"),
-            Err(e) => format!("Could not download the attachments: {e}"),
-        };
-        let _ = w.upgrade_in_event_loop(move |u| mail::show_toast(&u, &msg, false));
+    }
+    let omitted = atts.len() - entries.len();
+    let res = if entries.is_empty() { Err("Nothing could be downloaded.".to_string()) } else {
+        crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|z| std::fs::write(path, z).map_err(|e| e.to_string()))
+    };
+    let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    match res {
+        Ok(()) if omitted > 0 => format!("Saved {file}. {omitted} attachment{} could not be added.", if omitted == 1 { "" } else { "s" }),
+        Ok(()) => format!("Saved {file}"),
+        Err(e) => format!("Could not download the attachments: {e}"),
+    }
+}
+
+/// The Files account, its draft-18 shape and its own folders (hidden ones and the trash left
+/// out), for "Save to Files" (blocking).
+pub fn load_files(c: &Client) -> Result<(String, bool, Vec<(String, String, i32)>), String> {
+    let acc = c.account_for(FILES_CAP);
+    let draft = c.session["accounts"][&acc]["accountCapabilities"][FILES_CAP].get("supportedNodeTypes").is_some()
+        || c.session["capabilities"][FILES_CAP].get("supportedNodeTypes").is_some();
+    let nodes = c.query_all("FileNode/query", &acc, json!({})).and_then(|ids| {
+        let ids: Vec<Value> = ids.into_iter().collect();
+        c.get_all("FileNode/get", &acc, &ids, Some(&json!(["id", "parentId", "name", "nodeType", "@type", "blobId"])))
+    })?;
+    Ok((acc, draft, folder_tree(&nodes)))
+}
+
+/// The Files folders of the open message `id` arrived (UI thread).
+pub fn files_loaded(id: &str, res: Result<(String, bool, Vec<(String, String, i32)>), String>) {
+    if !is_open(id) { return; }
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.files_loading = false;
+        if let Ok(f) = res { s.files = Some(f); }
     });
 }
 
-/// The Files account's own folders, for "Save to Files" (hidden ones and the trash left out).
-fn load_files(u: &AppWindow, c: Arc<Client>) {
-    if ST.with(|s| s.borrow().files_loading || s.borrow().files.is_some()) { return; }
-    ST.with(|s| s.borrow_mut().files_loading = true);
-    let (w, id) = (u.as_weak(), u.get_current_mail().to_string());
-    std::thread::spawn(move || {
-        let acc = c.account_for(FILES_CAP);
-        let draft = c.session["accounts"][&acc]["accountCapabilities"][FILES_CAP].get("supportedNodeTypes").is_some()
-            || c.session["capabilities"][FILES_CAP].get("supportedNodeTypes").is_some();
-        let res = c.query_all("FileNode/query", &acc, json!({})).and_then(|ids| {
-            let ids: Vec<Value> = ids.into_iter().collect();
-            c.get_all("FileNode/get", &acc, &ids, Some(&json!(["id", "parentId", "name", "nodeType", "@type", "blobId"])))
-        });
-        let folders = res.map(|nodes| folder_tree(&nodes));
-        let _ = w.upgrade_in_event_loop(move |_| {
-            if !is_open(&id) { return; }
-            ST.with(|s| {
-                let mut s = s.borrow_mut();
-                s.files_loading = false;
-                if let Ok(f) = folders { s.files = Some((acc, draft, f)); }
-            });
-        });
-    });
-}
+/// The Files folders loaded for the open message, if any.
+pub fn files() -> Option<(String, bool, Vec<(String, String, i32)>)> { ST.with(|s| s.borrow().files.clone()) }
 
 fn is_dir(n: &Value) -> bool {
     match n["nodeType"].as_str().or(n["@type"].as_str().map(|t| match t { "Directory" => "directory", "File" => "file", _ => "other" })) {
@@ -1123,35 +994,23 @@ pub fn copied_blob(r: &Value, blob: &str) -> Result<String, String> {
     r[0][1]["copied"][blob].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCopied"][blob]))
 }
 
-/// File an attachment into a Files folder by blob id (no download or upload); from another
-/// account (a shared mailbox) it is copied over first with Blob/copy (RFC 8620 §6.3).
-fn save_to_files(u: &AppWindow, st: &Shared, index: i32, folder: &str) {
-    let Some(a) = crate::CUR_MSG.with(|x| x.borrow().as_ref().and_then(|(_, atts)| atts.get(index as usize).cloned())) else { return };
-    let id = u.get_current_mail().to_string();
-    let Some(c) = ST.with(|s| s.borrow().client.clone()).or_else(|| crate::client_for(st, &id)) else { return };
-    let Some((acc, draft, folders)) = ST.with(|s| s.borrow().files.clone()) else { return };
-    let folder_name = if folder.is_empty() { "My files".to_string() } else { folders.iter().find(|f| f.0 == folder).map(|f| f.1.clone()).unwrap_or_default() };
-    let parent = (!folder.is_empty()).then(|| folder.to_string());
-    let mail_acc = mail::shared_account(&id);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res: Result<(), String> = (|| {
-            let mut blob = a["blobId"].as_str().ok_or("The attachment has no content.")?.to_string();
-            // the blob lives in the account the message is in (a shared mailbox's own account)
-            let from = mail_acc.clone().unwrap_or_else(|| c.account.clone());
-            if let Some(req) = blob_copy_request(&from, &acc, &blob) {
-                blob = copied_blob(&Value::Array(c.call(req)?), &blob)?;
-            }
-            let name = a["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("attachment").to_string();
-            let mime = a["type"].as_str().unwrap_or("application/octet-stream").to_string();
-            let node = file_node(draft, parent.as_deref(), &name, &blob, &mime);
-            let r = c.call(json!([["FileNode/set", {"accountId": acc, "onExists": "rename", "create": {"n": node}}, "s"]]))?;
-            if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-            r[0][1]["created"]["n"]["id"].as_str().map(|_| ()).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["n"]))
-        })();
-        let msg = match res { Ok(()) => format!("Saved to Files › {folder_name}"), Err(e) => format!("Not saved to Files: {e}") };
-        let _ = w.upgrade_in_event_loop(move |u| mail::show_toast(&u, &msg, false));
-    });
+/// File attachment `a` into a Files folder by blob id (no download or upload; blocking); from
+/// another account (`mail_acc`, a shared mailbox) it is copied over first with Blob/copy (RFC 8620
+/// §6.3). `files`: the Files account and its draft-18 shape; `parent`: the folder (None: My files).
+pub fn save_to_files(c: &Client, a: &Value, mail_acc: Option<String>, files: (&str, bool), parent: Option<&str>) -> Result<(), String> {
+    let (acc, draft) = files;
+    let mut blob = a["blobId"].as_str().ok_or("The attachment has no content.")?.to_string();
+    // the blob lives in the account the message is in (a shared mailbox's own account)
+    let from = mail_acc.unwrap_or_else(|| c.account.clone());
+    if let Some(req) = blob_copy_request(&from, acc, &blob) {
+        blob = copied_blob(&Value::Array(c.call(req)?), &blob)?;
+    }
+    let name = a["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("attachment").to_string();
+    let mime = a["type"].as_str().unwrap_or("application/octet-stream").to_string();
+    let node = file_node(draft, parent, &name, &blob, &mime);
+    let r = c.call(json!([["FileNode/set", {"accountId": acc, "onExists": "rename", "create": {"n": node}}, "s"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    r[0][1]["created"]["n"]["id"].as_str().map(|_| ()).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["n"]))
 }
 
 /// A FileNode create object in the server's shape (Stalwart 0.16 or draft 18 / 1.0).
@@ -1161,285 +1020,35 @@ pub fn file_node(draft: bool, parent: Option<&str>, name: &str, blob: &str, mime
     else { json!({"parentId": p, "name": name, "blobId": blob, "type": mime}) }
 }
 
-// ---------------------------------------------------------------- menus
-
-const G_SOURCE: &str = "\u{E943}";
-const G_FORWARD: &str = "\u{E72D}";
-const G_DOWNLOAD: &str = "\u{E896}";
-const G_FOLDER: &str = "\u{E8B7}";
-const G_READ: &str = "\u{E8C3}";
-const G_TAG: &str = "\u{E8EC}";
-const G_BLOCK: &str = "\u{E8F8}";
-const G_SETTINGS: &str = "\u{E713}";
-const G_ZIP: &str = "\u{F012}";
-const G_HOME: &str = "\u{E80F}";
-
-fn it(icon: &str, label: &str, action: &str) -> CtxItem {
-    CtxItem { icon: icon.into(), label: label.into(), hint: "".into(), action: action.into(), kind: 0, sub: false, danger: false, enabled: true, checked: false, color: Default::default() }
-}
-fn sub(icon: &str, label: &str, action: &str) -> CtxItem { CtxItem { sub: true, ..it(icon, label, action) } }
-fn off(mut i: CtxItem, on: bool) -> CtxItem { i.enabled = on; i }
-fn sep() -> CtxItem { CtxItem { kind: 1, ..it("", "", "") } }
-fn head(label: &str) -> CtxItem { CtxItem { kind: 2, ..it("", label, "") } }
-fn hinted(mut i: CtxItem, hint: &str) -> CtxItem { i.hint = hint.into(); i }
+// ---------------------------------------------------------------- rules from a message
 
 /// What rules can be made from the open message: None when its account takes no rules.
-fn rule_subject(u: &AppWindow) -> Option<crate::quick_rules::Subject> {
+pub fn rule_subject() -> Option<crate::quick_rules::Subject> {
     let (m, id, c) = ST.with(|s| (s.borrow().msg.clone(), s.borrow().id.clone(), s.borrow().client.clone()));
     if m.is_null() || mail::shared_account(&id).is_some() || !c.is_some_and(|c| c.has(SIEVE_CAP)) { return None; }
-    let _ = u;
     Some(crate::quick_rules::subject_of(&m, &crate::my_addrs_cached()))
 }
 
-/// The reader's More menu (kind "reader").
-pub fn menu(u: &AppWindow) -> Vec<CtxItem> {
-    let (m, eml_view) = ST.with(|s| (s.borrow().msg.clone(), matches!(s.borrow().view, View::Eml { .. })));
-    if m.is_null() { return vec![]; }
-    let has_blob = m["blobId"].is_string();
-    let shared = m["__jmap"].is_string();
-    let n_atts = crate::CUR_MSG.with(|x| x.borrow().as_ref().map(|(_, a)| a.len()).unwrap_or(0));
-    let mut v = vec![
-        off(it(G_SOURCE, "View source", "rx:source"), has_blob && !eml_view),
-        off(it(G_FORWARD, "Forward as attachment", "rx:fwd-att"), has_blob && !shared && !eml_view),
-        off(it(G_DOWNLOAD, "Download (.eml)", "rx:eml"), has_blob && !eml_view),
-        off(it(G_ZIP, "Download all attachments (.zip)", "rx:zip"), n_atts > 0),
-    ];
-    if !eml_view {
-        v.push(sep());
-        let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
-        // a shared account's message stays clickable: the click says why it is not reported
-        let can = shared || crate::phish::is_reportable(&m, &roles);
-        if crate::phish::setup_from_settings().is_some() { v.push(off(it(G_BLOCK, "Report phishing\u{2026}", "rx:phish"), can)); }
-        else { v.push(hinted(off(it(G_BLOCK, "Report phishing\u{2026}", ""), false), "Set an address in Settings")); }
-    }
-    // Bulwark copy_to_account: a copy of the open message in another signed-in account
-    if !eml_view && crate::unified::several_accounts() {
-        v.push(sub(G_FOLDER, "Copy to account", "sub:copy-acct"));
-        crate::ctxmenu::prefetch_for(u, &u.get_current_mail());
-    }
-    if let Some(s) = rule_subject(u).filter(|_| !eml_view) {
-        v.push(sep());
-        v.push(head("Rules"));
-        let one = !s.senders.is_empty();
-        let who = crate::quick_rules::sender_name(&s);
-        v.push(off(sub(G_FOLDER, &if one { format!("Always move messages from {who}") } else { "Always move messages from the sender".into() }, "sub:rx-move-sender"), one));
-        if let Some(d) = &s.domain { v.push(sub(G_FOLDER, &format!("Always move messages from @{d}"), "sub:rx-move-domain")); }
-        if s.list_id.is_some() { v.push(sub(G_FOLDER, "Always move messages from this list", "sub:rx-move-list")); }
-        v.push(off(it(G_READ, &if one { format!("Always mark as read from {who}") } else { "Always mark as read from the sender".into() }, "rx:rule-read"), one));
-        v.push(off(sub(G_TAG, "Always tag with", "sub:rx-tag"), one));
-        let junk = junk_folder().is_some();
-        v.push(if junk { off(it(G_BLOCK, "Block sender", "rx:rule-block"), one) } else { hinted(off(it(G_BLOCK, "Block sender", ""), false), "No Junk folder") });
-        v.push(it(G_SETTINGS, "Manage rules", "rx:rules-manage"));
-    }
-    v
-}
-
 /// (id, name, parentId, role) of the account's folders.
-fn folder_rows() -> Vec<(String, String, Option<String>, String)> {
+pub fn folder_rows() -> Vec<(String, String, Option<String>, String)> {
     mail::mailboxes().iter().map(|m| (m["id"].as_str().unwrap_or("").to_string(), m["name"].as_str().unwrap_or("").to_string(),
         m["parentId"].as_str().map(String::from), m["role"].as_str().unwrap_or("").to_string())).collect()
 }
 
-fn junk_folder() -> Option<crate::quick_rules::Folder> {
+pub fn junk_folder() -> Option<crate::quick_rules::Folder> {
     let rows = folder_rows();
     rows.iter().find(|f| f.3 == "junk").map(|f| crate::quick_rules::Folder { id: f.0.clone(), path: crate::quick_rules::sieve_path(&rows, &f.0), name: f.1.clone() })
-}
-
-/// Flyouts of the reader menu and of the attachment menu ("rx-…").
-pub fn submenu(u: &AppWindow, which: &str, target_id: &str) -> Vec<CtxItem> {
-    let mut v = vec![];
-    match which {
-        "rx-move-sender" | "rx-move-domain" | "rx-move-list" => {
-            // the account's folders that take mail, without Drafts (Bulwark ruleTargetMailboxIds)
-            let allowed: std::collections::HashSet<String> = mail::mailboxes().iter()
-                .filter(|m| m["role"] != "drafts" && m["myRights"]["mayAddItems"] != false)
-                .filter_map(|m| m["id"].as_str().map(String::from)).collect();
-            let kind = &which[8..];
-            let m = u.get_folders();
-            for f in (0..m.row_count()).filter_map(|i| m.row_data(i)) {
-                if f.id.starts_with("__") || !allowed.contains(f.id.as_str()) { continue; }
-                let indent = "   ".repeat(f.depth.max(0) as usize);
-                v.push(it(&f.icon, &format!("{indent}{}", f.name), &format!("rx:rule-move:{kind}:{}", f.id)));
-            }
-            if v.is_empty() { v.push(off(it("", "No folders", ""), false)); }
-        }
-        "rx-tag" => {
-            let m = u.get_tags();
-            for t in (0..m.row_count()).filter_map(|i| m.row_data(i)) {
-                let mut i = it(G_TAG, &t.name, &format!("rx:rule-tag:{}", t.id));
-                i.color = t.color;
-                v.push(i);
-            }
-            if v.is_empty() { v.push(off(it("", "No tags", ""), false)); }
-        }
-        "rx-files" => {
-            let files = ST.with(|s| s.borrow().files.clone());
-            match files {
-                None => v.push(off(it("", "Loading folders…", ""), false)),
-                Some((_, _, folders)) => {
-                    v.push(it(G_HOME, "My files", &format!("rxfile:{target_id}:")));
-                    for (id, name, depth) in folders {
-                        v.push(it(G_FOLDER, &format!("{}{name}", "   ".repeat(depth as usize + 1)), &format!("rxfile:{target_id}:{id}")));
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    v
-}
-
-/// Extra rows of the attachment menu (index `idx`).
-pub fn att_items(idx: &str) -> Vec<CtxItem> {
-    let (files, loading) = ST.with(|s| (s.borrow().files.is_some(), s.borrow().files_loading));
-    let i: usize = idx.parse().unwrap_or(0);
-    let is_msg = crate::CUR_MSG.with(|x| x.borrow().as_ref().and_then(|(_, a)| a.get(i).map(is_message_attachment))).unwrap_or(false);
-    // a file decoded from a winmail.dat has no blob to file or to open as a message
-    let local = crate::CUR_MSG.with(|x| x.borrow().as_ref().and_then(|(_, a)| a.get(i).map(|a| a.get("tnef").is_some()))).unwrap_or(false);
-    let is_msg = is_msg && !local;
-    let mut v = vec![];
-    if (files || loading) && !local { v.push(sub(G_FOLDER, "Save to Files", "sub:rx-files")); }
-    let n_atts = crate::CUR_MSG.with(|x| x.borrow().as_ref().map(|(_, a)| a.len()).unwrap_or(0));
-    if n_atts > 1 { v.push(it(G_ZIP, "Download all (.zip)", "rx:zip")); }
-    if is_msg { v.insert(0, it(G_SOURCE, "Open message", "rx:open-eml")); }
-    v
-}
-
-/// A pick in the reader menu, the attachment menu (actions "rx…") or the list's More menu.
-pub fn pick(u: &AppWindow, st: &Shared, action: &str, target_id: &str) {
-    if let Some(rest) = action.strip_prefix("rxfile:") {
-        let (idx, folder) = rest.split_once(':').unwrap_or((rest, ""));
-        save_to_files(u, st, idx.parse().unwrap_or(-1), folder);
-        return;
-    }
-    let Some(a) = action.strip_prefix("rx:") else { return };
-    match a {
-        "source" => view_source(u),
-        "phish" if ST.with(|s| mail::shared_account(&s.borrow().id).is_some() || s.borrow().msg["__jmap"].is_string()) => {
-            mail::show_toast(u, &crate::phishflow::nothing_text(&crate::phishflow::Plan { ok: vec![], shared: 1, skipped: 0 }), false);
-        }
-        "phish" => set_step(u, |s| if s.client.is_some() && !s.phish { s.phish_step = Step::Confirm; }),
-        "eml" => save_eml(u, st),
-        "zip" => download_all(u, st),
-        "open-eml" => {
-            let i: usize = target_id.parse().unwrap_or(0);
-            let Some(att) = crate::CUR_MSG.with(|x| x.borrow().as_ref().and_then(|(_, at)| at.get(i).cloned())) else { return };
-            let Some(c) = ST.with(|s| s.borrow().client.clone()).or_else(|| crate::reader_client(st)) else { return };
-            open_eml(u, c, att);
-        }
-        "fwd-att" => {
-            let id = u.get_current_mail().to_string();
-            let Some(c) = crate::login_for(st, &id) else { return };
-            let Some((m, _)) = crate::CUR_MSG.with(|x| x.borrow().clone()) else { return };
-            crate::COMPOSE_CLIENT.with(|r| *r.borrow_mut() = Some(c.clone()));
-            if !crate::compose::open_forward_as_attachment(u, c, &m, &crate::dlnames::forward_name(&m), &forward_subject(m["subject"].as_str().unwrap_or(""))) {
-                mail::show_toast(u, "This message can't be attached.", false);
-            }
-        }
-        "rules-manage" => { u.set_settings_tab("filters".into()); u.invoke_open_settings(); }
-        "rule-read" | "rule-block" => {
-            let Some(s) = rule_subject(u) else { return };
-            let preset = if a == "rule-read" { crate::quick_rules::Preset::MarkRead } else {
-                let Some(j) = junk_folder() else { return };
-                crate::quick_rules::Preset::Block(j)
-            };
-            save_rule(u, st, preset, s);
-        }
-        r if r.starts_with("rule-tag:") => {
-            let Some(s) = rule_subject(u) else { return };
-            let tid = &r[9..];
-            let m = u.get_tags();
-            let name = (0..m.row_count()).filter_map(|i| m.row_data(i)).find(|t| t.id == tid).map(|t| t.name.to_string()).unwrap_or_else(|| tid.to_string());
-            save_rule(u, st, crate::quick_rules::Preset::Tag { id: tid.to_string(), name }, s);
-        }
-        r if r.starts_with("rule-move:") => {
-            let Some(s) = rule_subject(u) else { return };
-            let Some((kind, fid)) = r[10..].split_once(':') else { return };
-            let rows = folder_rows();
-            let Some(f) = rows.iter().find(|f| f.0 == fid) else { return };
-            let folder = crate::quick_rules::Folder { id: f.0.clone(), path: crate::quick_rules::sieve_path(&rows, fid), name: f.1.clone() };
-            let preset = match kind {
-                "domain" => crate::quick_rules::Preset::MoveDomain(folder),
-                "list" => crate::quick_rules::Preset::MoveList(folder),
-                _ => crate::quick_rules::Preset::MoveSender(folder),
-            };
-            save_rule(u, st, preset, s);
-        }
-        _ => {}
-    }
-}
-
-fn save_rule(u: &AppWindow, st: &Shared, preset: crate::quick_rules::Preset, s: crate::quick_rules::Subject) {
-    let id = u.get_current_mail().to_string();
-    let Some(c) = crate::login_for(st, &id) else { return };
-    let rule = crate::quick_rules::preset_rule(&preset, &s, &crate::quick_rules::new_id());
-    mail::show_toast(u, "Saving the rule…", false);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let msg = match crate::quick_rules::save(&c, &rule) { Ok(m) => m, Err(e) => format!("Rule not saved: {e}") };
-        let _ = w.upgrade_in_event_loop(move |u| mail::show_toast(&u, &msg, false));
-    });
 }
 
 // ---------------------------------------------------------------- automation (testing only)
 
 /// Banners as text, for the automation probe `rx-banners`.
 pub fn probe() -> String {
-    let v = ST.with(|s| banners(&s.borrow()));
-    let rows: Vec<Value> = v.iter().map(|b| json!({"id": b.id.as_str(), "tone": b.tone.as_str(), "kicker": b.kicker.as_str(), "title": b.title.as_str(),
-        "detail": b.detail.as_str(), "extra": b.extra.as_str(),
-        "actions": (0..b.actions.row_count()).filter_map(|i| b.actions.row_data(i)).map(|a| format!("{}{}", a.label, if a.enabled { "" } else { " (off)" })).collect::<Vec<_>>()})).collect();
+    let v = current_banners();
+    let rows: Vec<Value> = v.iter().map(|b| json!({"id": b.id, "tone": b.tone, "kicker": b.kicker, "title": b.title,
+        "detail": b.detail, "extra": b.extra,
+        "actions": b.actions.iter().map(|a| format!("{}{}", a.label, if a.enabled { "" } else { " (off)" })).collect::<Vec<_>>()})).collect();
     json!({"id": ST.with(|s| s.borrow().id.clone()), "banners": rows}).to_string()
-}
-
-/// The test account the automation channel may write to.
-#[cfg(feature = "automation-writes")]
-pub const TEST_ACCOUNT: &str = "mail@example.org";
-
-#[cfg(feature = "automation-writes")]
-fn test_client() -> Result<Arc<Client>, String> {
-    let c = SHARED.with(|s| s.borrow().as_ref().and_then(|st| st.lock().unwrap().clone())).ok_or("not signed in")?;
-    if !c.username.eq_ignore_ascii_case(TEST_ACCOUNT) { return Err(format!("refused: the active account is not {TEST_ACCOUNT}")); }
-    Ok(c)
-}
-
-/// `rx-import PATH`: import an .eml into the test account's Inbox (Email/import, nothing sent).
-#[cfg(feature = "automation-writes")]
-pub fn automation_import(path: &str) -> String {
-    let res = (|| -> Result<String, String> {
-        let c = test_client()?;
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        let (blob, _) = c.upload(data, "message/rfc822")?;
-        let inbox = c.role_ids()?.get("inbox").cloned().ok_or("no inbox")?;
-        let r = c.call(json!([["Email/import", {"accountId": c.account, "emails": {"m": {"blobId": blob, "mailboxIds": {inbox: true}, "keywords": {}}}}, "i"]]))?;
-        let id = r[0][1]["created"]["m"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["m"]))?;
-        TEST_IDS.with(|t| t.borrow_mut().push(id.clone()));
-        Ok(id)
-    })();
-    match res { Ok(id) => format!("imported {id}"), Err(e) => format!("error {e}") }
-}
-
-/// `rx-find TEXT`: ids of the test account's messages whose subject contains TEXT (read-only).
-#[cfg(feature = "automation-writes")]
-pub fn automation_find(text: &str) -> String {
-    let res = (|| -> Result<Vec<String>, String> {
-        let c = test_client()?;
-        let r = c.call(json!([["Email/query", {"accountId": c.account, "filter": {"subject": text}, "limit": 50}, "q"]]))?;
-        Ok(r[0][1]["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
-    })();
-    match res { Ok(v) => v.join(" "), Err(e) => format!("error {e}") }
-}
-
-/// `rx-destroy ID…`: delete test messages for good (test account only).
-#[cfg(feature = "automation-writes")]
-pub fn automation_destroy(ids: &str) -> String {
-    let res = (|| -> Result<usize, String> {
-        let c = test_client()?;
-        let ids: Vec<String> = ids.split_whitespace().map(String::from).collect();
-        if ids.is_empty() { return Ok(0); }
-        c.destroy(&ids)
-    })();
-    match res { Ok(n) => format!("destroyed {n}"), Err(e) => format!("error {e}") }
 }
 
 #[cfg(test)]
@@ -1472,6 +1081,26 @@ mod tests {
         });
         let left = ST.with(|s| banners(&s.borrow()));
         assert!(left.is_empty(), "no banner of A is left to click");
+    }
+
+    #[test]
+    fn a_late_banner_step_for_another_message_is_dropped() {
+        ST.with(|s| *s.borrow_mut() = State {
+            id: "a".into(),
+            unsub: Some(Unsub { http: Some("https://list.example/u".into()), mailto: None, one_click: false }),
+            mdn: true,
+            ..Default::default()
+        });
+        assert!(set_banner_step("a", Banner::Unsubscribe, Step::Busy));
+        assert!(set_banner_step("a", Banner::Receipt, Step::Done("Sent".into())));
+        assert_eq!(ST.with(|s| (s.borrow().unsub_step.clone(), s.borrow().mdn_step.clone())), (Step::Busy, Step::Done("Sent".into())));
+        // no such banner on this message, and a message that is not open any more
+        assert!(!set_banner_step("a", Banner::FullBody, Step::Busy));
+        assert!(!set_banner_step("a", Banner::Invite, Step::Busy));
+        assert!(!set_banner_step("b", Banner::Unsubscribe, Step::Failed("x".into())));
+        assert_eq!(ST.with(|s| s.borrow().unsub_step.clone()), Step::Busy);
+        detach();
+        assert!(!set_banner_step("a", Banner::Unsubscribe, Step::Idle));
     }
 
     #[test]

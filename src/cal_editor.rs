@@ -2,59 +2,19 @@
 //! and end with an end date, all day, time zone, repeat with the custom recurrence editor
 //! (recurrence-editor.tsx), calendar, show as (free/busy), visibility, location, guests with
 //! suggestions from contacts (participant-input.tsx), reminders (alert-list-editor.tsx),
-//! description. Saving an occurrence of a series asks which part of it (recurrence-scope-dialog.tsx, lib/recurrence-scope-edit.ts). Also the quick
-//! create popover (quick-create-popover.tsx).
+//! description. Saving an occurrence of a series writes the part of it the user picked
+//! (recurrence-scope-dialog.tsx, lib/recurrence-scope-edit.ts). Also the quick create popover
+//! (quick-create-popover.tsx). This is the editor's logic: what a save writes, not the form.
 use crate::calendar::{self, server_ref};
 use crate::jmap::Client;
 use crate::recurrence::{self, duration_secs, duration_string, fmt_local, parse_local, Rule};
-use crate::reminders::{self, EdRow, Row};
-use crate::{AppWindow, CxAlert, CxAttendee, CxSuggest};
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
+use crate::reminders::{self, EdRow};
+use chrono::{Duration, Local, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{json, Map, Value};
-use slint::{ComponentHandle, ModelRc, VecModel};
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Person { pub name: String, pub email: String }
-
-/// What a "this / following / all" choice will save or delete.
-#[derive(Clone)]
-enum Pending { Save { data: Map<String, Value>, send: bool }, Delete { send: bool } }
-
-#[derive(Default)]
-struct Ed {
-    event: Option<Value>,
-    rid: Option<String>,
-    /// the occurrence opened, on the event's own clock
-    occ_start: Option<NaiveDateTime>,
-    occ_end: Option<NaiveDateTime>,
-    attendees: Vec<Person>,
-    organizer: Option<Person>,
-    is_organizer: bool,
-    rows: Vec<EdRow>,
-    kept: Map<String, Value>,
-    custom: Option<Rule>,
-    repeat_before: i32,
-    tz: Option<String>,
-    /// start and end as last parsed, so a moved start moves the end along
-    prev_start: Option<NaiveDateTime>,
-    prev_end: Option<NaiveDateTime>,
-    suggest: Vec<(Person, Vec<Person>)>,
-    pending: Option<Pending>,
-    readonly: bool,
-    gen: u64,
-    calendar_ids: Vec<String>,
-}
-
-#[derive(Default)]
-struct Quick { start: Option<NaiveDateTime>, end: Option<NaiveDateTime>, all_day: bool, calendars: Vec<String> }
-
-thread_local! {
-    static ED: RefCell<Ed> = RefCell::new(Ed::default());
-    static QC: RefCell<Quick> = RefCell::new(Quick::default());
-}
 
 const EMAIL_OK: fn(&str) -> bool = |s: &str| {
     let s = s.trim();
@@ -470,254 +430,79 @@ pub fn series_update(master: &Value, occ_start: NaiveDateTime, data: &Map<String
 
 // ---------------- opening ----------------
 
-fn calendars_for_editor() -> (Vec<String>, Vec<crate::ui_types::SharedString>) {
-    let cals = calendar::calendars();
-    let ids = cals.iter().map(|c| c["id"].as_str().unwrap_or("").to_string()).collect();
-    let names = cals.iter().map(|c| {
-        let n = c["name"].as_str().unwrap_or("Calendar");
-        match c["_owner"].as_str() { Some(o) if !o.is_empty() => format!("{n} ({o})"), _ => n.to_string() }.into()
-    }).collect();
-    (ids, names)
-}
-
-fn writable(cal: &Value) -> bool {
-    if crate::cal_extra::is_subscription(cal["id"].as_str().unwrap_or("")) { return false; }
+/// Whether the user can write events into a calendar (`subscription`: it is a webcal
+/// subscription, whose events come from its address).
+pub fn writable(cal: &Value, subscription: bool) -> bool {
+    if subscription { return false; }
     let r = &cal["myRights"];
     !r.is_object() || r["mayWriteAll"] == true || r["mayWriteOwn"] == true || r["mayAddItems"] == true
 }
 
-fn set_common(u: &AppWindow) {
-    let (ids, names) = calendars_for_editor();
-    u.set_ev_calendars(ModelRc::new(VecModel::from(names)));
-    ED.with(|e| e.borrow_mut().calendar_ids = ids);
-    let x = u.global::<crate::CalX>();
-    x.set_ed_tz_open(false);
-    x.set_ed_tz_query("".into());
-    x.set_ed_tz_matches(ModelRc::new(VecModel::from(Vec::<crate::ui_types::SharedString>::new())));
-    x.set_ed_att_query("".into());
-    x.set_ed_att_suggest(ModelRc::new(VecModel::from(Vec::<CxSuggest>::new())));
-    x.set_rr_open(false);
-    x.set_ed_send_invites(true);
-    u.set_ev_status("".into());
+/// How a calendar is named in the editor's list: "Team (Bob)" for one shared by Bob.
+pub fn calendar_label(c: &Value) -> String {
+    let n = c["name"].as_str().unwrap_or("Calendar");
+    match c["_owner"].as_str() { Some(o) if !o.is_empty() => format!("{n} ({o})"), _ => n.to_string() }
 }
 
-/// A new event on `date` at `hour:minute` (hour < 0: the next full hour), all day or not.
-pub fn open_new(u: &AppWindow, date: NaiveDate, hour: i32, minute: i32, all_day: bool, title: &str) {
-    set_common(u);
+/// A new event's start: `date` at `hour:minute`, the next full hour when `hour` < 0; it lasts an hour.
+pub fn new_event_times(date: NaiveDate, hour: i32, minute: i32) -> (NaiveDateTime, NaiveDateTime) {
     let h = if hour >= 0 { hour } else { (Local::now().hour() as i32 + 1).min(23) };
     let start = date.and_hms_opt(h as u32, minute.clamp(0, 59) as u32, 0).unwrap();
-    let end = start + Duration::hours(1);
-    let cal = calendar::calendars().iter().position(|c| c["isDefault"] == true && c["_shared"] != true).unwrap_or(0) as i32;
-    let tz = crate::agent::local_tz();
-    ED.with(|e| {
-        let mut e = e.borrow_mut();
-        let ids = std::mem::take(&mut e.calendar_ids);
-        *e = Ed { tz: Some(tz.clone()), prev_start: Some(start), prev_end: Some(end), is_organizer: true, calendar_ids: ids, gen: e.gen + 1, ..Default::default() };
-    });
-    u.set_ev_id("".into());
-    u.set_ev_title(title.into());
-    u.set_ev_date(start.format("%Y-%m-%d").to_string().into());
-    u.set_ev_start(start.format("%H:%M").to_string().into());
-    u.set_ev_end(end.format("%H:%M").to_string().into());
-    u.set_ev_all_day(all_day);
-    u.set_ev_location("".into());
-    u.set_ev_description("".into());
-    u.set_ev_repeat(0);
-    u.set_ev_calendar(cal);
-    let x = u.global::<crate::CalX>();
-    x.set_ed_end_date(end.format("%Y-%m-%d").to_string().into());
-    x.set_ed_tz(tz.into());
-    x.set_ed_readonly(false);
-    x.set_ed_series_note("".into());
-    x.set_ed_custom_label("Custom…".into());
-    x.set_ed_freebusy(0);
-    x.set_ed_privacy(0);
-    x.set_ed_privacy_editable(true);
-    x.set_ed_organizer(true);
-    x.set_ed_organizer_name("".into());
-    x.set_ed_alerts_default(true);
-    refresh_default_alerts(u);
-    render_people(u);
-    render_alerts(u);
-    update_your_time(u);
-    u.set_ev_open(true);
+    (start, start + Duration::hours(1))
 }
 
-/// Open an existing event, or one occurrence of a series ("id|recurrenceId").
-pub fn open_existing(u: &AppWindow, id: &str) {
-    if let Some(key) = id.strip_prefix("bday:") { open_birthday(u, key); return; }
-    let base = calendar::base_id(id).to_string();
-    let Some(e) = calendar::raw_event(&base) else { crate::mail::show_toast(u, "This event is no longer there.", false); return };
-    set_common(u);
-    let rid = calendar::rid_of(id).map(String::from);
-    let all_day = e["showWithoutTime"] == true;
-    let dur = recurrence::event_duration(&e);
-    let (mut start, mut end) = {
-        let s = e["start"].as_str().and_then(parse_local).unwrap_or_else(|| Local::now().naive_local());
-        (s, s + dur)
-    };
+/// The occurrence an id ("id|recurrenceId", or the event's own id) opens: its start and end on the
+/// event's own clock, and the override patch it carries.
+pub fn occurrence_of(e: &Value, rid: Option<&str>) -> (NaiveDateTime, NaiveDateTime, Option<Value>) {
+    let dur = recurrence::event_duration(e);
+    let s = e["start"].as_str().and_then(parse_local).unwrap_or_else(|| Local::now().naive_local());
+    let (mut start, mut end) = (s, s + dur);
     let mut patch = None;
-    if let Some(r) = rid.as_deref().and_then(parse_local) {
-        if let Some(o) = recurrence::occurrences(&e, r - Duration::days(1), r + Duration::days(2)).into_iter().find(|o| o.rid.as_deref() == rid.as_deref()) {
+    if let Some(r) = rid.and_then(parse_local) {
+        if let Some(o) = recurrence::occurrences(e, r - Duration::days(1), r + Duration::days(2)).into_iter().find(|o| o.rid.as_deref() == rid) {
             start = o.start;
             end = o.end;
             patch = o.patch;
         } else { start = r; end = r + dur; }
     }
-    let field = |k: &str| patch.as_ref().and_then(|p| p.get(k)).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| e[k].clone());
-    let me = crate::my_addrs_cached();
-    let mut me_all = me.clone();
-    if let Some(c) = crate::cal_extra::client() { me_all = self::me(&c); }
-    let organizer = event_organizer(&e);
-    let is_org = user_organizes(&e, &me_all);
-    let cal_id = calendar::first_calendar(&e);
-    let cal = calendar::calendar(&cal_id);
-    let readonly = cal.as_ref().is_some_and(|c| !writable(c));
-    let tz = if all_day { None } else { e["timeZone"].as_str().filter(|z| !z.is_empty()).map(String::from) };
-    let rule = e["recurrenceRules"].as_array().and_then(|a| a.first()).map(Rule::parse);
-    let (repeat, custom) = match &rule {
-        None => (0, None),
-        Some(r) if r.is_simple() => (match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 }, None),
-        Some(r) => (5, Some(r.clone())),
-    };
-    let use_default = e["useDefaultAlerts"] == true;
-    let (rows, kept) = if use_default { (vec![], Map::new()) } else { reminders::rows_of(Some(&field("alerts"))) };
-    let attendees = attendees_of(&Value::Object({
-        let mut m = e.as_object().cloned().unwrap_or_default();
-        if let Some(p) = patch.as_ref().and_then(|p| p.get("participants")) { m.insert("participants".into(), p.clone()); }
-        m
-    }));
-    ED.with(|ed| {
-        let mut ed = ed.borrow_mut();
-        let ids = std::mem::take(&mut ed.calendar_ids);
-        *ed = Ed {
-            event: Some(e.clone()), rid: rid.clone(), occ_start: Some(start), occ_end: Some(end),
-            attendees, organizer: organizer.clone(), is_organizer: is_org,
-            rows, kept, custom: custom.clone(), repeat_before: repeat, tz: tz.clone(),
-            prev_start: Some(start), prev_end: Some(end), readonly, calendar_ids: ids, gen: ed.gen + 1, ..Default::default()
-        };
-    });
-    let title = field("title");
-    u.set_ev_id(id.into());
-    u.set_ev_title(title.as_str().unwrap_or("").into());
-    u.set_ev_date(start.format("%Y-%m-%d").to_string().into());
-    u.set_ev_start(start.format("%H:%M").to_string().into());
-    u.set_ev_end(end.format("%H:%M").to_string().into());
-    u.set_ev_all_day(all_day);
-    let mut loc_holder = e.clone();
-    if let Some(p) = &patch { for k in ["locations", "virtualLocations"] { if let Some(v) = p.get(k) { loc_holder[k] = v.clone(); } } }
-    u.set_ev_location(calendar::location_of(&loc_holder).into());
-    let mut desc_holder = e.clone();
-    if let Some(d) = patch.as_ref().and_then(|p| p.get("description")) { desc_holder["description"] = d.clone(); }
-    u.set_ev_description(description_text(&desc_holder).into());
-    u.set_ev_repeat(repeat);
-    u.set_ev_calendar(calendar::calendars().iter().position(|c| c["id"] == cal_id.as_str()).unwrap_or(0) as i32);
-    let x = u.global::<crate::CalX>();
-    let last = if all_day { (end - Duration::seconds(1)).max(start) } else { end };
-    x.set_ed_end_date(last.format("%Y-%m-%d").to_string().into());
-    x.set_ed_tz(tz.clone().unwrap_or_default().into());
-    x.set_ed_readonly(readonly);
-    x.set_ed_readonly_why(if crate::cal_extra::is_subscription(&cal_id) { "Events of a subscription come from its address and can't be changed here." } else { "This calendar is shared with you read-only." }.into());
-    x.set_ed_series_note(if rule.is_some() { rule.as_ref().map(|r| r.summary()).unwrap_or_default() } else { String::new() }.into());
-    x.set_ed_custom_label(custom.as_ref().map(|r| r.summary()).unwrap_or_else(|| "Custom…".into()).into());
-    x.set_ed_freebusy(if field("freeBusyStatus") == "free" { 1 } else { 0 });
-    x.set_ed_privacy(match field("privacy").as_str() { Some("private") => 1, Some("secret") => 2, _ => 0 });
-    x.set_ed_privacy_editable(cal.as_ref().is_none_or(|c| c["_shared"] != true));
-    x.set_ed_organizer(is_org);
-    x.set_ed_organizer_name(match &organizer {
-        Some(o) if !is_org || !is_me(&o.email, &me_all) => if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) },
-        _ => String::new(),
-    }.into());
-    x.set_ed_alerts_default(use_default);
-    refresh_default_alerts(u);
-    render_people(u);
-    render_alerts(u);
-    update_your_time(u);
-    u.set_ev_open(true);
+    (start, end, patch)
 }
 
-fn open_birthday(u: &AppWindow, key: &str) {
-    let Some(o) = crate::cal_extra::birthday(key) else { return };
-    set_common(u);
-    ED.with(|e| { let mut e = e.borrow_mut(); let g = e.gen + 1; *e = Ed { readonly: true, gen: g, ..Default::default() }; });
-    u.set_ev_id(format!("bday:{key}").into());
-    u.set_ev_title(o.title.clone().into());
-    u.set_ev_date(o.start.format("%Y-%m-%d").to_string().into());
-    u.set_ev_all_day(true);
-    u.set_ev_location("".into());
-    u.set_ev_description("".into());
-    u.set_ev_repeat(4);
-    let x = u.global::<crate::CalX>();
-    x.set_ed_end_date(o.start.format("%Y-%m-%d").to_string().into());
-    x.set_ed_readonly(true);
-    x.set_ed_readonly_why("Birthdays come from your contacts. Change them there.".into());
-    x.set_ed_series_note("".into());
-    x.set_ed_organizer(false);
-    x.set_ed_organizer_name("".into());
-    x.set_ed_alerts_default(true);
-    x.set_ed_default_alerts("No reminders".into());
-    render_people(u);
-    u.set_ev_open(true);
+/// The editor's repeat choice for an event's first rule: 0 none, 1 daily, 2 weekly, 3 monthly,
+/// 4 yearly, 5 custom (with the rule).
+pub fn repeat_choice(e: &Value) -> (i32, Option<Rule>) {
+    match e["recurrenceRules"].as_array().and_then(|a| a.first()).map(Rule::parse) {
+        None => (0, None),
+        Some(r) if r.is_simple() => (match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 }, None),
+        Some(r) => (5, Some(r)),
+    }
+}
+
+/// How the organizer is named in the editor: empty when the user organizes it themselves.
+pub fn organizer_label(organizer: Option<&Person>, is_org: bool, me: &[String]) -> String {
+    match organizer {
+        Some(o) if !is_org || !is_me(&o.email, me) => if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) },
+        _ => String::new(),
+    }
 }
 
 // ---------------- people ----------------
 
-fn status_label(s: Option<&str>) -> (&'static str, i32) {
+/// A guest's answer as the editor lists it, with its tone.
+pub fn status_label(s: Option<&str>) -> (&'static str, i32) {
     match s { Some("accepted") => ("Accepted", 1), Some("tentative") => ("Maybe", 2), Some("declined") => ("Declined", 3), Some("delegated") => ("Delegated", 4), _ => ("No reply", 0) }
 }
 
-fn render_people(u: &AppWindow) {
-    let rows: Vec<CxAttendee> = ED.with(|ed| {
-        let ed = ed.borrow();
-        let statuses: HashMap<String, String> = ed.event.as_ref().and_then(|e| e["participants"].as_object()).map(|ps| ps.values()
-            .filter_map(|p| Some((calendar::participant_email(p).to_lowercase(), p["participationStatus"].as_str()?.to_string()))).collect()).unwrap_or_default();
-        let mut out = vec![];
-        if !ed.attendees.is_empty() {
-            let org = ed.organizer.clone().or_else(|| crate::cal_extra::client().map(|c| Person { name: String::new(), email: me(&c)[0].clone() }));
-            if let Some(o) = org {
-                out.push(CxAttendee { name: o.name.clone().into(), email: o.email.clone().into(), initials: initials(&o.name, &o.email).into(), status: "Organizer".into(), tone: 0,
-                    organizer: true });
-            }
-        }
-        for a in &ed.attendees {
-            let (label, tone) = status_label(statuses.get(&a.email.to_lowercase()).map(|s| s.as_str()));
-            out.push(CxAttendee { name: a.name.clone().into(), email: a.email.clone().into(), initials: initials(&a.name, &a.email).into(), status: label.into(), tone,
-                organizer: false });
-        }
-        out
-    });
-    u.global::<crate::CalX>().set_ed_attendees(ModelRc::new(VecModel::from(rows)));
-}
-
-pub fn att_query(u: &AppWindow, q: &str) {
-    let q = q.trim().to_lowercase();
-    let have: Vec<String> = ED.with(|e| e.borrow().attendees.iter().map(|a| a.email.to_lowercase()).collect());
-    let hits: Vec<(Person, Vec<Person>)> = if q.len() < 2 { vec![] } else { crate::cal_extra::people_matching(&q, &have, 8) };
-    let rows: Vec<CxSuggest> = hits.iter().map(|(p, members)| CxSuggest {
-        name: if members.is_empty() { p.name.clone() } else { format!("{} ({} people)", p.name, members.len()) }.into(),
-        email: p.email.clone().into(), initials: initials(&p.name, &p.email).into(), group: !members.is_empty(),
-    }).collect();
-    ED.with(|e| e.borrow_mut().suggest = hits);
-    u.global::<crate::CalX>().set_ed_att_suggest(ModelRc::new(VecModel::from(rows)));
-}
-
-fn add_people(u: &AppWindow, people: Vec<Person>) {
-    let mine = crate::cal_extra::client().map(|c| me(&c)).unwrap_or_default();
-    let org = ED.with(|e| e.borrow().organizer.clone()).map(|o| o.email.to_lowercase());
-    ED.with(|e| {
-        let mut e = e.borrow_mut();
-        for p in people {
-            let key = p.email.trim().to_lowercase();
-            if !EMAIL_OK(&key) || e.attendees.iter().any(|a| a.email.eq_ignore_ascii_case(&key)) { continue; }
-            // the organizer is listed on its own; the user organizing isn't a guest
-            if org.as_deref() == Some(key.as_str()) || (e.is_organizer && is_me(&key, &mine) && org.is_none()) { continue; }
-            e.attendees.push(Person { name: p.name.trim().to_string(), email: p.email.trim().to_string() });
-        }
-    });
-    let x = u.global::<crate::CalX>();
-    x.set_ed_att_query("".into());
-    x.set_ed_att_suggest(ModelRc::new(VecModel::from(Vec::<CxSuggest>::new())));
-    render_people(u);
+/// Add `people` to the guests: valid addresses not yet listed, never the organizer (listed on its
+/// own), nor the user when they organize an event without one.
+pub fn add_attendees(have: &mut Vec<Person>, people: Vec<Person>, organizer: Option<&str>, is_organizer: bool, mine: &[String]) {
+    let org = organizer.map(|o| o.to_lowercase());
+    for p in people {
+        let key = p.email.trim().to_lowercase();
+        if !EMAIL_OK(&key) || have.iter().any(|a| a.email.eq_ignore_ascii_case(&key)) { continue; }
+        if org.as_deref() == Some(key.as_str()) || (is_organizer && is_me(&key, mine) && org.is_none()) { continue; }
+        have.push(Person { name: p.name.trim().to_string(), email: p.email.trim().to_string() });
+    }
 }
 
 /// "Name <a@b.c>" or a bare address.
@@ -730,341 +515,62 @@ pub fn parse_person(t: &str) -> Option<Person> {
     EMAIL_OK(t).then(|| Person { name: String::new(), email: t.to_string() })
 }
 
-pub fn att_add(u: &AppWindow, t: &str) {
-    if let Some(p) = parse_person(t) { add_people(u, vec![p]); return; }
-    // Enter on a name picks the first suggestion
-    let first = ED.with(|e| e.borrow().suggest.first().cloned());
-    if let Some((p, members)) = first { add_people(u, if members.is_empty() { vec![p] } else { members }); }
-}
-
-pub fn att_pick(u: &AppWindow, i: i32) {
-    let s = ED.with(|e| e.borrow().suggest.get(i.max(0) as usize).cloned());
-    if let Some((p, members)) = s { add_people(u, if members.is_empty() { vec![p] } else { members }); }
-}
-
-pub fn att_remove(u: &AppWindow, email: &str) {
-    ED.with(|e| e.borrow_mut().attendees.retain(|a| !a.email.eq_ignore_ascii_case(email)));
-    render_people(u);
-}
-
 // ---------------- reminders ----------------
 
-fn render_alerts(u: &AppWindow) {
-    let (rows, kept) = ED.with(|e| { let e = e.borrow(); (e.rows.clone(), e.kept.len()) });
-    let list: Vec<CxAlert> = rows.iter().map(|r| CxAlert { value: r.row.value.to_string().into(), unit: r.row.unit, action: r.row.action }).collect();
-    let x = u.global::<crate::CalX>();
-    x.set_ed_alerts(ModelRc::new(VecModel::from(list)));
-    x.set_ed_alerts_kept(kept as i32);
-}
-
-/// The calendar's default reminders for the editor's calendar and all-day state.
-fn current_defaults(u: &AppWindow) -> Option<Value> {
-    let cal_id = ED.with(|e| e.borrow().calendar_ids.get(u.get_ev_calendar().max(0) as usize).cloned()).unwrap_or_default();
-    let cal = calendar::calendar(&cal_id);
-    let all_day = u.get_ev_all_day();
-    // Stalwart copies the defaults into an event when it is created: an event that stays in its
-    // calendar and keeps its all-day state shows that copy (Bulwark defaultAlerts)
-    let ev = ED.with(|e| e.borrow().event.clone());
-    if let Some(e) = ev.filter(|e| e["useDefaultAlerts"] == true && e["alerts"].as_object().is_some_and(|m| !m.is_empty())
+/// The calendar's default reminders for the editor's calendar (`cal_id`, `cal`) and all-day
+/// state. Stalwart copies the defaults into an event when it is created: an event that stays in
+/// its calendar and keeps its all-day state shows that copy (Bulwark defaultAlerts).
+pub fn editor_defaults(event: Option<&Value>, cal: Option<&Value>, cal_id: &str, all_day: bool) -> Option<Value> {
+    if let Some(e) = event.filter(|e| e["useDefaultAlerts"] == true && e["alerts"].as_object().is_some_and(|m| !m.is_empty())
         && calendar::first_calendar(e) == cal_id && (e["showWithoutTime"] == true) == all_day) {
         return Some(e["alerts"].clone());
     }
-    reminders::calendar_defaults(cal.as_ref(), all_day)
+    reminders::calendar_defaults(cal, all_day)
 }
 
-fn refresh_default_alerts(u: &AppWindow) {
-    let d = current_defaults(u);
-    u.global::<crate::CalX>().set_ed_default_alerts(format!("Calendar default: {}", reminders::alerts_label(d.as_ref())).into());
-}
-
-pub fn alerts_customize(u: &AppWindow) {
-    let (rows, kept) = reminders::rows_of(current_defaults(u).as_ref());
-    // rows from the defaults are new alerts of the event's own
-    let rows = rows.into_iter().map(|r| EdRow { row: r.row, source: None }).collect();
-    ED.with(|e| { let mut e = e.borrow_mut(); e.rows = rows; e.kept = kept; });
-    u.global::<crate::CalX>().set_ed_alerts_default(false);
-    render_alerts(u);
-}
-
-pub fn alerts_use_default(u: &AppWindow) {
-    u.global::<crate::CalX>().set_ed_alerts_default(true);
-    refresh_default_alerts(u);
-}
-
-pub fn alert_add(u: &AppWindow) {
-    ED.with(|e| e.borrow_mut().rows.push(EdRow { row: Row { value: 10, unit: 1, action: 0 }, source: None }));
-    render_alerts(u);
-}
-
-pub fn alert_remove(u: &AppWindow, i: i32) {
-    ED.with(|e| { let mut e = e.borrow_mut(); if (i as usize) < e.rows.len() { e.rows.remove(i as usize); } });
-    render_alerts(u);
-}
-
-pub fn alert_set(u: &AppWindow, i: i32, value: &str, unit: i32, action: i32) {
-    let unit_changed = ED.with(|e| {
-        let mut e = e.borrow_mut();
-        let Some(r) = e.rows.get_mut(i.max(0) as usize) else { return false };
-        let changed = r.row.unit != unit || r.row.action != action;
-        let v: i64 = value.trim().parse().unwrap_or(r.row.value);
-        r.row = Row { value: if unit == 0 { 0 } else { v.clamp(1, 999) }, unit, action };
-        changed
-    });
-    // typing in the amount must not rebuild the row under the caret
-    if unit_changed { render_alerts(u); }
+/// Alert ids a save must not reuse: the default alert ids of the target calendar and of the
+/// calendars the event is in (Stalwart drops alerts under default-alert ids).
+pub fn reserved_alert_ids(cals: &[Value], cal_id: &str, event: Option<&Value>) -> Vec<String> {
+    cals.iter().filter(|c| c["id"] == cal_id || event.is_some_and(|e| e["calendarIds"].get(c["id"].as_str().unwrap_or("")).is_some()))
+        .flat_map(|c| [c["defaultAlertsWithTime"].as_object(), c["defaultAlertsWithoutTime"].as_object()].into_iter().flatten().flat_map(|m| m.keys().cloned()).collect::<Vec<_>>()).collect()
 }
 
 // ---------------- times and zones ----------------
 
-fn form_times(u: &AppWindow) -> Option<(NaiveDateTime, NaiveDateTime)> {
-    let x = u.global::<crate::CalX>();
-    let sd = NaiveDate::parse_from_str(u.get_ev_date().trim(), "%Y-%m-%d").ok()?;
-    let ed = NaiveDate::parse_from_str(x.get_ed_end_date().trim(), "%Y-%m-%d").ok()?;
-    if u.get_ev_all_day() { return Some((sd.and_hms_opt(0, 0, 0)?, ed.and_hms_opt(0, 0, 0)?)); }
-    let st = NaiveTime::parse_from_str(u.get_ev_start().trim(), "%H:%M").ok()?;
-    let et = NaiveTime::parse_from_str(u.get_ev_end().trim(), "%H:%M").ok()?;
-    Some((sd.and_time(st), ed.and_time(et)))
+/// A moved start moves the end along, keeping the length (Bulwark shiftedEnd): the new end, or
+/// `None` when nothing moves.
+pub fn shifted_end(prev_start: NaiveDateTime, prev_end: NaiveDateTime, new_start: NaiveDateTime) -> Option<NaiveDateTime> {
+    (prev_end >= prev_start && new_start != prev_start).then(|| new_start + (prev_end - prev_start))
 }
 
-/// A field changed: a moved start moves the end along, keeping the length (Bulwark shiftedEnd).
-pub fn times_changed(u: &AppWindow, which: &str) {
-    let x = u.global::<crate::CalX>();
-    if which == "start" {
-        let sd = NaiveDate::parse_from_str(u.get_ev_date().trim(), "%Y-%m-%d").ok();
-        let st = if u.get_ev_all_day() { Some(NaiveTime::MIN) } else { NaiveTime::parse_from_str(u.get_ev_start().trim(), "%H:%M").ok() };
-        if let (Some(sd), Some(st)) = (sd, st) {
-            let new_start = sd.and_time(st);
-            let (ps, pe) = ED.with(|e| { let e = e.borrow(); (e.prev_start, e.prev_end) });
-            if let (Some(ps), Some(pe)) = (ps, pe) {
-                if pe >= ps && new_start != ps {
-                    let ne = new_start + (pe - ps);
-                    x.set_ed_end_date(ne.format("%Y-%m-%d").to_string().into());
-                    if !u.get_ev_all_day() { u.set_ev_end(ne.format("%H:%M").to_string().into()); }
-                    ED.with(|e| e.borrow_mut().prev_end = Some(ne));
-                }
-            }
-            ED.with(|e| e.borrow_mut().prev_start = Some(new_start));
-        }
-    } else if let Some((s, e)) = form_times(u) {
-        ED.with(|ed| { let mut ed = ed.borrow_mut(); ed.prev_start = Some(s); ed.prev_end = Some(e); });
-    }
-    if which == "allday" { refresh_default_alerts(u); }
-    update_your_time(u);
-}
-
-/// "Your time: Tue 16:00–17:00" when the form's zone isn't the user's.
-fn update_your_time(u: &AppWindow) {
-    let x = u.global::<crate::CalX>();
-    let tz = x.get_ed_tz().to_string();
+/// "Your time: Tue 16:00–17:00" when the form's zone `tz` isn't the user's (empty otherwise).
+pub fn your_time(s: NaiveDateTime, e: NaiveDateTime, all_day: bool, tz: &str) -> String {
     let local = crate::agent::local_tz();
-    let label = match form_times(u) {
-        Some((s, e)) if !u.get_ev_all_day() && !tz.is_empty() && tz != local => {
-            let (ls, le) = (recurrence::zone_to_local(s, Some(&tz)), recurrence::zone_to_local(e, Some(&tz)));
-            let h12 = calendar::h12();
-            let day = if ls.date() != s.date() { ls.format("%a ").to_string() } else { String::new() };
-            format!("Your time: {day}{}–{}", calendar::fmt_time(ls, h12), calendar::fmt_time(le, h12))
-        }
-        _ => String::new(),
-    };
-    x.set_ed_your_time(label.into());
-}
-
-pub fn tz_query(u: &AppWindow, q: &str) {
-    let hits: Vec<crate::ui_types::SharedString> = recurrence::search_zones(q, 8).into_iter().map(Into::into).collect();
-    u.global::<crate::CalX>().set_ed_tz_matches(ModelRc::new(VecModel::from(hits)));
-}
-
-pub fn tz_pick(u: &AppWindow, z: &str) {
-    let x = u.global::<crate::CalX>();
-    x.set_ed_tz(z.into());
-    x.set_ed_tz_open(false);
-    x.set_ed_tz_query("".into());
-    x.set_ed_tz_matches(ModelRc::new(VecModel::from(Vec::<crate::ui_types::SharedString>::new())));
-    ED.with(|e| e.borrow_mut().tz = Some(z.to_string()));
-    update_your_time(u);
-}
-
-// ---------------- custom recurrence ----------------
-
-const NTH: [i64; 5] = [1, 2, 3, 4, -1];
-
-pub fn rr_begin(u: &AppWindow) {
-    let x = u.global::<crate::CalX>();
-    let start = form_times(u).map(|t| t.0).unwrap_or_else(|| Local::now().naive_local());
-    let rule = ED.with(|e| e.borrow().custom.clone()).or_else(|| {
-        let r = u.get_ev_repeat();
-        (1..=4).contains(&r).then(|| Rule::simple(["daily", "weekly", "monthly", "yearly"][r as usize - 1]))
-    }).unwrap_or_else(|| Rule::simple("weekly"));
-    if u.get_ev_repeat() != 5 { ED.with(|e| e.borrow_mut().repeat_before = u.get_ev_repeat()); }
-    x.set_rr_freq(match rule.freq.as_str() { "daily" => 0, "monthly" => 2, "yearly" => 3, _ => 1 });
-    x.set_rr_interval(rule.interval.to_string().into());
-    let mut days = [false; 7];
-    if rule.freq == "weekly" && !rule.by_day.is_empty() { for (d, _) in &rule.by_day { days[d.num_days_from_monday() as usize] = true; } } else { days[start.weekday().num_days_from_monday() as usize] = true; }
-    x.set_rr_days(ModelRc::new(VecModel::from(days.to_vec())));
-    let nth = rule.nth_day();
-    x.set_rr_mode(if nth.is_some() { 1 } else { 0 });
-    x.set_rr_month_day(rule.by_month_day.first().copied().unwrap_or(start.day() as i64).to_string().into());
-    x.set_rr_nth(nth.map(|(_, n)| NTH.iter().position(|x| *x == n).unwrap_or(0) as i32).unwrap_or(((start.day() as i32 - 1) / 7).min(3)));
-    x.set_rr_nth_day(nth.map(|(d, _)| d.num_days_from_monday() as i32).unwrap_or(start.weekday().num_days_from_monday() as i32));
-    x.set_rr_month(rule.by_month.first().map(|m| *m as i32 - 1).unwrap_or(start.month0() as i32));
-    x.set_rr_ends(if rule.count.is_some() { 2 } else if rule.until.is_some() { 1 } else { 0 });
-    x.set_rr_until(rule.until.map(|u| u.format("%Y-%m-%d").to_string()).unwrap_or_else(|| (start + Duration::days(365)).format("%Y-%m-%d").to_string()).into());
-    x.set_rr_count(rule.count.unwrap_or(12).to_string().into());
-    x.set_rr_open(true);
-    rr_changed(u);
-}
-
-fn rr_rule(u: &AppWindow) -> Rule {
-    let x = u.global::<crate::CalX>();
-    let freq = ["daily", "weekly", "monthly", "yearly"][x.get_rr_freq().clamp(0, 3) as usize];
-    let mut r = Rule::simple(freq);
-    r.interval = x.get_rr_interval().trim().parse::<i64>().unwrap_or(1).clamp(1, 999);
-    match freq {
-        "weekly" => {
-            use slint::Model;
-            let days: Vec<bool> = x.get_rr_days().iter().collect();
-            r.by_day = (0..7).filter(|i| days.get(*i).copied().unwrap_or(false)).map(|i| (Weekday::try_from(i as u8).unwrap(), None)).collect();
-            if r.by_day.is_empty() {
-                let wd = form_times(u).map(|t| t.0.weekday()).unwrap_or(Weekday::Mon);
-                r.by_day = vec![(wd, None)];
-            }
-        }
-        "monthly" | "yearly" => {
-            if x.get_rr_mode() == 1 {
-                r.by_day = vec![(Weekday::try_from(x.get_rr_nth_day().clamp(0, 6) as u8).unwrap(), Some(NTH[x.get_rr_nth().clamp(0, 4) as usize]))];
-            } else {
-                r.by_month_day = vec![x.get_rr_month_day().trim().parse::<i64>().unwrap_or(1).clamp(1, 31)];
-            }
-            if freq == "yearly" { r.by_month = vec![x.get_rr_month().clamp(0, 11) as u32 + 1]; }
-        }
-        _ => {}
-    }
-    match x.get_rr_ends() {
-        1 => r.until = NaiveDate::parse_from_str(x.get_rr_until().trim(), "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(23, 59, 59)),
-        2 => r.count = Some(x.get_rr_count().trim().parse::<i64>().unwrap_or(1).clamp(1, 9999)),
-        _ => {}
-    }
-    r
-}
-
-pub fn rr_changed(u: &AppWindow) {
-    let s = rr_rule(u).summary();
-    u.global::<crate::CalX>().set_rr_summary(s.into());
-}
-
-pub fn rr_toggle_day(u: &AppWindow, i: i32) {
-    use slint::Model;
-    let x = u.global::<crate::CalX>();
-    let mut days: Vec<bool> = x.get_rr_days().iter().collect();
-    if let Some(d) = days.get_mut(i.max(0) as usize) {
-        // at least one day stays on
-        if !*d || days.iter().filter(|x| **x).count() > 1 { let v = !days[i as usize]; days[i as usize] = v; }
-    }
-    x.set_rr_days(ModelRc::new(VecModel::from(days)));
-    rr_changed(u);
-}
-
-pub fn rr_save(u: &AppWindow) {
-    let r = rr_rule(u);
-    let x = u.global::<crate::CalX>();
-    x.set_ed_custom_label(r.summary().into());
-    x.set_rr_open(false);
-    ED.with(|e| e.borrow_mut().custom = Some(r));
-    u.set_ev_repeat(5);
-}
-
-pub fn rr_cancel(u: &AppWindow) {
-    u.global::<crate::CalX>().set_rr_open(false);
-    let (custom, before) = ED.with(|e| { let e = e.borrow(); (e.custom.is_some(), e.repeat_before) });
-    if !custom { u.set_ev_repeat(before); }
+    if all_day || tz.is_empty() || tz == local { return String::new(); }
+    let (ls, le) = (recurrence::zone_to_local(s, Some(tz)), recurrence::zone_to_local(e, Some(tz)));
+    let h12 = calendar::h12();
+    let day = if ls.date() != s.date() { ls.format("%a ").to_string() } else { String::new() };
+    format!("Your time: {day}{}–{}", calendar::fmt_time(ls, h12), calendar::fmt_time(le, h12))
 }
 
 // ---------------- saving ----------------
 
-fn read_form(u: &AppWindow, c: &Client) -> Result<Form, String> {
-    let (start, end) = form_times(u).ok_or("Use YYYY-MM-DD for dates and HH:MM for times.")?;
-    let x = u.global::<crate::CalX>();
-    // a typed address not yet added counts (Bulwark flush)
-    let pending = x.get_ed_att_query().to_string();
-    if let Some(p) = parse_person(&pending) { add_people(u, vec![p]); }
-    let cal_id = ED.with(|e| e.borrow().calendar_ids.get(u.get_ev_calendar().max(0) as usize).cloned()).ok_or("Choose a calendar.")?;
-    let cal = calendar::calendar(&cal_id).ok_or("Choose a calendar.")?;
-    if !writable(&cal) { return Err("This calendar can't take new events.".into()); }
-    if u.get_ev_title().trim().chars().count() > 500 { return Err("The title is too long.".into()); }
-    let (ev_cals, raw_cal) = (calendar::calendars(), calendar::split_ns(&cal_id).1);
-    let event = ED.with(|e| e.borrow().event.clone());
-    let reserved: Vec<String> = ev_cals.iter().filter(|c| c["id"] == cal_id.as_str() || event.as_ref().is_some_and(|e| e["calendarIds"].get(c["id"].as_str().unwrap_or("")).is_some()))
-        .flat_map(|c| [c["defaultAlertsWithTime"].as_object(), c["defaultAlertsWithoutTime"].as_object()].into_iter().flatten().flat_map(|m| m.keys().cloned()).collect::<Vec<_>>()).collect();
-    let tz = x.get_ed_tz().to_string();
-    Ok(ED.with(|e| {
-        let e = e.borrow();
-        Form {
-            title: u.get_ev_title().to_string(),
-            description: u.get_ev_description().to_string(),
-            location: u.get_ev_location().to_string(),
-            start, end,
-            all_day: u.get_ev_all_day(),
-            tz: if tz.is_empty() { None } else { Some(tz) },
-            calendar: raw_cal,
-            repeat: u.get_ev_repeat(),
-            custom: e.custom.clone(),
-            use_default_alerts: x.get_ed_alerts_default(),
-            default_alerts: current_defaults(u),
-            rows: e.rows.clone(),
-            kept: e.kept.clone(),
-            reserved_alert_ids: reserved,
-            attendees: e.attendees.clone(),
-            send: x.get_ed_send_invites(),
-            organizer: e.is_organizer,
-            freebusy: x.get_ed_freebusy(),
-            privacy: x.get_ed_privacy_editable().then(|| x.get_ed_privacy()),
-            me: me(c),
-        }
-    }))
+/// The data a new event is created with: no override fields, no nulls.
+pub fn new_event_data(mut data: Map<String, Value>) -> Value {
+    data.insert("@type".into(), json!("Event"));
+    for k in ["recurrenceOverrides", "excludedRecurrenceRules", "replyTo"] { data.remove(k); }
+    data.retain(|_, v| !v.is_null());
+    Value::Object(data)
 }
 
-pub fn save(u: &AppWindow, c: Arc<Client>) {
-    if ED.with(|e| e.borrow().readonly) { u.set_ev_open(false); return; }
-    let f = match read_form(u, &c) { Ok(f) => f, Err(e) => { u.set_ev_status(e.into()); return } };
-    let id = u.get_ev_id().to_string();
-    let (event, rid, occ) = ED.with(|e| { let e = e.borrow(); (e.event.clone(), e.rid.clone(), e.occ_start.zip(e.occ_end)) });
-    let cal_id = ED.with(|e| e.borrow().calendar_ids.get(u.get_ev_calendar().max(0) as usize).cloned()).unwrap_or_default();
-    // "Duplicate" opens an existing event and clears its id: a new event from its fields
-    let event = if id.is_empty() { None } else { event };
-    let (mut data, send) = build_data(&f, event.as_ref(), if rid.is_some() { occ } else { None });
-    if event.is_none() {
-        data.insert("@type".into(), json!("Event"));
-        for k in ["recurrenceOverrides", "excludedRecurrenceRules", "replyTo"] { data.remove(k); }
-        data.retain(|_, v| !v.is_null());
-        u.set_ev_status("Saving…".into());
-        run(u, c, "Event not saved", move |c| {
-            let (acc, _) = server_ref(c, &cal_id);
-            create(c, &acc, Value::Object(data), send).map(|_| ())
-        });
-        return;
-    }
-    let e = event.unwrap();
-    if rid.is_some() {
-        ED.with(|ed| ed.borrow_mut().pending = Some(Pending::Save { data, send }));
-        let x = u.global::<crate::CalX>();
-        x.set_scope_delete(false);
-        x.set_scope_title(e["title"].as_str().unwrap_or("").into());
-        x.set_scope_choice(0);
-        x.set_scope_open(true);
-        return;
-    }
-    let eid = e["id"].as_str().unwrap_or("").to_string();
-    u.set_ev_status("Saving…".into());
-    run(u, c, "Event not saved", move |c| update(c, &eid, data, send));
-}
-
-fn create(c: &Client, acc: &str, ev: Value, send: bool) -> Result<String, String> {
+/// Create an event in account `acc`; its server id.
+pub fn create(c: &Client, acc: &str, ev: Value, send: bool) -> Result<String, String> {
     let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": send, "create": {"e": ev}}, "s"]]))?;
     r[0][1]["created"]["e"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["e"]))
 }
 
 /// Update an event (namespaced id) with a patch; calendarIds are written as server ids.
-fn update(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool) -> Result<(), String> {
+pub fn update(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool) -> Result<(), String> {
     let (acc, sid) = server_ref(c, id);
     if let Some(ci) = patch.get("calendarIds").cloned() { patch.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
     let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": send, "update": {sid.clone(): Value::Object(patch)}}, "s"]]))?;
@@ -1072,174 +578,88 @@ fn update(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool) -> Re
     Ok(())
 }
 
-fn destroy(c: &Client, id: &str, send: bool) -> Result<(), String> {
+pub fn destroy(c: &Client, id: &str, send: bool) -> Result<(), String> {
     let (acc, sid) = server_ref(c, id);
     let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": send, "destroy": [sid.clone()]}, "s"]]))?;
     if r[0][1]["notDestroyed"][&sid].is_object() { return Err(crate::jmap::set_error(&r[0][1]["notDestroyed"][&sid])); }
     Ok(())
 }
 
-/// Run server work in the background; close the editor and reload on success.
-fn run(u: &AppWindow, c: Arc<Client>, what: &'static str, f: impl FnOnce(&Client) -> Result<(), String> + Send + 'static) {
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = f(&c);
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| match res {
-            Ok(()) => {
-                u.set_ev_open(false);
-                u.global::<crate::CalX>().set_scope_open(false);
-                calendar::load(w2.clone(), c.clone());
-                reminders::changed(w2, c);
-            }
-            Err(e) => {
-                u.global::<crate::CalX>().set_scope_open(false);
-                if u.get_ev_open() { u.set_ev_status(format!("{what}: {e}").into()); } else { crate::mail::show_toast(&u, &format!("{what}: {e}"), false); }
-            }
-        });
-    });
+/// The scope of a series edit or delete: 0 this occurrence, 1 this and following, 2 all. "This
+/// and following" from the first occurrence is all of them.
+pub fn effective_scope(master: &Value, rid: &str, choice: i32) -> i32 {
+    let first = master["start"].as_str().and_then(parse_local) == parse_local(rid);
+    if choice == 1 && first { 2 } else { choice }
 }
 
-/// The user picked this (0), this and following (1) or all (2) in the scope dialog.
-pub fn scope_go(u: &AppWindow, c: Arc<Client>, choice: i32) {
-    let (pending, master, rid, occ_start) = ED.with(|e| { let e = e.borrow(); (e.pending.clone(), e.event.clone(), e.rid.clone(), e.occ_start) });
-    let (Some(p), Some(master), Some(rid)) = (pending, master, rid) else { u.global::<crate::CalX>().set_scope_open(false); return };
+/// Save an edit of occurrence `rid` of series `master` in `choice`'s scope (blocking). `data` is
+/// what the editor built, `occ_start` the occurrence's start as opened.
+#[allow(clippy::too_many_arguments)]
+pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Result<(), String> {
     let mid = master["id"].as_str().unwrap_or("").to_string();
-    let me = me(&c);
-    let first = master["start"].as_str().and_then(parse_local) == parse_local(&rid);
-    let choice = if choice == 1 && first { 2 } else { choice };
-    u.set_ev_status("Saving…".into());
-    match p {
-        Pending::Save { data, send } => {
-            // the occurrence's new start on the series' own clock
-            let series_zone = master["timeZone"].as_str().map(String::from);
-            let form_start = data.get("start").and_then(|v| v.as_str()).and_then(parse_local).unwrap_or_default();
-            let form_zone = data.get("timeZone").and_then(|v| v.as_str()).map(String::from);
-            let new_start = if form_zone != series_zone && master["showWithoutTime"] != true && data.get("showWithoutTime") != Some(&json!(true)) {
-                recurrence::local_to_zone(recurrence::zone_to_local(form_start, form_zone.as_deref()), series_zone.as_deref())
-            } else { form_start };
-            match choice {
-                0 => {
-                    let ov = occurrence_override(&master, &rid, &data, new_start);
-                    let patch = override_patch(&master, &rid, ov);
-                    run(u, c, "Event not saved", move |c| update(c, &mid, patch, send));
-                }
-                1 => {
-                    let (trunc, restore) = truncate_patch(&master, &rid);
-                    let mut next = following_series(&master, &rid, &data, &me);
-                    next.insert("start".into(), json!(fmt_local(form_start)));
-                    if let Some(ci) = next.get("calendarIds").cloned() { next.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
-                    run(u, c, "Event not saved", move |c| {
-                        update(c, &mid, trunc, send)?;
-                        let (acc, _) = server_ref(c, &mid);
-                        if let Err(e) = create(c, &acc, Value::Object(next), send) {
-                            let _ = update(c, &mid, restore, false);
-                            return Err(e);
-                        }
-                        Ok(())
-                    });
-                }
-                _ => {
-                    let patch = series_update(&master, occ_start.unwrap_or(new_start), &{
-                        let mut d = data.clone();
-                        d.insert("start".into(), json!(fmt_local(new_start)));
-                        d
-                    });
-                    run(u, c, "Event not saved", move |c| update(c, &mid, patch, send));
-                }
-            }
+    // the occurrence's new start on the series' own clock
+    let series_zone = master["timeZone"].as_str().map(String::from);
+    let form_start = data.get("start").and_then(|v| v.as_str()).and_then(parse_local).unwrap_or_default();
+    let form_zone = data.get("timeZone").and_then(|v| v.as_str()).map(String::from);
+    let new_start = if form_zone != series_zone && master["showWithoutTime"] != true && data.get("showWithoutTime") != Some(&json!(true)) {
+        recurrence::local_to_zone(recurrence::zone_to_local(form_start, form_zone.as_deref()), series_zone.as_deref())
+    } else { form_start };
+    match effective_scope(master, rid, choice) {
+        0 => {
+            let ov = occurrence_override(master, rid, data, new_start);
+            update(c, &mid, override_patch(master, rid, ov), send)
         }
-        Pending::Delete { send } => match choice {
-            0 => {
-                let patch = override_patch(&master, &rid, json!({"excluded": true}));
-                run(u, c, "Event not deleted", move |c| update(c, &mid, patch, send));
+        1 => {
+            let (trunc, restore) = truncate_patch(master, rid);
+            let mut next = following_series(master, rid, data, me);
+            next.insert("start".into(), json!(fmt_local(form_start)));
+            if let Some(ci) = next.get("calendarIds").cloned() { next.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
+            update(c, &mid, trunc, send)?;
+            let (acc, _) = server_ref(c, &mid);
+            if let Err(e) = create(c, &acc, Value::Object(next), send) {
+                let _ = update(c, &mid, restore, false);
+                return Err(e);
             }
-            1 => {
-                let (trunc, _) = truncate_patch(&master, &rid);
-                run(u, c, "Event not deleted", move |c| update(c, &mid, trunc, send));
-            }
-            _ => run(u, c, "Event not deleted", move |c| destroy(c, &mid, send)),
-        },
+            Ok(())
+        }
+        _ => {
+            let mut d = data.clone();
+            d.insert("start".into(), json!(fmt_local(new_start)));
+            update(c, &mid, series_update(master, occ_start.unwrap_or(new_start), &d), send)
+        }
     }
 }
 
-pub fn delete(u: &AppWindow, c: Arc<Client>) {
-    let id = u.get_ev_id().to_string();
-    if id.is_empty() || id.starts_with("bday:") { u.set_ev_open(false); return; }
-    let base = calendar::base_id(&id).to_string();
-    let Some(e) = calendar::raw_event(&base) else { u.set_ev_open(false); return };
-    let me = me(&c);
-    let send = user_organizes(&e, &me) && e["participants"].as_object().is_some_and(|p| p.len() > 1);
-    if let Some(rid) = calendar::rid_of(&id) {
-        // the context menu deletes without opening the editor first
-        ED.with(|ed| {
-            let mut ed = ed.borrow_mut();
-            ed.event = Some(e.clone());
-            ed.rid = Some(rid.to_string());
-            ed.pending = Some(Pending::Delete { send });
-        });
-        let x = u.global::<crate::CalX>();
-        x.set_scope_delete(true);
-        x.set_scope_title(e["title"].as_str().unwrap_or("").into());
-        x.set_scope_choice(0);
-        x.set_scope_open(true);
-        return;
+/// Delete occurrence `rid` of series `master` in `choice`'s scope (blocking).
+pub fn delete_scoped(c: &Client, master: &Value, rid: &str, send: bool, choice: i32) -> Result<(), String> {
+    let mid = master["id"].as_str().unwrap_or("").to_string();
+    match effective_scope(master, rid, choice) {
+        0 => update(c, &mid, override_patch(master, rid, json!({"excluded": true})), send),
+        1 => update(c, &mid, truncate_patch(master, rid).0, send),
+        _ => destroy(c, &mid, send),
     }
-    run(u, c, "Event not deleted", move |c| destroy(c, &base, send));
+}
+
+/// Whether deleting an event tells its guests: the user organizes it and it has guests.
+pub fn delete_sends(e: &Value, me: &[String]) -> bool {
+    user_organizes(e, me) && e["participants"].as_object().is_some_and(|p| p.len() > 1)
 }
 
 // ---------------- quick create ----------------
 
-/// A click on an empty slot: `day` is "#N" (day column N) or a date; hour < 0 is a whole day.
-pub fn quick(u: &AppWindow, day: &str, hour: i32, minute: i32, x: f32, y: f32) {
-    let date = match day.strip_prefix('#') { Some(n) => n.parse().ok().and_then(calendar::column_date), None => NaiveDate::parse_from_str(day, "%Y-%m-%d").ok() };
-    let Some(date) = date else { return };
-    let all_day = hour < 0;
-    let start = date.and_hms_opt(if all_day { 0 } else { hour.clamp(0, 23) as u32 }, if all_day { 0 } else { minute.clamp(0, 59) as u32 }, 0).unwrap();
-    let end = if all_day { start } else { start + Duration::hours(1) };
-    let cals = calendar::calendars();
-    let usable: Vec<&Value> = cals.iter().filter(|c| writable(c)).collect();
-    if usable.is_empty() { return; }
-    let names: Vec<crate::ui_types::SharedString> = usable.iter().map(|c| c["name"].as_str().unwrap_or("Calendar").into()).collect();
-    let def = usable.iter().position(|c| c["isDefault"] == true && c["_shared"] != true).unwrap_or(0) as i32;
-    QC.with(|q| *q.borrow_mut() = Quick { start: Some(start), end: Some(end), all_day, calendars: usable.iter().map(|c| c["id"].as_str().unwrap_or("").to_string()).collect() });
+/// The quick-create popover's line: "Friday, November 20 · 10:00 – 11:00" or "... · All day".
+pub fn quick_label(date: NaiveDate, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) -> String {
     let h12 = calendar::h12();
-    let label = if all_day { format!("{} · All day", date.format("%A, %B %-d")) } else { format!("{} · {} – {}", date.format("%A, %B %-d"), calendar::fmt_time(start, h12), calendar::fmt_time(end, h12)) };
-    let cx = u.global::<crate::CalX>();
-    cx.set_qc_title("".into());
-    cx.set_qc_label(label.into());
-    cx.set_qc_calendars(ModelRc::new(VecModel::from(names)));
-    cx.set_qc_calendar(def);
-    cx.set_qc_x(x + 12.0);
-    cx.set_qc_y(y - 20.0);
-    cx.set_qc_open(true);
+    if all_day { format!("{} · All day", date.format("%A, %B %-d")) } else { format!("{} · {} – {}", date.format("%A, %B %-d"), calendar::fmt_time(start, h12), calendar::fmt_time(end, h12)) }
 }
 
-pub fn qc_save(u: &AppWindow, c: Arc<Client>) {
-    let x = u.global::<crate::CalX>();
-    let q = QC.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    let (Some(start), Some(end)) = (q.start, q.end) else { x.set_qc_open(false); return };
-    let Some(cal) = q.calendars.get(x.get_qc_calendar().max(0) as usize).cloned() else { return };
-    let mut ev = json!({"@type": "Event", "uid": calendar::new_uid(), "title": x.get_qc_title().trim(), "start": fmt_local(start),
-        "duration": if q.all_day { "P1D".to_string() } else { duration_string((end - start).num_seconds()) }, "showWithoutTime": q.all_day,
-        "status": "confirmed", "freeBusyStatus": if q.all_day { "free" } else { "busy" }, "privacy": "public", "useDefaultAlerts": true});
-    if !q.all_day { ev["timeZone"] = json!(crate::agent::local_tz()); }
-    x.set_qc_open(false);
-    calendar::create_in(u, c.clone(), &cal, ev, "Event not saved");
-    reminders::changed(u.as_weak(), c);
-}
-
-/// "More options": the full editor with what the popover holds.
-pub fn qc_more(u: &AppWindow) {
-    let x = u.global::<crate::CalX>();
-    let q = QC.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    x.set_qc_open(false);
-    let Some(start) = q.start else { return };
-    let cal = q.calendars.get(x.get_qc_calendar().max(0) as usize).cloned();
-    open_new(u, start.date(), start.hour() as i32, start.minute() as i32, q.all_day, x.get_qc_title().as_str());
-    if let Some(cal) = cal {
-        if let Some(i) = calendar::calendars().iter().position(|c| c["id"] == cal.as_str()) { u.set_ev_calendar(i as i32); }
-    }
+/// The event the quick-create popover saves.
+pub fn quick_event(title: &str, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) -> Value {
+    let mut ev = json!({"@type": "Event", "uid": calendar::new_uid(), "title": title.trim(), "start": fmt_local(start),
+        "duration": if all_day { "P1D".to_string() } else { duration_string((end - start).num_seconds()) }, "showWithoutTime": all_day,
+        "status": "confirmed", "freeBusyStatus": if all_day { "free" } else { "busy" }, "privacy": "public", "useDefaultAlerts": true});
+    if !all_day { ev["timeZone"] = json!(crate::agent::local_tz()); }
+    ev
 }
 
 #[cfg(test)]
@@ -1298,7 +718,7 @@ mod tests {
         f.repeat = 5;
         f.custom = Some(Rule::parse(&json!({"frequency": "weekly", "interval": 2, "byDay": [{"day": "fr"}]})));
         f.use_default_alerts = false;
-        f.rows = vec![EdRow { row: Row { value: 15, unit: 1, action: 0 }, source: None }];
+        f.rows = vec![EdRow { row: reminders::Row { value: 15, unit: 1, action: 0 }, source: None }];
         f.location = "https://meet.example/abc".into();
         f.description = "Agenda".into();
         let (d, send) = build_data(&f, None, None);

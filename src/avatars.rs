@@ -9,12 +9,11 @@
 //! Answers are kept on disk (config dir `avatars/`) for two weeks, a missing one for a day
 //! (Bulwark's favicon cache TTLs), and in memory for the session.
 use sha2::{Digest, Sha256};
-use slint::ComponentHandle;
-use crate::ui_types::{Rgba8Pixel, SharedPixelBuffer};
+use crate::ui_types::Raster;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const POSITIVE_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
@@ -40,23 +39,27 @@ impl Prefs {
     pub fn any(&self) -> bool { self.favicons || self.gravatar }
 }
 
+/// A picture's pixels (photos, favicons and BIMI logos, the logos drawn from their SVG).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Picture { Raster(Raster) }
+
 /// A picture for a row: the image and whether it is a logo (drawn on white) or a photo.
-#[derive(Clone)]
-pub struct Pic { pub image: crate::ui_types::Image, pub logo: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pic { pub image: Picture, pub logo: bool }
 
 enum Slot { Pending, Missing, Ready(Pic) }
 
-/// What a worker fetched: raster pixels, SVG text (decoded on the UI thread), or nothing.
-enum Fetched { Raster(SharedPixelBuffer<Rgba8Pixel>), Svg(Vec<u8>), None }
+/// What a worker fetched: raster pixels, SVG text, or nothing.
+enum Fetched { Raster(Raster), Svg(Vec<u8>), None }
 
 thread_local! {
     static SLOTS: RefCell<HashMap<String, Slot>> = RefCell::new(HashMap::new());
-    static WIN: RefCell<Option<crate::ui_types::Weak<crate::AppWindow>>> = const { RefCell::new(None) };
-    static REDRAW: crate::ui_types::Timer = crate::ui_types::Timer::default();
 }
 /// The fetch queue (key, generation) and how many workers run, under one lock so a worker
 /// that finds the queue empty and stops can never miss a key pushed in the same moment.
 static WORK: Mutex<(VecDeque<(String, u64)>, usize)> = Mutex::new((VecDeque::new(), 0));
+/// Answers the workers fetched, waiting for the UI thread to take them ([`take_arrived`]).
+static ARRIVED: Mutex<Vec<(String, u64, Fetched)>> = Mutex::new(Vec::new());
 /// Bumped by "Refresh sender icons": answers of an older generation are dropped.
 static GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -245,23 +248,17 @@ pub fn forget_memory() {
     forget_hashes();
 }
 
-/// The window to redraw when pictures arrive.
-pub fn set_window(w: crate::ui_types::Weak<crate::AppWindow>) { WIN.with(|x| *x.borrow_mut() = Some(w)); }
-
 fn enqueue(key: String) {
     let mut work = work();
     work.0.push_back((key, GEN.load(Ordering::SeqCst)));
     if work.1 >= WORKERS { return; }
     work.1 += 1;
     drop(work);
-    let w = WIN.with(|x| x.borrow().clone());
     std::thread::spawn(move || {
         while let Some((key, gen)) = next_job() {
             // a panic in a fetch or decode is an answer of "none" (initials), and the worker lives on
             let fetched = guarded(|| fetch(&key, gen)).unwrap_or(Fetched::None);
-            if let Some(w) = &w {
-                let _ = w.upgrade_in_event_loop(move |u| arrived(&u, key, gen, fetched));
-            }
+            ARRIVED.lock().unwrap_or_else(|e| e.into_inner()).push((key, gen, fetched));
         }
     });
 }
@@ -274,27 +271,43 @@ fn next_job() -> Option<(String, u64)> {
     job
 }
 
-fn arrived(u: &crate::AppWindow, key: String, gen: u64, f: Fetched) {
+/// Take the answers the workers have fetched into the cache (UI thread). True when any arrived:
+/// a picture arrived, or a missing logo or photo lets the next candidate in, so the rows and the
+/// reader look again.
+pub fn take_arrived() -> bool {
+    let got = std::mem::take(&mut *ARRIVED.lock().unwrap_or_else(|e| e.into_inner()));
+    let any = !got.is_empty();
+    for (key, gen, f) in got { arrived(key, gen, f); }
+    any
+}
+
+fn arrived(key: String, gen: u64, f: Fetched) {
     // fetched before a refresh: the slot was cleared and is asked for again
     if gen != GEN.load(Ordering::SeqCst) { return; }
     let logo = !key.starts_with("grav:");
-    let slot = guarded(|| match f {
-        Fetched::Raster(buf) => Slot::Ready(Pic { image: crate::ui_types::Image::from_rgba8(buf), logo }),
-        Fetched::Svg(bytes) => match crate::ui_types::Image::load_from_svg_data(&bytes) {
-            Ok(image) => Slot::Ready(Pic { image, logo }),
-            Err(_) => Slot::Missing,
+    let slot = match f {
+        Fetched::Raster(buf) => Slot::Ready(Pic { image: Picture::Raster(buf), logo }),
+        // a BIMI logo that does not decode is no logo: the next candidate (the favicon) is tried
+        Fetched::Svg(bytes) => match svg_raster(&bytes) {
+            Some(r) => Slot::Ready(Pic { image: Picture::Raster(r), logo }),
+            None => Slot::Missing,
         },
         Fetched::None => Slot::Missing,
-    }).unwrap_or(Slot::Missing);
+    };
     SLOTS.with(|s| s.borrow_mut().insert(key, slot));
-    // a picture arrived, or a missing logo or photo lets the next candidate in: the rows and
-    // the reader look again (coalesced)
-    let w = u.as_weak();
-    REDRAW.with(|t| if !t.running() {
-        t.start(crate::ui_types::TimerMode::SingleShot, Duration::from_millis(150), move || {
-            if let Some(u) = w.upgrade() { crate::mail::refresh_avatars(&u); }
-        });
-    });
+}
+
+/// An SVG logo drawn at its own size (at most 256 px a side), or None when it does not decode.
+pub fn svg_raster(bytes: &[u8]) -> Option<Raster> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let s = tree.size();
+    let scale = (256.0 / s.width().max(s.height())).min(1.0);
+    let (w, h) = (((s.width() * scale).ceil() as u32).max(1), ((s.height() * scale).ceil() as u32).max(1));
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let rgba: Vec<u8> = pixmap.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect();
+    image::RgbaImage::from_raw(w, h, rgba).map(Arc::new)
 }
 
 // ---------------- fetching and the disk cache ----------------
@@ -383,11 +396,11 @@ fn decode(key: &str, bytes: &[u8]) -> Fetched {
 }
 
 /// Decode an icon or photo and fit it in a square (an icon of 1-2 px is the "no icon" answer).
-pub fn raster(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+pub fn raster(bytes: &[u8]) -> Option<Raster> {
     let img = image::load_from_memory(bytes).ok()?;
     if img.width() <= 2 || img.height() <= 2 { return None; }
     let t = img.resize_to_fill(EDGE, EDGE, image::imageops::FilterType::Triangle).to_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(t.as_raw(), t.width(), t.height()))
+    Some(Raster::new(t))
 }
 
 /// The logo URL of a BIMI record ("v=BIMI1; l=https://…/logo.svg; a=…"); https only. The record
@@ -579,7 +592,7 @@ mod tests {
         assert_eq!(*started.borrow(), vec!["grav:aa".to_string()]);
         SLOTS.with(|s| s.borrow_mut().insert("grav:aa".into(), Slot::Missing));
         assert!(matches!(look("grav:aa", |_| panic!("not again")), Look::Missing));
-        SLOTS.with(|s| s.borrow_mut().insert("grav:aa".into(), Slot::Ready(Pic { image: crate::ui_types::Image::default(), logo: false })));
+        SLOTS.with(|s| s.borrow_mut().insert("grav:aa".into(), Slot::Ready(Pic { image: Picture::Raster(Arc::new(image::RgbaImage::new(1, 1))), logo: false })));
         assert!(matches!(look("grav:aa", |_| panic!("not again")), Look::Ready(_)));
     }
 
@@ -596,7 +609,7 @@ mod tests {
         assert!(go().is_none());
         assert_eq!(started.borrow().len(), 1);
         // a photo that arrived is returned
-        SLOTS.with(|s| s.borrow_mut().insert(started.borrow()[0].clone(), Slot::Ready(Pic { image: crate::ui_types::Image::default(), logo: false })));
+        SLOTS.with(|s| s.borrow_mut().insert(started.borrow()[0].clone(), Slot::Ready(Pic { image: Picture::Raster(Arc::new(image::RgbaImage::new(1, 1))), logo: false })));
         assert!(go().is_some_and(|pic| !pic.logo));
     }
 
@@ -662,5 +675,13 @@ mod tests {
         let safe = Prefs::from_settings(&st, true);
         assert!(!safe.favicons && !safe.gravatar && !safe.any());
         assert!(safe.in_junk);
+    }
+
+    #[test]
+    fn an_undecodable_bimi_logo_is_no_logo() {
+        let ok = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let r = svg_raster(ok).expect("a valid logo draws");
+        assert_eq!((r.width(), r.height()), (10, 10));
+        assert!(svg_raster(b"<html>not a logo</html>").is_none());
     }
 }

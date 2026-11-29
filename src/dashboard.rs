@@ -4,11 +4,73 @@
 //! 1000 x 100 viewbox; the % change compares the first and second half of the window,
 //! as the WebUI does.
 use crate::admin::Admin;
-use crate::{AppWindow, DashBar, DashCol, DashPanel, DashRow, DashTip};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, ModelRc, VecModel};
-use crate::ui_types::{Color, SharedString};
+use crate::ui_types::Color;
 use std::collections::HashMap;
+
+/// A horizontal bar (ranking entry or meter): label, formatted value, fraction of the
+/// longest bar, colour and share of the total.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashBar {
+    pub label: String,
+    pub value: String,
+    pub frac: f32,
+    pub color: Color,
+    pub share: String,
+}
+
+/// One hover point: time label, formatted value per series, y (0 top .. 1 bottom) per series.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashTip {
+    pub time: String,
+    pub vals: Vec<String>,
+    pub ys: Vec<f32>,
+}
+
+/// A dashboard panel. `kind`: 0 stat card, 1 area/line chart, 2 bar chart, 3 horizontal bar
+/// list, 4 highlight (ratio with a meter).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashPanel {
+    pub kind: i32,
+    pub title: String,
+    pub icon: String,
+    pub info: String,
+    pub value: String,
+    pub change: String,
+    pub good: bool,
+    /// The change rounds to 0%: a neutral badge.
+    pub flat: bool,
+    pub spark: String,
+    pub tone: i32,
+    pub height: i32,
+    pub names: Vec<String>,
+    pub colors: Vec<Color>,
+    pub areas: Vec<String>,
+    pub lines: Vec<String>,
+    pub ylabels: Vec<String>,
+    pub xlabels: Vec<String>,
+    pub bars: Vec<DashBar>,
+    pub note: String,
+    /// Hover data, series in legend order.
+    pub tips: Vec<DashTip>,
+    pub tip_names: Vec<String>,
+    pub tip_colors: Vec<Color>,
+    pub spark_tips: Vec<DashTip>,
+    pub fill_alpha: f32,
+    pub xstep: i32,
+}
+
+/// A column of panels with its share of the row width.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashCol {
+    pub weight: f32,
+    pub panels: Vec<DashPanel>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashRow {
+    pub cols: Vec<DashCol>,
+}
 
 const PINK: u32 = 0xe8486f;
 const TEAL: u32 = 0x2a9d8f;
@@ -232,14 +294,13 @@ fn bars(top: &[f64], base: &[f64], max: f64) -> String {
 }
 
 fn col(c: u32) -> Color { Color::from_rgb_u8((c >> 16) as u8, (c >> 8) as u8, c as u8) }
-fn ss(v: Vec<String>) -> ModelRc<SharedString> { ModelRc::new(VecModel::from(v.into_iter().map(Into::into).collect::<Vec<SharedString>>())) }
 
 fn blank(kind: i32, title: &str, icon: &str, height: i32) -> DashPanel {
     DashPanel {
         kind, title: title.into(), icon: icon.into(), height, info: "".into(), value: "".into(), change: "".into(),
-        good: true, flat: false, spark: "".into(), tone: 0, names: ss(vec![]), colors: ModelRc::default(), areas: ss(vec![]), lines: ss(vec![]),
-        ylabels: ss(vec![]), xlabels: ss(vec![]), bars: ModelRc::default(), note: "".into(),
-        tips: ModelRc::default(), tip_names: ss(vec![]), tip_colors: ModelRc::default(), spark_tips: ModelRc::default(), fill_alpha: 0.35, xstep: 1,
+        good: true, flat: false, spark: "".into(), tone: 0, names: vec![], colors: vec![], areas: vec![], lines: vec![],
+        ylabels: vec![], xlabels: vec![], bars: vec![], note: "".into(),
+        tips: vec![], tip_names: vec![], tip_colors: vec![], spark_tips: vec![], fill_alpha: 0.35, xstep: 1,
     }
 }
 
@@ -281,11 +342,11 @@ impl Ctx<'_> {
             let max = s.iter().cloned().fold(0.0, f64::max) * 1.1;
             p.spark = line(&s, max).into();
             let span = (d.to - d.from) as f64 / 20.0;
-            p.spark_tips = ModelRc::new(VecModel::from(s.iter().enumerate().map(|(i, v)| DashTip {
+            p.spark_tips = s.iter().enumerate().map(|(i, v)| DashTip {
                 time: self.when(d.from + (span * (i as f64 + 0.5)) as i64).into(),
-                vals: ss(vec![fmt(*v, u)]),
-                ys: ModelRc::new(VecModel::from(vec![(1.0 - v / max) as f32])),
-            }).collect::<Vec<_>>()));
+                vals: vec![fmt(*v, u)],
+                ys: vec![(1.0 - v / max) as f32],
+            }).collect::<Vec<_>>();
         }
         p
     }
@@ -329,8 +390,8 @@ impl Ctx<'_> {
         let max = nice(peak);
         let mut p = blank(if style == 1 { 2 } else { 1 }, title, "", height);
         let colors: Vec<Color> = (0..series.len()).map(|i| col(PALETTE[i % 5])).collect();
-        p.names = ss(series.iter().map(|(l, _)| l.to_string()).collect());
-        p.colors = ModelRc::new(VecModel::from(colors.clone()));
+        p.names = series.iter().map(|(l, _)| l.to_string()).collect();
+        p.colors = colors.clone();
         p.tip_names = p.names.clone();
         p.tip_colors = p.colors.clone();
         let ys: Vec<Vec<f32>> = (0..n).map(|i| (0..series.len()).map(|s| {
@@ -338,35 +399,35 @@ impl Ctx<'_> {
             v.map(|v| (1.0 - (v / max).clamp(0.0, 1.0)) as f32).unwrap_or(-1.0)
         }).collect()).collect();
         let times = self.centres();
-        p.tips = ModelRc::new(VecModel::from((0..n).map(|i| DashTip {
+        p.tips = (0..n).map(|i| DashTip {
             time: self.when(times[i]).into(),
-            vals: ss((0..series.len()).map(|s| if stacked { fmt(filled[s][i], u) } else { raw[s][i].map(|v| fmt(v, u)).unwrap_or("—".into()) }).collect()),
-            ys: ModelRc::new(VecModel::from(ys[i].clone())),
-        }).collect::<Vec<_>>()));
+            vals: (0..series.len()).map(|s| if stacked { fmt(filled[s][i], u) } else { raw[s][i].map(|v| fmt(v, u)).unwrap_or("—".into()) }).collect(),
+            ys: ys[i].clone(),
+        }).collect::<Vec<_>>();
         match style {
             1 => {
                 let mut base = vec![0.0; n];
                 let mut a = vec![];
                 for t in &tops { a.push(bars(t, &base, max)); base = t.clone(); }
-                p.areas = ss(a);
+                p.areas = a;
             }
-            2 => { p.lines = ss(raw.iter().map(|r| line_opt(r, max)).collect()); }
+            2 => { p.lines = raw.iter().map(|r| line_opt(r, max)).collect(); }
             _ if !stacked => {
                 p.fill_alpha = 0.14;
-                p.areas = ss(raw.iter().map(|r| area_opt(r, max)).collect());
-                p.lines = ss(raw.iter().map(|r| line_opt(r, max)).collect());
+                p.areas = raw.iter().map(|r| area_opt(r, max)).collect();
+                p.lines = raw.iter().map(|r| line_opt(r, max)).collect();
             }
             _ => {
                 let zero = vec![0.0; n];
                 p.fill_alpha = 0.35;
-                p.areas = ss((0..tops.len()).map(|i| band(&tops[i], if i == 0 { &zero } else { &tops[i - 1] }, max)).collect());
-                p.lines = ss(tops.iter().map(|t| line(t, max)).collect());
+                p.areas = (0..tops.len()).map(|i| band(&tops[i], if i == 0 { &zero } else { &tops[i - 1] }, max)).collect();
+                p.lines = tops.iter().map(|t| line(t, max)).collect();
             }
         }
-        p.ylabels = ss((0..5).map(|i| fmt(max * (4 - i) as f64 / 4.0, u)).collect());
+        p.ylabels = (0..5).map(|i| fmt(max * (4 - i) as f64 / 4.0, u)).collect();
         // about a dozen ticks at bucket centres (minTickGap thinning)
         let step = (n as f64 / 12.0).ceil().max(1.0) as usize;
-        p.xlabels = ss((0..n).step_by(step).map(|i| self.tick(times[i])).collect());
+        p.xlabels = (0..n).step_by(step).map(|i| self.tick(times[i])).collect();
         p.xstep = step as i32;
         p
     }
@@ -380,11 +441,11 @@ impl Ctx<'_> {
         let max = vals.iter().cloned().fold(0.0, f64::max);
         let total: f64 = vals.iter().sum();
         let mut p = blank(3, title, icon, height);
-        p.bars = ModelRc::new(VecModel::from(items.iter().zip(&vals).enumerate().map(|(i, ((l, _), v))| DashBar {
+        p.bars = items.iter().zip(&vals).enumerate().map(|(i, ((l, _), v))| DashBar {
             label: (*l).into(), value: fmt(*v, u).into(), frac: if max > 0.0 { (*v / max) as f32 } else { 0.0 },
             color: col([PINK, TEAL, AMBER, BLUE, VIOLET, PINK][i % 6]),
             share: if total > 0.0 { format!("{:.1}%", v / total * 100.0) } else { "0.0%".into() }.into(),
-        }).collect::<Vec<_>>()));
+        }).collect::<Vec<_>>();
         p
     }
 
@@ -396,14 +457,14 @@ impl Ctx<'_> {
         p.info = note.into();
         // the meter under the value (BNDashboard "Clean mail")
         if g + b > 0.0 {
-            p.bars = ModelRc::new(VecModel::from(vec![DashBar { label: "".into(), value: "".into(), frac: (g / (g + b)) as f32, color: col(0), share: "".into() }]));
+            p.bars = vec![DashBar { label: "".into(), value: "".into(), frac: (g / (g + b)) as f32, color: col(0), share: "".into() }];
         }
         p
     }
 }
 
 fn row(cols: Vec<(f32, Vec<DashPanel>)>) -> DashRow {
-    DashRow { cols: ModelRc::new(VecModel::from(cols.into_iter().map(|(w, p)| DashCol { weight: w, panels: ModelRc::new(VecModel::from(p)) }).collect::<Vec<_>>())) }
+    DashRow { cols: cols.into_iter().map(|(w, p)| DashCol { weight: w, panels: p }).collect::<Vec<_>>() }
 }
 
 fn cards(c: Vec<DashPanel>) -> DashRow { row(c.into_iter().map(|p| (1.0, vec![p])).collect()) }
@@ -641,45 +702,37 @@ fn fetch(a: &Admin, names: &[&str], from: i64, to: i64) -> Result<Vec<Sample>, S
     Ok(out)
 }
 
-/// Load the dashboard tab (0..=10) for range 0 hour, 1 day, 2 week, 3 month.
-pub fn load(u: &AppWindow, c: std::sync::Arc<crate::jmap::Client>, tab: usize, range: usize) {
-    let w = u.as_weak();
-    u.set_dash_status("Loading…".into());
-    std::thread::spawn(move || {
-        let h12 = crate::settings::h12();
-        let res = (|| -> Result<(Data, usize), String> {
-            let a = Admin::new(&c).ok_or("Add a Stalwart admin API key in Settings → Admin.")?;
-            let to = chrono::Utc::now().timestamp();
-            let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
-            let from = to - span;
-            let samples = fetch(&a, &metrics(tab), from, to)?;
-            let mut extra = HashMap::new();
-            if tab == 0 {
-                for (k, ty) in [("dir.accounts", "Account"), ("dir.domains", "Domain")] {
-                    if let Ok(r) = a.call(&format!("x:{ty}/query"), json!({"limit": 0, "calculateTotal": true})) {
-                        extra.insert(k.to_string(), r["total"].as_f64().unwrap_or(0.0));
-                    }
+/// Build the dashboard tab (0..=10) for range 0 hour, 1 day, 2 week, 3 month: its rows and a
+/// status line ("" when there is data). On failure the rows are the tab's empty layout and the
+/// status says why. Blocking: call off the UI thread.
+pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) -> (Vec<DashRow>, String) {
+    let res = (|| -> Result<Data, String> {
+        let a = Admin::new(c).ok_or("Add a Stalwart admin API key in Settings → Admin.")?;
+        let to = chrono::Utc::now().timestamp();
+        let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
+        let from = to - span;
+        let samples = fetch(&a, &metrics(tab), from, to)?;
+        let mut extra = HashMap::new();
+        if tab == 0 {
+            for (k, ty) in [("dir.accounts", "Account"), ("dir.domains", "Domain")] {
+                if let Ok(r) = a.call(&format!("x:{ty}/query"), json!({"limit": 0, "calculateTotal": true})) {
+                    extra.insert(k.to_string(), r["total"].as_f64().unwrap_or(0.0));
                 }
             }
-            Ok((Data { from, to, buckets, samples, extra }, range))
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if u.get_dash_tab() as usize != tab || u.get_dash_range() as usize != range { return; }
-            match res {
-                Ok((d, range)) => {
-                    let rows = layout(tab, &Ctx { d: &d, range, h12 });
-                    u.set_dash_rows(ModelRc::new(VecModel::from(rows)));
-                    u.set_dash_status(if d.samples.is_empty() { "No metrics recorded for this period.".into() } else { "".into() });
-                }
-                Err(e) => {
-                    let msg = if e.contains("unknownMethod") || e.contains("Unknown method") { "Metrics are not available on this server (Enterprise feature).".to_string() } else { e };
-                    let d = Data { from: 0, to: 1, buckets: 2, samples: vec![], extra: HashMap::new() };
-                    u.set_dash_rows(ModelRc::new(VecModel::from(layout(tab, &Ctx { d: &d, range, h12 })))) ;
-                    u.set_dash_status(msg.into());
-                }
-            }
-        });
-    });
+        }
+        Ok(Data { from, to, buckets, samples, extra })
+    })();
+    match res {
+        Ok(d) => {
+            let rows = layout(tab, &Ctx { d: &d, range, h12 });
+            (rows, if d.samples.is_empty() { "No metrics recorded for this period.".into() } else { String::new() })
+        }
+        Err(e) => {
+            let msg = if e.contains("unknownMethod") || e.contains("Unknown method") { "Metrics are not available on this server (Enterprise feature).".to_string() } else { e };
+            let d = Data { from: 0, to: 1, buckets: 2, samples: vec![], extra: HashMap::new() };
+            (layout(tab, &Ctx { d: &d, range, h12 }), msg)
+        }
+    }
 }
 
 #[cfg(test)]

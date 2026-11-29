@@ -1,19 +1,15 @@
 //! Calendar reminders (Bulwark lib/calendar-alerts.ts, hooks/use-calendar-alerts.ts,
 //! missed-reminders-dialog.tsx): the alert rows of the event editor, which alerts an event
-//! fires (its own, or its calendar's defaults while useDefaultAlerts is on), when, and the
-//! runner that shows them in the window and as a desktop notification
-//! (calendarNotificationsEnabled, calendarNotificationSound). What came due while the app was
-//! closed is listed once in the missed-reminders dialog.
+//! fires (its own, or its calendar's defaults while useDefaultAlerts is on), when, the reads
+//! of the events that can fire, and what a check shows now, lists as missed (what came due while
+//! the app was closed) and posts as a desktop notification (calendarNotificationsEnabled,
+//! calendarNotificationSound).
 use crate::calendar::{self, CAL};
 use crate::jmap::Client;
 use crate::recurrence::{self, parse_local};
-use crate::AppWindow;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde_json::{json, Map, Value};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Reminders older than this when first seen are stale, not shown (Bulwark STALE_THRESHOLD_MS).
 pub const STALE_MS: i64 = 10 * 60 * 1000;
@@ -35,7 +31,8 @@ pub fn fetch_ahead(cals: &[Value]) -> i64 {
         .flat_map(|m| m.values()).filter_map(|a| a["trigger"]["offset"].as_str().and_then(offset_ms)).map(|x| x.abs()).max().unwrap_or(0);
     FETCH_AHEAD_MS.max(longest + 86_400_000)
 }
-const REFETCH_SECS: u64 = 300;
+/// How often the events are read again (the far scan has its own schedule, see `FarState`).
+pub const REFETCH_SECS: u64 = 300;
 
 fn fmt_utc(ms: i64) -> String {
     chrono::Utc.timestamp_millis_opt(ms).single().map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default()
@@ -445,13 +442,13 @@ pub fn acked(owner: &str) -> std::collections::HashSet<String> {
     load_state()["acked"][owner].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
 }
 
-fn set_last_check(owner: &str, ms: i64) {
+pub fn set_last_check(owner: &str, ms: i64) {
     let mut st = load_state();
     st["lastCheck"][owner] = json!(ms);
     save_state(&st);
 }
 
-fn last_check(owner: &str) -> Option<i64> { load_state()["lastCheck"][owner].as_i64() }
+pub fn last_check(owner: &str) -> Option<i64> { load_state()["lastCheck"][owner].as_i64() }
 
 /// The reminders the missed dialog lists: due after the last check (at most a week back) and
 /// before the stale threshold, not dealt with yet.
@@ -461,259 +458,223 @@ pub fn missed(due: &[Due], acked: &std::collections::HashSet<String>, last: Opti
     due.iter().filter(|d| d.fire_ms >= from && d.fire_ms <= now_ms - STALE_MS && !acked.contains(&d.key)).cloned().collect()
 }
 
-// ---------------- runner (UI thread) ----------------
+// ---------------- reading and checking ----------------
 
+/// Properties of the events the reminders read.
+const EVENT_PROPS: [&str; 19] = ["id", "@type", "uid", "title", "start", "duration", "timeZone", "showWithoutTime", "calendarIds", "recurrenceRules",
+    "excludedRecurrenceRules", "recurrenceOverrides", "alerts", "useDefaultAlerts", "status", "due", "progress", "locations", "virtualLocations"];
+
+/// Where a fetch for `owner` starts reading: the last check (at most a week back), or the stale
+/// threshold on a first run, less a day.
+pub fn fetch_from(owner: &str, now: i64) -> i64 {
+    last_check(owner).map(|l| l.max(now - MISSED_WINDOW_MS)).unwrap_or(now - STALE_MS) - 86_400_000
+}
+
+/// What a fetch read: the calendars, the window's events and, when the far scan ran, its result
+/// per account (`None`: that account failed, see [`FarState::apply`]).
+pub type Fetched = (Vec<Value>, Vec<Value>, Option<Vec<(String, Option<Vec<Value>>)>>);
+
+/// Read the events whose reminders can come due soon (or came due since `from`) in every account
+/// with calendars, and with `far_due` the far ones whose own alert reaches back before the window
+/// (the far scan). A shared account that fails does not hide the user's own reminders; only a
+/// failure of the primary account is an error. Blocking: call off the UI thread.
+pub fn fetch_events(c: &Client, from: i64, now: i64, far_due: bool) -> Result<Fetched, String> {
+    let primary = c.account_for(CAL);
+    let props = json!(EVENT_PROPS);
+    let (mut all_cals, mut all_events) = (vec![], vec![]);
+    let mut far_results: Vec<(String, Option<Vec<Value>>)> = vec![];
+    // every account with calendars: the user's own and the ones shared with them
+    for (acc, _, is_primary) in calendar::calendar_accounts(c) {
+        let one: Result<(), String> = (|| {
+            let r = c.call(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "color", "defaultAlertsWithTime", "defaultAlertsWithoutTime"]}, "c"]]))?;
+            let mut cals = r[0][1]["list"].as_array().cloned().unwrap_or_default();
+            let ahead = fetch_ahead(&cals);
+            let ids = c.query_all("CalendarEvent/query", &acc, window_filter(from, now, ahead))?;
+            let mut events = c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))?;
+            for k in cals.iter_mut() { let id = calendar::ns(&primary, &acc, k["id"].as_str().unwrap_or("")); k["id"] = json!(id); }
+            for e in events.iter_mut() { calendar::namespace_event(e, &primary, &acc); }
+            all_cals.extend(cals); all_events.extend(events);
+            if far_due {
+                // a failed far scan keeps this account's last one, it never hides the window's reminders
+                let far: Result<Vec<Value>, String> = (|| {
+                    let ids = c.query_all("CalendarEvent/query", &acc, far_filter(now, ahead))
+                        .or_else(|_| c.query_all("CalendarEvent/query", &acc, far_filter_bounded(now, ahead, 10)))?;
+                    c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))
+                })();
+                far_results.push((acc.clone(), far.ok().map(|mut far| {
+                    far.retain(|e| needs_far(e, ahead));
+                    for e in far.iter_mut() { calendar::namespace_event(e, &primary, &acc); }
+                    far
+                })));
+            }
+            Ok(())
+        })();
+        // a shared account that fails must not hide the user's own reminders
+        if one.is_err() {
+            // the account could not be read at all: its far events are kept as they were
+            if far_due && !far_results.iter().any(|(a, _)| *a == acc) { far_results.push((acc.clone(), None)); }
+            if is_primary { one?; }
+        }
+    }
+    Ok((all_cals, all_events, far_due.then_some(far_results)))
+}
+
+/// What one check finds: reminders missed while the app was closed (only on the first check of
+/// a run), the ones to show now, and when the next one fires within the hour.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckPlan { pub missed: Vec<Due>, pub fresh: Vec<Due>, pub next_fire: Option<i64> }
+
+/// Plan a check of `events` at `now`: `acked` and `shown` (keys on screen) are not shown again,
+/// `last` is the previous check, `first` lists what was missed since it.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_check(events: &[Value], cals: &[Value], acked: &std::collections::HashSet<String>, shown: impl Fn(&str) -> bool,
+    last: Option<i64>, first: bool, now: i64, tasks: bool) -> CheckPlan {
+    let window_from = if first { last.map(|l| l.max(now - MISSED_WINDOW_MS)).unwrap_or(now - STALE_MS) } else { now - STALE_MS };
+    let due = due_between(events, cals, window_from.min(now - STALE_MS), now + 1, tasks);
+    let missed = if first { missed(&due, acked, last, now) } else { vec![] };
+    let fresh = due.iter().filter(|d| d.fire_ms > now - STALE_MS && d.fire_ms <= now && !acked.contains(&d.key) && !shown(d.key.as_str())).cloned().collect();
+    let next_fire = due_between(events, cals, now + 1, now + 3_600_000, tasks).first().map(|d| d.fire_ms);
+    CheckPlan { missed, fresh, next_fire }
+}
+
+/// A missed reminder's line in the dialog: title and "Mon Nov 16, 9:45 · Work".
+pub fn missed_row(d: &Due) -> (String, String) {
+    let title = if d.title.is_empty() { "(no title)".to_string() } else { d.title.clone() };
+    let when = format!("{}{}", Local.timestamp_millis_opt(d.start_ms.unwrap_or(d.fire_ms)).single().map(|t| t.format("%a %b %-d, ").to_string() + &calendar::fmt_time(t.naive_local(), calendar::h12())).unwrap_or_default(),
+        if d.calendar.is_empty() { String::new() } else { format!(" · {}", d.calendar) });
+    (title, when)
+}
+
+// ---------------- the runner ----------------
+
+/// Bumped by [`stop`] (sign-out): a runner of an older generation does nothing more, so it never
+/// writes its state again after the account's files were wiped.
+static RUN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stop every reminder runner (sign-out, before the wipe).
+pub fn stop() { RUN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+
+/// What a fetch reads, decided when it starts ([`Runner::fetch_job`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchJob { pub from: i64, pub now: i64, pub far_due: bool, gen: u64 }
+
+/// What one [`Runner::tick`] asks the UI to do.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tick {
+    /// Missed while the app was closed: the dialog lists these (once per run).
+    pub missed: Vec<Due>,
+    /// Show now (on screen and with [`desktop_notify`]); snoozed ones come back here too.
+    pub show: Vec<Due>,
+    /// When to tick again (ms from now): at the next reminder, at most a minute away.
+    pub wake_ms: i64,
+}
+
+/// One login's reminder runner, owned by the UI (Bulwark useCalendarAlerts): fetch with
+/// [`fetch_job`](Runner::fetch_job) / [`fetch_events`] / [`fetched`](Runner::fetched) every
+/// [`REFETCH_SECS`] and after a calendar change (`force_far`), and [`tick`](Runner::tick) when
+/// [`Tick::wake_ms`] says. A tick records what it showed or listed (acknowledged) and the last
+/// check in the profile's calendar state, so a restart neither repeats nor loses one.
 #[derive(Default)]
-struct Run {
-    owner: String,
+pub struct Runner {
+    pub owner: String,
+    gen: u64,
     events: Vec<Value>,
     cals: Vec<Value>,
-    fetched: Option<std::time::Instant>,
-    /// reminders on screen: key -> (event id, fire ms)
+    fetched: bool,
+    /// on screen now: key -> the reminder (snooze brings it back)
     shown: HashMap<String, Due>,
     /// snoozed: key -> show again at (ms)
     snoozed: HashMap<String, i64>,
     checked_missed: bool,
-    gen: u64,
-    /// events starting beyond the read-ahead window that keep an alert for later (`needs_far`),
-    /// from the last far scan; `events` holds them next to the window's
     far: FarState,
 }
 
-thread_local! {
-    static RUN: RefCell<Run> = RefCell::new(Run::default());
-    static TIMER: crate::ui_types::Timer = crate::ui_types::Timer::default();
-    static FETCH_TIMER: crate::ui_types::Timer = crate::ui_types::Timer::default();
-}
-
-fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
-
-/// Start (or restart, after a sign-in) the reminder runner for this login.
-pub fn start(u: &AppWindow, c: Arc<Client>) {
-    if !c.has(CAL) { return; }
-    let owner = owner_key(&c.base, &c.username);
-    RUN.with(|r| { let mut r = r.borrow_mut(); let gen = r.gen + 1; *r = Run { owner, gen, ..Default::default() }; });
-    u.global::<crate::CalX>().set_reminders(ModelRc::new(VecModel::from(Vec::<crate::CxReminder>::new())));
-    fetch(u.as_weak(), c.clone());
-    let (w, c2) = (u.as_weak(), c);
-    FETCH_TIMER.with(|t| t.start(crate::ui_types::TimerMode::Repeated, std::time::Duration::from_secs(REFETCH_SECS), move || {
-        // signed out or switched to another login: this runner is done
-        if !crate::cal_extra::client().is_some_and(|x| Arc::ptr_eq(&x, &c2)) { stop(); return; }
-        fetch(w.clone(), c2.clone());
-    }));
-}
-
-/// Stop reminding (no login).
-pub fn stop() {
-    RUN.with(|r| { let mut r = r.borrow_mut(); let gen = r.gen + 1; *r = Run { gen, ..Default::default() }; });
-    TIMER.with(|t| t.stop());
-    FETCH_TIMER.with(|t| t.stop());
-}
-
-/// Read the events whose reminders can come due soon (or came due since the last check), and,
-/// every half hour or after a calendar change, the far ones whose own alert reaches back
-/// before the window (the far scan).
-pub fn fetch(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) { fetch_with(w, c, false) }
-
-fn fetch_with(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, force_far: bool) {
-    let now = now_ms();
-    let (owner, gen, far_due) = RUN.with(|r| {
-        let mut r = r.borrow_mut();
-        let due = r.far.due(now, force_far);
-        (r.owner.clone(), r.gen, due)
-    });
-    let from = last_check(&owner).map(|l| l.max(now - MISSED_WINDOW_MS)).unwrap_or(now - STALE_MS) - 86_400_000;
-    std::thread::spawn(move || {
-        let primary = c.account_for(CAL);
-        // the window's events, the calendars, and (when scanned and all accounts answered) the far events
-        type Fetched = (Vec<Value>, Vec<Value>, Option<Vec<(String, Option<Vec<Value>>)>>);
-        let res: Result<Fetched, String> = (|| {
-            let props = json!(["id", "@type", "uid", "title", "start", "duration", "timeZone", "showWithoutTime", "calendarIds", "recurrenceRules",
-                "excludedRecurrenceRules", "recurrenceOverrides", "alerts", "useDefaultAlerts", "status", "due", "progress", "locations", "virtualLocations"]);
-            let (mut all_cals, mut all_events) = (vec![], vec![]);
-            let mut far_results: Vec<(String, Option<Vec<Value>>)> = vec![];
-            // every account with calendars: the user's own and the ones shared with them
-            for (acc, _, is_primary) in calendar::calendar_accounts(&c) {
-                let one: Result<(), String> = (|| {
-                    let r = c.call(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "color", "defaultAlertsWithTime", "defaultAlertsWithoutTime"]}, "c"]]))?;
-                    let mut cals = r[0][1]["list"].as_array().cloned().unwrap_or_default();
-                    let ahead = fetch_ahead(&cals);
-                    let ids = c.query_all("CalendarEvent/query", &acc, window_filter(from, now, ahead))?;
-                    let mut events = c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))?;
-                    for k in cals.iter_mut() { let id = calendar::ns(&primary, &acc, k["id"].as_str().unwrap_or("")); k["id"] = json!(id); }
-                    for e in events.iter_mut() { calendar::namespace_event(e, &primary, &acc); }
-                    all_cals.extend(cals); all_events.extend(events);
-                    if far_due {
-                        // a failed far scan keeps this account's last one, it never hides the window's reminders
-                        let far: Result<Vec<Value>, String> = (|| {
-                            let ids = c.query_all("CalendarEvent/query", &acc, far_filter(now, ahead))
-                                .or_else(|_| c.query_all("CalendarEvent/query", &acc, far_filter_bounded(now, ahead, 10)))?;
-                            c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))
-                        })();
-                        far_results.push((acc.clone(), far.ok().map(|mut far| {
-                            far.retain(|e| needs_far(e, ahead));
-                            for e in far.iter_mut() { calendar::namespace_event(e, &primary, &acc); }
-                            far
-                        })));
-                    }
-                    Ok(())
-                })();
-                // a shared account that fails must not hide the user's own reminders
-                if one.is_err() {
-                    // the account could not be read at all: its far events are kept as they were
-                    if far_due && !far_results.iter().any(|(a, _)| *a == acc) { far_results.push((acc.clone(), None)); }
-                    if is_primary { one?; }
-                }
-            }
-            Ok((all_cals, all_events, far_due.then_some(far_results)))
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if RUN.with(|r| r.borrow().gen) != gen { return; }
-            let Ok((cals, events, far)) = res else {
-                // nothing was read: scan again at the next fetch
-                if far_due { RUN.with(|r| r.borrow_mut().far.failed()); }
-                return;
-            };
-            RUN.with(|r| {
-                let mut r = r.borrow_mut();
-                if let Some(f) = far { r.far.apply(now_ms(), f); }
-                r.events = merge_events(events, &r.far.events());
-                r.cals = cals;
-                r.fetched = Some(std::time::Instant::now());
-            });
-            check(&u);
-        });
-    });
-}
-
-/// Show what is due now, list what was missed (once per run), and wake again at the next one.
-pub fn check(u: &AppWindow) {
-    let p = crate::settings::Settings::load();
-    let on = p.bool("calendarNotificationsEnabled", true);
-    let sound = p.bool("calendarNotificationSound", true) && !p.bool("doNotDisturb", false);
-    // Bulwark notificationSoundChoice plays for calendar alerts too (use-calendar-alerts.ts:112-120)
-    let tone = crate::notify::chosen_tone(&p);
-    let tasks = p.bool("enableCalendarTasks", true);
-    let now = now_ms();
-    let (owner, events, cals, first) = RUN.with(|r| { let r = r.borrow(); (r.owner.clone(), r.events.clone(), r.cals.clone(), !r.checked_missed) });
-    if owner.is_empty() || RUN.with(|r| r.borrow().fetched.is_none()) { return; }
-    let acked = acked(&owner);
-    if on {
-        let window_from = if first { last_check(&owner).map(|l| l.max(now - MISSED_WINDOW_MS)).unwrap_or(now - STALE_MS) } else { now - STALE_MS };
-        let due = due_between(&events, &cals, window_from.min(now - STALE_MS), now + 1, tasks);
-        // missed while closed: listed once, then dealt with
-        if first {
-            let m = missed(&due, &acked, last_check(&owner), now);
-            if !m.is_empty() {
-                let rows: Vec<crate::CxMissed> = m.iter().map(|d| crate::CxMissed {
-                    title: if d.title.is_empty() { "(no title)".into() } else { d.title.clone().into() },
-                    when: format!("{}{}", Local.timestamp_millis_opt(d.start_ms.unwrap_or(d.fire_ms)).single().map(|t| t.format("%a %b %-d, ").to_string() + &calendar::fmt_time(t.naive_local(), calendar::h12())).unwrap_or_default(),
-                        if d.calendar.is_empty() { String::new() } else { format!(" · {}", d.calendar) }).into(),
-                }).collect();
-                acknowledge(&owner, &m.iter().map(|d| (d.key.clone(), d.fire_ms)).collect::<Vec<_>>(), now);
-                let x = u.global::<crate::CalX>();
-                x.set_missed(ModelRc::new(VecModel::from(rows)));
-                x.set_missed_open(true);
-            }
-        }
-        let mut fresh = vec![];
-        for d in due.iter().filter(|d| d.fire_ms > now - STALE_MS && d.fire_ms <= now) {
-            if acked.contains(&d.key) || RUN.with(|r| r.borrow().shown.contains_key(&d.key)) { continue; }
-            fresh.push(d.clone());
-        }
-        // snoozed ones whose time has come back
-        let back: Vec<String> = RUN.with(|r| r.borrow().snoozed.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect());
-        for k in back {
-            RUN.with(|r| r.borrow_mut().snoozed.remove(&k));
-            if let Some(d) = RUN.with(|r| r.borrow().shown.get(&k).cloned()) { show(u, &d, sound, tone, now); }
-        }
-        if !fresh.is_empty() {
-            acknowledge(&owner, &fresh.iter().map(|d| (d.key.clone(), d.fire_ms)).collect::<Vec<_>>(), now);
-            for d in &fresh {
-                RUN.with(|r| r.borrow_mut().shown.insert(d.key.clone(), d.clone()));
-                show(u, d, sound, tone, now);
-            }
-        }
+impl Runner {
+    /// A runner for this login; None when it has no calendars.
+    pub fn start(c: &Client) -> Option<Runner> {
+        c.has(CAL).then(|| Runner { owner: owner_key(&c.base, &c.username), gen: RUN_GEN.load(std::sync::atomic::Ordering::SeqCst), ..Default::default() })
     }
-    RUN.with(|r| r.borrow_mut().checked_missed = true);
-    set_last_check(&owner, now);
-    // wake at the next reminder (at most a minute away, so settings and new events count)
-    let next = due_between(&events, &cals, now + 1, now + 3_600_000, tasks).first().map(|d| d.fire_ms);
-    let snooze_next = RUN.with(|r| r.borrow().snoozed.values().min().copied());
-    let wake = [next, snooze_next].into_iter().flatten().min().map(|t| (t - now).clamp(500, 60_000)).unwrap_or(60_000);
-    let w = u.as_weak();
-    TIMER.with(|t| t.start(crate::ui_types::TimerMode::SingleShot, std::time::Duration::from_millis(wake as u64), move || {
-        if let Some(u) = w.upgrade() { check(&u); }
-    }));
+
+    /// Stopped by a sign-out since it started.
+    pub fn stopped(&self) -> bool { self.gen != RUN_GEN.load(std::sync::atomic::Ordering::SeqCst) }
+
+    /// The next fetch: from where, and whether the far scan runs (`force_far`: a calendar changed).
+    pub fn fetch_job(&mut self, now: i64, force_far: bool) -> FetchJob {
+        FetchJob { from: fetch_from(&self.owner, now), now, far_due: self.far.due(now, force_far), gen: self.gen }
+    }
+
+    /// A fetch ended (UI thread). False when nothing changed (it failed, or the runner stopped).
+    pub fn fetched(&mut self, job: FetchJob, res: Result<Fetched, String>, now: i64) -> bool {
+        if self.stopped() || job.gen != self.gen { return false; }
+        let Ok((cals, events, far)) = res else {
+            // nothing was read: scan again at the next fetch
+            if job.far_due { self.far.failed(); }
+            return false;
+        };
+        if let Some(f) = far { self.far.apply(now, f); }
+        self.events = merge_events(events, &self.far.events());
+        self.cals = cals;
+        self.fetched = true;
+        true
+    }
+
+    /// Check at `now`: what is due is shown, what was missed is listed (the first check of a
+    /// run), and both are acknowledged; the last check is recorded. `enabled`:
+    /// calendarNotificationsEnabled; `tasks`: enableCalendarTasks.
+    pub fn tick(&mut self, now: i64, enabled: bool, tasks: bool) -> Tick {
+        if self.stopped() || self.owner.is_empty() || !self.fetched { return Tick { wake_ms: 60_000, ..Default::default() }; }
+        let mut out = Tick::default();
+        if enabled {
+            let acked = acked(&self.owner);
+            let shown = &self.shown;
+            let plan = plan_check(&self.events, &self.cals, &acked, |k| shown.contains_key(k), last_check(&self.owner), !self.checked_missed, now, tasks);
+            if !plan.missed.is_empty() {
+                acknowledge(&self.owner, &plan.missed.iter().map(|d| (d.key.clone(), d.fire_ms)).collect::<Vec<_>>(), now);
+                out.missed = plan.missed;
+            }
+            // snoozed ones whose time has come back
+            let back: Vec<String> = self.snoozed.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
+            for k in back {
+                self.snoozed.remove(&k);
+                if let Some(d) = self.shown.get(&k) { out.show.push(d.clone()); }
+            }
+            if !plan.fresh.is_empty() {
+                acknowledge(&self.owner, &plan.fresh.iter().map(|d| (d.key.clone(), d.fire_ms)).collect::<Vec<_>>(), now);
+                for d in plan.fresh { self.shown.insert(d.key.clone(), d.clone()); out.show.push(d); }
+            }
+            let snooze_next = self.snoozed.values().min().copied();
+            out.wake_ms = [plan.next_fire, snooze_next].into_iter().flatten().min().map(|t| (t - now).clamp(500, 60_000)).unwrap_or(60_000);
+        } else {
+            out.wake_ms = 60_000;
+        }
+        self.checked_missed = true;
+        set_last_check(&self.owner, now);
+        out
+    }
+
+    /// "Snooze N minutes" on a reminder on screen.
+    pub fn snooze(&mut self, key: &str, mins: i64, now: i64) { self.snoozed.insert(key.to_string(), now + mins * 60_000); }
+
+    /// "Dismiss" or "Open": the reminder leaves the screen; returns it (Open goes to its day).
+    pub fn dismiss(&mut self, key: &str) -> Option<Due> { self.snoozed.remove(key); self.shown.remove(key) }
+
+    /// The calendar an event of the last fetch is in (for the reminder's colour).
+    pub fn calendar_of(&self, d: &Due) -> Option<String> {
+        self.events.iter().find(|e| e["id"] == calendar::base_id(&d.event)).map(calendar::first_calendar)
+    }
 }
 
-/// Put one reminder on screen (the stack in the window) and on the desktop.
-fn show(u: &AppWindow, d: &Due, sound: bool, tone: crate::notify::Tone, now: i64) {
-    let x = u.global::<crate::CalX>();
+/// Post a reminder as a desktop notification (not while a test drives the app).
+pub fn desktop_notify(d: &Due, sound: bool, tone: crate::notify::Tone, now: i64) {
+    if crate::automation::enabled() { return; }
     let title = if d.title.is_empty() { "(no title)".to_string() } else { d.title.clone() };
     let when = when_label(d, now);
-    let color = RUN.with(|r| r.borrow().events.iter().find(|e| e["id"] == calendar::base_id(&d.event)).map(calendar::first_calendar))
-        .map(|cid| calendar::calendar_color_of(&cid)).unwrap_or(crate::ui_types::Color::from_rgb_u8(0xf0, 0x57, 0x7a));
-    let item = crate::CxReminder { key: d.key.clone().into(), title: title.clone().into(), when: when.clone().into(), calendar: d.calendar.clone().into(), color };
-    let mut list: Vec<crate::CxReminder> = x.get_reminders().iter().filter(|r| r.key != d.key.as_str()).collect();
-    list.insert(0, item);
-    list.truncate(4);
-    x.set_reminders(ModelRc::new(VecModel::from(list)));
-    // the desktop notification (not while a test drives the hidden window)
-    if !crate::automation::enabled() {
-        let body = if d.calendar.is_empty() { when } else { format!("{when} · {}", d.calendar) };
-        std::thread::spawn(move || {
-            let mut n = notify_rust::Notification::new();
-            if sound { n.sound_name(crate::notify::desktop_sound_name(tone)); }
-            let _ = n.appname("Barbican").summary(&title).body(&body).show();
-        });
-    }
-    // Settings > Accessibility > Visual alerts: flash the taskbar button
-    if crate::a11y::A11y::load().visual_alerts {
-        use crate::ui_types::winit::window::UserAttentionType;
-        crate::ui_types::with_winit_window(u.window(), |ww| ww.request_user_attention(Some(UserAttentionType::Informational)));
-    }
-}
-
-/// A button on a reminder: "dismiss", "snooze:N", "open".
-pub fn act(u: &AppWindow, key: &str, action: &str) {
-    let x = u.global::<crate::CalX>();
-    let list: Vec<crate::CxReminder> = x.get_reminders().iter().filter(|r| r.key != key).collect();
-    x.set_reminders(ModelRc::new(VecModel::from(list)));
-    if let Some(m) = action.strip_prefix("snooze:") {
-        let mins: i64 = m.parse().unwrap_or(5);
-        RUN.with(|r| r.borrow_mut().snoozed.insert(key.to_string(), now_ms() + mins * 60_000));
-        check(u);
-        return;
-    }
-    let d = RUN.with(|r| { let mut r = r.borrow_mut(); r.snoozed.remove(key); r.shown.remove(key) });
-    if action == "open" {
-        u.set_show_settings(false);
-        u.set_app(1);
-        u.invoke_app_changed(1);
-        if let Some(d) = d {
-            if let Some(day) = d.start_ms.and_then(|s| Local.timestamp_millis_opt(s).single()) {
-                u.invoke_cal_nav(day.format("%Y-%m-%d").to_string().into());
-            }
-        }
-    }
-}
-
-/// The missed-reminders dialog closed; `open` goes to the calendar.
-pub fn missed_done(u: &AppWindow, open: bool) {
-    u.global::<crate::CalX>().set_missed_open(false);
-    if open {
-        u.set_show_settings(false);
-        u.set_app(1);
-        u.invoke_app_changed(1);
-    }
-}
-
-/// Events changed (push, a save): read them again soon.
-pub fn changed(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    if RUN.with(|r| r.borrow().owner.is_empty()) { return; }
-    // the far events may have changed too (a new event with an early alert)
-    fetch_with(w, c, true);
+    let body = if d.calendar.is_empty() { when } else { format!("{when} · {}", d.calendar) };
+    std::thread::spawn(move || {
+        let mut n = notify_rust::Notification::new();
+        if sound { n.sound_name(crate::notify::desktop_sound_name(tone)); }
+        let _ = n.appname("Barbican").summary(&title).body(&body).show();
+    });
 }
 
 #[cfg(test)]
@@ -1077,3 +1038,35 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+
+    #[test]
+    fn a_tick_shows_once_records_it_and_a_stopped_runner_writes_nothing() {
+        let owner = format!("runner-test-{}", std::process::id());
+        let mut r = Runner { owner: owner.clone(), gen: RUN_GEN.load(std::sync::atomic::Ordering::SeqCst), ..Default::default() };
+        let now = chrono::Utc::now().timestamp_millis();
+        let start = chrono::DateTime::from_timestamp_millis(now + 60_000).unwrap().naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let ev = json!({"id": "e1", "@type": "Event", "title": "Standup", "start": start, "timeZone": "UTC", "duration": "PT15M",
+            "alerts": {"a1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT5M"}}}});
+        let job = r.fetch_job(now, false);
+        assert!(r.fetched(job, Ok((vec![], vec![ev], None)), now));
+        let t = r.tick(now, true, true);
+        assert_eq!(t.show.len(), 1, "due four minutes ago, not stale");
+        assert_eq!(last_check(&owner), Some(now), "the check is recorded");
+        assert!(acked(&owner).contains(&t.show[0].key), "and the reminder acknowledged");
+        assert!(r.tick(now + 1000, true, true).show.is_empty(), "shown once");
+        // snooze brings it back
+        let key = t.show[0].key.clone();
+        r.snooze(&key, 1, now);
+        assert_eq!(r.tick(now + 61_000, true, true).show.len(), 1);
+        assert!(r.dismiss(&key).is_some());
+        // a sign-out stops it: no more writes
+        stop();
+        r.tick(now + 120_000, true, true);
+        assert_eq!(last_check(&owner), Some(now + 61_000), "a stopped runner leaves the state alone");
+        let job = r.fetch_job(now, false);
+        assert!(!r.fetched(job, Ok((vec![], vec![], None)), now));
+    }
+}

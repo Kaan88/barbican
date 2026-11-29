@@ -1,6 +1,4 @@
-//! Layout and painting of the document with parley (the same text engine and system
-//! font collection Slint uses, so measured runs match what Slint draws), plus
-//! hit-testing and caret movement that need line geometry.
+//! Document layout with Parley and system fonts; hit-testing and caret movement use line geometry.
 use super::model::*;
 use parley::{Affinity, Alignment, AlignmentOptions, Cursor, FontContext, FontFamily, FontStyle, FontWeight, Layout, LayoutContext, LineHeight, Selection, StyleProperty};
 use std::cell::RefCell;
@@ -15,7 +13,7 @@ thread_local! {
 pub const BODY_FONT: &str = "Segoe UI";
 pub const MONO_FONT: &str = "Consolas";
 
-/// Colour roles resolved against the Slint theme (so light/dark switch live).
+/// Colour roles resolved against the active theme (so light/dark switch live).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Role { Rgb(u32), Text, Dim, Line, Selection, CodeBg, Link, HeaderBg, Accent, None }
 

@@ -3,14 +3,15 @@
 //! the quote and the signature a reply starts with are no reason to keep a draft), only when
 //! the content differs from what was saved last, and never while another save or a send is
 //! on its way (those queue behind it, so two saves cannot both replace the same draft).
-use crate::AppWindow;
-use slint::ComponentHandle;
+//!
+//! The composer hands in its content keys (`compose::cheap_key` / `compose::content_key`); a
+//! caller ticks `tick_due` every half second (`TICK`) while composing and saves when it says so.
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 /// Bulwark's autosave delay.
 pub const QUIET: Duration = Duration::from_millis(2000);
-const TICK: Duration = Duration::from_millis(500);
+pub const TICK: Duration = Duration::from_millis(500);
 
 /// What waits for the save in flight.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,7 +21,6 @@ pub enum Queued { Send, Schedule(i64), Save(bool), Discard }
 struct S {
     /// composer generation: a save that finishes after the composer was reopened is ignored
     gen: u64,
-    timer: Option<crate::ui_types::Timer>,
     /// content when the composer opened (or the system last changed it, e.g. the signature)
     baseline: Option<u64>,
     /// content of the draft on the server
@@ -89,23 +89,19 @@ pub fn reset() {
     });
 }
 
-fn current_key(u: &AppWindow) -> u64 {
-    let cheap = crate::compose::cheap_key(u);
-    let (known, key) = ST.with(|s| { let s = s.borrow(); (s.cheap == cheap && s.changed.is_some(), s.key) });
-    if known { return key; }
-    let key = crate::compose::content_key(u);
+/// The content key for cheap fingerprint `cheap`: computed by `key` only when the fingerprint
+/// changed since the last call (that is also when the debounce restarts).
+pub fn current_key(cheap: u64, key: impl FnOnce() -> u64) -> u64 {
+    let (known, k) = ST.with(|s| { let s = s.borrow(); (s.cheap == cheap && s.changed.is_some(), s.key) });
+    if known { return k; }
+    let key = key();
     ST.with(|s| { let mut s = s.borrow_mut(); s.cheap = cheap; if s.key != key || s.changed.is_none() { s.key = key; s.changed = Some(Instant::now()); } });
     key
 }
 
-/// The composer finished opening: what it holds now counts as unedited (`saved`: it is
-/// also what the server has, a reopened draft). Starts the debounce timer.
-pub fn start(u: &AppWindow, saved: bool) {
-    let key = crate::compose::content_key(u);
-    let cheap = crate::compose::cheap_key(u);
-    let timer = crate::ui_types::Timer::default();
-    let w = u.as_weak();
-    timer.start(crate::ui_types::TimerMode::Repeated, TICK, move || { if let Some(u) = w.upgrade() { tick(&u); } });
+/// The composer finished opening with content `key` (cheap fingerprint `cheap`): what it holds
+/// now counts as unedited (`saved`: it is also what the server has, a reopened draft).
+pub fn start(key: u64, cheap: u64, saved: bool) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.baseline = Some(key);
@@ -113,45 +109,36 @@ pub fn start(u: &AppWindow, saved: bool) {
         s.cheap = cheap;
         s.key = key;
         s.changed = Some(Instant::now());
-        s.timer = Some(timer);
     });
 }
 
-/// Whether the user has not changed anything yet.
-pub fn unedited(u: &AppWindow) -> bool {
-    let k = current_key(u);
-    ST.with(|s| s.borrow().baseline == Some(k))
+/// Whether content `key` is unchanged from what the composer opened with.
+pub fn unedited(key: u64) -> bool {
+    ST.with(|s| s.borrow().baseline == Some(key))
 }
 
-/// The system changed the content (signature added): still unedited, at the new content.
-pub fn rebase(u: &AppWindow) {
-    let k = crate::compose::content_key(u);
+/// The system changed the content to `key` (signature added): still unedited, at the new content.
+pub fn rebase(key: u64) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
-        if s.saved.is_some() && s.saved == s.baseline { s.saved = Some(k); }
-        s.baseline = Some(k);
+        if s.saved.is_some() && s.saved == s.baseline { s.saved = Some(key); }
+        s.baseline = Some(key);
     });
 }
 
-/// Whether the content is what the server already has.
-pub fn is_saved(u: &AppWindow) -> bool {
-    let k = current_key(u);
-    ST.with(|s| s.borrow().saved == Some(k))
+/// Whether content `key` is what the server already has.
+pub fn is_saved(key: u64) -> bool {
+    ST.with(|s| s.borrow().saved == Some(key))
 }
 
-fn tick(u: &AppWindow) {
-    if !u.get_composing() {
-        ST.with(|s| { if let Some(t) = s.borrow_mut().timer.take() { t.stop(); } });
-        return;
-    }
-    // nothing is saved while the message is sent (the send replaces the draft)
-    if u.get_sending() { return; }
-    let key = current_key(u);
-    let go = ST.with(|s| {
+/// One tick of the debounce with the current content `key`: whether the draft should be saved
+/// now. Nothing is saved while the message is being sent (`sending`: the send replaces the draft).
+pub fn tick_due(key: u64, sending: bool) -> bool {
+    if sending { return false; }
+    ST.with(|s| {
         let s = s.borrow();
         due(key, s.baseline, s.saved, s.changed.map(|t| t.elapsed()).unwrap_or_default(), s.in_flight)
-    });
-    if go { crate::compose::autosave_now(u); }
+    })
 }
 
 pub fn in_flight() -> bool { ST.with(|s| s.borrow().in_flight) }
@@ -245,8 +232,7 @@ mod tests {
     }
 }
 
-/// Test hook (automation `chips` probe): the autosave state.
-pub fn describe(u: &AppWindow) -> String {
-    let k = crate::compose::content_key(u);
-    ST.with(|s| { let s = s.borrow(); format!("autosave key={k:x} base={:x?} saved={:x?} flight={}", s.baseline, s.saved, s.in_flight) })
+/// Test hook (automation `chips` probe): the autosave state for content `key`.
+pub fn describe(key: u64) -> String {
+    ST.with(|s| { let s = s.borrow(); format!("autosave key={key:x} base={:x?} saved={:x?} flight={}", s.baseline, s.saved, s.in_flight) })
 }

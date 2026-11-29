@@ -16,9 +16,7 @@
 //! load runs the delta again from the new states; a delta that asks for the full load keeps the
 //! view busy until the load lands, and pushes meanwhile run once after it.
 use crate::jmap::Client;
-use crate::AppWindow;
 use serde_json::{json, Value};
-use slint::ComponentHandle;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -305,20 +303,17 @@ pub fn start_session(c: Arc<Client>) {
 }
 
 /// A full load of `view` for `owner` landed (UI thread): record its states and whether the read
-/// was whole, tell the notifications waiting for that list, and run a delta asked for while it
-/// loaded.
-pub fn loaded(u: &AppWindow, view: View, owner: &str, states: &[Step], complete: bool, gen: u64) {
+/// was whole. Returns whether a delta was asked for while it loaded (run it now).
+pub fn loaded(view: View, owner: &str, states: &[Step], complete: bool, gen: u64) -> bool {
     // a load for a login that is no longer the current one, or one a newer load has overtaken:
     // nothing of it is recorded (the loaders do not install its data either)
-    if !is_current(owner) { return; }
-    let again = with(|l| {
+    if !is_current(owner) { return false; }
+    with(|l| {
         // a load a newer one has overtaken changes nothing; either way it no longer holds the view
         let seen = l.newest_load(view, gen);
         if seen { l.loaded(view, owner, states, complete, gen); }
         if seen { l.finish(view) } else { false }
-    });
-    crate::notices::landed(u, view);
-    if again { if let Some(c) = current() { follow(view, u.as_weak(), c); } }
+    })
 }
 
 /// Whose data `view` holds ("" none).
@@ -466,96 +461,32 @@ fn run(c: &Client, steps: &[Step], props: impl Fn(&str) -> Option<Value>) -> Out
     Outcome::Apply(out)
 }
 
-/// How a view is followed: its properties per type, what its delta needs from the worker thread
-/// (`extra`, e.g. settings read off the UI thread), its full load and its delta's application.
-struct Spec {
-    props: fn(&str) -> Option<Value>,
-    extra: fn(&Client) -> Value,
-    full: fn(&AppWindow, Arc<Client>),
-    apply: fn(&AppWindow, &Arc<Client>, &[Applied], &Value),
-}
-
-fn spec(view: View) -> Spec {
+/// The properties a view loads per type (`None`: all).
+pub fn view_props(view: View, ty: &str) -> Option<Value> {
     match view {
-        View::Calendar => Spec {
-            props: |ty| Some(if ty == "Calendar" { json!(crate::calendar::CAL_PROPS.to_vec()) } else { json!(crate::calendar::EVENT_PROPS.to_vec()) }),
-            extra: |_| crate::settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(json!({})),
-            full: |u, c| crate::calendar::load(u.as_weak(), c),
-            apply: |u, c, ds, colors| crate::calendar::apply_live(u, c, ds, colors),
-        },
-        View::Contacts => Spec {
-            props: |_| None, extra: |_| Value::Null,
-            full: |u, c| crate::contacts::load(u.as_weak(), c),
-            apply: |u, _, ds, _| crate::contacts::apply_live(u, ds),
-        },
-        View::Files => Spec {
-            props: |_| Some(json!(crate::files::PROPS.to_vec())), extra: |_| Value::Null,
-            full: |u, c| crate::files::reload(u, c),
-            apply: |u, _, ds, _| crate::files::apply_live(u, ds),
-        },
-        View::Identities => Spec {
-            props: |_| None, extra: |_| Value::Null,
-            full: |u, c| {
-                let w = u.as_weak();
-                let gen = begin_load(View::Identities);
-                std::thread::spawn(move || {
-                    let r = load_identities(&c);
-                    let _ = w.upgrade_in_event_loop(move |u| match r {
-                        Ok((list, state)) => identities_loaded(&u, &c, list, state, gen),
-                        // nothing landed: the view is free for the next push
-                        Err(_) => { if with(|l| l.finish(View::Identities)) { if let Some(c) = current() { follow(View::Identities, u.as_weak(), c); } } }
-                    });
-                });
-            },
-            apply: |u, c, ds, _| {
-                let owner = c.state_key();
-                let list = {
-                    let mut g = IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.0 != owner { return; }
-                    for (_, acc, _, d) in ds { apply(&mut g.1, acc, d, |x| (acc.clone(), x["id"].as_str().unwrap_or("").to_string()), |v| v); }
-                    g.1.clone()
-                };
-                identities_changed(u, c, list);
-            },
-        },
+        View::Calendar => Some(if ty == "Calendar" { json!(crate::calendar::CAL_PROPS.to_vec()) } else { json!(crate::calendar::EVENT_PROPS.to_vec()) }),
+        View::Files => Some(json!(crate::files::PROPS.to_vec())),
+        View::Contacts | View::Identities => None,
     }
 }
 
-/// One view's push: the deltas of its recorded (type, account) states on a thread, then on the UI
-/// thread the full load or the delta's application, as [`Ledger::settle`] decides. Reruns use the
-/// session current at that moment.
-fn follow(view: View, w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
+/// One view's push, the worker half: when `c` is the current session and the view holds its data
+/// at recorded states, run the deltas (blocking). `None`: nothing to do (another login, nothing
+/// recorded, or a delta of the view already runs, which then runs once more after it).
+/// Hand the outcome to [`settle`] on the UI thread.
+pub fn run_deltas(view: View, c: &Client) -> Option<Outcome> {
     let owner = c.state_key();
-    if !is_current(&owner) { return; }
-    let Some(steps) = with(|l| l.steps(view, &owner)) else { return };
-    if !with(|l| l.begin(view, Instant::now())) { return; }
-    std::thread::spawn(move || {
-        let sp = spec(view);
-        let outcome = run(&c, &steps, sp.props);
-        let extra = if matches!(outcome, Outcome::Apply(_)) { (sp.extra)(&c) } else { Value::Null };
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let s = with(|l| l.settle(view, &owner, is_current(&owner), &outcome, Instant::now()));
-            if s.full { (sp.full)(&u, c.clone()); }
-            if s.apply { if let Outcome::Apply(ds) = &outcome { (sp.apply)(&u, &c, ds, &extra); } }
-            if s.rerun { if let Some(c) = current() { follow(view, u.as_weak(), c); } }
-        });
-    });
+    if !is_current(&owner) { return None; }
+    let steps = with(|l| l.steps(view, &owner))?;
+    if !with(|l| l.begin(view, Instant::now())) { return None; }
+    Some(run(c, &steps, |ty| view_props(view, ty)))
 }
 
-// ---------------- the views ----------------
-
-/// Calendar and CalendarEvent of every calendar account the view read.
-pub fn calendar(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) { follow(View::Calendar, w, c); }
-
-/// AddressBook and ContactCard of the contacts account.
-pub fn contacts(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) { follow(View::Contacts, w, c); }
-
-/// FileNode of every account with file storage the view read.
-pub fn files(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) { follow(View::Files, w, c); }
-
-/// Identity push: the delta is applied to the login's list, which then goes to the open
-/// settings page (when it shows this login) and to the own-address checks.
-pub fn identities(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) { follow(View::Identities, w, c); }
+/// A view's delta outcome is in (UI thread): the full load to run, the delta to apply, or a rerun,
+/// as [`Ledger::settle`] decides for `owner`'s session.
+pub fn settle(view: View, owner: &str, outcome: &Outcome) -> Settle {
+    with(|l| l.settle(view, owner, is_current(owner), outcome, Instant::now()))
+}
 
 // ---------------- identities ----------------
 
@@ -574,25 +505,40 @@ pub fn load_identities(c: &Client) -> Result<(Vec<Value>, Option<String>), Strin
     Ok((r[0][1]["list"].as_array().cloned().unwrap_or_default(), r[0][1]["state"].as_str().map(String::from)))
 }
 
-/// Identities read for `c` landed (UI thread): kept, recorded and shown, unless the session is no
-/// longer `c`'s or a newer load has overtaken this one (checked first, before anything is shown).
-pub fn identities_loaded(u: &AppWindow, c: &Arc<Client>, list: Vec<Value>, state: Option<String>, gen: u64) {
+/// Identities read for `c` landed (UI thread): kept and recorded, unless the session is no
+/// longer `c`'s or a newer load has overtaken this one (checked first). Returns `None` when
+/// dropped, else whether a delta was asked for while it loaded.
+pub fn identities_loaded(c: &Client, list: Vec<Value>, state: Option<String>, gen: u64) -> Option<bool> {
     let owner = c.state_key();
-    if !landing(View::Identities, &owner, gen) { return; }
+    if !landing(View::Identities, &owner, gen) { return None; }
     let acc = crate::identities::account(c);
     *IDENTITIES.lock().unwrap_or_else(|e| e.into_inner()) = (owner.clone(), list.clone());
     let states: Vec<Step> = state.into_iter().map(|s| ("Identity".to_string(), acc.clone(), s)).collect();
-    loaded(u, View::Identities, &owner, &states, !states.is_empty(), gen);
-    identities_changed(u, c, list);
+    let again = loaded(View::Identities, &owner, &states, !states.is_empty(), gen);
+    identities_changed(c, list);
+    Some(again)
 }
 
-fn identities_changed(u: &AppWindow, c: &Client, list: Vec<Value>) {
+/// Apply an identity delta to the login's kept list: the new list, or `None` when the kept list
+/// is another login's.
+pub fn apply_identities(c: &Client, ds: &[Applied]) -> Option<Vec<Value>> {
+    let owner = c.state_key();
+    let list = {
+        let mut g = IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != owner { return None; }
+        for (_, acc, _, d) in ds { apply(&mut g.1, acc, d, |x| (acc.clone(), x["id"].as_str().unwrap_or("").to_string()), |v| v); }
+        g.1.clone()
+    };
+    identities_changed(c, list.clone());
+    Some(list)
+}
+
+/// The settings pages' cache takes the new list when it holds this login's identities.
+fn identities_changed(c: &Client, list: Vec<Value>) {
     if let Some(srv) = SETTINGS.get() {
         let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
-        if k.owner == c.state_key() && k.ids_loaded { k.identities = list.clone(); }
+        if k.owner == c.state_key() && k.ids_loaded { k.identities = list; }
     }
-    crate::set_identities(u, c, &list);
-    u.invoke_settings_search(u.get_settings_query());
 }
 
 #[cfg(test)]
