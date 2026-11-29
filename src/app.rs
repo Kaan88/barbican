@@ -64,10 +64,10 @@ pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: 
 }
 
 /// Single sign-on in the browser (blocking). `client_id` empty: Barbican's own.
-pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool) -> (Result<jmap::Client, String>, Option<Value>) {
+pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64) -> (Result<jmap::Client, String>, Option<Value>) {
     let client = if client_id.trim().is_empty() { "barbican" } else { client_id.trim() };
     let base = jmap::normalize_base(server);
-    let res = oauth::sign_in(&base, user, client).and_then(|t| jmap::Client::connect_oauth(&base, t));
+    let res = oauth::sign_in(&base, user, client, gen).and_then(|t| jmap::Client::connect_oauth(&base, t));
     (res, remember.then(|| json!({"kind": "oauth"})))
 }
 
@@ -234,6 +234,33 @@ pub fn add_account(st: &Shared, srv: &server_settings::Shared) {
 pub fn before_switch(srv: &server_settings::Shared) {
     server_settings::reset(srv);
     settings_sync::flush();
+}
+
+/// Sign-in or switch work in flight (the browser wait of single sign-on among it) is let go: its
+/// result is dropped (`is_current`) and the single sign-on's wait ends.
+pub fn cancel_pending() { SESSION_GEN.fetch_add(1, Ordering::SeqCst); }
+
+/// The session ended without a sign-out: the server turned its sign-in down. What it left on
+/// this computer stays (the user signs in again and keeps it); everything that runs for the
+/// session stops. The caller drops the client it holds (`Shared`).
+pub fn end_session_keep_data() {
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+    stop_session_services();
+}
+
+/// What runs for a session stops, without a new generation: a session nobody got to use (a
+/// cancelled sign-in's) must not end the one that is signing in next.
+pub fn stop_session_services() {
+    admin::bind_session(None);
+    livesync::forget_all();
+    settings_sync::stop();
+    unified::clear();
+}
+
+/// The UI took the sign-in of `gen` as its own: only now is it remembered (blocking: the secret
+/// store; a worker). A sign-in the user cancelled meanwhile is never saved.
+pub fn confirm_sign_in(c: &jmap::Client, user: &str, server: &str, remember: Option<Value>, gen: u64) {
+    if let Some(v) = remember.filter(|_| is_current(gen)) { remember_session(c, v, server, user, oauth::Origin::SignIn); }
 }
 
 /// A sign-out that applied: the line the form shows, and whether it was the last account.

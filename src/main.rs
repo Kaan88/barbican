@@ -1,9 +1,8 @@
 //! Barbican: a mail, calendar and contacts client for Stalwart. The UI is being rebuilt on the
-//! owner's toolkit (docs/UI-TOOLKIT-EVAL.md, U2-U4); until it lands the executable has no window:
-//! it hands a mailto: link to a running Barbican, installs an approved update, serves the opt-in
-//! automation channel, and otherwise says that the UI is not built yet.
-// A GUI app: no console window opens with it (mailto: and update starts included); the
-// not-built-yet line goes to the console of a parent that has one (platform::attach_parent_console).
+//! owner's toolkit (docs/UI-TOOLKIT-EVAL.md, U4 onwards; `src/ui`): the executable hands a
+//! mailto: link to a running Barbican, installs an approved update, and otherwise opens the
+//! window (with the opt-in automation channel when asked for).
+// A GUI app: no console window opens with it (mailto: and update starts included).
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 // Much of the logic waits for the new UI to call it again.
 #![allow(dead_code)]
@@ -111,6 +110,8 @@ mod notices;
 mod motion;
 // plain view data the logic hands to the UI (docs/UI-TOOLKIT-EVAL.md, U1)
 mod ui_types;
+// the window (docs/UI-TOOLKIT-EVAL.md, U4)
+mod ui;
 
 use chrono::{DateTime, Local};
 use serde_json::{json, Value};
@@ -658,7 +659,7 @@ thread_local! {
 
 fn sanitize_name(n: &str) -> String { attachments::safe_file_name(n) }
 
-fn human_size(n: u64) -> String {
+pub fn human_size(n: u64) -> String {
     if n >= 1_000_000 { format!("{:.1} MB", n as f64 / 1e6) } else if n >= 1000 { format!("{} KB", n / 1000) } else { format!("{n} B") }
 }
 
@@ -737,9 +738,54 @@ fn main() -> std::io::Result<()> {
     // a mailto: link from the OS while Barbican already runs: hand it over and quit
     let link = instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
-    // the opt-in automation channel (a test profile only)
-    if automation::enabled() { return automation::serve(); }
-    platform::attach_parent_console();
-    println!("Barbican's new UI is not built yet.");
-    Ok(())
+    // the window; the opt-in automation channel (a test profile only) is served from it, and
+    // the demo data source runs only there (ui::demo::enabled)
+    let demo_asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
+    match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
+        Start::Window { demo } => ui::run(demo),
+        Start::DemoRefused => {
+            platform::attach_parent_console();
+            eprintln!("BARBICAN_DEMO runs only with BARBICAN_AUTOMATION=1 on a test profile (BARBICAN_PROFILE); not starting on this profile.");
+            std::process::exit(2)
+        }
+        Start::AlreadyRunning => {
+            platform::attach_parent_console();
+            eprintln!("Barbican is already running for this profile.");
+            Ok(())
+        }
+    }
+}
+
+/// How a start goes on (see [`start_decision`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    Window { demo: bool },
+    /// The demo was asked for where it may not run: never fall back to the real profile.
+    DemoRefused,
+    /// Another Barbican of this profile has its window: a second one would share its files.
+    AlreadyRunning,
+}
+
+/// What a start does: `demo_asked` (BARBICAN_DEMO set), `demo_allowed` (`ui::demo::enabled`),
+/// `first` (no other Barbican of this profile runs), `automation` (a test run, which may start
+/// beside another on its own port).
+fn start_decision(demo_asked: bool, demo_allowed: bool, first: bool, automation: bool) -> Start {
+    if demo_asked && !demo_allowed { return Start::DemoRefused; }
+    if !first && !automation { return Start::AlreadyRunning; }
+    Start::Window { demo: demo_allowed }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::{start_decision, Start};
+
+    #[test]
+    fn a_refused_demo_never_starts_the_real_profile_and_a_second_window_is_not_opened() {
+        assert_eq!(start_decision(true, false, true, false), Start::DemoRefused);
+        assert_eq!(start_decision(true, false, true, true), Start::DemoRefused, "automation on the default profile");
+        assert_eq!(start_decision(true, true, true, true), Start::Window { demo: true });
+        assert_eq!(start_decision(false, false, true, false), Start::Window { demo: false });
+        assert_eq!(start_decision(false, false, false, false), Start::AlreadyRunning);
+        assert_eq!(start_decision(false, false, false, true), Start::Window { demo: false }, "a test run beside another");
+    }
 }

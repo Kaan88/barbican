@@ -371,6 +371,21 @@ pub fn mailboxes_loaded(c: &Client, load: MailboxLoad) -> Option<Option<String>>
     Some(inbox)
 }
 
+/// A folder tree that did not come from a server (the demo data source, `src/ui/demo.rs`):
+/// installed as [`mailboxes_loaded`] installs a server's, with no Mailbox state to sync from and
+/// nothing folded. UI thread.
+pub fn install_mailboxes(account: &str, scope: &str, list: Vec<Value>) {
+    BOXES.with(|b| {
+        let mut b = b.borrow_mut();
+        b.list = list;
+        b.account = account.to_string();
+        b.scope = scope.to_string();
+        b.state = None;
+        b.collapsed.clear();
+    });
+    set_tag_counts(HashMap::new());
+}
+
 // ---------------- tags ----------------
 
 fn tag_counts(c: &Client) -> HashMap<String, usize> {
@@ -995,6 +1010,29 @@ pub fn list_loaded(c: &Client, generation: u64, res: Result<(crate::jmap::ListPa
     })
 }
 
+/// A first page that did not come from a server (the demo data source, `src/ui/demo.rs`): as
+/// [`list_loaded`], without the states a sync would start from. None: another list was started
+/// meanwhile; otherwise the listed ids.
+pub fn list_landed_local(generation: u64, page: crate::jmap::ListPage) -> Option<Vec<String>> {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation { return None; }
+        l.loading = false;
+        l.sync = None;
+        l.emails = page.emails;
+        l.total = page.total;
+        l.threads = page.threads;
+        l.section = 0;
+        Some(l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+    })
+}
+
+/// How many messages the open list has in all (the server's count), and how many are loaded.
+pub fn list_counts() -> (usize, usize) { LIST.with(|l| { let l = l.borrow(); (l.total, l.emails.len()) }) }
+
+/// A list is being loaded and its first page has not landed.
+pub fn list_loading() -> bool { LIST.with(|l| l.borrow().loading) }
+
 /// The ids of the loaded list.
 pub fn list_ids() -> Vec<String> {
     LIST.with(|l| l.borrow().emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
@@ -1007,6 +1045,11 @@ pub struct MoreLoad {
     pos: usize,
     anchor: Option<String>,
     unified: Option<HashMap<String, usize>>,
+}
+
+impl MoreLoad {
+    /// Where the page starts in the list (a source that is not a server pages by it: the demo).
+    pub fn pos(&self) -> usize { self.pos }
 }
 
 /// Start loading the next page; None while one loads or when everything is loaded. UI thread.
@@ -1434,6 +1477,12 @@ fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Resul
 pub fn mark_read_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(true));
     if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = false; }
+}
+
+/// Undoes [`mark_read_local`] (the server did not take the mark).
+pub fn mark_unread_local(rows: &mut [Mail], id: &str) {
+    patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(false));
+    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = true; }
 }
 
 /// Previews often pad with invisible characters (zero-width, soft hyphen, combining grapheme

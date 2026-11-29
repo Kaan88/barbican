@@ -1,0 +1,270 @@
+//! The UI thread's named timers, over the window host's (`Cx::timer_at` / `cancel_timer` /
+//! `App::timer_fired`): the debounces and ticks PLAN.md lists for the rebuilt window. Each kind
+//! has a name, a delay and a policy:
+//!
+//! * `Coalesce`: the first request arms it and later ones before it fires change nothing (push
+//!   notifications: everything that arrives within 700 ms is handled once);
+//! * `Debounce`: every request moves it to `delay` from now (a write that waits until the
+//!   typing stops; the layout saved after a drag);
+//! * `Repeat`: armed until cancelled, again `delay` after each firing (the composer's autosave
+//!   tick, the notices queue);
+//! * `Once`: armed for a moment the caller names (the reminder runner's next tick).
+//!
+//! The model keeps what is armed and the changes the host has still to hear of, so it is tested
+//! without a window; `window.rs` hands the changes to the host after every event.
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Timer {
+    /// Push StateChanges coalesced before the views reload (700 ms, PLAN.md).
+    Push,
+    /// The sidebar, list and window sizes saved after the last change.
+    SaveLayout,
+    /// The search field's text sent after typing stops (U4b runs the search).
+    Search,
+    /// A server-setting write held back while edits keep coming (`server_settings::debounce_delay`).
+    ServerWrite,
+    /// The open composer's autosave tick (`autosave::TICK`).
+    Autosave,
+    /// The reminder runner's next tick (`reminders::Tick::wake_ms`).
+    Reminders,
+    /// The notices queue asked again (`notices::next`: "ask again in a second").
+    Notices,
+    /// The open message marked read once it has been open for the "Mark as read" delay
+    /// (`markAsReadDelay`), if it is still the one open.
+    MarkRead,
+    /// A keyboard move in the list paused: the message under the cursor opens.
+    Open,
+    /// A screenshot the automation channel asked for that no whole frame has answered yet.
+    Shot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy { Coalesce, Debounce, Repeat, Once }
+
+impl Timer {
+    pub const ALL: [Timer; 10] = [Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot];
+
+    /// The host's name for it (the toolkit's own timers have other names, the search field's
+    /// edit menu among them).
+    pub fn name(self) -> &'static str {
+        match self {
+            Timer::Push => "barbican.push",
+            Timer::SaveLayout => "barbican.save-layout",
+            Timer::Search => "barbican.search",
+            Timer::ServerWrite => "barbican.server-write",
+            Timer::Autosave => "barbican.autosave",
+            Timer::Reminders => "barbican.reminders",
+            Timer::Notices => "barbican.notices",
+            Timer::MarkRead => "barbican.mark-read",
+            Timer::Open => "barbican.open",
+            Timer::Shot => "barbican.shot",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Timer> { Timer::ALL.into_iter().find(|t| t.name() == name) }
+
+    pub fn delay(self) -> Duration {
+        match self {
+            Timer::Push => Duration::from_millis(700),
+            Timer::SaveLayout => Duration::from_millis(500),
+            Timer::Search => Duration::from_millis(300),
+            Timer::ServerWrite => Duration::from_millis(900),
+            Timer::Autosave => crate::autosave::TICK,
+            Timer::Reminders => Duration::from_secs(60),
+            Timer::Notices => Duration::from_secs(1),
+            // the caller names the delay (the setting); this is the "after 3 seconds" choice
+            Timer::MarkRead => Duration::from_secs(3),
+            Timer::Open => Duration::from_millis(120),
+            Timer::Shot => Duration::from_secs(5),
+        }
+    }
+
+    pub fn policy(self) -> Policy {
+        match self {
+            Timer::Push => Policy::Coalesce,
+            Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open => Policy::Debounce,
+            Timer::Autosave | Timer::Notices => Policy::Repeat,
+            Timer::Reminders | Timer::MarkRead | Timer::Shot => Policy::Once,
+        }
+    }
+}
+
+/// A change the host has still to be told of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Set(Timer, Instant),
+    Cancel(Timer),
+}
+
+#[derive(Default)]
+pub struct Timers {
+    due: HashMap<Timer, Instant>,
+    changes: Vec<Change>,
+}
+
+impl Timers {
+    pub fn new() -> Timers { Timers::default() }
+
+    /// Asks for `t` after its own delay, as its policy says. True when the deadline moved.
+    pub fn arm(&mut self, t: Timer, now: Instant) -> bool { self.arm_in(t, now, t.delay()) }
+
+    /// Asks for `t` after `delay` (a server write's shortened debounce, a reminder's wake).
+    pub fn arm_in(&mut self, t: Timer, now: Instant, delay: Duration) -> bool {
+        let at = now + delay;
+        let set = match (t.policy(), self.due.get(&t)) {
+            (Policy::Coalesce | Policy::Repeat, Some(_)) => false,
+            (_, Some(old)) if *old == at => false,
+            _ => true,
+        };
+        if set {
+            self.due.insert(t, at);
+            self.changes.push(Change::Set(t, at));
+        }
+        set
+    }
+
+    /// Stops `t`. True when it was armed.
+    pub fn cancel(&mut self, t: Timer) -> bool {
+        let was = self.due.remove(&t).is_some();
+        if was { self.changes.push(Change::Cancel(t)); }
+        was
+    }
+
+    /// The host fired `name` at `now`: which of ours it was (None for a toolkit widget's own).
+    /// A repeating one is armed again; the others are spent.
+    pub fn fired(&mut self, name: &str, now: Instant) -> Option<Timer> {
+        let t = Timer::from_name(name)?;
+        // a timer cancelled after the host took its turn's snapshot is not ours any more
+        self.due.remove(&t)?;
+        if t.policy() == Policy::Repeat {
+            let at = now + t.delay();
+            self.due.insert(t, at);
+            self.changes.push(Change::Set(t, at));
+        }
+        Some(t)
+    }
+
+    pub fn is_armed(&self, t: Timer) -> bool { self.due.contains_key(&t) }
+
+    pub fn deadline(&self, t: Timer) -> Option<Instant> { self.due.get(&t).copied() }
+
+    /// What the host has to be told, oldest first; told once.
+    pub fn take_changes(&mut self) -> Vec<Change> { std::mem::take(&mut self.changes) }
+}
+
+/// What a push of these JMAP data types asks the views to reload (the old `schedule_refresh`,
+/// PLAN.md "Slint removal": Mailbox/Email/Thread -> folders and list, Email/EmailDelivery ->
+/// new-mail check, ContactCard/AddressBook, CalendarEvent/Calendar, FileNode, Identity, notices).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Refresh {
+    pub folders: bool,
+    pub list: bool,
+    pub new_mail: bool,
+    pub contacts: bool,
+    pub calendar: bool,
+    pub files: bool,
+    pub identities: bool,
+    pub notices: bool,
+}
+
+pub fn refresh_for<'a>(types: impl IntoIterator<Item = &'a str>) -> Refresh {
+    let mut r = Refresh::default();
+    for t in types {
+        match t {
+            "Mailbox" | "Thread" => { r.folders = true; r.list = true; }
+            "Email" => { r.folders = true; r.list = true; r.new_mail = true; }
+            "EmailDelivery" => r.new_mail = true,
+            "ContactCard" | "AddressBook" => r.contacts = true,
+            "CalendarEvent" | "Calendar" => r.calendar = true,
+            "FileNode" => r.files = true,
+            "Identity" => r.identities = true,
+            "ShareNotification" | "CalendarEventNotification" => r.notices = true,
+            _ => {}
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+    #[test]
+    fn names_are_ours_and_round_trip() {
+        for t in Timer::ALL {
+            assert!(t.name().starts_with("barbican."));
+            assert_eq!(Timer::from_name(t.name()), Some(t));
+        }
+        assert_eq!(Timer::from_name("mdshared.field"), None);
+        assert_eq!(Timer::Push.delay(), ms(700));
+        assert_eq!(Timer::Autosave.delay(), crate::autosave::TICK);
+    }
+
+    #[test]
+    fn push_coalesces_within_its_window() {
+        let t0 = Instant::now();
+        let mut t = Timers::new();
+        assert!(t.arm(Timer::Push, t0));
+        assert!(!t.arm(Timer::Push, t0 + ms(300)), "a second push does not move it");
+        assert_eq!(t.deadline(Timer::Push), Some(t0 + ms(700)));
+        assert_eq!(t.take_changes(), vec![Change::Set(Timer::Push, t0 + ms(700))]);
+        assert_eq!(t.fired("barbican.push", t0 + ms(700)), Some(Timer::Push));
+        assert!(!t.is_armed(Timer::Push));
+        assert!(t.take_changes().is_empty());
+        assert!(t.arm(Timer::Push, t0 + ms(800)), "after it fired the next push arms it again");
+    }
+
+    #[test]
+    fn a_debounce_moves_with_each_request() {
+        let t0 = Instant::now();
+        let mut t = Timers::new();
+        t.arm(Timer::SaveLayout, t0);
+        t.arm(Timer::SaveLayout, t0 + ms(200));
+        assert_eq!(t.deadline(Timer::SaveLayout), Some(t0 + ms(700)));
+        assert_eq!(t.take_changes().len(), 2);
+        // a server write's own shortened delay
+        t.arm_in(Timer::ServerWrite, t0, ms(100));
+        assert_eq!(t.deadline(Timer::ServerWrite), Some(t0 + ms(100)));
+    }
+
+    #[test]
+    fn a_repeating_tick_comes_back_until_cancelled() {
+        let t0 = Instant::now();
+        let mut t = Timers::new();
+        t.arm(Timer::Autosave, t0);
+        t.take_changes();
+        assert_eq!(t.fired(Timer::Autosave.name(), t0 + ms(500)), Some(Timer::Autosave));
+        assert_eq!(t.take_changes(), vec![Change::Set(Timer::Autosave, t0 + ms(1000))]);
+        assert!(t.cancel(Timer::Autosave));
+        assert_eq!(t.take_changes(), vec![Change::Cancel(Timer::Autosave)]);
+        assert!(!t.cancel(Timer::Autosave));
+        assert_eq!(t.fired(Timer::Autosave.name(), t0 + ms(1000)), None, "cancelled: not ours to act on");
+    }
+
+    #[test]
+    fn a_once_timer_takes_the_callers_moment() {
+        let t0 = Instant::now();
+        let mut t = Timers::new();
+        t.arm_in(Timer::Reminders, t0, ms(12_000));
+        t.arm_in(Timer::Reminders, t0, ms(3_000));
+        assert_eq!(t.deadline(Timer::Reminders), Some(t0 + ms(3_000)), "an earlier reminder moves it");
+        assert_eq!(t.fired(Timer::Reminders.name(), t0 + ms(3_000)), Some(Timer::Reminders));
+        assert!(!t.is_armed(Timer::Reminders));
+    }
+
+    #[test]
+    fn push_types_map_to_what_reloads() {
+        let r = refresh_for(["Mailbox"]);
+        assert!(r.folders && r.list && !r.new_mail);
+        let r = refresh_for(["EmailDelivery"]);
+        assert!(r.new_mail && !r.folders);
+        let r = refresh_for(["Email", "CalendarEvent", "FileNode", "Identity", "AddressBook"]);
+        assert!(r.folders && r.list && r.new_mail && r.calendar && r.files && r.identities && r.contacts && !r.notices);
+        assert_eq!(refresh_for(["Unknown"]), Refresh::default());
+        assert!(refresh_for(["ShareNotification"]).notices);
+    }
+}
