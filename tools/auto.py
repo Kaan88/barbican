@@ -1,5 +1,5 @@
-"""Drive a Barbican started with BARBICAN_AUTOMATION=1 (hidden, no real input).
-Usage: python tools/auto.py [--port N] "size" "shot C:/tmp/a.png" "click 30 160" "sleep 1" ...
+"""Drive a Barbican started with BARBICAN_AUTOMATION=1 (headless).
+Usage: python tools/auto.py [--port N] "cache" "notes" "tray quit" ...
 """
 import socket, sys, time
 

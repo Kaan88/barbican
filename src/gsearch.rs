@@ -386,7 +386,7 @@ fn decode(s: &str) -> String {
 
 pub fn has_marked(segs: &[(String, bool)]) -> bool { segs.iter().any(|(t, m)| *m && !t.is_empty()) }
 
-/// Markdown for Slint's StyledText: plain runs escaped, marked runs bold in `color`.
+/// Markdown for a styled-text label: plain runs escaped, marked runs bold in `color`.
 pub fn snippet_markdown(segs: &[(String, bool)], color: &str) -> String {
     let mut out = String::new();
     for (t, m) in segs {
@@ -732,9 +732,49 @@ mod tests {
         assert!(!has_marked(&snippet_segments("no marks here")));
         let md = snippet_markdown(&s, "#ff0000");
         assert_eq!(md, "Q3 <font color=\"#ff0000\">**budget**</font> \\& plan \\<b\\>");
-        assert!(slint::StyledText::from_markdown(&md).is_ok());
+        assert_eq!(read_markdown(&md, "#ff0000").as_deref(), Some("Q3 [budget] & plan <b>"));
         // unexpected tags are text
         assert_eq!(snippet_segments("<b>x</b>"), vec![("<b>x</b>".into(), false)]);
+    }
+
+    const MD_SPECIAL: &str = "\\`*_{}[]()#+-.!<>|~&";
+
+    /// Reads [`snippet_markdown`]'s output back (marked runs in brackets): None when a markdown
+    /// character is left unescaped outside a mark's wrapper, or a mark is not closed. (The old UI
+    /// build checked the output with its toolkit's markdown parser.)
+    fn read_markdown(md: &str, color: &str) -> Option<String> {
+        let open = format!("<font color=\"{color}\">**");
+        let (mut out, mut rest) = (String::new(), md);
+        while let Some(c) = rest.chars().next() {
+            if let Some(r) = rest.strip_prefix(open.as_str()) {
+                let (inner, after) = r.split_once("**</font>")?;
+                out.push('[');
+                out.push_str(&read_markdown(inner, color)?);
+                out.push(']');
+                rest = after;
+            } else if c == '\\' {
+                let e = rest[1..].chars().next()?;
+                if !MD_SPECIAL.contains(e) { return None; }
+                out.push(e);
+                rest = &rest[1 + e.len_utf8()..];
+            } else if MD_SPECIAL.contains(c) {
+                return None;
+            } else {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn snippet_markdown_escapes_every_markdown_character() {
+        let all = "a\\b`c*d_e{f}g[h]i(j)k#l+m-n.o!p<q>r|s~t&u";
+        let s = vec![(all.to_string(), false), (" *x* ".to_string(), true), ("\nz".to_string(), false)];
+        let md = snippet_markdown(&s, "#123456");
+        assert_eq!(read_markdown(&md, "#123456"), Some(format!("{all} [*x*]  z")));
+        assert_eq!(read_markdown("a*b", "#1"), None);
+        assert_eq!(read_markdown("<font color=\"#1\">**open", "#1"), None);
     }
 
     #[test]

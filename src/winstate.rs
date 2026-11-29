@@ -11,19 +11,8 @@
 //! maximised or minimised the last normal one is kept, so un-maximising after a restart goes
 //! back to where the window was, and a minimised window is never restored minimised.
 //!
-//! Monitors. Slint cannot list monitors, and the winit window only exists once the event loop
-//! runs. On Windows the work areas come from the Windows API (`platform::win`), so the
-//! placement is applied before the window is shown. Elsewhere they come from the winit
-//! window (`available_monitors`), so the placement is applied right after the loop starts.
-//!
-//! The pure part (parse, serialise, visibility, clamping) is `Saved`, `parse`, `to_json` and
-//! `plan`; the rest is thin platform calls.
-use crate::AppWindow;
 use serde_json::{json, Value};
-use slint::ComponentHandle;
-use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const FILE_VERSION: i64 = 1;
 /// Smallest window a restore produces, logical pixels.
@@ -33,8 +22,6 @@ const MIN_H: f64 = 300.0;
 /// of the title bar to grab.
 const VISIBLE_W: i64 = 120;
 const VISIBLE_H: i64 = 60;
-/// Quiet time after the last resize or move before the file is written.
-const DEBOUNCE: Duration = Duration::from_millis(700);
 
 /// A rectangle in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,99 +145,6 @@ fn write_file(p: &Path, s: &Saved) {
     if std::fs::write(&tmp, to_json(s)).is_ok() && std::fs::rename(&tmp, p).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-}
-
-// ---------------- the thin platform part ----------------
-
-thread_local! {
-    /// The last normal rectangle seen (never a maximised or minimised one).
-    static NORMAL: RefCell<Option<Saved>> = const { RefCell::new(None) };
-    static MAXIMIZED: Cell<bool> = const { Cell::new(false) };
-    static DEBOUNCER: crate::ui_types::Timer = crate::ui_types::Timer::default();
-}
-
-/// Automation runs off-screen and must leave the user's window file alone.
-fn off() -> bool { crate::automation::enabled() }
-
-/// Work areas of the monitors, physical pixels (empty when they cannot be known yet).
-fn monitors(ui: &AppWindow) -> Vec<Rect> {
-    #[cfg(windows)]
-    {
-        let _ = ui;
-        crate::platform::win::monitor_work_areas().into_iter().map(|(x, y, w, h)| Rect { x, y, w, h }).collect()
-    }
-    #[cfg(not(windows))]
-    {
-        crate::ui_types::with_winit_window(ui.window(), |w| {
-            w.available_monitors().map(|m| {
-                let (p, s) = (m.position(), m.size());
-                Rect { x: p.x, y: p.y, w: s.width as i32, h: s.height as i32 }
-            }).collect()
-        }).unwrap_or_default()
-    }
-}
-
-fn apply(ui: &AppWindow, p: &Placement) {
-    let win = ui.window();
-    if let Some((w, h)) = p.size { win.set_size(slint::LogicalSize::new(w as f32, h as f32)); }
-    if let Some((x, y)) = p.pos { win.set_position(slint::PhysicalPosition::new(x, y)); }
-    if p.maximized { win.set_maximized(true); }
-}
-
-/// Put the window where it was. Call before the window is shown. Nothing saved, a corrupt
-/// file or a rectangle that is off every monitor leaves the default size and place.
-pub fn restore(ui: &AppWindow) {
-    if off() { return; }
-    let Some(saved) = read_file(&path()) else { return };
-    // the saved rectangle is the one to keep until the window is moved
-    NORMAL.with(|n| *n.borrow_mut() = Some(Saved { maximized: false, ..saved.clone() }));
-    MAXIMIZED.with(|m| m.set(saved.maximized));
-    let mons = monitors(ui);
-    if !mons.is_empty() {
-        if let Some(p) = plan(&saved, &mons) { apply(ui, &p); }
-        return;
-    }
-    // no monitor list before the window exists (not Windows): once the loop runs
-    let w = ui.as_weak();
-    crate::ui_types::Timer::single_shot(Duration::ZERO, move || {
-        let Some(u) = w.upgrade() else { return };
-        if let Some(p) = plan(&saved, &monitors(&u)) { apply(&u, &p); }
-    });
-}
-
-/// Read the window's current state into the cache (a no-op while minimised).
-fn snapshot(ui: &AppWindow) {
-    let win = ui.window();
-    if win.is_minimized() { return; }
-    if win.is_maximized() { MAXIMIZED.with(|m| m.set(true)); return; }
-    MAXIMIZED.with(|m| m.set(false));
-    let (pos, size, scale) = (win.position(), win.size(), win.scale_factor() as f64);
-    if size.width == 0 || size.height == 0 || !(0.25..=16.0).contains(&scale) { return; }
-    let phys = Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 };
-    let monitor = monitors(ui).into_iter()
-        .map(|m| { let (w, h) = phys.overlap(&m); (m, w * h) })
-        .filter(|(_, a)| *a > 0).max_by_key(|(_, a)| *a).map(|(m, _)| m);
-    let s = Saved { x: pos.x, y: pos.y, width: size.width as f64 / scale, height: size.height as f64 / scale, scale, maximized: false, monitor };
-    // Windows reports a minimised window at about -32000: not a place to come back to
-    if s.is_sane() { NORMAL.with(|n| *n.borrow_mut() = Some(s)); }
-}
-
-/// Write the window's state now (closing, hiding to the tray, quitting).
-pub fn save(ui: &AppWindow) {
-    if off() { return; }
-    snapshot(ui);
-    if let Some(s) = NORMAL.with(|n| n.borrow().clone()) {
-        write_file(&path(), &Saved { maximized: MAXIMIZED.with(|m| m.get()), ..s });
-    }
-}
-
-/// From the window's winit event filter (motion::install_filter): a resize or move writes
-/// the file once it has been quiet for a moment.
-pub fn event(ui: &AppWindow, ev: &crate::ui_types::winit::event::WindowEvent) {
-    use crate::ui_types::winit::event::WindowEvent::{Moved, Resized};
-    if off() || !matches!(ev, Resized(_) | Moved(_)) { return; }
-    let w = ui.as_weak();
-    DEBOUNCER.with(|t| t.start(crate::ui_types::TimerMode::SingleShot, DEBOUNCE, move || { if let Some(u) = w.upgrade() { save(&u); } }));
 }
 
 #[cfg(test)]

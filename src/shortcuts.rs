@@ -6,16 +6,12 @@
 //! components/command-palette/command-palette.tsx (`?` and Ctrl+K in every app),
 //! components/keyboard-shortcuts-modal.tsx (the help sheet).
 //!
-//! `resolve` turns a key press into an [`Action`] without touching the UI (unit tested);
-//! `handle` runs it. Keys this does not claim fall through to the older mail handler in main.rs.
+//! `resolve` turns a key press into an [`Action`] without touching the UI (unit tested); the UI
+//! runs the action. Keys this does not claim (`Action::Pass`) fall through to the UI's own handling.
 
-use crate::{AppWindow, KeyRow, Pd};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use crate::ui_types::SharedString;
-use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-// Slint key texts (i-slint-common key_codes.rs)
+// Key texts of the non-printing keys (private-use code points, as the window reports them)
 pub const UP: &str = "\u{F700}";
 pub const DOWN: &str = "\u{F701}";
 pub const LEFT: &str = "\u{F702}";
@@ -108,7 +104,7 @@ pub fn is_single_key(t: &str) -> bool {
     matches!((it.next(), it.next()), (Some(c), None) if c.is_ascii_graphic())
 }
 
-/// Turn a key press into an action. `t` is Slint's key text, already with shift applied.
+/// Turn a key press into an action. `t` is the key text, already with shift applied.
 pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bool) -> Action {
     use Action::*;
     let lower = t.to_lowercase();
@@ -401,203 +397,6 @@ pub fn help_rows(tab: usize) -> Vec<(String, String, Vec<String>)> {
     out
 }
 
-pub fn show_help(u: &AppWindow, tab: usize) {
-    let single = crate::a11y::A11y::load().single_keys;
-    let rows: Vec<KeyRow> = help_rows(tab).into_iter().map(|(header, desc, keys)| {
-        let off = !single && !keys.is_empty() && keys.iter().all(|k| is_single_key(k));
-        KeyRow {
-            header: header.into(),
-            desc: desc.into(),
-            keys: ModelRc::new(VecModel::from(keys.into_iter().map(SharedString::from).collect::<Vec<_>>())),
-            off,
-        }
-    }).collect();
-    let pd = u.global::<Pd>();
-    pd.set_keys_rows(ModelRc::new(VecModel::from(rows)));
-    pd.set_keys_tab(tab as i32);
-    pd.set_keys_tabs(ModelRc::new(VecModel::from(TABS.iter().map(|t| SharedString::from(*t)).collect::<Vec<_>>())));
-    pd.set_keys_single_off(!single);
-    pd.set_keys_open(true);
-}
-
-// ---------------- running the actions ----------------
-
-thread_local! {
-    static G_AT: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// The message last opened, for Enter / o after Esc closed it (the list keeps its place).
-    static LAST_MAIL: RefCell<String> = const { RefCell::new(String::new()) };
-    static DELETE_ARMED: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-pub fn note_opened(id: &str) {
-    if !id.is_empty() { LAST_MAIL.with(|l| *l.borrow_mut() = id.to_string()); }
-}
-
-fn place(u: &AppWindow) -> Place {
-    if u.get_composing() { return Place::Composer; }
-    if u.get_show_settings() { return Place::Settings; }
-    match u.get_app() { 1 => Place::Calendar, 2 => Place::Contacts, 3 => Place::Files, 4 => Place::Admin, _ => Place::Mail }
-}
-
-/// The key hook (kbd FocusScope, before the older handler). True when the key was used.
-pub fn handle(u: &AppWindow, st: &crate::Shared, text: &str, shift: bool, ctrl: bool, alt: bool) -> bool {
-    let pd = u.global::<Pd>();
-    // an open overlay of ours owns the keyboard
-    if pd.get_keys_open() {
-        if text == ESC || (text == "?" && !ctrl) { pd.set_keys_open(false); u.invoke_focus_keys(); return true; }
-        if text == LEFT || text == RIGHT {
-            let n = TABS.len() as i32;
-            let t = (pd.get_keys_tab() + if text == LEFT { n - 1 } else { 1 }) % n;
-            show_help(u, t as usize);
-            return true;
-        }
-        return true;
-    }
-    if pd.get_palette_open() { return false; }
-    // the mail search box: its arrows walk the suggestions, Esc closes them
-    if pd.get_search_focus() && !ctrl && !alt && u.get_app() == 0 {
-        if text == DOWN || text == UP {
-            if pd.get_sugg_hidden() && text == DOWN && pd.get_sugg_rows().row_count() > 0 {
-                pd.set_sugg_hidden(false);
-                pd.set_sugg_active(0);
-                return true;
-            }
-            if crate::search_ui::move_active(u, if text == DOWN { 1 } else { -1 }) { return true; }
-        }
-        if text == ESC && !pd.get_sugg_hidden() && pd.get_sugg_rows().row_count() > 0 { pd.set_sugg_hidden(true); return true; }
-    }
-    let place = place(u);
-    let g_pending = G_AT.with(|g| g.get().is_some_and(|at| at.elapsed() < GO_TO_SEQUENCE));
-    let ctx = Ctx {
-        has_mail: u.get_current_mail() != "",
-        editor_open: u.get_ev_open(),
-        has_contact: u.get_ct_id() != "",
-        has_file: pd.get_file_sel() != "",
-        single_keys: crate::a11y::A11y::load().single_keys,
-        g_pending,
-    };
-    let action = resolve(place, ctx, text, shift, ctrl, alt);
-    // any key but the first `g` ends a pending sequence
-    G_AT.with(|g| g.set(if action == Action::ArmGo { Some(Instant::now()) } else { None }));
-    run(u, st, place, action)
-}
-
-fn client(st: &crate::Shared) -> Option<std::sync::Arc<crate::jmap::Client>> { st.lock().unwrap().clone() }
-
-fn run(u: &AppWindow, st: &crate::Shared, place: Place, action: Action) -> bool {
-    use Action::*;
-    match action {
-        Pass => return false,
-        Swallow | ArmGo => {}
-        Palette => crate::palette::open(u, "commands"),
-        Help => {
-            let tab = match place { Place::Calendar => 1, Place::Contacts => 2, Place::Files => 3, _ => 0 };
-            show_help(u, tab);
-        }
-        A11y => { u.set_settings_tab("accessibility".into()); u.invoke_open_settings(); }
-        Refresh => match place {
-            Place::Calendar => { if let Some(c) = client(st) { crate::calendar::load(u.as_weak(), c); } }
-            Place::Contacts => { if let Some(c) = client(st) { crate::contacts::load(u.as_weak(), c); } }
-            Place::Files => { if let Some(c) = client(st) { crate::files::reload(u, c); } }
-            Place::Mail => u.invoke_refresh(),
-            _ => return false,
-        },
-        Compose => u.invoke_compose_new(),
-        FocusSearch => match place {
-            Place::Calendar => u.global::<Pd>().set_focus_req(u.global::<Pd>().get_focus_req() + 1),
-            Place::Contacts => u.global::<Pd>().set_focus_req(u.global::<Pd>().get_focus_req() + 1),
-            _ => u.invoke_focus_search(),
-        },
-        GoTo(target) => go_to(u, st, target),
-        Open => {
-            let cur = u.get_current_mail().to_string();
-            let id = if !cur.is_empty() { cur } else {
-                let last = LAST_MAIL.with(|l| l.borrow().clone());
-                let m = u.get_mails();
-                let listed = |id: &str| (0..m.row_count()).any(|i| m.row_data(i).is_some_and(|r| r.id == id));
-                if !last.is_empty() && listed(&last) { last } else { m.row_data(0).map(|r| r.id.to_string()).unwrap_or_default() }
-            };
-            if id.is_empty() { return true; }
-            u.set_current_mail(id.clone().into());
-            u.invoke_open_mail(id.into());
-        }
-        ToggleSelect => u.invoke_toggle_check(u.get_current_mail()),
-        Extend(d) => extend(u, d),
-        Mail(a) => u.invoke_act(a.into()),
-        Undo => u.invoke_undo_toast(),
-        ShowCc => { u.set_c_show_cc(true); }
-        ShowBcc => { u.set_c_show_bcc(true); }
-        Cal(how) => u.invoke_cal_nav(how.into()),
-        CalView(v) => u.invoke_cal_set_view(v),
-        NewEvent => u.invoke_cal_edit("".into(), "".into(), -1),
-        EditEvent => {
-            let id = u.global::<Pd>().get_hover_event().to_string();
-            if id.is_empty() { return false; }
-            u.invoke_cal_edit(id.into(), "".into(), -1);
-        }
-        SaveEvent => u.invoke_ev_save(),
-        CloseEditor => { u.set_ev_open(false); u.invoke_focus_keys(); }
-        Move(_) | First | Last | OpenItem | Delete | Clear | Menu | Rename | Copy | Cut | Paste | Up => {
-            return match place {
-                Place::Contacts => contacts_key(u, st, action),
-                Place::Files => files_key(u, st, action),
-                _ => false,
-            };
-        }
-    }
-    true
-}
-
-/// `g` then i / s / t / d / a: Inbox, Starred, Sent, Drafts, All mail (Bulwark onGoToMailbox).
-fn go_to(u: &AppWindow, st: &crate::Shared, target: &str) {
-    let Some(c) = client(st) else { return };
-    u.set_show_settings(false);
-    if u.get_app() != 0 { u.set_app(0); u.invoke_app_changed(0); }
-    u.set_current_mail("".into());
-    u.set_current_tag("".into());
-    u.set_search("".into());
-    match target {
-        "starred" => {
-            u.set_current_folder("".into());
-            crate::mail::load_list(u.as_weak(), c, serde_json::json!({"hasKeyword": "$flagged"}));
-            crate::mail::show_toast(u, "Starred", false);
-        }
-        "all" => {
-            u.set_current_folder("".into());
-            // every folder but Trash and Spam, like Bulwark's All mail
-            let skip: Vec<String> = ["trash", "junk"].iter().filter_map(|r| crate::mail::role_id(r)).collect();
-            let f = if skip.is_empty() { serde_json::json!({}) } else { serde_json::json!({"inMailboxOtherThan": skip}) };
-            crate::mail::load_list(u.as_weak(), c, f);
-            crate::mail::show_toast(u, "All mail", false);
-        }
-        role => {
-            if let Some(id) = crate::mail::role_id(role) {
-                u.set_current_folder(id.clone().into());
-                u.invoke_select_folder(id.into());
-            }
-        }
-    }
-}
-
-/// Shift+↓ / Shift+↑: take the open row and the next one into the selection and move there.
-fn extend(u: &AppWindow, d: i32) {
-    let m = u.get_mails();
-    let n = m.row_count() as i32;
-    if n == 0 { return; }
-    let cur = u.get_current_mail();
-    let Some(i) = (0..n).find(|&i| m.row_data(i as usize).is_some_and(|r| r.id == cur)) else {
-        if let Some(r) = m.row_data(0) { u.set_current_mail(r.id.clone()); u.invoke_open_mail(r.id); }
-        return;
-    };
-    let j = i + d;
-    if j < 0 || j >= n { return; }
-    let (a, b) = (m.row_data(i as usize).unwrap(), m.row_data(j as usize).unwrap());
-    if !a.checked { u.invoke_toggle_check(a.id.clone()); }
-    if !b.checked { u.invoke_toggle_check(b.id.clone()); }
-    u.set_current_mail(b.id.clone());
-    u.invoke_open_mail(b.id);
-}
-
 /// Index of `id` in a list of ids, moved by an action (Move / First / Last), clamped.
 pub fn step(ids: &[String], cur: &str, action: &Action) -> Option<usize> {
     if ids.is_empty() { return None; }
@@ -612,86 +411,6 @@ pub fn step(ids: &[String], cur: &str, action: &Action) -> Option<usize> {
         },
         _ => return at,
     })
-}
-
-fn contacts_key(u: &AppWindow, st: &crate::Shared, action: Action) -> bool {
-    let rows = u.get_contacts();
-    let ids: Vec<String> = (0..rows.row_count()).filter_map(|i| rows.row_data(i)).map(|r| r.id.to_string()).collect();
-    let cur = u.get_ct_id().to_string();
-    match action {
-        Action::Move(_) | Action::First | Action::Last => {
-            if let Some(i) = step(&ids, &cur, &action) { u.invoke_ct_select(ids[i].clone().into()); }
-        }
-        Action::OpenItem => { u.set_ct_editing(false); u.invoke_ct_select(cur.into()); }
-        Action::Delete => {
-            // a second press confirms (Bulwark asks before deleting a contact)
-            let armed = DELETE_ARMED.with(|d| std::mem::take(&mut *d.borrow_mut()));
-            if armed == format!("contact:{cur}") {
-                if let Some(c) = client(st) { crate::contacts::delete(u, c); }
-            } else {
-                DELETE_ARMED.with(|d| *d.borrow_mut() = format!("contact:{cur}"));
-                crate::mail::show_toast(u, &format!("Press Delete again to delete {}", u.get_ct_name()), false);
-            }
-        }
-        Action::Clear => {
-            u.set_ct_editing(false);
-            u.set_ct_id("".into());
-            u.set_ct_group("".into());
-            u.global::<Pd>().set_clear_req(u.global::<Pd>().get_clear_req() + 1);
-            u.invoke_ct_search("".into());
-        }
-        Action::Menu => {
-            let (w, h) = (u.window().size().width as f32 / u.window().scale_factor(), u.window().size().height as f32 / u.window().scale_factor());
-            u.invoke_ctx("contact".into(), cur.into(), w / 2.0 - 120.0, h / 3.0);
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn files_key(u: &AppWindow, st: &crate::Shared, action: Action) -> bool {
-    let pd = u.global::<Pd>();
-    let rows = u.get_files();
-    let ids: Vec<String> = (0..rows.row_count()).filter_map(|i| rows.row_data(i)).map(|r| r.id.to_string()).collect();
-    let cur = pd.get_file_sel().to_string();
-    let Some(c) = client(st) else { return false };
-    match action {
-        Action::Move(_) | Action::First | Action::Last => {
-            if let Some(i) = step(&ids, &cur, &action) { pd.set_file_sel(ids[i].clone().into()); }
-        }
-        Action::OpenItem => { pd.set_file_sel("".into()); crate::files::activate(u, c, &cur); }
-        Action::Rename => crate::files::start_rename(u, &cur),
-        Action::Delete => {
-            // the permanent cases (shared drive, already in the trash) ask with a second press
-            if crate::files::deletes_permanently(&cur) {
-                let armed = DELETE_ARMED.with(|d| std::mem::take(&mut *d.borrow_mut()));
-                if armed != format!("file:{cur}") {
-                    DELETE_ARMED.with(|d| *d.borrow_mut() = format!("file:{cur}"));
-                    crate::mail::show_toast(u, "This is deleted for good. Press Delete again to confirm.", false);
-                    return true;
-                }
-            }
-            pd.set_file_sel("".into());
-            crate::files::delete(u, c, &cur);
-        }
-        Action::Copy => crate::files::set_clipboard(u, &cur, false),
-        Action::Cut => crate::files::set_clipboard(u, &cur, true),
-        Action::Paste => crate::files::paste(u, c),
-        Action::Up => {
-            let cwd = u.get_fl_cwd().to_string();
-            if cwd.is_empty() { return true; }
-            let parent = crate::files::parent_of(&cwd).unwrap_or_default();
-            pd.set_file_sel(cwd.into());
-            crate::files::open(u, c, &parent);
-        }
-        Action::Clear => pd.set_file_sel("".into()),
-        Action::Menu => {
-            let (w, h) = (u.window().size().width as f32 / u.window().scale_factor(), u.window().size().height as f32 / u.window().scale_factor());
-            u.invoke_ctx("file".into(), cur.into(), w / 2.0 - 120.0, h / 3.0);
-        }
-        _ => return false,
-    }
-    true
 }
 
 #[cfg(test)]

@@ -7,10 +7,7 @@
 //! Nodes of every account with the filenode capability are listed; a node is addressed by
 //! its key: the bare id in the primary account, `account|id` in another (shared) one.
 use crate::jmap::Client;
-use crate::{AppWindow, FileRow, NavRow};
 use serde_json::{json, Value};
-use slint::ComponentHandle;
-use crate::ui_types::SharedString;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -230,19 +227,17 @@ fn clock() -> &'static str {
 pub fn is_starred(k: &str) -> bool { prefs_list("filesFavorites").iter().any(|x| x == k) }
 
 /// Star / unstar a folder (Bulwark keeps favourites on the device, `files-favorites`).
-pub fn toggle_star(u: &AppWindow, k: &str) {
+pub fn toggle_star(k: &str) {
     let mut v = prefs_list("filesFavorites");
     if let Some(i) = v.iter().position(|x| x == k) { v.remove(i); } else { v.push(k.to_string()); }
     set_prefs_list("filesFavorites", &v);
-    render(u);
 }
 
 /// Drop an entry from the sidebar's Recent list.
-pub fn remove_recent(u: &AppWindow, k: &str) {
+pub fn remove_recent(k: &str) {
     let mut v = prefs_list("filesRecent");
     v.retain(|x| x != k);
     set_prefs_list("filesRecent", &v);
-    render(u);
 }
 
 /// The folder a node sits in (for "Show in folder").
@@ -277,82 +272,60 @@ fn prepare(mut n: Value, acc: &str, shared: bool) -> Value {
     n
 }
 
-/// Re-list the account from the server (after a change, an explicit refresh, or a push that asked
-/// for the full load), then draw the folder on screen.
-pub fn reload(u: &AppWindow, c: Arc<Client>) {
-    if !c.has(CAP) { crate::mail::show_toast(u, "This server has no file storage.", false); return; }
-    crate::files_view::note_client(&c);
-    fetch(u, c);
+/// One listing of every account with file storage.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    pub nodes: Vec<Value>,
+    pub draft18: bool,
+    pub primary: String,
+    pub legacy: HashSet<String>,
+    /// The (type, account, state) each account was read at (livesync).
+    pub states: Vec<crate::livesync::Step>,
+    /// Whether every account with file storage was read and gave its state: push can only keep
+    /// the listing fresh when it was.
+    pub complete: bool,
 }
 
-/// Open folder `folder` (app switch, folder click, trash): draw from the cache straight away when
-/// it already holds this login's nodes (livesync keeps them fresh), and list the account only on
-/// the first visit or after a sign-out.
-pub fn open(u: &AppWindow, c: Arc<Client>, folder: &str) {
-    ST.with(|s| s.borrow_mut().cwd = folder.to_string());
-    if !c.has(CAP) { crate::mail::show_toast(u, "This server has no file storage.", false); return; }
-    crate::files_view::note_client(&c);
-    if crate::livesync::cache_current(crate::livesync::View::Files, &c) { render(u); return; }
-    fetch(u, c);
-}
-
-/// The account listing (worker thread), used by the first open and by [`reload`].
-fn fetch(u: &AppWindow, c: Arc<Client>) {
-    let w = u.as_weak();
-    // this load's number: a slower one that lands late changes nothing
-    let gen = crate::livesync::begin_load(crate::livesync::View::Files);
-    std::thread::spawn(move || {
-        let primary = c.account_for(CAP);
-        let accounts = accounts(&c);
-        let owner = c.state_key();
-        let mut states: Vec<(String, String, String)> = vec![];
-        // Stalwart 1.0 (File Storage draft 18) lists supportedNodeTypes and wants @type on create (Bulwark usesDraftFileNodeCreate)
-        let draft_cap = c.session["accounts"][&primary]["accountCapabilities"][CAP].get("supportedNodeTypes").is_some()
-            || c.session["capabilities"][CAP].get("supportedNodeTypes").is_some();
-        let mut legacy = HashSet::new();
-        for a in &accounts {
-            let cap = &c.session["accounts"][a]["accountCapabilities"][CAP];
-            if cap.is_object() && cap.get("forbiddenNameChars").is_none() { legacy.insert(a.clone()); }
+/// List every account with file storage (blocking; run it off the UI thread). Fails only when
+/// the primary account cannot be read.
+pub fn fetch_nodes(c: &Client) -> Result<Listing, String> {
+    if !c.has(CAP) { return Err("This server has no file storage.".into()); }
+    let primary = c.account_for(CAP);
+    let accounts = accounts(c);
+    let mut states: Vec<crate::livesync::Step> = vec![];
+    // Stalwart 1.0 (File Storage draft 18) lists supportedNodeTypes and wants @type on create (Bulwark usesDraftFileNodeCreate)
+    let draft_cap = c.session["accounts"][&primary]["accountCapabilities"][CAP].get("supportedNodeTypes").is_some()
+        || c.session["capabilities"][CAP].get("supportedNodeTypes").is_some();
+    let mut legacy = HashSet::new();
+    for a in &accounts {
+        let cap = &c.session["accounts"][a]["accountCapabilities"][CAP];
+        if cap.is_object() && cap.get("forbiddenNameChars").is_none() { legacy.insert(a.clone()); }
+    }
+    // Stalwart can't filter FileNode/query by parent: list the account, filter here (as Bulwark does).
+    let mut complete = true;
+    let mut nodes = vec![];
+    for (i, acc) in accounts.iter().enumerate() {
+        // live updates (livesync): the state the listing is read at, taken before the read and
+        // kept once the account's read went through
+        let state = crate::livesync::state_of(c, "FileNode", acc);
+        let ids = match c.query_all("FileNode/query", acc, json!({})) { Ok(q) => q, Err(e) if i == 0 => return Err(e), Err(_) => { complete = false; continue } };
+        for chunk in ids.chunks(c.max_get()) {
+            let g = c.call(json!([["FileNode/get", {"accountId": acc, "ids": chunk, "properties": PROPS}, "g"]]))?;
+            for n in g[0][1]["list"].as_array().cloned().unwrap_or_default() { nodes.push(prepare(n, acc, i > 0)); }
         }
-        // Stalwart can't filter FileNode/query by parent: list the account, filter here (as Bulwark does).
-        // whether every account with file storage was read and gave its state: push can only keep
-        // the view fresh when it was
-        let mut complete = true;
-        let res: Result<Vec<Value>, String> = (|| {
-            let mut nodes = vec![];
-            for (i, acc) in accounts.iter().enumerate() {
-                // live updates (livesync): the state the view is read at, taken before the read and
-                // kept once the account's read went through
-                let state = crate::livesync::state_of(&c, "FileNode", acc);
-                let ids = match c.query_all("FileNode/query", acc, json!({})) { Ok(q) => q, Err(e) if i == 0 => return Err(e), Err(_) => { complete = false; continue } };
-                for chunk in ids.chunks(c.max_get()) {
-                    let g = c.call(json!([["FileNode/get", {"accountId": acc, "ids": chunk, "properties": PROPS}, "g"]]))?;
-                    for n in g[0][1]["list"].as_array().cloned().unwrap_or_default() { nodes.push(prepare(n, acc, i > 0)); }
-                }
-                match state { Some(s) => states.push(("FileNode".into(), acc.clone(), s)), None => complete = false }
-            }
-            Ok(nodes)
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            // signed out or switched meanwhile, or a newer load (a second quick reload) has
-            // started: this one's nodes are dropped whole, before they reach the view
-            if !crate::livesync::landing(crate::livesync::View::Files, &owner, gen) { return; }
-            match res {
-                Ok(nodes) => {
-                    let draft = draft_cap || nodes.iter().any(|n| n["@type"].is_string());
-                    ST.with(|s| { let mut s = s.borrow_mut(); s.nodes = nodes; s.draft18 = draft; s.primary = primary; s.legacy = legacy; });
-                    render(&u);
-                    crate::livesync::loaded(&u, crate::livesync::View::Files, &owner, &states, complete, gen);
-                }
-                Err(e) => {
-                    // nothing was read: the view is not reused again until a load lands
-                    crate::livesync::load_failed(crate::livesync::View::Files, &owner, gen);
-                    crate::mail::show_error(&u, &format!("Files: {e}"));
-                }
-            }
-        });
-    });
+        match state { Some(s) => states.push(("FileNode".into(), acc.clone(), s)), None => complete = false }
+    }
+    let draft18 = draft_cap || nodes.iter().any(|n| n["@type"].is_string());
+    Ok(Listing { nodes, draft18, primary, legacy, states, complete })
 }
+
+/// Make a listing the nodes held in memory.
+pub(crate) fn store(l: Listing) {
+    ST.with(|s| { let mut s = s.borrow_mut(); s.nodes = l.nodes; s.draft18 = l.draft18; s.primary = l.primary; s.legacy = l.legacy; });
+}
+
+/// Open folder `folder` (a key, "" for My files, or [`TRASH_LOC`]).
+pub(crate) fn set_cwd(folder: &str) { ST.with(|s| s.borrow_mut().cwd = folder.to_string()); }
 
 /// Apply FileNode deltas of each account to the nodes as the view holds them.
 fn apply_deltas(nodes: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Applied]) {
@@ -361,31 +334,65 @@ fn apply_deltas(nodes: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Ap
     }
 }
 
-/// Live update (livesync): apply the deltas, then redraw.
-pub fn apply_live(u: &AppWindow, ds: &[crate::livesync::Applied]) {
+/// Live update (livesync): apply the deltas to the nodes held in memory.
+pub fn apply_live(ds: &[crate::livesync::Applied]) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         let primary = s.primary.clone();
         apply_deltas(&mut s.nodes, &primary, ds);
     });
-    render(u);
+}
+
+/// A sidebar entry (My files tree, Favorites, Recent, Shared with me, Trash).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavRow {
+    pub kind: String,
+    pub id: String,
+    pub label: String,
+    pub icon: String,
+    pub count: String,
+    pub color: crate::ui_types::Color,
+    pub depth: i32,
+    /// Section title shown above the row.
+    pub header: String,
+}
+
+/// A listed node of the folder on screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileRow {
+    pub id: String,
+    pub name: String,
+    pub folder: bool,
+    pub size: String,
+    pub modified: String,
+    pub renaming: bool,
+    pub starred: bool,
+    pub shared: bool,
+    pub cut: bool,
+    /// An item listed in the Files trash.
+    pub trashed: bool,
+    /// The type icon (a 24 x 24 stroke path), its colour and whether it has a type of its own.
+    pub icon: String,
+    pub tint: crate::ui_types::Color,
+    pub typed: bool,
+    /// An image file's thumbnail, and whether the row should ask for it once it is drawn.
+    pub thumb: Option<crate::ui_types::Raster>,
+    pub has_thumb: bool,
+    pub want_thumb: bool,
 }
 
 fn nav(kind: &str, id: &str, label: &str, icon: &str, depth: i32, header: &str) -> NavRow {
     NavRow { kind: kind.into(), id: id.into(), label: label.into(), icon: icon.into(), count: "".into(), color: Default::default(), depth, header: header.into() }
 }
 
-pub fn render(u: &AppWindow) {
+/// The folder on screen, listed: its rows in display order (Settings > Files, the order and the
+/// search, src/files_view.rs, G-015), the file keys in that order (for the preview), how many
+/// rows are folders, and how many nodes the folder holds before the search and hidden filter.
+pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::SortKey, crate::files_view::Dir), query: &str) -> (Vec<FileRow>, Vec<String>, usize, usize) {
     let favs = prefs_list("filesFavorites");
-    let recent = prefs_list("filesRecent");
-    let cwd = ST.with(|s| s.borrow().cwd.clone());
-    // Settings > Files, the order and the search (src/files_view.rs, G-015)
-    let (fs, (sort_key, sort_dir), query) = crate::files_view::begin_render(&cwd);
-    let mut done: Option<(Vec<String>, usize, usize)> = None;
     ST.with(|s| {
         let s = s.borrow();
         let hidden = trash_subtree(&s);
-        let ix = index(&s.nodes);
         let in_trash = s.cwd == TRASH_LOC;
         let trashed = if in_trash { trashed_items(&s) } else { vec![] };
         let all: Vec<&Value> = if in_trash { trashed.iter().map(|t| &t.0).collect() } else {
@@ -393,29 +400,35 @@ pub fn render(u: &AppWindow) {
         };
         // in the trash the date is when an item was deleted (Bulwark displayResources)
         let entries: Vec<crate::files_view::Entry> = all.iter().map(|n| crate::files_view::entry(n, trashed.iter().find(|t| key(&t.0) == key(n)).and_then(|t| t.2))).collect();
-        let rows: Vec<&Value> = crate::files_view::arrange(&entries, fs.show_hidden, &query, sort_key, sort_dir).into_iter().map(|i| all[i]).collect();
+        let rows: Vec<&Value> = crate::files_view::arrange(&entries, fs.show_hidden, query, sort.0, sort.1).into_iter().map(|i| all[i]).collect();
         let ck = clock();
         let deleted_at = |n: &Value| trashed.iter().find(|t| key(&t.0) == key(n)).and_then(|t| t.2)
             .and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.with_timezone(&chrono::Local).format(&format!("Deleted %d %b %Y {ck}")).to_string());
         let cut: Vec<String> = s.clipboard.as_ref().filter(|c| c.1).map(|c| c.0.clone()).unwrap_or_default();
         let out: Vec<FileRow> = rows.iter().map(|n| FileRow {
             trashed: in_trash,
-            id: key(n).into(),
+            id: key(n),
             name: n["name"].as_str().unwrap_or("").into(),
             folder: is_dir(n),
-            size: if is_dir(n) { "".into() } else { crate::human_size(n["size"].as_u64().unwrap_or(0)).into() },
-            modified: deleted_at(n).or_else(|| n["modified"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(&format!("%d %b %Y {ck}")).to_string())).unwrap_or_default().into(),
+            size: if is_dir(n) { "".into() } else { crate::human_size(n["size"].as_u64().unwrap_or(0)) },
+            modified: deleted_at(n).or_else(|| n["modified"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(&format!("%d %b %Y {ck}")).to_string())).unwrap_or_default(),
             renaming: s.rename.as_deref() == Some(key(n).as_str()),
             starred: favs.contains(&key(n)),
             shared: n["shareWith"].as_object().is_some_and(|m| !m.is_empty()) || shared(n),
             cut: cut.contains(&key(n)),
             ..Default::default()
         }).collect();
-        let mut out = out;
-        for (r, n) in out.iter_mut().zip(&rows) { crate::files_view::decorate(r, n, &fs); }
-        done = Some((rows.iter().filter(|n| !is_dir(n)).map(|n| key(n)).collect(), rows.iter().filter(|n| is_dir(n)).count(), all.len()));
-        crate::listsync::sync_into(&u.get_files(), out, |r| r.id.clone(), |a, b| a == b, |m| u.set_files(m));
-        // breadcrumb
+        let order = rows.iter().filter(|n| !is_dir(n)).map(|n| key(n)).collect();
+        let folders = rows.iter().filter(|n| is_dir(n)).count();
+        (out, order, folders, all.len())
+    })
+}
+
+/// The breadcrumb of the folder on screen: (key, name), My files (or Shared with me) first.
+pub fn crumbs() -> Vec<(String, String)> {
+    ST.with(|s| {
+        let s = s.borrow();
+        let ix = index(&s.nodes);
         let mut crumbs: Vec<(String, String)> = vec![];
         let mut cur = s.cwd.clone();
         let mut guard = 0;
@@ -427,15 +440,21 @@ pub fn render(u: &AppWindow) {
             cur = parent_key(n);
         }
         let in_shared = ix.by_key.get(&s.cwd).map(|&i| shared(&s.nodes[i])).unwrap_or(false);
-        if in_trash { crumbs.push((TRASH_LOC.into(), "Trash".into())); }
+        if s.cwd == TRASH_LOC { crumbs.push((TRASH_LOC.into(), "Trash".into())); }
         crumbs.push(("".into(), if in_shared { "Shared with me".into() } else { "My files".into() }));
         crumbs.reverse();
-        let ids: Vec<SharedString> = crumbs.iter().map(|c| c.0.as_str().into()).collect();
-        let names: Vec<SharedString> = crumbs.iter().map(|c| c.1.as_str().into()).collect();
-        crate::listsync::sync_seq(&u.get_crumb_ids(), ids, |m| u.set_crumb_ids(m));
-        crate::listsync::sync_seq(&u.get_crumb_names(), names, |m| u.set_crumb_names(m));
+        crumbs
+    })
+}
 
-        // ---- sidebar (Bulwark files-sidebar): My files tree, Favorites, Recent, Shared with me ----
+/// The sidebar (Bulwark files-sidebar): My files tree, Favorites, Recent, Shared with me, Trash.
+pub fn sidebar() -> Vec<NavRow> {
+    let favs = prefs_list("filesFavorites");
+    let recent = prefs_list("filesRecent");
+    ST.with(|s| {
+        let s = s.borrow();
+        let hidden = trash_subtree(&s);
+        let ix = index(&s.nodes);
         let mut v = vec![nav("root", "", "My files", "\u{E8B7}", 0, "")];
         for t in dir_tree(&s.nodes, &ix, &s.expanded) {
             let mut r = nav("folder", &t.key, &t.name, "\u{E8B7}", t.depth, "");
@@ -465,32 +484,15 @@ pub fn render(u: &AppWindow) {
         // Bulwark's Trash section, with how many items it holds
         let mut t = nav("trash", TRASH_LOC, "Trash", "\u{E74D}", 0, "");
         let n = trashed_items(&s).len();
-        if n > 0 { t.label = format!("Trash ({n})").into(); }
+        if n > 0 { t.label = format!("Trash ({n})"); }
         v.push(t);
-        crate::listsync::sync_into(&u.get_fl_nav(), v, |r| format!("{}|{}", r.kind, r.id), |a, b| a == b, |m| u.set_fl_nav(m));
-        u.set_fl_cwd(s.cwd.clone().into());
-        u.set_fl_in_trash(in_trash);
-    });
-    if let Some((order, folders, unfiltered)) = done { crate::files_view::end_render(u, order, folders, unfiltered); }
+        v
+    })
 }
 
-/// Sidebar folder chevron.
-pub fn toggle_expand(u: &AppWindow, k: &str) {
+/// Sidebar folder chevron: open or close a folder of the tree.
+pub fn toggle_expand(k: &str) {
     ST.with(|s| { let mut s = s.borrow_mut(); if !s.expanded.remove(k) { s.expanded.insert(k.to_string()); } });
-    render(u);
-}
-
-pub fn activate(u: &AppWindow, c: Arc<Client>, id: &str) {
-    if id == TRASH_LOC { open(u, c, id); return; }
-    let Some(n) = node(id) else { return };
-    // a folder in the trash is not browsed into: restore it first (Bulwark)
-    if is_trashed(id) && is_dir(&n) { return; }
-    note_recent(id);
-    if is_dir(&n) { open(u, c, id); return; }
-    // images, text and .eml are shown in the app; PDF, audio, video and the rest open in the
-    // default app (src/files_view.rs, D-M5-15)
-    if crate::files_view::opens_in_app(&n) { crate::files_view::open_preview(u, c, id); return; }
-    open_external(c, n);
 }
 
 /// Open a file in the program the system has for it, from a temporary copy.
@@ -503,20 +505,6 @@ pub fn open_external(c: Arc<Client>, n: Value) {
             let p = dir.join(&name);
             if std::fs::write(&p, bytes).is_ok() { crate::oauth::open_browser(&p.to_string_lossy()); }
         }
-    });
-}
-
-pub fn download(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let Some(n) = node(id) else { return };
-    // a folder comes as one zip (Bulwark onDownloadFolder, file-browser.tsx:1185)
-    if is_dir(&n) { crate::files_x::download_zip_of(u, c, &[id.to_string()]); return; }
-    let name = crate::sanitize_name(n["name"].as_str().unwrap_or("file"));
-    let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return };
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = c.download_from(&acc_of(&n), n["blobId"].as_str().unwrap_or(""), &name, &mime(&n)).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
-        let msg = match res { Ok(()) => format!("Saved {name}"), Err(e) => format!("Could not save: {e}") };
-        let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_toast(&u, &msg, false));
     });
 }
 
@@ -539,55 +527,31 @@ pub(crate) fn create_in(c: &Client, draft: bool, acc: &str, parent: Option<&str>
     r[0][1]["created"]["n"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["n"]))
 }
 
-/// Upload files into the folder on screen; a taken name asks first (src/files_x.rs, G-016).
-pub fn upload(u: &AppWindow, c: Arc<Client>) { crate::files_x::upload_files(u, c); }
-
-pub fn new_folder(u: &AppWindow, c: Arc<Client>, name: &str) {
-    if ST.with(|s| s.borrow().cwd == TRASH_LOC) { crate::mail::show_toast(u, "Nothing can be added to the trash.", false); return; }
+/// A new folder named `name` in folder `cwd` (the folder on screen; never the Trash view):
+/// (draft-18 shape, account, parent) to hand to [`create_in`] off the UI thread. UI thread.
+pub fn new_folder_plan(cwd: &str, name: &str) -> Result<(bool, String, Option<String>, String), String> {
+    crate::files_x::no_trash(cwd)?;
     let name = name.trim().to_string();
-    if name.is_empty() { return; }
-    let (cwd, draft) = ST.with(|s| (s.borrow().cwd.clone(), s.borrow().draft18));
-    let (acc, parent) = target(&cwd);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = create_in(&c, draft, &acc, parent.as_deref(), &name, None);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if let Err(e) = res { crate::mail::show_error(&u, &e); }
-            reload(&u, c);
-        });
-    });
+    if name.is_empty() { return Err(String::new()); }
+    let (acc, parent) = target(cwd);
+    Ok((ST.with(|s| s.borrow().draft18), acc, parent, name))
 }
 
-pub fn start_rename(u: &AppWindow, id: &str) {
-    ST.with(|s| s.borrow_mut().rename = Some(id.to_string()));
-    render(u);
+/// Mark a node as being renamed (None: no rename open).
+pub fn start_rename(id: Option<&str>) {
+    ST.with(|s| s.borrow_mut().rename = id.map(String::from));
 }
 
-/// One FileNode/set on a node's account, reporting the first SetError; then reload.
-fn node_set(u: &AppWindow, c: Arc<Client>, acc: String, args: Value, done: &'static str) {
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let mut a = args;
-        a["accountId"] = json!(acc);
-        let res = c.call(json!([["FileNode/set", a, "s"]])).and_then(|r| {
-            if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-            for k in ["notCreated", "notUpdated", "notDestroyed"] {
-                if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
-            }
-            Ok(())
-        });
-        let _ = w.upgrade_in_event_loop(move |u| {
-            match res { Ok(()) => if !done.is_empty() { crate::mail::show_toast(&u, done, false) }, Err(e) => crate::mail::show_error(&u, &e) }
-            reload(&u, c);
-        });
-    });
-}
-
-pub fn rename(u: &AppWindow, c: Arc<Client>, id: &str, name: &str) {
-    ST.with(|s| s.borrow_mut().rename = None);
-    let name = name.trim().to_string();
-    let Some(n) = node(id).filter(|_| !name.is_empty()) else { render(u); return };
-    node_set(u, c, acc_of(&n), json!({"update": { raw_id(&n): {"name": name} }}), "");
+/// One FileNode/set on a node's account, reporting the method error or the first SetError.
+pub fn node_set(c: &Client, acc: &str, args: Value) -> Result<(), String> {
+    let mut a = args;
+    a["accountId"] = json!(acc);
+    let r = c.call(json!([["FileNode/set", a, "s"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    for k in ["notCreated", "notUpdated", "notDestroyed"] {
+        if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
+    }
+    Ok(())
 }
 
 /// Whether deleting `id` removes it for good (a shared drive item, or one already in the trash).
@@ -595,34 +559,49 @@ pub fn deletes_permanently(id: &str) -> bool {
     node(id).is_some_and(|n| shared(&n)) || is_trashed(id)
 }
 
-/// Delete: in the user's own drive the item goes to the trash; in a shared drive, or when it
-/// is already in the trash, it is removed for good (Bulwark deletesToTrash).
-pub fn delete(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let Some(n) = node(id) else { return };
+/// Move `item` (raw id, in `acc`, from folder `parent`) to the trash: into a batch folder of its
+/// own inside the trash folder (`trash`, made first when there is none). A failed move removes
+/// the batch again.
+pub fn trash_item(c: &Client, draft: bool, acc: &str, trash: Option<String>, parent: Option<&str>, item: &str) -> Result<(), String> {
+    let trash = match trash { Some(t) => t, None => create_in(c, draft, acc, None, TRASH_NAME, None)? };
+    let batch = create_in(c, draft, acc, Some(&trash), &trash_batch_name(parent, chrono::Utc::now().timestamp_millis()), None)?;
+    let r = c.call(json!([["FileNode/set", {"accountId": acc, "update": {item: {"parentId": batch}}}, "s"]]))?;
+    if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) {
+        let _ = c.call(json!([["FileNode/set", {"accountId": acc, "destroy": [batch]}, "d"]]));
+        return Err(crate::jmap::set_error(e));
+    }
+    Ok(())
+}
+
+/// How a node is deleted, decided on the UI thread from the loaded tree ([`delete_op`]) and run
+/// off it ([`delete`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeleteOp {
+    /// Removed for good: a shared drive item, or one already in the trash (with its emptied batch).
+    Destroy { acc: String, args: Value },
+    /// Moved to the trash folder (`trash`: its raw id, None when it must be made first).
+    Trash { draft: bool, acc: String, trash: Option<String>, parent: Option<String>, item: String },
+}
+
+/// Deleting `id`: in the user's own drive it goes to the trash; in a shared drive, or when it is
+/// already in the trash, it is removed for good (Bulwark deletesToTrash). UI thread; it also
+/// leaves the clipboard. None: no such node loaded.
+pub fn delete_op(id: &str) -> Option<DeleteOp> {
+    let n = node(id)?;
     ST.with(|s| { let mut s = s.borrow_mut(); if let Some(cb) = s.clipboard.as_mut() { cb.0.retain(|x| x != id); } });
-    if shared(&n) { node_set(u, c, acc_of(&n), json!({"destroy": [raw_id(&n)], "onDestroyRemoveChildren": true}), ""); return; }
-    if is_trashed(id) { purge(u, c, id); return; }
+    if shared(&n) { return Some(DeleteOp::Destroy { acc: acc_of(&n), args: json!({"destroy": [raw_id(&n)], "onDestroyRemoveChildren": true}) }); }
+    if is_trashed(id) { return purge_plan(id).map(|(acc, args)| DeleteOp::Destroy { acc, args }); }
     let (trash, draft) = ST.with(|s| { let s = s.borrow(); (trash_folder(&s).map(raw_id), s.draft18) });
-    let acc = acc_of(&n);
     let parent = n["parentId"].as_str().filter(|p| !p.is_empty()).map(String::from);
-    let w = u.as_weak();
-    let item = raw_id(&n);
-    std::thread::spawn(move || {
-        let res: Result<(), String> = (|| {
-            let trash = match trash { Some(t) => t, None => create_in(&c, draft, &acc, None, TRASH_NAME, None)? };
-            let batch = create_in(&c, draft, &acc, Some(&trash), &trash_batch_name(parent.as_deref(), chrono::Utc::now().timestamp_millis()), None)?;
-            let r = c.call(json!([["FileNode/set", {"accountId": acc, "update": {item.clone(): {"parentId": batch}}}, "s"]]))?;
-            if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) {
-                let _ = c.call(json!([["FileNode/set", {"accountId": acc, "destroy": [batch]}, "d"]]));
-                return Err(crate::jmap::set_error(e));
-            }
-            Ok(())
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            match res { Ok(()) => crate::mail::show_toast(&u, "Moved to the trash", false), Err(e) => crate::mail::show_error(&u, &e) }
-            reload(&u, c);
-        });
-    });
+    Some(DeleteOp::Trash { draft, acc: acc_of(&n), trash, parent, item: raw_id(&n) })
+}
+
+/// Run a [`delete_op`] (blocking).
+pub fn delete(c: &Client, op: &DeleteOp) -> Result<(), String> {
+    match op {
+        DeleteOp::Destroy { acc, args } => node_set(c, acc, args.clone()),
+        DeleteOp::Trash { draft, acc, trash, parent, item } => trash_item(c, *draft, acc, trash.clone(), parent.as_deref(), item),
+    }
 }
 
 /// Batches (keys) left empty once `gone` leave the trash.
@@ -636,48 +615,43 @@ fn emptied_batches(s: &State, gone: &[String]) -> Vec<String> {
     out
 }
 
-/// Delete an item of the trash for good, and its batch folder when that empties.
-pub fn purge(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let Some(n) = node(id) else { return };
+/// Deleting an item of the trash for good, and its batch folder when that empties: the account
+/// and the FileNode/set arguments.
+pub fn purge_plan(id: &str) -> Option<(String, Value)> {
+    let n = node(id)?;
     let mut destroy = vec![raw_id(&n)];
     ST.with(|s| { let s = s.borrow(); destroy.extend(emptied_batches(&s, &[id.to_string()]).iter().filter_map(|b| s.nodes.iter().find(|x| key(x) == *b).map(raw_id))); });
-    node_set(u, c, acc_of(&n), json!({"destroy": destroy, "onDestroyRemoveChildren": true}), "Deleted for good");
+    Some((acc_of(&n), json!({"destroy": destroy, "onDestroyRemoveChildren": true})))
 }
 
-/// Put a trashed item back where it came from (the root when that folder is gone or itself
-/// in the trash), under a free name.
-pub fn restore(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let plan = ST.with(|s| {
-        let s = s.borrow();
-        let (n, _, _, from) = trashed_items(&s).into_iter().find(|t| key(&t.0) == id)?;
-        let hidden = trash_subtree(&s);
-        let target = from.filter(|f| s.nodes.iter().any(|x| !shared(x) && key(x) == *f && is_dir(x) && !hidden.contains(f)));
-        let tk = target.clone().unwrap_or_default();
-        let used: HashSet<String> = s.nodes.iter().filter(|x| !shared(x) && parent_key(x) == tk && !hidden.contains(&key(x)))
-            .filter_map(|x| x["name"].as_str().map(String::from)).collect();
-        let name = n["name"].as_str().unwrap_or("").to_string();
-        let free = unique_name(&name, &used);
-        let mut patch = json!({"parentId": target});
-        if free != name { patch["name"] = json!(free); }
-        let batches: Vec<String> = emptied_batches(&s, &[id.to_string()]).iter().filter_map(|b| s.nodes.iter().find(|x| key(x) == *b).map(raw_id)).collect();
-        let mut args = json!({"update": {raw_id(&n): patch}});
-        if !batches.is_empty() { args["destroy"] = json!(batches); }
-        Some((acc_of(&n), args))
-    });
-    let Some((acc, args)) = plan else { return };
-    node_set(u, c, acc, args, "Restored");
+/// Putting a trashed item back where it came from (the root when that folder is gone or itself
+/// in the trash), under a free name: the account and the FileNode/set arguments.
+pub fn restore_plan(id: &str) -> Option<(String, Value)> {
+    ST.with(|s| restore_plan_in(&s.borrow(), id))
 }
 
-/// Delete everything in the trash for good: the folder goes with all of it (the next delete
-/// makes a new one).
-pub fn empty_trash(u: &AppWindow, c: Arc<Client>) {
-    let Some((acc, id)) = ST.with(|s| { let s = s.borrow(); trash_folder(&s).map(|t| (acc_of(t), raw_id(t))) }) else { return };
-    node_set(u, c, acc, json!({"destroy": [id], "onDestroyRemoveChildren": true}), "Trash emptied");
+fn restore_plan_in(s: &State, id: &str) -> Option<(String, Value)> {
+    let (n, _, _, from) = trashed_items(s).into_iter().find(|t| key(&t.0) == id)?;
+    let hidden = trash_subtree(s);
+    let target = from.filter(|f| s.nodes.iter().any(|x| !shared(x) && key(x) == *f && is_dir(x) && !hidden.contains(f)));
+    let tk = target.clone().unwrap_or_default();
+    let used: HashSet<String> = s.nodes.iter().filter(|x| !shared(x) && parent_key(x) == tk && !hidden.contains(&key(x)))
+        .filter_map(|x| x["name"].as_str().map(String::from)).collect();
+    let name = n["name"].as_str().unwrap_or("").to_string();
+    let free = unique_name(&name, &used);
+    let mut patch = json!({"parentId": target});
+    if free != name { patch["name"] = json!(free); }
+    let batches: Vec<String> = emptied_batches(s, &[id.to_string()]).iter().filter_map(|b| s.nodes.iter().find(|x| key(x) == *b).map(raw_id)).collect();
+    let mut args = json!({"update": {raw_id(&n): patch}});
+    if !batches.is_empty() { args["destroy"] = json!(batches); }
+    Some((acc_of(&n), args))
 }
 
-/// Upload a folder from disk with everything in it into the folder on screen, recreating its
-/// subfolders (Bulwark uploadFolder); a folder of the same name asks first (src/files_x.rs).
-pub fn upload_folder(u: &AppWindow, c: Arc<Client>) { crate::files_x::upload_folder(u, c); }
+/// Emptying the trash: the folder goes with all of it (the next delete makes a new one); the
+/// account and the FileNode/set arguments.
+pub fn empty_trash_plan() -> Option<(String, Value)> {
+    ST.with(|s| { let s = s.borrow(); trash_folder(&s).map(|t| (acc_of(t), json!({"destroy": [raw_id(t)], "onDestroyRemoveChildren": true}))) })
+}
 
 // ---------------- move, cut / copy / paste, duplicate ----------------
 
@@ -706,16 +680,16 @@ pub fn move_targets(k: &str) -> Vec<(String, String)> {
     })
 }
 
-pub fn move_to(u: &AppWindow, c: Arc<Client>, k: &str, dest: &str) {
-    let Some(n) = node(k) else { return };
+/// Moving a node into folder `dest` ("" = the root): the account and the FileNode/set arguments.
+pub fn move_plan(k: &str, dest: &str) -> Option<(String, Value)> {
+    let n = node(k)?;
     let parent = if dest.is_empty() { Value::Null } else { node(dest).map(|d| json!(raw_id(&d))).unwrap_or(Value::Null) };
-    node_set(u, c, acc_of(&n), json!({"update": { raw_id(&n): {"parentId": parent} }, "onExists": "rename"}), "Moved");
+    Some((acc_of(&n), json!({"update": { raw_id(&n): {"parentId": parent} }, "onExists": "rename"})))
 }
 
-pub fn set_clipboard(u: &AppWindow, k: &str, cut: bool) {
+/// Cut or copy a node for a later paste.
+pub fn set_clipboard(k: &str, cut: bool) {
     ST.with(|s| s.borrow_mut().clipboard = Some((vec![k.to_string()], cut)));
-    crate::mail::show_toast(u, if cut { "Cut — paste it in another folder" } else { "Copied — paste it in another folder" }, false);
-    render(u);
 }
 
 pub fn has_clipboard() -> bool { ST.with(|s| s.borrow().clipboard.as_ref().is_some_and(|c| !c.0.is_empty())) }
@@ -739,54 +713,79 @@ fn copy_tree(c: &Client, draft: bool, nodes: &[Value], src: &Value, acc: &str, p
     Ok(())
 }
 
-pub fn paste(u: &AppWindow, c: Arc<Client>) {
-    let Some((keys, cut)) = ST.with(|s| s.borrow().clipboard.clone()) else { return };
+/// A paste of the clipboard into the folder on screen, taken on the UI thread ([`paste_op`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasteOp {
+    pub keys: Vec<String>,
+    pub cut: bool,
+    pub cwd: String,
+    pub draft: bool,
+    pub nodes: Vec<Value>,
+    pub acc: String,
+    pub parent: Option<String>,
+}
+
+/// The paste the clipboard asks for (UI thread); a cut empties the clipboard. None: nothing to paste.
+pub fn paste_op() -> Option<PasteOp> {
+    let (keys, cut) = ST.with(|s| s.borrow().clipboard.clone()).filter(|c| !c.0.is_empty())?;
     let (cwd, draft, nodes) = ST.with(|s| { let s = s.borrow(); (s.cwd.clone(), s.draft18, s.nodes.clone()) });
     let (acc, parent) = target(&cwd);
     if cut { ST.with(|s| s.borrow_mut().clipboard = None); }
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let mut err = None;
-        for k in &keys {
-            let Some(src) = nodes.iter().find(|n| key(n) == *k) else { continue };
-            let name = src["name"].as_str().unwrap_or("file").to_string();
-            let r = if cut && acc_of(src) == acc {
-                if parent_key(src) == cwd { Ok(()) } else {
-                    c.call(json!([["FileNode/set", {"accountId": acc, "onExists": "rename", "update": { raw_id(src): {"parentId": parent.clone().map(Value::from).unwrap_or(Value::Null)} }}, "m"]]))
-                        .and_then(|r| r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()).map(|e| Err(crate::jmap::set_error(e))).unwrap_or(Ok(())))
-                }
-            } else {
-                copy_tree(&c, draft, &nodes, src, &acc, parent.as_deref(), &name).and_then(|_| {
-                    if !cut { return Ok(()); }
-                    c.call(json!([["FileNode/set", {"accountId": acc_of(src), "destroy": [raw_id(src)], "onDestroyRemoveChildren": true}, "d"]])).map(|_| ())
-                })
-            };
-            if let Err(e) = r { err = Some(e); break; }
-        }
-        let _ = w.upgrade_in_event_loop(move |u| {
-            crate::mail::show_toast(&u, &err.map(|e| format!("Paste failed: {e}")).unwrap_or_else(|| if cut { "Moved".into() } else { "Pasted".into() }), false);
-            reload(&u, c);
-        });
-    });
+    Some(PasteOp { keys, cut, cwd, draft, nodes, acc, parent })
 }
 
-/// "name (copy).ext" next to the original (Bulwark duplicateResource).
-pub fn duplicate(u: &AppWindow, c: Arc<Client>, k: &str) {
-    let Some(src) = node(k) else { return };
-    let name = src["name"].as_str().unwrap_or("file");
-    let copy = match name.rfind('.') { Some(i) if i > 0 && !is_dir(&src) => format!("{} (copy){}", &name[..i], &name[i..]), _ => format!("{name} (copy)") };
+/// Run a [`paste_op`] (blocking): a cut within one account moves, anything else copies (and a
+/// cut then removes the original). Returns whether it was a cut.
+pub fn paste(c: &Client, op: &PasteOp) -> Result<bool, String> {
+    let PasteOp { keys, cut, cwd, draft, nodes, acc, parent } = op;
+    let (cut, draft) = (*cut, *draft);
+    for k in keys {
+        let Some(src) = nodes.iter().find(|n| key(n) == *k) else { continue };
+        let name = src["name"].as_str().unwrap_or("file").to_string();
+        if cut && acc_of(src) == *acc {
+            if parent_key(src) == *cwd { continue; }
+            c.call(json!([["FileNode/set", {"accountId": acc, "onExists": "rename", "update": { raw_id(src): {"parentId": parent.clone().map(Value::from).unwrap_or(Value::Null)} }}, "m"]]))
+                .and_then(|r| r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()).map(|e| Err(crate::jmap::set_error(e))).unwrap_or(Ok(())))?;
+        } else {
+            copy_tree(c, draft, nodes, src, acc, parent.as_deref(), &name)?;
+            if cut {
+                c.call(json!([["FileNode/set", {"accountId": acc_of(src), "destroy": [raw_id(src)], "onDestroyRemoveChildren": true}, "d"]]))?;
+            }
+        }
+    }
+    Ok(cut)
+}
+
+/// "name (copy).ext" (a folder: "name (copy)"), Bulwark duplicateResource.
+pub fn copy_name(name: &str, dir: bool) -> String {
+    match name.rfind('.') { Some(i) if i > 0 && !dir => format!("{} (copy){}", &name[..i], &name[i..]), _ => format!("{name} (copy)") }
+}
+
+/// A duplicate of a node next to the original, taken on the UI thread ([`duplicate_op`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DuplicateOp {
+    pub src: Value,
+    pub name: String,
+    pub draft: bool,
+    pub nodes: Vec<Value>,
+    pub acc: String,
+    pub parent: Option<String>,
+}
+
+/// Duplicating node `k` (UI thread). None: no such node loaded.
+pub fn duplicate_op(k: &str) -> Option<DuplicateOp> {
+    let src = node(k)?;
+    let name = copy_name(src["name"].as_str().unwrap_or("file"), is_dir(&src));
     let (draft, nodes) = ST.with(|s| { let s = s.borrow(); (s.draft18, s.nodes.clone()) });
     let parent = parent_key(&src);
     let (acc, pid) = target(&parent);
-    let (acc, pid) = if parent.is_empty() { (acc_of(&src), None) } else { (acc, pid) };
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let r = copy_tree(&c, draft, &nodes, &src, &acc, pid.as_deref(), &copy);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            crate::mail::show_toast(&u, &r.err().map(|e| format!("Not duplicated: {e}")).unwrap_or_else(|| "Duplicated".into()), false);
-            reload(&u, c);
-        });
-    });
+    let (acc, parent) = if parent.is_empty() { (acc_of(&src), None) } else { (acc, pid) };
+    Some(DuplicateOp { src, name, draft, nodes, acc, parent })
+}
+
+/// Run a [`duplicate_op`] (blocking).
+pub fn duplicate(c: &Client, op: &DuplicateOp) -> Result<(), String> {
+    copy_tree(c, op.draft, &op.nodes, &op.src, &op.acc, op.parent.as_deref(), &op.name)
 }
 
 // ---------------- sharing (RFC 9670 shareWith) ----------------
@@ -828,27 +827,27 @@ fn find_principal(c: &Client, who: &str) -> Result<(String, String), String> {
     Err(format!("No user {who} on this server"))
 }
 
-/// Share with a user (`shareWith/<principal>`), or stop sharing when `write` is None.
-pub fn share(u: &AppWindow, c: Arc<Client>, k: &str, who: &str, write: Option<bool>) {
-    let Some(n) = node(k) else { return };
+/// The node a share applies to: (account, raw id, the account uses the legacy rights shape).
+/// UI thread; None: no such node loaded.
+pub fn share_target(k: &str) -> Option<(String, String, bool)> {
+    let n = node(k)?;
     let legacy = ST.with(|s| s.borrow().legacy.contains(&acc_of(&n)));
-    let (acc, id, who, is_principal) = (acc_of(&n), raw_id(&n), who.trim().to_string(), write.is_none());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res: Result<String, String> = (|| {
-            let (pid, name) = if is_principal { (who.clone(), String::new()) } else { find_principal(&c, &who)? };
-            let mut patch = serde_json::Map::new();
-            patch.insert(format!("shareWith/{}", pid.replace('~', "~0").replace('/', "~1")), write.map(|w| rights(legacy, w)).unwrap_or(Value::Null));
-            let r = c.call(json!([["FileNode/set", {"accountId": acc, "update": { id.clone(): Value::Object(patch) }}, "s"]]))?;
-            if let Some(e) = r[0][1]["notUpdated"][&id].as_object() { return Err(crate::jmap::set_error(&Value::Object(e.clone()))); }
-            if !r[0][1]["updated"].as_object().is_some_and(|m| m.contains_key(&id)) { return Err("The server did not confirm the share".into()); }
-            Ok(if is_principal { "Stopped sharing".into() } else { format!("Shared with {name}") })
-        })();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            crate::mail::show_toast(&u, &res.unwrap_or_else(|e| format!("Not shared: {e}")), false);
-            reload(&u, c);
-        });
-    });
+    Some((acc_of(&n), raw_id(&n), legacy))
+}
+
+/// Share the node `target` ([`share_target`]) with a user (`shareWith/<principal>`), or stop
+/// sharing when `write` is None (then `who` is the principal id). Blocking; returns the
+/// confirmation to show.
+pub fn share(c: &Client, target: &(String, String, bool), who: &str, write: Option<bool>) -> Result<String, String> {
+    let (acc, id, legacy) = (target.0.clone(), target.1.clone(), target.2);
+    let (who, is_principal) = (who.trim().to_string(), write.is_none());
+    let (pid, name) = if is_principal { (who.clone(), String::new()) } else { find_principal(c, &who)? };
+    let mut patch = serde_json::Map::new();
+    patch.insert(format!("shareWith/{}", pid.replace('~', "~0").replace('/', "~1")), write.map(|w| rights(legacy, w)).unwrap_or(Value::Null));
+    let r = c.call(json!([["FileNode/set", {"accountId": acc, "update": { id.clone(): Value::Object(patch) }}, "s"]]))?;
+    if let Some(e) = r[0][1]["notUpdated"][&id].as_object() { return Err(crate::jmap::set_error(&Value::Object(e.clone()))); }
+    if !r[0][1]["updated"].as_object().is_some_and(|m| m.contains_key(&id)) { return Err("The server did not confirm the share".into()); }
+    Ok(if is_principal { "Stopped sharing".into() } else { format!("Shared with {name}") })
 }
 
 /// Display names of principals (for the share list), fetched once per menu.
@@ -985,5 +984,50 @@ mod tests {
         }
         assert_eq!(children_in(&nodes, &ix, "", &hidden).len(), 2, "the shared drive is not a child of the root");
         assert_eq!(children_in(&nodes, &ix, "docs", &hidden).iter().map(|n| key(n)).collect::<Vec<_>>(), ["a", "sub"]);
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+
+    fn load() {
+        let nodes = vec![
+            prepare(json!({"id": "f1", "name": "a.txt", "parentId": "d1", "blobId": "b1"}), "P", false),
+            prepare(json!({"id": "d1", "name": "Docs", "type": "d"}), "P", false),
+            prepare(json!({"id": "s1", "name": "theirs.txt", "blobId": "b2"}), "S", true),
+        ];
+        store(Listing { nodes, draft18: false, primary: "P".into(), legacy: HashSet::new(), states: vec![], complete: true });
+        set_cwd("");
+    }
+
+    #[test]
+    fn ops_carry_the_loaded_state_to_a_worker_thread() {
+        load();
+        // a shared item goes for good, an own one to the (not yet made) trash
+        let shared = delete_op("S|s1").unwrap();
+        assert_eq!(shared, DeleteOp::Destroy { acc: "S".into(), args: json!({"destroy": ["s1"], "onDestroyRemoveChildren": true}) });
+        let own = delete_op("f1").unwrap();
+        assert_eq!(own, DeleteOp::Trash { draft: false, acc: "P".into(), trash: None, parent: Some("d1".into()), item: "f1".into() });
+        assert!(delete_op("missing").is_none(), "nothing loaded: no op, not a silent Ok");
+        // the op is all a worker needs: the thread-local view state is empty there
+        let seen = std::thread::spawn(move || (node("f1").is_none(), own)).join().unwrap();
+        assert!(seen.0, "a worker thread does not see the view's nodes");
+        let dup = duplicate_op("f1").unwrap();
+        assert_eq!((dup.name.as_str(), dup.acc.as_str(), dup.nodes.len()), ("a (copy).txt", "P", 3));
+        assert!(paste_op().is_none(), "empty clipboard");
+        set_clipboard("f1", true);
+        let op = paste_op().unwrap();
+        assert!(op.cut && op.keys == ["f1"] && op.nodes.len() == 3);
+        assert!(!has_clipboard(), "a cut takes the clipboard");
+        assert_eq!(share_target("S|s1"), Some(("S".into(), "s1".into(), false)));
+    }
+
+    #[test]
+    fn nothing_is_added_to_the_trash() {
+        load();
+        assert!(new_folder_plan(TRASH_LOC, "x").is_err());
+        assert!(crate::files_x::upload_target(&crate::files_x::Job::Files(vec![]), TRASH_LOC, &Default::default()).is_err());
+        assert_eq!(new_folder_plan("", " New ").unwrap(), (false, "P".into(), None, "New".into()));
     }
 }

@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 
 pub const FOLDER_ID: &str = "__unified";
 
+/// Called (on a worker thread) when something a watcher or refresh learned should be shown. The
+/// workers here read shared statics only; the callback must hop to the UI thread before it reads
+/// view state (thread-local there, empty on the worker), as the old UI build did with
+/// invoke_from_event_loop.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
 /// Connected clients keyed by remembered account user (the `user` of oauth::accounts()).
 static POOL: Mutex<Option<HashMap<String, Arc<Client>>>> = Mutex::new(None);
 /// Remembered user of the active session.
@@ -172,23 +178,24 @@ pub fn cached(user: &str) -> Option<Arc<Client>> {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
 }
 
-/// Connect every remembered account in background threads; with a window, also watch
-/// each one's push stream so the unified list and its count follow every account.
-pub fn warm_up(w: Option<crate::ui_types::Weak<crate::AppWindow>>) {
+/// Connect every remembered account in background threads; with `on_change`, also watch
+/// each one's push stream so the unified list and its count follow every account. A login
+/// whose sign-in was rejected keeps its notice ("needs to sign in again") for the caller.
+pub fn warm_up(on_change: Option<Notify>) {
     for v in crate::oauth::accounts() {
         let Some(user) = v["user"].as_str().map(String::from) else { continue };
-        let w = w.clone();
+        let on_change = on_change.clone();
         std::thread::spawn(move || {
             if client(&user).is_some() {
-                if let Some(w) = w { watch(&user, w); }
-            } else if let Some(w) = w {
-                if with_rejections(|r| r.take_notice(&user)) {
-                    let msg = format!("{user} needs to sign in again.");
-                    let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_toast(&u, &msg, false));
-                }
+                if let Some(n) = on_change { watch(&user, n); }
             }
         });
     }
+}
+
+/// "USER needs to sign in again." once per rejected login (None when already said).
+pub fn rejection_notice(user: &str) -> Option<String> {
+    with_rejections(|r| r.take_notice(user)).then(|| format!("{user} needs to sign in again."))
 }
 
 /// Inbox unread of every other remembered login (own accounts, not shared ones), from the last
@@ -209,8 +216,8 @@ pub fn other_logins_unread() -> i64 {
 }
 
 /// Re-read the other logins' inbox counts in the background (at most once a minute unless
-/// `force`), then redraw the badge. Read-only: one Mailbox/get per login.
-pub fn refresh_other_logins(w: crate::ui_types::Weak<crate::AppWindow>, force: bool) {
+/// `force`), then call `done` (the badge is drawn again). Read-only: one Mailbox/get per login.
+pub fn refresh_other_logins(done: Notify, force: bool) {
     if !several_accounts() || !crate::settings::bool_pref("unreadBadgeAllAccounts", true) { return; }
     {
         let mut at = OTHER_AT.lock().unwrap();
@@ -232,7 +239,7 @@ pub fn refresh_other_logins(w: crate::ui_types::Weak<crate::AppWindow>, force: b
         // signed out meanwhile: the counts belong to nobody
         if WATCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen { return; }
         *OTHER_UNREAD.lock().unwrap() = Some(m);
-        let _ = w.upgrade_in_event_loop(|u| crate::mail::rebuild_folders(&u));
+        done();
     });
 }
 
@@ -472,8 +479,8 @@ pub fn unread_total(active_inbox_unread: i64) -> i64 {
 }
 
 /// Watch a pooled login's push stream (not the active one: main's start_push has it) and
-/// refresh the unified list and its count on changes.
-pub fn watch(user: &str, w: crate::ui_types::Weak<crate::AppWindow>) {
+/// refresh the unified counts, then call `on_change`, on changes.
+pub fn watch(user: &str, on_change: Notify) {
     if user == active_user() { return; }
     let token = WATCH_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     {
@@ -492,7 +499,7 @@ pub fn watch(user: &str, w: crate::ui_types::Weak<crate::AppWindow>) {
             && enabled() && cross_account();
         let Some(c) = cached(&user) else { break };
         if !live() { break; }
-        let w2 = w.clone();
+        let n2 = on_change.clone();
         // every event is seen (a ping every 30 s), so a stopped watcher closes its connection
         // within half a minute
         let res = c.watch(&["Email", "Mailbox"], &mut |ev| {
@@ -500,10 +507,10 @@ pub fn watch(user: &str, w: crate::ui_types::Weak<crate::AppWindow>) {
             if let crate::jmap::PushEvent::State(v) = &ev {
                 // its folders changed: the copy and move pickers load them again
                 if crate::jmap::changed_types(v, &c.account).contains_key("Mailbox") { crate::ctxmenu::folders_changed(&user); }
-                let w3 = w2.clone();
+                let n3 = n2.clone();
                 std::thread::spawn(move || {
                     refresh_counts();
-                    let _ = w3.upgrade_in_event_loop(|u| crate::mail::on_unified_push(&u));
+                    n3();
                 });
             }
             true

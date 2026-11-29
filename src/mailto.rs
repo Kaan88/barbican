@@ -1,15 +1,9 @@
 //! mailto: links (GAPS P0-8), after Bulwark lib/protocol-handlers/mailto.ts:
 //! - RFC 6068 parsing with lenient percent-decoding ('+' stays '+'), quote-aware recipient
 //!   splitting, control characters stripped, recipient/subject/body limits;
-//! - links clicked in a message open Barbican's composer instead of the OS handler;
-//! - links handed over by the OS (Barbican as the default mail app) arrive through
-//!   `instance.rs` and open the composer the same way;
 //! - registration as the default mail app: Windows (HKCU, user-triggered from Settings;
 //!   Windows then asks the user to confirm in Default apps) and Linux (.desktop with
 //!   MimeType=x-scheme-handler/mailto). Never run by tests: they check the plan only.
-use crate::AppWindow;
-use slint::ComponentHandle;
-use std::cell::RefCell;
 
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct Mailto {
@@ -61,7 +55,7 @@ fn split(v: &str) -> Vec<String> { crate::recipients::split_recipients(&strip_co
 /// Parse a mailto: URL; None when it is not one.
 pub fn parse(raw: &str) -> Option<Mailto> {
     let raw = raw.trim();
-    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("mailto:") { return None; }
+    if !raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) { return None; }
     // RFC 3986: a fragment is not part of the address or the fields
     let rest = raw[7..].split('#').next().unwrap_or("");
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -84,32 +78,8 @@ pub fn parse(raw: &str) -> Option<Mailto> {
     })
 }
 
-// ---------------------------------------------------------------- opening the composer
-
-type Handler = Box<dyn Fn(&AppWindow, &Mailto) -> bool>;
-
-thread_local! {
-    static WINDOW: RefCell<Option<crate::ui_types::Weak<AppWindow>>> = const { RefCell::new(None) };
-    /// opens the composer for a link; false while nobody is signed in
-    static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
-    static PENDING: RefCell<Vec<Mailto>> = const { RefCell::new(vec![]) };
-}
-
-/// Install the composer opener (main.rs, which owns the session state).
-pub fn install(ui: &AppWindow, open: Handler) {
-    WINDOW.with(|w| *w.borrow_mut() = Some(ui.as_weak()));
-    HANDLER.with(|h| *h.borrow_mut() = Some(open));
-}
-
-/// A mailto: URL to open, from any thread (a click in the email view, another instance).
-pub fn request(url: String) {
-    let _ = slint::invoke_from_event_loop(move || dispatch(&url));
-}
-
 /// Links kept while nobody is signed in (the oldest are dropped past this).
 const MAX_PENDING: usize = 5;
-
-thread_local! { static RETRYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 /// Keep a link that cannot open yet; the oldest go when too many wait (pure, for tests).
 pub fn keep_pending(list: &mut Vec<Mailto>, m: Mailto) {
@@ -122,51 +92,6 @@ pub fn sign_in_message(m: &Mailto) -> String {
     match m.to.first() {
         Some(who) => format!("Sign in to write to {who}."),
         None => "Sign in to write this message.".into(),
-    }
-}
-
-fn dispatch(url: &str) {
-    let Some(m) = parse(url) else { return };
-    let Some(u) = WINDOW.with(|w| w.borrow().as_ref().and_then(|w| w.upgrade())) else { return };
-    if !try_open(&u, &m) {
-        // nobody signed in (or the session is still being restored): keep the link and open
-        // it as soon as someone is, however long that takes
-        crate::mail::show_toast(&u, &sign_in_message(&m), false);
-        PENDING.with(|p| keep_pending(&mut p.borrow_mut(), m));
-        if !RETRYING.with(|r| r.replace(true)) { retry(); }
-    }
-}
-
-fn try_open(u: &AppWindow, m: &Mailto) -> bool {
-    HANDLER.with(|h| h.borrow().as_ref().is_some_and(|f| f(u, m)))
-}
-
-fn retry() {
-    crate::ui_types::Timer::single_shot(std::time::Duration::from_secs(1), move || {
-        let u = WINDOW.with(|w| w.borrow().as_ref().and_then(|w| w.upgrade()));
-        let m = PENDING.with(|p| p.borrow().first().cloned());
-        let (Some(u), Some(m)) = (u, m) else { RETRYING.with(|r| r.set(false)); return };
-        // one link per second: each opens its own composer (the one before is saved)
-        if try_open(&u, &m) { PENDING.with(|p| { p.borrow_mut().remove(0); }); }
-        retry();
-    });
-}
-
-/// Fill a freshly opened composer from a link (after compose::open New).
-pub fn fill(u: &AppWindow, m: &Mailto) {
-    if !m.to.is_empty() { u.set_c_to(m.to.join(", ").into()); }
-    if !m.cc.is_empty() { u.set_c_cc(m.cc.join(", ").into()); u.set_c_show_cc(true); u.set_c_show_ccbcc(true); }
-    if !m.bcc.is_empty() { u.set_c_bcc(m.bcc.join(", ").into()); u.set_c_show_bcc(true); u.set_c_show_ccbcc(true); }
-    if !m.subject.is_empty() { u.set_c_subject(m.subject.as_str().into()); }
-    if !m.body.is_empty() {
-        crate::rte::set_doc(u, crate::rte::model::Doc { blocks: crate::rte::html::import_text(&m.body) });
-    }
-    // handed-in text is not the user's edit: no draft until they change something
-    crate::autosave::rebase(u);
-    // bring the window forward for a link that came from another program
-    if !crate::automation::enabled() {
-        u.window().show().ok();
-        crate::ui_types::with_winit_window(u.window(), |w| { w.set_minimized(false); w.focus_window(); });
     }
 }
 

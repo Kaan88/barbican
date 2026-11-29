@@ -142,3 +142,170 @@ Paused 2026-11-26 by the owner, who also stopped DeepSeek delegation. M6 and U1 
   lifetime error, fixed before this run):
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
+
+## Slint removal
+
+Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable
+review (below). No Slint is left in `src/`, `build.rs`, `Cargo.toml`, `Cargo.lock` or `ui/`; the
+app has no GUI until U4 (accepted by the owner).
+
+- **Removed:** the `slint` and `slint-build` dependencies, the UI compile in `build.rs` (the Windows
+  icon and VERSIONINFO resource stay), all 17 `ui/*.slint` files, `slint::include_modules!` and
+  every `slint::` use. The earlier, partial pass had also dropped `wry`, `tray-icon` and `gtk`
+  (WebView host and tray existed only for the window); `windows` now names `Win32_Security`
+  itself (Slint's tree used to enable it) and `Win32_System_Console`. `ui/barbican.svg` and
+  `ui/settings-schema.json` stay; the line-icon paths and the folder-glyph map from the old
+  `theme.slint` were saved to `ui/icons.json` for the new UI.
+- **Startup (`main`)**: still `windows_subsystem = "windows"` (non-test builds), so no console
+  opens, mailto: and update starts included. Order: take the instance mutex
+  (`platform::first_instance`); the default profile installs an approved update when it is the
+  only Barbican; a mailto: argument is handed to a running Barbican; opt-in automation
+  (`BARBICAN_AUTOMATION=1`) serves (listener on its own thread, commands on the main thread,
+  "timeout" after 10 s as before); otherwise "Barbican's new UI is not built yet." goes to the
+  parent's console when there is one (`platform::attach_parent_console`) and it exits 0.
+- **`src/ui_types.rs`** is plain Rust: `SettingRow`, `SettingTab`, `Raster` (Arc'd RGBA), a
+  plain `Color` with Slint-compatible constructors, and `input::{Key, Modifier}` for replayed keys
+  (`mailview::parse_key`). Generated row structs became plain structs in their modules
+  (`mail::{Mail, Folder, Tag}`, `msgload::{ThreadMsg, Att, Header}`, `reader::{RxAction,
+  RxBannerData}`, `attachments::AttCard`, `glance::{PRow, SenderPanel}`, `contacts::{NavRow,
+  ContactRow, ContactDetail}`, `contacts_x::{CtLine, CtDupe}`, `files::{NavRow, FileRow}`,
+  `files_view::Details`, `palette::PaletteRow`, `search_ui::{SuggestRow, SearchChip}`,
+  `chips::{RChip, RSugg}`, `rte::RteState`, `ctxmenu::{CtxItem, DndAcct}`, `admin::AdminRow`,
+  `dashboard::Dash*`, `cal_extra::{AgendaRow, TaskItem}`, `app::ChatLine`, `ThreadLine` in main).
+- **New `src/app.rs`**: the session work that sat in main's window callbacks, without a window:
+  form and SSO sign-in, `begin_session` (the non-UI half of the old `finish_login`; forgets the
+  previous login's birthdays), start-up restore with backoff (`startup`, `restore_connect`,
+  `retry_value`), add/switch account, `sign_out` (stops reminders, forgets notices on the last
+  account, wipe, keyring, revoke; returns the status line), `session_ended` (the security page's
+  sign-out hook, OLD main.rs:1106-1121), `watch_push` (push stream with backoff, callbacks for
+  changes and a rejected sign-in), `check_new_mail`, the assistant chat (`expand_prompt`,
+  `prompt_chips`, `display_chat`, `chat_ctx` with the own-account, non-shared rule, `chat_turn`
+  with an `agent::Host`, history trim and per-account file) and `settings_page`.
+- **Pattern in the modules:** every function that took the window, a `Weak`, a model, a Timer or
+  the event loop was deleted; its logic was kept as blocking `fetch_*`/`*_plan`/`*_rows`
+  functions that return data, or as state functions without the window. A blocking function
+  never reads the view state (thread-local, empty on a worker): the UI thread builds what it
+  needs and passes it in (`files::{DeleteOp, PasteOp, DuplicateOp, share_target,
+  new_folder_plan}`, `contacts::{default_book_in, member_patch, keywords_with,
+  rename/delete_keyword_update}`, `contacts_x::{merge_plan, load_directory + set_directory}`,
+  `contacts::Fetched::has_principals`). Cross-thread notifications are callbacks run on the worker
+  (`unified::Notify`, `trustbook::Finished`: the UI hops to its thread before reading view state;
+  their workers read shared statics only) or a queue the UI polls (`avatars::take_arrived`).
+  `#![allow(dead_code)]` sits on the crate until U2-U4 call it.
+- **Window-free runners:** `reminders::Runner` (fetch job, `fetched`, `tick` that acknowledges and
+  stores lastCheck, snooze, dismiss, `reminders::stop`); `notices` session (`begin_pull`/`pull`/
+  `pulled`, `queue_events`/`queue_shares`, `next`, `shown` with its ack job, `forget_session`
+  from `livesync::forget_all`).
+- **Cut (glue, nothing to keep):** `main`'s `bind_actions` (all window callbacks), the window
+  start-up (theme/prefs globals, crash-guard timing, window placement), `listsync.rs` (Slint model
+  diffing), `pim.rs` (automation probes of the window), `capture.rs`, the window-driving
+  automation commands (click, key, shot, burst, probe, resize, ui, cal-dump, ...), the tray and
+  taskbar badge/attention, the WebView host (`mailview` keeps documents, sanitising, CSP,
+  navigation policy and `parse_key`), keyboard routing in `shortcuts` (tables and `resolve`
+  stay), drag and drop wiring, the palette/search/ctx-menu/dialog state machines, the composer's
+  key/pointer/paint glue, the calendar view state and its render (range, lanes, glance and agenda
+  builders stay), and `schedule_refresh` (which push type reloads what: Mailbox/Email/Thread ->
+  folders and list, Email/EmailDelivery -> new-mail check, ContactCard/AddressBook,
+  CalendarEvent/Calendar, FileNode, Identity, notices).
+- **Behaviour changes to know:** `msgload::header_of` no longer computes the spam verdict;
+  `mail::confirm_action` uses an Instant window instead of a Timer; `automation::{pick_files,
+  save_file}` still fall back to the native rfd dialogs outside automation. (`avatars` decodes a
+  BIMI SVG itself again, `svg_raster` via resvg; an undecodable one falls back to the favicon.)
+- **Fable review, fixed** (each with a test unless noted): 1 blocking functions take their state
+  (above); 2 sign-out forgets notices before the wipe, `livesync::forget_all` forgets the notices
+  session; 3 `begin_session` forgets birthdays (no test: needs a client); 4 no upload or new
+  folder in the Files Trash (`files_x::no_trash`); 5 `compose::set_draft_id(id, gen)` ignores a
+  replaced composer's save; 6 `check_send` commits typed recipients (`Fields::typed`) and holds
+  for undo (`hold_seconds`); 7 `app::session_ended`; 10 `reminders::Runner`, notices session;
+  11 `app::chat_ctx`; 13 `windows_subsystem` back, no-GUI line to an attached parent console
+  (no test: needs a console); 14 automation takes the instance mutex first, listener thread,
+  10 s timeout (no test: binds a port); 15 BIMI SVG decode/fallback; 16 documented on
+  `Notify`/`Finished` (above); 17 from index -1 -> no identity and no signature, `subaddr::use_tag`
+  trims and sets the tag, `clear_tag`; 18 duplicate `server_settings::page` deleted (no test);
+  19 `calendar::glance_today/glance_tasks` return None without calendars or outside the range,
+  `calendar::rsvp_local` patches the loaded copy; 9 (part) `reader::{Step, Banner,
+  set_banner_step}` public, with the stale-message guard; 24 `mailview::parse_key` and its two
+  tests; 25 the `check_paths` sync step (a server delta through `jmap::apply_list_delta`
+  equals a full reload) and a markdown read-back test for `gsearch::snippet_markdown`.
+- **Tests:** before 1,274 `#[test]` declarations (last full run in M6: 1268 passed, 2 ignored, plus
+  versioninfo); now 1,273. Removed 20, all Slint glue: `listsync` 13, `ui_types` 3 (wrapper
+  identity, Slint key codes, wrapper use), `mailview` 2 (frame/preview handoff), `tplflow` 1
+  (fill dialog state), `mail` 1 (`sync_diff_matches_full_rebuild`; its check now runs as the
+  `check_paths` sync step). Added 19: `app` 5, `contacts` 3, `files` 2, `compose` 2, and one each
+  in `ui_types`, `avatars`, `calendar`, `gsearch`, `notices`, `reader`, `reminders`. Adapted to
+  `Vec` rows: mail, avatars, cal_extra `toggle_task_day`.
+- **Checked:** `CARGO_TARGET_DIR=..\target-noslint cargo test`:
+  `test result: ok. 1270 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out` and
+  `test result: ok. 1 passed; 0 failed; ...` (versioninfo); `cargo build --release` finished;
+  `grep -ri slint src build.rs Cargo.toml Cargo.lock ui` finds nothing.
+- **Not checked:** the exe was not started (its update/instance paths touch the real default
+  profile); Linux build; many extracted functions have no caller yet and may need reshaping when
+  U2/U3 use them.
+- **What U2/U3 must rebuild** (OLD = main checkout at 52313ca): a window and event loop; the view
+  state (open message, list, selection, calendar range, composer form via `compose::Fields`,
+  palette/search/menu state); wiring every action to the extracted functions and `app.rs`; a
+  UI-thread timer for debounces (server-setting writes, autosave `TICK`, push coalescing 700 ms,
+  "press again" confirms, the `reminders::Runner` and notices ticks); the push dispatch above;
+  the web view for mail/file pages (`mailview`, `current_page`) with its navigation hooks; tray,
+  badge and taskbar attention; keyboard routing (replay with `parse_key`), drag and drop and the
+  pane sizes (`dnd::load_panes`); theme/accessibility globals (`theme_is_dark`, `a11y`,
+  `motion`); the automation commands that need a window; window placement (`winstate`). And
+  these decisions, which lived in the window code (logic pieces that remain are named):
+  - send / undo / draft lifecycle (OLD compose.rs:1029-1307): `check_send` -> hold
+    `hold_seconds` with Undo -> submit; autosave via `autosave::begin_save` + `set_draft_id(id,
+    gen)`; discard and close. Four rules inside it:
+    - a server without delayed send: the app holds the message itself under a `local-<ms>` id
+      and sends when the hold runs out unless Undo took it back (OLD compose.rs:1065-1091);
+    - Undo puts the message back and sets `draft_id` to the id the cancelled submission restored
+      (None for a `local-` hold), so the next save replaces that draft (OLD 1133-1166);
+    - the save or discard of a composer that was replaced meanwhile is orphaned: its draft is
+      not the new composer's and is destroyed or left, never adopted (OLD 1246-1272);
+    - a discard asked for while a save runs waits behind it and then destroys the draft that
+      save made (OLD 1275-1307).
+  - reader safety: link policy and the navigation lock (OLD mailview.rs:1150-1169, 223, 1037;
+    `mailview::nav_decision`); links off carried over to a reported message (OLD msgload.rs:362,
+    reader.rs:838-845, 999, 891; `reader::phishing_reported`); the OPEN_SEQ guard that drops a
+    late open (OLD msgload.rs:20, 168, 229; `reader::detach`, `is_showing`); the mark-as-read
+    delay (OLD msgload.rs:300-324; `msgload::mark_delay`, `was_unseen`, `mark_seen`); the banner
+    actions (OLD reader.rs:625-762; `reader::set_banner_step`).
+  - dispatch tables: context menu (OLD ctxmenu.rs:150-1602), drop plans (OLD dnd.rs:53-244),
+    settings side effects (OLD main.rs:1497-1677), the write-queue runner (OLD main.rs:1465-1494),
+    search filters (OLD main.rs:2137-2175, 1285-1292), attachment open/save (OLD
+    main.rs:2305-2353), toast actions through `notify::set_handler` (OLD desktop.rs:113, 304-342),
+    calendar form validation (OLD cal_editor.rs:889-1034), task writes (OLD calendar.rs:1211-1325),
+    sign-in follow-ups (OLD main.rs:2671-2727), start and exit steps (OLD main.rs:1006-1017,
+    1348, 2378-2411).
+  - files: thumbnail guards (enabled, image under 15 MB, one fetch per blob, failed blobs not
+    asked again, another login's result not shown; OLD files_view.rs:725-791) and zip guards
+    (one zip at a time, plan problems refused, cancel, the card always closes; OLD
+    files_x.rs:547-614).
+  - composer editor: plain-text mode allows only select-all/undo/redo/copy/cut/paste keys and
+    commands, pastes text only and takes no dropped images; rich paste prefers image files, then
+    HTML fragments, then a bitmap, then text, and text only inside a code block (OLD
+    rte/mod.rs:470-509, 612, 730-732, 824).
+  - recipient fields: Enter takes the highlighted suggestion or commits the text; Tab does the
+    same and lets focus move on; "," or ";" after a valid address and Space after a bare valid
+    address commit; a leading Space after a chip is eaten; Backspace in an empty input arms the
+    last chip, a second removes it; Up/Down move in the open suggestions, Escape closes them;
+    Ctrl keys pass through (OLD chips.rs:260-309).
+  - window state: the normal bounds are captured only while not minimised or maximised, sane
+    positions only, and saved with the maximised flag on close, hide and quit (OLD
+    winstate.rs:202-245).
+  - updates and quit: the first check 20 s after start then every `CHECK_EVERY`, Restart /
+    Later (install next start) / Download, the banner modes (OLD desktop.rs:124-150, 459-485);
+    quitting with an open composer saves the draft first, waits for any save, and after a failed
+    or 15 s save asks to quit again within 60 s (OLD desktop.rs:156-186).
+  - mailto: links that arrive before sign-in are kept (at most 5, oldest dropped) and opened one
+    by one when a session is ready (OLD mailto.rs:95-153).
+  - check for U2: `avatars::svg_raster` (avatars.rs:301) decodes with default usvg options when
+    the UI polls; make sure it does not resolve `<image href>` to local files and that a large
+    logo does not stall the UI thread (decode on a worker or bound the input).
+  - check for U2: `platform::attach_parent_console` (platform/mod.rs:122) attaches the console
+    but may not leave stdout valid for `println!`; reopen CONOUT$ or log instead if the line is
+    lost.
+- **History docs left as they are** (they still mention Slint): `CSHARP-LESSONS.md`,
+  `docs/JANK-AUDIT.md`, `docs/UI-TOOLKIT-EVAL.md`, `INTERACTIONS.md`, `GAPS.md`,
+  `PARITY-ROUND2.md`, `PORT-PLAN-DROPPED.md`, `docs/FEATURE-CUT.md`, `docs/AI-ASSISTANT-SPEC.md`,
+  `docs/from-csharp/**` (incl. an archived `legacy-slint/theme.slint`), mockups, the U1 section
+  above; `design/MOTION.md` got a note that its implementation sections describe removed code.
+  `ROADMAP.md` and `spec/parity.csv` (not mine to edit) still mention it.

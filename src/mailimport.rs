@@ -438,72 +438,46 @@ pub fn target_for(keep: bool, file_name: &str, parent: &str, boxes: &mut Vec<Val
     Ok(id)
 }
 
-/// "Import messages…" on a folder: pick .eml / .mbox files, then import them in the background
-/// one message at a time (never a whole mbox in memory) with a running count, and bring the
-/// folder list and the message list up to date. With `keep_folders` each .mbox goes into its own
-/// subfolder of the folder, named from the file (made when missing).
-pub fn start(u: &crate::AppWindow, c: std::sync::Arc<Client>, mailbox: &str, keep_folders: bool) {
-    use slint::ComponentHandle;
-    let (w, mailbox) = (u.as_weak(), mailbox.to_string());
-    // refuse up front when the folder does not take new messages (a read-only shared folder)
-    match may_add(&c, &mailbox) {
-        Ok(true) => {}
-        Ok(false) => { crate::mail::show_toast(u, "You can't add messages to this folder.", false); return; }
-        Err(e) => { crate::mail::show_error(u, &e); return; }
-    }
-    let Some(files) = crate::automation::pick_files() else { return };
-    if files.is_empty() { return; }
-    crate::mail::show_toast(u, "Reading the files…", false);
-    std::thread::spawn(move || {
-        let total_bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>().max(1);
-        let (mut unreadable, mut too_big, mut done_bytes) = (0usize, 0usize, 0u64);
-        let found = std::cell::Cell::new(0usize);
-        let mut acc = Outcome::default();
-        // the folders under the chosen one, read once (only when a file can need its own)
-        // (a failed listing ends the import: an empty list would make a second copy of every folder)
-        let mut boxes: Vec<Value> = if keep_folders {
-            match c.mailboxes() {
-                Ok(b) => b,
-                Err(e) => { let _ = w.upgrade_in_event_loop(move |u| crate::mail::show_error(&u, &format!("Could not read the folders: {e}"))); return; }
-            }
-        } else { vec![] };
-        for f in &files {
-            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let Ok(file) = std::fs::File::open(f) else { unreadable += 1; continue };
-            let mailbox = match target_for(keep_folders, &name, &mailbox, &mut boxes, &mut |n| c.create_mailbox(n, Some(&mailbox))) {
-                Ok(m) => m,
-                Err(e) => { acc.errors.push(format!("Could not make the folder: {e}")); continue }
-            };
-            let r = std::cell::RefCell::new(Reader::new(&name, std::io::BufReader::with_capacity(1 << 20, file), MAX_EML));
-            let mut it = std::iter::from_fn(|| { let i = r.borrow_mut().next_item(); if i.is_some() { found.set(found.get() + 1); } i });
-            let w2 = w.clone();
-            let base = acc.imported + acc.already + acc.errors.len();
-            let o = import(&*c, &mailbox, &mut it, &mut |n| {
-                let pct = ((done_bytes + r.borrow().read) * 100 / total_bytes).min(100);
-                let msg = format!("Importing… {} messages ({pct}%)", base + n);
-                let _ = w2.upgrade_in_event_loop(move |u| u.set_toast(msg.into()));
-            });
-            let r = r.into_inner();
-            done_bytes += r.read;
-            if r.too_big { too_big += 1; }
-            acc.imported += o.imported;
-            acc.already += o.already;
-            acc.errors.extend(o.errors);
-        }
-        if found.get() == 0 && unreadable + too_big == 0 && acc.errors.is_empty() {
-            let _ = w.upgrade_in_event_loop(|u| crate::mail::show_toast(&u, "No messages found in those files.", false));
-            return;
-        }
-        if too_big > 0 { acc.errors.push("A file is too large to be one message.".into()); }
-        let failed = acc.errors.len() + unreadable;
-        let msg = summary(acc.imported, acc.already, failed, acc.errors.first().map(String::as_str));
-        let w3 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            crate::mail::show_toast(&u, &msg, false);
-            crate::mail::load_mailboxes(w3.clone(), c.clone(), false);
-            crate::mail::sync(w3, c);
+/// Import selected files on the caller's worker. Report message count and byte percentage.
+pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], keep_folders: bool, mut progress: impl FnMut(usize, u64)) -> Result<String, String> {
+    if !may_add(c, mailbox)? { return Err("You can't add messages to this folder.".into()); }
+    let total_bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>().max(1);
+    let (mut unreadable, mut too_big, mut done_bytes) = (0usize, 0usize, 0u64);
+    let found = std::cell::Cell::new(0usize);
+    let mut acc = Outcome::default();
+    // the folders under the chosen one, read once (only when a file can need its own)
+    // (a failed listing ends the import: an empty list would make a second copy of every folder)
+    let mut boxes: Vec<Value> = if keep_folders {
+        c.mailboxes().map_err(|e| format!("Could not read the folders: {e}"))?
+    } else { vec![] };
+    for f in files {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let Ok(file) = std::fs::File::open(f) else { unreadable += 1; continue };
+        let mailbox = match target_for(keep_folders, &name, &mailbox, &mut boxes, &mut |n| c.create_mailbox(n, Some(&mailbox))) {
+            Ok(m) => m,
+            Err(e) => { acc.errors.push(format!("Could not make the folder: {e}")); continue }
+        };
+        let r = std::cell::RefCell::new(Reader::new(&name, std::io::BufReader::with_capacity(1 << 20, file), MAX_EML));
+        let mut it = std::iter::from_fn(|| { let i = r.borrow_mut().next_item(); if i.is_some() { found.set(found.get() + 1); } i });
+        let base = acc.imported + acc.already + acc.errors.len();
+        let o = import(&*c, &mailbox, &mut it, &mut |n| {
+            let pct = ((done_bytes + r.borrow().read) * 100 / total_bytes).min(100);
+            progress(base + n, pct);
         });
-    });
+        let r = r.into_inner();
+        done_bytes += r.read;
+        if r.too_big { too_big += 1; }
+        acc.imported += o.imported;
+        acc.already += o.already;
+        acc.errors.extend(o.errors);
+    }
+    if found.get() == 0 && unreadable + too_big == 0 && acc.errors.is_empty() {
+        return Ok("No messages found in those files.".into());
+    }
+    if too_big > 0 { acc.errors.push("A file is too large to be one message.".into()); }
+    let failed = acc.errors.len() + unreadable;
+    let msg = summary(acc.imported, acc.already, failed, acc.errors.first().map(String::as_str));
+    Ok(msg)
 }
 
 /// "Imported 12 messages", with what was skipped or went wrong when something was.

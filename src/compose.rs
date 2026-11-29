@@ -1,14 +1,11 @@
 //! Composer: new / reply / reply-all / forward / edit draft, identities, Cc/Bcc,
-//! attachments (upload), drafts, and undo-send via EmailSubmission HOLDFOR.
+//! attachments (upload), drafts, the checks before sending, and undo-send via EmailSubmission
+//! HOLDFOR. The composer's own state (identities, attachments, threading, draft id) lives here;
+//! its form fields are handed in as `Fields`.
 use crate::jmap::{Attachment, Client, Outgoing};
 use crate::rte::{self, model::{Block, Doc, Kind}};
-use crate::{AppWindow, CmpAtt};
 use serde_json::Value;
-use slint::{ComponentHandle, ModelRc, VecModel};
-use crate::ui_types::SharedString;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Arc;
 
 #[derive(Default, Clone)]
 struct State {
@@ -27,20 +24,46 @@ struct State {
     signatures: Vec<(String, String)>,
     kind_new: bool,
     sig_done: bool,
-    /// Composer document (for undo-send), and plain/receipt/tag options.
-    body_doc: Option<Doc>,
-    plain: bool,
-    tags: Vec<bool>,
     /// Inline (cid) parts of the quoted original of a reply/forward, sent again when the quote keeps them.
     quoted_inline: Vec<(String, Attachment)>,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
 }
 
+/// The composer's form fields: what the user edits around the body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fields {
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    /// Position in the From list (`from_list`).
+    pub from_index: i32,
+    pub plain: bool,
+    pub read_receipt: bool,
+    /// Bulwark "Edit sender…": From typed as a name and an address.
+    pub from_custom: bool,
+    pub from_name: String,
+    pub from_email: String,
+    /// The tag toggles, one per tag of `tag_ids` (the sidebar's tags, in that order).
+    pub tag_on: Vec<bool>,
+    pub tag_ids: Vec<String>,
+    /// What is typed in To, Cc and Bcc and not a chip yet ([`check_send`] commits it).
+    pub typed: [String; 3],
+}
+
+impl Fields {
+    /// Put what is typed in To, Cc and Bcc into chips (before sending, Bulwark).
+    pub fn commit_typed(&mut self) {
+        for (field, typed) in [&mut self.to, &mut self.cc, &mut self.bcc].into_iter().zip(self.typed.iter_mut()) {
+            *field = crate::chips::commit(field, typed);
+            typed.clear();
+        }
+    }
+}
+
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
-    static PENDING: RefCell<Option<(String, Outgoing, State)>> = const { RefCell::new(None) };
-    static CLIENT: RefCell<Option<Arc<Client>>> = const { RefCell::new(None) };
     /// Counts failed draft saves (and saves that could not start), so a waiting quit knows at once.
     static SAVE_FAILS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -59,31 +82,13 @@ pub fn is_blank(fields: &[&str], body: &str, signatures: &[&str], attachments: u
     rest.chars().all(|c| c.is_whitespace() || c == '-')
 }
 
-/// Whether the open composer holds anything worth saving as a draft on quit.
-pub fn composer_blank(u: &AppWindow) -> bool {
+/// Whether the composer holds anything worth saving as a draft on quit.
+pub fn composer_blank(f: &Fields) -> bool {
     ST.with(|s| {
         let s = s.borrow();
         let sigs: Vec<&str> = s.signatures.iter().map(|(t, _)| t.as_str()).collect();
-        let (to, cc, bcc, subject) = (u.get_c_to(), u.get_c_cc(), u.get_c_bcc(), u.get_c_subject());
-        is_blank(&[&to, &cc, &bcc, &subject], &rte::to_text(), &sigs, s.attachments.len() + rte::inline_images().len())
+        is_blank(&[&f.to, &f.cc, &f.bcc, &f.subject], &rte::to_text(), &sigs, s.attachments.len() + rte::inline_images().len())
     })
-}
-
-/// Upload an inline image in the background and record its blob id in the document.
-pub fn upload_inline(u: &AppWindow, cid: String, bytes: Vec<u8>, mime: String, _name: String) {
-    let Some(c) = CLIENT.with(|c| c.borrow().clone()) else { u.set_c_status("Not signed in.".into()); return };
-    let w = u.as_weak();
-    u.set_c_status("Uploading image…".into());
-    std::thread::spawn(move || {
-        let res = c.upload(bytes, &mime);
-        let _ = w.upgrade_in_event_loop(move |u| match res {
-            Ok((blob, _)) => {
-                rte::set_image_blob(&cid, &blob);
-                if u.get_c_status().as_str() == "Uploading image…" { u.set_c_status("".into()); }
-            }
-            Err(e) => u.set_c_status(format!("Image upload failed: {e}").into()),
-        });
-    });
 }
 
 /// The quoted original of `m` as HTML (cleaned) and text.
@@ -144,29 +149,6 @@ fn file_badge(name: &str) -> String {
         Some((_, e)) if !e.is_empty() && e.len() <= 4 && e.chars().all(|c| c.is_ascii_alphanumeric()) => e.to_ascii_uppercase(),
         _ => "FILE".into(),
     }
-}
-
-/// Update the tag toggles in place (one flipped row, not a new model).
-fn set_tag_on(u: &AppWindow, v: Vec<bool>) {
-    use slint::Model;
-    let cur = u.get_c_tag_on();
-    match cur.as_any().downcast_ref::<VecModel<bool>>() {
-        Some(vm) if vm.row_count() == v.len() => {
-            for (i, x) in v.into_iter().enumerate() { if vm.row_data(i) != Some(x) { vm.set_row_data(i, x); } }
-        }
-        _ => u.set_c_tag_on(ModelRc::new(VecModel::from(v))),
-    }
-}
-
-fn refresh_attachments(u: &AppWindow) {
-    ST.with(|s| {
-        let rows: Vec<CmpAtt> = s.borrow().attachments.iter().enumerate().map(|(i, a)| CmpAtt {
-            name: a.name.as_str().into(), size: crate::human_size(a.size as u64).into(), index: i as i32,
-            ext: file_badge(&a.name).into(),
-        }).collect();
-        crate::listsync::sync_into(&u.get_c_attachments(), rows,
-            |r| format!("{}\u{1}{}", r.name, r.size), |a, b| a == b, |m| u.set_c_attachments(m));
-    });
 }
 
 /// The identity a reply should come from: one of the user's own identities the message was
@@ -276,66 +258,36 @@ fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, match_mode: 
     reply_identity(ids, &r.delivered).map(|i| (i, None))
 }
 
-thread_local! {
-    /// The last identities read per account: the composer opens with its From filled in at
-    /// once (no empty field for a frame), then takes the fresh list.
-    static LAST_IDS: RefCell<HashMap<String, Vec<Value>>> = RefCell::new(HashMap::new());
-}
-
-fn load_identities(u: &AppWindow, c: Arc<Client>, reply: ReplyFrom) {
-    let acct = c.state_key();
-    let cached = LAST_IDS.with(|l| l.borrow().get(&acct).cloned());
-    if let Some(ids) = &cached { apply_identities(u, &c, ids, &reply); }
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let ids = c.identities().unwrap_or_default();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if cached.as_ref() == Some(&ids) { return; }
-            LAST_IDS.with(|l| l.borrow_mut().insert(acct, ids.clone()));
-            apply_identities(&u, &c, &ids, &reply);
-        });
-    });
-}
-
-fn apply_identities(u: &AppWindow, c: &Client, ids: &[Value], reply: &ReplyFrom) {
+/// Take the identities just read for the composing account (`username`, `base`: the
+/// signed-in login, to put its own first) and pick the one the message comes from. Returns
+/// the From position and, for a catch-all match or a re-opened draft's own sender, the From
+/// override as (name, email).
+pub fn set_identities(username: &str, base: &str, ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
     // the user's order: the login's own first, the default sender in front (Bulwark)
-    let ids = &crate::identities::ordered_for(ids, &c.username, &c.base)[..];
+    let ids = &crate::identities::ordered_for(ids, username, base)[..];
     let sigs: Vec<(String, String)> = ids.iter().map(|i| (i["textSignature"].as_str().unwrap_or("").to_string(), i["htmlSignature"].as_str().unwrap_or("").to_string())).collect();
     let list: Vec<String> = ids.iter().map(|i| {
         let (n, e) = (i["name"].as_str().unwrap_or(""), i["email"].as_str().unwrap_or(""));
         if n.is_empty() { e.to_string() } else { format!("{n} <{e}>") }
     }).collect();
-    // the From and signature the composer starts with are no edit of the user's
-    let unedited = crate::autosave::unedited(u);
     ST.with(|s| { let mut s = s.borrow_mut(); s.identities = list.clone(); s.identity_ids = ids.iter().map(|i| i["id"].as_str().unwrap_or("").to_string()).collect(); s.identity_names = ids.iter().map(|i| i["name"].as_str().unwrap_or("").to_string()).collect(); s.signatures = sigs; });
-    show_from_list(u);
     // default to the first in the user's order (the default sender, else the signed-in
     // address's own identity), as Bulwark does
     let p = crate::settings::Settings::load();
     let resolved = resolve_reply_identity(ids, reply, p.bool("autoSelectReplyIdentity", false), &p.str("replyIdentityMatch", "domain"));
     let idx = resolved.as_ref().map(|r| r.0).unwrap_or(0);
     let idx = ST.with(|s| s.borrow().template_identity.clone()).and_then(|t| identity_position(&t)).unwrap_or(idx);
-    u.set_c_from_index(idx as i32);
     // Bulwark: the catch-all rewrite (or a draft's own sender) turns From into a
     // name and an address to edit, sent through the anchor identity
-    if let Some((name, email)) = resolved.and_then(|r| r.1) {
-        u.set_c_from_name(name.into());
-        u.set_c_from_email(email.into());
-        u.set_c_from_custom(true);
-    }
-    // the signature of the identity just picked
-    apply_signature(u);
-    if unedited { crate::autosave::rebase(u); }
+    (idx, resolved.and_then(|r| r.1))
 }
 
 /// The From list as shown: each identity, with the sub-address tag applied when there is one
 /// (Bulwark shows every option sub-addressed).
-fn show_from_list(u: &AppWindow) {
+pub fn from_list() -> Vec<String> {
     let (list, tag) = ST.with(|s| { let s = s.borrow(); (s.identities.clone(), s.sub_tag.clone()) });
     let delim = crate::identities::delimiter();
-    let model: Vec<SharedString> = list.iter().map(|x| SharedString::from(with_tag(x, &tag, &delim))).collect();
-    crate::listsync::sync_into(&u.get_c_identities(), model, |r| r.to_string(), |a, b| a == b, |m| u.set_c_identities(m));
-    u.global::<crate::CompX>().set_sub_tag(tag.into());
+    list.iter().map(|x| with_tag(x, &tag, &delim)).collect()
 }
 
 /// "Name <user@x>" with the address sub-addressed by `tag`.
@@ -347,29 +299,33 @@ fn with_tag(entry: &str, tag: &str, delim: &str) -> String {
     }
 }
 
-/// The address of the identity picked in the From list (without a sub-address tag).
-pub fn from_address(u: &AppWindow) -> String {
-    let from = ST.with(|s| s.borrow().identities.get(u.get_c_from_index().max(0) as usize).cloned()).unwrap_or_default();
+/// The address of identity `from_index` of the From list (without a sub-address tag).
+pub fn from_address(from_index: i32) -> String {
+    let from = ST.with(|s| s.borrow().identities.get(from_index.max(0) as usize).cloned()).unwrap_or_default();
     from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or_else(|| from.trim().to_string())
 }
 
 /// Set (or with "" remove) the sub-address tag of the message being written.
-pub fn set_sub_tag(u: &AppWindow, tag: &str) {
+pub fn set_sub_tag(tag: &str) {
     ST.with(|s| s.borrow_mut().sub_tag = tag.to_string());
-    show_from_list(u);
 }
 
-/// Insert the identity's signature once (as rich blocks), following Bulwark's signature settings.
-fn apply_signature(u: &AppWindow) {
+/// The sub-address tag of the message being written.
+pub fn sub_tag() -> String { ST.with(|s| s.borrow().sub_tag.clone()) }
+
+/// Insert the signature of identity `from_index` once (as rich blocks), following Bulwark's
+/// signature settings. True when it was inserted (the signature a message starts with is no
+/// edit: the caller rebases autosave).
+pub fn apply_signature(from_index: i32) -> bool {
     let prefs = crate::settings::Settings::load();
     let ((text, html), new, done) = ST.with(|s| {
         let s = s.borrow();
-        (s.signatures.get(u.get_c_from_index() as usize).cloned().unwrap_or_default(), s.kind_new, s.sig_done)
+        // a typed sender (index -1) has no identity, so no signature
+        (usize::try_from(from_index).ok().and_then(|i| s.signatures.get(i)).cloned().unwrap_or_default(), s.kind_new, s.sig_done)
     });
-    if done || (text.trim().is_empty() && rte::html::html_text(&html).trim().is_empty()) { return; }
-    let unedited = crate::autosave::unedited(u);
+    if done || (text.trim().is_empty() && rte::html::html_text(&html).trim().is_empty()) { return false; }
     let enabled = if new { prefs.bool("signatureNewMailEnabled", true) } else { prefs.bool("signatureReplyForwardEnabled", true) };
-    if !enabled { return; }
+    if !enabled { return false; }
     let mut sig: Vec<Block> = vec![];
     if prefs.bool("signatureSeparatorEnabled", true) { sig.push(Block::para("-- ")); }
     if !rte::html::html_text(&html).trim().is_empty() { sig.extend(rte::html::import(&html)); }
@@ -388,69 +344,27 @@ fn apply_signature(u: &AppWindow) {
         e.doc.fix();
     });
     for b in rte::doc().blocks { if let Kind::Image(img) = &b.kind { rte::register_image(img); } }
-    rte::refresh(u);
     ST.with(|s| s.borrow_mut().sig_done = true);
-    // the signature a message starts with is no edit (Bulwark: no draft for it)
-    if unedited { crate::autosave::rebase(u); }
+    true
 }
 
-/// Work left for a save still in flight from a replaced composer: generation, what to do, the
-/// old composer's content (taken at the reset) and its key.
-type Orphan = (u64, crate::autosave::Leftover, Outgoing, u64);
-
-thread_local! { static ORPHANS: RefCell<Vec<Orphan>> = const { RefCell::new(vec![]) }; }
-
-/// Bulwark "Edit sender…": From becomes a name and an address to type, starting from the
-/// identity's.
-pub fn start_from_override(u: &AppWindow) {
-    let cur = ST.with(|s| s.borrow().identities.get(u.get_c_from_index() as usize).cloned()).unwrap_or_default();
-    let (name, email) = match cur.rsplit_once('<') {
+/// Bulwark "Edit sender…": From becomes a name and an address to type, starting from identity
+/// `from_index`'s: (name, email).
+pub fn from_override_start(from_index: i32) -> (String, String) {
+    let cur = ST.with(|s| s.borrow().identities.get(from_index.max(0) as usize).cloned()).unwrap_or_default();
+    match cur.rsplit_once('<') {
         Some((n, e)) => (n.trim().to_string(), e.trim_end_matches('>').trim().to_string()),
         None => (String::new(), cur.trim().to_string()),
-    };
-    if u.get_c_from_email().trim().is_empty() { u.set_c_from_email(email.into()); }
-    if u.get_c_from_name().trim().is_empty() { u.set_c_from_name(name.into()); }
-    u.set_c_from_custom(true);
+    }
 }
 
-fn reset(u: &AppWindow) {
-    // a save still in flight belongs to the composer being replaced: what is typed since, or
-    // a save or discard queued behind it, must not be lost with the reset (see run_save)
-    if crate::autosave::in_flight() {
-        crate::chips::commit_all(u);
-        let key = content_key(u);
-        if let Some((gen, left)) = crate::autosave::reset_leftover(key) {
-            let o = outgoing(u);
-            ORPHANS.with(|x| x.borrow_mut().push((gen, left, o, key)));
-        }
-    } else {
-        crate::autosave::reset();
-    }
-    u.global::<crate::CompX>().set_saved("".into());
+/// A new composer: forget the previous one's state (the identity list stays) and its confirmed
+/// send warnings. Autosave is reset by the caller (`autosave::reset_leftover` when a save is
+/// still in flight).
+pub fn reset() {
     ST.with(|s| { let ids = s.borrow().identities.clone(); *s.borrow_mut() = State { identities: ids, ..Default::default() }; });
-    show_from_list(u);
-    u.global::<crate::CompX>().set_sub_open(false);
-    crate::chips::reset(u);
-    u.set_c_from_custom(false);
-    u.set_c_from_name("".into());
-    u.set_c_from_email("".into());
-    u.set_c_to("".into());
-    u.set_c_cc("".into());
-    u.set_c_bcc("".into());
-    u.set_c_show_ccbcc(false);
-    u.set_c_show_cc(false);
-    u.set_c_show_bcc(false);
-    u.set_c_read_receipt(false);
-    // Bulwark plainTextMode: every message starts (and stays) plain text
-    u.set_c_plain(crate::settings::bool_pref("plainTextMode", false));
-    { use slint::Model; set_tag_on(u, vec![false; u.get_tags().row_count()]); }
-    u.set_c_subject("".into());
-    rte::set_doc(u, Doc::default());
-    u.set_c_status("".into());
     clear_acks();
-    u.set_c_saved_at("".into());
-    u.set_can_undo(false);
-    refresh_attachments(u);
+    rte::set_doc(Doc::default());
 }
 
 /// Bulwark replyUnderMessage (default on): a reply or forward docks under the message it
@@ -460,28 +374,28 @@ pub fn should_dock(setting: bool, is_new: bool, message_open: bool, is_draft: bo
     setting && !is_new && message_open && !is_draft
 }
 
-/// Open the composer for a new message, a reply, reply-all or forward of `m`.
-pub fn open(u: &AppWindow, c: Arc<Client>, kind: ComposeKind, m: Option<&Value>) {
-    reset(u);
-    let dock = should_dock(
-        crate::settings::bool_pref("replyUnderMessage", true),
-        matches!(kind, ComposeKind::New),
-        m.is_some() && !u.get_current_mail().is_empty(),
-        m.is_some_and(|m| m["keywords"]["$draft"].as_bool() == Some(true)),
-    );
-    u.set_reply_docked(dock);
-    u.set_dock_folded(false);
-    // the reader's toolbar, subject, sender and attachments above the message text (the
-    // reply's default height leaves some of that text in sight, as Bulwark's dockLayout)
-    u.set_dock_above(if dock { u.get_by() } else { 0.0 });
-    CLIENT.with(|x| *x.borrow_mut() = Some(c.clone()));
-    crate::chips::prefetch(u, c.clone());
+/// What a composer opens with: the fields to show (the body is already in the editor) and what
+/// decides its From (for `set_identities`).
+#[derive(Clone, Default)]
+pub struct Opening {
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub reply: ReplyFrom,
+}
+
+/// Start a new message, a reply, reply-all or forward of `m`: resets the composer, puts the
+/// quote into the editor and keeps the threading and carried attachments. `me`: the signed-in
+/// login; `mine`: the user's own addresses.
+pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) -> Opening {
+    reset();
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
+    let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
-    let reply = match (&kind, m) {
+    o.reply = match (&kind, m) {
         (ComposeKind::Reply | ComposeKind::ReplyAll | ComposeKind::Forward, Some(m)) => {
             let sender = m["from"][0]["email"].as_str().unwrap_or("").to_string();
-            let mine = crate::my_addrs_cached();
             let all: Vec<Value> = ["to", "cc", "bcc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default()).collect();
             ReplyFrom {
                 self_sent: mine.iter().any(|a| a.eq_ignore_ascii_case(&sender)).then_some(sender),
@@ -494,9 +408,8 @@ pub fn open(u: &AppWindow, c: Arc<Client>, kind: ComposeKind, m: Option<&Value>)
         }
         _ => ReplyFrom::default(),
     };
-    load_identities(u, c.clone(), reply);
     if let Some(m) = m {
-        let me = c.username.to_lowercase();
+        let me = me.to_lowercase();
         let subj = m["subject"].as_str().unwrap_or("").to_string();
         let who = { let (n, e) = (crate::mail::sender(m), m["from"][0]["email"].as_str().unwrap_or("")); if n.eq_ignore_ascii_case(e) || e.is_empty() { n } else { format!("{n} <{e}>") } };
         let date = crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default();
@@ -511,11 +424,11 @@ pub fn open(u: &AppWindow, c: Arc<Client>, kind: ComposeKind, m: Option<&Value>)
         match kind {
             ComposeKind::Forward => {
                 let inline = inline_parts(m, &qhtml);
-                u.set_c_subject((if subj.to_lowercase().starts_with("fwd:") { subj.clone() } else { format!("Fwd: {subj}") }).into());
+                o.subject = if subj.to_lowercase().starts_with("fwd:") { subj.clone() } else { format!("Fwd: {subj}") };
                 let blocks = vec![Block::para(""), Block::para("---------- Forwarded message ----------"),
                     Block::para(&format!("From: {who}\nDate: {date}\nSubject: {subj}")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: true, cite: false })];
-                rte::set_doc(u, Doc { blocks });
+                rte::set_doc(Doc { blocks });
                 // carry the original attachments
                 let atts: Vec<Attachment> = m["attachments"].as_array().cloned().unwrap_or_default().iter()
                     .filter(|a| !inline.iter().any(|(_, i)| a["blobId"].as_str() == Some(i.blob_id.as_str()))).map(|a| Attachment {
@@ -539,13 +452,13 @@ pub fn open(u: &AppWindow, c: Arc<Client>, kind: ComposeKind, m: Option<&Value>)
                         if !e.is_empty() && e.to_lowercase() != me && !seen(&to, e) && !seen(&cc, e) { cc.push(addr(&x)); }
                     }
                 }
-                u.set_c_to(to.join(", ").into());
-                if !cc.is_empty() { u.set_c_cc(cc.join(", ").into()); u.set_c_show_ccbcc(true); u.set_c_show_cc(true); }
-                u.set_c_subject((if subj.to_lowercase().starts_with("re:") { subj.clone() } else { format!("Re: {subj}") }).into());
+                o.to = to.join(", ");
+                o.cc = cc.join(", ");
+                o.subject = if subj.to_lowercase().starts_with("re:") { subj.clone() } else { format!("Re: {subj}") };
                 let inline = inline_parts(m, &qhtml);
                 let blocks = vec![Block::para(""), Block::para(&format!("On {date}, {who} wrote:")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: false, cite: true })];
-                rte::set_doc(u, Doc { blocks });
+                rte::set_doc(Doc { blocks });
                 ST.with(|s| {
                     let mut s = s.borrow_mut();
                     s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from);
@@ -557,24 +470,17 @@ pub fn open(u: &AppWindow, c: Arc<Client>, kind: ComposeKind, m: Option<&Value>)
             ComposeKind::New => {}
         }
     }
-    refresh_attachments(u);
-    u.invoke_tpl_refresh();
-    if m.is_some() { rte::focus(u); } else { u.set_rte_focus_on_open(false); }
-    u.set_composing(true);
-    crate::autosave::start(u, false);
+    o
 }
 
-/// Forward `m` as a message/rfc822 attachment (Bulwark lib/forward-as-attachment.ts): the
-/// message's own blob is attached by blobId (no download or upload), the body starts empty.
-/// False when the message has no blob to attach.
-pub fn open_forward_as_attachment(u: &AppWindow, c: Arc<Client>, m: &Value, name: &str, subject: &str) -> bool {
+/// Forward `m` as a message/rfc822 attachment (Bulwark lib/forward-as-attachment.ts), after
+/// `start(ComposeKind::Forward, ..)`: the message's own blob is attached by blobId (no download
+/// or upload), the body starts empty. False when the message has no blob to attach.
+pub fn attach_original(m: &Value, name: &str) -> bool {
     let Some(blob) = m["blobId"].as_str().filter(|b| !b.is_empty()).map(String::from) else { return false };
-    open(u, c, ComposeKind::Forward, Some(m));
-    u.set_c_subject(subject.into());
-    rte::set_doc(u, Doc { blocks: vec![Block::para("")] });
+    rte::set_doc(Doc { blocks: vec![Block::para("")] });
     let att = Attachment { blob_id: blob, name: name.into(), mime: "message/rfc822".into(), size: m["size"].as_u64().unwrap_or(0) as usize };
     ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = vec![att]; s.quoted_inline.clear(); });
-    refresh_attachments(u);
     true
 }
 
@@ -619,74 +525,63 @@ fn outgoing_inline(images: Vec<(String, Option<String>, String, String, usize)>,
         .chain(quoted.iter().cloned()).collect()
 }
 
-/// Re-open a saved draft for editing.
-pub fn open_draft(u: &AppWindow, c: Arc<Client>, m: &Value) {
-    reset(u);
-    u.set_reply_docked(false);
-    CLIENT.with(|x| *x.borrow_mut() = Some(c.clone()));
-    crate::chips::prefetch(u, c.clone());
+/// Re-open a saved draft for editing: resets the composer and puts the draft into it. Returns the
+/// fields and the inline images whose bytes are still to be downloaded for display
+/// (`rte::set_image_bytes`).
+pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
+    reset();
     ST.with(|s| s.borrow_mut().sig_done = true);
     let from = &m["from"][0];
     let draft_from = from["email"].as_str().map(|e| (from["name"].as_str().unwrap_or("").to_string(), e.to_string()));
-    load_identities(u, c, ReplyFrom { draft_from, ..Default::default() });
     let join = |k: &str| m[k].as_array().map(|a| a.iter().map(|x| {
         let (n, e) = (x["name"].as_str().unwrap_or(""), x["email"].as_str().unwrap_or(""));
         format_recipient(n, e)
     }).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-    u.set_c_to(join("to").into());
-    u.set_c_cc(join("cc").into());
-    u.set_c_bcc(join("bcc").into());
-    u.set_c_show_ccbcc(!join("cc").is_empty() || !join("bcc").is_empty());
-    u.set_c_show_cc(!join("cc").is_empty());
-    u.set_c_show_bcc(!join("bcc").is_empty());
-    u.set_c_subject(m["subject"].as_str().unwrap_or("").into());
+    let o = Opening {
+        to: join("to"), cc: join("cc"), bcc: join("bcc"),
+        subject: m["subject"].as_str().unwrap_or("").to_string(),
+        reply: ReplyFrom { draft_from, ..Default::default() },
+    };
     let plan = draft_body(m);
     let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_quoted_html(&plan.html)) };
     let doc = Doc { blocks };
     // parts only the quoted original refers to are not editor images: keep them for the next save
     let quoted = quoted_inline_of(&doc, &plan.inline);
-    rte::set_doc(u, doc);
+    rte::set_doc(doc);
     // inline images stay in the body under their own cid (Bulwark email-composer.tsx:1245 keeps the
     // cid parts of a re-opened draft, cid and all); the bytes are fetched for display
-    let atts = plan.attachments;
+    let mut fetch = vec![];
     for (cid, a) in plan.inline.into_iter().filter(|(c, _)| !quoted.iter().any(|(q, _)| q == c)) {
         rte::set_image_info(&cid, &a.blob_id, &a.mime, &a.name);
-        let Some(c2) = CLIENT.with(|x| x.borrow().clone()) else { continue };
-        let w = u.as_weak();
-        std::thread::spawn(move || {
-            let Ok(bytes) = c2.download(&a.blob_id, &a.name, &a.mime) else { return };
-            let _ = w.upgrade_in_event_loop(move |u| rte::set_image_bytes(&u, &cid, bytes));
-        });
+        fetch.push((cid, a));
     }
     ST.with(|s| {
         let mut s = s.borrow_mut();
-        s.attachments = atts;
+        s.attachments = plan.attachments;
         s.quoted_inline = quoted;
         s.draft_id = m["id"].as_str().map(String::from);
         s.in_reply_to = m["inReplyTo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         s.references = m["references"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     });
-    refresh_attachments(u);
-    rte::focus(u);
-    u.set_composing(true);
-    crate::autosave::start(u, true);
+    (o, fetch)
 }
 
-fn outgoing(u: &AppWindow) -> Outgoing {
+/// The message the composer would send (or save) now.
+pub fn outgoing(f: &Fields) -> Outgoing {
     ST.with(|s| {
         let s = s.borrow();
-        let from = s.identities.get(u.get_c_from_index() as usize).cloned().unwrap_or_default();
+        let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
         Outgoing {
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
-            to: crate::recipients::expand_for_send(&u.get_c_to()),
-            cc: crate::recipients::expand_for_send(&u.get_c_cc()),
-            bcc: crate::recipients::expand_for_send(&u.get_c_bcc()),
-            subject: u.get_c_subject().to_string(),
+            to: crate::recipients::expand_for_send(&f.to),
+            cc: crate::recipients::expand_for_send(&f.cc),
+            bcc: crate::recipients::expand_for_send(&f.bcc),
+            subject: f.subject.clone(),
             text: rte::to_text(),
-            html: (!u.get_c_plain()).then(rte::to_html),
-            inline: if u.get_c_plain() { vec![] } else { outgoing_inline(rte::inline_images(), &s.quoted_inline) },
+            html: (!f.plain).then(rte::to_html),
+            inline: if f.plain { vec![] } else { outgoing_inline(rte::inline_images(), &s.quoted_inline) },
             attachments: s.attachments.clone(),
             in_reply_to: s.in_reply_to.clone(),
             references: s.references.clone(),
@@ -695,19 +590,14 @@ fn outgoing(u: &AppWindow) -> Outgoing {
             replaces_draft: s.draft_id.clone(),
             hold_seconds: 0,
             send_at: None,
-            read_receipt: u.get_c_read_receipt(),
-            keywords: {
-                use slint::Model;
-                let on = u.get_c_tag_on();
-                // the composer's tag menu lists the sidebar's tags, in that order
-                let tags = u.get_tags();
-                (0..tags.row_count()).filter(|i| on.row_data(*i).unwrap_or(false)).filter_map(|i| tags.row_data(i)).map(|t| format!("$label:{}", t.id)).collect()
-            },
-            from_override: (u.get_c_from_custom() && u.get_c_from_email().contains('@'))
-                .then(|| (u.get_c_from_name().trim().to_string(), u.get_c_from_email().trim().to_string())),
+            read_receipt: f.read_receipt,
+            // the composer's tag menu lists the sidebar's tags, in that order
+            keywords: f.tag_ids.iter().zip(&f.tag_on).filter(|(_, on)| **on).map(|(id, _)| format!("$label:{id}")).collect(),
+            from_override: (f.from_custom && f.from_email.contains('@'))
+                .then(|| (f.from_name.trim().to_string(), f.from_email.trim().to_string())),
             // a typed sender replaces the tag (Bulwark: the helper is hidden with the override)
-            sub_address: (!s.sub_tag.is_empty() && !u.get_c_from_custom()).then(|| {
-                let base = s.identities.get(u.get_c_from_index() as usize).cloned().unwrap_or_default();
+            sub_address: (!s.sub_tag.is_empty() && !f.from_custom).then(|| {
+                let base = s.identities.get(f.from_index as usize).cloned().unwrap_or_default();
                 let base = base.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or(base);
                 crate::identities::generate_sub_address(&base, &s.sub_tag, &crate::identities::delimiter())
             }).filter(|a| a.contains('@')),
@@ -716,25 +606,24 @@ fn outgoing(u: &AppWindow) -> Outgoing {
 }
 
 /// A cheap fingerprint of the composer (editor version and the fields), to notice changes.
-pub fn cheap_key(u: &AppWindow) -> u64 {
+pub fn cheap_key(f: &Fields) -> u64 {
     use std::hash::{Hash, Hasher};
-    use slint::Model;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rte::with(|e| e.version).hash(&mut h);
-    (u.get_c_to().as_str(), u.get_c_cc().as_str(), u.get_c_bcc().as_str(), u.get_c_subject().as_str()).hash(&mut h);
-    (u.get_c_from_index(), u.get_c_plain(), u.get_c_read_receipt()).hash(&mut h);
-    (u.get_c_from_custom(), u.get_c_from_name().as_str(), u.get_c_from_email().as_str()).hash(&mut h);
+    (&f.to, &f.cc, &f.bcc, &f.subject).hash(&mut h);
+    (f.from_index, f.plain, f.read_receipt).hash(&mut h);
+    (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
     ST.with(|s| s.borrow().sub_tag.clone()).hash(&mut h);
-    u.get_c_tag_on().iter().collect::<Vec<_>>().hash(&mut h);
+    f.tag_on.hash(&mut h);
     ST.with(|s| s.borrow().attachments.iter().map(|a| (a.name.clone(), a.size)).collect::<Vec<_>>()).hash(&mut h);
     h.finish()
 }
 
 /// What a draft would hold, hashed (Bulwark compares this before each autosave). Blob ids
 /// stay out of it: they change with every saved version.
-pub fn content_key(u: &AppWindow) -> u64 {
+pub fn content_key(f: &Fields) -> u64 {
     use std::hash::{Hash, Hasher};
-    let o = outgoing(u);
+    let o = outgoing(f);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
     (&o.from_override, &o.sub_address).hash(&mut h);
@@ -743,46 +632,26 @@ pub fn content_key(u: &AppWindow) -> u64 {
     h.finish()
 }
 
-/// Toggle tag `i` (a row of the sidebar's tag list) for the message being composed.
-pub fn toggle_tag(u: &AppWindow, i: i32) {
-    use slint::Model;
-    let on = u.get_c_tag_on();
-    let mut v: Vec<bool> = (0..u.get_tags().row_count()).map(|k| on.row_data(k).unwrap_or(false)).collect();
-    if let Some(x) = v.get_mut(i as usize) { *x = !*x; }
-    set_tag_on(u, v);
-}
-
-pub fn attach(u: &AppWindow, c: Arc<Client>) {
-    let Some(files) = crate::automation::pick_files() else { return };
-    attach_files(u, c, files);
-}
-
-/// Attach files dropped on the composer.
-pub fn attach_paths(u: &AppWindow, files: Vec<std::path::PathBuf>) {
-    let Some(c) = CLIENT.with(|c| c.borrow().clone()) else { return };
-    attach_files(u, c, files);
-}
-
-fn attach_files(u: &AppWindow, c: Arc<Client>, files: Vec<std::path::PathBuf>) {
-    let w = u.as_weak();
-    u.set_c_status("Uploading…".into());
-    std::thread::spawn(move || {
-        let mut added = vec![];
-        let mut err = None;
-        for f in files {
-            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-            let mime = mime_for(&name);
-            match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| c.upload(b, mime)) {
-                Ok((blob_id, size)) => added.push(Attachment { blob_id, name, mime: mime.into(), size }),
-                Err(e) => { err = Some(e); break; }
-            }
+/// Upload files to attach (picked or dropped): the attachments made, and the error that stopped
+/// the run (the files before it are kept). Add them with `add_attachments`.
+pub fn upload_files(c: &Client, files: Vec<std::path::PathBuf>) -> (Vec<Attachment>, Option<String>) {
+    let mut added = vec![];
+    for f in files {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        let mime = mime_for(&name);
+        match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| c.upload(b, mime)) {
+            Ok((blob_id, size)) => added.push(Attachment { blob_id, name, mime: mime.into(), size }),
+            Err(e) => return (added, Some(e)),
         }
-        let _ = w.upgrade_in_event_loop(move |u| {
-            ST.with(|s| s.borrow_mut().attachments.extend(added));
-            refresh_attachments(&u);
-            u.set_c_status(err.unwrap_or_default().into());
-        });
-    });
+    }
+    (added, None)
+}
+
+pub fn add_attachments(v: Vec<Attachment>) { ST.with(|s| s.borrow_mut().attachments.extend(v)); }
+
+/// The composer's attachments as (name, size as shown, type badge).
+pub fn attachment_rows() -> Vec<(String, String, String)> {
+    ST.with(|s| s.borrow().attachments.iter().map(|a| (a.name.clone(), crate::human_size(a.size as u64), file_badge(&a.name))).collect())
 }
 
 /// The name of composer attachment `i`.
@@ -792,14 +661,12 @@ pub fn attachment_name(i: usize) -> Option<String> {
 
 /// Rename composer attachment `i` (Bulwark renameAttachment): the new name goes out with the
 /// message and into the draft; the content and its type stay as they are.
-pub fn rename_attachment(u: &AppWindow, i: usize, name: &str) {
+pub fn rename_attachment(i: usize, name: &str) {
     ST.with(|s| { if let Some(a) = s.borrow_mut().attachments.get_mut(i) { a.name = name.to_string(); } });
-    refresh_attachments(u);
 }
 
-pub fn remove_attachment(u: &AppWindow, i: i32) {
-    ST.with(|s| { let mut s = s.borrow_mut(); if (i as usize) < s.attachments.len() { s.attachments.remove(i as usize); } });
-    refresh_attachments(u);
+pub fn remove_attachment(i: usize) {
+    ST.with(|s| { let mut s = s.borrow_mut(); if i < s.attachments.len() { s.attachments.remove(i); } });
 }
 
 pub fn mime_for(name: &str) -> &'static str {
@@ -927,15 +794,6 @@ fn external_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Int
     crate::trust::recipient_warning(prefs.bool(crate::trust::RECIPIENT_CONFIRM_KEY, false), &o.to, &o.cc, &o.bcc, &crate::trust::own_domains(mine), retry_advice(intent))
 }
 
-pub fn send(u: &AppWindow, c: Arc<Client>, prefs: &crate::settings::Settings) {
-    send_at(u, c, prefs, None);
-}
-
-/// Schedule send: the server holds the message until `at` (Unix ms).
-pub fn send_scheduled(u: &AppWindow, c: Arc<Client>, prefs: &crate::settings::Settings, at: i64) {
-    send_at(u, c, prefs, Some(at));
-}
-
 /// Which check raised the warning the user has just seen.
 /// In the order they run: a confirmed stage also covers the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -981,330 +839,115 @@ fn acknowledged(fp: u64, intent: Intent) -> bool {
     HELD.with(|h| h.get()).is_some_and(|(f, a, _)| f == fp && a == intent)
 }
 
-fn send_at(u: &AppWindow, c: Arc<Client>, prefs: &crate::settings::Settings, at: Option<i64>) {
+/// What a press of Send (or a scheduled time) leads to.
+#[derive(Clone)]
+pub enum SendCheck {
+    /// A draft save is on its way: the send is queued behind it (it replaces that draft).
+    Queued,
+    /// Not sent: the status line to show (a warning to confirm, or what is wrong).
+    Stop(String),
+    /// Send this message now (`send_at` set for a scheduled one), held for `delay` seconds of undo.
+    Go(Outgoing, u64),
+}
+
+/// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
+/// composer's warnings, then outside recipients. `at`: the scheduled time (Unix ms) or None to
+/// send now; `status`: the status line shown now (a second press after "Press Send again to send."
+/// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
+/// show its fields again).
+pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, status: &str) -> SendCheck {
     let intent = at.map_or(Intent::Send, Intent::Schedule);
     if crate::autosave::in_flight() {
         // the draft is being saved: send once it is, so the send replaces that draft
         crate::autosave::queue(match at { Some(t) => crate::autosave::Queued::Schedule(t), None => crate::autosave::Queued::Send });
-        return;
+        return SendCheck::Queued;
     }
-    if !u.get_c_plain() && rte::inline_images().iter().any(|i| i.1.is_none()) {
-        u.set_c_status("Wait for the images to finish uploading.".into());
-        return;
+    if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) {
+        return SendCheck::Stop("Wait for the images to finish uploading.".into());
     }
-    crate::chips::commit_all(u);
-    let all = crate::recipients::parse_list(&format!("{}, {}, {}", u.get_c_to(), u.get_c_cc(), u.get_c_bcc()));
+    f.commit_typed();
+    let all = crate::recipients::parse_list(&format!("{}, {}, {}", f.to, f.cc, f.bcc));
     let bad = crate::recipients::invalid_addresses(&all);
     if !bad.is_empty() {
         // Bulwark validation.invalid_recipients: never send a malformed mailbox
-        u.set_c_status(format!("Not a valid address: {}", bad.join(", ")).into());
-        return;
+        return SendCheck::Stop(format!("Not a valid address: {}", bad.join(", ")));
     }
-    let mut o = outgoing(u);
+    let mut o = outgoing(f);
     if crate::jmap::parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).is_empty() {
-        u.set_c_status("Add at least one recipient.".into());
-        return;
+        return SendCheck::Stop("Add at least one recipient.".into());
     }
     let fp = draft_fingerprint(&o);
     let warned = acknowledged(fp, intent);
     // picking a time is the confirmation for a scheduled send
-    if at.is_none() && prefs.bool("sendConfirmation", false) && !warned && !u.get_c_status().ends_with("to send.") {
-        u.set_c_status("Press Send again to send.".into());
-        return;
+    if at.is_none() && prefs.bool("sendConfirmation", false) && !warned && !status.ends_with("to send.") {
+        return SendCheck::Stop("Press Send again to send.".into());
     }
     o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
     let held = HELD.with(|h| h.get());
     let verdict = gate(held, fp, intent, || pre_send_warning(&o, prefs, intent), || external_warning(&o, prefs, intent, &crate::own_addresses()));
     if let Err((stage, w)) = verdict {
         HELD.with(|h| h.set(Some((fp, intent, stage))));
-        u.set_c_status(w.into());
-        return;
+        return SendCheck::Stop(w);
     }
     let delay = prefs.prefs.get("sendDelaySeconds").and_then(|v| v.as_u64()).unwrap_or(5);
     clear_acks();
-    submit(u, c, o, at, delay);
+    o.send_at = at;
+    // undo send holds a message sent now; a scheduled one is held until its time instead
+    if at.is_none() { o.hold_seconds = delay; }
+    SendCheck::Go(o, delay)
 }
 
-/// Send `o` (all checks passed): scheduled, held in the app for the undo time, or held by the server.
-fn submit(u: &AppWindow, c: Arc<Client>, mut o: Outgoing, at: Option<i64>, delay: u64) {
-    let snapshot = ST.with(|s| {
-        use slint::Model;
-        let mut x = s.borrow().clone();
-        x.body_doc = Some(rte::doc());
-        x.plain = u.get_c_plain();
-        x.tags = u.get_c_tag_on().iter().collect();
-        x
-    });
-    if let Some(t) = at {
-        o.send_at = Some(t);
-        u.set_sending(true);
-        u.set_c_status("".into());
-        let w = u.as_weak();
-        let gen = crate::autosave::begin();
-        std::thread::spawn(move || {
-            let res = c.send_message(&o);
-            let w2 = w.clone();
-            let _ = w.upgrade_in_event_loop(move |u| {
-                let queued = crate::autosave::finish(gen, None);
-                u.set_sending(false);
-                match res {
-                    Ok(_) => {
-                        u.set_composing(false);
-                        let when = chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&chrono::Local))
-                            .map(|d| crate::schedule::label(d, crate::settings::str_pref("timeFormat", "24h") == "12h", chrono::Local::now()))
-                            .unwrap_or_default();
-                        crate::mail::show_toast(&u, &format!("Scheduled to send at {when}"), false);
-                    }
-                    Err(e) => { u.set_c_status(e.into()); run_queued(&u, queued); }
-                }
-            });
-            crate::mail::load_mailboxes(w2, c, false);
-        });
-        return;
-    }
-    if delay > 0 && !c.supports_delayed_send() {
-        // Bulwark-style undo window kept in the app: send when the timer runs out.
-        u.set_composing(false);
-        let id = format!("local-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-        PENDING.with(|p| *p.borrow_mut() = Some((id.clone(), o.clone(), snapshot)));
-        crate::mail::show_toast(u, &format!("Sending in {delay} s…"), true);
-        let w = u.as_weak();
-        crate::ui_types::Timer::single_shot(std::time::Duration::from_secs(delay), move || {
-            let still = PENDING.with(|p| p.borrow().as_ref().is_some_and(|x| x.0 == id));
-            if !still { return; }
-            let Some((_, o, _)) = PENDING.with(|p| p.borrow_mut().take()) else { return };
-            let (w2, c2) = (w.clone(), c.clone());
-            std::thread::spawn(move || {
-                let res = c2.send_message(&o);
-                let w3 = w2.clone();
-                let c3 = c2.clone();
-                let _ = w2.upgrade_in_event_loop(move |u| match res {
-                    Ok(_) => {
-                        crate::mail::show_toast(&u, "Message sent", false);
-                        after_send(&u, c3);
-                    }
-                    Err(e) => crate::mail::show_error(&u, &format!("Not sent: {e}")),
-                });
-                crate::mail::load_mailboxes(w3, c2, false);
-            });
-        });
-        return;
-    }
-    o.hold_seconds = delay;
-    u.set_sending(true);
-    u.set_c_status("".into());
-    let w = u.as_weak();
-    let gen = crate::autosave::begin();
-    std::thread::spawn(move || {
-        let res = c.send_message(&o);
-        let w2 = w.clone();
-        let c3 = c.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let queued = crate::autosave::finish(gen, None);
-            u.set_sending(false);
-            if res.is_err() { run_queued(&u, queued); }
-            match res {
-                Ok(sub) => {
-                    u.set_composing(false);
-                    after_send(&u, c3);
-                    match sub {
-                        Some(id) => {
-                            PENDING.with(|p| *p.borrow_mut() = Some((id, o, snapshot)));
-                            crate::mail::show_toast(&u, "Sending…", true);
-                        }
-                        None => crate::mail::show_toast(&u, "Message sent", false),
-                    }
-                }
-                Err(e) => u.set_c_status(e.into()),
-            }
-        });
-        crate::mail::load_mailboxes(w2, c, false);
-    });
+/// The toast after a scheduled send was accepted.
+pub fn scheduled_toast(at: i64) -> String {
+    let when = chrono::DateTime::from_timestamp_millis(at).map(|d| d.with_timezone(&chrono::Local))
+        .map(|d| crate::schedule::label(d, crate::settings::str_pref("timeFormat", "24h") == "12h", chrono::Local::now()))
+        .unwrap_or_default();
+    format!("Scheduled to send at {when}")
 }
 
-/// A message went out (or a held one came back): the list and the open conversation show
-/// the reply without waiting for push (Bulwark refreshes the thread after sending).
-fn after_send(u: &AppWindow, c: Arc<Client>) {
-    if crate::unified::is_active(&c) || crate::mail::showing_unified() { crate::mail::sync(u.as_weak(), c); }
-    crate::refresh_open_thread(u);
+/// What an explicit save (or Close, `close`) does with content `key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveStep {
+    /// A save is on its way: this one is queued behind it.
+    Queued,
+    /// Closed before anything was typed: nothing is kept (Bulwark).
+    Nothing,
+    /// Autosave already stored all of it.
+    AlreadySaved,
+    /// Save now.
+    Save,
 }
 
-/// Undo the last held send and put the message back in the composer.
-pub fn undo_send(u: &AppWindow, c: Arc<Client>) {
-    let Some((id, o, snap)) = PENDING.with(|p| p.borrow_mut().take()) else { return };
-    u.set_toast("".into());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = if id.starts_with("local-") { Ok(None) } else { c.cancel_submission(&id) };
-        let c4 = c.clone();
-        let _ = w.upgrade_in_event_loop(move |u| match res {
-            Ok(restored) => {
-                after_send(&u, c4);
-                let (doc, plain, tags) = (snap.body_doc.clone().unwrap_or_default(), snap.plain, snap.tags.clone());
-                ST.with(|s| { *s.borrow_mut() = snap; s.borrow_mut().draft_id = restored; });
-                show_from_list(&u);
-                u.set_c_plain(plain);
-                u.set_c_read_receipt(o.read_receipt);
-                let (fname, femail) = o.from_override.clone().unwrap_or_default();
-                u.set_c_from_custom(o.from_override.is_some());
-                u.set_c_from_name(fname.into());
-                u.set_c_from_email(femail.into());
-                set_tag_on(&u, tags);
-                u.set_c_to(o.to.into()); u.set_c_cc(o.cc.clone().into()); u.set_c_bcc(o.bcc.clone().into());
-                u.set_c_show_ccbcc(!o.cc.is_empty() || !o.bcc.is_empty());
-                u.set_c_show_cc(!o.cc.is_empty());
-                u.set_c_show_bcc(!o.bcc.is_empty());
-                u.set_c_subject(o.subject.into()); rte::set_doc(&u, doc);
-                refresh_attachments(&u);
-                u.set_c_status("Sending was canceled.".into());
-                u.set_composing(true);
-                crate::autosave::start(&u, ST.with(|s| s.borrow().draft_id.is_some()));
-            }
-            Err(e) => crate::mail::show_error(&u, &format!("Too late to undo: {e}")),
-        });
-    });
-}
-
-pub fn save_draft(u: &AppWindow, c: Arc<Client>, close: bool) {
-    crate::chips::commit_all(u);
+pub fn save_step(close: bool, key: u64) -> SaveStep {
     if crate::autosave::in_flight() {
         crate::autosave::queue(crate::autosave::Queued::Save(close));
-        if close { u.set_composing(false); }
-        return;
+        return SaveStep::Queued;
     }
     let has_draft = ST.with(|s| s.borrow().draft_id.is_some());
-    if close && !has_draft && crate::autosave::unedited(u) {
-        // closed before anything was typed: nothing is kept (Bulwark)
-        u.set_composing(false);
-        return;
-    }
-    if has_draft && crate::autosave::is_saved(u) {
-        // autosave already stored all of it
-        u.set_c_status("Draft saved".into());
-        if close { u.set_composing(false); crate::mail::show_toast(u, "Draft saved", false); }
-        return;
-    }
-    run_save(u, c, false, close);
+    if close && !has_draft && crate::autosave::unedited(key) { return SaveStep::Nothing; }
+    if has_draft && crate::autosave::is_saved(key) { return SaveStep::AlreadySaved; }
+    SaveStep::Save
 }
 
-/// The debounced save while typing (src/autosave.rs decided it is due).
-pub fn autosave_now(u: &AppWindow) {
-    let Some(c) = CLIENT.with(|c| c.borrow().clone()) else { return };
-    // images still uploading have no blob yet: wait for them
-    if !u.get_c_plain() && rte::inline_images().iter().any(|i| i.1.is_none()) { return; }
-    if crate::recipients::parse_list(&format!("{},{},{}", u.get_c_to(), u.get_c_cc(), u.get_c_bcc())).is_empty()
-        && u.get_c_subject().trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()) {
-        return;
-    }
-    run_save(u, c, true, false);
+/// Whether the debounced save may run now: no image is still uploading and the composer holds
+/// something (a recipient, a subject, text or an attachment).
+pub fn worth_autosaving(f: &Fields) -> bool {
+    if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) { return false; }
+    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
+        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
 
-fn run_save(u: &AppWindow, c: Arc<Client>, auto: bool, close: bool) {
-    let o = outgoing(u);
-    let key = content_key(u);
-    let first = o.replaces_draft.is_none();
-    let gen = crate::autosave::begin_save(key);
-    let x = u.global::<crate::CompX>();
-    x.set_saved("Saving…".into());
-    if !auto { u.set_c_status("Saving…".into()); }
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = c.save_draft(&o, o.replaces_draft.as_deref());
-        let w2 = w.clone();
-        let c2 = c.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let mine = crate::autosave::gen() == gen;
-            let x = u.global::<crate::CompX>();
-            match &res {
-                Ok(id) if mine => {
-                    ST.with(|s| s.borrow_mut().draft_id = Some(id.clone()));
-                    x.set_saved(format!("Draft saved {}", chrono::Local::now().format("%H:%M")).into());
-                    u.set_c_saved_at(chrono::Local::now().format("%H:%M").to_string().into());
-                    if !auto { u.set_c_status("Draft saved".into()); }
-                    if close { u.set_composing(false); crate::mail::show_toast(&u, "Draft saved", false); }
-                }
-                Ok(_) => {}
-                Err(e) if mine => {
-                    // a quit waiting on this save sees the failure at once (src/desktop.rs)
-                    note_save_failed();
-                    x.set_saved("Draft not saved".into());
-                    if !auto || close { u.set_c_status(e.clone().into()); }
-                    if close { u.set_composing(true); }
-                }
-                Err(_) => {}
-            }
-            let queued = crate::autosave::finish(gen, res.as_ref().ok().map(|_| key));
-            run_queued(&u, queued);
-            if !mine { finish_orphan(&u, gen, res.as_ref().ok().cloned(), &c2); }
-            if first || !auto { crate::mail::load_mailboxes(w2, c2, false); }
-        });
-    });
+/// A save of this composer stored draft `id` (the next save replaces it). `gen`: the autosave
+/// generation the save began in (`autosave::begin_save`); a save of a composer that was replaced
+/// meanwhile is not this composer's draft (false: ignored).
+pub fn set_draft_id(id: &str, gen: u64) -> bool {
+    if crate::autosave::gen() != gen { return false; }
+    ST.with(|s| s.borrow_mut().draft_id = Some(id.to_string()));
+    true
 }
 
-/// The save of a composer that was replaced while it ran finished (`saved`: the draft it made):
-/// save the content the user had at the reset over it, or remove it when a discard waited.
-fn finish_orphan(u: &AppWindow, gen: u64, saved: Option<String>, c: &Arc<Client>) {
-    let Some((_, left, mut o, _)) = ORPHANS.with(|x| {
-        let mut x = x.borrow_mut();
-        x.iter().position(|o| o.0 == gen).map(|i| x.remove(i))
-    }) else { return };
-    use crate::autosave::Leftover;
-    let w = u.as_weak();
-    let c = c.clone();
-    match left {
-        Leftover::Discard => {
-            let Some(id) = saved.or(o.replaces_draft.clone()) else { return };
-            std::thread::spawn(move || { let _ = c.destroy(&[id]); crate::mail::load_mailboxes(w, c, false); });
-        }
-        Leftover::Save => {
-            if saved.is_some() { o.replaces_draft = saved; }
-            std::thread::spawn(move || {
-                let res = c.save_draft(&o, o.replaces_draft.as_deref());
-                let w2 = w.clone();
-                let _ = w.upgrade_in_event_loop(move |u| match res {
-                    Ok(_) => crate::mail::show_toast(&u, "Draft saved", false),
-                    Err(e) => crate::mail::show_error(&u, &format!("Draft not saved: {e}")),
-                });
-                crate::mail::load_mailboxes(w2, c, false);
-            });
-        }
-    }
-}
-
-/// What waited for a save: send, an explicit save, or a discard of the draft.
-fn run_queued(u: &AppWindow, q: Option<crate::autosave::Queued>) {
-    use crate::autosave::Queued;
-    match q {
-        Some(Queued::Send) => u.invoke_send_now(),
-        Some(Queued::Schedule(t)) => {
-            let Some(c) = CLIENT.with(|c| c.borrow().clone()) else { return };
-            send_scheduled(u, c, &crate::settings::Settings::load(), t);
-        }
-        Some(Queued::Save(close)) => u.invoke_save_draft(close),
-        Some(Queued::Discard) => u.invoke_discard_draft(),
-        None => {}
-    }
-}
-
-pub fn discard(u: &AppWindow, c: Arc<Client>) {
-    if crate::autosave::in_flight() {
-        // a save is creating the draft: remove it once it exists
-        crate::autosave::queue(crate::autosave::Queued::Discard);
-        u.set_composing(false);
-        return;
-    }
-    let draft = ST.with(|s| s.borrow_mut().draft_id.take());
-    u.set_composing(false);
-    if let Some(id) = draft {
-        let w = u.as_weak();
-        std::thread::spawn(move || {
-            let _ = c.destroy(&[id]);
-            // the list and folder state live on the UI thread
-            let w2 = w.clone();
-            let _ = w.upgrade_in_event_loop(move |_| { crate::mail::load_mailboxes(w2.clone(), c.clone(), false); crate::mail::sync(w2, c); });
-        });
-    }
-}
+/// Discard: the draft to destroy on the server, forgotten here.
+pub fn take_draft_id() -> Option<String> { ST.with(|s| s.borrow_mut().draft_id.take()) }
 
 #[cfg(test)]
 mod tests {
@@ -1361,8 +1004,8 @@ mod tests {
                 {"blobId": "BLOB-PDF", "type": "application/pdf", "name": "doc.pdf", "size": 10, "disposition": "attachment"}]})
     }
 
-    /// The pure steps of `open_draft` (it needs a window), in the same order and through the same
-    /// functions; the third item is what `open_draft` keeps as `quoted_inline`.
+    /// The steps of `start_draft`, in the same order and through the same functions; the third
+    /// item is what `start_draft` keeps as `quoted_inline`.
     fn reopen(m: &Value) -> (DraftBody, Doc, Vec<(String, Attachment)>) {
         let plan = draft_body(m);
         let doc = Doc { blocks: rte::html::import_with_quotes(&rte::html::clean_quoted_html(&plan.html)) };
@@ -1582,6 +1225,32 @@ mod tests {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn send_commits_typed_recipients_and_holds_for_undo() {
+        let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        match check_send(&mut f, &prefs, None, "") {
+            SendCheck::Go(o, delay) => {
+                assert_eq!(o.hold_seconds, delay, "undo send holds it");
+                assert!(o.to.contains("bob@example.org"), "{}", o.to);
+            }
+            SendCheck::Stop(s) => panic!("stopped: {s}"),
+            SendCheck::Queued => panic!("queued"),
+        }
+        assert!(f.typed[0].is_empty() && f.to.contains("bob@example.org"), "the typed address became a chip");
+        // a scheduled send is held until its time, not for undo
+        f.subject = "Hi again".into();
+        if let SendCheck::Go(o, _) = check_send(&mut f, &prefs, Some(4_000_000_000_000), "") { assert_eq!(o.hold_seconds, 0); assert!(o.send_at.is_some()); }
+    }
+
+    #[test]
+    fn a_draft_id_from_a_replaced_composer_is_ignored() {
+        let gen = crate::autosave::gen();
+        assert!(set_draft_id("d1", gen));
+        assert!(!set_draft_id("d2", gen + 1));
+        assert_eq!(take_draft_id().as_deref(), Some("d1"));
+    }
     fn w(s: &str) -> Option<String> { Some(s.to_string()) }
 
     #[test]
@@ -1635,16 +1304,17 @@ mod gate_tests {
 pub fn is_new_message() -> bool { ST.with(|s| s.borrow().kind_new) }
 
 /// The sender's name for {{sender_name}}: the custom sender's, else the selected identity's.
-pub fn sender_name(u: &AppWindow) -> String {
-    if u.get_c_from_custom() { return u.get_c_from_name().trim().to_string(); }
-    ST.with(|s| s.borrow().identity_names.get(u.get_c_from_index().max(0) as usize).cloned()).unwrap_or_default().trim().to_string()
+pub fn sender_name(f: &Fields) -> String {
+    if f.from_custom { return f.from_name.trim().to_string(); }
+    ST.with(|s| s.borrow().identity_names.get(f.from_index.max(0) as usize).cloned()).unwrap_or_default().trim().to_string()
 }
 
-/// A template picked this identity: select it and keep it when the identities are fetched again.
-pub fn choose_identity(u: &AppWindow, id: &str) {
-    // remembered even when the identities are not fetched yet: apply_identities applies it then
+/// A template picked this identity: kept when the identities are fetched again. Returns its
+/// From position when the identities are known already.
+pub fn choose_identity(id: &str) -> Option<usize> {
+    // remembered even when the identities are not fetched yet: set_identities applies it then
     ST.with(|s| s.borrow_mut().template_identity = Some(id.to_string()));
-    if let Some(i) = identity_position(id) { u.set_c_from_index(i as i32); }
+    identity_position(id)
 }
 
 /// Position of identity `id` in the composing account's From list.

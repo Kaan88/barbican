@@ -1,26 +1,19 @@
 //! Calendar tools around the grid (Bulwark calendar-agenda-view.tsx, task-list-view.tsx,
 //! task-modal.tsx, tasks-sidebar-filters.tsx, ical-import-modal.tsx, ical-subscription-modal.tsx
 //! with lib/calendar-subscription-sync.ts, lib/birthday-calendar.ts): the agenda, the tasks
-//! view and editor, .ics import, webcal subscriptions and the contact birthday calendar; and
-//! the wiring of every calendar_ext.slint callback.
-use crate::cal_editor::{self, Person};
+//! view and editor, .ics import, webcal subscriptions and the contact birthday calendar.
+use crate::cal_editor::Person;
 use crate::calendar::{self, Occ, BIRTHDAY_CAL, CAL};
 use crate::jmap::Client;
 use crate::recurrence::{self, parse_local, Rule};
-use crate::{AppWindow, CxAgendaRow, CxSub, CxTask};
+use crate::ui_types::Color;
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, Weekday};
 use serde_json::{json, Map, Value};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::cell::RefCell;
 use std::sync::Arc;
 
 thread_local! {
-    static SHARED: RefCell<Option<crate::Shared>> = const { RefCell::new(None) };
-    /// The "show birthday calendar" switch as the view last saw it (see [`birthday_calendar_switched`]).
+    /// The "show birthday calendar" switch as last seen (see [`birthday_calendar_switched`]).
     static BDAY_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static IMPORT: RefCell<Option<(String, Vec<Value>)>> = const { RefCell::new(None) };
-    static TASK_LISTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static IMPORT_TARGETS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The birth anniversary cards (name, emails, birthdays, group members) and their revisions.
@@ -30,11 +23,6 @@ struct Cards { list: Option<Arc<Vec<Value>>>, next: u64, shown: u64 }
 static CARDS: std::sync::Mutex<Cards> = std::sync::Mutex::new(Cards { list: None, next: 0, shown: 0 });
 
 fn cards() -> std::sync::MutexGuard<'static, Cards> { CARDS.lock().unwrap_or_else(|e| e.into_inner()) }
-
-/// The signed-in client (UI thread).
-pub fn client() -> Option<Arc<Client>> {
-    SHARED.with(|s| s.borrow().as_ref().and_then(|st| st.lock().unwrap().clone()))
-}
 
 // ---------------- people (contacts) ----------------
 
@@ -77,25 +65,13 @@ pub fn birthday_calendar_switched(on: bool) -> bool {
     on && was != Some(true)
 }
 
-/// Make sure the birthday calendar's cards are there and current, while the birthday calendar is
-/// on: read them (on a worker) when they were never read, or when push cannot keep them fresh (the
-/// contacts view was not loaded this session), or always with `force` (the switch was just turned
-/// on). A read that lands over newer cards is dropped, and the calendar redraws when it lands.
-pub fn ensure_people(u: &AppWindow, c: Arc<Client>, force: bool) {
-    if !crate::settings::bool_pref("showBirthdayCalendar", false) { return; }
-    if !force && !people().is_empty() && crate::livesync::followed(crate::livesync::View::Contacts) { return; }
-    let rev = people_read();
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let owner = c.state_key();
-        let r = fetch_people(&c);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            // signed out or switched meanwhile: another login's cards are not shown
-            if !crate::livesync::is_current(&owner) { return; }
-            // cards that arrived while this read ran (the contacts view's) are newer: kept
-            if let Ok(p) = r { if set_people_at(rev, p) { calendar::rebuild(&u); } }
-        });
-    });
+/// Whether the birthday calendar's cards must be read (with [`fetch_people`] at a revision from
+/// [`people_read`], put with [`set_people_at`]): only while the birthday calendar is on, and then
+/// when they were never read, or when push cannot keep them fresh (the contacts view was not
+/// loaded this session), or always with `force` (the switch was just turned on).
+pub fn people_wanted(force: bool) -> bool {
+    if !crate::settings::bool_pref("showBirthdayCalendar", false) { return false; }
+    force || people().is_empty() || !crate::livesync::followed(crate::livesync::View::Contacts)
 }
 
 fn card_name(c: &Value) -> String {
@@ -203,9 +179,28 @@ pub fn agenda_time(o: &Occ, day: NaiveDate, h12: bool) -> String {
     format!("until {}", calendar::fmt_time(o.end, h12))
 }
 
-pub fn render_agenda(u: &AppWindow, visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Value], h12: bool) {
-    let today = Local::now().date_naive();
-    let mut rows: Vec<CxAgendaRow> = vec![];
+/// One line of the agenda: a day's header on its first item (or alone on an empty today), then
+/// the item.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgendaRow {
+    pub header: String,
+    pub today: bool,
+    pub id: String,
+    pub title: String,
+    pub time: String,
+    pub location: String,
+    pub color: Color,
+    /// 0 event, 1 task, 2 read-only (birthday, subscription)
+    pub kind: i32,
+    pub done: bool,
+    pub empty: bool,
+}
+
+/// The agenda of [from, to): the `visible` items under each day they cover, all-day first, then
+/// by when they show that day; days without items are left out, except today. `subs` are the
+/// subscription calendars' ids.
+pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Value], subs: &[String], h12: bool, today: NaiveDate) -> Vec<AgendaRow> {
+    let mut rows: Vec<AgendaRow> = vec![];
     let mut d = from;
     while d < to {
         let ds = d.and_hms_opt(0, 0, 0).unwrap();
@@ -219,23 +214,22 @@ pub fn render_agenda(u: &AppWindow, visible: &[Occ], from: NaiveDate, to: NaiveD
             let header = if d == today { "Today".to_string() } else if d == today + Duration::days(1) { "Tomorrow".to_string() } else { d.format("%A, %B %-d").to_string() };
             let mut first = true;
             if day.is_empty() {
-                rows.push(CxAgendaRow { header: header.clone().into(), today: d == today, empty: true, ..Default::default() });
+                rows.push(AgendaRow { header: header.clone(), today: d == today, empty: true, ..Default::default() });
             }
             for o in day {
-                let color = if o.calendar == BIRTHDAY_CAL { calendar::calendar_color_of(BIRTHDAY_CAL) } else {
-                    cals.iter().position(|c| c["id"] == o.calendar.as_str()).map(|_| calendar::calendar_color_of(&o.calendar)).unwrap_or(crate::ui_types::Color::from_rgb_u8(0x3b, 0x82, 0xf6))
-                };
-                rows.push(CxAgendaRow {
-                    header: if first { header.clone().into() } else { "".into() }, today: d == today,
-                    id: o.id.clone().into(), title: if o.kind == 1 { agenda_task_title(&o.title) } else { o.title.as_str() }.into(), time: agenda_time(o, d, h12).into(), location: o.location.clone().into(),
-                    color, kind: if o.kind == 1 { 1 } else if o.kind == 2 || is_subscription(&o.calendar) { 2 } else { 0 }, done: o.done, empty: false,
+                let color = if o.calendar == BIRTHDAY_CAL || cals.iter().any(|c| c["id"] == o.calendar.as_str()) { calendar::color_for(cals, &o.calendar) }
+                    else { Color::from_rgb_u8(0x3b, 0x82, 0xf6) };
+                rows.push(AgendaRow {
+                    header: if first { header.clone() } else { String::new() }, today: d == today,
+                    id: o.id.clone(), title: if o.kind == 1 { agenda_task_title(&o.title) } else { o.title.as_str() }.to_string(), time: agenda_time(o, d, h12), location: o.location.clone(),
+                    color, kind: if o.kind == 1 { 1 } else if o.kind == 2 || subs.contains(&o.calendar) { 2 } else { 0 }, done: o.done, empty: false,
                 });
                 first = false;
             }
         }
         d += Duration::days(1);
     }
-    u.global::<crate::CalX>().set_agenda(ModelRc::new(VecModel::from(rows)));
+    rows
 }
 
 // ---------------- tasks view ----------------
@@ -267,17 +261,11 @@ pub fn task_matches(t: &Value, filter: i32, today: NaiveDate) -> bool {
     match filter { 1 => !finished, 2 => is_overdue(t, today), 3 => t["progress"] == "completed", _ => true }
 }
 
-thread_local! {
-    /// The day picked in the mini month while the Tasks view is showing: only tasks due that day.
-    static TASK_DAY: std::cell::Cell<Option<NaiveDate>> = const { std::cell::Cell::new(None) };
-}
-
-pub fn task_day() -> Option<NaiveDate> { TASK_DAY.with(|d| d.get()) }
-
-/// Picking the same day again (or "clear") lifts the filter.
-pub fn toggle_task_day(how: &str) {
+/// The day picked in the mini month while the Tasks view shows (only tasks due that day) after a
+/// pick `how` (a date, or "clear"): picking the same day again (or "clear") lifts the filter.
+pub fn toggle_task_day(current: Option<NaiveDate>, how: &str) -> Option<NaiveDate> {
     let picked = NaiveDate::parse_from_str(how, "%Y-%m-%d").ok();
-    TASK_DAY.with(|d| d.set(if picked.is_none() || d.get() == picked { None } else { picked }));
+    if picked.is_none() || current == picked { None } else { picked }
 }
 
 /// Whether a task is due on `day` (the list a mini-month pick shows).
@@ -290,36 +278,47 @@ pub fn agenda_task_title(title: &str) -> &str {
     title.strip_prefix(['\u{2713}', '\u{25CB}']).map(str::trim_start).unwrap_or(title)
 }
 
-pub fn render_tasks_view(u: &AppWindow) {
-    let x = u.global::<crate::CalX>();
-    let filter = x.get_task_filter();
-    let day = task_day();
-    x.set_task_day_label(day.map(|d| d.format("Due %a, %b %-d").to_string()).unwrap_or_default().into());
-    let today = Local::now().date_naive();
-    let hidden = calendar::hidden();
-    let h12 = calendar::h12();
-    let tasks: Vec<Value> = calendar::with_raw(|r| r.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e))).cloned().collect());
+/// One task of the Tasks view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskItem {
+    pub id: String,
+    pub title: String,
+    pub notes: String,
+    pub due: String,
+    /// 0 dim, 1 today (accent), 2 overdue (rose)
+    pub due_tone: i32,
+    pub done: bool,
+    /// 0 none, 1 high, 2 medium, 3 low
+    pub priority: i32,
+    pub list: String,
+    pub color: Color,
+}
+
+/// The Tasks view: the tasks of `events` outside `hidden` calendars that `filter` (see
+/// [`task_matches`]) and the picked `day` let through, open first, by due date, priority and
+/// title; and how many tasks each of the four filters lists.
+#[allow(clippy::too_many_arguments)]
+pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::HashSet<String>, filter: i32, day: Option<NaiveDate>, today: NaiveDate, h12: bool) -> (Vec<TaskItem>, Vec<i32>) {
+    let tasks: Vec<&Value> = events.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e))).collect();
     let counts: Vec<i32> = (0..4).map(|f| tasks.iter().filter(|t| task_matches(t, f, today)).count() as i32).collect();
-    let mut list: Vec<&Value> = tasks.iter().filter(|t| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
+    let mut list: Vec<&Value> = tasks.into_iter().filter(|t| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
     list.sort_by_key(|t| (t["progress"] == "completed" || t["progress"] == "cancelled", t["due"].as_str().unwrap_or("9999").to_string(),
         match t["priority"].as_i64().unwrap_or(0) { 0 => 10, p => p }, t["title"].as_str().unwrap_or("").to_lowercase()));
-    let cals = calendar::calendars();
-    let rows: Vec<CxTask> = list.iter().map(|t| {
+    let rows = list.iter().map(|t| {
         let (due, tone) = due_label(t, today, h12);
         let cal = calendar::first_calendar(t);
-        CxTask {
+        TaskItem {
             id: t["id"].as_str().unwrap_or("").into(),
             title: t["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)").into(),
             notes: t["description"].as_str().unwrap_or("").lines().next().unwrap_or("").into(),
-            due: due.into(), due_tone: tone,
+            due, due_tone: tone,
             done: t["progress"] == "completed",
             priority: priority_level(t["priority"].as_i64().unwrap_or(0)),
             list: cals.iter().find(|c| c["id"] == cal.as_str()).and_then(|c| c["name"].as_str()).unwrap_or("").into(),
-            color: calendar::calendar_color_of(&cal),
+            color: calendar::color_for(cals, &cal),
         }
     }).collect();
-    x.set_tasks(ModelRc::new(VecModel::from(rows)));
-    x.set_task_counts(ModelRc::new(VecModel::from(counts)));
+    (rows, counts)
 }
 
 /// A date at the end of a quick task's title (Bulwark parseTaskDue): "today", "tomorrow", a
@@ -355,66 +354,59 @@ pub fn parse_task_due(text: &str, today: NaiveDate) -> Option<(String, NaiveDate
     Some((keep(1), today + Duration::days(if ahead == 0 { 7 } else { ahead })))
 }
 
-pub fn task_quick_changed(u: &AppWindow, t: &str) {
-    let label = parse_task_due(t, Local::now().date_naive()).map(|(_, d)| format!("Due {}", d.format("%a, %b %-d"))).unwrap_or_default();
-    u.global::<crate::CalX>().set_task_quick_due(label.into());
+/// The "Due Fri, Nov 20" hint under the quick-task field (empty without a date).
+pub fn quick_due_label(t: &str, today: NaiveDate) -> String {
+    parse_task_due(t, today).map(|(_, d)| format!("Due {}", d.format("%a, %b %-d"))).unwrap_or_default()
 }
 
-pub fn task_quick_add(u: &AppWindow, c: Arc<Client>, t: &str) {
-    let (title, due) = match parse_task_due(t, Local::now().date_naive()) { Some((t, d)) => (t, d.format("%Y-%m-%d").to_string()), None => (t.trim().to_string(), String::new()) };
-    if title.is_empty() { return; }
-    let x = u.global::<crate::CalX>();
-    x.set_task_quick("".into());
-    x.set_task_quick_due("".into());
-    calendar::add_task(u, c, &title, &due);
+/// A quick task's title and due date (YYYY-MM-DD, or empty); `None` for an empty title.
+pub fn quick_task(t: &str, today: NaiveDate) -> Option<(String, String)> {
+    let (title, due) = match parse_task_due(t, today) { Some((t, d)) => (t, d.format("%Y-%m-%d").to_string()), None => (t.trim().to_string(), String::new()) };
+    (!title.is_empty()).then_some((title, due))
 }
 
 const TASK_ALERT_MIN: [i64; 7] = [-1, 0, 5, 15, 30, 60, 1440];
 
-/// Open the task editor (`id` empty: a new task).
-pub fn open_task(u: &AppWindow, id: &str) {
-    let x = u.global::<crate::CalX>();
-    let cals = calendar::calendars();
-    let lists: Vec<&Value> = cals.iter().filter(|c| c["_shared"] != true && !is_subscription(c["id"].as_str().unwrap_or(""))).collect();
-    TASK_LISTS.with(|l| *l.borrow_mut() = lists.iter().map(|c| c["id"].as_str().unwrap_or("").to_string()).collect());
-    x.set_te_lists(ModelRc::new(VecModel::from(lists.iter().map(|c| crate::ui_types::SharedString::from(c["name"].as_str().unwrap_or("Calendar"))).collect::<Vec<_>>())));
-    let t = if id.is_empty() { None } else { calendar::raw_event(id) };
-    let def = calendar::default_task_list();
-    let list_of = |cid: &str| lists.iter().position(|c| c["id"] == cid).unwrap_or(0) as i32;
-    match t {
-        Some(t) => {
-            let due = t["due"].as_str().and_then(parse_local);
-            x.set_te_id(id.into());
-            x.set_te_title(t["title"].as_str().unwrap_or("").into());
-            x.set_te_notes(t["description"].as_str().unwrap_or("").into());
-            x.set_te_due_date(due.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default().into());
-            let timed = due.is_some() && t["showWithoutTime"] != true && due.is_some_and(|d| d.time() != NaiveTime::MIN || t["showWithoutTime"] == false);
-            x.set_te_has_time(timed);
-            x.set_te_due_time(due.filter(|_| timed).map(|d| d.format("%H:%M").to_string()).unwrap_or_else(|| "09:00".into()).into());
-            x.set_te_priority(priority_level(t["priority"].as_i64().unwrap_or(0)));
-            x.set_te_progress(match t["progress"].as_str() { Some("in-process") => 1, Some("completed") => 2, Some("cancelled") => 3, _ => 0 });
-            x.set_te_list(list_of(&calendar::first_calendar(&t)));
-            let rule = t["recurrenceRules"][0]["frequency"].as_str().unwrap_or("");
-            x.set_te_repeat(match rule { "daily" => 1, "weekly" => 2, "monthly" => 3, "yearly" => 4, _ => 0 });
-            let alert = t["alerts"].as_object().and_then(|m| m.values().next()).and_then(|a| a["trigger"]["offset"].as_str()).and_then(crate::reminders::offset_ms);
-            x.set_te_alert(alert.and_then(|ms| TASK_ALERT_MIN.iter().position(|m| *m >= 0 && *m * 60_000 == -ms)).unwrap_or(0) as i32);
-        }
-        None => {
-            x.set_te_id("".into());
-            x.set_te_title("".into());
-            x.set_te_notes("".into());
-            x.set_te_due_date("".into());
-            x.set_te_has_time(false);
-            x.set_te_due_time("09:00".into());
-            x.set_te_priority(0);
-            x.set_te_progress(0);
-            x.set_te_list(def.as_deref().map(list_of).unwrap_or(0));
-            x.set_te_repeat(0);
-            x.set_te_alert(0);
-        }
+/// The lists a task can go in: the user's own calendars, not subscriptions (`subs`).
+pub fn own_lists<'a>(cals: &'a [Value], subs: &[String]) -> Vec<&'a Value> {
+    cals.iter().filter(|c| c["_shared"] != true && !subs.iter().any(|s| c["id"] == s.as_str())).collect()
+}
+
+/// What the task editor shows for a task (the inverse of [`task_fields`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskForm {
+    pub title: String,
+    pub notes: String,
+    pub due_date: String,
+    pub has_time: bool,
+    pub due_time: String,
+    /// 0 none, 1 high, 2 medium, 3 low
+    pub priority: i32,
+    /// 0 needs action, 1 in process, 2 completed, 3 cancelled
+    pub progress: i32,
+    /// 0 none, 1 daily, 2 weekly, 3 monthly, 4 yearly
+    pub repeat: i32,
+    /// index into the reminder choices (0 none)
+    pub alert: i32,
+}
+
+/// The editor's fields of a task (`None`: a new one).
+pub fn task_form(t: Option<&Value>) -> TaskForm {
+    let Some(t) = t else { return TaskForm { due_time: "09:00".into(), ..Default::default() } };
+    let due = t["due"].as_str().and_then(parse_local);
+    let timed = due.is_some() && t["showWithoutTime"] != true && due.is_some_and(|d| d.time() != NaiveTime::MIN || t["showWithoutTime"] == false);
+    let alert = t["alerts"].as_object().and_then(|m| m.values().next()).and_then(|a| a["trigger"]["offset"].as_str()).and_then(crate::reminders::offset_ms);
+    TaskForm {
+        title: t["title"].as_str().unwrap_or("").into(),
+        notes: t["description"].as_str().unwrap_or("").into(),
+        due_date: due.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+        has_time: timed,
+        due_time: due.filter(|_| timed).map(|d| d.format("%H:%M").to_string()).unwrap_or_else(|| "09:00".into()),
+        priority: priority_level(t["priority"].as_i64().unwrap_or(0)),
+        progress: match t["progress"].as_str() { Some("in-process") => 1, Some("completed") => 2, Some("cancelled") => 3, _ => 0 },
+        repeat: match t["recurrenceRules"][0]["frequency"].as_str().unwrap_or("") { "daily" => 1, "weekly" => 2, "monthly" => 3, "yearly" => 4, _ => 0 },
+        alert: alert.and_then(|ms| TASK_ALERT_MIN.iter().position(|m| *m >= 0 && *m * 60_000 == -ms)).unwrap_or(0) as i32,
     }
-    x.set_te_status("".into());
-    x.set_te_open(true);
 }
 
 /// The task the editor holds, as JSCalendar Task fields (null clears on an edit).
@@ -451,36 +443,20 @@ pub fn task_fields(title: &str, notes: &str, due: &str, time: Option<&str>, prio
     Ok(m)
 }
 
-pub fn task_save(u: &AppWindow, c: Arc<Client>) {
-    let x = u.global::<crate::CalX>();
-    if x.get_te_title().trim().is_empty() { x.set_te_status("Give the task a title.".into()); return; }
-    let time = x.get_te_has_time().then(|| x.get_te_due_time().to_string());
-    let fields = match task_fields(&x.get_te_title(), &x.get_te_notes(), &x.get_te_due_date(), time.as_deref(), x.get_te_priority(), x.get_te_progress(), x.get_te_repeat(), x.get_te_alert(), &crate::agent::local_tz()) {
-        Ok(f) => f, Err(e) => { x.set_te_status(e.into()); return }
-    };
-    let Some(list) = TASK_LISTS.with(|l| l.borrow().get(x.get_te_list().max(0) as usize).cloned()) else { x.set_te_status("Choose a list.".into()); return };
-    let id = x.get_te_id().to_string();
-    x.set_te_open(false);
+/// Save the task editor's `fields` (from [`task_fields`]) into list `list` (namespaced calendar
+/// id): a new task when `id` is empty, else an update of task `id`. Blocking.
+pub fn save_task(c: &Client, id: &str, list: &str, fields: Map<String, Value>) -> Result<(), String> {
     if id.is_empty() {
         let mut t = Value::Object(fields);
         t["@type"] = json!("Task");
         t["uid"] = json!(calendar::new_uid());
         if let Some(o) = t.as_object_mut() { o.retain(|_, v| !v.is_null()); }
-        calendar::create_in(u, c.clone(), &list, t, "Task not added");
-    } else {
-        let mut f = fields;
-        let (_, raw) = calendar::split_ns(&list);
-        f.insert("calendarIds".into(), json!({ raw: true }));
-        calendar::set_call(u, c.clone(), "CalendarEvent/set", json!({"update": {id: Value::Object(f)}}), "Task not saved");
+        return calendar::create_in(c, list, t);
     }
-    crate::reminders::changed(u.as_weak(), c);
-}
-
-pub fn task_delete(u: &AppWindow, c: Arc<Client>) {
-    let x = u.global::<crate::CalX>();
-    let id = x.get_te_id().to_string();
-    x.set_te_open(false);
-    if !id.is_empty() { calendar::delete_task(u, c, &id); }
+    let mut f = fields;
+    let (_, raw) = calendar::split_ns(list);
+    f.insert("calendarIds".into(), json!({ raw: true }));
+    calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: Value::Object(f)}}))
 }
 
 // ---------------- import (.ics) ----------------
@@ -590,24 +566,6 @@ fn create_batch(c: &Client, acc: &str, events: Vec<Value>) -> (usize, Option<Str
     (made, err)
 }
 
-pub fn import_begin(u: &AppWindow) {
-    let x = u.global::<crate::CalX>();
-    let cals = calendar::calendars();
-    let targets: Vec<&Value> = cals.iter().filter(|c| c["_shared"] != true && !is_subscription(c["id"].as_str().unwrap_or(""))).collect();
-    x.set_imp_calendars(ModelRc::new(VecModel::from(targets.iter().map(|c| crate::ui_types::SharedString::from(c["name"].as_str().unwrap_or("Calendar"))).collect::<Vec<_>>())));
-    x.set_imp_calendar(targets.iter().position(|c| c["isDefault"] == true).unwrap_or(0) as i32);
-    IMPORT_TARGETS.with(|l| *l.borrow_mut() = targets.iter().map(|c| c["id"].as_str().unwrap_or("").to_string()).collect());
-    IMPORT.with(|i| *i.borrow_mut() = None);
-    x.set_imp_file("".into());
-    x.set_imp_info("".into());
-    x.set_imp_status("".into());
-    x.set_imp_ready(false);
-    x.set_imp_busy(false);
-    x.set_imp_alerts("".into());
-    x.set_imp_keep_alerts(true);
-    x.set_imp_open(true);
-}
-
 /// The line that asks whether to keep the file's reminders; empty when no event in it has any.
 pub fn alerts_note(list: &[Value]) -> String {
     match list.iter().filter(|e| has_alerts(e)).count() {
@@ -617,91 +575,43 @@ pub fn alerts_note(list: &[Value]) -> String {
     }
 }
 
-pub fn import_choose(u: &AppWindow, c: Arc<Client>) {
-    let picked = if crate::automation::enabled() { crate::automation::pick_files() } else {
-        rfd::FileDialog::new().add_filter("iCalendar", &["ics", "ical", "ifb", "icalendar"]).pick_file().map(|p| vec![p])
-    };
-    let Some(path) = picked.and_then(|v| v.into_iter().next()) else { return };
-    let x = u.global::<crate::CalX>();
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    x.set_imp_file(name.clone().into());
-    x.set_imp_info("Reading…".into());
-    x.set_imp_alerts("".into());
-    x.set_imp_ready(false);
-    x.set_imp_busy(true);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let res = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| parse_ics(&c, b));
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let x = u.global::<crate::CalX>();
-            x.set_imp_busy(false);
-            match res {
-                Ok(list) if !list.is_empty() => {
-                    let n = list.len();
-                    x.set_imp_alerts(alerts_note(&list).into());
-                    x.set_imp_keep_alerts(true);
-                    IMPORT.with(|i| *i.borrow_mut() = Some((name, list)));
-                    x.set_imp_info(format!("{n} event{} found", if n == 1 { "" } else { "s" }).into());
-                    x.set_imp_ready(true);
-                }
-                Ok(_) => { x.set_imp_info("".into()); x.set_imp_status("There are no events in this file.".into()); }
-                Err(e) => { x.set_imp_info("".into()); x.set_imp_status(e.into()); }
+/// What an import did: (created, linked, skipped, first refusal).
+pub type Imported = (usize, usize, usize, Option<String>);
+
+/// Import parsed events into calendar `target` (namespaced id), with or without the file's alerts
+/// (asked only when the file has some; the answer defaults to keeping them). A uid is unique across
+/// calendars on Stalwart: one already in the target is skipped, one in another calendar is linked
+/// to the target too, the rest is created. Blocking.
+pub fn import_events(c: &Client, target: &str, list: Vec<Value>, keep_alerts: bool) -> Result<Imported, String> {
+    let (acc, raw) = calendar::server_ref(c, target);
+    let known = existing_uids(c, &acc)?;
+    let mut seen = std::collections::HashSet::new();
+    let (mut skipped, mut linked, mut new) = (0, 0, vec![]);
+    for e in list {
+        let uid = e["uid"].as_str().unwrap_or("").to_string();
+        if !uid.is_empty() && !seen.insert(uid.clone()) { skipped += 1; continue; }
+        match known.iter().find(|(u, _, _)| !uid.is_empty() && *u == uid) {
+            Some((_, _, cals)) if cals.get(&raw).is_some() => skipped += 1,
+            Some((_, id, cals)) => {
+                let mut ci = cals.clone();
+                ci[&raw] = json!(true);
+                if c.update("CalendarEvent/set", &acc, vec![(id.clone(), json!({"calendarIds": ci}))]).is_ok_and(|(n, _)| n > 0) { linked += 1; }
             }
-        });
-    });
+            None => new.push(import_event(&e, &raw, keep_alerts)),
+        }
+    }
+    let (made, err) = create_batch(c, &acc, new);
+    Ok((made, linked, skipped, err))
 }
 
-pub fn import_run(u: &AppWindow, c: Arc<Client>) {
-    let x = u.global::<crate::CalX>();
-    let Some((_, list)) = IMPORT.with(|i| i.borrow().clone()) else { return };
-    let Some(target) = IMPORT_TARGETS.with(|l| l.borrow().get(x.get_imp_calendar().max(0) as usize).cloned()) else { return };
-    // asked only when the file has reminders; the answer defaults to keeping them (D-M4-09)
-    let keep_alerts = x.get_imp_alerts().is_empty() || x.get_imp_keep_alerts();
-    x.set_imp_busy(true);
-    x.set_imp_status("".into());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let (acc, raw) = calendar::server_ref(&c, &target);
-        let res: Result<(usize, usize, usize, Option<String>), String> = (|| {
-            // a uid is unique across calendars on Stalwart: one in the target is skipped, one in
-            // another calendar is linked to the target too, the rest is created
-            let known = existing_uids(&c, &acc)?;
-            let mut seen = std::collections::HashSet::new();
-            let (mut skipped, mut linked, mut new) = (0, 0, vec![]);
-            for e in list {
-                let uid = e["uid"].as_str().unwrap_or("").to_string();
-                if !uid.is_empty() && !seen.insert(uid.clone()) { skipped += 1; continue; }
-                match known.iter().find(|(u, _, _)| !uid.is_empty() && *u == uid) {
-                    Some((_, _, cals)) if cals.get(&raw).is_some() => skipped += 1,
-                    Some((_, id, cals)) => {
-                        let mut ci = cals.clone();
-                        ci[&raw] = json!(true);
-                        if c.update("CalendarEvent/set", &acc, vec![(id.clone(), json!({"calendarIds": ci}))]).is_ok_and(|(n, _)| n > 0) { linked += 1; }
-                    }
-                    None => new.push(import_event(&e, &raw, keep_alerts)),
-                }
-            }
-            let (made, err) = create_batch(&c, &acc, new);
-            Ok((made, linked, skipped, err))
-        })();
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let x = u.global::<crate::CalX>();
-            x.set_imp_busy(false);
-            match res {
-                Ok((made, linked, skipped, err)) => {
-                    let mut s = format!("Imported {made} event{}", if made == 1 { "" } else { "s" });
-                    if linked > 0 { s += &format!(", added {linked} existing"); }
-                    if skipped > 0 { s += &format!(", {skipped} already there"); }
-                    if let Some(e) = err { s += &format!(". Some failed: {e}"); }
-                    x.set_imp_status(format!("{s}.").into());
-                    x.set_imp_ready(false);
-                    calendar::load(w2, c);
-                }
-                Err(e) => x.set_imp_status(format!("Import failed: {e}").into()),
-            }
-        });
-    });
+/// "Imported 3 events, added 1 existing, 2 already there."
+pub fn import_summary(r: &Imported) -> String {
+    let (made, linked, skipped, err) = r;
+    let mut s = format!("Imported {made} event{}", if *made == 1 { "" } else { "s" });
+    if *linked > 0 { s += &format!(", added {linked} existing"); }
+    if *skipped > 0 { s += &format!(", {skipped} already there"); }
+    if let Some(e) = err { s += &format!(". Some failed: {e}"); }
+    format!("{s}.")
 }
 
 // ---------------- webcal subscriptions ----------------
@@ -725,9 +635,10 @@ fn save_subscriptions(c: &Client, mine: Vec<Value>) {
     crate::reminders::save_state(&st);
 }
 
-thread_local! { static SUB_CALS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
-
-pub fn is_subscription(cal_id: &str) -> bool { SUB_CALS.with(|s| s.borrow().iter().any(|x| x == cal_id)) }
+/// The calendars of these subscriptions.
+pub fn subscription_calendars(subs: &[Value]) -> Vec<String> {
+    subs.iter().filter_map(|x| x["calendarId"].as_str().map(String::from)).collect()
+}
 
 /// webcal(s):// is fetched over https.
 pub fn normalize_feed_url(url: &str) -> Option<String> {
@@ -737,38 +648,20 @@ pub fn normalize_feed_url(url: &str) -> Option<String> {
     (u.starts_with("https://") || u.starts_with("http://")).then_some(u).filter(|x| x.len() > 10 && !x.contains(char::is_whitespace))
 }
 
-fn render_subs(u: &AppWindow, c: &Client) {
-    let subs = subscriptions(c);
-    SUB_CALS.with(|s| *s.borrow_mut() = subs.iter().filter_map(|x| x["calendarId"].as_str().map(String::from)).collect());
-    let rows: Vec<CxSub> = subs.iter().map(|s| CxSub {
-        id: s["id"].as_str().unwrap_or("").into(), name: s["name"].as_str().unwrap_or("").into(),
-        color: calendar::hex_color(s["color"].as_str().unwrap_or("")).unwrap_or(crate::ui_types::Color::from_rgb_u8(0x3b, 0x82, 0xf6)),
-        info: s["lastRefreshed"].as_i64().map(|t| format!("Updated {}", chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&Local).format("%b %-d %H:%M").to_string()).unwrap_or_default())).unwrap_or_default().into(),
-    }).collect();
-    u.global::<crate::CalX>().set_subs(ModelRc::new(VecModel::from(rows)));
+/// "Updated Nov 20 14:05" under a subscription (empty before its first refresh).
+pub fn sub_info(s: &Value) -> String {
+    s["lastRefreshed"].as_i64().map(|t| format!("Updated {}", chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&Local).format("%b %-d %H:%M").to_string()).unwrap_or_default())).unwrap_or_default()
 }
 
-fn color_hex(c: crate::ui_types::Color) -> String { format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue()) }
+pub fn color_hex(c: Color) -> String { format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue()) }
 
-pub fn sub_begin(u: &AppWindow, id: &str) {
-    let x = u.global::<crate::CalX>();
-    let s = client().map(|c| subscriptions(&c)).unwrap_or_default().into_iter().find(|s| s["id"] == id);
-    x.set_sub_id(id.into());
-    x.set_sub_url(s.as_ref().and_then(|s| s["url"].as_str()).unwrap_or("").into());
-    x.set_sub_name(s.as_ref().and_then(|s| s["name"].as_str()).unwrap_or("").into());
-    let colors: Vec<String> = x.get_sub_colors().iter().map(color_hex).collect();
-    x.set_sub_color(s.as_ref().and_then(|s| s["color"].as_str()).and_then(|c| colors.iter().position(|x| x.eq_ignore_ascii_case(c))).unwrap_or(0) as i32);
-    x.set_sub_interval(s.as_ref().and_then(|s| s["refreshInterval"].as_i64()).and_then(|m| INTERVALS.iter().position(|i| *i == m)).unwrap_or(2) as i32);
-    x.set_sub_status(s.as_ref().and_then(|s| s["error"].as_str()).map(|e| format!("Last refresh failed: {e}")).unwrap_or_default().into());
-    x.set_sub_busy(false);
-    sub_url_changed(u, &x.get_sub_url());
-    x.set_sub_open(true);
-}
+/// The refresh choices of the subscription dialog, in minutes.
+pub const SUB_INTERVALS: [i64; 5] = INTERVALS;
 
-/// The address field changed: a plain http address gets its warning under the field at once.
-pub fn sub_url_changed(u: &AppWindow, text: &str) {
+/// The warning under the address field for a plain http address (empty otherwise).
+pub fn url_warning(text: &str) -> &'static str {
     let plain = normalize_feed_url(text).is_some_and(|x| crate::feed_guard::is_plain_http(&x));
-    u.global::<crate::CalX>().set_sub_warning(if plain { crate::feed_guard::PLAIN_HTTP_WARNING } else { "" }.into());
+    if plain { crate::feed_guard::PLAIN_HTTP_WARNING } else { "" }
 }
 
 /// The feed's events into the subscription calendar: new ones created, gone ones removed,
@@ -887,196 +780,90 @@ fn refresh_error(failed: &[String]) -> String {
     format!("{n} change{} could not be applied ({})", if n == 1 { "" } else { "s" }, failed.iter().take(3).cloned().collect::<Vec<_>>().join("; "))
 }
 
-pub fn sub_save(u: &AppWindow, c: Arc<Client>) {
-    let x = u.global::<crate::CalX>();
-    let Some(url) = normalize_feed_url(&x.get_sub_url()) else { x.set_sub_status("Enter a webcal:// or https:// address.".into()); return };
+/// Subscribe to a feed (`id` empty) or change subscription `id`: the address, name, colour
+/// ("#rrggbb") and refresh interval in minutes. A new subscription gets a calendar of its own,
+/// removed again when the first fetch fails. Returns the message to show (with the plain-http
+/// warning when the address is not encrypted). Blocking.
+pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &str, interval: i64) -> Result<String, String> {
+    let url = normalize_feed_url(url).ok_or("Enter a webcal:// or https:// address.")?;
     // a local address or name is refused at once (the fetch checks the resolved addresses too)
-    if let Err(r) = crate::feed_guard::precheck(&url) { x.set_sub_status(r.message().into()); return; }
-    let name = x.get_sub_name().trim().to_string();
-    if name.is_empty() { x.set_sub_status("Give the calendar a name.".into()); return; }
-    let color = x.get_sub_colors().row_data(x.get_sub_color().max(0) as usize).map(color_hex).unwrap_or_else(|| "#3b82f6".into());
-    let interval = INTERVALS[x.get_sub_interval().clamp(0, 4) as usize];
-    let id = x.get_sub_id().to_string();
-    x.set_sub_busy(true);
+    crate::feed_guard::precheck(&url).map_err(|r| r.message().to_string())?;
+    let name = name.trim().to_string();
+    if name.is_empty() { return Err("Give the calendar a name.".into()); }
     let plain = crate::feed_guard::is_plain_http(&url);
-    x.set_sub_status(if id.is_empty() { "Subscribing…" } else { "Saving…" }.into());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let acc = c.account_for(CAL);
-        let mut subs = subscriptions(&c);
-        let res: Result<String, String> = (|| {
-            if let Some(s) = subs.iter_mut().find(|s| s["id"] == id.as_str()) {
-                let url_changed = s["url"] != url.as_str();
-                let cal = s["calendarId"].as_str().unwrap_or("").to_string();
-                let (cacc, craw) = calendar::server_ref(&c, &cal);
-                c.call(json!([["Calendar/set", {"accountId": cacc, "update": {craw: {"name": name, "color": color}}}, "u"]]))?;
-                s["url"] = json!(url); s["name"] = json!(name); s["color"] = json!(color); s["refreshInterval"] = json!(interval);
-                if url_changed { let s2 = s.clone(); refresh_feed(&c, &s2)?; s["lastRefreshed"] = json!(chrono::Utc::now().timestamp_millis()); }
-                return Ok("Subscription saved.".into());
-            }
-            // a calendar of its own; removed again when the first fetch fails
-            let r = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"c": {"name": name, "color": color, "isVisible": true, "isSubscribed": true}}}, "c"]]))?;
-            let cal = r[0][1]["created"]["c"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["c"]))?;
-            let sub = json!({"id": calendar::new_uid(), "url": url, "calendarId": cal, "accountId": acc, "owner": owner(&c), "name": name, "color": color,
-                "refreshInterval": interval, "lastRefreshed": chrono::Utc::now().timestamp_millis()});
-            match refresh_feed(&c, &sub) {
-                Ok(n) => { subs.push(sub); Ok(format!("Subscribed: {n} event{} added.", if n == 1 { "" } else { "s" })) }
-                Err(e) => {
-                    let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [cal], "onDestroyRemoveEvents": true}, "d"]]));
-                    Err(e)
-                }
-            }
-        })();
-        if res.is_ok() { save_subscriptions(&c, subs); }
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let x = u.global::<crate::CalX>();
-            x.set_sub_busy(false);
-            match res {
-                Ok(msg) => {
-                    x.set_sub_open(false);
-                    // an address that is not encrypted is accepted, with the warning
-                    crate::mail::show_toast(&u, &if plain { format!("{msg} Warning: {}", crate::feed_guard::PLAIN_HTTP_WARNING) } else { msg }, false);
-                    render_subs(&u, &c);
-                    calendar::load(w2, c);
-                }
-                Err(e) => x.set_sub_status(e.into()),
-            }
-        });
-    });
-}
-
-pub fn sub_remove(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let x = u.global::<crate::CalX>();
-    let subs = subscriptions(&c);
-    let Some(s) = subs.iter().find(|s| s["id"] == id).cloned() else { x.set_sub_open(false); return };
-    x.set_sub_busy(true);
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let (acc, raw) = calendar::server_ref(&c, s["calendarId"].as_str().unwrap_or(""));
-        let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [raw], "onDestroyRemoveEvents": true}, "d"]]));
-        save_subscriptions(&c, subs.into_iter().filter(|x| x["id"] != s["id"]).collect());
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let x = u.global::<crate::CalX>();
-            x.set_sub_busy(false);
-            x.set_sub_open(false);
-            crate::mail::show_toast(&u, "Unsubscribed", false);
-            render_subs(&u, &c);
-            calendar::load(w2, c);
-        });
-    });
-}
-
-/// Refresh one subscription now, or (id empty) every one whose interval has passed.
-pub fn sub_refresh(u: &AppWindow, c: Arc<Client>, id: &str) {
-    let now = chrono::Utc::now().timestamp_millis();
-    let subs = subscriptions(&c);
-    let due: Vec<Value> = subs.iter().filter(|s| if id.is_empty() {
-        now - s["lastRefreshed"].as_i64().unwrap_or(0) >= s["refreshInterval"].as_i64().unwrap_or(60) * 60_000
-    } else { s["id"] == id }).cloned().collect();
-    if due.is_empty() { return; }
-    let manual = !id.is_empty();
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let mut subs = subscriptions(&c);
-        let mut msg = String::new();
-        for d in due {
-            let r = refresh_feed(&c, &d);
-            if let Some(s) = subs.iter_mut().find(|s| s["id"] == d["id"]) {
-                s["lastRefreshed"] = json!(now);
-                match &r { Ok(_) => { if let Some(o) = s.as_object_mut() { o.remove("error"); } } Err(e) => s["error"] = json!(e) }
-            }
-            msg = match r { Ok(n) => format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or("")), Err(e) => format!("{}: {e}", d["name"].as_str().unwrap_or("")) };
+    let acc = c.account_for(CAL);
+    let mut subs = subscriptions(c);
+    let res: Result<String, String> = (|| {
+        if let Some(s) = subs.iter_mut().find(|s| s["id"] == id) {
+            let url_changed = s["url"] != url.as_str();
+            let cal = s["calendarId"].as_str().unwrap_or("").to_string();
+            let (cacc, craw) = calendar::server_ref(c, &cal);
+            c.call(json!([["Calendar/set", {"accountId": cacc, "update": {craw: {"name": name, "color": color}}}, "u"]]))?;
+            s["url"] = json!(url); s["name"] = json!(name); s["color"] = json!(color); s["refreshInterval"] = json!(interval);
+            if url_changed { let s2 = s.clone(); refresh_feed(c, &s2)?; s["lastRefreshed"] = json!(chrono::Utc::now().timestamp_millis()); }
+            return Ok("Subscription saved.".into());
         }
-        save_subscriptions(&c, subs);
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            if manual { crate::mail::show_toast(&u, &msg, false); }
-            render_subs(&u, &c);
-            calendar::load(w2, c);
-        });
-    });
+        let r = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"c": {"name": name, "color": color, "isVisible": true, "isSubscribed": true}}}, "c"]]))?;
+        let cal = r[0][1]["created"]["c"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["c"]))?;
+        let sub = json!({"id": calendar::new_uid(), "url": url, "calendarId": cal, "accountId": acc, "owner": owner(c), "name": name, "color": color,
+            "refreshInterval": interval, "lastRefreshed": chrono::Utc::now().timestamp_millis()});
+        match refresh_feed(c, &sub) {
+            Ok(n) => { subs.push(sub); Ok(format!("Subscribed: {n} event{} added.", if n == 1 { "" } else { "s" })) }
+            Err(e) => {
+                let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [cal], "onDestroyRemoveEvents": true}, "d"]]));
+                Err(e)
+            }
+        }
+    })();
+    let msg = res?;
+    save_subscriptions(c, subs);
+    // an address that is not encrypted is accepted, with the warning
+    Ok(if plain { format!("{msg} Warning: {}", crate::feed_guard::PLAIN_HTTP_WARNING) } else { msg })
 }
 
-thread_local! { static LAST_SUB_CHECK: std::cell::Cell<i64> = const { std::cell::Cell::new(0) }; }
+/// Unsubscribe: the subscription's calendar and its events go. Blocking.
+pub fn remove_subscription(c: &Client, id: &str) -> Result<(), String> {
+    let subs = subscriptions(c);
+    let Some(s) = subs.iter().find(|s| s["id"] == id).cloned() else { return Ok(()) };
+    let (acc, raw) = calendar::server_ref(c, s["calendarId"].as_str().unwrap_or(""));
+    let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [raw], "onDestroyRemoveEvents": true}, "d"]]));
+    save_subscriptions(c, subs.into_iter().filter(|x| x["id"] != s["id"]).collect());
+    Ok(())
+}
 
-/// The subscriptions due a refresh, at most once a minute (each check re-reads the list).
-fn sub_due(u: &AppWindow, c: Arc<Client>) {
+/// The subscriptions to refresh: subscription `id`, or (id empty) every one whose interval has passed.
+pub fn due_subscriptions(subs: &[Value], id: &str, now_ms: i64) -> Vec<Value> {
+    subs.iter().filter(|s| if id.is_empty() {
+        now_ms - s["lastRefreshed"].as_i64().unwrap_or(0) >= s["refreshInterval"].as_i64().unwrap_or(60) * 60_000
+    } else { s["id"] == id }).cloned().collect()
+}
+
+/// Refresh subscription `id` now, or (id empty) every one whose interval has passed, recording
+/// when and any error. Returns the last one's message ("Team refreshed (2 new)"), `None` when
+/// nothing was due. Blocking.
+pub fn refresh_subscriptions(c: &Client, id: &str) -> Option<String> {
     let now = chrono::Utc::now().timestamp_millis();
-    if now - LAST_SUB_CHECK.with(|l| l.get()) > 60_000 {
-        LAST_SUB_CHECK.with(|l| l.set(now));
-        sub_refresh(u, c, "");
+    let due = due_subscriptions(&subscriptions(c), id, now);
+    if due.is_empty() { return None; }
+    let mut subs = subscriptions(c);
+    let mut msg = String::new();
+    for d in due {
+        let r = refresh_feed(c, &d);
+        if let Some(s) = subs.iter_mut().find(|s| s["id"] == d["id"]) {
+            s["lastRefreshed"] = json!(now);
+            match &r { Ok(_) => { if let Some(o) = s.as_object_mut() { o.remove("error"); } } Err(e) => s["error"] = json!(e) }
+        }
+        msg = match r { Ok(n) => format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or("")), Err(e) => format!("{}: {e}", d["name"].as_str().unwrap_or("")) };
     }
+    save_subscriptions(c, subs);
+    Some(msg)
 }
 
-/// After the calendars loaded: the subscription list, and the subscriptions due a refresh.
-pub fn after_load(u: &AppWindow, _w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    render_subs(u, &c);
-    // drop subscriptions whose calendar is gone (deleted elsewhere)
-    let cals = calendar::calendars();
-    let subs = subscriptions(&c);
+/// After the calendars loaded: drop subscriptions whose calendar is gone (deleted elsewhere).
+pub fn prune_subscriptions(c: &Client, cals: &[Value]) {
+    let subs = subscriptions(c);
     let kept: Vec<Value> = subs.iter().filter(|s| cals.iter().any(|x| x["id"] == s["calendarId"])).cloned().collect();
-    if kept.len() != subs.len() && !cals.is_empty() { save_subscriptions(&c, kept); render_subs(u, &c); }
-    sub_due(u, c);
-    if calendar::view() == 4 { render_tasks_view(u); }
-}
-
-/// What a calendar visit still does when the events are already loaded and kept fresh by push (a
-/// cached switch): the subscription list, and a subscription refresh that has come due.
-pub fn after_load_light(u: &AppWindow, c: Arc<Client>) {
-    render_subs(u, &c);
-    sub_due(u, c);
-}
-
-// ---------------- wiring ----------------
-
-/// Hook every calendar_ext.slint callback up (once, at start).
-pub fn wire(ui: &AppWindow, st: crate::Shared) {
-    SHARED.with(|s| *s.borrow_mut() = Some(st.clone()));
-    let x = ui.global::<crate::CalX>();
-    macro_rules! with_ui { ($w:ident, $body:expr) => {{ let $w = ui.as_weak(); $body }} }
-    let cl = |st: &crate::Shared| st.lock().unwrap().clone();
-
-    with_ui!(w, x.on_ed_att_query_changed(move |q| cal_editor::att_query(&w.unwrap(), &q)));
-    with_ui!(w, x.on_ed_att_add(move |t| cal_editor::att_add(&w.unwrap(), &t)));
-    with_ui!(w, x.on_ed_att_pick(move |i| cal_editor::att_pick(&w.unwrap(), i)));
-    with_ui!(w, x.on_ed_att_remove(move |e| cal_editor::att_remove(&w.unwrap(), &e)));
-    with_ui!(w, x.on_ed_alert_add(move || cal_editor::alert_add(&w.unwrap())));
-    with_ui!(w, x.on_ed_alert_remove(move |i| cal_editor::alert_remove(&w.unwrap(), i)));
-    with_ui!(w, x.on_ed_alert_set(move |i, v, unit, action| cal_editor::alert_set(&w.unwrap(), i, &v, unit, action)));
-    with_ui!(w, x.on_ed_alerts_customize(move || cal_editor::alerts_customize(&w.unwrap())));
-    with_ui!(w, x.on_ed_alerts_use_default(move || cal_editor::alerts_use_default(&w.unwrap())));
-    with_ui!(w, x.on_ed_tz_query_changed(move |q| cal_editor::tz_query(&w.unwrap(), &q)));
-    with_ui!(w, x.on_ed_tz_pick(move |z| cal_editor::tz_pick(&w.unwrap(), &z)));
-    with_ui!(w, x.on_ed_times_changed(move |k| cal_editor::times_changed(&w.unwrap(), &k)));
-    with_ui!(w, x.on_rr_begin(move || cal_editor::rr_begin(&w.unwrap())));
-    with_ui!(w, x.on_rr_changed(move || cal_editor::rr_changed(&w.unwrap())));
-    with_ui!(w, x.on_rr_toggle_day(move |i| cal_editor::rr_toggle_day(&w.unwrap(), i)));
-    with_ui!(w, x.on_rr_save(move || cal_editor::rr_save(&w.unwrap())));
-    with_ui!(w, x.on_rr_cancel(move || cal_editor::rr_cancel(&w.unwrap())));
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_scope_go(move |i| { if let Some(c) = cl(&st) { cal_editor::scope_go(&w.unwrap(), c, i); } }); }
-    with_ui!(w, x.on_quick(move |d, h, m, px, py| cal_editor::quick(&w.unwrap(), &d, h, m, px, py)));
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_qc_save(move || { if let Some(c) = cl(&st) { cal_editor::qc_save(&w.unwrap(), c); } }); }
-    with_ui!(w, x.on_qc_more(move || cal_editor::qc_more(&w.unwrap())));
-    with_ui!(w, x.on_reminder_act(move |k, a| crate::reminders::act(&w.unwrap(), &k, &a)));
-    with_ui!(w, x.on_missed_done(move |open| crate::reminders::missed_done(&w.unwrap(), open)));
-    with_ui!(w, x.on_agenda_open(move |id, _kind| calendar::edit(&w.unwrap(), &id, "", -1)));
-    with_ui!(w, x.on_task_filter_set(move |f| { let u = w.unwrap(); u.global::<crate::CalX>().set_task_filter(f); render_tasks_view(&u); }));
-    with_ui!(w, x.on_task_quick_changed(move |t| task_quick_changed(&w.unwrap(), &t)));
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_task_quick_add(move |t| { if let Some(c) = cl(&st) { task_quick_add(&w.unwrap(), c, &t); } }); }
-    with_ui!(w, x.on_task_open(move |id| open_task(&w.unwrap(), &id)));
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_task_toggle(move |id| { if let Some(c) = cl(&st) { calendar::toggle_task(&w.unwrap(), c, &id); } }); }
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_te_save(move || { if let Some(c) = cl(&st) { task_save(&w.unwrap(), c); } }); }
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_te_delete(move || { if let Some(c) = cl(&st) { task_delete(&w.unwrap(), c); } }); }
-    with_ui!(w, x.on_imp_begin(move || import_begin(&w.unwrap())));
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_imp_choose(move || { if let Some(c) = cl(&st) { import_choose(&w.unwrap(), c); } }); }
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_imp_run(move || { if let Some(c) = cl(&st) { import_run(&w.unwrap(), c); } }); }
-    with_ui!(w, x.on_sub_begin(move |id| sub_begin(&w.unwrap(), &id)));
-    with_ui!(w, x.on_sub_url_changed(move |t| sub_url_changed(&w.unwrap(), &t)));
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_sub_save(move || { if let Some(c) = cl(&st) { sub_save(&w.unwrap(), c); } }); }
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_sub_remove(move |id| { if let Some(c) = cl(&st) { sub_remove(&w.unwrap(), c, &id); } }); }
-    { let (w, st) = (ui.as_weak(), st.clone()); x.on_sub_refresh(move |id| { if let Some(c) = cl(&st) { sub_refresh(&w.unwrap(), c, &id); } }); }
+    if kept.len() != subs.len() && !cals.is_empty() { save_subscriptions(c, kept); }
 }
 
 #[cfg(test)]
@@ -1093,13 +880,11 @@ mod tests {
         assert_eq!(agenda_task_title("\u{25CB} Pay rent"), "Pay rent");
         assert_eq!(agenda_task_title("\u{2713} Done thing"), "Done thing");
         assert_eq!(agenda_task_title("Plain"), "Plain");
-        toggle_task_day("2026-11-18");
-        assert_eq!(task_day(), NaiveDate::from_ymd_opt(2026, 11, 18));
-        toggle_task_day("2026-11-18");
-        assert_eq!(task_day(), None);
-        toggle_task_day("2026-11-19");
-        toggle_task_day("clear");
-        assert_eq!(task_day(), None);
+        let day = toggle_task_day(None, "2026-11-18");
+        assert_eq!(day, NaiveDate::from_ymd_opt(2026, 11, 18));
+        assert_eq!(toggle_task_day(day, "2026-11-18"), None);
+        let day = toggle_task_day(None, "2026-11-19");
+        assert_eq!(toggle_task_day(day, "clear"), None);
         let t = json!({"due": "2026-11-18T09:00:00"});
         assert!(task_due_on(&t, NaiveDate::from_ymd_opt(2026, 11, 18).unwrap()));
         assert!(!task_due_on(&t, NaiveDate::from_ymd_opt(2026, 11, 19).unwrap()));

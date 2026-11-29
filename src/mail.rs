@@ -1,10 +1,10 @@
 //! Mail view state (folders, tags, message list with paging and selection) and actions.
-//! State lives on the UI thread; network work runs on background threads.
+//! State lives on the UI thread; network work runs on background threads: each load is a
+//! `start_*` (UI thread: the state and the generation), a blocking fetch (a worker) and a
+//! `*_landed` / `*_loaded` (UI thread: the result goes into the state if it is still current).
 use crate::jmap::Client;
-use crate::{AppWindow, Folder, Mail, Tag};
 use chrono::{DateTime, Datelike, Local};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use crate::ui_types::Color;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +93,24 @@ fn tag_color(defs: &[crate::tags::TagDef], id: &str) -> Color {
 
 // ---------------- folders ----------------
 
+/// A row of the sidebar's folder tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub depth: i32,
+    pub unread: i32,
+    pub total: i32,
+    pub color: Color,
+    pub count: String,
+    /// 0 no children, 1 open, 2 folded.
+    pub chevron: i32,
+    pub muted: bool,
+    pub pinned: bool,
+    pub quiet: bool,
+}
+
 fn role_icon(role: &str) -> &'static str {
     match role {
         "inbox" => "\u{E715}", "drafts" => "\u{E70B}", "sent" => "\u{E724}", "archive" => "\u{E7B8}",
@@ -114,7 +132,9 @@ fn count_text(role: &str, unread: i64, total: i64) -> String {
     else { String::new() }
 }
 
-pub fn rebuild_folders(u: &AppWindow) {
+/// The sidebar's folder rows: the tree of the loaded folders (folded ones without their
+/// children), "All inboxes" when the unified inbox is on and "Scheduled" after Drafts.
+pub fn folder_rows() -> Vec<Folder> {
     let prefs = crate::settings::Settings::load();
     let colorful = prefs.bool("colorfulSidebarIcons", false);
     let totals = prefs.bool("showFolderTotalCount", true);
@@ -184,7 +204,7 @@ pub fn rebuild_folders(u: &AppWindow) {
             out.push(Folder {
                 id: crate::unified::FOLDER_ID.into(), name: "All inboxes".into(), icon: "\u{E715}".into(), depth: 0,
                 unread: unread as i32, total: 0, color: if colorful { rgb(0xc8234a) } else { rgb(0xa3a3a3) },
-                count: if unread > 0 { unread.to_string().into() } else { "".into() }, chevron: 0, muted: false, pinned: false, quiet: false,
+                count: if unread > 0 { unread.to_string() } else { String::new() }, chevron: 0, muted: false, pinned: false, quiet: false,
             });
         }
         let look = Look { modes: &modes, icons: &icons, pins: &pins, mutes: &mutes, account, scope };
@@ -199,24 +219,17 @@ pub fn rebuild_folders(u: &AppWindow) {
                 }
             }
         }
-        // in place: unchanged folders are not touched (no flash, hover kept), counts update per row
-        crate::listsync::sync_into(&u.get_folders(), out, |f| f.id.clone(), |a, b| a == b, |m| u.set_folders(m));
-    });
-    crate::glance::title(u);
-    // Bulwark faviconUnreadBadge: the Inbox unread count where the taskbar shows it (the title);
-    // with unreadBadgeAllAccounts (default on) every signed-in account's inbox counts
+        out
+    })
+}
+
+/// The window title: Bulwark faviconUnreadBadge, the Inbox unread count where the taskbar shows
+/// it; with unreadBadgeAllAccounts (default on) every signed-in account's inbox counts.
+pub fn window_title() -> String {
+    let prefs = crate::settings::Settings::load();
     let inbox_unread = BOXES.with(|b| b.borrow().list.iter().find(|m| m["role"] == "inbox").and_then(|m| m["unreadEmails"].as_i64()).unwrap_or(0));
     let others = if prefs.bool("unreadBadgeAllAccounts", true) { crate::unified::other_logins_unread() } else { 0 };
-    u.set_window_title(badge_title(prefs.bool("faviconUnreadBadge", true), inbox_unread + others).into());
-    // tag colours follow the colour-blind-safe palette setting too
-    let defs = crate::tags::defs();
-    let tags = u.get_tags();
-    for i in 0..tags.row_count() {
-        if let Some(mut t) = tags.row_data(i) {
-            let c = tag_color(&defs, &t.id);
-            if t.color != c { t.color = c; tags.set_row_data(i, t); }
-        }
-    }
+    badge_title(prefs.bool("faviconUnreadBadge", true), inbox_unread + others)
 }
 
 /// The window title with the unread badge: "(3) Barbican".
@@ -224,12 +237,12 @@ pub fn badge_title(on: bool, unread: i64) -> String {
     if on && unread > 0 { format!("({unread}) Barbican") } else { "Barbican".into() }
 }
 
-pub fn toggle_folder(u: &AppWindow, id: &str) {
+/// Fold or unfold a folder's children in the sidebar.
+pub fn toggle_folder(id: &str) {
     BOXES.with(|b| {
         let mut b = b.borrow_mut();
         if !b.collapsed.remove(id) { b.collapsed.insert(id.to_string()); }
     });
-    rebuild_folders(u);
 }
 
 /// The folders above `id` in the tree, nearest first.
@@ -245,14 +258,13 @@ fn ancestors_of(list: &[Value], id: &str) -> Vec<String> {
     out
 }
 
-/// Unfold the folders above `id`, so the selected folder shows in the tree.
-pub fn reveal_folder(u: &AppWindow, id: &str) {
-    let opened = BOXES.with(|b| {
+/// Unfold the folders above `id`, so the selected folder shows in the tree. True when any opened.
+pub fn reveal_folder(id: &str) -> bool {
+    BOXES.with(|b| {
         let mut b = b.borrow_mut();
         let up = ancestors_of(&b.list, id);
         up.iter().fold(false, |any, a| b.collapsed.remove(a) | any)
-    });
-    if opened { rebuild_folders(u); }
+    })
 }
 
 /// Role and name of a folder of the active account.
@@ -316,58 +328,47 @@ pub fn mailbox_role(id: &str) -> String {
     BOXES.with(|b| b.borrow().list.iter().find(|m| m["id"] == id).and_then(|m| m["role"].as_str()).unwrap_or("").to_string())
 }
 
-/// Load the folder tree. Called on the UI thread with a known Mailbox state, it asks only for
-/// what changed (Mailbox/changes) instead of re-reading every folder.
-pub fn load_mailboxes(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, select_inbox: bool) {
-    let since = if select_inbox { None } else {
-        BOXES.with(|b| { let b = b.borrow(); b.state.clone().filter(|(a, _)| *a == c.state_key()).map(|(_, s)| (s, b.list.clone())) })
+/// A folder tree fetched for one client (see [`fetch_mailboxes`]).
+pub struct MailboxLoad {
+    pub list: Vec<Value>,
+    state: Option<String>,
+    /// (Client::state_key, Mailbox state) the delta was merged into; None for a full read.
+    base: Option<(String, String)>,
+    pub counts: HashMap<String, usize>,
+}
+
+/// What the folder load starts from: with a known Mailbox state of this client (not at sign-in),
+/// only what changed is asked for (Mailbox/changes) instead of re-reading every folder. UI thread.
+pub fn mailboxes_since(c: &Client, select_inbox: bool) -> Option<(String, Vec<Value>)> {
+    if select_inbox { return None; }
+    BOXES.with(|b| { let b = b.borrow(); b.state.clone().filter(|(a, _)| *a == c.state_key()).map(|(_, s)| (s, b.list.clone())) })
+}
+
+/// Read the folder tree and the tag counts (blocking: a worker thread).
+pub fn fetch_mailboxes(c: &Client, since: Option<(String, Vec<Value>)>) -> Result<MailboxLoad, String> {
+    let base = since.as_ref().map(|(s, _)| (c.state_key(), s.clone()));
+    let delta = since.and_then(|(s, have)| c.mailbox_delta(&s, &have).ok().flatten());
+    let (list, state, base) = match delta {
+        Some((list, state)) => (list, Some(state), base),
+        None => { let (l, s) = c.mailboxes_with_state()?; (l, s, None) }
     };
-    crate::glance::refresh(w.clone(), c.clone());
-    std::thread::spawn(move || {
-        let base = since.as_ref().map(|(s, _)| (c.state_key(), s.clone()));
-        let delta = since.and_then(|(s, have)| c.mailbox_delta(&s, &have).ok().flatten());
-        let (list, state, base) = match delta {
-            Some((list, state)) => (list, Some(state), base),
-            None => match c.mailboxes_with_state() { Ok((l, s)) => (l, s, None), Err(_) => return },
-        };
-        let counts = tag_counts(&c);
-        // the other signed-in accounts' inboxes for the title badge (unreadBadgeAllAccounts)
-        if crate::unified::is_active(&c) { crate::unified::refresh_other_logins(w.clone(), select_inbox); }
-        // other accounts' inbox counts for the "All inboxes" badge: on their own thread, so a
-        // slow or unreachable login never holds up this account's folders
-        if crate::unified::enabled() && crate::unified::is_active(&c) {
-            let w3 = w.clone();
-            std::thread::spawn(move || {
-                crate::unified::refresh_counts();
-                let _ = w3.upgrade_in_event_loop(|u| rebuild_folders(&u));
-            });
-        }
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let inbox = list.iter().find(|m| m["role"] == "inbox").and_then(|m| m["id"].as_str()).map(String::from);
-            // a delta was merged into the list it started from; if another load replaced that
-            // list meanwhile, the merge is stale and the newer list stays
-            let stale = base.is_some() && BOXES.with(|b| b.borrow().state != base);
-            if stale { return; }
-            // a change that finished after an account switch must not install the old login's list
-            if !crate::unified::is_active(&c) && !crate::unified::active_user().is_empty() { return; }
-            BOXES.with(|b| { let mut b = b.borrow_mut(); b.list = list; b.account = c.account.clone(); b.scope = c.state_key(); b.state = state.map(|s| (c.state_key(), s)); });
-            // the copy and move pickers hold this login's folders from before
-            crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
-            rebuild_folders(&u);
-            set_tags(&u, &counts);
-            crate::notices::folders_landed(&u);
-            if select_inbox {
-                // a notification of this login brought the switch: its message, not the Inbox
-                if crate::desktop::resume_pending(&u, &c) { return; }
-                if let Some(id) = inbox {
-                    u.set_current_folder(id.clone().into());
-                    crate::glance::title(&u);
-                    load_list(w2, c, json!({"inMailbox": id}));
-                }
-            }
-        });
-    });
+    Ok(MailboxLoad { list, state, base, counts: tag_counts(c) })
+}
+
+/// A folder load arrived (UI thread): installed unless it is stale (a delta merged into a list
+/// another load replaced meanwhile, or a change that finished after an account switch). Returns
+/// the Inbox id when it was installed.
+pub fn mailboxes_loaded(c: &Client, load: MailboxLoad) -> Option<Option<String>> {
+    let MailboxLoad { list, state, base, counts } = load;
+    let inbox = list.iter().find(|m| m["role"] == "inbox").and_then(|m| m["id"].as_str()).map(String::from);
+    let stale = base.is_some() && BOXES.with(|b| b.borrow().state != base);
+    if stale { return None; }
+    if !crate::unified::is_active(c) && !crate::unified::active_user().is_empty() { return None; }
+    BOXES.with(|b| { let mut b = b.borrow_mut(); b.list = list; b.account = c.account.clone(); b.scope = c.state_key(); b.state = state.map(|s| (c.state_key(), s)); });
+    // the copy and move pickers hold this login's folders from before
+    crate::ctxmenu::folders_changed(&crate::unified::login_of(c));
+    set_tag_counts(counts);
+    Some(inbox)
 }
 
 // ---------------- tags ----------------
@@ -391,30 +392,38 @@ thread_local! {
     static TAG_FOLDED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-fn set_tags(u: &AppWindow, counts: &HashMap<String, usize>) {
-    TAG_COUNTS.with(|t| *t.borrow_mut() = counts.clone());
-    rebuild_tags(u);
+/// A row of the sidebar's tag list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tag {
+    pub color: Color,
+    pub count: String,
+    pub id: String,
+    pub name: String,
+    pub depth: i32,
+    pub chevron: i32,
+}
+
+fn set_tag_counts(counts: HashMap<String, usize>) {
+    TAG_COUNTS.with(|t| *t.borrow_mut() = counts);
 }
 
 /// The sidebar's tag list from the user's tags (a tree with nestedTags) and the last counts.
-pub fn rebuild_tags(u: &AppWindow) {
+pub fn tag_rows() -> Vec<Tag> {
     let defs = crate::tags::defs();
     let rows = TAG_FOLDED.with(|f| crate::tags::rows(&defs, crate::tags::nested(), &f.borrow()));
-    let v: Vec<Tag> = TAG_COUNTS.with(|c| {
+    TAG_COUNTS.with(|c| {
         let c = c.borrow();
         rows.into_iter().map(|r| Tag {
             color: rgb(crate::a11y::color(crate::tags::color_rgb(&r.def.color))),
-            count: c.get(&r.def.id).filter(|n| **n > 0).map(|n| n.to_string()).unwrap_or_default().into(),
-            id: r.def.id.into(), name: r.def.label.into(), depth: r.depth, chevron: r.chevron,
+            count: c.get(&r.def.id).filter(|n| **n > 0).map(|n| n.to_string()).unwrap_or_default(),
+            id: r.def.id, name: r.def.label, depth: r.depth, chevron: r.chevron,
         }).collect()
-    });
-    crate::listsync::sync_into(&u.get_tags(), v, |t| t.id.clone(), |a, b| a == b, |m| u.set_tags(m));
+    })
 }
 
 /// Fold or unfold a tag's children in the sidebar.
-pub fn toggle_tag_open(u: &AppWindow, id: &str) {
+pub fn toggle_tag_open(id: &str) {
     TAG_FOLDED.with(|f| { let mut f = f.borrow_mut(); if !f.remove(id) { f.insert(id.to_string()); } });
-    rebuild_tags(u);
 }
 
 // ---------------- list ----------------
@@ -492,11 +501,11 @@ fn filter_in_junk(filter: &Value) -> bool {
     filter["inMailbox"].as_str().is_some_and(|id| mailbox_role(id) == "junk")
 }
 
-/// A row's sender picture: (image, 0 initials / 1 photo / 2 logo).
-fn row_avatar(m: &Value, ap: &crate::avatars::Prefs, junk: bool) -> (crate::ui_types::Image, i32) {
+/// A row's sender picture: (picture, 0 initials / 1 photo / 2 logo).
+fn row_avatar(m: &Value, ap: &crate::avatars::Prefs, junk: bool) -> (Option<crate::avatars::Picture>, i32) {
     match m["from"][0]["email"].as_str().and_then(|e| crate::avatars::get(e, None, ap, junk)) {
-        Some(p) => (p.image, if p.logo { 2 } else { 1 }),
-        None => (crate::ui_types::Image::default(), 0),
+        Some(p) => (Some(p.image), if p.logo { 2 } else { 1 }),
+        None => (None, 0),
     }
 }
 
@@ -505,8 +514,11 @@ thread_local! {
     static READER_SENDER: RefCell<Option<(String, Option<String>, bool)>> = const { RefCell::new(None) };
 }
 
-/// Show the open message's sender picture (the reader may use a BIMI logo: it has the headers).
-pub fn set_reader_avatar(u: &AppWindow, m: Option<&Value>, server_host: &str) {
+/// Note the open message's sender for its picture (the reader may use a BIMI logo: it has the
+/// headers). Returns the From domain whose verified-brand mark may be looked up ([`brand_tip`]):
+/// only for a domain the message passed DMARC for in our own server's results, and only when the
+/// setting that lets Barbican ask the sender's DNS and hosts is on.
+pub fn set_reader_sender(m: Option<&Value>, server_host: &str) -> Option<String> {
     let junk = LIST.with(|l| filter_in_junk(&l.borrow().filter));
     let s = m.and_then(|m| {
         // the logo only for a message whose results are the server's own (auth::assess)
@@ -516,68 +528,84 @@ pub fn set_reader_avatar(u: &AppWindow, m: Option<&Value>, server_host: &str) {
     });
     let brand = s.as_ref().and_then(|s| s.1.clone());
     READER_SENDER.with(|r| *r.borrow_mut() = s);
-    let prefs = crate::avatars::Prefs::load();
-    reader_avatar(u, &prefs);
-    brand_badge(u, brand, &prefs);
+    brand.filter(|_| crate::avatars::Prefs::load().favicons)
 }
 
-/// The verified-brand check mark (Bulwark BrandVerifiedBadge): only for a From domain the message
-/// passed DMARC for in our own server's results (`brand`), only when the setting that lets
-/// Barbican ask the sender's DNS and hosts is on, and only when a VMC or CMC backs the logo.
-/// The lookup runs off the UI thread; an answer for a message no longer open is dropped.
-fn brand_badge(u: &AppWindow, brand: Option<String>, prefs: &crate::avatars::Prefs) {
-    u.set_r_brand_verified(false);
-    u.set_r_brand_tip("".into());
-    let Some(domain) = brand.filter(|_| prefs.favicons) else { return };
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let info = crate::bimi::info(&domain);
-        let Some(tip) = crate::bimi::description(&domain, &info) else { return };
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let still = READER_SENDER.with(|r| r.borrow().as_ref().is_some_and(|s| s.1.as_deref() == Some(domain.as_str())));
-            if still { u.set_r_brand_tip(tip.into()); u.set_r_brand_verified(true); }
-        });
-    });
+/// The verified-brand check mark's tip (Bulwark BrandVerifiedBadge): only when a VMC or CMC
+/// backs the logo. Blocking (DNS and the certificate): a worker thread.
+pub fn brand_tip(domain: &str) -> Option<String> {
+    let info = crate::bimi::info(domain);
+    crate::bimi::description(domain, &info)
 }
 
-fn reader_avatar(u: &AppWindow, ap: &crate::avatars::Prefs) {
+/// Whether the open message's brand is still `domain` (an answer for a message no longer open
+/// is dropped).
+pub fn brand_still(domain: &str) -> bool {
+    READER_SENDER.with(|r| r.borrow().as_ref().is_some_and(|s| s.1.as_deref() == Some(domain)))
+}
+
+/// The reader's sender picture: (picture, 0 initials / 1 photo / 2 logo).
+pub fn reader_avatar(ap: &crate::avatars::Prefs) -> (Option<crate::avatars::Picture>, i32) {
     let pic = READER_SENDER.with(|r| r.borrow().as_ref().and_then(|(e, b, junk)| crate::avatars::get(e, b.as_deref(), ap, *junk)));
-    let (img, kind) = match pic { Some(p) => (p.image, if p.logo { 2 } else { 1 }), None => (crate::ui_types::Image::default(), 0) };
-    u.set_r_avatar(img);
-    u.set_r_avatar_kind(kind);
+    match pic { Some(p) => (Some(p.image), if p.logo { 2 } else { 1 }), None => (None, 0) }
 }
 
-/// Sender pictures arrived (or the settings changed): update the rows in place and the reader.
-pub fn refresh_avatars(u: &AppWindow) {
+/// Sender pictures arrived (or the settings changed): update the rows in place.
+pub fn refresh_avatars(rows: &mut [Mail]) -> usize {
     let ap = crate::avatars::Prefs::load();
-    let model = u.get_mails();
-    LIST.with(|l| {
-        if let Some(vm) = model.as_any().downcast_ref::<VecModel<Mail>>() {
-            refresh_avatar_rows(vm, &l.borrow(), &ap);
-        }
-    });
-    reader_avatar(u, &ap);
+    LIST.with(|l| refresh_avatar_rows(rows, &l.borrow(), &ap))
 }
 
-/// Update the rows whose sender picture changed, in one pass over the model. The id -> email map
-/// makes this linear where it used to scan `emails` once per row (O(n²) while avatars stream in).
-/// Returns how many rows were set (the tests use it; nothing else changes a row).
-fn refresh_avatar_rows(model: &VecModel<Mail>, st: &ListState, ap: &crate::avatars::Prefs) -> usize {
+/// Update the rows whose sender picture changed, in one pass. The id -> email map makes this
+/// linear where it used to scan `emails` once per row (O(n²) while avatars stream in).
+/// Returns how many rows were set.
+fn refresh_avatar_rows(rows: &mut [Mail], st: &ListState, ap: &crate::avatars::Prefs) -> usize {
     let junk = filter_in_junk(&st.filter);
     let index: HashMap<&str, &Value> = st.emails.iter().filter_map(|m| m["id"].as_str().map(|id| (id, m))).collect();
     let mut touched = 0;
-    for i in 0..model.row_count() {
-        let Some(mut row) = model.row_data(i) else { continue };
+    for row in rows.iter_mut() {
         let Some(m) = index.get(row.id.as_str()).copied() else { continue };
         let (img, kind) = row_avatar(m, ap, junk);
-        if row.avatar_kind != kind || !same_avatar(&row.avatar, &img) {
+        if row.avatar_kind != kind || row.avatar != img {
             row.avatar = img;
             row.avatar_kind = kind;
-            model.set_row_data(i, row);
             touched += 1;
         }
     }
     touched
+}
+
+/// One row of the message list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mail {
+    pub initials: String,
+    pub color: Color,
+    pub sender: String,
+    pub subject: String,
+    pub preview: String,
+    pub time: String,
+    pub unread: bool,
+    pub attach: bool,
+    /// The date group (or unread-first section) header above the row.
+    pub header: String,
+    pub threads: i32,
+    pub flagged: bool,
+    pub answered: bool,
+    pub draft: bool,
+    pub checked: bool,
+    pub tags: Vec<Color>,
+    pub account: String,
+    pub account_color: Color,
+    pub id: String,
+    pub code: String,
+    pub row_tint: Color,
+    pub files: Vec<String>,
+    /// A search hit: the highlighted subject and preview (markdown).
+    pub hl: bool,
+    pub hl_subject: String,
+    pub hl_preview: String,
+    pub avatar: Option<crate::avatars::Picture>,
+    pub avatar_kind: i32,
 }
 
 /// Everything a row needs that is shared across the list, read once per build.
@@ -630,8 +658,7 @@ fn prune_previews<'a>(keep: impl Iterator<Item = &'a str>) {
     ROW_CACHE.with(|c| c.borrow_mut().retain(|id, _| keep.contains(id.as_str())));
 }
 
-/// One row's data from one message, independent of the UI: the pure function the toolkit UI will
-/// reuse. `t` is the parsed received time (computed once for the header), `header` the group
+/// One row's data from one message. `t` is the parsed received time (computed once for the header), `header` the group
 /// header, `checked` the selection state.
 fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str, checked: bool, ctx: &RowCtx) -> Mail {
     let s = sender(m);
@@ -648,22 +675,22 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let code = if ctx.lp.codes && fresh {
         crate::otp::find(m["subject"].as_str().unwrap_or(""), m["preview"].as_str().unwrap_or("")).unwrap_or_default()
     } else { String::new() };
-    let files: Vec<crate::ui_types::SharedString> = if ctx.lp.attachment_chips {
+    let files: Vec<String> = if ctx.lp.attachment_chips {
         let names: Vec<String> = attachment_names(m, ctx.lp.hide_inline_images);
-        let mut v: Vec<crate::ui_types::SharedString> = names.iter().take(2).map(|n| n.as_str().into()).collect();
-        if names.len() > 2 { v.push(format!("+{}", names.len() - 2).into()); }
+        let mut v: Vec<String> = names.iter().take(2).cloned().collect();
+        if names.len() > 2 { v.push(format!("+{}", names.len() - 2)); }
         v
     } else { vec![] };
     let preview_clean = if ctx.lp.show_preview { cached_preview(&id, m["preview"].as_str().unwrap_or("")) } else { String::new() };
     // a search hit: the server's highlighted subject and preview (SearchSnippet/get)
     let hl = crate::search_ui::styled(&id, subject, &preview_clean);
     Mail {
-        initials: initials(&s).into(),
+        initials: initials(&s),
         color: tint(&s),
-        sender: s.into(),
+        sender: s,
         subject: subject.into(),
-        preview: preview_clean.into(),
-        time: t.as_ref().map(|t| time_label_with(t, &ctx.lp)).unwrap_or_default().into(),
+        preview: preview_clean,
+        time: t.as_ref().map(|t| time_label_with(t, &ctx.lp)).unwrap_or_default(),
         unread: kw["$seen"].as_bool() != Some(true),
         attach: m["hasAttachment"].as_bool().unwrap_or(false),
         header: header.into(),
@@ -672,13 +699,13 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         answered: kw["$answered"].as_bool() == Some(true),
         draft: kw["$draft"].as_bool() == Some(true),
         checked,
-        tags: ModelRc::new(VecModel::from(tags)),
+        tags,
         account: if ctx.mark == "dot" { acct.into() } else { "".into() },
         account_color: acct_color.unwrap_or(rgb(0)),
-        id: id.into(),
-        code: code.into(),
+        id,
+        code,
         row_tint,
-        files: ModelRc::new(VecModel::from(files)),
+        files,
         hl: hl.is_some(),
         hl_subject: hl.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
         hl_preview: hl.map(|h| h.1).unwrap_or_default(),
@@ -727,64 +754,14 @@ fn row_at(st: &ListState, i: usize, ctx: &RowCtx) -> Mail {
     mail_row(st, m, t, &header, st.checked.contains(m["id"].as_str().unwrap_or("")), ctx)
 }
 
-/// Two sender pictures are the same. Slint 1.18's `Image` equality reports two empty pictures as
-/// unequal (`ImageInner::None` has no arm in its `eq`), so "no picture" is compared by size; two
-/// real pictures compare by value (the cache hands out clones of one decode).
-fn same_avatar(a: &crate::ui_types::Image, b: &crate::ui_types::Image) -> bool {
-    let empty = |i: &crate::ui_types::Image| { let s = i.size(); s.width == 0 && s.height == 0 };
-    match (empty(a), empty(b)) {
-        (true, true) => true,
-        (false, false) => a == b,
-        _ => false,
-    }
-}
+/// Two list rows show the same thing (every field, the picture by value).
+pub fn same_row(a: &Mail, b: &Mail) -> bool { a == b }
 
-/// Two list rows show the same thing. The nested tag/file models and the picture cannot use
-/// `==`: `ModelRc` compares by identity and every rebuild makes new ones, and Slint 1.18's
-/// `Image` equality reports two empty pictures as unequal. So the models are compared by content,
-/// the picture by [`same_avatar`], and everything else field by field.
-pub fn same_row(a: &Mail, b: &Mail) -> bool {
-    a.id == b.id
-        && a.sender == b.sender
-        && a.initials == b.initials
-        && a.color == b.color
-        && a.subject == b.subject
-        && a.preview == b.preview
-        && a.time == b.time
-        && a.unread == b.unread
-        && a.attach == b.attach
-        && a.header == b.header
-        && a.threads == b.threads
-        && a.flagged == b.flagged
-        && a.answered == b.answered
-        && a.checked == b.checked
-        && a.draft == b.draft
-        && a.account == b.account
-        && a.account_color == b.account_color
-        && a.code == b.code
-        && a.row_tint == b.row_tint
-        && a.hl == b.hl
-        && a.hl_subject == b.hl_subject
-        && a.hl_preview == b.hl_preview
-        && a.avatar_kind == b.avatar_kind
-        && same_avatar(&a.avatar, &b.avatar)
-        && crate::listsync::rows_eq(&a.tags, &b.tags)
-        && crate::listsync::rows_eq(&a.files, &b.files)
-}
-
-// ---------------- in-place row updates (no AppWindow; unit-tested) ----------------
+// ---------------- in-place row updates (unit-tested) ----------------
 
 /// Set one row's checkbox from `st.checked`, without rebuilding the list.
-fn set_checked_of(model: &VecModel<Mail>, st: &ListState, id: &str) {
-    for i in 0..model.row_count() {
-        if let Some(mut r) = model.row_data(i) {
-            if r.id == id {
-                let c = st.checked.contains(id);
-                if r.checked != c { r.checked = c; model.set_row_data(i, r); }
-                break;
-            }
-        }
-    }
+fn set_checked_of(rows: &mut [Mail], st: &ListState, id: &str) {
+    if let Some(r) = rows.iter_mut().find(|r| r.id == id) { r.checked = st.checked.contains(id); }
 }
 
 fn toggle_checked_state(st: &mut ListState, id: &str) {
@@ -792,9 +769,9 @@ fn toggle_checked_state(st: &mut ListState, id: &str) {
 }
 
 /// Toggle one message's checkbox in `st` and the matching row (a checkbox click).
-fn toggle_checked_of(model: &VecModel<Mail>, st: &mut ListState, id: &str) {
+fn toggle_checked_of(rows: &mut [Mail], st: &mut ListState, id: &str) {
     toggle_checked_state(st, id);
-    set_checked_of(model, st, id);
+    set_checked_of(rows, st, id);
 }
 
 fn toggle_all_checked(st: &mut ListState) {
@@ -806,43 +783,38 @@ fn toggle_all_checked(st: &mut ListState) {
 }
 
 /// Select all / none in `st`, then set every row's checkbox in place.
-fn select_all_of(model: &VecModel<Mail>, st: &mut ListState) {
+fn select_all_of(rows: &mut [Mail], st: &mut ListState) {
     toggle_all_checked(st);
-    for i in 0..model.row_count() {
-        if let Some(mut r) = model.row_data(i) {
-            let c = st.checked.contains(r.id.as_str());
-            if r.checked != c { r.checked = c; model.set_row_data(i, r); }
-        }
-    }
+    for r in rows.iter_mut() { r.checked = st.checked.contains(r.id.as_str()); }
 }
 
 /// Rebuild only the rows whose id is in `ids` (a mark changed their keywords), in place.
-fn refresh_marked_of(model: &VecModel<Mail>, st: &ListState, ids: &[String], p: &crate::settings::Settings) {
+fn refresh_marked_of(rows: &mut [Mail], st: &ListState, ids: &[String], p: &crate::settings::Settings) {
     if ids.is_empty() { return; }
     let ctx = RowCtx::new(p, st);
     let index: HashMap<&str, usize> = st.emails.iter().enumerate().filter_map(|(i, m)| m["id"].as_str().map(|id| (id, i))).collect();
     for id in ids {
         let Some(&i) = index.get(id.as_str()) else { continue };
-        // the row at this position must be this message: after sign-out the model is emptied while
+        // the row at this position must be this message: after sign-out the rows are emptied while
         // `st` still holds the old list for a moment, and writing by position would put one
         // message's data on another's row
-        let Some(old) = model.row_data(i) else { continue };
+        let Some(old) = rows.get(i) else { continue };
         if old.id.as_str() != id.as_str() { continue; }
         let row = row_at(st, i, &ctx);
-        if !same_row(&old, &row) { model.set_row_data(i, row); }
+        if !same_row(old, &row) { rows[i] = row; }
     }
 }
 
 /// Build the rows appended from index `start` and push them (a load-more page). Writes nothing and
-/// returns false when the model is not that long (it was replaced, e.g. at sign-out), so the page
-/// cannot land at the wrong offset; the caller rebuilds the list instead.
-fn append_rows_of(model: &VecModel<Mail>, st: &ListState, start: usize, p: &crate::settings::Settings) -> bool {
-    if model.row_count() != start { return false; }
+/// returns false when the rows are not that long (they were replaced, e.g. at sign-out), so the
+/// page cannot land at the wrong offset; the caller rebuilds the list instead.
+fn append_rows_of(rows: &mut Vec<Mail>, st: &ListState, start: usize, p: &crate::settings::Settings) -> bool {
+    if rows.len() != start { return false; }
     let ctx = RowCtx::new(p, st);
     let last = if start == 0 { String::new() } else {
         st.emails.get(start - 1).and_then(|m| parse_time(&m["receivedAt"])).as_ref().map(group_label).unwrap_or_default()
     };
-    for row in build_rows_from(st, start, last, &ctx) { model.push(row); }
+    rows.extend(build_rows_from(st, start, last, &ctx));
     true
 }
 
@@ -857,73 +829,46 @@ pub fn attachment_names(m: &Value, hide_inline: bool) -> Vec<String> {
     m["attachments"].as_array().map(|a| a.iter().filter(|p| !(hide_inline && is_inline_image(p))).map(|p| p["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("attachment").to_string()).collect()).unwrap_or_default()
 }
 
-pub fn rebuild_list(u: &AppWindow) {
-    // Bulwark density: extra-compact / compact / regular / comfortable
-    // one read of the settings for the whole rebuild
-    let p = crate::settings::Settings::load();
-    let h = match p.str("density", "regular").as_str() {
+/// Bulwark density: extra-compact / compact / regular / comfortable, as a row height.
+pub fn row_height(p: &crate::settings::Settings) -> f32 {
+    match p.str("density", "regular").as_str() {
         "extra-compact" => 60.0, "compact" => 74.0, "comfortable" => 92.0, _ => 82.0,
-    };
-    u.set_mail_row_height(h);
+    }
+}
+
+/// Every row of the list, from one read of the settings. A preview cache entry for a message the
+/// list no longer holds is dropped: the cache stays the size of the list shown, across folder
+/// switches and sign-outs.
+pub fn list_rows() -> Vec<Mail> {
+    let p = crate::settings::Settings::load();
     LIST.with(|l| {
-        let l = l.borrow();
-        let rows = build_rows(&l, &p);
-        // a preview cache entry for a message this list no longer holds is dropped: the cache
-        // stays the size of the list shown, across folder switches and sign-outs
+        let rows = build_rows(&l.borrow(), &p);
         prune_previews(rows.iter().map(|r| r.id.as_str()));
-        // in place, by message id: a refresh only touches the rows that changed, new mail is an
-        // insert, a moved or deleted message a remove (design/MOTION.md, "Lists")
-        crate::listsync::sync_into(&u.get_mails(), rows, |m| m.id.clone(), same_row, |m| u.set_mails(m));
-        u.set_has_more(l.emails.len() < l.total);
-        u.set_checked_count(l.checked.len() as i32);
-        // the selection bar offers "Report phishing" only once an address is set (Bulwark: while one is)
-        if !l.checked.is_empty() { u.set_phish_ok(crate::phish::setup_cached().is_some()); }
-        // the first list built after sign-in is what a bad sender-picture setting crashed in:
-        // the start was a good one (an empty mailbox falls back to crashguard::UP_FOR)
-        if u.get_logged_in() && !l.emails.is_empty() { crate::crashguard::done(&crate::config_dir()); }
-    });
+        rows
+    })
 }
 
-/// Run `f` against the mail list's `VecModel` (installed by the first rebuild), if present.
-fn with_mail_model<R>(u: &AppWindow, f: impl FnOnce(&VecModel<Mail>) -> R) -> Option<R> {
-    let model = u.get_mails();
-    model.as_any().downcast_ref::<VecModel<Mail>>().map(f)
-}
+/// More messages than are loaded.
+pub fn has_more() -> bool { LIST.with(|l| { let l = l.borrow(); l.emails.len() < l.total }) }
 
-/// The selection bar state that follows the checked set (count and "Report phishing").
-fn set_checked_state(u: &AppWindow) {
-    LIST.with(|l| {
-        let l = l.borrow();
-        u.set_checked_count(l.checked.len() as i32);
-        if !l.checked.is_empty() { u.set_phish_ok(crate::phish::setup_cached().is_some()); }
-    });
-}
+/// How many messages are checked.
+pub fn checked_count() -> usize { LIST.with(|l| l.borrow().checked.len()) }
 
 /// Rebuild only the rows a mark changed (read / unread / star / tag), leaving the rest alone.
-pub fn refresh_rows(u: &AppWindow, ids: &[String]) {
+pub fn refresh_rows(rows: &mut [Mail], ids: &[String]) {
     if ids.is_empty() { return; }
     let p = crate::settings::Settings::load();
-    let model = u.get_mails();
-    LIST.with(|l| {
-        if let Some(vm) = model.as_any().downcast_ref::<VecModel<Mail>>() {
-            refresh_marked_of(vm, &l.borrow(), ids, &p);
-        }
-    });
+    LIST.with(|l| refresh_marked_of(rows, &l.borrow(), ids, &p));
 }
 
-/// Append the rows for the emails from index `start` (the load-more page), not the whole list. A
-/// model that no longer has `start` rows (the list was emptied meanwhile) gets a full rebuild.
-fn append_rows(u: &AppWindow, start: usize) {
+/// Append the rows for the emails from index `start` (the load-more page), not the whole list.
+/// False when `rows` no longer has `start` rows (the list was emptied meanwhile): rebuild then.
+pub fn append_rows(rows: &mut Vec<Mail>, start: usize) -> bool {
     let p = crate::settings::Settings::load();
-    let model = u.get_mails();
-    let done = LIST.with(|l| match model.as_any().downcast_ref::<VecModel<Mail>>() {
-        Some(vm) => append_rows_of(vm, &l.borrow(), start, &p),
-        None => false,
-    });
-    if !done { rebuild_list(u); }
+    LIST.with(|l| append_rows_of(rows, &l.borrow(), start, &p))
 }
 
-type Page = Result<crate::jmap::ListPage, String>;
+pub type Page = Result<crate::jmap::ListPage, String>;
 
 fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true }
 
@@ -962,7 +907,7 @@ fn fetch_unread_first(c: &Client, filter: &Value, size: usize, n: usize) -> Resu
 
 /// First `n` messages of a list filter (scheduled and unified are virtual). For the unified
 /// list `loaded` holds the rows already shown, so a reload asks each source for as many.
-fn fetch_list(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_first: Option<usize>) -> Result<(crate::jmap::ListPage, usize), String> {
+pub fn fetch_list(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_first: Option<usize>) -> Result<(crate::jmap::ListPage, usize), String> {
     match unread_first {
         Some(size) => fetch_unread_first(c, &filter, size, n),
         None => fetch(c, filter, n, loaded).map(|p| (p, 0)),
@@ -1010,23 +955,14 @@ pub fn forget_list() {
     prune_previews(std::iter::empty::<&str>());
 }
 
-/// Empty the list (the unified folder was turned off while it was open).
-pub fn clear_list(u: &AppWindow) {
-    forget_list();
-    rebuild_list(u);
-}
+/// A first page to load (see [`start_list`]).
+pub struct ListLoad { pub generation: u64, pub filter: Value, pub page: usize, pub unread_first: Option<usize> }
 
-/// Another account's push stream changed: refresh the badge and, if open, the unified list.
-pub fn on_unified_push(u: &AppWindow) {
-    rebuild_folders(u);
-    if showing_unified() {
-        if let Some(c) = crate::unified::cached(&crate::unified::active_user()) { reload(u.as_weak(), c); }
-    }
-}
-
-/// Load the first page of a list (folder, tag or search filter).
-pub fn load_list(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, filter: Value) {
-    let gen = LIST.with(|l| {
+/// Start loading the first page of a list (folder, tag or search filter): the state takes the new
+/// filter now, and a page of the list before is dropped when it lands. UI thread; then
+/// [`fetch_list`] on a worker and [`list_loaded`].
+pub fn start_list(filter: Value) -> ListLoad {
+    let (generation, unread_first) = LIST.with(|l| {
         let mut l = l.borrow_mut();
         l.generation += 1;
         l.filter = filter.clone();
@@ -1039,35 +975,43 @@ pub fn load_list(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>, filter: Va
         (l.generation, l.unread_first)
     });
     crate::search_ui::clear_snippets();
-    let snip_filter = filter.clone();
-    let (gen, unread_first) = gen;
-    let _ = w.upgrade_in_event_loop(|u| u.set_busy(true));
-    let page = page_size();
-    std::thread::spawn(move || {
-        let res = fetch_list(&c, filter, page, &[], unread_first);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            u.set_busy(false);
-            LIST.with(|l| {
-                let mut l = l.borrow_mut();
-                if l.generation != gen { return; }
-                l.loading = false;
-                match res {
-                    Ok((p, section)) => {
-                        l.sync = states_of(&c, &p); l.emails = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
-                        let ids: Vec<String> = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                        crate::search_ui::fetch_snippets(u.as_weak(), c.clone(), snip_filter.clone(), ids);
-                    }
-                    Err(e) => { l.emails.clear(); l.total = 0; l.section = 0; l.sync = None; u.set_status(e.into()); }
-                }
-            });
-            rebuild_list(&u);
-            crate::msgload::prefetch_top(&u);
-        });
-    });
+    ListLoad { generation, filter, page: page_size(), unread_first }
 }
 
-pub fn load_more(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    let Some((filter, pos, anchor, gen, unified)) = LIST.with(|l| {
+/// The first page landed (UI thread). None: another list was started meanwhile. Some(Ok(ids)):
+/// the listed ids (for their search snippets); Some(Err): the list is empty and why.
+pub fn list_loaded(c: &Client, generation: u64, res: Result<(crate::jmap::ListPage, usize), String>) -> Option<Result<Vec<String>, String>> {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation { return None; }
+        l.loading = false;
+        Some(match res {
+            Ok((p, section)) => {
+                l.sync = states_of(c, &p); l.emails = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
+                Ok(l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+            }
+            Err(e) => { l.emails.clear(); l.total = 0; l.section = 0; l.sync = None; Err(e) }
+        })
+    })
+}
+
+/// The ids of the loaded list.
+pub fn list_ids() -> Vec<String> {
+    LIST.with(|l| l.borrow().emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+}
+
+/// The next page to load (see [`start_more`]).
+pub struct MoreLoad {
+    generation: u64,
+    filter: Value,
+    pos: usize,
+    anchor: Option<String>,
+    unified: Option<HashMap<String, usize>>,
+}
+
+/// Start loading the next page; None while one loads or when everything is loaded. UI thread.
+pub fn start_more() -> Option<MoreLoad> {
+    LIST.with(|l| {
         let mut l = l.borrow_mut();
         if l.loading || l.emails.len() >= l.total { return None; }
         l.loading = true;
@@ -1079,144 +1023,155 @@ pub fn load_more(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
             let anchor = l.emails.last().and_then(|m| m["id"].as_str()).map(String::from);
             (l.filter.clone(), l.emails.len(), anchor)
         };
-        Some((filter, pos, anchor, l.generation, unified))
-    }) else { return };
-    std::thread::spawn(move || {
-        let res = match unified {
-            // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
-            Some(pos) => crate::unified::fetch(unified_text(&filter), &pos, &HashMap::new(), page_size()).map(plain),
-            // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
-            None => c.list_page(filter, pos, anchor.as_deref(), page_size()),
-        };
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let mut append_from: Option<usize> = None;
-            LIST.with(|l| {
-                let mut l = l.borrow_mut();
-                if l.generation != gen { return; }
-                l.loading = false;
-                if let Ok(p) = res {
-                    // a page of another list state: the rows no longer form one snapshot, so the
-                    // next sync re-queries in full
-                    if l.sync.as_ref().map(|s| Some(&s.query)) != Some(p.query_state.as_ref()) { l.sync = None; }
-                    let before = l.emails.len();
-                    if l.filter["unified"] == true {
-                        // merge cursor: rows from every source, re-ordered by time
-                        l.emails.extend(p.emails);
-                        crate::unified::merge_sorted(&mut l.emails);
-                    } else {
-                        let have: HashSet<String> = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                        l.emails.extend(p.emails.into_iter().filter(|m| !have.contains(m["id"].as_str().unwrap_or(""))));
-                        // the page appended after the loaded rows: build only those
-                        append_from = Some(before);
-                    }
-                    l.total = if l.unread_first.is_some() { p.total + l.section } else { p.total };
-                    l.threads.extend(p.threads);
-                    let ids: Vec<String> = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                    crate::search_ui::fetch_snippets(u.as_weak(), c.clone(), l.filter.clone(), ids);
-                }
-            });
-            match append_from {
-                Some(start) => {
-                    append_rows(&u, start);
-                    u.set_has_more(LIST.with(|l| { let l = l.borrow(); l.emails.len() < l.total }));
-                }
-                None => rebuild_list(&u),
-            }
-        });
-    });
+        Some(MoreLoad { generation: l.generation, filter, pos, anchor, unified })
+    })
 }
+
+/// Fetch the next page (blocking: a worker thread).
+pub fn fetch_more(c: &Client, m: &MoreLoad) -> Page {
+    match &m.unified {
+        // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
+        Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size()).map(plain),
+        // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
+        None => c.list_page(m.filter.clone(), m.pos, m.anchor.as_deref(), page_size()),
+    }
+}
+
+/// What a landed page asks of the rows.
+#[derive(Debug, PartialEq)]
+pub enum MoreLanded {
+    /// Another list was started meanwhile (or the page failed): nothing changes.
+    Dropped,
+    /// Rows from this index on are new ([`append_rows`]).
+    Append(usize),
+    /// The rows were merged (unified list): rebuild them.
+    Rebuild,
+}
+
+/// The next page landed (UI thread). `ids`: the listed ids afterwards, for their search snippets.
+pub fn more_loaded(m: &MoreLoad, res: Page) -> (MoreLanded, Vec<String>) {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != m.generation { return (MoreLanded::Dropped, vec![]); }
+        l.loading = false;
+        let Ok(p) = res else { return (MoreLanded::Rebuild, vec![]) };
+        // a page of another list state: the rows no longer form one snapshot, so the next sync
+        // re-queries in full
+        if l.sync.as_ref().map(|s| Some(&s.query)) != Some(p.query_state.as_ref()) { l.sync = None; }
+        let before = l.emails.len();
+        let landed = if l.filter["unified"] == true {
+            // merge cursor: rows from every source, re-ordered by time
+            l.emails.extend(p.emails);
+            crate::unified::merge_sorted(&mut l.emails);
+            MoreLanded::Rebuild
+        } else {
+            let have: HashSet<String> = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+            l.emails.extend(p.emails.into_iter().filter(|m| !have.contains(m["id"].as_str().unwrap_or(""))));
+            // the page appended after the loaded rows: build only those
+            MoreLanded::Append(before)
+        };
+        l.total = if l.unread_first.is_some() { p.total + l.section } else { p.total };
+        l.threads.extend(p.threads);
+        let ids = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        (landed, ids)
+    })
+}
+
+/// How a sync goes (see [`start_sync`]).
+pub enum SyncStart {
+    /// Nothing loaded, or a sync is running (it runs once more when it ends).
+    Skip,
+    /// The states do not allow a delta: reload in full ([`start_reload`]).
+    Full,
+    /// Ask what changed since `states` ([`fetch_delta`]).
+    Delta(SyncJob),
+}
+
+pub struct SyncJob { filter: Value, states: SyncStates, generation: u64 }
 
 /// Bring the loaded list up to date (after push or an action): only what changed
 /// (Email/queryChanges, Email/changes, Thread/changes) when the states allow it, else a reload.
-/// Must run on the UI thread.
-pub fn sync(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    enum Start { Skip, Full, Delta(Value, SyncStates, u64) }
-    let start = LIST.with(|l| {
+/// UI thread.
+pub fn start_sync(c: &Client) -> SyncStart {
+    LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.filter.is_null() { return Start::Skip; }
-        if l.syncing { l.sync_again = true; return Start::Skip; }
+        if l.filter.is_null() { return SyncStart::Skip; }
+        if l.syncing { l.sync_again = true; return SyncStart::Skip; }
         match l.sync.clone() {
-            Some(s) if s.account == c.state_key() && !is_virtual(&l.filter) => { l.syncing = true; Start::Delta(l.filter.clone(), s, l.generation) }
-            _ => Start::Full,
+            Some(s) if s.account == c.state_key() && !is_virtual(&l.filter) => { l.syncing = true; SyncStart::Delta(SyncJob { filter: l.filter.clone(), states: s, generation: l.generation }) }
+            _ => SyncStart::Full,
         }
-    });
-    let (filter, s, gen) = match start { Start::Skip => return, Start::Full => return reload(w, c), Start::Delta(f, s, g) => (f, s, g) };
-    std::thread::spawn(move || {
-        let res = c.list_delta(&filter, &s.query, &s.email, &s.thread);
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |u| {
-            let (full, again) = LIST.with(|l| {
-                let mut l = l.borrow_mut();
-                l.syncing = false;
-                let again = std::mem::take(&mut l.sync_again);
-                if l.generation != gen { return (false, again); }
-                // the list was reloaded or paged meanwhile: start over from its new states
-                if l.sync.as_ref() != Some(&s) { return (false, true); }
-                match res {
-                    Ok(Some(d)) => {
-                        let st = &mut *l;
-                        crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, &d);
-                        // cached bodies take the new keywords; what left the list or a changed thread is re-read
-                        crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
-                        let ids: HashSet<String> = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                        st.checked.retain(|i| ids.contains(i));
-                        st.sync = Some(SyncStates { account: s.account.clone(), query: d.query_state, email: d.email_state, thread: d.thread_state });
-                        (false, again)
-                    }
-                    _ => (true, false),
-                }
-            });
-            rebuild_list(&u);
-            if full { reload(w2, c) } else if again { sync(w2, c) }
-        });
-    });
+    })
 }
 
-/// Re-fetch what is loaded, keeping the scroll depth.
-pub fn reload(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    let (filter, n, gen, loaded, unread_first) = LIST.with(|l| {
+/// What changed in the list (blocking: a worker thread).
+pub fn fetch_delta(c: &Client, j: &SyncJob) -> Result<Option<crate::jmap::ListDelta>, String> {
+    c.list_delta(&j.filter, &j.states.query, &j.states.email, &j.states.thread)
+}
+
+/// A delta landed (UI thread): the rows are rebuilt by the caller; returns (reload in full, sync again).
+pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListDelta>, String>) -> (bool, bool) {
+    let s = j.states;
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        l.syncing = false;
+        let again = std::mem::take(&mut l.sync_again);
+        if l.generation != j.generation { return (false, again); }
+        // the list was reloaded or paged meanwhile: start over from its new states
+        if l.sync.as_ref() != Some(&s) { return (false, true); }
+        match res {
+            Ok(Some(d)) => {
+                let st = &mut *l;
+                crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, &d);
+                // cached bodies take the new keywords; what left the list or a changed thread is re-read
+                crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
+                let ids: HashSet<String> = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                st.checked.retain(|i| ids.contains(i));
+                st.sync = Some(SyncStates { account: s.account.clone(), query: d.query_state, email: d.email_state, thread: d.thread_state });
+                (false, again)
+            }
+            _ => (true, false),
+        }
+    })
+}
+
+/// A reload of what is loaded (see [`start_reload`]).
+pub struct ReloadJob { pub filter: Value, pub n: usize, generation: u64, pub loaded: Vec<Value>, pub unread_first: Option<usize> }
+
+/// Re-fetch what is loaded, keeping the scroll depth: None when nothing is loaded. UI thread;
+/// then [`fetch_list`] with the job's fields on a worker and [`reload_landed`].
+pub fn start_reload() -> Option<ReloadJob> {
+    LIST.with(|l| {
         let l = l.borrow();
+        if l.filter.is_null() { return None; }
         let loaded = if l.filter["unified"] == true { l.emails.clone() } else { vec![] };
         let n = l.emails.len().saturating_sub(l.section).max(PAGE);
-        (l.filter.clone(), n, l.generation, loaded, l.unread_first)
-    });
-    if filter.is_null() { return; }
-    std::thread::spawn(move || {
-        let res = fetch_list(&c, filter, n, &loaded, unread_first);
-        let _ = w.upgrade_in_event_loop(move |u| {
-            LIST.with(|l| {
-                let mut l = l.borrow_mut();
-                if l.generation != gen { return; }
-                if let Ok((p, section)) = res {
-                    let ids: HashSet<String> = p.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                    l.checked.retain(|i| ids.contains(i));
-                    l.sync = states_of(&c, &p);
-                    l.emails = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
-                }
-            });
-            rebuild_list(&u);
-        });
+        Some(ReloadJob { filter: l.filter.clone(), n, generation: l.generation, loaded, unread_first: l.unread_first })
+    })
+}
+
+/// A reload landed (UI thread): the rows are rebuilt by the caller.
+pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPage, usize), String>) {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != j.generation { return; }
+        if let Ok((p, section)) = res {
+            let ids: HashSet<String> = p.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+            l.checked.retain(|i| ids.contains(i));
+            l.sync = states_of(c, &p);
+            l.emails = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
+        }
     });
 }
 
-pub fn toggle_check(u: &AppWindow, id: &str) {
-    LIST.with(|l| {
-        let mut st = l.borrow_mut();
-        if with_mail_model(u, |vm| toggle_checked_of(vm, &mut st, id)).is_none() {
-            toggle_checked_state(&mut st, id);
-        }
-    });
-    set_checked_state(u);
+/// Toggle one message's checkbox (and its row in `rows`).
+pub fn toggle_check(rows: &mut [Mail], id: &str) {
+    LIST.with(|l| toggle_checked_of(rows, &mut l.borrow_mut(), id));
 }
 
-pub fn select_all(u: &AppWindow) {
-    LIST.with(|l| {
-        let mut st = l.borrow_mut();
-        if with_mail_model(u, |vm| select_all_of(vm, &mut st)).is_none() {
-            toggle_all_checked(&mut st);
-        }
-    });
-    set_checked_state(u);
+/// Select all / none (and the rows' checkboxes).
+pub fn select_all(rows: &mut [Mail]) {
+    LIST.with(|l| select_all_of(rows, &mut l.borrow_mut()));
 }
 
 pub fn checked_ids() -> Vec<String> {
@@ -1241,7 +1196,7 @@ pub fn real_ids(ids: &[String]) -> Vec<String> {
 }
 
 /// The message after `cur` in the list that is not among `ids` (else the one before it).
-fn next_after(cur: &str, ids: &[String]) -> Option<String> {
+pub fn next_after(cur: &str, ids: &[String]) -> Option<String> {
     LIST.with(|l| {
         let l = l.borrow();
         let pos = l.emails.iter().position(|m| m["id"] == cur)?;
@@ -1257,7 +1212,7 @@ pub fn email(id: &str) -> Option<Value> {
 
 /// Update a message locally (optimistic UI). The reader's cached copies (bodies, conversation
 /// rows, the open message) take the change too.
-fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
+pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
     LIST.with(|l| {
         for m in l.borrow_mut().emails.iter_mut() {
             if ids.iter().any(|i| m["id"] == i.as_str()) { f(m); }
@@ -1271,7 +1226,9 @@ fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
     });
 }
 
-fn remove_local(ids: &[String]) {
+/// Drop messages from the list (moved or deleted): the unread-first section, the total and the
+/// selection follow.
+pub fn remove_local(ids: &[String]) {
     crate::bodycache::with(|b| b.remove_local(ids, |i| crate::unified::real_id(i).to_string()));
     LIST.with(|l| {
         let mut l = l.borrow_mut();
@@ -1293,79 +1250,35 @@ pub fn mark_phishing_local(id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"][crate::phish::KEYWORD] = json!(true));
 }
 
-pub fn phishing_filed(u: &AppWindow, c: Arc<Client>, id: &str) {
-    phishing_filed_all(u, &[(c, id.to_string())]);
-}
+/// Ask once before deleting or archiving: a second request within this time goes ahead.
+const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// The same for several reported messages (one list rebuild, one refresh per login).
-pub fn phishing_filed_all(u: &AppWindow, filed: &[(Arc<Client>, String)]) {
-    let ids: Vec<String> = filed.iter().map(|f| f.1.clone()).collect();
-    remove_local(&ids);
-    if ids.iter().any(|i| u.get_current_mail().as_str() == i) { u.set_current_mail("".into()); }
-    rebuild_list(u);
-    refresh_after(u, filed.iter().map(|f| f.0.clone()).collect());
-}
-
-/// Re-read the folder counts and the list after messages were moved by id (reported, moved back).
-pub fn refresh_after(u: &AppWindow, clients: Vec<Arc<Client>>) {
-    // on the UI thread, once per client (load_mailboxes and sync both start their own threads)
-    let mut seen: Vec<Arc<Client>> = vec![];
-    for c in clients {
-        if seen.iter().any(|s| Arc::ptr_eq(s, &c)) { continue; }
-        seen.push(c.clone());
-        if crate::unified::is_active(&c) { load_mailboxes(u.as_weak(), c.clone(), false); }
-        sync(u.as_weak(), c);
-    }
-}
-
-/// Messages a drag moved to another account: their rows leave the list and the reader goes back to it.
-pub fn moved_away(u: &AppWindow, ids: &[String]) {
-    remove_local(ids);
-    if ids.iter().any(|i| u.get_current_mail().as_str() == i) { u.set_current_mail("".into()); }
-    rebuild_list(u);
-}
-
-thread_local! { pub static CONFIRM_BULK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static CONFIRM_BULK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
 
 /// Put text on the clipboard (platform layer).
 pub fn copy_to_clipboard(text: &str) -> bool {
     crate::platform::copy_text(text)
 }
 
-/// Apply an action to messages: delete, archive, spam, notspam, star, unstar, read, unread,
-/// tag:<id>, untag:<id>, move:<mailboxId>.
-pub fn apply(u: &AppWindow, c: Arc<Client>, ids: Vec<String>, action: &str) {
-    if ids.is_empty() { return; }
-    if let Some(code) = action.strip_prefix("copy-code:") {
-        let ok = copy_to_clipboard(code);
-        show_toast(u, &if ok { format!("Copied {code}") } else { "Could not copy the code.".to_string() }, false);
-        return;
-    }
-    if !confirm_action(u, ids.len(), action) { return; }
-    let action = resolve_toggle(&ids, action);
-    apply_confirmed(u, c, ids.clone(), &action, &ids);
-}
-
 /// confirmBulkDelete (several messages), and Settings > Accessibility > Confirm before
 /// deleting / archiving (also single messages): asks once for the whole selection of `n`
-/// messages (Press ... again) and returns whether to go ahead now.
-pub fn confirm_action(u: &AppWindow, n: usize, action: &str) -> bool {
+/// messages (Press ... again). Ok: go ahead now; Err: the question to show.
+pub fn confirm_action(n: usize, action: &str) -> Result<(), String> {
     let a11y = crate::a11y::A11y::load();
     let ask = match action {
         "delete" => (n > 1 && crate::settings::bool_pref("confirmBulkDelete", true)) || a11y.confirm_delete,
         "archive" => a11y.confirm_archive,
         _ => false,
     };
-    if ask && !CONFIRM_BULK.with(|x| x.get()) {
-        CONFIRM_BULK.with(|x| x.set(true));
+    let armed = CONFIRM_BULK.with(|x| x.get()).is_some_and(|t| t.elapsed() < CONFIRM_WINDOW);
+    if ask && !armed {
+        CONFIRM_BULK.with(|x| x.set(Some(std::time::Instant::now())));
         let what = if n > 1 { format!("{n} messages") } else { "this message".into() };
         let (verb, key) = if action == "archive" { ("Archive", "Archive") } else { ("Delete", "Delete") };
-        show_toast(u, &format!("{verb} {what}? Press {key} again to confirm."), false);
-        crate::ui_types::Timer::single_shot(std::time::Duration::from_secs(6), move || CONFIRM_BULK.with(|x| x.set(false)));
-        return false;
+        return Err(format!("{verb} {what}? Press {key} again to confirm."));
     }
-    CONFIRM_BULK.with(|x| x.set(false));
-    true
+    CONFIRM_BULK.with(|x| x.set(None));
+    Ok(())
 }
 
 /// "read!" / "unread!": the plain action, never toggled.
@@ -1384,92 +1297,97 @@ pub fn resolve_toggle(ids: &[String], action: &str) -> String {
     }
 }
 
-/// Run an already confirmed and resolved action on `ids`, all of one source (`c`, and the
-/// shared account their row ids name). `selection` is everything the user acted on (the
-/// next message to open skips all of it).
-pub fn apply_confirmed(u: &AppWindow, c: Arc<Client>, ids: Vec<String>, action: &str, selection: &[String]) {
-    if ids.is_empty() { return; }
-    let w = u.as_weak();
-    let action = action.to_string();
+/// An action applied locally, to be sent to the server ([`apply_remote`]).
+pub struct ApplyPlan {
+    pub action: String,
+    /// The server's ids of the messages.
+    pub ids: Vec<String>,
+    /// The shared/group account the rows came from (unified inbox), if any.
+    pub shared: Option<String>,
+    /// Delete for good (in Trash; in Junk with permanentlyDeleteJunk).
+    pub permanent: bool,
+    /// (id, receivedAt) for archiving into year / month folders.
+    pub received: Vec<(String, String)>,
+    pub archive_mode: String,
+    /// Rows left the list (a move or delete): rebuild it; else refresh the marked rows.
+    pub removed: bool,
+    /// The open message is among them: the reader closes.
+    pub close_reader: bool,
+    /// returnToListAfterAction off: the message to open instead.
+    pub open_next: Option<String>,
+}
+
+/// Apply an already confirmed and resolved action to `ids` locally (optimistic UI: a keyword mark
+/// stays in place, a move or delete removes the rows), all of one source. `folder` is the open
+/// folder, `open` the open message, `selection` everything the user acted on (the next message
+/// to open skips all of it). UI thread.
+pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> ApplyPlan {
     // in Trash delete is permanent; in Junk only with permanentlyDeleteJunk (Bulwark)
-    let current_role = mailbox_role(&u.get_current_folder());
+    let current_role = mailbox_role(folder);
     let junk_permanent = crate::settings::bool_pref("permanentlyDeleteJunk", false);
     let permanent = action == "delete" && (current_role == "trash" || (current_role == "junk" && junk_permanent));
     // rows of a shared/group account (unified inbox) go out with that account's id
-    let shared = shared_account(&ids[0]);
-    let next_snapshot = next_after(u.get_current_mail().as_str(), selection);
+    let shared = ids.first().and_then(|i| shared_account(i));
+    let next_snapshot = next_after(open, selection);
     // Bulwark archiveMode: one Archive folder, or a folder per year / month inside it
     let archive_mode = crate::settings::str_pref("archiveMode", "single");
     let received: Vec<(String, String)> = if action == "archive" && archive_mode != "single" {
         ids.iter().map(|i| (crate::unified::real_id(i).to_string(), email(i).and_then(|m| m["receivedAt"].as_str().map(String::from)).unwrap_or_default())).collect()
     } else { vec![] };
-    // optimistic local change (a keyword mark stays in place; a move/delete removes the rows)
     let mut removed = false;
-    match action.as_str() {
-        "star" => patch_local(&ids, |m| m["keywords"]["$flagged"] = json!(true)),
-        "unstar" => patch_local(&ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$flagged"); } }),
-        "read" => patch_local(&ids, |m| m["keywords"]["$seen"] = json!(true)),
-        "unread" => patch_local(&ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$seen"); } }),
-        a if a.starts_with("tag:") => { let k = format!("$label:{}", &a[4..]); patch_local(&ids, |m| m["keywords"][k.as_str()] = json!(true)) }
-        a if a.starts_with("untag:") => { let k = format!("$label:{}", &a[6..]); patch_local(&ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove(&k); } }) }
-        "delete" | "archive" | "spam" | "notspam" => { remove_local(&ids); removed = true; }
-        a if a.starts_with("move:") || a.starts_with("moveto:") => { remove_local(&ids); removed = true; }
+    match action {
+        "star" => patch_local(ids, |m| m["keywords"]["$flagged"] = json!(true)),
+        "unstar" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$flagged"); } }),
+        "read" => patch_local(ids, |m| m["keywords"]["$seen"] = json!(true)),
+        "unread" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$seen"); } }),
+        a if a.starts_with("tag:") => { let k = format!("$label:{}", &a[4..]); patch_local(ids, |m| m["keywords"][k.as_str()] = json!(true)) }
+        a if a.starts_with("untag:") => { let k = format!("$label:{}", &a[6..]); patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove(&k); } }) }
+        "delete" | "archive" | "spam" | "notspam" => { remove_local(ids); removed = true; }
+        a if a.starts_with("move:") || a.starts_with("moveto:") => { remove_local(ids); removed = true; }
         _ => {}
     }
-    let mut open_next: Option<String> = None;
-    if ["delete", "archive", "spam", "notspam"].contains(&action.as_str()) || action.starts_with("move:") || action.starts_with("moveto:") {
-        let cur = u.get_current_mail().to_string();
-        if ids.iter().any(|i| *i == cur) {
+    let (mut close_reader, mut open_next) = (false, None);
+    if ["delete", "archive", "spam", "notspam"].contains(&action) || action.starts_with("move:") || action.starts_with("moveto:") {
+        if ids.iter().any(|i| i == open) {
             // returnToListAfterAction off: open the next message (Bulwark), else go back to the list
-            if !crate::settings::bool_pref("returnToListAfterAction", true) {
-                open_next = next_snapshot.clone();
-            }
-            u.set_current_mail("".into());
+            if !crate::settings::bool_pref("returnToListAfterAction", true) { open_next = next_snapshot; }
+            close_reader = true;
         }
     }
-    if removed { rebuild_list(u); } else { refresh_rows(u, &ids); }
-    if let Some(next) = open_next { u.invoke_open_mail(next.into()); }
-    // the server knows the messages by their own ids
-    let ids = real_ids(&ids);
-    std::thread::spawn(move || {
-        let res: Result<(), String> = (|| {
-            let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
-            if let Some(acct) = &shared { return crate::unified::shared_apply(&c, acct, &ids, &action); }
-            match action.as_str() {
-                "delete" if permanent => c.destroy(&ids).map(|_| ()),
-                "delete" => {
-                    // Bulwark's deleteAction: trash | trash-read | permanent
-                    match crate::settings::str_pref("deleteAction", "trash").as_str() {
-                        "permanent" => c.destroy(&ids).map(|_| ()),
-                        "trash-and-read" => { check(c.set_keyword(&ids, "$seen", true)?)?; check(c.move_to_role(&ids, "trash")?) }
-                        _ => check(c.move_to_role(&ids, "trash")?),
-                    }
-                }
-                "archive" if !received.is_empty() => archive_dated(&c, &received, &archive_mode),
-                "archive" => check(c.move_to_role(&ids, "archive")?),
-                "spam" => c.mark_spam(&ids, true),
-                "notspam" => c.mark_spam(&ids, false),
-                "star" => check(c.set_keyword(&ids, "$flagged", true)?),
-                "unstar" => check(c.set_keyword(&ids, "$flagged", false)?),
-                "read" => check(c.set_keyword(&ids, "$seen", true)?),
-                "unread" => check(c.set_keyword(&ids, "$seen", false)?),
-                a if a.starts_with("tag:") => check(c.set_keyword(&ids, &format!("$label:{}", &a[4..]), true)?),
-                a if a.starts_with("untag:") => check(c.set_keyword(&ids, &format!("$label:{}", &a[6..]), false)?),
-                a if a.starts_with("move:") => check(c.move_to(&ids, &a[5..])?),
-                // another account's rows: the folder with the same role or name there
-                a if a.starts_with("moveto:") => { let t = crate::unified::resolve_moveto(&c, &c.account, &a[7..])?; check(c.move_to(&ids, &t)?) }
-                a => Err(format!("Unknown action {a}")),
+    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, received, archive_mode, removed, close_reader, open_next }
+}
+
+/// Send an applied action to the server (blocking: a worker thread). After a failure the
+/// optimistic change is undone by reloading the list; after success a sync follows.
+pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
+    let ids = &p.ids;
+    let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
+    if let Some(acct) = &p.shared { return crate::unified::shared_apply(c, acct, ids, &p.action); }
+    match p.action.as_str() {
+        "delete" if p.permanent => c.destroy(ids).map(|_| ()),
+        "delete" => {
+            // Bulwark's deleteAction: trash | trash-read | permanent
+            match crate::settings::str_pref("deleteAction", "trash").as_str() {
+                "permanent" => c.destroy(ids).map(|_| ()),
+                "trash-and-read" => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
+                _ => check(c.move_to_role(ids, "trash")?),
             }
-        })();
-        let failed = res.is_err();
-        if let Err(e) = res {
-            let _ = w.upgrade_in_event_loop(move |u| show_toast(&u, &e, false));
         }
-        if crate::unified::is_active(&c) { load_mailboxes(w.clone(), c.clone(), false); }
-        // LIST lives on the UI thread; after a failure the optimistic change is undone in full
-        let w2 = w.clone();
-        let _ = w.upgrade_in_event_loop(move |_| if failed { reload(w2, c) } else { sync(w2, c) });
-    });
+        "archive" if !p.received.is_empty() => archive_dated(c, &p.received, &p.archive_mode),
+        "archive" => check(c.move_to_role(ids, "archive")?),
+        "spam" => c.mark_spam(ids, true),
+        "notspam" => c.mark_spam(ids, false),
+        "star" => check(c.set_keyword(ids, "$flagged", true)?),
+        "unstar" => check(c.set_keyword(ids, "$flagged", false)?),
+        "read" => check(c.set_keyword(ids, "$seen", true)?),
+        "unread" => check(c.set_keyword(ids, "$seen", false)?),
+        a if a.starts_with("tag:") => check(c.set_keyword(ids, &format!("$label:{}", &a[4..]), true)?),
+        a if a.starts_with("untag:") => check(c.set_keyword(ids, &format!("$label:{}", &a[6..]), false)?),
+        a if a.starts_with("move:") => check(c.move_to(ids, &a[5..])?),
+        // another account's rows: the folder with the same role or name there
+        a if a.starts_with("moveto:") => { let t = crate::unified::resolve_moveto(c, &c.account, &a[7..])?; check(c.move_to(ids, &t)?) }
+        a => Err(format!("Unknown action {a}")),
+    }
 }
 
 /// Folder path under Archive for a message received at `received` (Bulwark archiveEmails:
@@ -1512,37 +1430,10 @@ fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Resul
     Ok(())
 }
 
-/// An error toast: also kept in the notification centre, as Bulwark keeps error and warning
-/// toasts (stores/toast-store.ts:57-63).
-pub fn show_error(u: &AppWindow, text: &str) {
-    show_toast(u, text, false);
-    crate::notices::record(u, crate::notices::Level::Error, text, "");
-}
-
-pub fn show_toast(u: &AppWindow, text: &str, undo: bool) {
-    // a new toast takes the Undo of a phishing report away (it offers its own after this call)
-    crate::phishflow::clear_undo();
-    u.set_toast(text.into());
-    u.set_toast_undo(undo);
-    let w = u.as_weak();
-    let t = text.to_string();
-    // Settings > Accessibility > Notification duration (0 keeps it until closed)
-    let secs = crate::a11y::A11y::load().toast_secs;
-    if secs == 0 { return; }
-    crate::ui_types::Timer::single_shot(std::time::Duration::from_secs(secs), move || {
-        if let Some(u) = w.upgrade() { if u.get_toast().as_str() == t { u.set_toast("".into()); } }
-    });
-}
-
-/// Mark the row as read locally (reader opened it).
-pub fn mark_read_local(u: &AppWindow, id: &str) {
+/// Mark the row as read locally (the reader opened it).
+pub fn mark_read_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(true));
-    let model = u.get_mails();
-    for i in 0..model.row_count() {
-        if let Some(mut m) = model.row_data(i) {
-            if m.id == id { if m.unread { m.unread = false; model.set_row_data(i, m); } break; }
-        }
-    }
+    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = false; }
 }
 
 /// Previews often pad with invisible characters (zero-width, soft hyphen, combining grapheme
@@ -1635,10 +1526,8 @@ mod tests {
         })
     }
 
-    fn one_pixel() -> crate::ui_types::Image {
-        let mut buf = crate::ui_types::SharedPixelBuffer::<crate::ui_types::Rgba8Pixel>::new(1, 1);
-        buf.make_mut_bytes()[..4].copy_from_slice(&[255, 0, 0, 255]);
-        crate::ui_types::Image::from_rgba8(buf)
+    fn one_pixel() -> Option<crate::avatars::Picture> {
+        Some(crate::avatars::Picture::Raster(std::sync::Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255])))))
     }
 
     fn list_state(emails: Vec<serde_json::Value>) -> ListState {
@@ -1680,26 +1569,23 @@ mod tests {
         assert_eq!(a.hl, b.hl, "{what}: hl");
         assert_eq!(a.hl_subject, b.hl_subject, "{what}: hl-subject");
         assert_eq!(a.hl_preview, b.hl_preview, "{what}: hl-preview");
-        assert_eq!(a.tags.iter().collect::<Vec<_>>(), b.tags.iter().collect::<Vec<_>>(), "{what}: tags");
-        assert_eq!(a.files.iter().collect::<Vec<_>>(), b.files.iter().collect::<Vec<_>>(), "{what}: files");
+        assert_eq!(a.tags, b.tags, "{what}: tags");
+        assert_eq!(a.files, b.files, "{what}: files");
         assert_eq!(a.avatar_kind, b.avatar_kind, "{what}: avatar-kind");
-        // a picture is compared by value; "no picture" is 0x0 (Slint's own `==` calls two of them
-        // unequal, which is what this comparison works around)
-        assert_eq!(a.avatar.size(), b.avatar.size(), "{what}: avatar size");
-        if a.avatar.size().width != 0 { assert_eq!(a.avatar, b.avatar, "{what}: avatar"); }
+        assert_eq!(a.avatar, b.avatar, "{what}: avatar");
     }
 
-    fn assert_rows_named(model: &VecModel<Mail>, expected: &[Mail], what: &str) {
-        assert_eq!(model.row_count(), expected.len(), "{what}: row count");
+    fn assert_rows_named(model: &[Mail], expected: &[Mail], what: &str) {
+        assert_eq!(model.len(), expected.len(), "{what}: row count");
         for (i, e) in expected.iter().enumerate() {
-            let a = model.row_data(i).expect("row");
-            assert_same_fields(&a, e, &format!("{what} row {i}"));
+            let a = &model[i];
+            assert_same_fields(a, e, &format!("{what} row {i}"));
             // and the comparison the update path uses must agree: a rebuilt row is "the same"
-            assert!(same_row(&a, e), "{what} row {i}: same_row sees a difference");
+            assert!(same_row(a, e), "{what} row {i}: same_row sees a difference");
         }
     }
 
-    fn assert_rows(model: &VecModel<Mail>, expected: &[Mail]) {
+    fn assert_rows(model: &[Mail], expected: &[Mail]) {
         assert_rows_named(model, expected, "list");
     }
 
@@ -1715,11 +1601,11 @@ mod tests {
     fn checkbox_toggle_matches_full_rebuild() {
         let mut st = list_state(three());
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
-        toggle_checked_of(&model, &mut st, "b");
+        let mut model = build_rows(&st, &p);
+        toggle_checked_of(&mut model, &mut st, "b");
         assert_rows(&model, &build_rows(&st, &p));
         // toggle it back
-        toggle_checked_of(&model, &mut st, "b");
+        toggle_checked_of(&mut model, &mut st, "b");
         assert_rows(&model, &build_rows(&st, &p));
     }
 
@@ -1727,10 +1613,10 @@ mod tests {
     fn select_all_matches_full_rebuild() {
         let mut st = list_state(three());
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
-        select_all_of(&model, &mut st);
+        let mut model = build_rows(&st, &p);
+        select_all_of(&mut model, &mut st);
         assert_rows(&model, &build_rows(&st, &p));
-        select_all_of(&model, &mut st);
+        select_all_of(&mut model, &mut st);
         assert_rows(&model, &build_rows(&st, &p));
     }
 
@@ -1738,11 +1624,11 @@ mod tests {
     fn mark_read_matches_full_rebuild() {
         let mut st = list_state(three());
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
+        let mut model = build_rows(&st, &p);
         for m in st.emails.iter_mut() {
             if ["b", "c"].contains(&m["id"].as_str().unwrap_or("")) { m["keywords"]["$seen"] = serde_json::json!(true); }
         }
-        refresh_marked_of(&model, &st, &["b".to_string(), "c".to_string()], &p);
+        refresh_marked_of(&mut model, &st, &["b".to_string(), "c".to_string()], &p);
         assert_rows(&model, &build_rows(&st, &p));
     }
 
@@ -1750,11 +1636,11 @@ mod tests {
     fn mark_tag_matches_full_rebuild() {
         let mut st = list_state(three());
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
+        let mut model = build_rows(&st, &p);
         for m in st.emails.iter_mut() {
             if m["id"] == "b" { m["keywords"]["$label:red"] = serde_json::json!(true); }
         }
-        refresh_marked_of(&model, &st, &["b".to_string()], &p);
+        refresh_marked_of(&mut model, &st, &["b".to_string()], &p);
         assert_rows(&model, &build_rows(&st, &p));
     }
 
@@ -1762,10 +1648,10 @@ mod tests {
     fn load_more_matches_full_rebuild() {
         let mut st = list_state(vec![msg("a", "Alice", "2024-06-15T12:00:00Z"), msg("b", "Bob", "2024-06-15T13:00:00Z")]);
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
+        let mut model = build_rows(&st, &p);
         // the next page appends two messages in a later month (a new date group header)
         st.emails.extend([msg("c", "Carol", "2024-07-20T08:30:00Z"), msg("d", "Dan", "2024-07-20T09:00:00Z")]);
-        assert!(append_rows_of(&model, &st, 2, &p), "the page is refused");
+        assert!(append_rows_of(&mut model, &st, 2, &p), "the page is refused");
         assert_rows(&model, &build_rows(&st, &p));
     }
 
@@ -1776,15 +1662,15 @@ mod tests {
     fn append_after_the_model_was_replaced_is_refused() {
         let mut st = list_state(three());
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
+        let mut model = build_rows(&st, &p);
         st.emails.extend([msg("d", "Dan", "2024-07-20T08:30:00Z"), msg("e", "Eve", "2024-07-20T09:00:00Z")]);
         // the model the page was built for is gone: the one now shown is empty
-        let empty: VecModel<Mail> = VecModel::from(Vec::<Mail>::new());
-        assert!(!append_rows_of(&empty, &st, 3, &p));
-        assert_eq!(empty.row_count(), 0);
+        let mut empty: Vec<Mail> = vec![];
+        assert!(!append_rows_of(&mut empty, &st, 3, &p));
+        assert!(empty.is_empty());
         // a model of another length is not written either (the rows would sit at the wrong place)
-        assert!(!append_rows_of(&model, &st, 4, &p));
-        assert_eq!(model.row_count(), 3);
+        assert!(!append_rows_of(&mut model, &st, 4, &p));
+        assert_eq!(model.len(), 3);
     }
 
     /// A row is only written where its own id sits: a mark for a message whose row is not at that
@@ -1794,20 +1680,20 @@ mod tests {
         let mut st = list_state(three());
         let p = prefs();
         // a model with other messages, at the same positions
-        let other = VecModel::from(build_rows(&list_state(vec![
+        let mut other = build_rows(&list_state(vec![
             msg("x", "Xena", "2024-06-15T12:00:00Z"),
             msg("y", "Yuri", "2024-06-16T12:00:00Z"),
             msg("z", "Zoe", "2024-06-17T12:00:00Z"),
-        ]), &p));
-        let before: Vec<Mail> = other.iter().collect();
+        ]), &p);
+        let before: Vec<Mail> = other.clone();
         st.emails[0]["keywords"]["$seen"] = json!(true);
         st.emails[1]["keywords"]["$label:red"] = json!(true);
-        refresh_marked_of(&other, &st, &["a".to_string(), "b".to_string(), "missing".to_string()], &p);
+        refresh_marked_of(&mut other, &st, &["a".to_string(), "b".to_string(), "missing".to_string()], &p);
         assert_rows(&other, &before);
         // when the model does hold those messages, a mark updates its row
-        let model = VecModel::from(build_rows(&st, &p));
+        let mut model = build_rows(&st, &p);
         st.emails[2]["keywords"]["$seen"] = json!(true);
-        refresh_marked_of(&model, &st, &["c".to_string()], &p);
+        refresh_marked_of(&mut model, &st, &["c".to_string()], &p);
         assert_rows(&model, &build_rows(&st, &p));
     }
 
@@ -1839,42 +1725,23 @@ mod tests {
     }
 
     #[test]
-    fn sync_diff_matches_full_rebuild() {
-        let st = list_state(three());
-        let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
-        // the sync delta: d inserted on top, b marked read, c removed
-        let mut after = list_state(vec![
-            msg("d", "Dan", "2024-07-01T12:00:00Z"),
-            msg("a", "Alice", "2024-06-15T12:00:00Z"),
-            msg("b", "Bob", "2024-06-16T12:00:00Z"),
-        ]);
-        for m in after.emails.iter_mut() {
-            if m["id"] == "b" { m["keywords"]["$seen"] = serde_json::json!(true); }
-        }
-        let expected = build_rows(&after, &p);
-        crate::listsync::sync_by(&model, expected.clone(), |m| m.id.clone(), same_row);
-        assert_rows(&model, &expected);
-    }
-
-    #[test]
     fn avatar_update_touches_only_matching_rows() {
         crate::avatars::forget_memory();
         let st = list_state(vec![msg("a", "Alice", "2024-06-15T12:00:00Z"), msg("b", "Bob", "2024-06-16T12:00:00Z")]);
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
-        assert_eq!(model.row_data(0).unwrap().avatar_kind, 0);
-        assert_eq!(model.row_data(1).unwrap().avatar_kind, 0);
+        let mut model = build_rows(&st, &p);
+        assert_eq!(model[0].avatar_kind, 0);
+        assert_eq!(model[1].avatar_kind, 0);
         // a photo is ready for alice only; bob is known to have none (so nothing is fetched)
         crate::avatars::seed_ready(&format!("grav:{}", crate::avatars::gravatar_hash("alice@example.test")),
-            crate::avatars::Pic { image: crate::ui_types::Image::default(), logo: false });
+            crate::avatars::Pic { image: crate::avatars::Picture::Raster(std::sync::Arc::new(image::RgbaImage::new(1, 1))), logo: false });
         crate::avatars::seed_missing(&format!("grav:{}", crate::avatars::gravatar_hash("bob@example.test")));
         let ap = crate::avatars::Prefs { favicons: false, gravatar: true, in_junk: false };
-        assert_eq!(refresh_avatar_rows(&model, &st, &ap), 1); // alice's row only
-        assert_eq!(model.row_data(0).unwrap().avatar_kind, 1); // alice's photo
-        assert_eq!(model.row_data(1).unwrap().avatar_kind, 0); // bob untouched
-        // the next tick finds nothing to do: no row notifications while pictures stream in
-        assert_eq!(refresh_avatar_rows(&model, &st, &ap), 0);
+        assert_eq!(refresh_avatar_rows(&mut model, &st, &ap), 1); // alice's row only
+        assert_eq!(model[0].avatar_kind, 1); // alice's photo
+        assert_eq!(model[1].avatar_kind, 0); // bob untouched
+        // the next pass finds nothing to do: no row updates while pictures stream in
+        assert_eq!(refresh_avatar_rows(&mut model, &st, &ap), 0);
     }
 
     #[test]
@@ -1884,13 +1751,13 @@ mod tests {
         let base = build_rows(&st, &p).remove(1);
         // two empty pictures (the row has none) are the same picture; a rebuild clones the rest
         assert!(same_row(&base, &base.clone()));
-        // rebuilt tag/file models are new objects: compared by content, not identity
+        // rebuilt tag/file lists are compared by content
         let mut rebuilt = base.clone();
-        rebuilt.tags = ModelRc::new(VecModel::from(base.tags.iter().collect::<Vec<_>>()));
-        rebuilt.files = ModelRc::new(VecModel::from(base.files.iter().collect::<Vec<_>>()));
+        rebuilt.tags = base.tags.iter().copied().collect();
+        rebuilt.files = base.files.to_vec();
         assert!(same_row(&base, &rebuilt));
 
-        let styled = || slint::StyledText::from_markdown("**hit**").expect("markdown");
+        let styled = || "**hit**".to_string();
         let mut variants: Vec<(&str, Mail)> = vec![];
         macro_rules! vary { ($name:literal, $field:ident, $value:expr) => {{
             let mut m = base.clone();
@@ -1919,8 +1786,8 @@ mod tests {
         vary!("hl", hl, !base.hl);
         vary!("hl-subject", hl_subject, styled());
         vary!("hl-preview", hl_preview, styled());
-        vary!("tags", tags, ModelRc::new(VecModel::from(vec![Color::from_argb_u8(255, 1, 1, 1)])));
-        vary!("files", files, ModelRc::new(VecModel::from(vec![crate::ui_types::SharedString::from("x.pdf")])));
+        vary!("tags", tags, vec![Color::from_argb_u8(255, 1, 1, 1)]);
+        vary!("files", files, vec!["x.pdf".to_string()]);
         vary!("avatar-kind", avatar_kind, 1);
         vary!("avatar", avatar, one_pixel());
         for (name, changed) in variants {
@@ -1935,14 +1802,14 @@ mod tests {
     fn keyboard_walk_sees_the_same_rows() {
         let mut st = list_state(three());
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
+        let mut model = build_rows(&st, &p);
         st.emails[0]["keywords"]["$seen"] = json!(true);
         st.emails[2]["keywords"]["$seen"] = json!(true);
-        refresh_marked_of(&model, &st, &["a".to_string(), "c".to_string()], &p);
-        let walk = |m: &VecModel<Mail>, unread_only: bool| -> Vec<String> {
+        refresh_marked_of(&mut model, &st, &["a".to_string(), "c".to_string()], &p);
+        let walk = |m: &[Mail], unread_only: bool| -> Vec<String> {
             m.iter().filter(|r| !unread_only || r.unread).map(|r| r.id.to_string()).collect()
         };
-        let rebuilt = VecModel::from(build_rows(&st, &p));
+        let rebuilt = build_rows(&st, &p);
         assert_eq!(walk(&model, false), walk(&rebuilt, false));
         assert_eq!(walk(&model, true), walk(&rebuilt, true));
         assert_eq!(walk(&model, true), vec!["b".to_string()]);
@@ -1959,22 +1826,22 @@ mod tests {
         st.threads.insert("thread-a".into(), 3);
         st.threads.insert("thread-b".into(), 2);
         let p = prefs();
-        let model = VecModel::from(build_rows(&st, &p));
-        assert_eq!(model.row_data(0).unwrap().threads, 3);
-        assert!(model.row_data(0).unwrap().flagged);
-        assert_eq!(model.row_data(0).unwrap().tags.iter().count(), 1);
+        let mut model = build_rows(&st, &p);
+        assert_eq!(model[0].threads, 3);
+        assert!(model[0].flagged);
+        assert_eq!(model[0].tags.len(), 1);
         st.threads.insert("thread-a".into(), 4);
-        refresh_marked_of(&model, &st, &["a".to_string()], &p);
-        assert_eq!(model.row_data(0).unwrap().threads, 4);
+        refresh_marked_of(&mut model, &st, &["a".to_string()], &p);
+        assert_eq!(model[0].threads, 4);
         assert_rows(&model, &build_rows(&st, &p));
     }
 
     /// Every incremental path over one list state, compared field by field with a full rebuild
     /// after each step: checkbox on/off, select all/none, read + star + tag, and a load-more page
-    /// (one message in the last date group, one in the next month), then a sync delta.
+    /// (one message in the last date group, one in the next month).
     fn check_paths(label: &str, st0: ListState, p: &crate::settings::Settings) {
         let mut st = st0;
-        let model = VecModel::from(build_rows(&st, p));
+        let mut model = build_rows(&st, p);
         let expect = |st: &ListState| build_rows(st, p);
         assert_rows_named(&model, &expect(&st), label);
         let set = |st: &mut ListState, i: usize, k: &str, on: bool| {
@@ -1983,35 +1850,51 @@ mod tests {
         };
 
         let id = st.emails[1]["id"].as_str().unwrap().to_string();
-        toggle_checked_of(&model, &mut st, &id);
+        toggle_checked_of(&mut model, &mut st, &id);
         assert_rows_named(&model, &expect(&st), &format!("{label}: check"));
-        toggle_checked_of(&model, &mut st, &id);
+        toggle_checked_of(&mut model, &mut st, &id);
         assert_rows_named(&model, &expect(&st), &format!("{label}: uncheck"));
-        select_all_of(&model, &mut st);
+        select_all_of(&mut model, &mut st);
         assert_rows_named(&model, &expect(&st), &format!("{label}: select-all"));
-        select_all_of(&model, &mut st);
+        select_all_of(&mut model, &mut st);
         assert_rows_named(&model, &expect(&st), &format!("{label}: select-none"));
 
         let first = st.emails[0]["id"].as_str().unwrap().to_string();
         for (k, on) in [("$seen", true), ("$flagged", true), ("$label:red", true)] { set(&mut st, 0, k, on); }
-        refresh_marked_of(&model, &st, &[first.clone()], p);
+        refresh_marked_of(&mut model, &st, &[first.clone()], p);
         assert_rows_named(&model, &expect(&st), &format!("{label}: mark"));
         for (k, on) in [("$seen", false), ("$flagged", false), ("$label:red", false)] { set(&mut st, 0, k, on); }
-        refresh_marked_of(&model, &st, &[first], p);
+        refresh_marked_of(&mut model, &st, &[first], p);
         assert_rows_named(&model, &expect(&st), &format!("{label}: unmark"));
 
         let start = st.emails.len();
         st.emails.push(rich("x", "Xena", "2024-06-20T08:00:00Z", true, false, None));
         st.emails.push(rich("y", "Yuri", "2024-08-01T09:00:00Z", false, true, Some("blue")));
-        assert!(append_rows_of(&model, &st, start, p), "{label}: load-more refused");
+        assert!(append_rows_of(&mut model, &st, start, p), "{label}: load-more refused");
         assert_rows_named(&model, &expect(&st), &format!("{label}: load-more"));
 
-        let mut after = st;
-        after.emails.insert(0, rich("z", "Zoe", "2024-09-01T10:00:00Z", false, false, None));
-        after.emails.retain(|m| m["id"] != "b");
-        if let Some(m) = after.emails.iter_mut().find(|m| m["id"] == "c") { m["keywords"]["$seen"] = json!(true); }
-        let rows = expect(&after);
-        crate::listsync::sync_by(&model, rows.clone(), |m| m.id.clone(), same_row);
+        // a sync delta (one new, one gone, one read elsewhere) applied to what is loaded gives
+        // the rows a full reload of the new list gives
+        let z = rich("z", "Zoe", "2024-09-01T10:00:00Z", false, false, None);
+        let mut after = st.emails.clone();
+        after.insert(0, z.clone());
+        after.retain(|m| m["id"] != "b");
+        let mut emails = HashMap::from([("z".to_string(), z)]);
+        if let Some(m) = after.iter_mut().find(|m| m["id"] == "c") {
+            m["keywords"]["$seen"] = json!(true);
+            let mut fresh = m.clone();
+            if let Some(o) = fresh.as_object_mut() { o.remove("__account"); }
+            emails.insert("c".into(), fresh);
+        }
+        let d = crate::jmap::ListDelta { removed: vec!["b".into()], added: vec![("z".into(), 0)], emails, ..Default::default() };
+        crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, &d);
+        assert_eq!(st.emails, after, "{label}: sync");
+        let full = ListState {
+            filter: st.filter.clone(), emails: after, threads: st.threads.clone(), total: st.total, checked: st.checked.clone(),
+            section: st.section, unread_first: st.unread_first, ..Default::default()
+        };
+        let rows = build_rows(&full, p);
+        model = build_rows(&st, p);
         assert_rows_named(&model, &rows, &format!("{label}: sync"));
     }
 
@@ -2095,14 +1978,14 @@ mod tests {
         assert!(a.unread);
         assert!(!a.flagged && !a.answered && !a.draft && !a.checked && !a.attach);
         assert!(!a.hl);
-        assert_eq!(a.hl_subject, slint::StyledText::default());
-        assert_eq!(a.hl_preview, slint::StyledText::default());
+        assert_eq!(a.hl_subject, "");
+        assert_eq!(a.hl_preview, "");
         assert_eq!(a.code.as_str(), "");
         assert_eq!(a.threads, 1);
         assert_eq!(a.files.iter().count(), 0);
         assert_eq!(a.account.as_str(), "");
         assert_eq!(a.account_color, no_colour);
-        assert_eq!(a.tags.iter().collect::<Vec<_>>(), vec![Color::from_argb_u8(255, 0xef, 0x44, 0x44)]);
+        assert_eq!(a.tags.iter().copied().collect::<Vec<_>>(), vec![Color::from_argb_u8(255, 0xef, 0x44, 0x44)]);
         // the row tint is the tag's own red at 12% opacity (Bulwark tintListRowsByTag)
         assert_eq!(a.row_tint, Color::from_argb_u8(31, 0xef, 0x44, 0x44));
         assert_eq!(a.avatar_kind, 0);
@@ -2113,9 +1996,8 @@ mod tests {
         assert_eq!(b.preview.as_str(), "Preview b");
         assert!(!b.unread);
         assert!(b.hl);
-        let marked = |md: &str| slint::StyledText::from_markdown(md).expect("markdown");
-        assert_eq!(b.hl_subject, marked("Subject <font color=\"#c8234a\">**b**</font>"));
-        assert_eq!(b.hl_preview, marked("<font color=\"#c8234a\">**Preview**</font> b"));
+        assert_eq!(b.hl_subject, "Subject <font color=\"#c8234a\">**b**</font>");
+        assert_eq!(b.hl_preview, "<font color=\"#c8234a\">**Preview**</font> b");
 
         // row 2: todays mail, with its one-time code
         let c = &rows[2];

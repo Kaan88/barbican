@@ -8,122 +8,14 @@
 //! (components/layout/resize-handle.tsx; ui-store limits: sidebar 180-400, list 240-600;
 //! double-click puts a pane back to its default; widths kept per device).
 //!
-//! The Slint side tracks the pointer (Pd.dnd-x / dnd-y) and each drop target names itself in
-//! Pd.dnd-target while the pointer is over it; the drop lands here.
+//! The window tracks the pointer and names the drop target; the plans for each drop live here.
 
-use crate::{AppWindow, Pd, Shared};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, Model};
 use std::collections::{HashMap, HashSet};
-
-// ---------------- the drag ----------------
-
-pub fn start(u: &AppWindow, kind: &str, id: &str) {
-    let pd = u.global::<Pd>();
-    let label = match kind {
-        "mail" => {
-            let n = ids_for_mail(id).len();
-            if n > 1 { format!("Move {n} messages") } else {
-                crate::mail::email(id).and_then(|m| m["subject"].as_str().map(String::from)).filter(|s| !s.is_empty()).unwrap_or_else(|| "(no subject)".into())
-            }
-        }
-        "folder" => crate::mail::mailbox_info(id).1,
-        "file" => crate::files::node_info(id).map(|i| i.0).unwrap_or_default(),
-        _ => String::new(),
-    };
-    pd.set_dnd_kind(kind.into());
-    pd.set_dnd_id(id.into());
-    pd.set_dnd_label(label.into());
-    pd.set_dnd_target("".into());
-    pd.set_dnd_accts(slint::ModelRc::default());
-    pd.set_dnd_active(true);
-    // another account's folders become drop targets (Bulwark moves across accounts by drag and drop)
-    if kind == "mail" && crate::unified::several_accounts() {
-        crate::ctxmenu::prefetch_copy_targets(u, &ids_for_mail(id));
-        crate::ctxmenu::show_drag_targets(u);
-    }
-}
 
 /// Whether a message's only folder is already `f` (a move there would change nothing).
 pub fn already_in(m: &Value, f: &str) -> bool {
     m["mailboxIds"].as_object().is_some_and(|o| o.len() == 1 && o.contains_key(f))
-}
-
-/// The messages a dragged row stands for: the selection when the row is in it, else the row.
-pub(crate) fn ids_for_mail(id: &str) -> Vec<String> {
-    let checked = crate::mail::checked_ids();
-    if checked.iter().any(|c| c == id) { checked } else { vec![id.to_string()] }
-}
-
-pub fn drop(u: &AppWindow, st: &Shared) {
-    let pd = u.global::<Pd>();
-    let (kind, id, target) = (pd.get_dnd_kind().to_string(), pd.get_dnd_id().to_string(), pd.get_dnd_target().to_string());
-    pd.set_dnd_active(false);
-    pd.set_dnd_target("".into());
-    pd.set_dnd_accts(slint::ModelRc::default());
-    if target.is_empty() || id.is_empty() { return; }
-    match kind.as_str() {
-        "mail" => {
-            let ids = ids_for_mail(&id);
-            if let Some(spec) = target.strip_prefix("acct:") {
-                // a folder of another connected account: a move there (copy first, the source goes
-                // only once the copy is confirmed; src/copymsg.rs)
-                crate::ctxmenu::transfer(u, st, ids, spec, false);
-            } else if let Some(f) = target.strip_prefix("folder:inside:") {
-                if f == "__scheduled" || f == crate::unified::FOLDER_ID { return; }
-                // nothing to do for messages already there
-                let ids: Vec<String> = ids.into_iter().filter(|i| !crate::mail::email(i).is_some_and(|m| already_in(&m, f))).collect();
-                if ids.is_empty() { return; }
-                crate::move_ids(u, st, ids, f);
-            } else if let Some(t) = target.strip_prefix("tag:") {
-                // a drop adds the tag (Bulwark: dropping on a tag labels the messages)
-                crate::apply_routed(u, st, ids, &format!("tag:{t}"));
-            }
-        }
-        "folder" => {
-            let Some((zone, to)) = target.strip_prefix("folder:").and_then(|r| r.split_once(':')) else { return };
-            let list = crate::mail::mailbox_list();
-            match plan_folder_drop(&list, &crate::mail::pinned_ids(), &id, to, zone) {
-                Ok(patches) if patches.is_empty() => {}
-                Ok(patches) => {
-                    let Some(c) = st.lock().unwrap().clone() else { return };
-                    let w = u.as_weak();
-                    std::thread::spawn(move || {
-                        let res = c.update("Mailbox/set", &c.account, patches)
-                            .and_then(|(_, bad)| if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) });
-                        let (w2, c2) = (w.clone(), c.clone());
-                        let _ = w.upgrade_in_event_loop(move |u| {
-                            if let Err(e) = res { crate::mail::show_error(&u, &format!("Folder not moved: {e}")); }
-                            // always re-read the tree (Bulwark #855: never trust the optimistic order)
-                            crate::mail::load_mailboxes(w2, c2, false);
-                        });
-                    });
-                }
-                Err(e) => crate::mail::show_error(u, &e),
-            }
-        }
-        "file" => {
-            let Some(c) = st.lock().unwrap().clone() else { return };
-            if target == "file-trash" {
-                // a drop only ever moves to the trash; what would be removed for good needs Delete + confirm
-                if crate::files::deletes_permanently(&id) {
-                    crate::mail::show_toast(u, "This would be deleted for good. Select it and press Delete instead.", false);
-                } else {
-                    crate::files::delete(u, c, &id);
-                }
-                return;
-            }
-            let Some(dest) = target.strip_prefix("file:") else { return };
-            if dest == id { return; }
-            // only where the Move to… menu would offer it: not into itself or below it
-            if crate::files::move_targets(&id).iter().any(|(k, _)| k == dest) {
-                crate::files::move_to(u, c, &id, dest);
-            } else if crate::files::parent_of(&id).as_deref() != Some(dest) {
-                crate::mail::show_toast(u, "Can't move it there", false);
-            }
-        }
-        _ => {}
-    }
 }
 
 // ---------------- folder tree (folder-tree-dnd.ts) ----------------
@@ -222,30 +114,9 @@ pub fn update_args(id: &str, patch: Value, e: &Value) -> Value {
     a
 }
 
-pub fn event_dropped(u: &AppWindow, st: &Shared, id: &str, days: i32, minutes: i32, resize: bool) {
-    if days == 0 && minutes == 0 { return; }
-    let Some(e) = crate::calendar::raw_event(id) else { return };
-    if e["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty()) || e["recurrenceId"].is_string() {
-        crate::mail::show_toast(u, "Open the event to change a repeating event", false);
-        crate::calendar::render(u);
-        return;
-    }
-    if e["showWithoutTime"] == true { crate::calendar::render(u); return; }
-    let Some(start) = e["start"].as_str().and_then(|s| chrono::NaiveDateTime::parse_from_str(&s[..s.len().min(19)], "%Y-%m-%dT%H:%M:%S").ok()) else { return };
-    let dur = crate::calendar::duration_of(&e);
-    let (ns, nd) = moved_event(start, dur, days as i64, minutes as i64, resize);
-    // a drag that snaps back to where it was writes nothing
-    if ns == start && nd == dur { crate::calendar::render(u); return; }
-    let patch = json!({"start": ns.format("%Y-%m-%dT%H:%M:%S").to_string(), "duration": iso_minutes(nd.num_minutes())});
-    let Some(c) = st.lock().unwrap().clone() else { return };
-    crate::calendar::patch_local(u, id, &patch);
-    crate::calendar::render(u);
-    crate::calendar::set_call(u, c, "CalendarEvent/set", update_args(id, patch, &e), "Event not moved");
-}
-
 // ---------------- panes ----------------
 
-/// 0 = no width saved: the pane takes the width of the current style (Bento/Nordic, ui/app.slint).
+/// 0 = no width saved: the pane takes the width of the current style (Bento/Nordic).
 pub const SIDE_DEFAULT: f32 = 0.0;
 pub const LIST_DEFAULT: f32 = 0.0;
 pub const SIDE_MIN: f32 = 180.0;
@@ -260,36 +131,18 @@ pub fn clamp_panes(side: f32, list: f32) -> (f32, f32) {
     (ok(side, SIDE_MIN, SIDE_MAX, SIDE_DEFAULT), ok(list, LIST_MIN, LIST_MAX, LIST_DEFAULT))
 }
 
-pub fn load_panes(u: &AppWindow) {
+/// The saved pane widths (sidebar, list), clamped; 0 where none is saved.
+pub fn load_panes() -> (f32, f32) {
     let v: Value = std::fs::read_to_string(panes_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    let (s, l) = clamp_panes(v["sidebar"].as_f64().unwrap_or(SIDE_DEFAULT as f64) as f32, v["list"].as_f64().unwrap_or(LIST_DEFAULT as f64) as f32);
-    let pd = u.global::<Pd>();
-    pd.set_side_w(s);
-    pd.set_list_w(l);
+    clamp_panes(v["sidebar"].as_f64().unwrap_or(SIDE_DEFAULT as f64) as f32, v["list"].as_f64().unwrap_or(LIST_DEFAULT as f64) as f32)
 }
 
-pub fn save_panes(u: &AppWindow) {
-    let pd = u.global::<Pd>();
-    let (s, l) = clamp_panes(pd.get_side_w(), pd.get_list_w());
+/// Saves the pane widths (clamped) for this device.
+pub fn save_panes(side: f32, list: f32) {
+    let (s, l) = clamp_panes(side, list);
     let p = panes_path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(p, json!({"sidebar": s.round(), "list": l.round()}).to_string());
-}
-
-pub fn wire(u: &AppWindow, st: Shared) {
-    load_panes(u);
-    let pd = u.global::<Pd>();
-    let w = u.as_weak();
-    pd.on_dnd_start(move |k, id| { if let Some(u) = w.upgrade() { start(&u, &k, &id); } });
-    let (w, s) = (u.as_weak(), st.clone());
-    pd.on_dnd_drop(move || { if let Some(u) = w.upgrade() { drop(&u, &s); } });
-    let w = u.as_weak();
-    pd.on_dnd_cancel(move || { if let Some(u) = w.upgrade() { u.global::<Pd>().set_dnd_active(false); u.global::<Pd>().set_dnd_target("".into()); u.global::<Pd>().set_dnd_accts(slint::ModelRc::default()); } });
-    let (w, s) = (u.as_weak(), st.clone());
-    pd.on_event_dropped(move |id, days, minutes, resize| { if let Some(u) = w.upgrade() { event_dropped(&u, &s, &id, days, minutes, resize); } });
-    let w = u.as_weak();
-    pd.on_panes_changed(move || { if let Some(u) = w.upgrade() { save_panes(&u); } });
-    let _ = u.get_folders().row_count();
 }
 
 #[cfg(test)]

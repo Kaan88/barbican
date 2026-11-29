@@ -3,7 +3,7 @@
 //!
 //! | what                 | Windows                                 | Linux                                              |
 //! |----------------------|-----------------------------------------|----------------------------------------------------|
-//! | email view           | WebView2 (wry)                          | WebKitGTK (wry, X11 child window; else plain text) |
+//! | email view           | none until the new UI (pages and policy: mailview.rs) | same                                 |
 //! | secrets              | Credential Manager (keyring)            | Secret Service (keyring, zbus)                     |
 //! | system light/dark    | registry `AppsUseLightTheme`            | XDG portal `color-scheme`, then gsettings          |
 //! | spell checking       | ISpellChecker (rte/spell.rs)            | hunspell `-a` pipe (platform/hunspell.rs) or none  |
@@ -115,6 +115,14 @@ pub fn first_instance() -> bool {
     { win::first_instance() }
     #[cfg(not(windows))]
     { true }
+}
+
+/// Windows: write to the console of the process that started this one, when it has one (a GUI-
+/// subsystem exe has none of its own, and no console window opens). Elsewhere stdout is there.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    // SAFETY: AttachConsole has no preconditions; failure (no parent console) leaves stdout unset
+    unsafe { let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS); }
 }
 
 /// Windows: listen for the installer's quit signal (`Local\Barbican.Quit.<pid>`); `on_signal`
@@ -307,28 +315,6 @@ pub fn parse_portal_scheme(out: &str) -> Option<bool> {
 pub fn parse_gsettings_scheme(out: &str) -> Option<bool> {
     let v = out.trim().trim_matches('\'');
     match v { "prefer-dark" => Some(true), "prefer-light" => Some(false), _ => None }
-}
-
-// ---------------- email view (wry) ----------------
-
-/// Called once before the first web view: GTK has to be up on Linux (WebKitGTK).
-pub fn webview_init() {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = gtk::init();
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// Run pending GTK work (the WebKitGTK view and the file dialogs); a no-op on Windows,
-/// where WebView2 runs on the window's own message loop.
-pub fn pump() {
-    #[cfg(target_os = "linux")]
-    {
-        if gtk::is_initialized_main_thread() {
-            while gtk::events_pending() { gtk::main_iteration_do(false); }
-        }
-    }
 }
 
 // ---------------- start at login ----------------

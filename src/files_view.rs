@@ -1,31 +1,23 @@
-//! Files depth, part 2 (G-013..015): how the folder on screen is shown and looked into.
+//! Files depth, part 2 (G-013..015): how the folder is shown and looked into.
 //!
 //! * Settings > Files (S-keyless-054..060): Bulwark keeps one synced object `filesSettings`
 //!   (lib/files-settings.ts); the keyless schema rows edit its fields as `files:<field>`.
 //! * The listing (Bulwark file-browser.tsx displayResources): hidden dot-files left out unless
-//!   shown, a search of the folder on screen (not of its subfolders), folders first in both
-//!   directions, then name (natural, case and accents ignored), size or date, ties by name. The
-//!   column heads change the order for the session (handleSort); a new default applies at once.
-//! * List and grid views with file-type icons and image thumbnails (file-views.tsx,
-//!   file-item-parts.tsx): a thumbnail is asked for by the row or tile once it is drawn (the list
-//!   and the grid create only what is in view), fetched and scaled down off the UI thread and
-//!   kept in a bounded cache keyed by blob id (blobs never change).
-//! * The details panel (file-details-panel.tsx) and the in-app preview of images, text and .eml
+//!   shown, a search of the folder (not of its subfolders), folders first in both directions,
+//!   then name (natural, case and accents ignored), size or date, ties by name. The column heads
+//!   change the order for the session (handleSort); a new default applies at once.
+//! * File-type icons and image thumbnails (file-views.tsx, file-item-parts.tsx): a thumbnail is
+//!   fetched and scaled down, and kept in a bounded cache keyed by blob id (blobs never change).
+//! * The details panel's rows (file-details-panel.tsx) and the preview of images, text and .eml
 //!   (file-preview-modal.tsx, image-preview-modal.tsx, eml-preview.tsx). PDF, audio and video
 //!   open in the default app (D-M5-15). An .eml is parsed by the server (Email/parse); its body,
-//!   like an HTML file, is sanitised like a message's and shown in the mail view's WebView2
-//!   (mailview::show_file: the reader's frame sandbox without scripts, its CSP with nothing
-//!   remote, its navigation rules), placed over the preview's document area.
+//!   like an HTML file, is sanitised like a message's into a page for a web view (the reader's
+//!   CSP with nothing remote and no scripts), or shown as its text.
 use crate::jmap::Client;
-use crate::{AppWindow, FilesV, Pd};
+use crate::ui_types::{Color, Raster};
 use serde_json::{json, Map, Value};
-use slint::{ComponentHandle, Model};
-use crate::ui_types::{Rgba8Pixel, SharedPixelBuffer};
-use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering as AO};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------- settings (pure)
 
@@ -514,7 +506,7 @@ fn utf8_prefix(b: &[u8]) -> String {
 }
 
 /// Decode a raster image within the limits and scale it to fit `edge` (never up).
-pub fn decode_image(bytes: &[u8], edge: u32) -> Result<SharedPixelBuffer<Rgba8Pixel>, String> {
+pub fn decode_image(bytes: &[u8], edge: u32) -> Result<Raster, String> {
     let open = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
     let (w, h) = open()?.into_dimensions().map_err(|e| e.to_string())?;
     if w == 0 || h == 0 { return Err("The picture is empty.".into()); }
@@ -528,11 +520,11 @@ pub fn decode_image(bytes: &[u8], edge: u32) -> Result<SharedPixelBuffer<Rgba8Pi
     let img = r.decode().map_err(|e| e.to_string())?;
     let img = if w > edge || h > edge { img.thumbnail(edge, edge) } else { img };
     let t = img.to_rgba8();
-    Ok(SharedPixelBuffer::clone_from_slice(t.as_raw(), t.width(), t.height()))
+    Ok(Raster::new(t))
 }
 
 /// A thumbnail of an image file's bytes.
-pub fn thumbnail(name: &str, mime: &str, bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+pub fn thumbnail(name: &str, mime: &str, bytes: &[u8]) -> Option<Raster> {
     if preview_kind(name, mime) != Kind::Image { return None; }
     decode_image(bytes, THUMB_EDGE).ok()
 }
@@ -613,66 +605,7 @@ pub fn full_date(t: chrono::DateTime<chrono::Local>, clock: &str) -> String {
     t.format(&format!("%d %b %Y, {clock}")).to_string()
 }
 
-// ---------------------------------------------------------------- the view's state (UI thread)
-
-struct View {
-    sort: (SortKey, Dir),
-    /// the saved default the order was last reset to
-    seen: Option<(SortKey, Dir)>,
-    query: String,
-    query_cwd: Option<String>,
-    /// the listed files in their order (no folders): the preview's previous and next
-    order: Vec<String>,
-    /// the settings at the last render
-    fs: FilesSettings,
-    thumbs: Lru<SharedPixelBuffer<Rgba8Pixel>>,
-    inflight: HashSet<String>,
-    failed: HashSet<String>,
-    /// the file in the preview, and the generation of its load (a later one wins)
-    preview: Option<String>,
-    gen: u64,
-    /// account id -> its name (the owner of a shared file)
-    owners: HashMap<String, String>,
-    client: Option<Arc<Client>>,
-}
-
-thread_local! {
-    static VIEW: RefCell<View> = RefCell::new(View {
-        sort: (SortKey::Name, Dir::Asc), seen: None, query: String::new(), query_cwd: None, order: vec![],
-        fs: FilesSettings::default(), thumbs: Lru::new(THUMB_ITEMS, THUMB_BYTES), inflight: HashSet::new(), failed: HashSet::new(),
-        preview: None, gen: 0, owners: HashMap::new(), client: None,
-    });
-}
-
-/// The Files app was opened with this login: the owners of shared accounts, the client for
-/// thumbnails and previews.
-pub fn note_client(c: &Arc<Client>) {
-    let owners: HashMap<String, String> = c.session["accounts"].as_object()
-        .map(|o| o.iter().map(|(id, a)| (id.clone(), a["name"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
-    VIEW.with(|v| {
-        let mut v = v.borrow_mut();
-        // what could not be drawn is tried again (another login, or the files changed meanwhile)
-        v.failed.clear();
-        v.owners = owners;
-        v.client = Some(c.clone());
-    });
-}
-
-fn client() -> Option<Arc<Client>> { VIEW.with(|v| v.borrow().client.clone()) }
-
-/// For files::render: the settings, the order and the search of the folder on screen (a search
-/// ends when another folder opens, as in Bulwark).
-pub fn begin_render(cwd: &str) -> (FilesSettings, (SortKey, Dir), String) {
-    let fs = settings();
-    VIEW.with(|v| {
-        let mut v = v.borrow_mut();
-        let d = (fs.sort_key, fs.sort_dir);
-        if v.seen != Some(d) { v.seen = Some(d); v.sort = d; }
-        if v.query_cwd.as_deref() != Some(cwd) { v.query_cwd = Some(cwd.to_string()); v.query.clear(); }
-        v.fs = fs.clone();
-        (fs, v.sort, v.query.clone())
-    })
-}
+// ---------------------------------------------------------------- listed nodes
 
 /// A node as an order entry; in the trash the date is when it was deleted.
 pub fn entry(n: &Value, deleted_ms: Option<i64>) -> Entry {
@@ -680,150 +613,45 @@ pub fn entry(n: &Value, deleted_ms: Option<i64>) -> Entry {
     Entry::new(n["name"].as_str().unwrap_or(""), dir, if dir { 0 } else { n["size"].as_u64().unwrap_or(0) }, deleted_ms.unwrap_or_else(|| iso_ms(&n["modified"])))
 }
 
-/// The icon and thumbnail fields of a listed node's row.
-pub fn decorate(row: &mut crate::FileRow, n: &Value, fs: &FilesSettings) {
-    let name = n["name"].as_str().unwrap_or("");
+/// A listed node's icon: the stroke path, whether it is a typed icon (not the plain file or
+/// folder) and its tint.
+pub fn node_icon(n: &Value) -> (&'static str, bool, Color) {
     let dir = crate::files::is_dir(n);
-    let (kind, (r, g, b)) = if dir { ("folder", (0, 0, 0)) } else { icon_kind(name) };
-    row.icon = icon_path(kind).into();
-    row.typed = kind != "file" && kind != "folder";
-    row.tint = crate::ui_types::Color::from_rgb_u8(r, g, b);
-    let blob = n["blobId"].as_str().unwrap_or("");
-    let can = !dir && can_thumb(name, &crate::files::mime(n), n["size"].as_u64().unwrap_or(0), !blob.is_empty(), fs.show_thumbnails);
-    let cached = if can { VIEW.with(|v| v.borrow_mut().thumbs.get(blob)) } else { None };
-    row.has_thumb = cached.is_some();
-    row.want_thumb = can && cached.is_none() && VIEW.with(|v| !v.borrow().failed.contains(blob));
-    row.thumb = cached.map(crate::ui_types::Image::from_rgba8).unwrap_or_default();
+    let (kind, (r, g, b)) = if dir { ("folder", (0, 0, 0)) } else { icon_kind(n["name"].as_str().unwrap_or("")) };
+    (icon_path(kind), kind != "file" && kind != "folder", Color::from_rgb_u8(r, g, b))
 }
 
-/// After files::render: the view's flags, the order for the preview, the details panel.
-pub fn end_render(u: &AppWindow, order: Vec<String>, folders: usize, unfiltered: usize) {
-    let x = u.global::<FilesV>();
-    let (fs, sort, query) = VIEW.with(|v| { let mut v = v.borrow_mut(); v.order = order; (v.fs.clone(), v.sort, v.query.clone()) });
-    x.set_grid(fs.grid);
-    x.set_show_icons(fs.show_icons);
-    x.set_colored_icons(fs.colored_icons);
-    x.set_sort_key(sort.0.as_str().into());
-    x.set_sort_dir(sort.1.as_str().into());
-    if x.get_query().as_str() != query { x.set_query(query.into()); }
-    x.set_folder_count(folders as i32);
-    x.set_unfiltered(unfiltered as i32);
-    refresh_details(u);
-    if x.get_p_open() { set_neighbours(u); }
+/// Whether a listed node gets a thumbnail (an image file with a blob, within the cap, the
+/// setting on).
+pub fn node_can_thumb(n: &Value, fs: &FilesSettings) -> bool {
+    let blob = n["blobId"].as_str().unwrap_or("");
+    !crate::files::is_dir(n) && can_thumb(n["name"].as_str().unwrap_or(""), &crate::files::mime(n), n["size"].as_u64().unwrap_or(0), !blob.is_empty(), fs.show_thumbnails)
+}
+
+/// The owners of a login's accounts: account id -> its name (the owner of a shared file).
+pub fn owners(c: &Client) -> HashMap<String, String> {
+    c.session["accounts"].as_object()
+        .map(|o| o.iter().map(|(id, a)| (id.clone(), a["name"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------- thumbnails (fetch)
 
-struct ThumbJob { c: Arc<Client>, owner: String, acc: String, blob: String, name: String, mime: String }
-
-static QUEUE: Mutex<VecDeque<ThumbJob>> = Mutex::new(VecDeque::new());
-static WORKING: AtomicBool = AtomicBool::new(false);
-
-fn lock_queue() -> std::sync::MutexGuard<'static, VecDeque<ThumbJob>> { QUEUE.lock().unwrap_or_else(|e| e.into_inner()) }
-
-/// A row or tile with an image came into view: fetch its thumbnail once.
-pub fn want_thumb(u: &AppWindow, key: &str) {
-    let Some(c) = client() else { return };
-    let Some(n) = crate::files::node(key) else { return };
-    let (name, mime, blob) = (n["name"].as_str().unwrap_or("").to_string(), crate::files::mime(&n), n["blobId"].as_str().unwrap_or("").to_string());
-    let on = VIEW.with(|v| v.borrow().fs.show_thumbnails);
-    if !can_thumb(&name, &mime, n["size"].as_u64().unwrap_or(0), !blob.is_empty(), on) { return; }
-    let todo = VIEW.with(|v| {
-        let mut v = v.borrow_mut();
-        if v.thumbs.contains(&blob) || v.failed.contains(&blob) || v.inflight.contains(&blob) { return false; }
-        v.inflight.insert(blob.clone());
-        true
-    });
-    if !todo {
-        // already here (the row was drawn before it came): show it
-        if let Some(buf) = VIEW.with(|v| v.borrow_mut().thumbs.get(&blob)) { show_thumb(u, &blob, buf); }
-        return;
-    }
-    lock_queue().push_back(ThumbJob { owner: c.state_key(), c, acc: crate::files::acc_of(&n), blob, name, mime });
-    if !WORKING.swap(true, AO::SeqCst) {
-        let w = u.as_weak();
-        std::thread::spawn(move || thumb_worker(w));
+/// Fetch and scale down an image file's thumbnail (blocking). `Err(true)`: the file is not a
+/// picture that can be drawn (not worth asking for again); `Err(false)`: the download failed.
+pub fn fetch_thumb(c: &Client, acc: &str, blob: &str, name: &str, mime: &str) -> Result<Raster, bool> {
+    match c.download_from(acc, blob, name, mime) {
+        Ok(b) => thumbnail(name, mime, &b).ok_or(true),
+        Err(_) => Err(false),
     }
 }
 
-fn thumb_worker(w: crate::ui_types::Weak<AppWindow>) {
-    loop {
-        // the newest first: what was scrolled to last is on screen
-        let job = lock_queue().pop_back();
-        let Some(j) = job else {
-            WORKING.store(false, AO::SeqCst);
-            // a job queued between the pop and the store: carry on unless another worker took it
-            if lock_queue().is_empty() || WORKING.swap(true, AO::SeqCst) { return; }
-            continue;
-        };
-        // Err(true): the file is not a picture we can draw (remembered, not tried again);
-        // Err(false): another login meanwhile or a failed download (tried again when redrawn)
-        let buf = if crate::livesync::is_current(&j.owner) {
-            match j.c.download_from(&j.acc, &j.blob, &j.name, &j.mime) {
-                Ok(b) => thumbnail(&j.name, &j.mime, &b).ok_or(true),
-                Err(_) => Err(false),
-            }
-        } else { Err(false) };
-        let (owner, blob) = (j.owner, j.blob);
-        let _ = w.upgrade_in_event_loop(move |u| thumb_done(&u, &owner, blob, buf));
-    }
-}
-
-fn thumb_done(u: &AppWindow, owner: &str, blob: String, buf: Result<SharedPixelBuffer<Rgba8Pixel>, bool>) {
-    VIEW.with(|v| {
-        let mut v = v.borrow_mut();
-        v.inflight.remove(&blob);
-        match &buf {
-            Ok(b) => { let size = (b.width() * b.height() * 4) as usize; v.thumbs.insert(blob.clone(), b.clone(), size); }
-            // only a picture that could not be drawn is not asked for again
-            Err(true) => { if v.failed.len() > 2000 { v.failed.clear(); } v.failed.insert(blob.clone()); }
-            Err(false) => {}
-        }
-    });
-    // another login's picture is cached under its blob id, never shown in this one's rows
-    if !crate::livesync::is_current(owner) { return; }
-    match buf { Ok(b) => show_thumb(u, &blob, b), Err(_) => drop_want(u, &blob) }
-}
-
-/// The keys of the nodes whose content is `blob` (one pass over the nodes).
-fn keys_with_blob(blob: &str) -> HashSet<String> {
-    crate::files::with_nodes(|ns| ns.iter().filter(|n| n["blobId"].as_str() == Some(blob)).map(crate::files::key).collect())
-}
-
-/// Put a thumbnail into the rows (and the panel) that show `blob`.
-fn show_thumb(u: &AppWindow, blob: &str, buf: SharedPixelBuffer<Rgba8Pixel>) {
-    if !VIEW.with(|v| v.borrow().fs.show_thumbnails) { return; }
-    let img = crate::ui_types::Image::from_rgba8(buf);
-    let keys = keys_with_blob(blob);
-    let rows = u.get_files();
-    for i in 0..rows.row_count() {
-        let Some(mut r) = rows.row_data(i) else { continue };
-        if r.folder || r.has_thumb || !keys.contains(r.id.as_str()) { continue; }
-        r.thumb = img.clone();
-        r.has_thumb = true;
-        r.want_thumb = false;
-        rows.set_row_data(i, r);
-    }
-    let x = u.global::<FilesV>();
-    if x.get_details_open() && keys.contains(x.get_d_id().as_str()) {
-        x.set_d_thumb(img);
-        x.set_d_has_thumb(true);
-    }
-}
-
-/// No thumbnail for `blob`: the rows stop asking.
-fn drop_want(u: &AppWindow, blob: &str) {
-    let keys = keys_with_blob(blob);
-    let rows = u.get_files();
-    for i in 0..rows.row_count() {
-        let Some(mut r) = rows.row_data(i) else { continue };
-        if r.want_thumb && keys.contains(r.id.as_str()) { r.want_thumb = false; rows.set_row_data(i, r); }
-    }
-}
+/// The bytes a thumbnail takes in the cache.
+pub fn raster_bytes(r: &Raster) -> usize { (r.width() * r.height() * 4) as usize }
 
 // ---------------------------------------------------------------- the details panel
 
-fn names_to(k: &str) -> Vec<String> {
+/// The names from the root down to node `k`.
+pub fn names_to(k: &str) -> Vec<String> {
     let mut names = vec![];
     let mut cur = k.to_string();
     let mut guard = 0;
@@ -841,102 +669,65 @@ fn date_of(v: &Value, clock: &str) -> String {
     crate::mail::parse_time(v).map(|t| full_date(t, clock)).unwrap_or_default()
 }
 
-fn clock() -> &'static str {
+/// The clock format of the panel's dates, from the time format setting.
+pub fn clock() -> &'static str {
     if crate::settings::str_pref("timeFormat", "24h") == "12h" { "%-I:%M %p" } else { "%H:%M" }
 }
 
-/// Fill the panel for the selected item, or the folder on screen when none is selected.
-pub fn refresh_details(u: &AppWindow) {
-    let x = u.global::<FilesV>();
-    if !x.get_details_open() { return; }
-    let sel = u.global::<Pd>().get_file_sel().to_string();
-    let listed = u.get_files();
-    let shown = (0..listed.row_count()).any(|i| listed.row_data(i).is_some_and(|r| r.id.as_str() == sel));
-    let ck = clock();
-    match crate::files::node(&sel).filter(|_| shown) {
-        Some(n) => {
-            let name = n["name"].as_str().unwrap_or("").to_string();
-            let dir = crate::files::is_dir(&n);
-            let mime = if dir { String::new() } else { n["type"].as_str().or(n["mediaType"].as_str()).unwrap_or("").to_string() };
-            let shared_in = n["_shared"] == true;
-            let owner = VIEW.with(|v| v.borrow().owners.get(&crate::files::acc_of(&n)).cloned());
-            let mut row = crate::FileRow::default();
-            let fs = VIEW.with(|v| v.borrow().fs.clone());
-            decorate(&mut row, &n, &fs);
-            x.set_d_id(sel.clone().into());
-            x.set_d_name(name.clone().into());
-            x.set_d_folder(dir);
-            x.set_d_icon(row.icon);
-            x.set_d_tint(row.tint);
-            x.set_d_typed(row.typed);
-            x.set_d_has_thumb(row.has_thumb);
-            x.set_d_thumb(row.thumb);
-            if row.want_thumb { want_thumb(u, &sel); }
-            x.set_d_kind(kind_of(&name, dir, &mime).into());
-            x.set_d_type(type_row(&name, dir, &mime).into());
-            x.set_d_size(if dir { "".into() } else { crate::human_size(n["size"].as_u64().unwrap_or(0)).into() });
-            x.set_d_modified(date_of(&n["modified"], ck).into());
-            x.set_d_created(date_of(&n["created"], ck).into());
-            x.set_d_sharing(sharing(shared_in, owner.as_deref(), n["shareWith"].as_object().map_or(0, |m| m.len())).into());
-            x.set_d_path(path_of(&names_to(&sel)).into());
-            x.set_d_can_preview(!dir && matches!(plan(&name, &mime, n["size"].as_u64().unwrap_or(0)), Plan::Preview(..)));
-            x.set_d_can_star(dir && !shared_in);
-            x.set_d_starred(dir && crate::files::is_starred(&sel));
-            x.set_d_summary("".into());
-        }
-        None => {
-            let (mut folders, mut files, mut bytes) = (0usize, 0usize, 0u64);
-            let sizes: HashMap<String, u64> = crate::files::with_nodes(|ns| ns.iter().filter(|n| !crate::files::is_dir(n)).map(|n| (crate::files::key(n), n["size"].as_u64().unwrap_or(0))).collect());
-            for i in 0..listed.row_count() {
-                let Some(r) = listed.row_data(i) else { continue };
-                if r.folder { folders += 1; } else {
-                    files += 1;
-                    bytes += sizes.get(r.id.as_str()).copied().unwrap_or(0);
-                }
-            }
-            let names = u.get_crumb_names();
-            let folder = names.row_count().checked_sub(1).and_then(|i| names.row_data(i)).map(|s| s.to_string()).unwrap_or_else(|| "My files".into());
-            let cwd = crate::files::cwd();
-            x.set_d_id("".into());
-            x.set_d_name(folder.into());
-            x.set_d_summary(folder_summary(folders, files).into());
-            x.set_d_size(crate::human_size(bytes).into());
-            x.set_d_path(if cwd == crate::files::TRASH_LOC { "Trash".into() } else { path_of(&names_to(&cwd)).into() });
-            x.set_d_has_thumb(false);
-        }
-    }
+/// The details panel's rows for one node (Bulwark file-details-panel.tsx).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    pub name: String,
+    pub folder: bool,
+    pub kind: String,
+    pub typ: String,
+    pub size: String,
+    pub modified: String,
+    pub created: String,
+    pub sharing: String,
+    pub path: String,
+    pub can_preview: bool,
+    pub can_star: bool,
+    pub starred: bool,
 }
 
-pub fn toggle_details(u: &AppWindow) {
-    let x = u.global::<FilesV>();
-    let open = !x.get_details_open();
-    x.set_details_open(open);
-    crate::settings::with_live(|s| { s.prefs.insert(DETAILS_KEY.into(), json!(open)); s.save(); });
-    refresh_details(u);
+/// The panel for node `key`; `owner` is the name of the account a shared file comes from.
+pub fn details(key: &str, n: &Value, owner: Option<&str>, clock: &str) -> Details {
+    let name = n["name"].as_str().unwrap_or("").to_string();
+    let dir = crate::files::is_dir(n);
+    let mime = if dir { String::new() } else { n["type"].as_str().or(n["mediaType"].as_str()).unwrap_or("").to_string() };
+    let shared_in = n["_shared"] == true;
+    let size = n["size"].as_u64().unwrap_or(0);
+    Details {
+        kind: kind_of(&name, dir, &mime),
+        typ: type_row(&name, dir, &mime),
+        size: if dir { String::new() } else { crate::human_size(size) },
+        modified: date_of(&n["modified"], clock),
+        created: date_of(&n["created"], clock),
+        sharing: sharing(shared_in, owner, n["shareWith"].as_object().map_or(0, |m| m.len())),
+        path: path_of(&names_to(key)),
+        can_preview: !dir && matches!(plan(&name, &mime, size), Plan::Preview(..)),
+        can_star: dir && !shared_in,
+        starred: dir && crate::files::is_starred(key),
+        folder: dir,
+        name,
+    }
 }
 
 // ---------------------------------------------------------------- the preview
 
-fn set_neighbours(u: &AppWindow) {
-    let cur = VIEW.with(|v| v.borrow().preview.clone()).unwrap_or_default();
-    let (p, n) = VIEW.with(|v| neighbours(&v.borrow().order, &cur));
-    let x = u.global::<FilesV>();
-    x.set_p_has_prev(p.is_some());
-    x.set_p_has_next(n.is_some());
-}
-
 /// What the preview shows once its load is done.
-enum Shown {
-    Image(SharedPixelBuffer<Rgba8Pixel>),
+pub enum Shown {
+    Image(Raster),
     Text(String, bool),
     /// an .eml's or HTML file's page (doc_page) and its body as it came (the text shown when
-    /// there is no WebView2)
+    /// there is no web view)
     Doc { page: String, body: String, head: Option<EmlHead> },
     Error(String),
 }
 
-#[derive(Default)]
-struct EmlHead { from: String, to: String, cc: String, date: String, subject: String, atts: String }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EmlHead { pub from: String, pub to: String, pub cc: String, pub date: String, pub subject: String, pub atts: String }
 
 fn addr(a: &Value) -> String {
     let (n, e) = (a["name"].as_str().unwrap_or(""), a["email"].as_str().unwrap_or(""));
@@ -949,11 +740,10 @@ fn addrs(v: &Value) -> String { no_bidi(&v.as_array().map(|l| l.iter().map(addr)
 /// eml-preview.tsx strips them from the header and the attachment names).
 fn no_bidi(s: &str) -> String { s.chars().filter(|c| !crate::attachments::is_bidi_control(*c)).collect() }
 
-/// An .eml's or HTML file's page for the mail view's WebView (mailview::show_file): the body
-/// cleaned by the message sanitiser (no `<base>`, no meta refresh, no names that shadow the
-/// document), under the reader's CSP with remote content blocked and no script
-/// (`script-src 'none'`: a file's own scripts, handlers and `javascript:` links never run; a
-/// policy of its own can only narrow this one), on white.
+/// An .eml's or HTML file's page for a web view: the body cleaned by the message sanitiser (no
+/// `<base>`, no meta refresh, no names that shadow the document), under the reader's CSP with
+/// remote content blocked and no script (`script-src 'none'`: a file's own scripts, handlers and
+/// `javascript:` links never run; a policy of its own can only narrow this one), on white.
 pub fn doc_page(body: &str) -> String {
     format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\">{}<base target=_blank><style>html,body{{background:{};color:#1f2328}}\
         body{{margin:18px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;line-height:1.45;overflow-wrap:anywhere}}\
@@ -961,9 +751,9 @@ pub fn doc_page(body: &str) -> String {
         crate::csp_with(false, None), crate::mailview::FILE_BG, crate::mailview::sanitize_mail_html_opts(body, false))
 }
 
-/// The text of a file's page when there is no WebView2 to show it in: an .eml's header, then
+/// The text of a file's page when there is no web view to show it in: an .eml's header, then
 /// the body's text.
-fn doc_text(body: &str, head: Option<&EmlHead>) -> String {
+pub fn doc_text(body: &str, head: Option<&EmlHead>) -> String {
     let mut out = String::new();
     if let Some(h) = head {
         out.push_str(&h.subject);
@@ -977,215 +767,57 @@ fn doc_text(body: &str, head: Option<&EmlHead>) -> String {
     out
 }
 
-/// Open the in-app preview of file `key` (Bulwark FilePreviewModal / ImagePreviewModal).
-pub fn open_preview(u: &AppWindow, c: Arc<Client>, key: &str) {
-    let Some(n) = crate::files::node(key) else { return };
-    note_client(&c);
-    let gen = VIEW.with(|v| { let mut v = v.borrow_mut(); v.gen += 1; v.preview = Some(key.to_string()); v.gen });
-    let name = n["name"].as_str().unwrap_or("file").to_string();
-    let mime = crate::files::mime(&n);
-    let size = n["size"].as_u64().unwrap_or(0);
-    let x = u.global::<FilesV>();
-    x.set_p_name(name.clone().into());
-    x.set_p_sub(format!("{} · {}", crate::human_size(size), kind_of(&name, false, &mime)).into());
-    x.set_p_text("".into());
-    x.set_p_note("".into());
-    x.set_p_image(Default::default());
-    x.set_p_eml(false);
-    x.set_p_open(true);
-    set_neighbours(u);
-    let decl = n["type"].as_str().or(n["mediaType"].as_str()).unwrap_or("").to_string();
-    let kind = match plan(&name, &decl, size) {
-        Plan::External(k) => {
-            x.set_p_state("none".into());
-            x.set_p_message(match k {
-                Kind::Pdf | Kind::Audio | Kind::Video | Kind::Svg => "This file opens in another app.",
-                _ => "There is no preview for this file.",
-            }.into());
-            return;
-        }
-        Plan::Preview(_, false) => {
-            x.set_p_state("none".into());
-            x.set_p_message("This file is too large to preview.".into());
-            return;
-        }
-        Plan::Preview(k, true) => k,
-    };
-    x.set_p_state("loading".into());
-    let (acc, blob) = (crate::files::acc_of(&n), n["blobId"].as_str().unwrap_or("").to_string());
-    let w = u.as_weak();
-    std::thread::spawn(move || {
-        let shown = (|| -> Result<Shown, String> {
-            if kind == Kind::Eml {
-                let m = crate::reader::parse_eml_in(&c, &acc, &blob)?;
-                let atts = m["attachments"].as_array().map(|l| l.iter().map(|a| format!("{} ({})", no_bidi(a["name"].as_str().unwrap_or("attachment")), crate::human_size(a["size"].as_u64().unwrap_or(0)))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let subject = no_bidi(m["subject"].as_str().unwrap_or(""));
-                let head = EmlHead {
-                    from: addrs(&m["from"]), to: addrs(&m["to"]), cc: addrs(&m["cc"]),
-                    date: crate::mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
-                    subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
-                };
-                let body = crate::body_html(&m);
-                return Ok(Shown::Doc { page: doc_page(&body), body, head: Some(head) });
-            }
-            let bytes = c.download_from(&acc, &blob, &name, &mime)?;
-            Ok(match kind {
-                Kind::Image => Shown::Image(decode_image(&bytes, SHOW_EDGE)?),
-                Kind::Html => {
-                    let (t, _) = decode_text(&bytes, &mime, MAX_HTML_BYTES as usize);
-                    Shown::Doc { page: doc_page(&t), body: t, head: None }
-                }
-                _ => { let (t, cut) = decode_text(&bytes, &mime, TEXT_SHOW_BYTES); Shown::Text(t, cut) }
-            })
-        })().unwrap_or_else(Shown::Error);
-        let _ = w.upgrade_in_event_loop(move |u| preview_done(&u, gen, shown));
-    });
-}
-
-fn preview_done(u: &AppWindow, gen: u64, shown: Shown) {
-    // closed, or another file opened meanwhile
-    if VIEW.with(|v| v.borrow().gen) != gen { return; }
-    let x = u.global::<FilesV>();
-    if !x.get_p_open() { return; }
-    match shown {
-        Shown::Image(b) => { x.set_p_image(crate::ui_types::Image::from_rgba8(b)); x.set_p_state("image".into()); }
-        Shown::Text(t, cut) => {
-            x.set_p_text(t.into());
-            x.set_p_note(if cut { "Only the beginning of the file is shown. Download it to see all of it.".into() } else { "".into() });
-            x.set_p_state("text".into());
-        }
-        Shown::Doc { page, body, head } => {
-            // "Loading…" stays until the page is laid out in the view; then the header and the
-            // page show together (mailview::show_file)
-            let text = (!crate::mailview::is_built()).then(|| doc_text(&body, head.as_ref()));
-            let wk = u.as_weak();
-            let shown = crate::mailview::show_file(&page, Box::new(move || {
-                let Some(u) = wk.upgrade() else { return false };
-                // closed, or another file opened meanwhile
-                if VIEW.with(|v| v.borrow().gen) != gen { return false; }
-                let x = u.global::<FilesV>();
-                if !x.get_p_open() { return false; }
-                if let Some(h) = head {
-                    x.set_p_eml(true);
-                    x.set_p_from(h.from.into());
-                    x.set_p_to(h.to.into());
-                    x.set_p_cc(h.cc.into());
-                    x.set_p_date(h.date.into());
-                    x.set_p_subject(h.subject.into());
-                    x.set_p_atts(h.atts.into());
-                }
-                x.set_p_state("doc".into());
-                true
-            }));
-            if !shown {
-                // no WebView2 on this computer: the file's text
-                x.set_p_text(text.unwrap_or_else(|| crate::html_to_text(&body)).into());
-                x.set_p_note("Shown as plain text: the page view (WebView2) is not available.".into());
-                x.set_p_state("text".into());
-            }
-        }
-        Shown::Error(e) => { x.set_p_message(format!("Couldn't load the preview. {e}").into()); x.set_p_state("error".into()); }
+/// Whether a file of this name, declared type and size is previewed in the app: its kind, or
+/// the message shown instead (Bulwark FilePreviewModal / ImagePreviewModal).
+pub fn preview_start(name: &str, decl: &str, size: u64) -> Result<Kind, &'static str> {
+    match plan(name, decl, size) {
+        Plan::External(Kind::Pdf | Kind::Audio | Kind::Video | Kind::Svg) => Err("This file opens in another app."),
+        Plan::External(_) => Err("There is no preview for this file."),
+        Plan::Preview(_, false) => Err("This file is too large to preview."),
+        Plan::Preview(k, true) => Ok(k),
     }
 }
 
-pub fn close_preview(u: &AppWindow) {
-    VIEW.with(|v| { let mut v = v.borrow_mut(); v.gen += 1; v.preview = None; });
-    let x = u.global::<FilesV>();
-    if !x.get_p_open() { return; }
-    x.set_p_open(false);
-    x.set_p_state("".into());
-    // the picture goes with it, and the mail view goes back to the reader
-    x.set_p_image(Default::default());
-    x.set_p_text("".into());
-    crate::mailview::files_release(u);
+/// The preview's subtitle: "12 KB · PNG file".
+pub fn preview_sub(name: &str, mime: &str, size: u64) -> String {
+    format!("{} · {}", crate::human_size(size), kind_of(name, false, mime))
 }
 
-/// ← / → in the preview: the previous or next file of the listing.
-pub fn preview_go(u: &AppWindow, delta: i32) {
-    let cur = VIEW.with(|v| v.borrow().preview.clone()).unwrap_or_default();
-    let (p, n) = VIEW.with(|v| neighbours(&v.borrow().order, &cur));
-    let Some(next) = (if delta < 0 { p } else { n }) else { return };
-    let Some(c) = client() else { return };
-    crate::files::note_recent(&next);
-    u.global::<Pd>().set_file_sel(next.clone().into());
-    open_preview(u, c, &next);
+/// The note under a text preview that was cut.
+pub const CUT_NOTE: &str = "Only the beginning of the file is shown. Download it to see all of it.";
+
+/// Load the preview of a file of kind `kind` (blocking). An .eml is parsed by the server
+/// (Email/parse); everything else is downloaded and decoded here.
+pub fn load_preview(c: &Client, acc: &str, blob: &str, name: &str, mime: &str, kind: Kind) -> Shown {
+    (|| -> Result<Shown, String> {
+        if kind == Kind::Eml {
+            let m = crate::reader::parse_eml_in(c, acc, blob)?;
+            let atts = m["attachments"].as_array().map(|l| l.iter().map(|a| format!("{} ({})", no_bidi(a["name"].as_str().unwrap_or("attachment")), crate::human_size(a["size"].as_u64().unwrap_or(0)))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let subject = no_bidi(m["subject"].as_str().unwrap_or(""));
+            let head = EmlHead {
+                from: addrs(&m["from"]), to: addrs(&m["to"]), cc: addrs(&m["cc"]),
+                date: crate::mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+                subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
+            };
+            let body = crate::body_html(&m);
+            return Ok(Shown::Doc { page: doc_page(&body), body, head: Some(head) });
+        }
+        let bytes = c.download_from(acc, blob, name, mime)?;
+        Ok(match kind {
+            Kind::Image => Shown::Image(decode_image(&bytes, SHOW_EDGE)?),
+            Kind::Html => {
+                let (t, _) = decode_text(&bytes, mime, MAX_HTML_BYTES as usize);
+                Shown::Doc { page: doc_page(&t), body: t, head: None }
+            }
+            _ => { let (t, cut) = decode_text(&bytes, mime, TEXT_SHOW_BYTES); Shown::Text(t, cut) }
+        })
+    })().unwrap_or_else(Shown::Error)
 }
-
-fn preview_key() -> Option<String> { VIEW.with(|v| v.borrow().preview.clone()) }
-
-// ---------------------------------------------------------------- wiring
 
 /// Whether opening the file shows it in the app (images, text, .eml); else the default app.
 pub fn opens_in_app(n: &Value) -> bool {
     let decl = n["type"].as_str().or(n["mediaType"].as_str()).unwrap_or("");
     matches!(plan(n["name"].as_str().unwrap_or(""), decl, n["size"].as_u64().unwrap_or(0)), Plan::Preview(..))
-}
-
-/// The panel's state on this device, read once at start.
-pub fn init(ui: &AppWindow) {
-    let p = crate::settings::Settings::load();
-    ui.global::<FilesV>().set_details_open(p.bool(DETAILS_KEY, false));
-    let fs = FilesSettings::from_prefs(&p.prefs);
-    let x = ui.global::<FilesV>();
-    x.set_grid(fs.grid);
-    x.set_show_icons(fs.show_icons);
-    x.set_colored_icons(fs.colored_icons);
-}
-
-pub fn wire(ui: &AppWindow, st: crate::Shared) {
-    init(ui);
-    let x = ui.global::<FilesV>();
-    let cl = move || st.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let w = ui.as_weak();
-    x.on_sort(move |k| {
-        let Some(u) = w.upgrade() else { return };
-        let Some(k) = SortKey::parse(&k) else { return };
-        VIEW.with(|v| { let mut v = v.borrow_mut(); v.sort = sort_click(v.sort, k); });
-        crate::files::render(&u);
-    });
-    let w = ui.as_weak();
-    x.on_search(move |q| {
-        let Some(u) = w.upgrade() else { return };
-        VIEW.with(|v| v.borrow_mut().query = q.to_string());
-        crate::files::render(&u);
-    });
-    let w = ui.as_weak();
-    x.on_set_view(move |mode| {
-        let Some(u) = w.upgrade() else { return };
-        crate::settings::with_live(|s| { if set_field(&mut s.prefs, "defaultViewMode", &json!(mode.as_str())) { s.save(); } });
-        crate::files::render(&u);
-    });
-    let w = ui.as_weak();
-    x.on_want_thumb(move |k| { if let Some(u) = w.upgrade() { want_thumb(&u, &k); } });
-    let w = ui.as_weak();
-    x.on_toggle_details(move || { if let Some(u) = w.upgrade() { toggle_details(&u); } });
-    let w = ui.as_weak();
-    x.on_selected(move |_| { if let Some(u) = w.upgrade() { refresh_details(&u); } });
-    let (w, c2) = (ui.as_weak(), cl.clone());
-    x.on_d_action(move |a| {
-        let Some(u) = w.upgrade() else { return };
-        let id = u.global::<FilesV>().get_d_id().to_string();
-        if id.is_empty() { return; }
-        match a.as_str() {
-            "open" => u.invoke_fl_activate(id.into()),
-            "preview" => { if let Some(c) = c2() { crate::files::note_recent(&id); open_preview(&u, c, &id); } }
-            "download" => u.invoke_fl_download(id.into()),
-            "star" => { crate::files::toggle_star(&u, &id); }
-            _ => {}
-        }
-    });
-    let w = ui.as_weak();
-    x.on_p_close(move || { if let Some(u) = w.upgrade() { close_preview(&u); } });
-    let w = ui.as_weak();
-    x.on_p_go(move |d| { if let Some(u) = w.upgrade() { preview_go(&u, d); } });
-    x.on_p_doc_key(|k| crate::mailview::scroll_file(&k));
-    let w = ui.as_weak();
-    x.on_p_download(move || { if let (Some(u), Some(k)) = (w.upgrade(), preview_key()) { u.invoke_fl_download(k.into()); } });
-    let (w, c3) = (ui.as_weak(), cl);
-    x.on_p_external(move || {
-        let (Some(_u), Some(k), Some(c)) = (w.upgrade(), preview_key(), c3()) else { return };
-        if let Some(n) = crate::files::node(&k) { crate::files::open_external(c, n); }
-    });
 }
 
 #[cfg(test)]

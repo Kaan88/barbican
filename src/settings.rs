@@ -2,10 +2,8 @@
 //! components (ui/settings-schema.json, see tools/extract_settings.py), the user's values
 //! (prefs.json, same keys as Bulwark's settings store) and the desktop add-on pages.
 use crate::ai::Config;
-use crate::{SRow, STab};
+use crate::ui_types::{SettingRow, SettingTab};
 use serde_json::{json, Map, Value};
-use slint::{ModelRc, VecModel};
-use crate::ui_types::SharedString;
 
 const SCHEMA: &str = include_str!("../ui/settings-schema.json");
 
@@ -403,8 +401,18 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
 /// Bulwark ALL_HOVER_ACTIONS that Barbican's rows can run (the tag picker needs a menu).
 pub const HOVER_ACTIONS: [(&str, &str); 5] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read"), ("archive", "Archive"), ("spam", "Spam")];
 
-fn s(v: &str) -> SharedString {
-    SharedString::from(v)
+impl Account {
+    pub fn from_client(c: Option<&crate::jmap::Client>) -> Self {
+        Self {
+            email: c.map(|c| c.username.clone()).unwrap_or_default(),
+            server: c.map(|c| c.base.clone()).unwrap_or_default(),
+            auth: c.map(|c| if c.tokens().is_some() { "OAuth / single sign-on" } else { "Password" }.to_string()).unwrap_or_default(),
+        }
+    }
+}
+
+fn s(v: &str) -> String {
+    String::from(v)
 }
 
 /// Largest retention (days) the Trash / Junk note accepts.
@@ -430,18 +438,18 @@ pub fn parse_retention(s: &str) -> Retention {
     }
 }
 
-fn row(kind: &str, key: &str, label: &str, desc: &str) -> SRow {
-    SRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: ModelRc::default(), index: 0, on: false, text: s("") }
+fn row(kind: &str, key: &str, label: &str, desc: &str) -> SettingRow {
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on: false, text: s("") }
 }
 
-fn select(key: &str, label: &str, desc: &str, opts: &[&str], index: i32) -> SRow {
+fn select(key: &str, label: &str, desc: &str, opts: &[&str], index: i32) -> SettingRow {
     let mut r = row("select", key, label, desc);
-    r.options = ModelRc::new(VecModel::from(opts.iter().map(|o| s(o)).collect::<Vec<_>>()));
+    r.options = opts.iter().map(|o| s(o)).collect::<Vec<_>>();
     r.index = index;
     r
 }
 
-fn toggle(key: &str, label: &str, desc: &str, on: bool) -> SRow {
+fn toggle(key: &str, label: &str, desc: &str, on: bool) -> SettingRow {
     let mut r = row("toggle", key, label, desc);
     r.on = on;
     r
@@ -451,12 +459,12 @@ fn toggle(key: &str, label: &str, desc: &str, on: bool) -> SRow {
 /// there any more (the app lock's rows are gone), so the page says so instead of staying blank.
 /// Only once the server answered (`answered`, server_settings::security_answered_empty): while
 /// it loads, a server that does have account security must not say it has none.
-pub fn security_or_note(rows: Vec<SRow>, answered: bool) -> Vec<SRow> {
+pub fn security_or_note(rows: Vec<SettingRow>, answered: bool) -> Vec<SettingRow> {
     if !rows.is_empty() || !answered { return rows; }
     vec![text("value", "", "Nothing to manage on this server.", "", "")]
 }
 
-fn text(kind: &str, key: &str, label: &str, desc: &str, value: &str) -> SRow {
+fn text(kind: &str, key: &str, label: &str, desc: &str, value: &str) -> SettingRow {
     let mut r = row(kind, key, label, desc);
     r.text = s(value);
     r
@@ -586,11 +594,7 @@ impl Settings {
         out
     }
 
-    pub fn tabs(&self, advanced: bool) -> ModelRc<STab> {
-        ModelRc::new(VecModel::from(self.tab_models(advanced)))
-    }
-
-    pub fn tab_models(&self, advanced: bool) -> Vec<STab> {
+    pub fn tab_models(&self, advanced: bool) -> Vec<SettingTab> {
         let mut v = vec![];
         let mut last = String::new();
         for (id, label, group, icon, indent) in self.tab_list() {
@@ -600,7 +604,7 @@ impl Settings {
                 last = group.clone();
                 h.to_string()
             } else { String::new() };
-            v.push(STab { id: s(&id), label: s(&label), icon: s(&icon), header: s(&header), indent });
+            v.push(SettingTab { id: s(&id), label: s(&label), icon: s(&icon), header: s(&header), indent });
         }
         v
     }
@@ -609,7 +613,7 @@ impl Settings {
         self.tab_list().into_iter().find(|t| t.0 == tab).map(|t| t.1).unwrap_or_default()
     }
 
-    fn schema_rows(&self, tab: &str) -> Vec<SRow> {
+    fn schema_rows(&self, tab: &str) -> Vec<SettingRow> {
         let Some(t) = self.schema["tabs"].as_array().unwrap().iter().find(|t| t["id"] == tab) else { return vec![] };
         let mut out = vec![];
         for r in t["rows"].as_array().unwrap() {
@@ -685,7 +689,7 @@ impl Settings {
             }
         }
         // drop sections left empty
-        let mut clean: Vec<SRow> = vec![];
+        let mut clean: Vec<SettingRow> = vec![];
         for (i, r) in out.iter().enumerate() {
             if r.kind == "section" && out.get(i + 1).is_none_or(|n| n.kind == "section") { continue; }
             clean.push(r.clone());
@@ -693,7 +697,7 @@ impl Settings {
         clean
     }
 
-    pub fn rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SRow> {
+    pub fn rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
         let mut out = vec![];
         match tab {
             "account" => {
@@ -738,7 +742,7 @@ impl Settings {
             }
             _ => {
                 out = self.schema_rows(tab);
-                let sel_pref = |key: &str, label: &str, desc: &str| -> SRow {
+                let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
                     let opts = option_override(key).unwrap_or_default();
                     let cur = self.prefs.get(key).cloned();
                     let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, _ => 0 });
@@ -792,7 +796,7 @@ impl Settings {
                     // Bulwark trustedSendersAddressBook (default on): the list lives in the server's
                     // "Trusted Senders" address book; off keeps it on this computer only
                     let in_book = crate::trustbook::in_book(&self.prefs);
-                    let mut trust_rows: Vec<SRow> = vec![];
+                    let mut trust_rows: Vec<SettingRow> = vec![];
                     if in_book {
                         let shown = crate::trustbook::view_list(&self.prefs);
                         // what this drawing shows is what a later "Save changes" is compared with
@@ -821,12 +825,12 @@ impl Settings {
         out
     }
 
-    pub fn search(&self, q: &str, cfg: &Config, acc: &Account, advanced: bool) -> Vec<SRow> {
+    pub fn search(&self, q: &str, cfg: &Config, acc: &Account, advanced: bool) -> Vec<SettingRow> {
         let q = q.to_lowercase();
         let mut out = vec![];
         for (id, label, ..) in self.tab_list() {
             if id == "troubleshooting" && !advanced { continue; }
-            let hits: Vec<SRow> = self.rows(&id, cfg, acc).into_iter()
+            let hits: Vec<SettingRow> = self.rows(&id, cfg, acc).into_iter()
                 .filter(|r| r.kind != "section" && (r.label.to_lowercase().contains(&q) || r.desc.to_lowercase().contains(&q)))
                 .collect();
             if !hits.is_empty() {
@@ -1021,7 +1025,6 @@ mod tests {
 
     #[test]
     fn the_tone_select_lists_bulwarks_tones() {
-        use slint::Model as _;
         // the extracted schema has no options for it (Bulwark builds them from NOTIFICATION_SOUNDS)
         let rows = Settings::with_prefs(Map::new()).schema_rows("notifications");
         let r = rows.iter().find(|r| r.key == crate::notify::TONE_KEY).expect("row");

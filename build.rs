@@ -1,4 +1,4 @@
-//! Compiles the Slint UI and, on Windows (MSVC), embeds the application icon and a VERSIONINFO
+//! On Windows (MSVC), embeds the application icon and a VERSIONINFO
 //! resource into barbican.exe. Hub (the owner's launcher) reads the exe's own version first, so
 //! FILEVERSION and ProductVersion follow Cargo.toml's version (the release workflow sets it
 //! from the tag). The resource compiler is the SDK's `rc.exe` (PATH, else the newest x64 one under
@@ -9,8 +9,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    let cfg = slint_build::CompilerConfiguration::new().with_style("fluent".into());
-    slint_build::compile_with_config("ui/app.slint", cfg).unwrap();
     println!("cargo:rerun-if-changed=packaging/icons/barbican.ico");
     println!("cargo:rerun-if-env-changed=BARBICAN_LLVM_RC");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {

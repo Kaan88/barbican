@@ -14,11 +14,9 @@
 //!   "Clear" empties the list. Bulwark records error and warning toasts there
 //!   (stores/toast-store.ts:57-63): of ours, a revoked share and a cancelled event.
 use crate::jmap::Client;
-use crate::{AppWindow, NoticeRow, Notices};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// Bulwark MAX_ENTRIES (stores/notification-center-store.ts:10).
 pub const MAX_ENTRIES: usize = 50;
@@ -149,7 +147,7 @@ pub fn list_events(c: &Client) -> Result<Vec<Value>, String> {
 }
 
 /// Acknowledge shown notifications; a failure only means they show again later (Bulwark logs it).
-fn acknowledge(c: &Client, ty: &str, account: &str, ids: &[String]) {
+pub fn acknowledge(c: &Client, ty: &str, account: &str, ids: &[String]) {
     for calls in destroy_calls(ty, account, ids, c.max_set()) { let _ = c.request(calls); }
 }
 
@@ -317,23 +315,15 @@ impl Queue {
     }
 }
 
-// ---------------- the app ----------------
+// ---------------- the centre on disk ----------------
 
 static CENTER: Mutex<Option<Center>> = Mutex::new(None);
-/// Shown ids of share and of event notifications.
-static SEEN: Mutex<Option<(Seen, Seen)>> = Mutex::new(None);
-static FLIGHTS: Mutex<Option<Flights>> = Mutex::new(None);
-
-thread_local! {
-    static QUEUE: std::cell::RefCell<Queue> = std::cell::RefCell::new(Queue::default());
-    static PUMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static WAITING: std::cell::RefCell<Vec<Waiting>> = const { std::cell::RefCell::new(Vec::new()) };
-    static WAIT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
 
 fn path() -> std::path::PathBuf { crate::config_dir().join(FILE) }
 
-fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
+/// Run `f` on the centre (read from disk the first time); `save` writes it back (an empty list
+/// removes the file).
+pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
     let mut g = CENTER.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.get_or_insert_with(|| std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).map(|v| Center::from_json(&v)).unwrap_or_default());
     let out = f(c);
@@ -343,189 +333,98 @@ fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
     out
 }
 
-/// Add an entry to the centre (warnings and errors, as Bulwark's toasts do) and redraw the bell.
+/// Add an entry to the centre (warnings and errors, as Bulwark's toasts do).
 /// Without a signed-in session nothing is kept: the list was wiped with the last account.
-pub fn record(u: &AppWindow, level: Level, title: &str, body: &str) {
+pub fn record(level: Level, title: &str, body: &str) {
     if crate::livesync::current().is_none() { return; }
     center(|c| c.add(level, title, body, chrono::Utc::now().timestamp_millis()), true);
-    render(u);
 }
 
 /// The last account signed out: the list goes (Bulwark onFullSignOut), the file with the wipe.
-pub fn forget(u: &AppWindow) {
+pub fn forget() {
     *CENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Center::default());
-    render(u);
 }
 
-/// The session ended: nothing of it is still shown, acknowledged or waited for (UI thread).
+// ---------------- the session's pulls and toast queue ----------------
+
+/// Shown ids of share and of event notifications.
+static SEEN: Mutex<Option<(Seen, Seen)>> = Mutex::new(None);
+static FLIGHTS: Mutex<Option<Flights>> = Mutex::new(None);
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// The session ended: nothing of it is still shown, acknowledged or waited for.
 pub fn forget_session() {
     *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    QUEUE.with(|q| q.borrow_mut().clear());
-    WAITING.with(|w| w.borrow_mut().clear());
+    *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-pub fn render(u: &AppWindow) {
-    let g = u.global::<Notices>();
-    let now = chrono::Utc::now().timestamp_millis();
-    let (rows, unread) = center(|c| (c.entries.iter().map(|e| NoticeRow {
-        id: e.id.as_str().into(), title: e.title.as_str().into(), body: e.body.as_str().into(), when: ago(now, e.time).into(),
-        level: match e.level { Level::Info => 0, Level::Warning => 1, Level::Error => 2 }, unread: !e.read,
-    }).collect::<Vec<_>>(), c.unread()), false);
-    g.set_unread(unread as i32);
-    g.set_badge(badge(unread).into());
-    let same = g.get_rows().row_count() == rows.len() && rows.iter().enumerate().all(|(i, r)| g.get_rows().row_data(i).as_ref() == Some(r));
-    if !same { g.set_rows(ModelRc::new(VecModel::from(rows))); }
+/// Start a pull for login `owner` (a push, a sign-in): false when one runs already (it pulls once
+/// more when it ends, see [`pulled`]).
+pub fn begin_pull(owner: &str) -> bool {
+    FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).begin(owner)
 }
 
-/// The bell's buttons.
-pub fn wire(ui: &AppWindow) {
-    let g = ui.global::<Notices>();
-    let w = ui.as_weak();
-    g.on_opened(move || if let Some(u) = w.upgrade() { render(&u) });
-    let w = ui.as_weak();
-    g.on_mark_all_read(move || { center(|c| c.mark_all_read(), true); if let Some(u) = w.upgrade() { render(&u) } });
-    let w = ui.as_weak();
-    g.on_clear(move || { center(|c| c.clear(), true); if let Some(u) = w.upgrade() { render(&u) } });
-    render(ui);
+/// Read both notification kinds the server offers (blocking).
+pub fn pull(c: &Client) -> (Vec<Value>, Vec<Value>) {
+    let shares = if c.has(PRINCIPALS) { list_shares(c).unwrap_or_default() } else { vec![] };
+    let events = if c.has(crate::calendar::CAL) { list_events(c).unwrap_or_default() } else { vec![] };
+    (shares, events)
 }
 
-fn enqueue(u: &AppWindow, items: Vec<QItem>) {
-    QUEUE.with(|q| { let mut q = q.borrow_mut(); for i in items { q.push(i); } });
-    if !PUMPING.with(|p| p.replace(true)) { pump(u); }
+/// A pull of `owner` ended: what it found that was not shown yet (`None` when the session
+/// changed meanwhile), and whether to pull once more (a push came while it ran).
+pub fn pulled(owner: &str, shares: Vec<Value>, events: Vec<Value>) -> (Option<(Vec<Value>, Vec<Value>)>, bool) {
+    let again = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).end(owner);
+    if !accept(owner, crate::livesync::current_key().as_deref()) { return (None, again); }
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let s = g.get_or_insert_with(Default::default);
+    (Some((s.0.fresh(owner, shares), s.1.fresh(owner, events))), again)
 }
 
-/// Show the queue's next item when the window can, then the one after it once its time is up.
-fn pump(u: &AppWindow) {
-    let win = u.window();
-    let ready = win.is_visible() && !win.is_minimized() && u.get_toast().is_empty();
-    let next = QUEUE.with(|q| q.borrow_mut().next(crate::livesync::current_key().as_deref(), ready));
-    let after = match next {
-        Next::Idle => { PUMPING.with(|p| p.set(false)); return; }
-        Next::Wait => std::time::Duration::from_secs(1),
-        Next::Show(item) => {
-            let shown = item.toast.is_some();
-            displayed(u, item);
-            if shown { std::time::Duration::from_secs(crate::a11y::A11y::load().toast_secs.max(3)) } else { std::time::Duration::ZERO }
-        }
-    };
-    let w = u.as_weak();
-    crate::ui_types::Timer::single_shot(after, move || if let Some(u) = w.upgrade() { pump(&u) } else { PUMPING.with(|p| p.set(false)) });
+fn enqueue(items: Vec<QItem>) {
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Queue::default);
+    for i in items { q.push(i); }
 }
 
-/// An item's toast is on screen: keep a warning in the centre, then destroy what it showed.
-fn displayed(u: &AppWindow, item: QItem) {
-    if let Some(t) = &item.toast {
-        crate::mail::show_toast(u, &if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) }, false);
-        if t.level != Level::Info { record(u, t.level, &t.text, &t.body); }
-    }
-    let Some(c) = crate::livesync::current().filter(|c| c.state_key() == item.owner) else { return };
-    let (ty, acc, ids) = item.ack;
-    if ids.is_empty() { return; }
-    std::thread::spawn(move || acknowledge(&c, ty, &acc, &ids));
+/// Queue the toasts of new event notifications of `owner` (account `acc`); drafts are only
+/// acknowledged. The events on screen should be read again (livesync).
+pub fn queue_events(owner: &str, acc: &str, events: &[Value]) {
+    if events.is_empty() { return; }
+    let (toasts, drafts) = event_toasts(events);
+    let mut items: Vec<QItem> = toasts.into_iter().map(|t| QItem { owner: owner.into(), ack: ("CalendarEventNotification", acc.into(), t.ids.clone()), toast: Some(t) }).collect();
+    if !drafts.is_empty() { items.push(QItem { owner: owner.into(), toast: None, ack: ("CalendarEventNotification", acc.into(), drafts) }); }
+    enqueue(items);
 }
 
-/// Pull both notification kinds and show what is new; a push arriving while this login's pull
-/// runs joins it (one more pull after it, with the session current then).
-pub fn fetch(w: crate::ui_types::Weak<AppWindow>, c: Arc<Client>) {
-    let (shares_on, events_on) = (c.has(PRINCIPALS), c.has(crate::calendar::CAL));
-    if !shares_on && !events_on { return; }
-    let owner = c.state_key();
-    if !FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).begin(&owner) { return; }
-    std::thread::spawn(move || {
-        let shares = if shares_on { list_shares(&c).unwrap_or_default() } else { vec![] };
-        let events = if events_on { list_events(&c).unwrap_or_default() } else { vec![] };
-        let _ = w.clone().upgrade_in_event_loop(move |u| {
-            let again = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).end(&owner);
-            if accept(&owner, crate::livesync::current_key().as_deref()) {
-                let (shares, events) = {
-                    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                    let s = g.get_or_insert_with(Default::default);
-                    (s.0.fresh(&owner, shares), s.1.fresh(&owner, events))
-                };
-                show(&u, &c, shares, events);
-            }
-            if again { if let Some(c) = crate::livesync::current() { fetch(w, c); } }
-        });
-    });
+/// Queue the toasts of new share notifications of `owner` (account `acc`), named by `name_of`:
+/// the name a list had before its refresh, else the one it has now (Bulwark
+/// share-notification-toaster.tsx:109 and 117-119; the UI refreshes the lists first, waiting at
+/// most [`LIST_WAIT`]).
+pub fn queue_shares(owner: &str, acc: &str, notes: &[Value], name_of: impl Fn(&Value) -> Option<String>) {
+    if !crate::livesync::is_current(owner) { return; }
+    enqueue(share_toasts(notes, name_of).into_iter().map(|t| QItem { owner: owner.into(), ack: ("ShareNotification", acc.into(), t.ids.clone()), toast: Some(t) }).collect());
 }
-
-fn lists_now() -> (Vec<Value>, String, Vec<Value>, Vec<Value>, String) {
-    (crate::mail::mailboxes(), crate::mail::mailboxes_account(), crate::calendar::calendars(), crate::contacts::books(), crate::contacts::account().unwrap_or_default())
-}
-
-fn name_now(n: &Value) -> Option<String> {
-    let (m, ma, cals, books, ba) = lists_now();
-    stored_name(n, &Lists { mailboxes: &m, mail_account: &ma, calendars: &cals, books: &books, book_account: &ba })
-}
-
-/// Share notifications waiting for the lists they changed to load.
-struct Waiting { id: u64, owner: String, account: String, notes: Vec<Value>, before: std::collections::HashMap<String, String>, need: HashSet<&'static str> }
 
 /// How long share toasts wait for a list that does not load (the load failed).
-const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn show(u: &AppWindow, c: &Arc<Client>, shares: Vec<Value>, events: Vec<Value>) {
-    let owner = c.state_key();
-    if !events.is_empty() {
-        let (toasts, drafts) = event_toasts(&events);
-        let acc = c.account_for(crate::calendar::CAL);
-        let mut items: Vec<QItem> = toasts.into_iter().map(|t| QItem { owner: owner.clone(), ack: ("CalendarEventNotification", acc.clone(), t.ids.clone()), toast: Some(t) }).collect();
-        if !drafts.is_empty() { items.push(QItem { owner: owner.clone(), toast: None, ack: ("CalendarEventNotification", acc, drafts) }); }
-        enqueue(u, items);
-        // the events in view show the change
-        crate::livesync::calendar(u.as_weak(), c.clone());
-    }
-    if shares.is_empty() { return; }
-    // names the lists have now (a revoked share is gone after the refresh), the rest after it
-    let before = shares.iter().filter_map(|n| Some((id_of(n), n["name"].as_str().filter(|s| !s.is_empty()).map(String::from).or_else(|| name_now(n))?))).collect();
-    let touched: HashSet<&str> = shares.iter().filter_map(|n| n["objectType"].as_str()).collect();
-    let w = u.as_weak();
-    use crate::livesync::{owner as holder, View};
-    let mut need = HashSet::new();
-    // the list the change belongs to, so a new share appears without a reload
-    if touched.contains("Mailbox") { need.insert("Mailbox"); crate::mail::load_mailboxes(w.clone(), c.clone(), false); }
-    if touched.contains("Calendar") && c.has(crate::calendar::CAL) { need.insert("Calendar"); crate::calendar::load(w.clone(), c.clone()); }
-    if touched.contains("AddressBook") && holder(View::Contacts) == owner { need.insert("AddressBook"); crate::contacts::load(w.clone(), c.clone()); }
-    if touched.contains("FileNode") && holder(View::Files) == owner { need.insert("FileNode"); crate::files::reload(u, c.clone()); }
-    let id = WAIT_ID.with(|i| { i.set(i.get() + 1); i.get() });
-    WAITING.with(|ws| ws.borrow_mut().push(Waiting { id, owner, account: c.account.clone(), notes: shares, before, need }));
-    if WAITING.with(|ws| ws.borrow().iter().any(|x| x.id == id && x.need.is_empty())) { land(u, None); return; }
-    let w = u.as_weak();
-    crate::ui_types::Timer::single_shot(LIST_WAIT, move || if let Some(u) = w.upgrade() {
-        let late = WAITING.with(|ws| { let mut ws = ws.borrow_mut(); ws.iter().position(|x| x.id == id).map(|p| ws.remove(p)) });
-        if let Some(x) = late { share_ready(&u, x); }
-    });
+/// The queue's next step: `ready` when the window can show a toast (shown, not minimised, its
+/// toast line free). Show the item's toast (if any) for the accessibility toast time (at least
+/// 3 s), then call [`shown`] and ask again; `Wait`: ask again in a second.
+pub fn next(ready: bool) -> Next {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Queue::default).next(crate::livesync::current_key().as_deref(), ready)
 }
 
-/// A list of a view loaded (livesync).
-pub fn landed(u: &AppWindow, view: crate::livesync::View) {
-    use crate::livesync::View;
-    let kind = match view { View::Calendar => "Calendar", View::Contacts => "AddressBook", View::Files => "FileNode", View::Identities => return };
-    land(u, Some(kind));
-}
-
-/// The folder list loaded.
-pub fn folders_landed(u: &AppWindow) { land(u, Some("Mailbox")); }
-
-fn land(u: &AppWindow, kind: Option<&str>) {
-    let ready: Vec<Waiting> = WAITING.with(|ws| {
-        let mut ws = ws.borrow_mut();
-        if let Some(k) = kind { for x in ws.iter_mut() { x.need.remove(k); } }
-        let (done, keep): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut *ws).into_iter().partition(|x| x.need.is_empty());
-        *ws = keep;
-        done
-    });
-    for x in ready { share_ready(u, x); }
-}
-
-/// The lists are in: the share toasts, named as the lists have them now (Bulwark looks the names
-/// up before and after the refresh, share-notification-toaster.tsx:109 and 117-119).
-fn share_ready(u: &AppWindow, x: Waiting) {
-    if !crate::livesync::is_current(&x.owner) { return; }
-    let toasts = share_toasts(&x.notes, |n| x.before.get(&id_of(n)).cloned().or_else(|| name_now(n)));
-    let items = toasts.into_iter().map(|t| QItem { owner: x.owner.clone(), ack: ("ShareNotification", x.account.clone(), t.ids.clone()), toast: Some(t) }).collect();
-    enqueue(u, items);
+/// An item's toast is on screen: a warning stays in the centre, and what it showed is
+/// acknowledged on the server (run the returned job off the UI thread). Only for the session it
+/// belongs to.
+pub fn shown(item: QItem) -> Option<impl FnOnce() + Send> {
+    if let Some(t) = &item.toast { if t.level != Level::Info { record(t.level, &t.text, &t.body); } }
+    let c = crate::livesync::current().filter(|c| c.state_key() == item.owner)?;
+    let (ty, acc, ids) = item.ack;
+    (!ids.is_empty()).then(move || move || acknowledge(&c, ty, &acc, &ids))
 }
 
 #[cfg(test)]
@@ -668,7 +567,7 @@ mod tests {
 
     #[test]
     fn event_notifications_are_paged_and_a_failed_listing_is_an_error() {
-        let calls = Arc::new(Mutex::new(0));
+        let calls = std::sync::Arc::new(Mutex::new(0));
         let n = calls.clone();
         let c = Client::fake("https://mail.example.test", "A", &[], move |req| {
             *n.lock().unwrap() += 1;
@@ -742,5 +641,22 @@ mod tests {
         assert_eq!(s.fresh("ann", l(&["1", "2", "3"])), l(&["3"]));
         // another login starts over
         assert_eq!(s.fresh("bob", l(&["1"])).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_without_the_session_shows_nothing_and_forgetting_clears_the_queue() {
+        assert!(begin_pull("x"));
+        assert!(!begin_pull("x"), "a second pull joins the running one");
+        let (fresh, again) = pulled("x", vec![json!({"id": "n1"})], vec![]);
+        assert!(fresh.is_none(), "no session: not shown");
+        assert!(again, "one more pull was asked for");
+        enqueue(vec![QItem { owner: "x".into(), toast: None, ack: ("ShareNotification", "a".into(), vec!["n1".into()]) }]);
+        forget_session();
+        assert!(QUEUE.lock().unwrap().is_none());
     }
 }

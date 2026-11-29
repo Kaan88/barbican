@@ -11,10 +11,8 @@
 //! `State` has no `Debug` on purpose.
 use crate::jmap::Client;
 use crate::server_settings::Shared;
-use crate::SRow;
+use crate::ui_types::SettingRow;
 use serde_json::{json, Map, Value};
-use slint::{ModelRc, VecModel};
-use crate::ui_types::SharedString;
 
 /// Account capabilities that carry the management objects, in Bulwark's order.
 pub const CAPABILITIES: [&str; 2] = ["urn:stalwart:jmap", "urn:inbuxa:jmap:registry"];
@@ -470,9 +468,9 @@ impl State {
     }
 }
 
-fn s(v: &str) -> SharedString { SharedString::from(v) }
-fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SRow {
-    SRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: ModelRc::new(VecModel::from(Vec::<SharedString>::new())), index: 0, on, text: s(text) }
+fn s(v: &str) -> String { String::from(v) }
+fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SettingRow {
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on, text: s(text) }
 }
 
 fn credential_desc(c: &Credential) -> String {
@@ -486,7 +484,7 @@ fn credential_desc(c: &Credential) -> String {
 
 pub const ALGOS: [(&str, &str); 2] = [("Aes256", "AES-256"), ("Aes128", "AES-128")];
 
-fn credential_rows(out: &mut Vec<SRow>, st: &State, kind: Kind) {
+fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
     let (p, list, desc, exp, ips, title, blurb, none, new_label, hint) = match kind {
         Kind::AppPassword => ("app", &st.app_passwords, &st.app_desc, &st.app_expires, &st.app_ips, "App passwords",
             "Passwords for apps that do not support two-step sign-in (a mail app on your phone, for example).", "No app passwords yet.", "App name", "e.g. Thunderbird, iPhone Mail"),
@@ -514,7 +512,7 @@ fn credential_rows(out: &mut Vec<SRow>, st: &State, kind: Kind) {
 
 /// The page's rows; `None` when the account has no management capability (the page keeps only what
 /// it had before: the section is hidden, as in Bulwark).
-pub fn rows(st: &State) -> Option<Vec<SRow>> {
+pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
     st.cap?;
     let mut out = vec![];
     if !st.status.is_empty() { out.push(row("value", "", &st.status, "", "", false)); }
@@ -551,7 +549,7 @@ pub fn rows(st: &State) -> Option<Vec<SRow>> {
     Some(out)
 }
 
-fn crypto_rows(out: &mut Vec<SRow>, st: &State) {
+fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
     out.push(row("section", "", "Encryption at rest", "Encrypt the mail the server stores for you with your public key (S/MIME or PGP). Keep the private key safe: without it the encrypted mail cannot be read.", "", false));
     let enc = &st.encryption;
     let algo = ALGOS.iter().find(|a| a.0 == enc.kind).map(|a| a.1).unwrap_or(&enc.kind);
@@ -580,7 +578,7 @@ fn crypto_rows(out: &mut Vec<SRow>, st: &State) {
     if st.enc_pick.is_some() {
         out.push(row("section", "", "Turn on encryption with this key", "", "", false));
         let mut r = row("select", "server.sec.enc.algo", "Encryption algorithm", "", "", false);
-        r.options = ModelRc::new(VecModel::from(ALGOS.iter().map(|a| s(a.1)).collect::<Vec<_>>()));
+        r.options = ALGOS.iter().map(|a| s(a.1)).collect::<Vec<_>>();
         r.index = st.enc_algo;
         out.push(r);
         out.push(row("toggle", "server.sec.enc.append", "Encrypt new emails on upload", "", "", st.enc_append));
