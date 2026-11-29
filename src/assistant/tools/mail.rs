@@ -5,11 +5,11 @@
 //! only within its server (2.0, [`MessageRef`]). The tools take those three from the model and
 //! refuse a message whose login is not one of the current logins.
 use crate::assistant::context::{self, MessageRef};
-use crate::assistant::tools::{bool_, cap, int_, json, obj, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, MAX_IDS, MAX_RESULT};
+use crate::assistant::tools::{bool_, cap, int_, json, obj, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, LOGGED_OUT, MAX_IDS, MAX_RESULT};
 use crate::jmap::Client;
 use crate::tags::TagDef;
 use serde_json::{Map, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- the mail the tools work on
@@ -19,6 +19,10 @@ pub struct Login {
     /// `logins::assistant_login_id(&logins::login_key(&client.base, &client.username))`
     pub id: String,
     pub client: Client,
+    /// The assistant's requests on this login go out one at a time, and the wait for a turn
+    /// ends with Stop and the deadline. A worker stuck in a transport call that cannot be
+    /// interrupted then holds this, not more and more of the client's own request slots.
+    queue: Queue,
 }
 
 impl Login {
@@ -29,15 +33,54 @@ impl Login {
 
     pub fn new(client: Client) -> Login {
         let id = Login::id_for(&client);
-        Login { id, client }
+        Login::with_id(id, client)
+    }
+
+    /// A login under a given id (tests, and a host that already knows it).
+    pub fn with_id(id: impl Into<String>, client: Client) -> Login {
+        Login { id: id.into(), client, queue: Queue::default() }
+    }
+}
+
+/// See [`Login::queue`].
+#[derive(Default)]
+struct Queue {
+    busy: Mutex<bool>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Queue);
+
+impl Queue {
+    fn enter(&self, ctx: &Ctx) -> Result<Turn<'_>, String> {
+        let mut busy: MutexGuard<'_, bool> = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            ctx.checkpoint()?;
+            busy = self.free.wait_timeout(busy, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *busy = true;
+        Ok(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.free.notify_one();
     }
 }
 
 /// What the tools need from the app: the logins it has now, and the user's tags.
 pub trait Mail: Send + Sync + 'static {
-    /// Every login the assistant may use now. A message whose login is not one of these is
-    /// refused (a login the user signed out of is not a dead id to be trusted).
-    fn logins(&self) -> &[Login];
+    /// Every login the assistant may use now: the live registry, asked again before every
+    /// request. A message whose login is not one of these is refused (a login the user signed
+    /// out of is not a dead id to be trusted).
+    fn logins(&self) -> Vec<Arc<Login>>;
+    /// Whether this very login (not just one with its id: a new sign-in is a new login) is
+    /// still signed in.
+    fn is_live(&self, login: &Arc<Login>) -> bool {
+        self.logins().iter().any(|l| Arc::ptr_eq(l, login))
+    }
     /// The user's tags: key, name, colour.
     fn tags(&self) -> Vec<TagDef>;
     /// Create a tag; returns its key (its id).
@@ -47,14 +90,36 @@ pub trait Mail: Send + Sync + 'static {
 /// The app's own [`Mail`]: the logins it was built with and the tag list it keeps, saved through
 /// the callback the app gives it (the settings writer, in M12).
 pub struct MailStore {
-    logins: Vec<Login>,
+    logins: RwLock<Vec<Arc<Login>>>,
     tags: Mutex<Vec<TagDef>>,
     save: Option<Arc<dyn Fn(&[TagDef]) -> Result<(), String> + Send + Sync>>,
 }
 
 impl MailStore {
     pub fn new(logins: Vec<Login>, tags: Vec<TagDef>) -> MailStore {
-        MailStore { logins, tags: Mutex::new(tags), save: None }
+        MailStore { logins: RwLock::new(logins.into_iter().map(Arc::new).collect()), tags: Mutex::new(tags), save: None }
+    }
+
+    /// The user signed out of a login: no further request of a running call uses it.
+    pub fn sign_out(&self, id: &str) {
+        self.logins.write().unwrap_or_else(|e| e.into_inner()).retain(|l| l.id != id);
+    }
+
+    /// The logins changed (a sign-in, a new account list): replaces them all. A login listed
+    /// again with the same id, server and user keeps its identity, so a call running on it goes
+    /// on; any other is new, and calls on the one it replaces stop at their next request.
+    pub fn set_logins(&self, logins: Vec<Login>) {
+        let mut list = self.logins.write().unwrap_or_else(|e| e.into_inner());
+        let next = logins
+            .into_iter()
+            .map(|l| {
+                list.iter()
+                    .find(|o| o.id == l.id && o.client.base == l.client.base && o.client.username == l.client.username)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(l))
+            })
+            .collect();
+        *list = next;
     }
 
     /// Save the tags through this (the settings writer) whenever one is made.
@@ -65,8 +130,8 @@ impl MailStore {
 }
 
 impl Mail for MailStore {
-    fn logins(&self) -> &[Login] {
-        &self.logins
+    fn logins(&self) -> Vec<Arc<Login>> {
+        self.logins.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn tags(&self) -> Vec<TagDef> {
@@ -208,9 +273,8 @@ fn load_folders(ctx: &Ctx) -> Result<Vec<Folder>, String> {
     let mut out = Vec::new();
     for login in ctx.mail.logins() {
         for account in accounts_of(&login.client) {
-            ctx.checkpoint()?;
-            let client = login.client.scoped(&account);
-            let list = client.mailboxes()?;
+            let t = Target { login: login.id.clone(), account: account.clone(), client: login.client.scoped(&account), source: login.clone() };
+            let list = t.send(ctx, false, || t.client.mailboxes())?;
             let name = account_name(&login.client, &account);
             for m in &list {
                 let Some(id) = m["id"].as_str() else { continue };
@@ -316,16 +380,35 @@ pub struct Target {
     pub login: String,
     pub account: String,
     pub client: Client,
+    /// the login this was resolved from, checked against the live registry before each request
+    source: Arc<Login>,
 }
 
 impl Target {
+    /// Every request to the server goes through here: the login's turn (a wait Stop and the
+    /// deadline end), the live registry (a login signed out since is refused), then
+    /// [`Ctx::begin`], which records a change as sent. A read's answer is followed by a
+    /// checkpoint; a write's is not, so a change that landed is not turned into "Stopped" here.
+    fn send<T>(&self, ctx: &Ctx, write: bool, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let turn = self.source.queue.enter(ctx)?;
+        if !ctx.mail.is_live(&self.source) {
+            return Err(LOGGED_OUT.into());
+        }
+        ctx.begin(write)?;
+        let out = f();
+        drop(turn);
+        let out = out?;
+        if !write {
+            ctx.checkpoint()?;
+        }
+        Ok(out)
+    }
+
     /// One JMAP method per dispatch, with a checkpoint between requests. Do not put a multi-call
     /// write helper behind this check: it could start a second request after the deadline.
     fn request(&self, ctx: &Ctx, method: &str, mut args: Value) -> Result<Value, String> {
         args["accountId"] = json!(self.account);
-        ctx.checkpoint()?;
-        let r = self.client.call(json!([[method, args, "m"]]))?;
-        ctx.checkpoint()?;
+        let r = self.send(ctx, method.ends_with("/set"), || self.client.call(json!([[method, args, "m"]])))?;
         r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
             .ok_or_else(|| "The server returned no result for the mail request.".into())
     }
@@ -336,10 +419,8 @@ impl Target {
     }
 
     fn download<'a>(&self, ctx: &'a Ctx, blob: &str, name: &str, mime: &str) -> Result<BlobText<'a>, String> {
-        ctx.checkpoint()?;
         let mut out = BlobText::new(ctx);
-        self.client.download_to(&self.account, blob, name, mime, &mut out)?;
-        ctx.checkpoint()?;
+        self.send(ctx, false, || self.client.download_to(&self.account, blob, name, mime, &mut out))?;
         if out.pending_len != 0 {
             out.push("\u{fffd}");
         }
@@ -426,11 +507,11 @@ impl std::io::Write for BlobText<'_> {
 /// Resolves a [`MessageRef`] by all three of its ids: the login must be a current login, the
 /// account one of that login's, and the message is then looked up by its email id.
 pub fn resolve(mail: &dyn Mail, r: MessageRef<'_>) -> Result<Target, String> {
-    let login = mail.logins().iter().find(|l| l.id == r.login).ok_or_else(|| gone(r))?;
+    let login = mail.logins().into_iter().find(|l| l.id == r.login).ok_or_else(|| gone(r))?;
     if !accounts_of(&login.client).iter().any(|a| a == r.account) {
         return Err(gone(r));
     }
-    Ok(Target { login: login.id.clone(), account: r.account.to_string(), client: login.client.scoped(r.account) })
+    Ok(Target { login: login.id.clone(), account: r.account.to_string(), client: login.client.scoped(r.account), source: login })
 }
 
 /// The answer to a message whose login, account or email id is not there (any more).
@@ -439,9 +520,9 @@ pub fn gone(r: MessageRef<'_>) -> String {
 }
 
 fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
-    let l = mail.logins().iter().find(|l| l.id == login && accounts_of(&l.client).iter().any(|a| a == account))
-        .ok_or_else(|| "That account is not logged in any more.".to_string())?;
-    Ok(Target { login: l.id.clone(), account: account.to_string(), client: l.client.scoped(account) })
+    let l = mail.logins().into_iter().find(|l| l.id == login && accounts_of(&l.client).iter().any(|a| a == account))
+        .ok_or_else(|| LOGGED_OUT.to_string())?;
+    Ok(Target { login: l.id.clone(), account: account.to_string(), client: l.client.scoped(account), source: l })
 }
 
 // ---------------------------------------------------------------- the tool table (5.4, 5.5)
@@ -755,7 +836,7 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let mut targets = Vec::new();
     for login in ctx.mail.logins() {
         for account in accounts_of(&login.client) {
-            if !account_matches(login, &account, account_spec) {
+            if !account_matches(&login, &account, account_spec) {
                 continue;
             }
             if let Some(f) = &folder {
@@ -1276,9 +1357,7 @@ fn update(ctx: &Ctx, t: &Target, ids: &[String], patch: &Value) -> Result<(), St
 }
 
 fn role_folder(ctx: &Ctx, t: &Target, role: &str) -> Result<Option<String>, String> {
-    ctx.checkpoint()?;
-    let list = t.client.mailboxes()?;
-    ctx.checkpoint()?;
+    let list = t.send(ctx, false, || t.client.mailboxes())?;
     let mut matching = list.iter().filter(|m| m["role"] == role).filter_map(|m| m["id"].as_str());
     let first = matching.next().map(str::to_owned);
     if matching.next().is_some() {
@@ -1479,7 +1558,8 @@ fn create_tag(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         return Err("Give the tag a name.".into());
     }
     let color = if str_arg(a, "color").is_empty() { "#3366FF" } else { str_arg(a, "color") };
-    ctx.checkpoint()?;
+    // a change (the settings file): Stop after this point is "outcome unknown"
+    ctx.begin(true)?;
     let key = ctx.mail.create_tag(name, color)?;
     Ok(Outcome::ok(format!("Created tag {name} (key {key}).")))
 }
@@ -2010,7 +2090,7 @@ mod tests {
         let mut session = client.session.clone();
         session["capabilities"]["urn:ietf:params:jmap:core"] = json!({"maxObjectsInSet": 1});
         client.set_live_session(session);
-        let mail = fake::TestMail::new(vec![Login { id: fake::LOGIN.into(), client }], vec![]);
+        let mail = fake::TestMail::new(vec![Login::with_id(fake::LOGIN, client)], vec![]);
         let ctx = Ctx::new(&Settings::default(), Arc::new(TestHost::new(true)), Arc::new(mail), signal);
         let args = json!({
             "ids": [fake::message("M1"), fake::message("M2")], "read": true
@@ -2060,7 +2140,7 @@ mod tests {
         let store = fake::store();
         let saved: Arc<Mutex<Vec<Vec<TagDef>>>> = Arc::new(Mutex::new(Vec::new()));
         let record = saved.clone();
-        let mail = MailStore::new(vec![Login { id: "l1".into(), client: store.client("a") }], tags())
+        let mail = MailStore::new(vec![Login::with_id("l1", store.client("a"))], tags())
             .with_saver(Arc::new(move |defs: &[TagDef]| {
                 record.lock().unwrap().push(defs.to_vec());
                 Ok(())
@@ -2177,8 +2257,8 @@ mod tests {
         let store = fake::store();
         let mail = Arc::new(fake::TestMail::new(
             vec![
-                Login { id: "l1".into(), client: store.client("a") },
-                Login { id: "l2".into(), client: other.client("a") },
+                Login::with_id("l1", store.client("a")),
+                Login::with_id("l2", other.client("a")),
             ],
             tags(),
         ));

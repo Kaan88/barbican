@@ -9,7 +9,7 @@ use crate::assistant::Cancel;
 use crate::tags::TagDef;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Default)]
 pub struct Account {
@@ -35,9 +35,14 @@ impl State {
 }
 
 /// A fake JMAP server for one or more logins.
+/// Called with every request the transport gets, before the fake answers it and outside its
+/// lock: a test can block there (a request waiting in the transport) or sign a login out.
+pub type Hook = Arc<dyn Fn(&Value) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Store {
     inner: Arc<Mutex<State>>,
+    hook: Arc<Mutex<Option<Hook>>>,
 }
 
 fn lower(v: &Value) -> String {
@@ -159,6 +164,11 @@ impl Store {
         self
     }
 
+    /// Run `f` on every request before it is answered (see [`Hook`]).
+    pub fn on_request(&self, f: impl Fn(&Value) + Send + Sync + 'static) {
+        *self.hook.lock().unwrap() = Some(Arc::new(f));
+    }
+
     pub fn deny_write(self, account: &str, id: &str) -> Store {
         self.inner.lock().unwrap().denied.insert((account.into(), id.into()));
         self
@@ -167,6 +177,7 @@ impl Store {
     /// A client for one account, answering from this store.
     pub fn client(&self, account: &str) -> crate::jmap::Client {
         let state = self.inner.clone();
+        let hook = self.hook.clone();
         let account = account.to_string();
         let accounts: Map<String, Value> = self.inner.lock().unwrap().accounts.iter().map(|a| {
             let mut caps = json!({"urn:ietf:params:jmap:mail": {}});
@@ -179,7 +190,13 @@ impl Store {
             "https://mail.example.test",
             account.as_str(),
             &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
-            move |calls| answer(&state, calls),
+            move |calls| {
+                let f = hook.lock().unwrap().clone();
+                if let Some(f) = f {
+                    f(calls);
+                }
+                answer(&state, calls)
+            },
         );
         client.session["accounts"] = Value::Object(accounts);
         client.set_live_session(client.session.clone());
@@ -345,19 +362,29 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
 
 /// A [`Mail`] over the fake clients, with its own tag list.
 pub struct TestMail {
-    pub logins: Vec<Login>,
+    logins: RwLock<Vec<Arc<Login>>>,
     tags: Mutex<Vec<TagDef>>,
 }
 
 impl TestMail {
     pub fn new(logins: Vec<Login>, tags: Vec<TagDef>) -> TestMail {
-        TestMail { logins, tags: Mutex::new(tags) }
+        TestMail { logins: RwLock::new(logins.into_iter().map(Arc::new).collect()), tags: Mutex::new(tags) }
+    }
+
+    /// The user signs out of a login.
+    pub fn sign_out(&self, id: &str) {
+        self.logins.write().unwrap().retain(|l| l.id != id);
+    }
+
+    /// The user signs in again: a new login under the same id.
+    pub fn sign_in(&self, login: Login) {
+        self.logins.write().unwrap().push(Arc::new(login));
     }
 }
 
 impl Mail for TestMail {
-    fn logins(&self) -> &[Login] {
-        &self.logins
+    fn logins(&self) -> Vec<Arc<Login>> {
+        self.logins.read().unwrap().clone()
     }
 
     fn tags(&self) -> Vec<TagDef> {
@@ -476,7 +503,7 @@ pub const LOGIN: &str = "l1";
 
 /// The `l1` login over a store's `a` account, plus the [`Mail`] that holds it.
 pub fn mail(store: &Store, tags: Vec<TagDef>) -> TestMail {
-    TestMail::new(vec![Login { id: LOGIN.into(), client: store.client("a") }], tags)
+    TestMail::new(vec![Login::with_id(LOGIN, store.client("a"))], tags)
 }
 
 /// A [`MessageRef`](crate::assistant::context::MessageRef) as the model must send it.

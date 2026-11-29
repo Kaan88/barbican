@@ -9,7 +9,8 @@ use crate::assistant::config::{Actions, Settings};
 use crate::assistant::history::{ToolCall, ToolDef};
 use crate::assistant::sse::Cancel;
 use serde_json::{json, Map, Value};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod mail;
@@ -19,6 +20,22 @@ pub(crate) mod fake;
 
 /// `Stopped by the user.`: what a call left after Stop got back (2.0).
 pub const STOPPED: &str = "Stopped by the user.";
+
+/// What a call left when it ended (Stop, sign-out, a dead worker) after one of its changes had
+/// already been started (a server request, or the settings file for a tag): the change may or may
+/// not have been made, so it is neither "stopped" nor done.
+pub const OUTCOME_UNKNOWN: &str = "This stopped after a change had already been started, so whether it was made is unknown. Tell the user briefly to check, and don't repeat it.";
+
+/// The answer once the login a call uses is signed out, or the context was invalidated.
+pub const LOGGED_OUT: &str = "That account is not logged in any more.";
+
+/// The most tool workers that may be alive at once in the process. A worker whose transport call
+/// cannot be interrupted keeps running after Stop or its deadline; this bounds how many of those
+/// can pile up. A call that finds no free slot waits (Stop and its deadline still end the wait).
+pub const MAX_WORKERS: usize = 8;
+
+/// How often a wait looks at Stop and the deadline.
+const POLL: Duration = Duration::from_millis(20);
 
 /// `The tool input was not valid JSON. Try again.`
 pub const INVALID_JSON: &str = "The tool input was not valid JSON. Try again.";
@@ -113,6 +130,78 @@ pub struct Ctx {
     /// the 60 s folder list cache shared by the calls of one conversation
     pub folders: Arc<mail::FolderCache>,
     deadline: Option<Instant>,
+    /// false once [`Ctx::invalidate`] was called (sign-out, account change); shared by clones
+    valid: Arc<AtomicBool>,
+    /// this worker's dispatch record, shared with the runner that waits for it
+    run: Arc<RunState>,
+    workers: Arc<Workers>,
+}
+
+/// What the runner and its worker agree on: once the runner has given up (`.0`, closed), the
+/// worker starts no request; a change it had already handed to the transport is remembered
+/// (`.1`, wrote), so the runner can tell "not done" from "outcome unknown". Both under one lock,
+/// so the two never disagree about a request that raced Stop.
+#[derive(Default)]
+struct RunState(Mutex<(bool, bool)>);
+
+impl RunState {
+    /// The runner gives up; returns whether a change had already been sent.
+    fn close(&self) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        g.1
+    }
+
+    fn wrote(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+}
+
+/// The process-wide bound on live tool workers ([`MAX_WORKERS`]).
+pub(crate) struct Workers {
+    live: Mutex<usize>,
+    freed: Condvar,
+    max: usize,
+}
+
+impl Workers {
+    pub(crate) fn new(max: usize) -> Arc<Workers> {
+        Arc::new(Workers { live: Mutex::new(0), freed: Condvar::new(), max: max.max(1) })
+    }
+
+    fn global() -> Arc<Workers> {
+        static W: std::sync::OnceLock<Arc<Workers>> = std::sync::OnceLock::new();
+        W.get_or_init(|| Workers::new(MAX_WORKERS)).clone()
+    }
+
+    /// How many workers are alive now.
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> usize {
+        *self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A slot, or `None` once `give_up` says so (looked at every [`POLL`]).
+    fn enter(self: &Arc<Self>, give_up: impl Fn() -> bool) -> Option<Slot> {
+        let mut n = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= self.max {
+            if give_up() {
+                return None;
+            }
+            n = self.freed.wait_timeout(n, POLL).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *n += 1;
+        Some(Slot(self.clone()))
+    }
+}
+
+/// A live worker's slot, freed when the worker thread ends.
+struct Slot(Arc<Workers>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.0.live.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
 }
 
 impl Ctx {
@@ -124,17 +213,50 @@ impl Ctx {
             signal,
             folders: Arc::new(mail::FolderCache::new()),
             deadline: None,
+            valid: Arc::new(AtomicBool::new(true)),
+            run: Arc::new(RunState::default()),
+            workers: Workers::global(),
         }
+    }
+
+    /// Tests: bound the workers of this context (and its clones) by their own limit.
+    #[cfg(test)]
+    pub(crate) fn with_workers(mut self, workers: Arc<Workers>) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    /// The host calls this on sign-out or when the accounts change: every call of this context
+    /// and of its running workers then starts no further request and answers [`LOGGED_OUT`].
+    pub fn invalidate(&self) {
+        self.valid.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.valid.load(Ordering::SeqCst)
     }
 
     /// Check before each dispatch, not just before the tool starts. A blocking request already
     /// dispatched may still finish; no further request should start after Stop or the deadline.
     pub(crate) fn checkpoint(&self) -> Result<(), String> {
-        if self.signal.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d) {
-            Err(STOPPED.into())
-        } else {
-            Ok(())
+        self.begin(false)
+    }
+
+    /// The last check before a request is handed to the transport. With `write` the request
+    /// changes something: once this returns `Ok`, a Stop or timeout of this call is reported as
+    /// [`OUTCOME_UNKNOWN`] (or 5.2's timeout text), never as "nothing happened".
+    pub(crate) fn begin(&self, write: bool) -> Result<(), String> {
+        let mut g = self.run.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 || self.signal.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(STOPPED.into());
         }
+        if !self.is_valid() {
+            return Err(LOGGED_OUT.into());
+        }
+        if write {
+            g.1 = true;
+        }
+        Ok(())
     }
 }
 
@@ -378,6 +500,9 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
     if ctx.signal.is_cancelled() {
         return Ok(Outcome::error(STOPPED));
     }
+    if !ctx.is_valid() {
+        return Ok(Outcome::error(LOGGED_OUT));
+    }
     if call.invalid {
         return Ok(Outcome::error(INVALID_JSON));
     }
@@ -400,13 +525,15 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             let ms = Risk::Read.limit_ms();
             let mut prepared = args;
             match wait_for_work(ctx, Some(ms), move |c| describe(&mut prepared, c).map(|text| (text, prepared)))? {
-                Wait::Done(result) => {
+                Wait::Done(result, _) => {
                     let (text, prepared) = result?;
                     args = prepared;
                     text
                 }
-                Wait::Stopped => return Ok(Outcome::error(STOPPED)),
-                Wait::TimedOut => return Ok(Outcome::error(timeout_text(tool.name, Risk::Read, ms))),
+                // `describe` only reads
+                Wait::Stopped { .. } => return Ok(Outcome::error(STOPPED)),
+                Wait::TimedOut { .. } => return Ok(Outcome::error(timeout_text(tool.name, Risk::Read, ms))),
+                Wait::Died => return Err("The tool worker ended without a result.".into()),
             }
         } else {
             default_description(tool.name, &args)
@@ -420,10 +547,11 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {
-            Wait::Done(true) => {}
-            Wait::Done(false) => return Ok(Outcome::ok("The user skipped this action. Don't do it again unless asked.")),
-            Wait::Stopped => return Ok(Outcome::error(STOPPED)),
-            Wait::TimedOut => unreachable!("an approval has no deadline"),
+            Wait::Done(true, _) => {}
+            Wait::Done(false, _) => return Ok(Outcome::ok("The user skipped this action. Don't do it again unless asked.")),
+            Wait::Stopped { .. } => return Ok(Outcome::error(STOPPED)),
+            Wait::TimedOut { .. } => unreachable!("an approval has no deadline"),
+            Wait::Died => return Err("The tool worker ended without a result.".into()),
         }
     } else if !ctx.settings.lookups && risk == Risk::Read {
         return Ok(Outcome::error("Looking things up is switched off in the settings."));
@@ -439,67 +567,102 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
 /// Runs a tool's work with the limit of 5.2, and caps the result.
 fn run_limited(tool: &Tool, risk: Risk, run: fn(&Value, &Ctx) -> Result<Outcome, String>, args: Value, ctx: &Ctx) -> Result<Outcome, String> {
     let limit = tool.limit_ms(risk);
+    let started = Instant::now();
     match wait_for_work(ctx, Some(limit), move |c| run(&args, c))? {
-        Wait::Done(out) => out.map(|mut o| {
+        // A change was sent, then the call was cut short before it could confirm everything
+        // (Stop, the deadline or a sign-out between requests): not "stopped", not "failed".
+        Wait::Done(Err(e), true) if e == STOPPED || e == LOGGED_OUT => {
+            if !ctx.signal.is_cancelled() && started.elapsed() >= Duration::from_millis(limit) {
+                Ok(Outcome::error(timeout_text(tool.name, risk, limit)))
+            } else {
+                Ok(Outcome::error(OUTCOME_UNKNOWN))
+            }
+        }
+        Wait::Done(out, _) => out.map(|mut o| {
             o.content = cap(&o.content, MAX_RESULT);
             o
         }),
-        Wait::Stopped => Ok(Outcome::error(STOPPED)),
-        Wait::TimedOut => Ok(Outcome::error(timeout_text(tool.name, risk, limit))),
+        Wait::Died => Ok(Outcome::error(OUTCOME_UNKNOWN)),
+        Wait::Stopped { wrote: true } => Ok(Outcome::error(OUTCOME_UNKNOWN)),
+        Wait::Stopped { wrote: false } => Ok(Outcome::error(STOPPED)),
+        // 5.2's text for a change says it has usually been done: true only once one was sent
+        Wait::TimedOut { wrote: false } if risk.is_action() => Ok(Outcome::error(not_sent_text(tool.name, limit))),
+        Wait::TimedOut { .. } => Ok(Outcome::error(timeout_text(tool.name, risk, limit))),
     }
 }
 
+/// How a wait for a worker ended. `wrote`: the worker had already handed a change to the
+/// transport when the wait gave up, so the change may still be made.
+/// `Done`'s flag: the worker had sent a change. `Died`: the worker ended without an answer after
+/// sending a change (without one, that is an error).
 enum Wait<T> {
-    Done(T),
-    Stopped,
-    TimedOut,
+    Done(T, bool),
+    Stopped { wrote: bool },
+    TimedOut { wrote: bool },
+    Died,
 }
 
 fn wait_for_work<T: Send + 'static>(
     ctx: &Ctx, ms: Option<u64>, f: impl FnOnce(&Ctx) -> T + Send + 'static,
 ) -> Result<Wait<T>, String> {
-    const POLL: Duration = Duration::from_millis(20);
     let mut worker = ctx.clone();
     worker.signal = ctx.signal.child();
     worker.deadline = ms.and_then(|n| Instant::now().checked_add(Duration::from_millis(n)));
+    worker.run = Arc::new(RunState::default());
     let signal = worker.signal.clone();
     let deadline = worker.deadline;
+    let run = worker.run.clone();
     let (tx, rx) = mpsc::channel();
-    let status = || {
-        if ctx.signal.is_cancelled() {
-            Some(Wait::Stopped)
-        } else if deadline.is_some_and(|d| Instant::now() >= d) {
-            Some(Wait::TimedOut)
-        } else {
-            None
+    let stopped = || ctx.signal.is_cancelled();
+    let timed_out = || deadline.is_some_and(|d| Instant::now() >= d);
+    // Give up: from here the worker starts no request, and a change it had sent is reported.
+    let give_up = || -> Option<Wait<T>> {
+        if !stopped() && !timed_out() {
+            return None;
         }
+        let wrote = run.close();
+        signal.cancel();
+        Some(if stopped() { Wait::Stopped { wrote } } else { Wait::TimedOut { wrote } })
     };
-    if let Some(result) = status() {
+    if let Some(result) = give_up() {
         return Ok(result);
     }
+    // A worker whose transport call does not return keeps its slot, so repeated timeouts cannot
+    // pile threads up. The wait for a slot ends with Stop or the deadline.
+    let Some(slot) = ctx.workers.enter(|| stopped() || timed_out()) else {
+        return Ok(give_up().unwrap_or(Wait::Stopped { wrote: false }));
+    };
     // Dropping the join handle is intentional: a blocking transport call cannot be interrupted.
-    // Its owned context is safe to keep alive; checkpoints prevent follow-on requests.
+    // Its owned context is safe to keep alive; `begin` prevents follow-on requests.
     std::thread::Builder::new().name("assistant-tool".into()).spawn(move || {
+        let _slot = slot;
         if worker.checkpoint().is_ok() {
             let _ = tx.send(f(&worker));
         }
     }).map_err(|_| "Could not start the tool worker.".to_string())?;
     loop {
-        if let Some(result) = status() {
-            signal.cancel();
+        if let Some(result) = give_up() {
             return Ok(result);
         }
         let poll = deadline.map_or(POLL, |d| d.saturating_duration_since(Instant::now()).min(POLL));
         match rx.recv_timeout(poll) {
             Ok(out) => {
-                if let Some(result) = status() {
-                    signal.cancel();
-                    return Ok(result);
+                // A finished call that sent a change has its own answer; the caller sorts out
+                // one cut short after the change (see `run_limited`).
+                let wrote = run.wrote();
+                if !wrote {
+                    if let Some(result) = give_up() {
+                        return Ok(result);
+                    }
                 }
-                return Ok(Wait::Done(out));
+                return Ok(Wait::Done(out, wrote));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return status().ok_or_else(|| "The tool worker ended without a result.".into());
+                if let Some(result) = give_up() {
+                    return Ok(result);
+                }
+                // the worker panicked: after a change, its outcome is unknown
+                return if run.close() { Ok(Wait::Died) } else { Err("The tool worker ended without a result.".into()) };
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -517,6 +680,12 @@ pub fn timeout_text(name: &str, risk: Risk, ms: u64) -> String {
     }
 }
 
+/// A change that timed out before any of it was sent: nothing was changed (5.2's text would say
+/// it has usually been done, which is then not true).
+pub fn not_sent_text(name: &str, ms: u64) -> String {
+    let seconds = ms as f64 / 1000.0;
+    format!("{name} could not reach the server within {seconds} seconds, so nothing was changed. Tell the user it timed out.")
+}
 
 /// The description of a tool without a `describe`: `${name} ${json(args).slice(0, 300)}`.
 fn default_description(name: &str, args: &Value) -> String {
@@ -745,6 +914,7 @@ mod tests {
     #[test]
     fn a_blocking_call_times_out_before_io_returns() {
         fn slow(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+            ctx.begin(true)?; // as create_tag does: from here the change counts as sent
             ctx.mail.create_tag("test", "#3366FF")?;
             Ok(Outcome::ok("too late"))
         }
@@ -757,7 +927,8 @@ mod tests {
             done_tx.send(()).unwrap();
             Ok(())
         }));
-        let ctx = Ctx::new(&settings(true, Actions::Ask), Arc::new(TestHost::new(true)), Arc::new(mail), Cancel::new());
+        let ctx = Ctx::new(&settings(true, Actions::Ask), Arc::new(TestHost::new(true)), Arc::new(mail), Cancel::new())
+            .with_workers(Workers::new(4));
         let tool = Tool {
             name: "slow",
             description: "slow",
@@ -781,14 +952,14 @@ mod tests {
 
     #[test]
     fn deadline_cancels_late_follow_up_operations() {
-        let ctx = ctx(&settings(true, Actions::Ask), Arc::new(TestHost::new(true)));
+        let ctx = ctx(&settings(true, Actions::Ask), Arc::new(TestHost::new(true))).with_workers(Workers::new(4));
         let (release_tx, release_rx) = mpsc::channel();
         let (status_tx, status_rx) = mpsc::channel();
         let result = wait_for_work(&ctx, Some(100), move |c| {
             let _ = release_rx.recv_timeout(Duration::from_secs(3));
             let _ = status_tx.send(c.checkpoint());
         }).unwrap();
-        assert!(matches!(result, Wait::TimedOut));
+        assert!(matches!(result, Wait::TimedOut { wrote: false }));
         release_tx.send(()).unwrap();
         assert_eq!(status_rx.recv_timeout(Duration::from_secs(3)).unwrap(), Err(STOPPED.into()));
         assert!(ctx.checkpoint().is_ok());
@@ -890,5 +1061,297 @@ mod tests {
             timeout_ms: None,
         };
         assert_eq!(run_limited(&tool, Risk::Read, boom, json!({}), &ctx), Err("the server said no".into()));
+    }
+    // ---------------------------------------------------------------- Stop, timeouts, sign-out
+
+    /// A fake whose transport holds every `method` request until the test releases it (a request
+    /// waiting in the transport), counting how many are in there at once.
+    struct Blocking {
+        store: fake::Store,
+        entered: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        most: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn blocking(method: &'static str) -> Blocking {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let store = fake::store();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let seen = most.clone();
+        store.on_request(move |calls| {
+            if calls[0][0] == method {
+                let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                seen.fetch_max(now, Ordering::SeqCst);
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        Blocking { store, entered, release, most }
+    }
+
+    fn eventually(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn delete_permanently() -> ToolCall {
+        call("delete_messages", json!({"ids": [fake::message("M1")], "permanent": true}))
+    }
+
+    /// The tool with a short limit, for the timeout tests.
+    fn quick(name: &str, ms: u64) -> Tool {
+        let t = find(name).unwrap();
+        Tool { name: t.name, description: "", parameters: obj(json!({}), &[]), risk: t.risk, describe: None, details: None, confirm_label: None, run: t.run, timeout_ms: Some(ms) }
+    }
+
+    #[test]
+    fn stop_after_a_write_was_sent_is_outcome_unknown_not_cancelled() {
+        // finding: Stop while the approved delete waits in the transport said "Stopped by the
+        // user." although the delete then reached the server
+        let b = blocking("Email/set");
+        let cancel = Cancel::new();
+        let workers = Workers::new(4);
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), cancel.clone())
+            .with_workers(workers.clone());
+        let entered = b.entered;
+        let stopper = std::thread::spawn(move || {
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancel.cancel();
+        });
+        let out = run_tool(&delete_permanently(), &ctx).unwrap();
+        stopper.join().unwrap();
+        assert_eq!(out, Outcome::error(OUTCOME_UNKNOWN));
+        b.release.send(()).unwrap();
+        // the transport call could not be taken back: it lands, and the answer said so
+        eventually("the sent delete lands", || b.store.email_of("a", "M1").is_null());
+        eventually("the worker ends", || workers.live() == 0);
+        assert_eq!(b.store.calls("Email/set").len(), 1);
+    }
+
+    #[test]
+    fn stop_before_the_write_never_sends_it() {
+        let b = blocking("Email/get");
+        let cancel = Cancel::new();
+        let workers = Workers::new(4);
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), cancel.clone())
+            .with_workers(workers.clone());
+        let run = find("delete_messages").unwrap();
+        let entered = b.entered;
+        let stopper = std::thread::spawn(move || {
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancel.cancel();
+        });
+        // past the approval: Stop comes while the tool checks the message
+        let out = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx).unwrap();
+        stopper.join().unwrap();
+        assert_eq!(out, Outcome::error(STOPPED));
+        b.release.send(()).unwrap();
+        eventually("the worker ends", || workers.live() == 0);
+        assert!(b.store.calls("Email/set").is_empty(), "nothing was sent after Stop");
+        assert!(!b.store.email_of("a", "M1").is_null());
+    }
+
+    #[test]
+    fn repeated_timeouts_do_not_pile_up_workers_or_requests() {
+        // finding: each timed-out call left its worker in the transport, and the next call sent
+        // its own request beside it
+        let b = blocking("Email/get");
+        let workers = Workers::new(2);
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), Cancel::new())
+            .with_workers(workers.clone());
+        let read = quick("read_message", 100);
+        for _ in 0..4 {
+            let o = run_limited(&read, Risk::Read, read.run.unwrap(), json!({"id": fake::message("M1")}), &ctx).unwrap();
+            assert_eq!(o, Outcome::error(timeout_text("read_message", Risk::Read, 100)));
+            assert!(workers.live() <= 2, "{}", workers.live());
+        }
+        // only the first got into the transport; the others gave up waiting for their turn
+        assert_eq!(b.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // a change that timed out before sending anything says nothing was changed
+        let delete = quick("delete_messages", 100);
+        let o = run_limited(&delete, Risk::Confirm, delete.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx).unwrap();
+        assert_eq!(o, Outcome::error(not_sent_text("delete_messages", 100)));
+        b.release.send(()).unwrap();
+        eventually("every worker ends", || workers.live() == 0);
+        assert!(b.store.calls("Email/set").is_empty());
+    }
+
+    #[test]
+    fn a_full_worker_bound_waits_and_honours_the_deadline_and_stop() {
+        let workers = Workers::new(1);
+        let ctx = ctx(&settings(true, Actions::Ask), Arc::new(TestHost::new(true))).with_workers(workers.clone());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let held = wait_for_work(&ctx, Some(50), move |_| {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }).unwrap();
+        assert!(matches!(held, Wait::TimedOut { wrote: false }));
+        assert_eq!(workers.live(), 1, "the stuck worker keeps its slot");
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2 = ran.clone();
+        let next = wait_for_work(&ctx, Some(100), move |_| r2.store(true, std::sync::atomic::Ordering::SeqCst)).unwrap();
+        assert!(matches!(next, Wait::TimedOut { wrote: false }));
+        let stopped = Cancel::new();
+        stopped.cancel();
+        let mut c = ctx.clone();
+        c.signal = stopped;
+        assert!(matches!(wait_for_work(&c, None, |_| ()).unwrap(), Wait::Stopped { wrote: false }));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "no second worker started");
+        release_tx.send(()).unwrap();
+        eventually("the slot frees", || workers.live() == 0);
+        assert!(matches!(wait_for_work(&ctx, Some(1000), |_| 7).unwrap(), Wait::Done(7, false)));
+    }
+
+    #[test]
+    fn a_write_cut_short_after_it_landed_is_outcome_unknown() {
+        // Stop comes while the first of two writes is answered: the write returns at once, the
+        // next one is refused, and the worker's own "Stopped" must not be the answer.
+        let store = fake::store();
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        store.on_request(move |calls| {
+            if calls[0][0] == "Email/set" {
+                stop.cancel();
+            }
+        });
+        let client = store.client("a");
+        let mut session = client.session.clone();
+        session["capabilities"]["urn:ietf:params:jmap:core"] = json!({"maxObjectsInSet": 1});
+        client.set_live_session(session);
+        let mail = fake::TestMail::new(vec![mail::Login::with_id(fake::LOGIN, client)], vec![]);
+        let workers = Workers::new(4);
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(mail), cancel).with_workers(workers.clone());
+        let run = find("mark_messages").unwrap();
+        let args = json!({"ids": [fake::message("M1"), fake::message("M2")], "read": true});
+        let out = run_limited(run, Risk::Change, run.run.unwrap(), args.clone(), &ctx).unwrap();
+        assert_eq!(out, Outcome::error(OUTCOME_UNKNOWN));
+        eventually("the worker ends", || workers.live() == 0);
+        assert_eq!(store.calls("Email/set").len(), 1, "the second write was not sent");
+        assert_eq!(store.email_of("a", "M1")["keywords"]["$seen"], true);
+        // the worker's own answer, with the flag the runner maps
+        let c2 = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&fake::store(), vec![])), Cancel::new())
+            .with_workers(workers.clone());
+        let w = wait_for_work(&c2, Some(1000), |c| {
+            c.begin(true).unwrap();
+            Err::<(), String>(STOPPED.into())
+        }).unwrap();
+        assert!(matches!(w, Wait::Done(Err(_), true)));
+    }
+
+    #[test]
+    fn a_worker_that_dies_after_a_write_is_outcome_unknown() {
+        fn dies(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+            ctx.begin(true)?;
+            panic!("the worker dies after starting a change (expected in this test)");
+        }
+        fn dies_early(_: &Value, _: &Ctx) -> Result<Outcome, String> {
+            panic!("the worker dies before any change (expected in this test)");
+        }
+        let workers = Workers::new(4);
+        let ctx = ctx(&settings(true, Actions::Auto), Arc::new(TestHost::new(true))).with_workers(workers.clone());
+        let tool = quick("create_tag", 2000);
+        assert_eq!(run_limited(&tool, Risk::Change, dies, json!({}), &ctx).unwrap(), Outcome::error(OUTCOME_UNKNOWN));
+        assert_eq!(run_limited(&tool, Risk::Change, dies_early, json!({}), &ctx), Err("The tool worker ended without a result.".into()));
+        eventually("the slots free", || workers.live() == 0);
+    }
+
+    #[test]
+    fn adding_a_login_keeps_a_call_on_another_login_alive() {
+        let store = fake::store();
+        let other = fake::Store::new().account("a", "Other");
+        let mail = Arc::new(mail::MailStore::new(vec![mail::Login::with_id(fake::LOGIN, store.client("a"))], vec![]));
+        let before = mail::Mail::logins(mail.as_ref())[0].clone();
+        let (m, s, o) = (mail.clone(), store.clone(), other.clone());
+        store.on_request(move |calls| {
+            if calls[0][0] == "Email/get" {
+                // the user adds an account while the delete runs: l1 is listed again, unchanged
+                m.set_logins(vec![mail::Login::with_id(fake::LOGIN, s.client("a")), mail::Login::with_id("l2", o.client("a"))]);
+            }
+        });
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new())
+            .with_workers(Workers::new(4));
+        let run = find("delete_messages").unwrap();
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        assert_eq!(r, Ok(Outcome::ok("Deleted permanently.")));
+        let after = mail::Mail::logins(mail.as_ref());
+        assert_eq!(after.len(), 2);
+        assert!(Arc::ptr_eq(&before, &after[0]), "an unchanged login keeps its identity");
+        assert!(mail::Mail::is_live(mail.as_ref(), &before));
+        // a login whose server or user changed is a new login
+        let moved = fake::Store::new().account("a", "Moved");
+        let mut client = moved.client("a");
+        client.base = "https://other.example.test".into();
+        mail.set_logins(vec![mail::Login::with_id(fake::LOGIN, client)]);
+        assert!(!mail::Mail::is_live(mail.as_ref(), &before));
+    }
+
+    #[test]
+    fn a_login_signed_out_mid_call_sends_nothing_more() {
+        // finding: the login resolved at the start of a call stayed usable after sign-out
+        let store = fake::store();
+        let mail = Arc::new(fake::mail(&store, vec![]));
+        let m = mail.clone();
+        store.on_request(move |calls| {
+            if calls[0][0] == "Email/get" {
+                m.sign_out(fake::LOGIN);
+            }
+        });
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
+        let run = find("delete_messages").unwrap();
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        assert_eq!(r, Err(LOGGED_OUT.into()));
+        assert!(store.calls("Email/set").is_empty(), "the signed-out login wrote");
+        // the next call does not find the message's login at all
+        assert!(run_tool(&delete_permanently(), &ctx).unwrap_err().starts_with("No message M1"));
+        assert!(store.calls("Email/set").is_empty());
+    }
+
+    #[test]
+    fn a_new_sign_in_under_the_same_id_is_not_the_old_login() {
+        use crate::assistant::tools::mail::Mail;
+        let store = fake::store();
+        let mail = Arc::new(fake::mail(&store, vec![]));
+        let (m, s) = (mail.clone(), store.clone());
+        store.on_request(move |calls| {
+            if calls[0][0] == "Email/get" && m.logins().len() == 1 && s.calls("Email/get").is_empty() {
+                m.sign_out(fake::LOGIN);
+                m.sign_in(mail::Login::with_id(fake::LOGIN, s.client("a")));
+            }
+        });
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
+        let run = find("delete_messages").unwrap();
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        assert_eq!(r, Err(LOGGED_OUT.into()));
+        assert!(store.calls("Email/set").is_empty());
+        // a call that starts after the new sign-in uses it
+        assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(), Outcome::ok("Deleted permanently."));
+    }
+
+    #[test]
+    fn an_invalidated_context_sends_nothing_more() {
+        let store = fake::store();
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let held = std::sync::Mutex::new(ctx.clone());
+        store.on_request(move |calls| {
+            if calls[0][0] == "Email/get" {
+                held.lock().unwrap().invalidate();
+            }
+        });
+        let run = find("delete_messages").unwrap();
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        assert_eq!(r, Err(LOGGED_OUT.into()));
+        assert!(store.calls("Email/set").is_empty());
+        let before = store.requests().len();
+        assert_eq!(run_tool(&call("list_tags", json!({})), &ctx).unwrap(), Outcome::error(LOGGED_OUT));
+        assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(), Outcome::error(LOGGED_OUT));
+        assert_eq!(store.requests().len(), before, "no request after invalidation");
     }
 }
