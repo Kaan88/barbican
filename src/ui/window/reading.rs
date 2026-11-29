@@ -195,7 +195,8 @@ impl Shell {
     /// Before the frame is drawn: a popup that just opened over the page takes its still first
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
-        let covered = self.menu.is_some() || self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some();
+        // the page is a native child: left in place it would hide a popup and take its pointer
+        let covered = self.popups().any();
         let shown = self.rx.place == Some(Place::Shown);
         if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
@@ -722,6 +723,7 @@ impl Shell {
         if ids.is_empty() { return; }
         let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
         let current = self.open.clone().unwrap_or_default();
+        self.rx.hover_pick = None;
         self.rx.picker = Some(Picker::new(&rows, &current, ids));
         cx.request_redraw_all();
     }
@@ -874,7 +876,7 @@ impl Shell {
                     if cancel.contains(*x, *y) { self.risky_close(); }
                     else if open.contains(*x, *y) { self.risky_answer(cx, *clicks); }
                 }
-                Event::PointerMove { x, y } => { self.pointer = (*x, *y); }
+                Event::PointerMove { .. } => {}
                 Event::Key(k) => {
                     let on_open = self.rx.risky.as_ref().is_some_and(|q| q.on_open);
                     match k.name {
@@ -896,7 +898,7 @@ impl Shell {
             match event {
                 Event::Press { x, y, .. } if close.contains(*x, *y) || !panel.contains(*x, *y) => { self.rx.draft = None; }
                 Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; }
-                Event::PointerMove { x, y } => { self.pointer = (*x, *y); }
+                Event::PointerMove { .. } => {}
                 Event::Key(_) | Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
@@ -907,7 +909,6 @@ impl Shell {
         let Some(g) = self.picker_geo(cx) else { return false };
         match event {
             Event::PointerMove { x, y } => {
-                self.pointer = (*x, *y);
                 self.rx.hover_pick = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)).map(|(i, _)| *i);
             }
             Event::Press { x, y, clicks, .. } => {

@@ -15,6 +15,7 @@ use reading::Pick;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
+use super::popup::{self, Popups};
 use super::metrics::{dark_from, Colours, Metrics};
 use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
 use super::signin::{self, Attempt, SignIn};
@@ -146,6 +147,8 @@ pub struct Shell {
     /// Where the last pointer move was (a scrollbar widens as the pointer comes in).
     last_move: (f32, f32),
     menu: Option<Menu<Pick>>,
+    /// Notices a popup opening (`popup`): the hover under it goes.
+    popup_watch: popup::Watch,
     timers: Timers,
     push_types: HashSet<String>,
     blink: Option<Duration>,
@@ -251,6 +254,7 @@ impl Shell {
             pointer: (0.0, 0.0),
             last_move: (-1.0, -1.0),
             menu: None,
+            popup_watch: Default::default(),
             timers: Timers::new(),
             push_types: HashSet::new(),
             blink: None,
@@ -384,6 +388,7 @@ impl Shell {
         self.accounts.clear();
         self.tree.clear();
         self.open = None;
+        self.search_input.close_menu();
         // the form, with the last server and user filled in (login.txt, as the old form did)
         let last = std::fs::read_to_string(crate::config_path()).unwrap_or_default();
         let mut lines = last.lines();
@@ -1057,6 +1062,75 @@ impl Shell {
         self.tree_scroll = (self.tree_scroll - dy).clamp(0.0, max);
     }
 
+    // ---------------- popups ----------------
+
+    /// The popups open now (`popup`): they own the pointer.
+    fn popups(&self) -> Popups {
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() };
+        Popups {
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some(),
+            field_menu,
+            menu: self.menu.as_ref().map(|m| m.rect()),
+        }
+    }
+
+    /// The pointer as the content sees it: nowhere while a popup has it.
+    fn content_pointer(&self) -> (f32, f32) {
+        if self.popups().over(self.pointer.0, self.pointer.1) { popup::AWAY } else { self.pointer }
+    }
+
+    /// A popup has the pointer: nothing under it stays hovered, and what that lit (the row, a
+    /// button, a widened scrollbar) is drawn again.
+    fn drop_hover(&mut self, cx: &mut Cx<'_, Msg>) {
+        let old = self.hover.take();
+        self.redraw_targets(cx, old, None);
+        if self.over_clear { self.over_clear = false; cx.request_redraw_all(); }
+        if self.last_move != popup::AWAY {
+            self.last_move = popup::AWAY;
+            let f = self.frame(cx);
+            for r in [f.list, f.reader, f.side] { cx.request_redraw(r); }
+        }
+        cx.set_cursor(Cursor::Default);
+    }
+
+    /// A popup just opened: the hover goes, and a press or drag under it ends.
+    fn popup_opened(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.drop_hover(cx);
+        self.pressed = None;
+        self.reader.release();
+        if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
+        cx.request_redraw_all();
+    }
+
+    /// A pointer event while the window's menu is open. True: it was the menu's, and nothing
+    /// under it sees it.
+    fn menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let owned = self.popups().owns(event);
+        let Some(m) = self.menu.as_mut() else { return false };
+        match *event {
+            Event::PointerMove { x, y } => {
+                // beside the menu too: the highlight leaves with the pointer
+                if m.pointer(x, y) { cx.request_redraw_all(); }
+                if owned { self.drop_hover(cx); }
+            }
+            // a press outside only closes the menu
+            Event::Press { x, y, button: Button::Left, .. } => {
+                if !m.contains(x, y) { self.menu = None; cx.request_redraw_all(); }
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                if m.contains(x, y) {
+                    m.pointer(x, y);
+                    if let Some(a) = m.chosen() { self.menu_chose(cx, a); }
+                }
+            }
+            Event::Wheel { dy, .. } => {
+                if m.scroll_by(-dy) { cx.request_redraw_all(); }
+            }
+            _ => {}
+        }
+        owned
+    }
+
     // ---------------- actions ----------------
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
@@ -1125,6 +1199,7 @@ impl Shell {
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
         self.menu = None;
+        self.drop_hover(cx);
         let a = match a {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
@@ -1352,11 +1427,14 @@ impl Shell {
     fn signin_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         use signin::Part;
         if self.signin.busy { return false; }
+        // a field's open edit menu has the pointer, over whatever it covers
+        let menu = self.signin.shown().into_iter().find(|f| self.signin.fields[*f as usize].1.menu_open())
+            .filter(|_| matches!(event, Event::PointerMove { .. } | Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. }));
         // the show-password button lies over the password field: its press is not the field's
-        if let Event::Press { x, y, .. } = event {
+        if let (Event::Press { x, y, .. }, None) = (event, menu) {
             if self.signin.part_at(*x, *y) == Some(Part::ShowPassword) { return false; }
         }
-        for f in self.signin.shown() {
+        for f in self.signin.shown().into_iter().filter(|f| menu.is_none_or(|m| m == *f)) {
             let focused = self.focus.is_focused(Fid::Sign(Part::Field(f)));
             // not drawn yet (the form just came up): the focused field still takes the keys
             let Some(r) = self.signin.rect(Part::Field(f)).or(focused.then(Rect::default)) else { continue };
@@ -1407,6 +1485,8 @@ impl Shell {
         // what is there)
         let has_search = self.frame(cx).search.is_some();
         self.declare_focus(has_search);
+        let popups = self.popups();
+        if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
         for c in self.timers.take_changes() {
             match c {
                 Change::Set(t, at) => cx.timer_at(t.name(), at),
@@ -1879,7 +1959,7 @@ impl Shell {
         p.restore(clip);
         // a thin bar while the tree is longer than its area (a wide one under the pointer)
         if let Some((track, thumb)) = rows.thumb(Rect::new(area.right() + 1.0, area.y, 6.0, area.h)) {
-            mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, area.contains(self.pointer.0, self.pointer.1));
+            mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, area.contains(self.content_pointer().0, self.content_pointer().1));
         }
         // the fold button at the foot
         self.button_fill(p, s.fold, Target::Fold, false);
@@ -1966,11 +2046,12 @@ impl Shell {
         }
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
         if self.reader_shown() && meets(damage, f.reader) {
+            let (px, py) = self.content_pointer();
             let look = rp::Look {
                 toolbar: self.toolbar,
                 back: self.reading,
                 focused: self.focus.is_focused(Fid::Reader) && focused,
-                pointer_in: f.reader.contains(self.pointer.0, self.pointer.1),
+                pointer_in: f.reader.contains(px, py),
                 high_contrast: hc,
             };
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
@@ -2016,7 +2097,8 @@ impl Shell {
         }
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
-        let pointer_in = body.contains(self.pointer.0, self.pointer.1);
+        let (px, py) = self.content_pointer();
+        let pointer_in = body.contains(px, py);
         mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
         if self.pane_off {
             // the focus layout's hint, as the mockup has it
@@ -2101,7 +2183,13 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // wherever the event goes, this is where the pointer is
+        if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         if self.modal_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2118,14 +2206,10 @@ impl App for Shell {
         let body = layout::body(w, h, &self.m);
         match event {
             Event::PointerMove { x, y } => {
-                self.pointer = (x, y);
                 if self.side.dragging() {
                     if self.side.drag(body, Axis::Horizontal, x, y) { cx.request_redraw_all(); }
                 } else if self.list.dragging() {
                     if self.list.drag(f.content, Axis::Horizontal, x, y) { cx.request_redraw_all(); }
-                }
-                if let Some(m) = self.menu.as_mut() {
-                    if m.pointer(x, y) { cx.request_redraw_all(); }
                 }
                 // a selection being dragged out in the reader's body
                 if self.reader.selecting && self.reader.drag(x, y) { cx.request_redraw(f.reader); }
@@ -2152,11 +2236,6 @@ impl App for Shell {
                 self.redraw_targets(cx, old, None);
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
-                if let Some(m) = &self.menu {
-                    if !m.contains(x, y) { self.menu = None; cx.request_redraw_all(); }
-                    self.after(cx);
-                    return;
-                }
                 let t = self.target(cx, x, y);
                 self.hover = t;
                 // a press anywhere but the search field takes the keyboard from it
@@ -2195,7 +2274,7 @@ impl App for Shell {
                 cx.request_redraw_all();
             }
             // the context menu of a list row (the selection) or of the open message
-            Event::Press { x, y, button: Button::Right, .. } if self.menu.is_none() => {
+            Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
                     Some(Target::ListRow(r)) => {
                         if !self.mlist.sel.contains(r) { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
@@ -2215,17 +2294,6 @@ impl App for Shell {
                 cx.request_redraw_all();
             }
             Event::Release { x, y, button: Button::Left } => {
-                if let Some(m) = &self.menu {
-                    if m.contains(x, y) {
-                        let mut m2 = self.menu.take();
-                        if let Some(m) = m2.as_mut() {
-                            m.pointer(x, y);
-                            match m.chosen() { Some(a) => self.menu_chose(cx, a), None => self.menu = m2 }
-                        }
-                    }
-                    self.after(cx);
-                    return;
-                }
                 if self.side.release() | self.list.release() {
                     self.timers.arm(Timer::SaveLayout, cx.now());
                     cx.request_redraw_all();
@@ -2239,9 +2307,7 @@ impl App for Shell {
             Event::Wheel { dx, dy, .. } => {
                 let (px, py) = self.pointer;
                 let tree = layout::side_parts(f.side, &self.m).tree;
-                if let Some(m) = self.menu.as_mut() {
-                    if m.scroll_by(-dy) { cx.request_redraw_all(); }
-                } else if self.list_shown() && self.list_body(&f).contains(px, py) {
+                if self.list_shown() && self.list_body(&f).contains(px, py) {
                     if self.mlist.scroll_by(dy) {
                         self.hover = self.target(cx, px, py);
                         cx.request_redraw(f.list);
@@ -2383,6 +2449,9 @@ impl App for Shell {
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if self.signed_out() {
+            for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {
             if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {

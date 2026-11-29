@@ -28,6 +28,7 @@ pub mod icons;
 pub mod layout;
 pub mod list;
 pub mod metrics;
+pub mod popup;
 pub mod post;
 pub mod reader_pane;
 pub mod shot;

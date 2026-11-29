@@ -615,6 +615,14 @@ U5 review fixes (on e28be68):
 
 U6 (compose) needs: `actions::Draft` (kind, to, cc, bcc, subject, the message it answers) is what reply, reply all and forward hand over now; `compose::start` already resets the compose state; mailto links in the page arrive as `LinkAct::Compose`; the reply split menu and `Kind` are in place. The placeholder dialog (`reading::draw_draft`) is to be replaced by the composer.
 
+### popup pointer routing (v15-menu-hover)
+
+* `ui/popup.rs` is the one answer to "does an open popup own this pointer event": window menu (its rect; all of the window until placed; presses, releases and the wheel anywhere while it is open), field edit menus and dialogs (the whole window). `window.rs` `menu_event` routes the menu; `after` drops the hover, presses and drags when any popup opens; scrollbars use `content_pointer`. A move beside an open menu still hovers what is there (per the brief).
+* Also fixed: the sign-in fields' edit menus were never drawn and did not get presses first; the search field's edit menu now parks the HTML view like the other popups.
+* There are no dropdowns, flyouts or cascades of Barbican's own yet (the Tag menu is a second `Menu`).
+* The toolkit will add `route_pointer(..) -> { over, changed }`; switch to it at the next pin bump.
+* Checked: `cargo test` 1378 passed, 2 ignored (+ versioninfo 1 passed); `cargo build --release`, no warnings; background demo, screenshots in `barbican-wt\scratch-menuhover\` (context menu over Delete, move picker). Not checked: a real mouse, the field edit menus and the sign-in menus on screen (automation has no right click), the risky-attachment dialog on screen, Linux.
+
 ## U5 tray and notifications
 
 **Done.** Close to tray is ON by default (`desktop::CLOSE_TO_TRAY_DEFAULT`; the old app's was off) until U8 adds the toggle; a stored `desktop.closeToTray: false` is kept. The tray icon is always there while Barbican runs; Quit is in its menu. Automation and demo stay inert. U8: add the toggle and decide the default.
