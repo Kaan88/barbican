@@ -7,8 +7,9 @@
 //! marked `WS_EX_NOACTIVATE` (shown and clicked, it is not activated) and put at the bottom of
 //! the z-order. winit rewrites the extended style whenever it changes its own window flags (the
 //! show among them), so `keep` is called again after every event and puts the mark back.
-//! The shell itself also leaves out what would activate it (maximize, minimize and restore:
-//! `ShowWindow` again); nothing in Barbican calls `SetForegroundWindow`.
+//! The shell itself also leaves out what would activate it (maximize, minimize, restore, hide
+//! and show: close to tray is only recorded, `window::system`); a background window is never
+//! asked to take the focus.
 //! Screenshots come from the frame the window drew, not from the screen, so a window behind
 //! others still yields its own picture.
 

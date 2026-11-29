@@ -45,6 +45,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # mdshared-app at the same commit for the backdrop type the host takes.
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "30f3dcda7805893ac6ad4d4857cf314128c2c4fd", features = ["host"] }
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "30f3dcda7805893ac6ad4d4857cf314128c2c4fd" }
+# the picture type the toolkit's tray takes (mdshared-ui does not re-export it); same commit
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "30f3dcda7805893ac6ad4d4857cf314128c2c4fd" }
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
@@ -54,12 +56,19 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 # the XDG portal colour scheme, hunspell and freedesktop notifications.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_NetworkManagement_Dns", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security", "Win32_System_Console",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Foundation", "Data_Xml_Dom", "UI_Notifications"] }
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com_StructuredStorage", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Foundation", "Data_Xml_Dom", "UI_Notifications"] }
 keyring = { version = "3", features = ["windows-native"] }
 # the same crate and features the keyring crate already builds: secrets.rs writes its own
 # credentials with CRED_PERSIST_LOCAL_MACHINE (keyring can only write ENTERPRISE)
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+# The reader's HTML view (U5, src/ui/webview.rs): a WebView2 child in the reader pane's slot, the
+# version and features the toolkit's webview_child example runs (its default features are
+# Linux's WebKitGTK). webview2-com at the version wry brings in, for the controller's
+# AcceleratorKeyPressed (shortcuts while the page has the keyboard) and CapturePreview (the
+# page's picture under a popup or in a screenshot of a covered window).
+wry = { version = "=0.57.2", default-features = false }
+webview2-com = "=0.39.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }

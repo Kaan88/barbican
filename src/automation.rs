@@ -13,6 +13,9 @@
 //!   cache-clear | cache  (the body cache)
 //!   update-check         (run the updater's check now)
 //!   tray quit            (end the process)
+//!   desk | tray click|open|new|check | window close | close-to-tray on|off | new-mail [N] [dnd]
+//!   | reminder           (the window's, `window::system`: tray, badge and notifications are
+//!                        inert here and only logged; new-mail and reminder are the demo's)
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 

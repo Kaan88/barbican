@@ -38,13 +38,18 @@ pub enum Timer {
     Open,
     /// A screenshot the automation channel asked for that no whole frame has answered yet.
     Shot,
+    /// The question about a risky attachment goes away (`actions::RISKY_TTL`).
+    Risky,
+    /// The tray and taskbar badge drawn again after the window came back (its taskbar button
+    /// is new then).
+    Badge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 10] = [Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot];
+    pub const ALL: [Timer; 12] = [Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -60,6 +65,8 @@ impl Timer {
             Timer::MarkRead => "barbican.mark-read",
             Timer::Open => "barbican.open",
             Timer::Shot => "barbican.shot",
+            Timer::Risky => "barbican.risky",
+            Timer::Badge => "barbican.badge",
         }
     }
 
@@ -78,6 +85,8 @@ impl Timer {
             Timer::MarkRead => Duration::from_secs(3),
             Timer::Open => Duration::from_millis(120),
             Timer::Shot => Duration::from_secs(5),
+            Timer::Risky => crate::ui::actions::RISKY_TTL,
+            Timer::Badge => Duration::from_millis(1500),
         }
     }
 
@@ -86,7 +95,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::Shot => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge => Policy::Once,
         }
     }
 }

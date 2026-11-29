@@ -339,6 +339,8 @@ struct State {
     trunc_step: Step,
     /// The message carries `$phishing`: banner, links off (phish.rs).
     phish: bool,
+    /// Loaded with no server (the demo data source): a phishing report still asks and applies here.
+    offline: bool,
     /// "Report phishing…" asked for, confirmed, running.
     phish_step: Step,
     invite: Option<Invite>,
@@ -419,6 +421,24 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     f.files = m["attachments"].as_array().is_some_and(|a| !a.is_empty()) && c.has(FILES_CAP)
         && ST.with(|s| { let mut s = s.borrow_mut(); let want = !s.files_loading && s.files.is_none(); if want { s.files_loading = true; } want });
     f
+}
+
+/// The open message is shown with no server behind it (the demo data source, src/ui/demo.rs):
+/// its banners from the message alone (list, read receipt, phishing), and an invitation given
+/// already read (`invite`: the event, answerable). Nothing loads in the background; actions that
+/// need a server are refused by the caller.
+pub fn loaded_offline(m: &Value, id: &str, invite: Option<Value>) {
+    let headers = m["headers"].as_array().cloned().unwrap_or_default();
+    let unsub = header(&headers, "List-Unsubscribe").and_then(|h| parse_unsubscribe(&h, header(&headers, "List-Unsubscribe-Post").as_deref()));
+    let mdn = crate::mdn::should_offer(m, &[], "ask");
+    let from = m["from"][0]["email"].as_str().map(String::from);
+    ST.with(|s| {
+        *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), offline: true, ..Default::default() };
+        if let Some(ev) = invite {
+            s.borrow_mut().invite = Some(Invite { loading: false, error: None, ev, method: Method::Request, step: Step::Idle, status: "needs-action".into(), organizer_me: false,
+                mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None });
+        }
+    });
 }
 
 /// A calendar invitation to read for the open message.
@@ -686,7 +706,7 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
             Banner::Unsubscribe if s.unsub.is_some() => &mut s.unsub_step,
             Banner::Receipt if s.mdn => &mut s.mdn_step,
             Banner::FullBody if s.trunc => &mut s.trunc_step,
-            Banner::Phishing if s.client.is_some() => &mut s.phish_step,
+            Banner::Phishing if s.client.is_some() || s.offline => &mut s.phish_step,
             Banner::Invite => match s.invite.as_mut() { Some(i) => &mut i.step, None => return false },
             _ => return false,
         };
@@ -694,6 +714,21 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
         true
     })
 }
+
+/// The open message's invitation as the answer needs it: the event and the addresses it is
+/// answered as (None: no invitation read).
+pub fn invite_answer_input() -> Option<(Value, Vec<String>)> {
+    ST.with(|s| s.borrow().invite.as_ref().filter(|i| !i.loading && i.error.is_none()).map(|i| (i.ev.clone(), i.mine.clone())))
+}
+
+/// The open message as the reader state holds it.
+pub fn open_message() -> Value { ST.with(|s| s.borrow().msg.clone()) }
+
+/// "Dismiss" on the list banner: it goes for this message.
+pub fn hide_unsubscribe() { set_step(|s| s.unsub_hidden = true); }
+
+/// "Ignore" on the read-receipt banner: it goes for this message.
+pub fn ignore_receipt() { set_step(|s| s.mdn = false); }
 
 /// The open message's id and client.
 pub fn open_client() -> (String, Option<Arc<Client>>) {
@@ -706,7 +741,7 @@ pub fn ask_phishing() -> Result<(), String> {
     if ST.with(|s| mail::shared_account(&s.borrow().id).is_some() || s.borrow().msg["__jmap"].is_string()) {
         return Err(crate::phishflow::nothing_text(&crate::phishflow::Plan { ok: vec![], shared: 1, skipped: 0 }));
     }
-    set_step(|s| if s.client.is_some() && !s.phish { s.phish_step = Step::Confirm; });
+    set_step(|s| if (s.client.is_some() || s.offline) && !s.phish { s.phish_step = Step::Confirm; });
     Ok(())
 }
 
@@ -920,7 +955,7 @@ pub fn download_all_to(c: &Client, atts: &[Value], path: &std::path::Path) -> St
     }
     let omitted = atts.len() - entries.len();
     let res = if entries.is_empty() { Err("Nothing could be downloaded.".to_string()) } else {
-        crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|z| std::fs::write(path, z).map_err(|e| e.to_string()))
+        crate::zip::build(&entries, chrono::Local::now().naive_local()).and_then(|z| crate::platform::save_from_internet(path, &z).map_err(|e| e.to_string()))
     };
     let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
     match res {

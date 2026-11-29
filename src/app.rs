@@ -399,7 +399,41 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
     });
 }
 
-static NOTIFIED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// The unread mail already seen, per account (`state_key`): only what is new after the first
+/// look at an account is told about.
+static NOTIFIED: Mutex<Option<std::collections::HashMap<String, std::collections::HashSet<String>>>> = Mutex::new(None);
+
+/// The settings a new-mail notification goes by.
+pub struct NewMailPrefs {
+    /// emailNotificationsEnabled (default on).
+    pub enabled: bool,
+    /// Bulwark: Do not disturb keeps every notification quiet.
+    pub dnd: bool,
+    /// emailNotificationSound (default on).
+    pub sound: bool,
+    /// notificationSoundChoice (lib/notification-sound.ts).
+    pub tone: notify::Tone,
+}
+
+impl NewMailPrefs {
+    pub fn of(p: &settings::Settings) -> NewMailPrefs {
+        NewMailPrefs {
+            enabled: p.bool("emailNotificationsEnabled", true),
+            dnd: p.bool("doNotDisturb", false),
+            sound: p.bool("emailNotificationSound", true),
+            tone: notify::chosen_tone(p),
+        }
+    }
+}
+
+/// The notification for mail that arrived together; None when notifications are off, under Do
+/// not disturb, or with nothing new. `archive`: the account has an Archive folder.
+pub fn new_mail_note(p: &NewMailPrefs, batch: &[notify::NewMail], login: &str, archive: bool) -> Option<notify::Note> {
+    if !p.enabled || p.dnd { return None; }
+    let mut n = notify::mail_note(batch, login, p.sound, archive)?;
+    n.tone = p.tone;
+    Some(n)
+}
 
 /// Desktop notification for newly arrived unread inbox mail (Bulwark: emailNotificationsEnabled,
 /// lib/desktop/mail-notifications.ts): mail that arrives together is told about once, one
@@ -407,14 +441,10 @@ static NOTIFIED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(N
 /// The first call of a run only records what is there. Runs on its own thread.
 pub fn check_new_mail(c: Arc<jmap::Client>) {
     let prefs = settings::Settings::load();
-    if !prefs.bool("emailNotificationsEnabled", true) { return; }
-    // Bulwark: Do not disturb keeps every notification quiet
-    let dnd = prefs.bool("doNotDisturb", false);
-    // Bulwark emailNotificationSound (default on) and pushNotifyInboxOnly (default off: every
-    // folder except Junk, Trash, Sent and Drafts)
-    let sound = prefs.bool("emailNotificationSound", true);
-    // Bulwark notificationSoundChoice: which tone the toast plays (lib/notification-sound.ts)
-    let tone = notify::chosen_tone(&prefs);
+    let how = NewMailPrefs::of(&prefs);
+    if !how.enabled { return; }
+    let gen = session_gen();
+    // Bulwark pushNotifyInboxOnly (default off: every folder except Junk, Trash, Sent and Drafts)
     let inbox_only = prefs.bool("pushNotifyInboxOnly", false);
     let prefs_mutes = prefs.prefs.get(folders::KEY_MUTES).cloned();
     std::thread::spawn(move || {
@@ -424,8 +454,9 @@ pub fn check_new_mail(c: Arc<jmap::Client>) {
         let place = if inbox_only { json!({"inMailbox": inbox}) } else { json!({"inMailboxOtherThan": skip}) };
         let Ok((list, _, _)) = c.list(json!({"operator": "AND", "conditions": [place, {"notKeyword": "$seen"}]}), 0, 10) else { return };
         let mut guard = NOTIFIED.lock().unwrap();
-        let first_run = guard.is_none();
-        let seen = guard.get_or_insert_with(Default::default);
+        let known = guard.get_or_insert_with(Default::default);
+        let first_run = !known.contains_key(&c.state_key());
+        let seen = known.entry(c.state_key()).or_default();
         let mut batch = vec![];
         // per-folder notification mutes (Bulwark notificationMutes, lib/desktop/new-mail.ts:42-47)
         let mutes = folders::Mutes::decode(prefs_mutes.as_ref());
@@ -445,9 +476,9 @@ pub fn check_new_mail(c: Arc<jmap::Client>) {
         }
         drop(guard);
         batch.reverse();
-        if !dnd {
-            if let Some(mut n) = notify::mail_note(&batch, &unified::login_of(&c), sound, roles.contains_key("archive")) { n.tone = tone; notify::show(n); }
-        }
+        // signed out or switched meanwhile: nothing to tell
+        if !is_current(gen) { return; }
+        if let Some(n) = new_mail_note(&how, &batch, &unified::login_of(&c), roles.contains_key("archive")) { notify::show(n); }
     });
 }
 
@@ -626,6 +657,19 @@ pub fn load_settings_page(st: &Shared, srv: &server_settings::Shared, tab: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn do_not_disturb_and_the_setting_keep_new_mail_quiet() {
+        let batch = [notify::NewMail { id: "e1".into(), mailbox: "mb".into(), sender: "Ada".into(), subject: "Plans".into(), preview: String::new() }];
+        let of = |pairs: &[(&str, bool)]| NewMailPrefs::of(&settings::Settings::with_prefs(pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect()));
+        let n = new_mail_note(&of(&[]), &batch, "me@example.org", true).unwrap();
+        assert_eq!(n.context, "mail:e1@mb@me@example.org");
+        assert!(n.sound);
+        assert!(new_mail_note(&of(&[("doNotDisturb", true)]), &batch, "me", true).is_none());
+        assert!(new_mail_note(&of(&[("emailNotificationsEnabled", false)]), &batch, "me", true).is_none());
+        assert!(!new_mail_note(&of(&[("emailNotificationSound", false)]), &batch, "me", true).unwrap().sound);
+        assert!(new_mail_note(&of(&[]), &[], "me", true).is_none());
+    }
 
     #[test]
     fn chat_file_names_are_safe() {

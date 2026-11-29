@@ -217,7 +217,7 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     let attach = r % 5 == 0;
     let files: Vec<Value> = if attach { attachments_of(r) } else { Vec::new() };
     let subject = pick(&SUBJECTS, r / 13);
-    json!({
+    let mut v = json!({
         "id": id,
         // two or three messages to a conversation now and then
         "threadId": format!("{mailbox}-t{}", if r % 3 == 0 { k / 2 } else { k + 100_000 }),
@@ -232,7 +232,9 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
         "size": 2_000 + r % 180_000,
         "hasAttachment": attach,
         "attachments": files,
-    })
+    });
+    if role == "inbox" && k < SPECIALS { special(&mut v, k, me); }
+    v
 }
 
 /// The files a message with attachments carries: one to three of a few kinds.
@@ -276,7 +278,11 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)].0.split(' ').next().unwrap_or("").to_string();
     let paras: Vec<&str> = (0..2 + (r % 3) as usize).map(|i| PARAGRAPHS[((r / 3) as usize + i) % PARAGRAPHS.len()]).collect();
     let preview = m["preview"].as_str().unwrap_or("").to_string();
-    if r % 6 == 0 {
+    if let Some(html) = special_html(&m, k, &me) {
+        m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
+        m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
+        m["bodyValues"] = json!({"1": {"value": html}});
+    } else if r % 6 == 0 {
         let mut html = format!("<html><head><style>p{{margin:0 0 12px}}</style></head><body><p>Hi {me},</p><p>{preview}</p>");
         for p in &paras { html.push_str(&format!("<p>{p}</p>")); }
         html.push_str(&format!("<p>Thanks,<br>{from}</p></body></html>"));
@@ -297,6 +303,127 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
         m["cc"] = json!([{"name": name, "email": format!("{}@example.org", name.split(' ').next().unwrap_or("x").to_lowercase())}]);
     }
     Some(m)
+}
+
+// ---------------- the reader's demo messages (U5) ----------------
+
+/// The newest messages of every Inbox are made for the reader's checks: a newsletter with remote
+/// pictures and a list header, a phishing-like message (reported: links off) with a spam verdict
+/// and a risky attachment,
+/// a calendar invitation, and a conversation of three whose newest has a picture, a PDF and a
+/// read-receipt request.
+pub const SPECIALS: usize = 6;
+
+/// The conversation's picture (a made-up blob the demo draws itself).
+pub const DEMO_IMAGE_BLOB: &str = "demo-img-1";
+
+fn special(v: &mut Value, k: usize, me: (&str, &str)) {
+    let thread = format!("{}-tspecial", v["mailboxIds"].as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default());
+    match k {
+        0 => {
+            v["from"] = json!([{"name": "The Example Digest", "email": "digest@news.example.net"}]);
+            v["subject"] = json!("This week: twelve small tools worth a look");
+            v["preview"] = json!("A calendar that fits in a terminal, a font viewer and a tiny image tool.");
+            v["headers"] = json!([{"name": "List-Unsubscribe", "value": "<https://news.example.net/unsub?u=42>"}, {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"}]);
+            v["hasAttachment"] = json!(false);
+            v["attachments"] = json!([]);
+        }
+        1 => {
+            v["from"] = json!([{"name": "Example Bank Security", "email": "security@examp1e-bank.example.net"}]);
+            v["subject"] = json!("Action required: confirm your account today");
+            v["preview"] = json!("We noticed unusual sign-in activity. Confirm your details within 24 hours or your account will be suspended.");
+            v["keywords"][crate::phish::KEYWORD] = json!(true);
+            v["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.4 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"}]);
+            // a name that runs a program behind a harmless-looking one (the "Open anyway?" check)
+            v["hasAttachment"] = json!(true);
+            v["attachments"] = json!([{"name": "invoice.pdf.hta", "type": "application/octet-stream", "size": 4_100, "disposition": "attachment", "blobId": "demo-hta-1"}]);
+        }
+        2 => {
+            v["from"] = json!([{"name": "Delia Marsh", "email": "delia@example.org"}]);
+            v["subject"] = json!("Invitation: Design review, Thursday 10:00");
+            v["preview"] = json!("Let's go through the new reader together. Bring your notes.");
+            v["hasAttachment"] = json!(true);
+            v["attachments"] = json!([{"name": "invite.ics", "type": "text/calendar", "size": 1_200, "disposition": "attachment", "blobId": "demo-ics-1"}]);
+        }
+        _ => {
+            v["threadId"] = json!(thread);
+            v["subject"] = json!(if k == 5 { "Photos from the offsite" } else { "Re: Photos from the offsite" });
+            v["from"] = json!([if k == 4 { json!({"name": me.0, "email": me.1}) } else { json!({"name": "Hana Ito", "email": "hana@example.com"}) }]);
+            v["to"] = json!([{"name": me.0, "email": me.1}, {"name": "Elio Brandt", "email": "elio@example.net"}]);
+            v["cc"] = json!([{"name": "Delia Marsh", "email": "delia@example.org"}]);
+            v["preview"] = json!(match k {
+                3 => "Here are the two I promised, and the agenda for next time.",
+                4 => "Lovely, thank you! Can you send the one by the lake?",
+                _ => "We had a great time. I'll send the photos once I've sorted them.",
+            });
+            if k == 3 {
+                v["headers"] = json!([{"name": "Disposition-Notification-To", "value": "hana@example.com"}, {"name": "Return-Path", "value": "<hana@example.com>"}]);
+                v["hasAttachment"] = json!(true);
+                v["attachments"] = json!([
+                    {"name": "lake-house.jpg", "type": "image/jpeg", "size": 48_200, "disposition": "attachment", "blobId": DEMO_IMAGE_BLOB},
+                    {"name": "Q3-agenda-draft.pdf", "type": "application/pdf", "size": 182_000, "disposition": "attachment", "blobId": "demo-pdf-1"},
+                ]);
+            } else {
+                v["hasAttachment"] = json!(false);
+                v["attachments"] = json!([]);
+            }
+        }
+    }
+}
+
+/// The HTML body of a special message (None: the ordinary body). Its "remote" pictures are on
+/// the loopback discard port: blocked or shown, nothing leaves the machine.
+fn special_html(m: &Value, k: usize, me: &str) -> Option<String> {
+    let inbox = m["mailboxIds"].as_object().is_some_and(|o| o.keys().any(|b| b.ends_with("-inbox")));
+    if !inbox || k >= SPECIALS { return None; }
+    let font = "font-family:Segoe UI,sans-serif;color:#222";
+    Some(match k {
+        0 => format!(concat!(
+            "<html><body style=\"{f};background:#fff\"><div style=\"max-width:560px;margin:0 auto\">",
+            "<img src=\"http://127.0.0.1:9/news/hero.png\" width=\"560\" height=\"180\" alt=\"[The Example Digest banner]\" style=\"display:block;background:#e8eef7\">",
+            "<h2 style=\"color:#0f6cbd\">Twelve small tools worth a look</h2><p>Hi {me}, this week: a calendar that fits in a terminal, a font viewer and a tiny image tool.</p>",
+            "<p><img src=\"http://127.0.0.1:9/news/tool1.png\" width=\"120\" height=\"80\" alt=\"[tool picture]\" style=\"background:#eee\"> ",
+            "<img src=\"http://127.0.0.1:9/news/tool2.png\" width=\"120\" height=\"80\" alt=\"[tool picture]\" style=\"background:#eee\"></p>",
+            "<p><a href=\"https://news.example.net/read?issue=48\">Read it online</a> &middot; <a href=\"mailto:editor@news.example.net?subject=Feedback\">Write to the editor</a></p>",
+            "</div></body></html>"), f = font, me = me),
+        1 => concat!(
+            "<html><body style=\"font-family:Arial,sans-serif;color:#222;background:#fff\"><p><b>Dear customer,</b></p><p>We noticed unusual sign-in activity on your account. ",
+            "Confirm your details within 24 hours or your account will be suspended.</p>",
+            "<p><a href=\"https://examp1e-bank.example.net/login\" style=\"background:#c00;color:#fff;padding:8px 14px;text-decoration:none\">Confirm now</a></p>",
+            "<p style=\"color:#888;font-size:11px\">Example Bank Security Team</p></body></html>").to_string(),
+        2 => format!("<html><body style=\"{font}\"><p>Hi {me},</p><p>Let us go through the new reader together on Thursday at 10:00 in the room on the third floor. Bring your notes.</p><p>Delia</p></body></html>"),
+        3 => format!("<html><body style=\"{font}\"><p>Hi {me},</p><p>Here are the two I promised: the picture of the lake house and the agenda for next time.</p><p>Hana</p></body></html>"),
+        4 => format!("<html><body style=\"{font}\"><p>Lovely, thank you! Can you send the one by the lake?</p></body></html>"),
+        _ => format!("<html><body style=\"{font}\"><p>We had a great time. I will send the photos once I have sorted them.</p><p>Hana</p></body></html>"),
+    })
+}
+
+/// The invitation of the demo's invite message (the event as the server would read it).
+pub fn invite_event(id: &str, now: i64) -> Option<Value> {
+    let (mailbox, k) = id.rsplit_once("-m")?;
+    if k != "2" || !mailbox.ends_with("-inbox") { return None; }
+    let at = chrono::DateTime::from_timestamp(now + 3 * 24 * 3600, 0)?.format("%Y-%m-%dT10:00:00").to_string();
+    Some(json!({"title": "Design review", "start": at, "duration": "PT1H", "timeZone": "Etc/UTC",
+        "locations": {"l1": {"name": "Room 3.14, third floor"}},
+        "participants": {
+            "o": {"name": "Delia Marsh", "email": "delia@example.org", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "me": {"name": "Robin Ashgrove", "email": "robin@example.com", "roles": {"attendee": true}, "participationStatus": "needs-action"}}}))
+}
+
+/// A made-up picture for a demo blob (no download): sky over water, as PNG bytes.
+pub fn image_bytes(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let t = y as f32 / h.max(1) as f32;
+        if y > h * 2 / 3 { image::Rgba([40 + (x % 40) as u8, 90, 140, 255]) } else { image::Rgba([(120.0 + 100.0 * t) as u8, (170.0 + 50.0 * t) as u8, 230 - (60.0 * t) as u8, 255]) }
+    });
+    let mut out = Vec::new();
+    let _ = img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png);
+    out
+}
+
+/// What a demo attachment's bytes are (no download): the picture, or a short text.
+pub fn blob_bytes(blob: &str, name: &str) -> Vec<u8> {
+    if blob == DEMO_IMAGE_BLOB { image_bytes(640, 420) } else { format!("Barbican demo file: {name}\r\n").into_bytes() }
 }
 
 /// The id of the made-up long message (`long_message`).

@@ -14,9 +14,15 @@
 //! * `timers`: the named debounces and ticks; `post`: the worker -> UI path;
 //! * `demo`: generated accounts, folders and mail (`BARBICAN_DEMO=1`, automation only);
 //! * `shot`: the screenshot writer; `icons`: the line icons;
-//! * `background`: automation windows never take focus or come to the front.
+//! * `background`: automation windows never take focus or come to the front;
+//! * `webview`: the reader's HTML view, a WebView2 child (U5); `actions`: what the reader's
+//!   buttons, menus and keys do to the list, the counts and the server (U5);
+//! * `desk`: the tray icon, taskbar badge and what a notification asks for (U5; run by
+//!   `window::system`).
+pub mod actions;
 pub mod background;
 pub mod demo;
+pub mod desk;
 pub mod folder_tree;
 pub mod icons;
 pub mod layout;
@@ -27,6 +33,7 @@ pub mod reader_pane;
 pub mod shot;
 pub mod signin;
 pub mod timers;
+pub mod webview;
 pub mod window;
 
 use std::collections::HashSet;
@@ -50,13 +57,18 @@ pub enum Msg {
 /// Opens the window and runs it until it closes. `demo`: the demo data source instead of the
 /// remembered session (see `demo::enabled`).
 pub fn run(demo: bool) -> std::io::Result<()> {
+    // toasts and the taskbar group under the installed app's id (a test run keeps out of it)
+    #[cfg(windows)]
+    if !crate::automation::enabled() { crate::platform::win::set_process_app_id(); }
     let shell = window::Shell::new(demo);
     let config = mdshared_ui::host::Config::new("Barbican")
         .size(SIZE.0, SIZE.1)
         .min_size(MIN_SIZE.0, MIN_SIZE.1)
         .app_id("barbican")
         .icon_png(include_bytes!("../../packaging/icons/barbican-64.png"))
-        .dark(shell.dark());
+        .dark(shell.dark())
+        // the reader's HTML view is a WebView2 child (U5, `webview`)
+        .native_children(true);
     let res = mdshared_ui::host::run(config, shell);
     post::close();
     res.map_err(std::io::Error::other)

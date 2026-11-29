@@ -574,3 +574,77 @@ sign-out worker against a real keychain, Try again offline (none of these may ru
 Checked: `cargo test` (1345 passed, 2 ignored + 1 passed); `cargo build --release`, no warnings; demo screenshot `u4b-shots\signin-probe2.png`. Not checked: the stuck-form sequence end to end (needs a real SSO), the caret blink on screen (screenshot only).
 
 Last fixes: `jmap::api_url_ok` now needs exactly the base's scheme, host and port (no suffix rule; co.uk, github.io safe) and `url_template` (upload, download, event source) applies it too, so item 7's "other session URLs not checked" no longer holds. `drop_orphan` stops the session services while still holding the Shared lock. Checked: cargo test 1345 passed; release build, no warnings.
+
+## U5
+
+**Done** (with "## U5 tray and notifications" below). Where the review notes further down say otherwise, that section is the current state: the risky-attachment question is a modal dialog now.
+
+Built (reader on mdshared-ui 30f3dcd, `native_children(true)`):
+* `src/ui/webview.rs`: the HTML view is a hidden, unfocused wry =0.57.2 child (`build_as_child`, `register_child_with_bounds`), fed by `msgload::fetch_for_open` + `prepared_body`. One shell page; each message is revealed by sequence number (`ready:N` / `revealed:N` over IPC). Link policy (`link_action`: browser / compose for mailto / refuse), navigation lock (`navigation` over `mailview::nav_decision`), links-off carried from the open page (`actions::links_off_at_open`). Shortcuts in the page come back through `AcceleratorKeyPressed` (`accel_key`; copy, select all, cut, paste, undo and redo stay with the page). Screenshots composite `CapturePreview`, so they hold the real page.
+* Menus, the move picker and the composer placeholder over the page: the child is parked and a still from `capture_child(Parent)` is drawn in its place (`reading::web_before_draw`).
+* Banners on the infobar: remote images blocked (Show images, Always from this sender), phishing, spam verdict, read receipt (Send receipt, Ignore), invitation (Accept, Maybe, Decline), list unsubscribe (Unsubscribe, Dismiss). Bars with more than 2 actions draw their own button row.
+* `src/ui/actions.rs` + `src/ui/window/reading.rs`: reply, reply all (split button with a menu), forward open a draft placeholder (`actions::draft_for` over `compose::start`); archive, delete, move (picker over the folder tree), tag, read/unread, star, spam, phishing report. Local first (`run_local`: confirm, toggle, `mail::count_deltas`/`adjust_counts`, `apply_local`), then `apply_remote` on a worker; a failure undoes the counts and reloads. Context menus on the reader and the list; More menu.
+* Attachments: cards with thumbnails behind `ThumbGuard` (signed in, one at a time, failures remembered), open (temp file), save (`automation::save_file`), Download all (zip).
+* Thread view: first message, "N more", last two; a row opens that message.
+* Keyboard: the mail shortcuts in list and reader, F6 into the page, Escape closes menus, picker and draft.
+* Demo: six special Inbox messages (newsletter with remote images on 127.0.0.1:9, phishing, invitation, a three-message thread with an image, a PDF and a receipt request). Automation: `reader`, `act`, `tool`, `reply-menu`, `ctx`, `menu-pick`, `picker`, `move`, `tag`, `tag-menu`, `compose`, `draft close`, `banner`, `att`, `thread`, `link`, `web-key`, `web-nav`.
+* Layout deviation from the mockups: the HTML view is a fixed slot with its own scroll bar under the header and banners, not one scroll for the whole reader.
+
+Checked: `cargo test`: "test result: ok. 1356 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"); `cargo build --release`, no warnings. Unit tests for link policy, navigation, links-off carry-over, banner steps, action to write mapping, reply recipients, count updates (`run_local` against an installed cache), the picker and the thumbnail guard. In the background demo app (never focused): screenshots in `scratch-u5\shots\` (u5-1 images blocked, u5-2 images shown, u5-3 phishing, u5-4 menu over the page, u5-5 thread + attachments, u5-6 invitation, u5-7 composer placeholder, u5-8 move picker), all real pixels (page through CapturePreview, the still through capture_child). Counts moved as expected (Inbox unread 23 to 22 on open; archive 1200 to 1201, Inbox 1800 to 1798).
+Network: before the demo used loopback, "Show images" made WebView2 try images.news.example.net (a reserved name) once. The demo now points at 127.0.0.1:9, so nothing leaves the machine.
+
+Not checked: the live paths (`fetch_for_open`, `apply_remote`, invite answer, receipt, phishing report, unsubscribe, load full message) against a real server; the source view and attached .eml in the UI; F6 into the page in a focused window (the test window never takes focus); a real mouse over the page; save to a user-chosen place.
+
+Toolkit asks:
+1. InfoBar with more than 2 actions (the invitation has 3; Barbican draws its own row).
+2. Thumbnails from bytes or a blob (the toolkit's thumbs take a path).
+3. Capture of a child that is covered or off screen (now the still must be taken before the cover).
+4. Menu submenus (Tag is a second menu).
+5. A way to draw a painter layer (toast, menu) above a native child without parking it.
+
+U5 review fixes (on e28be68):
+* Attachment open: `platform::risky_attachment` (denylist of the last extension, trailing dots and spaces dropped, plus Windows `AssocIsDangerous`); a risky type is only opened when the same press comes a second time (status-line question, the app's existing confirm pattern, not a modal dialog); every opened file goes in its own `open-*` folder (`platform::fresh_open_dir`: no overwrite, no "in use") and gets `Zone.Identifier` ZoneId=3 (`mark_from_internet`; a risky file that cannot be marked is not opened). The Files view (`files.rs:503`) has its own open path and was not touched.
+* Shadow roots: `sanitize_pass` drops `<template>` tags and every `shadowroot*` attribute; the WebView also cancels any frame navigation that is not `about:srcdoc` / `about:blank` (`add_FrameNavigationStarting`), cancels downloads (`add_DownloadStarting`) and has the default context menu off.
+* Phishing report success: `phishing_done` (reader banner, `links_off_now`, page shown again, move to Junk locally with count deltas, then reload folders and sync the list).
+* LINKS_OFF: `set_current` now sets the switch from the body state (None: off), so it follows the message even without an HTML page.
+* Load full message: only the body is replaced (thread and banner state stay); the automatic receipt is marked sent (`mdn::mark_sent`) before its worker starts and unmarked on failure.
+* `count_deltas`: a message already in the target (among several folders) gets nothing added to it.
+* Notes: opened attachments stay in `%TEMP%\Barbican*\open-*` until sign-out (nothing sweeps them on exit); after "Show images" WebView2's HTTP cache under the profile's webview folder keeps the remote images until sign-out removes that folder.
+* Not done: the Tag menu as a `submenu::Cascade` (available at 30f3dcd, but it needs the window's pointer, key, wake-up and draw routing changed, which cannot be checked without the focused window); a modal confirm dialog for risky files.
+* Checked: `cargo test` "test result: ok. 1362 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"); `cargo build --release`, no warnings. New tests: shadow roots and templates, frame navigation rule, links switch, risky names, fresh folders and the Zone.Identifier stream, receipt marking, count deltas. Not run: the GUI paths (frame cancel, download deny, phishing move) in the demo window.
+
+U6 (compose) needs: `actions::Draft` (kind, to, cc, bcc, subject, the message it answers) is what reply, reply all and forward hand over now; `compose::start` already resets the compose state; mailto links in the page arrive as `LinkAct::Compose`; the reply split menu and `Kind` are in place. The placeholder dialog (`reading::draw_draft`) is to be replaced by the composer.
+
+## U5 tray and notifications
+
+**Done.** Close to tray is ON by default (`desktop::CLOSE_TO_TRAY_DEFAULT`; the old app's was off) until U8 adds the toggle; a stored `desktop.closeToTray: false` is kept. The tray icon is always there while Barbican runs; Quit is in its menu. Automation and demo stay inert. U8: add the toggle and decide the default.
+
+Review fixes first (on 8f0bf34):
+* Risky attachment: a real modal question ("Open anyway", `actions::RiskyAsk`): the second click of a double click and anything under 600 ms are ignored, it expires after 10 s, `show_body` / `reader_closed` take it down; Cancel is the keyboard default. Replaces the "press twice" confirm described above.
+* Save and Download all mark the file (`platform::save_from_internet`, ZoneId=3; Barbican extracts no zips itself, Explorer carries a zip's mark to what it extracts). Denylist extended. The WebView is not created when it cannot be locked down. `links_off_now` also calls `set_links_off(true)`. A phishing report from Junk keeps the row (`actions::phishing_local`).
+* Demo: the phishing message has `invoice.pdf.hta`; the demo's report applies the local move (it is reached on a message not yet marked: `ctx`, `menu-pick report p`, `banner phish confirm`).
+* "Opening a0-inbox-m0 left Inbox unread at 23": it is already read in the demo data (`demo::seen`). Not a bug.
+
+Tray and notifications:
+* `ui/desk.rs` (decisions, tray and badge state, tests) and `ui/window/system.rs` (the window's side). Toolkit `tray` at 30f3dcd (`new_within`, menu Open / New message / Check mail / Quit, click shows the window); taskbar overlay through `platform::win::set_overlay`, redrawn 1.5 s after start and after a show.
+* Badge: active Inbox unread plus the other accounts with `unreadBadgeAllAccounts` (`unified::refresh_other_logins` is now wired).
+* Close to tray (`desktop.closeToTray`), start in the tray, the installer's quit signal (`start_quit_listener`) and the process app id are wired.
+* Mail toasts: gate in `app::new_mail_note` (setting, Do not disturb); `NOTIFIED` is per account. Buttons act only in the account that got the message, in the message's own folder, never the open one. A toast cannot ask, so with Confirm before deleting or `deleteAction=permanent` (Delete), or Confirm before archiving (Archive), the button only opens the message in the window (`desk::ask_first`). Click: account, folder, message. `notify`'s live toast list was thread-local on a worker that ends, so activations would have been lost: now process-wide.
+* Reminders: `reminders::Runner` driven by the window (`Timer::Reminders`), toasts with Open and snooze 5/10/15 (the context carries the login; another login's toast changes nothing); Do not disturb keeps the toast away, the status line still says it. `reminders::desktop_notify` (notify-rust) is gone. Server notices show on the status line (`Timer::Notices`), when it is empty or unchanged for 10 s.
+* Automation: nothing reaches the desktop (`Desk::inert`: no tray icon, overlay, toast, hide or focus). Probes: `desk`, `tray click|open|new|check`, `window close`, `close-to-tray on|off`, `new-mail [N] [dnd]`, `reminder`, `notes`, `note-activate`.
+* New direct dependency `mdshared-text` (same rev) for the tray's `Image`.
+
+Checked after the last round: `cargo test` "test result: ok. 1374 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"), `cargo build --release` with no warnings; the demo run below was made before them.
+
+Checked: `cargo test` "test result: ok. 1370 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"); `cargo build --release`, no warnings. Release exe, demo + automation, profile u5desk, never foreground (scripts in `barbican-wt\scratch-u5desk\`): risky question (too-soon press ignored, Escape, open writes the file, expiry); report from Inbox and from Junk; badge 52 to 51 to 50 through toast Mark read / Archive / Delete; close to tray then toast click shows the message; DND quiet; Inbox toast; reminder toast and its buttons; tray commands; close with close-to-tray off exits.
+
+Not checked: a real tray icon, overlay, toast, hide/show or focus (would show on the owner's screen); anything against a server (live toast actions, reminders, notices, other-account counts, new-mail check); start in the tray; the installer's quit signal; a WebView lock-down failure.
+
+Left:
+* For U8 settings: a choice to keep the message preview (and subject) out of toasts, which Windows can show on the lock screen.
+* No settings view yet, so close to tray cannot be turned off in the UI (U8).
+* A second launch while hidden in the tray only prints "already running": no raise (`instance::listen`, mailto hand-off, is not wired either).
+* A toast clicked for another account works in the demo only; live account switching is not built. Reminder "Open" only says the calendar is not built. Share notices have no calendar or address book names.
+* A toast clicked after Barbican quit does nothing (no COM activator, as before). The overlay is not redrawn after an Explorer restart until the count changes.
+
+Toolkit asks: `mdshared-ui` re-export of `mdshared_text::image::Image` (or a tray icon from raw RGBA); the taskbar overlay badge in the toolkit; a host option to show/focus without activation for test runs. The toolkit says its tray's clicks and menu were never used by a person.

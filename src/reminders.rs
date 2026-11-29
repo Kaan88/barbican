@@ -563,7 +563,7 @@ pub struct FetchJob { pub from: i64, pub now: i64, pub far_due: bool, gen: u64 }
 pub struct Tick {
     /// Missed while the app was closed: the dialog lists these (once per run).
     pub missed: Vec<Due>,
-    /// Show now (on screen and with [`desktop_notify`]); snoozed ones come back here too.
+    /// Show now (on screen and as a notification, `ui::desk`); snoozed ones come back here too.
     pub show: Vec<Due>,
     /// When to tick again (ms from now): at the next reminder, at most a minute away.
     pub wake_ms: i64,
@@ -662,19 +662,6 @@ impl Runner {
     pub fn calendar_of(&self, d: &Due) -> Option<String> {
         self.events.iter().find(|e| e["id"] == calendar::base_id(&d.event)).map(calendar::first_calendar)
     }
-}
-
-/// Post a reminder as a desktop notification (not while a test drives the app).
-pub fn desktop_notify(d: &Due, sound: bool, tone: crate::notify::Tone, now: i64) {
-    if crate::automation::enabled() { return; }
-    let title = if d.title.is_empty() { "(no title)".to_string() } else { d.title.clone() };
-    let when = when_label(d, now);
-    let body = if d.calendar.is_empty() { when } else { format!("{when} · {}", d.calendar) };
-    std::thread::spawn(move || {
-        let mut n = notify_rust::Notification::new();
-        if sound { n.sound_name(crate::notify::desktop_sound_name(tone)); }
-        let _ = n.appname("Barbican").summary(&title).body(&body).show();
-    });
 }
 
 #[cfg(test)]

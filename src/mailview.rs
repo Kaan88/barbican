@@ -123,6 +123,10 @@ fn sandbox(script: bool) -> &'static str {
 /// The open message was reported as phishing: no link in it leads anywhere (set when it renders).
 static LINKS_OFF: AtomicBool = AtomicBool::new(false);
 
+/// Tests that read the switch take this (it is process-wide).
+#[cfg(test)]
+pub static LINKS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A message reported as phishing is about to render (or not): its links are off from now on.
 pub fn set_links_off(on: bool) { LINKS_OFF.store(on, Ordering::Relaxed); }
 
@@ -146,6 +150,9 @@ pub(crate) fn nav_decision(url: &str, locked: bool) -> Nav {
 }
 
 fn file_sandbox() -> &'static str { sandbox(false) }
+
+/// A message frame's sandbox (the reader's WebView, src/ui/webview.rs).
+pub(crate) fn mail_sandbox(script: bool) -> &'static str { sandbox(script) }
 
 /// A key the email view caught and posts (`flags|key`), to replay in the native window so the
 /// app's shortcuts work with the view focused: the modifiers (c, s, a) and the key. Anything
@@ -292,7 +299,11 @@ fn sanitize_pass(s: &str, links_off: bool) -> Result<Option<String>, ()> {
         // reach the network even where the CSP blocks the fetch, so it goes. A stylesheet stays
         // (the CSP decides whether a remote one loads).
         let link_kept = || attrs.iter().find(|a| a.0 == "rel").is_some_and(|a| link_rel_is_stylesheet(&s[a.1..a.2]));
-        if name == "base" || name == "form" || (name == "meta" && has("http-equiv")) || (name == "link" && !link_kept()) {
+        // declarative shadow DOM (`<template shadowrootmode>`) would give a message a shadow tree whose
+        // links the reader's own script never retargets: the template tag goes (its content becomes
+        // ordinary content) and so does any shadowroot attribute
+        for (n, a, e) in &attrs { if n.starts_with("shadowroot") { dels.push((*a, *e)); } }
+        if name == "template" || name == "base" || name == "form" || (name == "meta" && has("http-equiv")) || (name == "link" && !link_kept()) {
             dels.push((i, end));
         } else if links_off && (name == "a" || name == "area") {
             let dead = |n: &str| matches!(n, "href" | "xlink:href" | "target" | "rel" | "ping" | "download" | "tabindex");
@@ -406,6 +417,15 @@ mod tests {
             assert!(!o.to_ascii_lowercase().contains("<base"), "{o}");
             assert!(o.starts_with('a') && o.contains("<img src=\"x.png\">"), "{o}");
         }
+    }
+
+    #[test]
+    fn shadow_roots_and_templates_are_removed() {
+        for h in ["<template shadowrootmode=\"open\"><a href=\"http://e.x/\">x</a></template>", "<TEMPLATE ShadowRoot=open><a href=x>x</a></TEMPLATE>", "<div shadowrootmode=open>"] {
+            let o = san(&format!("a{h}b")).to_ascii_lowercase();
+            assert!(!o.contains("<template") && !o.contains("shadowroot"), "{o}");
+        }
+        assert!(san("<template shadowrootmode=open><a href=x>t</a></template>").contains("<a href=x>t</a>"), "the content stays as plain content");
     }
 
     #[test]
@@ -592,6 +612,7 @@ mod tests {
 
     #[test]
     fn the_flag_follows_the_message_on_screen() {
+        let _g = super::LINKS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::set_links_off(true);
         assert!(super::links_off());
         super::set_links_off(false);
