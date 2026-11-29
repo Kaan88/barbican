@@ -577,6 +577,8 @@ Last fixes: `jmap::api_url_ok` now needs exactly the base's scheme, host and por
 
 ## U5
 
+**Done** (with "## U5 tray and notifications" below). Where the review notes further down say otherwise, that section is the current state: the risky-attachment question is a modal dialog now.
+
 Built (reader on mdshared-ui 30f3dcd, `native_children(true)`):
 * `src/ui/webview.rs`: the HTML view is a hidden, unfocused wry =0.57.2 child (`build_as_child`, `register_child_with_bounds`), fed by `msgload::fetch_for_open` + `prepared_body`. One shell page; each message is revealed by sequence number (`ready:N` / `revealed:N` over IPC). Link policy (`link_action`: browser / compose for mailto / refuse), navigation lock (`navigation` over `mailview::nav_decision`), links-off carried from the open page (`actions::links_off_at_open`). Shortcuts in the page come back through `AcceleratorKeyPressed` (`accel_key`; copy, select all, cut, paste, undo and redo stay with the page). Screenshots composite `CapturePreview`, so they hold the real page.
 * Menus, the move picker and the composer placeholder over the page: the child is parked and a still from `capture_child(Parent)` is drawn in its place (`reading::web_before_draw`).
@@ -615,6 +617,8 @@ U6 (compose) needs: `actions::Draft` (kind, to, cc, bcc, subject, the message it
 
 ## U5 tray and notifications
 
+**Done.** Close to tray is ON by default (`desktop::CLOSE_TO_TRAY_DEFAULT`; the old app's was off) until U8 adds the toggle; a stored `desktop.closeToTray: false` is kept. The tray icon is always there while Barbican runs; Quit is in its menu. Automation and demo stay inert. U8: add the toggle and decide the default.
+
 Review fixes first (on 8f0bf34):
 * Risky attachment: a real modal question ("Open anyway", `actions::RiskyAsk`): the second click of a double click and anything under 600 ms are ignored, it expires after 10 s, `show_body` / `reader_closed` take it down; Cancel is the keyboard default. Replaces the "press twice" confirm described above.
 * Save and Download all mark the file (`platform::save_from_internet`, ZoneId=3; Barbican extracts no zips itself, Explorer carries a zip's mark to what it extracts). Denylist extended. The WebView is not created when it cannot be locked down. `links_off_now` also calls `set_links_off(true)`. A phishing report from Junk keeps the row (`actions::phishing_local`).
@@ -625,17 +629,20 @@ Tray and notifications:
 * `ui/desk.rs` (decisions, tray and badge state, tests) and `ui/window/system.rs` (the window's side). Toolkit `tray` at 30f3dcd (`new_within`, menu Open / New message / Check mail / Quit, click shows the window); taskbar overlay through `platform::win::set_overlay`, redrawn 1.5 s after start and after a show.
 * Badge: active Inbox unread plus the other accounts with `unreadBadgeAllAccounts` (`unified::refresh_other_logins` is now wired).
 * Close to tray (`desktop.closeToTray`), start in the tray, the installer's quit signal (`start_quit_listener`) and the process app id are wired.
-* Mail toasts: gate in `app::new_mail_note` (setting, Do not disturb); `NOTIFIED` is per account. Buttons act only in the account that got the message, in the message's own folder, never the open one; no confirm (nowhere to give it). Click: account, folder, message. `notify`'s live toast list was thread-local on a worker that ends, so activations would have been lost: now process-wide.
-* Reminders: `reminders::Runner` driven by the window (`Timer::Reminders`), toasts with Open and snooze 5/10/15; Do not disturb keeps the toast away, the status line still says it. `reminders::desktop_notify` (notify-rust) is gone. Server notices show on the status line (`Timer::Notices`), when it is empty or unchanged for 10 s.
+* Mail toasts: gate in `app::new_mail_note` (setting, Do not disturb); `NOTIFIED` is per account. Buttons act only in the account that got the message, in the message's own folder, never the open one. A toast cannot ask, so with Confirm before deleting or `deleteAction=permanent` (Delete), or Confirm before archiving (Archive), the button only opens the message in the window (`desk::ask_first`). Click: account, folder, message. `notify`'s live toast list was thread-local on a worker that ends, so activations would have been lost: now process-wide.
+* Reminders: `reminders::Runner` driven by the window (`Timer::Reminders`), toasts with Open and snooze 5/10/15 (the context carries the login; another login's toast changes nothing); Do not disturb keeps the toast away, the status line still says it. `reminders::desktop_notify` (notify-rust) is gone. Server notices show on the status line (`Timer::Notices`), when it is empty or unchanged for 10 s.
 * Automation: nothing reaches the desktop (`Desk::inert`: no tray icon, overlay, toast, hide or focus). Probes: `desk`, `tray click|open|new|check`, `window close`, `close-to-tray on|off`, `new-mail [N] [dnd]`, `reminder`, `notes`, `note-activate`.
 * New direct dependency `mdshared-text` (same rev) for the tray's `Image`.
+
+Checked after the last round: `cargo test` "test result: ok. 1374 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"), `cargo build --release` with no warnings; the demo run below was made before them.
 
 Checked: `cargo test` "test result: ok. 1370 passed; 0 failed; 2 ignored" (+ versioninfo "1 passed"); `cargo build --release`, no warnings. Release exe, demo + automation, profile u5desk, never foreground (scripts in `barbican-wt\scratch-u5desk\`): risky question (too-soon press ignored, Escape, open writes the file, expiry); report from Inbox and from Junk; badge 52 to 51 to 50 through toast Mark read / Archive / Delete; close to tray then toast click shows the message; DND quiet; Inbox toast; reminder toast and its buttons; tray commands; close with close-to-tray off exits.
 
 Not checked: a real tray icon, overlay, toast, hide/show or focus (would show on the owner's screen); anything against a server (live toast actions, reminders, notices, other-account counts, new-mail check); start in the tray; the installer's quit signal; a WebView lock-down failure.
 
 Left:
-* No settings view yet, so close to tray cannot be turned on in the UI (U7/U8).
+* For U8 settings: a choice to keep the message preview (and subject) out of toasts, which Windows can show on the lock screen.
+* No settings view yet, so close to tray cannot be turned off in the UI (U8).
 * A second launch while hidden in the tray only prints "already running": no raise (`instance::listen`, mailto hand-off, is not wired either).
 * A toast clicked for another account works in the demo only; live account switching is not built. Reminder "Open" only says the calendar is not built. Share notices have no calendar or address book names.
 * A toast clicked after Barbican quit does nothing (no COM activator, as before). The overlay is not redrawn after an Explorer restart until the count changes.

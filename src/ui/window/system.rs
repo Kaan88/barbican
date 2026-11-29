@@ -139,13 +139,30 @@ impl Shell {
 
     pub(super) fn toast_activated(&mut self, cx: &mut Cx<'_, Msg>, a: notify::Activation) {
         self.desk.note(format!("activated {} {}", a.action, a.context));
-        match desk::toast_do(&a) {
-            ToastDo::Reminder { key, snooze } => self.reminder_answer(cx, &key, snooze),
+        let a11y = crate::a11y::A11y::load();
+        match desk::ask_first(desk::toast_do(&a), a11y.confirm_delete, a11y.confirm_archive, &settings::str_pref("deleteAction", "trash")) {
+            ToastDo::Reminder { key, owner, snooze } => self.reminder_answer(cx, &key, &owner, snooze),
+            ToastDo::Ask { r, action } => self.ask_in_window(cx, r, action),
             ToastDo::Open(r) => self.open_from_toast(cx, r),
             ToastDo::Mail { r, action } => self.toast_mail(cx, r, action),
             ToastDo::Show => self.show_main(cx),
         }
         cx.request_redraw_all();
+    }
+
+    /// Delete or Archive on a notification that must be asked about: the window comes up on the
+    /// message, and the user does it there (with the window's own question).
+    fn ask_in_window(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, action: &str) {
+        self.status.clear();
+        self.open_from_toast(cx, r);
+        // an account that cannot be shown has said so; signed out there is nothing to delete
+        if self.status.is_empty() && self.has_folders() {
+            self.status = match action {
+                "archive" => "Not archived yet: press Archive to archive this message.",
+                _ => "Not deleted yet: press Delete to delete this message.",
+            }.into();
+        }
+        self.desk.note(format!("{action} asked in the window"));
     }
 
     /// Archive, Mark as read or Delete on a message's notification: only in the account that got
@@ -189,7 +206,8 @@ impl Shell {
                         crate::ui::actions::undo_counts(&deltas);
                         sh.status = format!("Could not {}: {e}", plan.action);
                         // the window may be closed: the failure is told where the button was
-                        if !settings::bool_pref("doNotDisturb", false) {
+                        let how = crate::app::NewMailPrefs::of(&settings::Settings::load());
+                        if how.enabled && !how.dnd {
                             notify::show(notify::Note { id: "action:failed".into(), group: "mail:failed".into(), title: "Barbican".into(), body: sh.status.clone(),
                                 context: String::new(), actions: vec![], sound: false, tone: Default::default() });
                         }
@@ -358,25 +376,44 @@ impl Shell {
             notices::record(notices::Level::Info, &desk::missed_title(missed.len()), &rows);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(n); }
         }
+        let owner = self.reminder_owner().unwrap_or_default();
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
-            if let Some(n) = desk::reminder_note(d, dnd, sound, tone, now) { notify::show(n); }
+            if let Some(n) = desk::reminder_note(d, &owner, dnd, sound, tone, now) { notify::show(n); }
         }
         if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
         cx.request_redraw_all();
     }
 
-    /// "Open" or "N min" on a reminder's notification.
-    fn reminder_answer(&mut self, cx: &mut Cx<'_, Msg>, key: &str, snooze: Option<i64>) {
+    /// Whose reminders show now: the runner's login (the demo, which has no runner: its
+    /// account).
+    fn reminder_owner(&self) -> Option<String> {
+        match &self.session {
+            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| reminders::owner_key("demo", &a.email)),
+            _ => self.reminders.as_ref().map(|r| r.owner.clone()),
+        }
+    }
+
+    /// "Open" or "N min" on a reminder's notification. One of another login's (switched since)
+    /// changes nothing here.
+    fn reminder_answer(&mut self, cx: &mut Cx<'_, Msg>, key: &str, owner: &str, snooze: Option<i64>) {
+        let other = "That reminder belongs to another account.";
+        let own = self.reminder_owner().as_deref() == Some(owner);
         match snooze {
             Some(mins) => {
-                if let Some(r) = self.reminders.as_mut() { r.snooze(key, mins, now_ms()); }
+                let demo = own && matches!(self.session, Session::Demo { .. });
+                if !demo && !desk::snooze_reminder(self.reminders.as_mut(), owner, key, mins, now_ms()) {
+                    self.desk.note("reminder of another account: ignored");
+                    self.status = other.into();
+                    return;
+                }
                 self.status = format!("Reminder put off by {mins} minutes.");
                 self.reminder_tick(cx);
             }
             None => {
                 self.show_main(cx);
+                if !own { self.status = other.into(); return; }
                 let due = self.reminders.as_mut().and_then(|r| r.dismiss(key));
                 self.status = match due {
                     Some(d) => format!("{}: the calendar is not built yet (U8).", if d.title.is_empty() { "(no title)" } else { &d.title }),

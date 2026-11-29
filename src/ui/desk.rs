@@ -4,7 +4,7 @@
 //!
 //! In automation mode ([`Desk::inert`]) nothing of this reaches the owner's desktop: no tray
 //! icon, no overlay, no toast (`notify::show` records them), only the log the probe reads.
-use crate::reminders::{self, Due};
+use crate::reminders::{self, Due, Runner};
 use crate::{desktop, icon, notify};
 use mdshared_text::image::Image;
 use mdshared_ui::menu::Item;
@@ -38,20 +38,49 @@ pub fn hides_on_close(setting: bool, tray: bool) -> bool { setting && tray }
 /// What a notification's click or button asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToastDo {
-    /// A calendar reminder (its `Due::key`): opened, or put off by minutes.
-    Reminder { key: String, snooze: Option<i64> },
+    /// A calendar reminder (its `Due::key`, and the `Runner::owner` that showed it): opened,
+    /// or put off by minutes.
+    Reminder { key: String, owner: String, snooze: Option<i64> },
     /// The window comes up on the message (an empty id: on that login's Inbox).
     Open(notify::MailRef),
     /// A button on one message: "archive", "mark-read" or "delete". The window stays as it is.
     Mail { r: notify::MailRef, action: &'static str },
+    /// A Delete or Archive that must be asked about ([`ask_first`]): the window comes up on
+    /// the message and nothing is done to it.
+    Ask { r: notify::MailRef, action: &'static str },
     /// Nothing known: the window comes up.
     Show,
 }
 
+/// A notification's button cannot ask. So with Settings > Accessibility > Confirm before
+/// deleting (or archiving), or when Delete removes for good (deleteAction "permanent"), that
+/// button does not act: the message is asked about in the window.
+pub fn ask_first(t: ToastDo, confirm_delete: bool, confirm_archive: bool, delete_action: &str) -> ToastDo {
+    match t {
+        ToastDo::Mail { r, action: action @ "delete" } if confirm_delete || delete_action == "permanent" => ToastDo::Ask { r, action },
+        ToastDo::Mail { r, action: action @ "archive" } if confirm_archive => ToastDo::Ask { r, action },
+        t => t,
+    }
+}
+
+/// A reminder notification's context: "event:<key>@<owner>". Keys are made of JMAP ids,
+/// recurrence ids and numbers, none with an '@'; the owner (which has them) takes the rest.
+fn event_context(key: &str, owner: &str) -> String { format!("event:{key}@{owner}") }
+
+/// "N min" on a reminder: only in the runner of the login that showed it. False when the
+/// session is another login's by now (or none): nothing is changed.
+pub fn snooze_reminder(runner: Option<&mut Runner>, owner: &str, key: &str, mins: i64, now_ms: i64) -> bool {
+    match runner.filter(|r| r.owner == owner) {
+        Some(r) => { r.snooze(key, mins, now_ms); true }
+        None => false,
+    }
+}
+
 pub fn toast_do(a: &notify::Activation) -> ToastDo {
-    if let Some(key) = a.context.strip_prefix("event:") {
+    if let Some(event) = a.context.strip_prefix("event:") {
+        let (key, owner) = event.split_once('@').unwrap_or((event, ""));
         let snooze = a.action.strip_prefix("snooze-").and_then(|m| m.parse().ok()).filter(|m| (1..=24 * 60).contains(m));
-        return ToastDo::Reminder { key: key.to_string(), snooze };
+        return ToastDo::Reminder { key: key.to_string(), owner: owner.to_string(), snooze };
     }
     if let Some(r) = notify::parse_inbox_context(&a.context) { return ToastDo::Open(r); }
     let Some(r) = notify::parse_mail_context(&a.context) else { return ToastDo::Show };
@@ -64,13 +93,15 @@ pub fn toast_do(a: &notify::Activation) -> ToastDo {
 /// The list action behind a toast's button: "mark-read" marks read (never back to unread).
 pub fn list_action(button: &str) -> &str { if matches!(button, "mark-read" | "read") { "read!" } else { button } }
 
-/// A due reminder's notification; None under Do not disturb. Its context is "event:<key>".
-pub fn reminder_note(d: &Due, dnd: bool, sound: bool, tone: notify::Tone, now_ms: i64) -> Option<notify::Note> {
+/// A due reminder's notification; None under Do not disturb. `owner`: the login's
+/// (`Runner::owner`), carried in the context.
+pub fn reminder_note(d: &Due, owner: &str, dnd: bool, sound: bool, tone: notify::Tone, now_ms: i64) -> Option<notify::Note> {
     if dnd { return None; }
     let when = reminders::when_label(d, now_ms);
     let body = if d.calendar.is_empty() { when } else { format!("{when} \u{b7} {}", d.calendar) };
     let mut n = notify::reminder_note(&d.key, d.fire_ms, &d.title, &body, sound);
     n.tone = tone;
+    n.context = event_context(&d.key, owner);
     Some(n)
 }
 
@@ -206,19 +237,52 @@ mod tests {
         // several messages: the Inbox, whatever was pressed
         let ToastDo::Open(inbox) = act("delete", &notify::inbox_context("me@example.org")) else { panic!() };
         assert_eq!(inbox.id, "");
-        assert_eq!(act("open", "event:ev:a:123"), ToastDo::Reminder { key: "ev:a:123".into(), snooze: None });
-        assert_eq!(act("snooze-10", "event:ev:a:123"), ToastDo::Reminder { key: "ev:a:123".into(), snooze: Some(10) });
-        assert_eq!(act("snooze-x", "event:k"), ToastDo::Reminder { key: "k".into(), snooze: None });
+        let due = |action: &str, context: &str, key: &str, owner: &str, snooze| assert_eq!(act(action, context), ToastDo::Reminder { key: key.into(), owner: owner.into(), snooze });
+        due("open", "event:ev:a:123@https://s|me@example.org", "ev:a:123", "https://s|me@example.org", None);
+        due("snooze-10", "event:acc~ev|2026-11-29T10:00:00:a:123@o", "acc~ev|2026-11-29T10:00:00:a:123", "o", Some(10));
+        due("snooze-x", "event:k", "k", "", None);
         assert_eq!(act("delete", ""), ToastDo::Show);
         assert_eq!(act("delete", "mail:"), ToastDo::Show);
     }
 
     #[test]
+    fn what_must_be_asked_is_not_done_from_the_notification() {
+        let r = MailRef { id: "e1".into(), mailbox: None, account: None };
+        let mail = |action| ToastDo::Mail { r: r.clone(), action };
+        let ask = |action| ToastDo::Ask { r: r.clone(), action };
+        for (confirm, how) in [(true, "trash"), (false, "permanent"), (true, "permanent")] {
+            assert_eq!(ask_first(mail("delete"), confirm, false, how), ask("delete"));
+            assert_eq!(ask_first(mail("archive"), confirm, false, how), mail("archive"));
+            assert_eq!(ask_first(mail("mark-read"), confirm, true, how), mail("mark-read"));
+        }
+        assert_eq!(ask_first(mail("archive"), false, true, "trash"), ask("archive"));
+        assert_eq!(ask_first(mail("delete"), false, true, "trash"), mail("delete"), "confirm before archiving says nothing of Delete");
+        assert_eq!(ask_first(mail("delete"), false, false, "trash-and-read"), mail("delete"));
+        assert_eq!(ask_first(ToastDo::Open(r.clone()), true, true, "permanent"), ToastDo::Open(r.clone()));
+    }
+
+    #[test]
+    fn a_snooze_stays_with_the_login_that_showed_the_reminder() {
+        let d = Due { key: "ev:a:1".into(), event: "ev".into(), alert: "a".into(), fire_ms: 1, start_ms: None, title: "t".into(), calendar: String::new(), task: false };
+        let owner = reminders::owner_key("https://mail.example.org", "ada@example.org");
+        let n = reminder_note(&d, &owner, false, false, notify::Tone::default(), 0).unwrap();
+        let ToastDo::Reminder { key, owner: from, snooze: Some(mins) } = act("snooze-5", &n.context) else { panic!("{}", n.context) };
+        assert_eq!((key.as_str(), from.as_str(), mins), ("ev:a:1", owner.as_str(), 5));
+        let mut other = Runner::default();
+        other.owner = reminders::owner_key("https://mail.example.org", "bob@example.org");
+        assert!(!snooze_reminder(Some(&mut other), &from, &key, mins, 0), "another login's runner");
+        assert!(!snooze_reminder(None, &from, &key, mins, 0));
+        let mut own = Runner::default();
+        own.owner = owner;
+        assert!(snooze_reminder(Some(&mut own), &from, &key, mins, 0));
+    }
+
+    #[test]
     fn do_not_disturb_keeps_reminders_quiet() {
         let d = Due { key: "ev:a:1".into(), event: "ev".into(), alert: "a".into(), fire_ms: 1, start_ms: Some(60_000), title: "Team call".into(), calendar: "Work".into(), task: false };
-        assert!(reminder_note(&d, true, true, notify::Tone::default(), 0).is_none());
-        let n = reminder_note(&d, false, true, notify::Tone::Relax, 0).unwrap();
-        assert_eq!((n.title.as_str(), n.body.as_str(), n.context.as_str()), ("Team call", "In 1 minute \u{b7} Work", "event:ev:a:1"));
+        assert!(reminder_note(&d, "o", true, true, notify::Tone::default(), 0).is_none());
+        let n = reminder_note(&d, "o", false, true, notify::Tone::Relax, 0).unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str(), n.context.as_str()), ("Team call", "In 1 minute \u{b7} Work", "event:ev:a:1@o"));
         assert_eq!(n.tone, notify::Tone::Relax);
         assert!(missed_note(std::slice::from_ref(&d), true).is_none());
         assert_eq!(missed_note(&[d], false).unwrap().title, "1 missed reminder");

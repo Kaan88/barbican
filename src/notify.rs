@@ -132,7 +132,7 @@ pub struct Note {
     pub body: String,
     /// Handed back with the activation: "mail:<email id>@<folder id>@<account>" (the folder and
     /// account parts are optional: older toasts carry "mail:<email id>"), "inbox:<account>" (plain
-    /// "inbox" on older toasts), "event:<id>". The account is the remembered login (what the
+    /// "inbox" on older toasts), "event:<key>@<owner>" (`ui::desk`). The account is the remembered login (what the
     /// account switcher lists), not the session's own user name.
     pub context: String,
     /// (action id, label)
@@ -405,6 +405,18 @@ pub fn activate(a: Activation) {
     if let Some(h) = &*HANDLER.lock().unwrap() { h(a); }
 }
 
+/// How many shown notifications are kept clickable at most.
+const LIVE_MAX: usize = 500;
+
+/// Keeps `value` under `key`: it replaces the one of the same key (Windows replaces a toast of
+/// the same tag and group), and past `cap` the oldest go.
+fn keep_live<T>(live: &mut Vec<(String, T)>, key: String, value: T, cap: usize) {
+    live.retain(|(k, _)| *k != key);
+    live.push((key, value));
+    let len = live.len();
+    if len > cap { live.drain(..len - cap); }
+}
+
 /// Show a notification (from any thread).
 pub fn show(n: Note) {
     if crate::automation::enabled() {
@@ -431,7 +443,8 @@ mod sys {
 
     /// The toast objects stay alive while they can still be clicked: for the process, not for
     /// the thread that showed them (a worker that ends at once).
-    static LIVE: Mutex<Vec<ToastNotification>> = Mutex::new(Vec::new());
+    /// One per tag and group ([`keep_live`]).
+    static LIVE: Mutex<Vec<(String, ToastNotification)>> = Mutex::new(Vec::new());
 
     pub fn app_id() -> &'static str {
         if crate::platform::win::app_id_registered() { crate::platform::win::APP_ID } else { POWERSHELL_APP_ID }
@@ -445,8 +458,9 @@ mod sys {
             let toast = ToastNotification::CreateToastNotification(&doc)?;
             // a tag is at most 64 characters
             let tag: String = n.id.chars().rev().take(64).collect::<Vec<_>>().into_iter().rev().collect();
-            toast.SetTag(&HSTRING::from(tag))?;
-            toast.SetGroup(&HSTRING::from(n.group.chars().take(64).collect::<String>()))?;
+            let group: String = n.group.chars().take(64).collect();
+            toast.SetTag(&HSTRING::from(tag.as_str()))?;
+            toast.SetGroup(&HSTRING::from(group.as_str()))?;
             toast.Activated(&TypedEventHandler::new(move |_, args: windows::core::Ref<windows::core::IInspectable>| {
                 if let Some(a) = args.as_ref().and_then(|i| i.cast::<ToastActivatedEventArgs>().ok()).and_then(|a| a.Arguments().ok()) {
                     activate(decode(&a.to_string()));
@@ -454,7 +468,7 @@ mod sys {
                 Ok(())
             }))?;
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id()))?.Show(&toast)?;
-            { let mut l = LIVE.lock().unwrap_or_else(|e| e.into_inner()); l.push(toast); let n = l.len(); if n > 30 { l.drain(..n - 30); } }
+            keep_live(&mut LIVE.lock().unwrap_or_else(|e| e.into_inner()), format!("{group}\n{tag}"), toast, LIVE_MAX);
             Ok(())
         })();
         if res.is_err() {
@@ -508,6 +522,15 @@ mod tests {
 
     fn m(id: &str, sender: &str, subject: &str) -> NewMail {
         NewMail { id: id.into(), mailbox: "mb1".into(), sender: sender.into(), subject: subject.into(), preview: "Hello there".into() }
+    }
+
+    #[test]
+    fn shown_toasts_are_kept_one_per_tag() {
+        let mut live = Vec::new();
+        for (k, v) in [("a", 1), ("b", 2), ("a", 3)] { keep_live(&mut live, k.to_string(), v, 3); }
+        assert_eq!(live, [("b".to_string(), 2), ("a".to_string(), 3)]);
+        for (k, v) in [("c", 4), ("d", 5)] { keep_live(&mut live, k.to_string(), v, 3); }
+        assert_eq!(live.iter().map(|x| x.1).collect::<Vec<_>>(), [3, 4, 5], "past the cap the oldest goes");
     }
 
     #[test]

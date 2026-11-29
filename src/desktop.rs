@@ -1,6 +1,10 @@
 //! Desktop preferences, notification routing and update settings.
 use crate::{jmap::Client, notify, platform, settings, updater};
 
+/// Close to tray is on unless the settings say otherwise, until the settings view (U8) brings
+/// its toggle; the old app's default was off.
+pub const CLOSE_TO_TRAY_DEFAULT: bool = true;
+
 /// Settings (prefs.json keys, all per computer like Bulwark's DesktopOsSettings).
 pub struct Prefs {
     pub close_to_tray: bool,
@@ -9,10 +13,11 @@ pub struct Prefs {
 }
 
 impl Prefs {
-    pub fn load() -> Prefs {
-        let p = settings::Settings::load();
+    pub fn load() -> Prefs { Prefs::of(&settings::Settings::load()) }
+
+    pub fn of(p: &settings::Settings) -> Prefs {
         Prefs {
-            close_to_tray: p.bool("desktop.closeToTray", false),
+            close_to_tray: p.bool("desktop.closeToTray", CLOSE_TO_TRAY_DEFAULT),
             start_at_login: p.bool("desktop.startAtLogin", false),
             start_minimized: p.bool("desktop.startMinimized", false),
         }
@@ -75,7 +80,7 @@ pub fn settings_rows(tab: &str, p: &settings::Settings) -> Vec<crate::ui_types::
             if login {
                 out.push(toggle("desktop.startMinimized", "Start in the tray", "No window opens at sign-in. Use the tray icon to open it.", p.bool("desktop.startMinimized", false)));
             }
-            out.push(toggle("desktop.closeToTray", "Keep running in the tray when closed", "New mail and reminders keep coming after you close the window.", p.bool("desktop.closeToTray", false)));
+            out.push(toggle("desktop.closeToTray", "Keep running in the tray when closed", "New mail and reminders keep coming after you close the window.", p.bool("desktop.closeToTray", CLOSE_TO_TRAY_DEFAULT)));
         }
         "about" => out.extend(about_rows(updater::enabled(), p)),
         _ => {}
@@ -139,6 +144,13 @@ mod tests {
         assert!(!start_hidden_for(&at_login, &p, false));
         assert!(!start_hidden_for(&at_login, &Prefs { start_minimized: false, ..p }, true));
         assert!(!start_hidden_for(&at_login, &Prefs { start_at_login: false, close_to_tray: false, start_minimized: true }, true));
+    }
+
+    #[test]
+    fn close_to_tray_is_on_until_said_otherwise() {
+        let of = |m: serde_json::Map<String, serde_json::Value>| Prefs::of(&settings::Settings::with_prefs(m)).close_to_tray;
+        assert!(of(Default::default()));
+        assert!(!of([("desktop.closeToTray".to_string(), serde_json::json!(false))].into_iter().collect()));
     }
 
     #[test]
