@@ -505,7 +505,11 @@ impl Shell {
         k.show_form(&f);
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
-            SendCheck::Stop(why) => { k.busy = None; k.note = why; k.note_error = true; }
+            SendCheck::Stop(why) => {
+                k.busy = None; k.note = why; k.note_error = true;
+                // a quit waiting on this send (queued behind a save) is not going to happen
+                if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            }
             SendCheck::Go(o, delay) => {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
@@ -843,6 +847,8 @@ impl Shell {
     /// with content is saved as a draft first; a failed or slow save asks to quit again (old
     /// desktop.rs:156-186).
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a settings text row being typed is applied first
+        self.leave_settings();
         self.save_layout(cx);
         if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return cx.exit(); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });

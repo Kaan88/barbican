@@ -509,9 +509,10 @@ struct DraftBody {
 /// by Content-ID, never by position (Bulwark email-composer.tsx:1245 keeps inline parts, cid and
 /// all, and tests them by `cid:` reference, not by order).
 /// Whether message `m` has no HTML body (JMAP then lists its text/plain part as htmlBody).
+/// A draft with no body at all (an empty or missing htmlBody) counts as plain.
 pub fn is_plain_draft(m: &Value) -> bool {
-    m["htmlBody"].as_array().is_some_and(|parts| !parts.is_empty()
-        && parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
+    m["htmlBody"].as_array().is_none_or(|parts|
+        parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
 }
 
 fn draft_body(m: &Value) -> DraftBody {
@@ -988,6 +989,13 @@ line two
         assert!(t.contains("line one
 line two"), "{t:?}");
         assert_eq!(take_draft_id().as_deref(), Some("d1"));
+    }
+
+    #[test]
+    fn a_draft_with_no_body_is_plain() {
+        assert!(super::is_plain_draft(&serde_json::json!({"htmlBody": []})));
+        assert!(super::is_plain_draft(&serde_json::json!({"subject": "x"})));
+        assert!(!super::is_plain_draft(&serde_json::json!({"htmlBody": [{"partId": "1", "type": "text/html"}]})));
     }
 
     #[test]

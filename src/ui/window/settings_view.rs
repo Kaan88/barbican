@@ -55,7 +55,13 @@ impl Shell {
                 self.set_theme(cx);
             }
             "density" => self.mlist.set_row_h(mail::row_height(&settings::Settings::load())),
-            "mailLayout" => self.pane_off = settings::str_pref("mailLayout", "split") == "focus",
+            "mailLayout" => {
+                // as the automation's `pane`: the reader closes, and opens again beside the list
+                self.pane_off = settings::str_pref("mailLayout", "split") == "focus";
+                self.reading = false;
+                self.close_reader(cx);
+                if !self.pane_off { self.selection_changed(cx); }
+            }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             _ => {}
         }
