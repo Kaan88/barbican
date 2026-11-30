@@ -99,6 +99,16 @@ pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, sel
     Planned { plan, deltas }
 }
 
+/// A selection split by folder role (`mail::role_groups`) as the actions each group gets:
+/// Spam leaves what is in Junk alone and Not spam what is not; the rest act as asked.
+pub fn group_actions(groups: Vec<(String, Vec<String>)>, action: &str) -> Vec<(String, Vec<String>)> {
+    groups.into_iter().filter(|(role, _)| match action {
+        "spam" => role != "junk",
+        "notspam" => role == "junk",
+        _ => true,
+    }).collect()
+}
+
 /// The list's side of a phishing report that went through (the server marked the message and
 /// moved it to Junk): the folder counts follow, and the row leaves the list, unless the folder
 /// shown is Junk, where it stays, marked as reported. True when the row left.
@@ -264,6 +274,16 @@ pub fn links_off_at_open(m: &Value, carried: bool) -> bool { carried || crate::p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spam_on_a_mixed_selection_leaves_junk_alone() {
+        let g = |r: &str, i: &str| (r.to_string(), vec![i.to_string()]);
+        let groups = vec![g("inbox", "a"), g("junk", "b"), g("", "c")];
+        let ids = |v: Vec<(String, Vec<String>)>| v.into_iter().flat_map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(ids(group_actions(groups.clone(), "spam")), ["a", "c"]);
+        assert_eq!(ids(group_actions(groups.clone(), "notspam")), ["b"]);
+        assert_eq!(ids(group_actions(groups, "delete")), ["a", "b", "c"]);
+    }
     use serde_json::json;
 
     fn msg(id: &str, boxes: &[&str], seen: bool) -> Value {

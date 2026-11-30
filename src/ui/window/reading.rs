@@ -525,49 +525,55 @@ impl Shell {
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam)
+        let open = self.reader.guard.current().unwrap_or("").to_string();
         let groups = mail::role_groups(&folder, &ids);
         if groups.len() > 1 {
-            for (role, g) in groups {
-                let a = match action { "spam" | "notspam" => if role == "junk" { "notspam" } else { "spam" }, a => a };
-                self.act_group(cx, g, a, &folder);
+            // one question for the whole selection, then every group unasked; the next message
+            // to open is worked out from the whole selection
+            let groups = actions::group_actions(groups, action);
+            if let Err(q) = mail::confirm_groups(&groups, action) {
+                self.rx.last = format!("asked: {q}");
+                self.status = q;
+                return cx.request_redraw_all();
             }
-            cx.request_redraw_all();
-            return;
+            self.status.clear();
+            for (_, g) in groups {
+                let p = actions::run_confirmed(&g, action, &folder, &open, &ids);
+                self.applied(cx, p, &g, &open);
+            }
+            return cx.request_redraw_all();
         }
-        self.act_group(cx, ids, action, &folder);
-    }
-
-    fn act_group(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str) {
-        let folder = folder.to_string();
-        let open = self.reader.guard.current().unwrap_or("").to_string();
         match actions::run_local(&ids, action, &folder, &open, &ids) {
             Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
-            Ok(p) => {
-                self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
-                self.status.clear();
-                self.after_local(cx, &p.plan, &open);
-                if let Session::Live { client, .. } = &self.session {
-                    let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-                    std::thread::spawn(move || {
-                        let res = mail::apply_remote(&c, &plan);
-                        post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) { return; }
-                            match res {
-                                Ok(()) => { sh.reload_folders(); sh.sync_list(); }
-                                Err(e) => {
-                                    actions::undo_counts(&deltas);
-                                    sh.status = format!("Could not {}: {e}", plan.action);
-                                    sh.rx.last = format!("{} failed: {e}", plan.action);
-                                    sh.folders_changed(cx);
-                                    sh.reload_list();
-                                    sh.reload_folders();
-                                }
-                            }
-                            cx.request_redraw_all();
-                        });
-                    });
-                }
-            }
+            Ok(p) => { self.status.clear(); self.applied(cx, p, &ids, &open); }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// An action done locally: the list and reader follow, then the server is told.
+    fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str) {
+        self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
+        self.after_local(cx, &p.plan, open);
+        if let Session::Live { client, .. } = &self.session {
+            let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
+            std::thread::spawn(move || {
+                let res = mail::apply_remote(&c, &plan);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    match res {
+                        Ok(()) => { sh.reload_folders(); sh.sync_list(); }
+                        Err(e) => {
+                            actions::undo_counts(&deltas);
+                            sh.status = format!("Could not {}: {e}", plan.action);
+                            sh.rx.last = format!("{} failed: {e}", plan.action);
+                            sh.folders_changed(cx);
+                            sh.reload_list();
+                            sh.reload_folders();
+                        }
+                    }
+                    cx.request_redraw_all();
+                });
+            });
         }
         cx.request_redraw_all();
     }

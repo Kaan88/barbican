@@ -1002,7 +1002,23 @@ pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod role_tests {
-    use super::roles_role;
+    use super::{confirm_groups, roles_role, CONFIRM_BULK};
+    fn g(role: &str, ids: &[&str]) -> (String, Vec<String>) { (role.into(), ids.iter().map(|s| s.to_string()).collect()) }
+
+    #[test]
+    fn a_mixed_delete_that_destroys_asks_once_whatever_the_count() {
+        for groups in [vec![g("inbox", &["a"]), g("trash", &["b"])], vec![g("inbox", &["a", "c"]), g("trash", &["b", "d"])]] {
+            CONFIRM_BULK.with(|x| x.set(None));
+            let q = confirm_groups(&groups, "delete").unwrap_err();
+            assert!(q.contains("for good") && q.contains("to Trash"), "{q}");
+            // the second press goes through, once for the whole selection
+            assert!(confirm_groups(&groups, "delete").is_ok());
+            // and the arm is spent: the next delete asks again
+            assert!(confirm_groups(&groups, "delete").is_err());
+            CONFIRM_BULK.with(|x| x.set(None));
+        }
+    }
+
     fn v(x: &[&str]) -> Vec<String> { x.iter().map(|s| s.to_string()).collect() }
     #[test]
     fn trash_or_junk_only_when_alone() {
@@ -1387,15 +1403,48 @@ pub fn confirm_action(n: usize, action: &str) -> Result<(), String> {
         "archive" => a11y.confirm_archive,
         _ => false,
     };
+    let what = if n > 1 { format!("{n} messages") } else { "this message".into() };
+    let (verb, key) = if action == "archive" { ("Archive", "Archive") } else { ("Delete", "Delete") };
+    ask_once(ask, || format!("{verb} {what}? Press {key} again to confirm."))
+}
+
+/// The "press again" arm: Err(question) the first time when `ask`, Ok the second time within
+/// CONFIRM_WINDOW (or when not asked).
+fn ask_once(ask: bool, question: impl FnOnce() -> String) -> Result<(), String> {
     let armed = CONFIRM_BULK.with(|x| x.get()).is_some_and(|t| t.elapsed() < CONFIRM_WINDOW);
     if ask && !armed {
         CONFIRM_BULK.with(|x| x.set(Some(std::time::Instant::now())));
-        let what = if n > 1 { format!("{n} messages") } else { "this message".into() };
-        let (verb, key) = if action == "archive" { ("Archive", "Archive") } else { ("Delete", "Delete") };
-        return Err(format!("{verb} {what}? Press {key} again to confirm."));
+        return Err(question());
     }
     CONFIRM_BULK.with(|x| x.set(None));
     Ok(())
+}
+
+/// Whether deleting from a folder of this role is for good (Trash; Junk with
+/// permanentlyDeleteJunk; anywhere with deleteAction "permanent").
+pub fn delete_destroys(role: &str) -> bool {
+    role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false))
+        || crate::settings::str_pref("deleteAction", "trash") == "permanent"
+}
+
+/// One question for an action on a selection split by folder role (a view over several
+/// mailboxes): the selection counts as a whole, and a delete that destroys any of it always
+/// asks ("Delete 2 for good and move 2 to Trash?"). Ok: run every group, unasked.
+pub fn confirm_groups(groups: &[(String, Vec<String>)], action: &str) -> Result<(), String> {
+    let n: usize = groups.iter().map(|g| g.1.len()).sum();
+    if action == "delete" {
+        let gone: usize = groups.iter().filter(|g| delete_destroys(&g.0)).map(|g| g.1.len()).sum();
+        if gone > 0 {
+            let moved = n - gone;
+            let them = |k: usize| if k == 1 { "1 message".to_string() } else { format!("{k} messages") };
+            return ask_once(true, || if moved > 0 {
+                format!("Delete {} for good and move {moved} to Trash? Press Delete again to confirm.", them(gone))
+            } else {
+                format!("Delete {} for good? Press Delete again to confirm.", them(gone))
+            });
+        }
+    }
+    confirm_action(n, action)
 }
 
 /// "read!" / "unread!": the plain action, never toggled.
