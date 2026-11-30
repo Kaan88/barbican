@@ -692,6 +692,26 @@ Checked: `cargo test` 1389 passed (7 new composer tests, 1 draft test); release 
 
 Checked: `cargo test` 1383 passed (4 composer tests, 1 quote test); release build no warnings; background demo: new message typed, autosaved after 2 s, sent (outbox), undone (composer back), discarded; reply opens with sender, Re: subject and a text quote; Attach adds a chip; Close saves a draft; never foreground. Not checked: a real server (identities, save, send, undo, upload), real typing with a mouse and an input method in the body.
 
+## U8b settings, second part (v20-u8b, 2026-11-30)
+
+First, U8a/U6b follow-ups (own commit): a send queued behind a save and then stopped (bad address, a confirmation) refuses a pending quit; a draft with no body (empty htmlBody) counts as plain; a Mail layout change does what the automation's `pane` does (reader closed, reopened beside the list); quitting applies a typed settings text row.
+
+Built:
+* The owner rejected U8a's look (each page a centred dialog card with a Close button). Now as `docs/mockups/settings-shell.html`: the page list (with the mockups' icons and an accent bar) and "Search settings" are in the side pane (the folder tree and the account head step aside; folded, the list goes back to the content area's left); the page is inline in the content area: title and the mockup's subtitle at the top left, headings in sentence case, each run of rows framed as a card, a left-aligned column. The toolkit's `settings::Form` draws only as a dialog card, so the card is placed so its body is the column and everything else (its title, frame, footer, Close) is clipped; Tab skips the hidden Close, Escape no longer leaves the page.
+* "option.label" on Notifications > Push relay: the schema extractor copied Bulwark code as option text. Such options are dropped (`settings::unresolved`), so the row goes (Barbican has no push relay); a test walks every page for placeholders.
+* Search: the list keeps the pages with a match (name, label, help, choices), the page shows the matching rows with their headings, the first match opens. Down/Tab/Enter go to the rows, Escape clears.
+* Multi-line rows: Edit opens an editor in place of the rows (toolkit `TextArea`, Save, Cancel, Ctrl+Enter, Escape); the row's help shows the first line. Privacy > Save changes (trusted senders in the address book) calls `trustbook::apply_pending`.
+* Server pages, the JMAP way, through the old `server_settings` (VacationResponse, Sieve, recovery, Stalwart account security, quota, identities): in a live session the page's data is read on a worker when shown (`settings_server_load`), edits and buttons go to `server_settings::edit`/`button` on a worker, then the page is read again. Filter rules show as switches. The demo shows "Not in the demo" on them.
+* Reminder toasts with "Show the message in notifications" off say "Calendar reminder", without the event or calendar (`notify::reminder_without_content`, test).
+* Buttons: Export settings (JSON), Import settings (applied at once), Reset settings (press twice within 5 s), Refresh cached data, Refresh sender icons.
+* Automation: `settings search TEXT | lines N | lines-set TEXT | lines-save | lines-cancel`.
+
+Checked: `cargo test` 1398 passed; release build no warnings; demo (profile v20, never foreground; screenshots beside the mockups rendered headless): Notifications, Appearance, Account, Security, General, Out of office pages; search "tone"; trusted senders edited and saved (local list); Reset twice. Not checked: anything against a server (the server pages, their writes, trusted senders in the book, the reminder toast on screen); export/import dialogs (automation queues no path); real mouse, wheel and IME in the search field and editor.
+
+Toolkit asks: `settings::Form` drawn inline (no card, title or Close; a given width, the mockups' 820 px; no 760 px height cap, so the rows reach the bottom), cards around groups with rounded corners and a card fill, indented child rows, a theme picker and layout picker row; a dropdown menu that may leave the form's body (it is clipped to the column now).
+
+Left (U8c): notification centre, command palette, shortcuts sheet, update banner; contacts import/export, mailto registration, update buttons (still "not built yet"); the Sync with address book switch does not run `trustbook::toggled`; the mockups' account cards (accounts list, colour, storage bar) and theme/layout pickers; the search field's keyboard place in the F6 order.
+
 ## U5 tray and notifications
 
 **Done.** Close to tray is ON by default (`desktop::CLOSE_TO_TRAY_DEFAULT`; the old app's was off) until U8 adds the toggle; a stored `desktop.closeToTray: false` is kept. The tray icon is always there while Barbican runs; Quit is in its menu. Automation and demo stay inert. U8: add the toggle and decide the default.

@@ -368,6 +368,15 @@ fn key_for_label(label: &str) -> Option<&'static str> {
 }
 
 /// Options the extractor could not resolve (built from constants in Bulwark's code).
+/// Text the schema extractor copied from Bulwark's code instead of a value: a template
+/// (`${size}`, ``t(`text_size.``), a JavaScript field (`option.label`, `i.id`) or an expression.
+/// Such an option is never shown (Settings > Notifications showed "option.label").
+fn unresolved(t: &str) -> bool {
+    let field = t.split_once('.').is_some_and(|(a, b)| !a.is_empty() && a.len() <= 8 && a.chars().all(|c| c.is_ascii_lowercase())
+        && !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    field || t.contains("${") || t.contains('`') || t.contains("&&") || t.contains("t(")
+}
+
 fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
     if key.starts_with("files:") { return crate::files_view::row_options(key); }
     Some(match key {
@@ -649,7 +658,7 @@ impl Settings {
                 "select" if !key.is_empty() => {
                     let opts: Vec<(Value, String)> = match option_override(key) {
                         Some(o) => o.into_iter().map(|(v, l)| (v, l.to_string())).collect(),
-                        None => r["options"].as_array().map(|a| a.iter().filter(|o| !o[1].as_str().unwrap_or("").contains("${"))
+                        None => r["options"].as_array().map(|a| a.iter().filter(|o| !unresolved(o[0].as_str().unwrap_or("")) && !unresolved(o[1].as_str().unwrap_or("")))
                             .map(|o| (o[0].clone(), o[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default(),
                     };
                     if opts.is_empty() { continue; }
@@ -782,7 +791,7 @@ impl Settings {
                     // Barbican's own: Windows can show a toast on the lock screen
                     let at = out.iter().position(|r| r.key == "emailNotificationSound").map_or(out.len(), |i| i + 1);
                     out.insert(at, toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
-                        "The sender, subject and first lines. Turn it off to show only \"New mail\": Windows can show notifications on the lock screen.",
+                        "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\": Windows can show notifications on the lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 if tab == "calendar" {
@@ -965,7 +974,7 @@ impl Settings {
         for t in self.schema["tabs"].as_array().unwrap() {
             for r in t["rows"].as_array().unwrap() {
                 if r["key"] == key {
-                    let opts: Vec<&Value> = r["options"].as_array().map(|a| a.iter().filter(|o| !o[1].as_str().unwrap_or("").contains("${")).collect()).unwrap_or_default();
+                    let opts: Vec<&Value> = r["options"].as_array().map(|a| a.iter().filter(|o| !unresolved(o[0].as_str().unwrap_or("")) && !unresolved(o[1].as_str().unwrap_or(""))).collect()).unwrap_or_default();
                     if let Some(o) = opts.get(index as usize) {
                         let v = o[0].as_str().unwrap_or("");
                         // keep numeric settings numeric
@@ -1678,6 +1687,20 @@ mod bad_file_tests {
         assert!(mine.exists(), "this run's may be in use");
         assert!(unrelated.exists(), "a name that is not ours stays");
         for f in [&fresh, &mine, &unrelated] { let _ = std::fs::remove_file(f); }
+    }
+
+    #[test]
+    fn no_page_shows_a_placeholder() {
+        let s = Settings::with_prefs(Default::default());
+        let acc = Account { email: "a@example.org".into(), server: "s".into(), auth: "Basic".into() };
+        let bad = |t: &str| super::unresolved(t) || (t.contains('{') && t.contains('}'));
+        for tab in s.tab_models(true) {
+            for r in s.rows(&tab.id, &crate::ai::Config::default(), &acc) {
+                for t in [&r.label, &r.desc, &r.text].into_iter().chain(r.options.iter()) {
+                    assert!(!bad(t), "{} / {}: {t:?}", tab.id, r.label);
+                }
+            }
+        }
     }
 
     #[test]

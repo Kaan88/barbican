@@ -373,17 +373,19 @@ impl Shell {
         if show.is_empty() && missed.is_empty() { return; }
         let prefs = settings::Settings::load();
         let (dnd, sound, tone) = (prefs.bool("doNotDisturb", false), prefs.bool("calendarNotificationSound", true), notify::chosen_tone(&prefs));
+        // "Show the message in notifications" off: no event title or calendar on the lock screen
+        let hide = |n: notify::Note| if prefs.bool(notify::PREVIEW_KEY, true) { n } else { notify::reminder_without_content(n) };
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
             self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
             notices::record(notices::Level::Info, &desk::missed_title(missed.len()), &rows);
-            if let Some(n) = desk::missed_note(missed, dnd) { notify::show(n); }
+            if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
         let owner = self.reminder_owner().unwrap_or_default();
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
-            if let Some(n) = desk::reminder_note(d, &owner, dnd, sound, tone, now) { notify::show(n); }
+            if let Some(n) = desk::reminder_note(d, &owner, dnd, sound, tone, now) { notify::show(hide(n)); }
         }
         if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
         cx.request_redraw_all();

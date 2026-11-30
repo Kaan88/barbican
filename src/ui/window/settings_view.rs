@@ -2,7 +2,8 @@
 //! and its automation commands. The page itself is `ui::settings_page`.
 
 use super::*;
-use crate::ui::settings_page::{Act, Page};
+use crate::ui::settings_page::{self as sp, Act, Page};
+use mdshared_ui::textarea::Outcome as AreaOutcome;
 
 impl Shell {
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
@@ -23,7 +24,16 @@ impl Shell {
             Some(old) => { let mut p = Page::new(store, account); p.open_id(old.tab_id()); p }
             None => Page::new(store, account),
         };
+        let mut page = page;
+        if let Session::Live { client, .. } = &self.session {
+            // the pages are this account's: another one's out-of-office data and identities go
+            crate::server_settings::set_account(&self.srv, &client.state_key());
+            crate::server_settings::claim(&self.srv, &client.state_key(), &client.username, &client.base);
+            page.srv = Some(self.srv.clone());
+            page.load();
+        }
         self.settings_page = Some(page);
+        self.settings_server_tab = String::new();
         self.view = RailItem::Settings;
         self.status.clear();
         self.focus.focus(Fid::Settings);
@@ -34,8 +44,58 @@ impl Shell {
         if let Some(p) = self.settings_page.as_mut() { let _ = p.flush(); }
     }
 
+    /// A server-backed page shown for the first time since it opened: its data is read on a
+    /// worker, and the page is built again when it lands (for the same page only).
+    fn settings_server_load(&mut self, _cx: &mut Cx<'_, Msg>) {
+        let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
+        if tab == self.settings_server_tab { return; }
+        self.settings_server_tab = tab.clone();
+        let Session::Live { client, .. } = &self.session else { return };
+        if !sp::server_tab(&tab) { return; }
+        let (c, srv) = (client.clone(), self.srv.clone());
+        std::thread::spawn(move || {
+            crate::server_settings::set_account(&srv, &c.state_key());
+            crate::server_settings::load(&tab, &c, &srv);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.load(); }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
+    /// again. The demo has no server: it says so.
+    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>) {
+        let Session::Live { client, .. } = &self.session else {
+            self.status = "Not in the demo: this is saved on the server.".into();
+            return;
+        };
+        let (c, srv) = (client.clone(), self.srv.clone());
+        let tab = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
+        self.status = "Saving\u{2026}".into();
+        std::thread::spawn(move || {
+            let r = job(&c, &srv);
+            // what the server has now
+            if sp::server_tab(&tab) { crate::server_settings::load(&tab, &c, &srv); }
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.status = match r { Ok(()) => "Saved.".into(), Err(e) => format!("Not saved: {e}") };
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.load(); }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
         match a {
+            Act::Server(key, value) => {
+                match crate::server_settings::edit(&key, &value, &self.srv) {
+                    Some(job) => self.settings_server_job(Box::new(move |c, _| job(c))),
+                    // kept in the page until a button sends it (a new rule's fields, a typed password)
+                    None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
+                }
+            }
             Act::None | Act::Unused => return,
             Act::Redraw => {}
             Act::Applied(key) => self.settings_applied(cx, &key),
@@ -43,6 +103,7 @@ impl Shell {
             Act::Say(s) => self.status = s,
             Act::Button(key) => self.settings_button(cx, &key),
         }
+        self.settings_server_load(cx);
         cx.request_redraw_all();
     }
 
@@ -67,6 +128,14 @@ impl Shell {
         }
     }
 
+    /// After an import or a reset: what the window read at start follows, and the page is read
+    /// again (its rows and its list).
+    fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>) {
+        for key in ["theme", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
+        // the same page, read again (open_settings keeps it)
+        if self.settings_page.is_some() { self.open_settings(); }
+    }
+
     /// A row's button.
     fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
@@ -77,6 +146,69 @@ impl Shell {
                 if let Some(p) = self.settings_page.as_mut() { p.load(); }
                 self.status = "Accessibility settings are back to their defaults.".into();
             }
+            // Backup > Export settings: a JSON file (the AI key is not in it: it is in the keystore)
+            "backup.export" => {
+                let text = serde_json::to_string_pretty(&settings::Settings::load().export()).unwrap_or_default();
+                self.status = match crate::automation::save_file("barbican-settings.json", "Settings", &["json"]) {
+                    Some(path) => match std::fs::write(&path, text) {
+                        Ok(()) => format!("Settings saved to {}.", path.display()),
+                        Err(e) => format!("Could not save the settings: {e}"),
+                    },
+                    None => String::new(),
+                };
+            }
+            // Backup > Import settings: a Barbican export or Bulwark's own; applied at once
+            "backup.import" => {
+                let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
+                let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                    .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
+                let mut done = Err(String::new());
+                if let Ok(v) = &read { settings::with_live(|s| done = s.import(v)); }
+                self.status = match read.and(done) {
+                    Ok(()) => { self.settings_reapply(cx); "Settings imported.".into() }
+                    Err(e) => format!("Not imported: {e}"),
+                };
+            }
+            // Backup > Reset settings: a second press within 5 s confirms
+            "backup.reset" => {
+                let armed = self.settings_page.as_ref().is_some_and(|p| p.armed("backup.reset"));
+                if !armed {
+                    if let Some(p) = self.settings_page.as_mut() { p.arm("backup.reset"); }
+                    self.status = "Press Reset again to put every setting back to its default.".into();
+                    return;
+                }
+                settings::with_live(|s| s.reset());
+                self.settings_reapply(cx);
+                self.status = "Every setting is back to its default.".into();
+            }
+            // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
+            "cache.refresh" => {
+                let r = crate::cachedata::refresh(&crate::config_dir());
+                self.reload_folders();
+                self.status = r.summary();
+            }
+            // Privacy > Refresh sender icons: the pictures only
+            "avatars.refresh" => {
+                crate::avatars::forget_memory();
+                let r = crate::cachedata::clear_in(&crate::config_dir());
+                self.status = r.summary();
+            }
+            // Privacy > Save changes: the trusted-senders lines typed against the address book
+            "trusted.save" => {
+                let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+                let done: crate::trustbook::Finished = Arc::new(|msg: Option<String>| {
+                    post::hop(move |sh, cx| {
+                        sh.status = msg.clone().unwrap_or_else(|| "Trusted senders saved.".into());
+                        if let Some(p) = sh.settings_page.as_mut() { p.load(); }
+                        cx.request_redraw_all();
+                    });
+                });
+                crate::trustbook::apply_pending(done, c);
+            }
+            k if k.starts_with("server.") => match crate::server_settings::button(k, &self.srv) {
+                Some(job) => self.settings_server_job(job),
+                None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
+            },
             _ => {
                 let label = self.settings_page.as_ref().and_then(|p| p.rows.iter().find(|r| r.key == key).map(|r| r.label.clone())).unwrap_or_else(|| key.to_string());
                 self.status = format!("{label}: not built yet (U8).");
@@ -84,29 +216,99 @@ impl Shell {
         }
     }
 
+    /// The page list is in the side pane (as the mockup), unless the pane is folded: then it is
+    /// at the left of the content area.
+    pub(super) fn settings_side(&self) -> bool {
+        self.view == RailItem::Settings && self.settings_page.is_some() && !self.folded() && !self.signed_out()
+    }
+
+    /// The side pane in the settings view: the search and the page list.
+    pub(super) fn draw_settings_list(&mut self, p: &mut Painter, f: &Frame) {
+        let (pal, m) = (self.col.pal, self.m);
+        let caret = true;
+        if let Some(page) = self.settings_page.as_mut() { page.draw_list(p, &pal, f.side, m.text, m.radius, caret); }
+    }
+
     /// The settings view's events; false for what is not its own (the rail, the title row).
     pub(super) fn settings_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.view != RailItem::Settings || self.settings_page.is_none() { return false; }
-        let content = self.frame(cx).content;
+        let f = self.frame(cx);
+        let content = f.content;
+        // the side pane is the view's too while the list is in it
+        let side = if self.settings_side() { f.side } else { Rect::default() };
+        let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
+        let keyed = self.focus.focused() == Some(Fid::Settings);
         let page = self.settings_page.as_mut().unwrap();
+        // the multi-line editor's text area: its presses, typing, menus and input method
+        if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
+            let l = page.lines.as_mut().unwrap();
+            match l.area.on_event(cx, area, keyed, event) {
+                AreaOutcome::Focus => {
+                    page.find_focus = false;
+                    self.focus.focus(Fid::Settings);
+                    self.focus.pointer_used();
+                    cx.request_redraw_all();
+                    return true;
+                }
+                o if o.taken() => { cx.request_redraw_all(); return true; }
+                _ => {}
+            }
+        }
+        // the search field: its presses, typing, menu and input method
+        let r = page.find_rect;
+        match page.find.on_event(cx, &mut page.find_input, r, keyed && page.find_focus, event) {
+            FieldOutcome::Focus => {
+                page.find_focus = true;
+                self.focus.focus(Fid::Settings);
+                self.focus.pointer_used();
+                cx.request_redraw_all();
+                return true;
+            }
+            FieldOutcome::Edited => {
+                let q = page.find.text().to_string();
+                page.search(&q);
+                cx.request_redraw_all();
+                return true;
+            }
+            o if o.taken() => { cx.request_redraw_all(); return true; }
+            _ => {}
+        }
+        // keys the search field does not use: down to the rows, Escape out of it
+        if let Event::Key(ref k) = *event {
+            if keyed && page.find_focus && !matches!(k.name, Some(KeyName::F(_))) {
+                match k.name {
+                    Some(KeyName::Down | KeyName::Tab | KeyName::Enter) if !k.mods.shift => {
+                        page.find_focus = false;
+                        let _ = page.key(&KeyName::Tab, Mods::default(), None);
+                    }
+                    Some(KeyName::Escape) => page.find_focus = false,
+                    _ => return false,
+                }
+                cx.request_redraw_all();
+                return true;
+            }
+        }
+        if let Event::Press { x, y, .. } = *event {
+            if ours(x, y) { page.find_focus = false; }
+        }
         let act = match *event {
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw(content); }
-                return content.contains(x, y);
+                return ours(x, y);
             }
-            Event::Press { x, y, button: Button::Left, clicks } if content.contains(x, y) => {
+            Event::Press { x, y, button: Button::Left, clicks } if ours(x, y) => {
                 self.status.clear();
                 self.focus.focus(Fid::Settings);
                 self.focus.pointer_used();
                 page.press(x, y, Mods::default(), clicks.min(3) as u8)
             }
-            Event::Press { x, y, .. } if content.contains(x, y) => return true,
+            Event::Press { x, y, .. } if ours(x, y) => return true,
             Event::Release { x, y, button: Button::Left } => {
                 let a = page.release(x, y);
-                if a == Act::None && !content.contains(x, y) { return false; }
+                if a == Act::None && !ours(x, y) { return false; }
                 a
             }
-            Event::Wheel { dy, .. } if content.contains(self.pointer.0, self.pointer.1) => {
+            Event::Wheel { dy, .. } if ours(self.pointer.0, self.pointer.1) => {
                 if page.wheel(self.pointer.0, self.pointer.1, -dy) { cx.request_redraw(content); }
                 return true;
             }
@@ -133,7 +335,10 @@ impl Shell {
     pub(super) fn draw_settings(&mut self, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
-        if let Some(page) = self.settings_page.as_mut() { page.draw(p, &pal, f.content, m.text, m.radius, true); }
+        let side = self.settings_side();
+        if let Some(page) = self.settings_page.as_mut() {
+            if side { page.draw_page(p, &pal, f.content, m.text, true); } else { page.draw(p, &pal, f.content, m.text, m.radius, true); }
+        }
         // the status line, as over the mail
         if !self.status.is_empty() {
             let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
@@ -192,7 +397,31 @@ impl Shell {
                 format!("tab {}", self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default())
             }
             "close" => { self.settings_act(cx, Act::Close); "ok".into() }
-            _ => "usage: settings open|state|tabs|tab ID|rows|set N VALUE|press N|nav N|close".into(),
+            // lines N: opens row N's editor; lines-set TEXT (\n for a new line); lines-save; lines-cancel
+            "lines" => {
+                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings lines N".into() };
+                let a = page.open_lines(i);
+                self.settings_act(cx, a);
+                let p = self.settings_page.as_ref().unwrap();
+                p.lines.as_ref().map(|l| format!("editing {} {:?}", l.label, l.area.text())).unwrap_or_else(|| "error not a multi-line row".into())
+            }
+            "lines-set" => match page.lines.as_mut() {
+                Some(l) => { l.area.set_text(&arg.replace("\\n", "\n")); "ok".into() }
+                None => "error no editor open".into(),
+            },
+            "lines-save" | "lines-cancel" => {
+                let a = page.close_lines(sub == "lines-save");
+                self.settings_act(cx, a);
+                format!("ok {}", self.status)
+            }
+            // search TEXT: as typed in "Search settings"
+            "search" => {
+                page.find.field_mut().set_text(arg);
+                page.search(arg);
+                let shown: Vec<String> = page.shown().iter().map(|&i| page.tabs[i].id.clone()).collect();
+                format!("tab {} shown {}", page.tab_id(), shown.join(" "))
+            }
+            _ => "usage: settings open|state|tabs|tab ID|rows|set N VALUE|press N|nav N|search TEXT|lines N|lines-set TEXT|lines-save|lines-cancel|close".into(),
         };
         cx.request_redraw_all();
         out

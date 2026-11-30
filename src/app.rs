@@ -634,8 +634,14 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
     if !query.trim().is_empty() {
         return (tabs, format!("Search: {query}"), p.search(query.trim(), conf, &acc, advanced));
     }
-    let mut rows = p.rows(tab, conf, &acc);
+    let rows = p.rows(tab, conf, &acc);
     if tab == "security" { srv.lock().unwrap_or_else(|e| e.into_inner()).sec.advanced = advanced; }
+    (tabs, p.title(tab), with_server_rows(p, srv, tab, rows))
+}
+
+/// A page's rows with what the server-backed pages add (`server_settings::rows`): the account's
+/// quota, identities, out of office, filters, recovery, account security.
+pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, tab: &str, mut rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
     if let Some(extra) = server_settings::rows(tab, srv, p) {
         if tab == "account" || tab == "composing" { rows.extend(extra); }
         else if tab == "security" {
@@ -645,7 +651,7 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
         } else { rows = extra; }
     }
     if tab == "security" { rows = settings::security_or_note(rows, server_settings::security_answered_empty(srv)); }
-    (tabs, p.title(tab), rows)
+    rows
 }
 
 /// Load a server-backed settings page for the signed-in account (blocking); then rebuild it with

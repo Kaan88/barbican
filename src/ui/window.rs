@@ -180,6 +180,8 @@ pub struct Shell {
     /// The sign-in form and the server settings a sign-out resets.
     signin: SignIn,
     srv: crate::server_settings::Shared,
+    /// The settings page whose server data was last asked for (`settings_server_load`).
+    settings_server_tab: String,
     /// The size of the demo's long message (`long BYTES`).
     long_bytes: usize,
     /// The reader's HTML view (made on the first HTML message) and the reader's U5 state.
@@ -292,6 +294,7 @@ impl Shell {
             demo_list: None,
             signin: SignIn::default(),
             srv: Default::default(),
+            settings_server_tab: String::new(),
             long_bytes: 1_000_000,
             web: None,
             rx: reading::Rx::default(),
@@ -1980,6 +1983,7 @@ impl Shell {
         p.fill(f.side, pal.title);
         cx.frost(p, f.side);
         if !self.has_folders() { return; }
+        if self.settings_side() { return self.draw_settings_list(p, f); }
         if self.folded() { return self.draw_strip(cx, p, f); }
         let s = layout::side_parts(f.side, &m);
         // the account head
