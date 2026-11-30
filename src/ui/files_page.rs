@@ -141,6 +141,7 @@ impl Page {
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
     /// falls back to My files.
     pub fn refresh(&mut self) {
+        self.confirm = None;
         if !self.cwd.is_empty() && self.cwd != files::TRASH_LOC && files::node(&self.cwd).is_none_or(|n| !files::is_dir(&n)) { self.cwd.clear(); }
         if self.pick && self.cwd == files::TRASH_LOC { self.cwd.clear(); }
         let keep = self.sel.and_then(|i| self.rows.get(i)).map(|r| r.id.clone());
@@ -344,6 +345,8 @@ impl Page {
     // ---------------- keys ----------------
 
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
+        // a delete for good is confirmed only by the very next key
+        if *name != KeyName::Delete { self.confirm = None; }
         if let Some(e) = self.edit.as_mut() {
             match name {
                 KeyName::Enter => return self.commit_edit(),
@@ -356,8 +359,8 @@ impl Page {
             let n = targets.len();
             return match name {
                 KeyName::Escape => { self.moving = None; Act::Redraw }
-                KeyName::Down if n > 0 => { self.move_at = (self.move_at + 1).min(n - 1); Act::Redraw }
-                KeyName::Up => { self.move_at = self.move_at.saturating_sub(1); Act::Redraw }
+                KeyName::Down if n > 0 => { self.move_at = (self.move_at + 1).min(n - 1); scroll_to(&mut self.scroll, self.list_area.h, self.move_at); Act::Redraw }
+                KeyName::Up => { self.move_at = self.move_at.saturating_sub(1); scroll_to(&mut self.scroll, self.list_area.h, self.move_at); Act::Redraw }
                 KeyName::Enter => match targets.get(self.move_at) { Some((d, _)) => { let a = Act::Move(k.clone(), d.clone()); self.moving = None; a } None => Act::None },
                 _ => Act::None,
             };
@@ -684,5 +687,44 @@ mod tests {
         assert_eq!(Tool::parse("new folder"), Some(Tool::NewFolder));
         assert_eq!(Tool::parse("NewFolder"), Some(Tool::NewFolder));
         assert_eq!(Tool::parse("x"), None);
+    }
+}
+
+/// Scrolls a list of `ROW_H` rows, `view` high, so row `i` shows.
+fn scroll_to(scroll: &mut f32, view: f32, i: usize) {
+    let top = i as f32 * ROW_H;
+    if top < *scroll { *scroll = top; }
+    let h = view.max(ROW_H);
+    if top + ROW_H > *scroll + h { *scroll = top + ROW_H - h; }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_confirm_goes_with_any_other_key_or_a_refresh_and_move_keys_scroll() {
+        files::install(vec![
+            json!({"id": "t", "parentId": null, "name": files::TRASH_NAME, "@type": "Directory"}),
+            json!({"id": "x", "parentId": "t", "name": "a.txt", "@type": "File", "blobId": "b", "size": 1}),
+            json!({"id": "z", "parentId": "t", "name": "b.txt", "@type": "File", "blobId": "c", "size": 1}),
+        ], "A");
+        let mut p = Page::new(false);
+        p.open(files::TRASH_LOC);
+        p.sel = Some(0);
+        let del = |p: &mut Page| p.key(&KeyName::Delete, Mods::default(), None);
+        assert!(matches!(del(&mut p), Act::Say(_)));
+        p.key(&KeyName::Down, Mods::default(), None);
+        p.key(&KeyName::Up, Mods::default(), None);
+        assert!(matches!(del(&mut p), Act::Say(_)), "asked again after moving");
+        p.refresh();
+        assert!(matches!(del(&mut p), Act::Say(_)), "asked again after a refresh");
+        assert_eq!(del(&mut p), Act::Delete("x".into()));
+        let mut s = 0.0;
+        scroll_to(&mut s, 64.0, 5);
+        assert_eq!(s, 6.0 * ROW_H - 64.0);
+        scroll_to(&mut s, 64.0, 0);
+        assert_eq!(s, 0.0);
     }
 }
