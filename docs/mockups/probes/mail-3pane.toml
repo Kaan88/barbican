@@ -1,0 +1,144 @@
+# Mail, three panes, reading pane right (dark), as the audit's F/mail-3pane pair.
+# Numbers from mockup-audit/fix-plan.md: A1, B1, B2, A3, A2 accept lines.
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "sleep 1.5"]
+
+# --- A1: reader body on the page
+[[probe]]
+id = "A1.page-left"
+pkg = "A1"
+kind = "color"
+at = [700, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "A1.page-right"
+pkg = "A1"
+kind = "color"
+at = [1265, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "A1.body-glyph-x"
+pkg = "A1"
+kind = "edge"
+axis = "x"
+band = [210, 400]
+from = 680
+to = 900
+bg = "--page"
+expect = 742
+tol = 4
+
+# --- B1: sidebar (the mock has no account header: Compose at 46, Inbox at 90)
+[[probe]]
+id = "B1.compose-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 110
+from = 40
+to = 120
+token = "--accent"
+expect = 46
+tol = 2
+
+[[probe]]
+id = "B1.inbox-row-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 200
+from = 84
+to = 200
+token = "--on"
+expect = 90
+tol = 2
+
+[[probe]]
+id = "B1.storage-bar"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 80
+from = 700
+to = 799
+token = "--accent"
+expect = 786
+tol = 3
+
+[[probe]]
+id = "B1.count-muted"
+pkg = "B1"
+kind = "present"
+rect = [250, 272, 272, 296]
+token = "--muted"
+ctol = 14
+min = 3
+
+# --- B2: list head tabs All / Unread / Starred, underline under the selected tab
+[[probe]]
+id = "B2.tab-all-x"
+pkg = "B2"
+kind = "edge"
+axis = "x"
+band = [54, 68]
+from = 342
+to = 375
+expect = 355
+tol = 3
+
+[[probe]]
+id = "B2.tab-unread-x"
+pkg = "B2"
+kind = "edge"
+axis = "x"
+band = [54, 68]
+from = 380
+to = 420
+expect = 389
+tol = 3
+
+[[probe]]
+id = "B2.tab-starred-x"
+pkg = "B2"
+kind = "edge"
+axis = "x"
+band = [54, 68]
+from = 440
+to = 480
+expect = 449
+tol = 3
+
+[[probe]]
+id = "B2.tab-underline"
+pkg = "B2"
+kind = "present"
+rect = [345, 70, 380, 81]
+token = "--accent"
+ctol = 12
+min = 16
+
+# --- A3: the selected regular row is 76 tall (111-187)
+[[probe]]
+id = "A3.selected-row-h"
+pkg = "A3"
+kind = "span"
+axis = "y"
+at = [650, 120]
+token = "--on"
+ctol = 4
+expect = 76
+tol = 1
+
+# --- A2: subject at 22 px (cap height of the first glyph)
+[[probe]]
+id = "A2.subject-cap"
+pkg = "A2"
+kind = "ink-height"
+rect = [690, 100, 700, 136]
+expect = 16
+tol = 2

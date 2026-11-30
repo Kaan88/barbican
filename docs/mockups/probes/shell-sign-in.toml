@@ -1,0 +1,4 @@
+# B6 sign-in (F/shell-sign-in). Probes to add: card 400x530 ±6, no ring on Sign in at rest.
+mock = "shell-sign-in"
+theme = "dark"
+steps = ["signin", "sleep 0.8"]

@@ -1,0 +1,21 @@
+# B2 selection bar, A5 many-selected state (A/mail-multiselect). Steps unverified.
+mock = "mail-multiselect"
+theme = "light"
+steps = ["select 0", "key ctrl+down", "key ctrl+space", "key ctrl+down", "key ctrl+space"]
+
+[[probe]]
+id = "B2.selbar-on"
+pkg = "B2"
+kind = "color"
+at = [560, 60]
+token = "--on"
+tol = 3
+
+[[probe]]
+id = "A5.icon-tile"
+pkg = "A5"
+kind = "present"
+rect = [930, 330, 1010, 420]
+token = "--line"
+ctol = 3
+min = 20

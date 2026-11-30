@@ -1,0 +1,17 @@
+# B1 folded strip: search stays at x = 294 (A/shell-sidebar-folded). Steps unverified.
+mock = "shell-sidebar-folded"
+theme = "light"
+steps = ["fold on"]
+
+[[probe]]
+id = "B1.search-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+line = 20
+from = 200
+to = 400
+token = "--field"
+ctol = 2
+expect = 294
+tol = 2

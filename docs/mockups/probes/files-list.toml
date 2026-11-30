@@ -1,0 +1,17 @@
+# C4 Files workspace (A/files-list, F/files-list). Steps unverified.
+mock = "files-list"
+theme = "light"
+steps = ["files open", "sleep 1"]
+
+[[probe]]
+id = "C4.details-x"
+pkg = "C4"
+kind = "edge"
+axis = "x"
+line = 400
+from = 940
+to = 1020
+token = "--line"
+ctol = 3
+expect = 980
+tol = 4

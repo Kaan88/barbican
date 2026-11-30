@@ -1,0 +1,22 @@
+# B3 dialog (F/shell-dialog-confirm). Steps unverified.
+mock = "shell-dialog-confirm"
+theme = "dark"
+steps = []
+
+[[probe]]
+id = "B3.footer-band"
+pkg = "B3"
+kind = "present"
+rect = [300, 200, 980, 700]
+token = "--dialog-footer-fill"
+ctol = 2
+min = 2000
+
+[[probe]]
+id = "B3.danger-button"
+pkg = "B3"
+kind = "present"
+rect = [300, 200, 980, 700]
+token = "--danger"
+ctol = 4
+min = 200

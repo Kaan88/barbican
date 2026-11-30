@@ -1,0 +1,12 @@
+# A4 thread as cards (F/mail-thread). Steps unverified (a thread is needed).
+mock = "mail-thread"
+theme = "dark"
+steps = ["open 0", "sleep 1.5"]
+
+[[probe]]
+id = "A4.card-fill"
+pkg = "A4"
+kind = "color"
+at = [690, 170]
+token = "--card-fill"
+tol = 3

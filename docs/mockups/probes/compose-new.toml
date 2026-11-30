@@ -1,0 +1,21 @@
+# C2 composer chrome (F/compose-new).
+mock = "compose-new"
+theme = "dark"
+steps = ["composer new", "sleep 0.8"]
+
+[[probe]]
+id = "C2.body-page"
+pkg = "C2"
+kind = "color"
+at = [800, 500]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "C2.no-accent-round-body"
+pkg = "C2"
+kind = "absent"
+rect = [300, 190, 1260, 600]
+token = "--accent"
+ctol = 6
+max = 0

@@ -1,0 +1,13 @@
+# A3 densities (F/mail-densities): the mock shows the columns; app steps pick compact. Unverified.
+mock = "mail-densities"
+theme = "light"
+steps = []
+
+[[probe]]
+id = "A3.compact-no-avatar"
+pkg = "A3"
+kind = "absent"
+rect = [300, 120, 340, 780]
+token = "--accent"
+ctol = 10
+max = 0

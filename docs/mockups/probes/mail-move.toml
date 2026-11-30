@@ -1,0 +1,17 @@
+# B3 Move flyout at (880,86), 300 wide (F/mail-move).
+mock = "mail-move"
+theme = "dark"
+steps = ["open 0", "tool move", "sleep 0.5"]
+
+[[probe]]
+id = "B3.flyout-left"
+pkg = "B3"
+kind = "edge"
+axis = "x"
+line = 150
+from = 860
+to = 1000
+token = "--popup"
+ctol = 2
+expect = 880
+tol = 4

@@ -1,0 +1,28 @@
+# B1 sidebar, header on (A/shell-sidebar-expanded). Steps unverified.
+mock = "shell-sidebar-expanded"
+theme = "light"
+steps = ["fold off"]
+
+[[probe]]
+id = "B1.compose-top-header-on"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 110
+from = 40
+to = 140
+token = "--accent"
+expect = 94
+tol = 2
+
+[[probe]]
+id = "B1.storage-bar"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 80
+from = 700
+to = 799
+token = "--accent"
+expect = 786
+tol = 3

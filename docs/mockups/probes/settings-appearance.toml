@@ -1,0 +1,12 @@
+# C1 settings, Appearance (A/settings-appearance).
+mock = "settings-appearance"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "sleep 0.8"]
+
+[[probe]]
+id = "C1.page-fill"
+pkg = "C1"
+kind = "color"
+at = [1000, 720]
+token = "--page"
+tol = 3

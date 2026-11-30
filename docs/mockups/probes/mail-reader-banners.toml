@@ -1,0 +1,15 @@
+# A2 banners (F/mail-reader-banners). Demo message 0 has banners.
+mock = "mail-reader-banners"
+theme = "dark"
+steps = ["open 0", "sleep 1.5"]
+
+[[probe]]
+id = "A2.banner-x"
+pkg = "A2"
+kind = "edge"
+axis = "x"
+line = 230
+from = 670
+to = 800
+expect = 742
+tol = 2
