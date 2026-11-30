@@ -22,13 +22,22 @@ use serde_json::{json, Value};
 
 /// The page list's width and its rows' height.
 pub const NAV_W: f32 = 200.0;
-const NAV_ROW: f32 = 30.0;
-const NAV_HEAD: f32 = 26.0;
+const NAV_ROW: f32 = 34.0;
+/// A group label's line under its 14 px of space (kit `.pane-label`, padding 12/4).
+const NAV_HEAD: f32 = 20.0;
 /// The page's title row, its side margin and the rows' column width at most.
 const TITLE_H: f32 = 64.0;
 const PAGE_PAD: f32 = 32.0;
 /// (The toolkit's single-page form is 600 px wide at most: the mockups' 820 is a toolkit ask.)
 const COLUMN_W: f32 = 600.0;
+/// The page title's size (tokens.css --text-display).
+const TITLE_PX: f32 = 28.0;
+
+/// The mockups' card fill (tokens.css --card-fill): the field colour on light, the bar on dark.
+fn card_fill(pal: &Palette) -> [u8; 3] {
+    let dark = pal.page.iter().map(|&c| c as u32).sum::<u32>() < 384;
+    if dark { pal.bar } else { pal.field }
+}
 
 /// What a change or a press asks of the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -316,6 +325,8 @@ impl Page {
         let mut style = Style::CLASSIC;
         style.backdrop = 0.0;
         style.caps_headings = false;
+        // the mockups' grey pill (kit `.seg.neutral`), not the accent
+        style.neutral_segments = true;
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
             self.form = Form::new("", rows).single_page().style(style);
@@ -687,14 +698,14 @@ impl Page {
             if Some(i) == pinned { continue; }
             let t = &self.tabs[i];
             if !filtered && !t.header.is_empty() && t.header != "-" {
-                y += 6.0;
-                p.text(Face::Semibold, text - 2.0, nav.x + 16.0, y + NAV_HEAD / 2.0, &t.header.to_uppercase(), pal.muted, nav.w - 24.0);
+                y += 14.0;
+                p.text(Face::Semibold, text - 2.0, nav.x + 16.0, y + NAV_HEAD / 2.0 - 4.0, &t.header, pal.muted, nav.w - 24.0);
                 y += NAV_HEAD;
             } else if !filtered && t.header == "-" {
                 p.fill(Rect::new(nav.x + 12.0, y + 6.0, nav.w - 24.0, 1.0), pal.line);
                 y += 13.0;
             }
-            let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW - 2.0);
+            let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW);
             y += NAV_ROW;
             if r.bottom() < nav.y || r.y > nav.bottom() { continue; }
             self.draw_nav_row(p, pal, i, r, text, radius);
@@ -711,7 +722,7 @@ impl Page {
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
         p.icon(tab_icon(&t.id), 14.0, r.x + 18.0 + indent, r.cy(), ink);
-        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, pal.text, r.w - 40.0 - indent);
+        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, ink, r.w - 40.0 - indent);
     }
 
     /// The page inline, as Bulwark's: its title at the top left, the rows below in a column of
@@ -722,11 +733,17 @@ impl Page {
     /// is the column, the panel is the card's own colour, and everything outside the body (the
     /// card's title, frame, shadow and footer) is clipped away.
     pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, text: f32, caret_on: bool) {
-        p.fill(page, pal.popup);
+        // the page colour around the column; the form (rows on its popup fill) is drawn with the
+        // card fill, so its body reads as the mockups' cards (tokens.css --card-fill)
+        p.fill(page, pal.page);
+        let mut card = *pal;
+        card.popup = card_fill(pal);
+        let pal = &card;
         let pad = PAGE_PAD.min(page.w * 0.06).round();
-        p.text(Face::Semibold, text + 13.0, page.x + pad, page.y + 38.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
+        p.text(Face::Semibold, TITLE_PX, page.x + pad, page.y + 38.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
-        if !sub.is_empty() { p.text(Face::Ui, text, page.x + pad, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
+        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad, page.y + 66.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
         let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 22.0 };
         let body_h = (page.bottom() - body_top).max(0.0);
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
