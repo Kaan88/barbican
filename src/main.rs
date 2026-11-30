@@ -760,6 +760,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
         (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
         (_, Some(t)) => gsearch::mailbox_search_filter(&t, None, mail::role_id),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
+        (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
         (Some(m), None) if m == unified::FOLDER_ID => json!({"unified": true}),
         (Some(m), None) => json!({"inMailbox": m}),
         _ => json!({}),

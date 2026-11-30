@@ -27,7 +27,6 @@ use super::{background, demo, icons, post, shot, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::{self, WinButton};
-use mdshared_ui::controls::display::{self, Avatar};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::focus::{self, Focus};
@@ -47,6 +46,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The setting that shows the sidebar's account head (lane C's settings row; off by default).
+const HEAD_KEY: &str = "sidebarAccountHead";
+
+/// The least time between two asks for the mail storage.
+const STORAGE_EVERY: Duration = Duration::from_secs(60);
 
 /// What has the keyboard: the panes F6 moves between (`G*`) and the stops inside them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -196,6 +201,17 @@ pub struct Shell {
     settings_page: Option<super::settings_page::Page>,
     /// The Files view and the composer's Files picker (v21).
     files: files_view::FilesUi,
+    /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
+    /// from the rail's avatar, as the mockups' mail-3pane).
+    show_head: bool,
+    /// The mail storage (used, limit) for the sidebar's meter; None: not known, no meter.
+    storage: Option<(u64, u64)>,
+    /// When the storage was last asked for (a folder reload asks again, at most this often).
+    storage_at: Option<std::time::Instant>,
+    /// A `g` pressed in the mail view, waiting for its second key (shortcuts::GO_TO_SEQUENCE).
+    go_armed: Option<std::time::Instant>,
+    /// `go_armed` as it was when the key now handled came (taken at every key).
+    go_live: Option<std::time::Instant>,
     /// Its body's caret in the last frame (the input method's place).
     comp_caret: Option<Rect>,
     /// The message just sent, held for undo.
@@ -306,6 +322,11 @@ impl Shell {
             composer: None,
             settings_page: None,
             files: Default::default(),
+            show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
+            storage: None,
+            storage_at: None,
+            go_armed: None,
+            go_live: None,
             comp_caret: None,
             undo: None,
             demo_out: composing::DemoOut::default(),
@@ -378,6 +399,7 @@ impl Shell {
         self.active = account;
         mail::forget_list();
         mail::install_mailboxes(&a.id, &a.scope, demo::mailboxes(account));
+        self.storage = Some(demo::mail_quota(account));
         self.tree.clear();
         self.open = None;
         self.tree_scroll = 0.0;
@@ -607,6 +629,9 @@ impl Shell {
             0
         });
         self.session = Session::Live { client: client.clone(), user: s.user.clone() };
+        self.storage = None;
+        self.storage_at = None;
+        self.refresh_storage();
         match load {
             Ok(load) => {
                 if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
@@ -627,6 +652,7 @@ impl Shell {
 
     /// The folders were (re)loaded: the tree, the counts, the title.
     fn folders_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.show_head = crate::settings::Settings::load().bool(HEAD_KEY, false);
         let rows = mail::folder_rows();
         let tags = mail::tag_rows();
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
@@ -788,8 +814,30 @@ impl Shell {
         });
     }
 
+    /// Asks the server for the mail storage (live session), at most once per `STORAGE_EVERY`:
+    /// at sign-in and with the folder reloads a push brings (new mail, deletes, moves).
+    fn refresh_storage(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        if self.storage_at.is_some_and(|t| t.elapsed() < STORAGE_EVERY) { return; }
+        self.storage_at = Some(std::time::Instant::now());
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let Ok(q) = c.quota() else { return };
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) || sh.storage == q { return; }
+                sh.storage = q;
+                // the meter took (or gave back) room at the tree's foot: keep the selection seen
+                let h = sh.side_parts(sh.frame(cx).side).tree.h;
+                sh.scroll_tree(0.0, h);
+                sh.reveal_selection(cx);
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     /// Reload the folders after a push (live session).
     fn reload_folders(&mut self) {
+        self.refresh_storage();
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
         let since = mail::mailboxes_since(&c, false);
@@ -1065,13 +1113,18 @@ impl Shell {
                 return (0..self.tree.strip().len()).map(|i| (i, layout::strip_item(s.items, &self.m, i)))
                     .find(|(_, r)| r.contains(x, y) && r.bottom() <= s.items.bottom()).map(|(i, _)| Target::Strip(i));
             }
-            let s = layout::side_parts(f.side, &self.m);
+            let s = self.side_parts(f.side);
             if s.head.contains(x, y) { return Some(Target::Head); }
             if s.compose.contains(x, y) { return Some(Target::Compose); }
             if s.fold.contains(x, y) { return Some(Target::Fold); }
             return self.tree.outline.row_at(s.tree, self.m.row_pitch, self.tree_scroll, x, y).map(Target::TreeRow);
         }
         None
+    }
+
+    /// The open sidebar's parts with the head and meter as set now.
+    fn side_parts(&self, side: Rect) -> layout::SideParts {
+        layout::side_parts(side, &self.m, self.show_head, self.storage.is_some())
     }
 
     fn has_folders(&self) -> bool { matches!(self.session, Session::Demo { .. } | Session::Live { .. }) }
@@ -1081,7 +1134,7 @@ impl Shell {
     fn target_rect(&self, cx: &Cx<'_, Msg>, t: Target) -> Option<Rect> {
         let (w, _) = cx.size();
         let f = self.frame(cx);
-        let side = layout::side_parts(f.side, &self.m);
+        let side = self.side_parts(f.side);
         let strip = layout::strip_parts(f.side, &self.m);
         Some(match t {
             // nothing on them changes with the pointer
@@ -1116,7 +1169,7 @@ impl Shell {
     /// Scrolls the tree so the selected row shows.
     fn reveal_selection(&mut self, cx: &Cx<'_, Msg>) {
         let Some(i) = self.tree.outline.selected_index() else { return };
-        let area = layout::side_parts(self.frame(cx).side, &self.m).tree;
+        let area = self.side_parts(self.frame(cx).side).tree;
         let rows = self.tree.outline.rows(self.m.row_pitch, area.h, self.tree_scroll);
         self.tree_scroll = rows.reveal(i);
     }
@@ -1214,7 +1267,7 @@ impl Shell {
             Target::Rail(RailItem::Files) => self.open_files(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
-            Target::Head => { let r = layout::side_parts(self.frame(cx).side, &self.m).head; self.open_menu(r, cx.high_contrast()); }
+            Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.high_contrast()); }
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
             Target::Fold => self.toggle_fold(cx),
             Target::Strip(i) => {
@@ -1232,8 +1285,8 @@ impl Shell {
     /// A press on tree row `i`: a section or the chevron folds, a folder opens.
     fn press_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize, x: f32, clicks: u32) {
         let Some(row) = self.tree.outline.visible().get(i).cloned() else { return };
-        let area = layout::side_parts(self.frame(cx).side, &self.m).tree;
-        let chev = Rect::new(area.x + 4.0 + row.depth as f32 * self.m.indent, 0.0, 18.0, 1.0);
+        let area = self.side_parts(self.frame(cx).side).tree;
+        let chev = if top_system(&row) { tail_chevron(area, &self.m) } else { Rect::new(area.x + 4.0 + row.depth as f32 * self.m.indent, 0.0, 18.0, 1.0) };
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         match &row.id {
             Key::Section(_) => { self.tree.outline.toggle(&row.id); }
@@ -1312,6 +1365,9 @@ impl Shell {
 
     /// Keys that no field took.
     fn key(&mut self, cx: &mut Cx<'_, Msg>, k: KeyPress) {
+        // a pending `g` lasts one key: the very next one (in the list or the reader) or nothing
+        // (any other key, a menu, a press, the focus moving all drop it)
+        self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         let Some(name) = k.name.clone() else { return };
         let focused = self.focus.focused();
@@ -1370,7 +1426,7 @@ impl Shell {
     }
 
     fn tree_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName) {
-        let area = layout::side_parts(self.frame(cx).side, &self.m).tree;
+        let area = self.side_parts(self.frame(cx).side).tree;
         let page = self.tree.outline.rows(self.m.row_pitch, area.h, self.tree_scroll).page();
         let key = match name {
             KeyName::Up => outline::Key::Up,
@@ -1630,6 +1686,14 @@ impl Shell {
                 if want != self.folded() { self.toggle_fold(cx); }
                 format!("folded {}", self.folded())
             }
+            "head" => {
+                // the sidebar's account head (the setting, so it outlasts a folder reload)
+                let want = match rest { "on" => true, "off" => false, _ => !self.show_head };
+                crate::settings::Settings::put(HEAD_KEY, Some(serde_json::Value::Bool(want)));
+                self.show_head = want;
+                cx.request_redraw_all();
+                format!("head {want}")
+            }
             "theme" if ["light", "dark", "system"].contains(&rest) => {
                 self.theme = rest.into();
                 self.system_dark = crate::platform::system_dark();
@@ -1674,10 +1738,10 @@ impl Shell {
                 _ => "usage: account N".into(),
             },
             "menu" => {
-                let r = if self.folded() {
+                let r = if self.folded() || !self.show_head {
                     layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
                 } else {
-                    layout::side_parts(self.frame(cx).side, &self.m).head
+                    self.side_parts(self.frame(cx).side).head
                 };
                 self.open_menu(r, cx.high_contrast());
                 cx.request_redraw_all();
@@ -1851,7 +1915,7 @@ impl Shell {
         }
         // the settings view's page list takes the side pane: the head, Compose and the tree are not there
         if has_folders && !(settings_on && !folded) {
-            if !folded { f.add_in_group(Fid::GSide, Fid::Head); }
+            if !folded && self.show_head { f.add_in_group(Fid::GSide, Fid::Head); }
             f.add_in_group(Fid::GSide, Fid::Compose);
             f.add_in_group(Fid::GSide, Fid::Tree);
             f.add_in_group(Fid::GSide, Fid::Fold);
@@ -1871,19 +1935,19 @@ impl Shell {
         let f = self.frame(cx);
         match id {
             Fid::Rail(i) => layout::rail_items(f.rail, &self.m).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
-            Fid::Head => Some(layout::side_parts(f.side, &self.m).head),
+            Fid::Head => Some(self.side_parts(f.side).head),
             Fid::Comp(p) => self.composer.as_ref().and_then(|k| k.rect(p)),
             Fid::Compose if self.folded() => Some(layout::strip_parts(f.side, &self.m).compose),
-            Fid::Compose => Some(layout::side_parts(f.side, &self.m).compose),
+            Fid::Compose => Some(self.side_parts(f.side).compose),
             Fid::Fold if self.folded() => Some(layout::strip_parts(f.side, &self.m).unfold),
-            Fid::Fold => Some(layout::side_parts(f.side, &self.m).fold),
+            Fid::Fold => Some(self.side_parts(f.side).fold),
             Fid::Tree if self.folded() => {
                 let s = layout::strip_parts(f.side, &self.m);
                 let i = self.tree.outline.selected().and_then(|k| self.tree.strip().iter().position(|x| x == k))?;
                 Some(layout::strip_item(s.items, &self.m, i))
             }
             Fid::Tree => {
-                let area = layout::side_parts(f.side, &self.m).tree;
+                let area = self.side_parts(f.side).tree;
                 let i = self.tree.outline.selected_index()?;
                 let r = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
                 Some(row_box(r, &self.m))
@@ -1958,11 +2022,8 @@ impl Shell {
     }
 
     fn avatar(&self, p: &mut Painter, r: Rect, name: &str) {
-        let mut pal = self.col.pal;
-        pal.accent = self.col.tile(name);
-        pal.on_accent = [255, 255, 255];
-        let ini = initials(name);
-        display::draw_avatar(p, &pal, r, Avatar::Initials(&ini));
+        // the kit's .av: a rounded square (radius 23%), as the list's tiles
+        mlist::draw_tile(p, &self.col, r, name, &initials(name));
     }
 
     fn draw_rail(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
@@ -1998,10 +2059,10 @@ impl Shell {
         if !self.has_folders() { return; }
         if self.settings_side() { return self.draw_settings_list(p, f); }
         if self.folded() { return self.draw_strip(cx, p, f); }
-        let s = layout::side_parts(f.side, &m);
-        // the account head
-        self.button_fill(p, s.head, Target::Head, self.menu.is_some());
-        if let Some(a) = self.accounts.get(self.active).cloned() {
+        let s = self.side_parts(f.side);
+        // the account head (when on)
+        if self.show_head { self.button_fill(p, s.head, Target::Head, self.menu.is_some()); }
+        if let Some(a) = self.accounts.get(self.active).cloned().filter(|_| self.show_head) {
             let av = Rect::new(s.head.x + 8.0, s.head.cy() - m.head_avatar / 2.0, m.head_avatar, m.head_avatar);
             self.avatar(p, av, &a.name);
             let tx = av.right() + 10.0;
@@ -2026,12 +2087,17 @@ impl Shell {
                 pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
             }
             let x = b.x + 4.0 + row.depth as f32 * m.indent;
-            let chev_cx = x + 8.0;
+            // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as
+            // the mockups: their icons line up, and one with subfolders has its chevron at the
+            // row's end instead, left of the count
+            let top = top_system(row);
+            let tail = if top && row.has_children { m.chevron + 10.0 } else { 0.0 };
+            let chev_cx = if top { tail_chevron(b, &m).cx() } else { x + 8.0 };
             let id = format!("tree:{:?}", row.id);
             if row.has_children {
                 glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = x + 26.0;
+            let icon_cx = if top { x + 9.0 } else { x + 26.0 };
             let text_x = icon_cx + 14.0;
             match &row.id {
                 Key::Section(sec) => {
@@ -2048,11 +2114,13 @@ impl Shell {
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
+                    let inbox = mail::mailbox_role(fid) == "inbox";
                     let face = if unread > 0 { Face::Semibold } else { Face::Ui };
-                    p.text(face, m.text, text_x, b.cy(), &folder.name, if folder.muted { pal.muted } else { pal.text }, b.right() - text_x - cw - 4.0);
+                    p.text(face, m.text, text_x, b.cy(), &folder.name, if folder.muted { pal.muted } else { pal.text }, b.right() - tail - text_x - cw - 4.0);
                     if !count.is_empty() {
-                        let (face, c) = if unread > 0 { (Face::Semibold, pal.accent) } else { (Face::Ui, pal.muted) };
-                        p.text_right(face, m.text_small, b.right() - 8.0, b.cy(), &count, c);
+                        // the mockups: the count is muted, but an unread Inbox's is the accent
+                        let (face, c) = if unread > 0 && inbox { (Face::Semibold, pal.accent) } else { (Face::Ui, pal.muted) };
+                        p.text_right(face, m.text_small, b.right() - tail - 8.0, b.cy(), &count, c);
                     }
                 }
             }
@@ -2062,9 +2130,20 @@ impl Shell {
         if let Some((track, thumb)) = rows.thumb(Rect::new(area.right() + 1.0, area.y, 6.0, area.h)) {
             mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, area.contains(self.content_pointer().0, self.content_pointer().1));
         }
-        // the fold button at the foot
+        // the fold button on its own row, then the storage meter at the foot
         self.button_fill(p, s.fold, Target::Fold, false);
         p.icon(icons::CHEV_DOUBLE, m.icon, s.fold.cx(), s.fold.cy(), pal.muted);
+        if let Some(meter) = s.meter {
+            let (text, frac) = crate::glance::quota_meter(self.storage);
+            let bar = layout::meter_bar(meter);
+            let ty = bar.y - 6.0 - 8.0;
+            p.text(Face::Ui, 12.0, meter.x, ty, "Storage", pal.muted, 60.0);
+            p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
+            if frac >= 0.0 {
+                p.rbox(bar, 2.0, pal.line);
+                if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
+            }
+        }
     }
 
     fn draw_compose(&self, p: &mut Painter, r: Rect, icon_only: bool) {
@@ -2234,6 +2313,12 @@ fn initials(name: &str) -> String {
     if words.len() == 2 { words.iter().flat_map(|c| c.to_uppercase()).collect() } else { app::initials(name) }
 }
 
+/// A top-level system folder row (Inbox, Starred, Drafts, ...: not under "Folders").
+fn top_system(row: &mdshared_ui::outline::Row<Key>) -> bool { row.depth == 0 && matches!(row.id, Key::Folder(_)) }
+
+/// The chevron of a top-level system folder with subfolders: at the row's end (x span of `r`).
+fn tail_chevron(r: Rect, m: &Metrics) -> Rect { Rect::new(r.right() - m.chevron - 10.0, r.y, m.chevron + 10.0, r.h) }
+
 /// The drawn row inside a row's pitch.
 fn row_box(r: Rect, m: &Metrics) -> Rect {
     Rect::new(r.x, r.y + ((m.row_pitch - m.row_h) / 2.0).floor(), r.w, m.row_h)
@@ -2253,6 +2338,7 @@ fn folder_icon(code: &str) -> &'static str {
         "\u{E8F8}" => icons::SPAM,
         "\u{E74D}" => icons::DELETE,
         "\u{E787}" => icons::CLOCK,
+        "\u{E734}" => icons::STAR,
         _ => icons::FOLDER,
     }
 }
@@ -2301,6 +2387,8 @@ impl App for Shell {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // a press (the focus moving, another pane, leaving the list) drops a pending `g`
+        if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.modal_event(cx, &event) {
             self.after(cx);
             return;
@@ -2432,7 +2520,7 @@ impl App for Shell {
             }
             Event::Wheel { dx, dy, .. } => {
                 let (px, py) = self.pointer;
-                let tree = layout::side_parts(f.side, &self.m).tree;
+                let tree = self.side_parts(f.side).tree;
                 if self.list_shown() && self.list_body(&f).contains(px, py) {
                     if self.mlist.scroll_by(dy) {
                         self.hover = self.target(cx, px, py);

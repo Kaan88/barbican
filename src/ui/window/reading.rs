@@ -325,7 +325,8 @@ impl Shell {
         if let Some(m) = self.rx.msg.clone() {
             let headers = m["headers"].as_array().cloned().unwrap_or_default();
             if let Some(sp) = crate::spam::analyze(&headers).filter(|s| s.verdict != "clean" && !self.rx.closed.contains("spam")) {
-                let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+                let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
+                let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &id) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Move to Junk") };
                 v.push(BannerView {
                     key: "spam".into(),
@@ -521,35 +522,61 @@ impl Shell {
     pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
         if ids.is_empty() { return; }
         let folder = self.open.clone().unwrap_or_default();
+        // a view over several mailboxes (Starred): each group of messages acts from its own
+        // folder's role (Delete in Trash is permanent, through the usual question; Spam in
+        // Spam is Not spam)
         let open = self.reader.guard.current().unwrap_or("").to_string();
+        let groups = mail::role_groups(&folder, &ids);
+        if groups.len() > 1 {
+            // star / read flip once, from the whole selection, for every group alike
+            let resolved = mail::resolve_toggle(&ids, action);
+            let action = resolved.as_str();
+            // one question for the whole selection, then every group unasked; the next message
+            // to open is worked out from the whole selection
+            let groups = actions::group_actions(groups, action);
+            if let Err(q) = mail::confirm_groups(&groups, action) {
+                self.rx.last = format!("asked: {q}");
+                self.status = q;
+                return cx.request_redraw_all();
+            }
+            self.status.clear();
+            for (_, g) in groups {
+                let p = actions::run_resolved(&g, action, &folder, &open, &ids);
+                self.applied(cx, p, &g, &open);
+            }
+            return cx.request_redraw_all();
+        }
         match actions::run_local(&ids, action, &folder, &open, &ids) {
             Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
-            Ok(p) => {
-                self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
-                self.status.clear();
-                self.after_local(cx, &p.plan, &open);
-                if let Session::Live { client, .. } = &self.session {
-                    let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-                    std::thread::spawn(move || {
-                        let res = mail::apply_remote(&c, &plan);
-                        post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) { return; }
-                            match res {
-                                Ok(()) => { sh.reload_folders(); sh.sync_list(); }
-                                Err(e) => {
-                                    actions::undo_counts(&deltas);
-                                    sh.status = format!("Could not {}: {e}", plan.action);
-                                    sh.rx.last = format!("{} failed: {e}", plan.action);
-                                    sh.folders_changed(cx);
-                                    sh.reload_list();
-                                    sh.reload_folders();
-                                }
-                            }
-                            cx.request_redraw_all();
-                        });
-                    });
-                }
-            }
+            Ok(p) => { self.status.clear(); self.applied(cx, p, &ids, &open); }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// An action done locally: the list and reader follow, then the server is told.
+    fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str) {
+        self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
+        self.after_local(cx, &p.plan, open);
+        if let Session::Live { client, .. } = &self.session {
+            let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
+            std::thread::spawn(move || {
+                let res = mail::apply_remote(&c, &plan);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    match res {
+                        Ok(()) => { sh.reload_folders(); sh.sync_list(); }
+                        Err(e) => {
+                            actions::undo_counts(&deltas);
+                            sh.status = format!("Could not {}: {e}", plan.action);
+                            sh.rx.last = format!("{} failed: {e}", plan.action);
+                            sh.folders_changed(cx);
+                            sh.reload_list();
+                            sh.reload_folders();
+                        }
+                    }
+                    cx.request_redraw_all();
+                });
+            });
         }
         cx.request_redraw_all();
     }
@@ -591,7 +618,8 @@ impl Shell {
         let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
         match t {
             Tool::Move => self.open_picker(cx, false),
             Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
@@ -608,12 +636,38 @@ impl Shell {
     pub(super) fn mail_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods, from_list: bool) -> bool {
         if mods.ctrl || mods.alt { return false; }
         let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
+        // Bulwark's go-to sequence: g, then i / s / t / d / a (shortcuts::resolve's mail keys)
+        if settings_single_keys() {
+            let ctx = crate::shortcuts::Ctx {
+                has_mail: self.reader.guard.current().is_some(), editor_open: false, has_contact: false, has_file: false,
+                single_keys: true, g_pending: self.go_live.take().is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
+            };
+            match crate::shortcuts::resolve(crate::shortcuts::Place::Mail, ctx, &text, mods.shift, false, false) {
+                crate::shortcuts::Action::ArmGo => { self.go_armed = Some(std::time::Instant::now()); return true; }
+                crate::shortcuts::Action::GoTo(to) => { self.go_armed = None; return self.go_to(cx, to); }
+                _ => {}
+            }
+        }
         match actions::key_do(&text) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
             None => return false,
         }
         true
+    }
+
+    /// The second key of a `g` sequence: the folder (or view) it names. False: there is none.
+    pub(super) fn go_to(&mut self, cx: &mut Cx<'_, Msg>, to: &str) -> bool {
+        let id = match to {
+            "starred" => Some(mail::STARRED.to_string()),
+            // no "All mail" view yet: Archive is the nearest (Bulwark's "all" is every message)
+            "all" => mail::role_id("archive"),
+            role => mail::role_id(role),
+        };
+        match id {
+            Some(id) => { self.open_folder(cx, &id); cx.request_redraw_all(); true }
+            None => false,
+        }
     }
 
     // ---------------- menus ----------------
@@ -632,7 +686,7 @@ impl Shell {
         let Some(first) = ids.first().and_then(|i| mail::email(i)).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone())) else { return };
         let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
         let unread = first["keywords"]["$seen"].as_bool() != Some(true);
-        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
         let mut items = Vec::new();
@@ -1308,3 +1362,6 @@ impl Shell {
         })
     }
 }
+
+/// Settings > Accessibility > Single-key shortcuts.
+fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcuts", true) }

@@ -95,7 +95,7 @@ pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> F
     let (list_r, list_grip, reader) = list.rects(content, Axis::Horizontal);
     Frame {
         title: Rect::new(0.0, 0.0, w, m.title_h),
-        search: search_rect(w, m, content.x),
+        search: search_rect(w, m, search_anchor(m, side, content.x)),
         rail: Rect::new(0.0, m.title_h, m.rail_w, (h - m.title_h).max(0.0)),
         side: side_r,
         side_grip,
@@ -104,6 +104,14 @@ pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> F
         list_grip,
         reader,
     }
+}
+
+/// Where the search field lines up: the content's left edge, except that folding a sidebar of
+/// the default width or wider leaves the field where the default sidebar puts it (294: the
+/// mockups' shell-sidebar-folded). Folding a narrower one lets it follow the content.
+pub fn search_anchor(m: &Metrics, side: &Splitter, content_x: f32) -> f32 {
+    let open_w = match side.hold() { Hold::A(w) => w, _ => m.sidebar_w };
+    if side.collapsed().is_some() && open_w >= m.sidebar_w { m.rail_w + m.sidebar_w } else { content_x }
 }
 
 /// The title row's search field: over the content (the mockups line it up with the list), after
@@ -171,25 +179,39 @@ pub fn rail_items(rail: Rect, m: &Metrics) -> Vec<(RailItem, Rect)> {
 /// The open sidebar's parts, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SideParts {
-    /// The account head (avatar, name, address, chevron): opens the account switcher.
+    /// The account head (avatar, name, address, chevron): opens the account switcher. Zero
+    /// height when the head is off (the default: accounts switch from the rail's avatar).
     pub head: Rect,
     pub compose: Rect,
     /// The folder tree's rows.
     pub tree: Rect,
-    /// The fold button at the foot.
+    /// The fold button, on its own row above the storage meter.
     pub fold: Rect,
+    /// The storage meter at the foot (text row, then the 4 px bar at its bottom), when shown.
+    pub meter: Option<Rect>,
 }
 
-pub fn side_parts(side: Rect, m: &Metrics) -> SideParts {
+/// The storage meter's height: 10 above, the 12 px caption row (16), 6, the 4 px bar, 10 below
+/// (the mockups' sidebar foot).
+pub const METER_H: f32 = 46.0;
+
+/// The meter's bar inside the meter rect: 4 tall, radius 2, 10 above the sidebar's foot.
+pub fn meter_bar(meter: Rect) -> Rect { Rect::new(meter.x, meter.bottom() - 14.0, meter.w, 4.0) }
+
+pub fn side_parts(side: Rect, m: &Metrics, head_on: bool, meter_on: bool) -> SideParts {
     let pad = m.side_pad;
     let inner_w = (side.w - 2.0 * pad).max(0.0);
-    let head = Rect::new(side.x + pad, side.y + 4.0, inner_w, m.head_h);
-    let compose = Rect::new(side.x + pad, head.bottom() + 2.0, (inner_w * 0.5).clamp(96.0, 140.0).min(inner_w), m.compose_h);
+    let head = if head_on { Rect::new(side.x + pad, side.y + 2.0, inner_w, m.head_h) } else { Rect::new(side.x + pad, side.y, inner_w, 0.0) };
+    // the head 2 under the title row (its 32 px avatar at y 50); Compose 6 under the title row
+    // with the head off (y 46), 4 under the head with it on (y 94)
+    let compose_y = if head_on { head.bottom() + 4.0 } else { side.y + 6.0 };
+    let compose = Rect::new(side.x + pad, compose_y, (inner_w * 0.5).clamp(96.0, 140.0).min(inner_w), m.compose_h);
     let tree_y = compose.bottom() + 10.0;
-    let foot_y = side.bottom() - m.foot_h;
+    let meter = meter_on.then(|| Rect::new(side.x + 10.0, side.bottom() - METER_H, (side.w - 20.0).max(0.0), METER_H));
+    let foot_y = meter.map(|r| r.y).unwrap_or(side.bottom()) - m.foot_h;
     let tree = Rect::new(side.x + pad, tree_y, inner_w, (foot_y - tree_y).max(0.0));
     let fold = Rect::new(side.x + pad, foot_y + ((m.foot_h - m.strip_btn) / 2.0).round(), m.strip_btn, m.strip_btn);
-    SideParts { head, compose, tree, fold }
+    SideParts { head, compose, tree, fold, meter }
 }
 
 /// The folded strip's parts: Compose at the top, the folder buttons, the unfold button at the foot.
@@ -264,6 +286,15 @@ mod tests {
         assert_eq!(search_rect(500.0, &M, 400.0), None);
         // at the usual width it lines up with the list
         assert_eq!(search_rect(1280.0, &M, 284.0).map(|r| r.x), Some(294.0));
+        // folding a sidebar of the first width keeps the field at 294; a narrower one lets it follow
+        let (mut side, _) = splitters(&M);
+        assert_eq!(search_anchor(&M, &side, M.rail_w + M.sidebar_w), 284.0);
+        side.toggle_collapse(Side::A);
+        assert_eq!(search_anchor(&M, &side, M.rail_w + M.strip_w), 284.0);
+        let (mut narrow, _) = splitters(&M);
+        narrow.set_position(180.0, 1228.0);
+        narrow.toggle_collapse(Side::A);
+        assert_eq!(search_anchor(&M, &narrow, M.rail_w + M.strip_w), M.rail_w + M.strip_w);
     }
 
     #[test]
@@ -281,9 +312,15 @@ mod tests {
     #[test]
     fn sidebar_parts_stack_without_overlap() {
         let side = Rect::new(52.0, 40.0, 232.0, 760.0);
-        let p = side_parts(side, &M);
-        assert!(p.head.bottom() <= p.compose.y && p.compose.bottom() <= p.tree.y && p.tree.bottom() <= p.fold.y);
-        assert!(p.fold.bottom() <= side.bottom());
+        for (head, meter) in [(false, false), (true, false), (false, true), (true, true)] {
+            let p = side_parts(side, &M, head, meter);
+            assert!(p.head.bottom() <= p.compose.y && p.compose.bottom() <= p.tree.y && p.tree.bottom() <= p.fold.y);
+            assert!(p.fold.bottom() <= p.meter.map(|r| r.y).unwrap_or(side.bottom()));
+        }
+        // the mockups: Compose at 46 with the head off, 94 with it on; the bar at 786 in an 800 window
+        assert_eq!(side_parts(side, &M, false, true).compose.y, 46.0);
+        assert_eq!(side_parts(side, &M, true, true).compose.y, 94.0);
+        assert_eq!(meter_bar(side_parts(side, &M, false, true).meter.unwrap()).y, 786.0);
         let s = strip_parts(Rect::new(52.0, 40.0, 48.0, 760.0), &M);
         assert!(s.compose.bottom() < s.items.y && s.items.bottom() < s.unfold.y);
         assert_eq!(strip_item(s.items, &M, 1).y - strip_item(s.items, &M, 0).y, M.strip_pitch);

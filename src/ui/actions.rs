@@ -80,16 +80,23 @@ pub struct Planned {
 /// the open message, `selection` all that was acted on.
 pub fn run_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Result<Planned, String> {
     if ids.is_empty() { return Err("Nothing selected.".into()); }
-    mail::confirm_action(ids.len(), action)?;
+    let destroys = action == "delete" && mail::delete_destroys(&mail::acting_role(folder, ids));
+    mail::confirm_action(ids, action, destroys)?;
     Ok(run_confirmed(ids, action, folder, open, selection))
 }
 
 /// [`run_local`] for an action that is not asked about (a notification's button: there is
 /// nowhere to press it again).
 pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
-    let action = mail::resolve_toggle(ids, action);
+    run_resolved(ids, &mail::resolve_toggle(ids, action), folder, open, selection)
+}
+
+/// [`run_confirmed`] with star / read already resolved (from a whole selection run in groups:
+/// every group goes the same way).
+pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
+    let action = action.to_string();
     let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
-    let role = mail::mailbox_role(folder);
+    let role = mail::acting_role(folder, ids);
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
     let read_after = action == "delete" && delete_how == "trash-and-read";
@@ -97,6 +104,16 @@ pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, sel
     mail::adjust_counts(&deltas);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
     Planned { plan, deltas }
+}
+
+/// A selection split by folder role (`mail::role_groups`) as the actions each group gets:
+/// Spam leaves what is in Junk alone and Not spam what is not; the rest act as asked.
+pub fn group_actions(groups: Vec<(String, Vec<String>)>, action: &str) -> Vec<(String, Vec<String>)> {
+    groups.into_iter().filter(|(role, _)| match action {
+        "spam" => role != "junk",
+        "notspam" => role == "junk",
+        _ => true,
+    }).collect()
 }
 
 /// The list's side of a phishing report that went through (the server marked the message and
@@ -264,6 +281,38 @@ pub fn links_off_at_open(m: &Value, carried: bool) -> bool { carried || crate::p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_star_on_a_mixed_selection_goes_one_way_for_every_group() {
+        use serde_json::json;
+        mail::install_mailboxes("acc", "acc", vec![
+            json!({"id": "in", "role": "inbox", "name": "Inbox"}), json!({"id": "ar", "role": "archive", "name": "Archive"})]);
+        let load = mail::start_list(json!({"hasKeyword": "$flagged"}));
+        let emails = vec![
+            json!({"id": "a", "threadId": "a", "mailboxIds": {"in": true}, "keywords": {"$seen": true}}),
+            json!({"id": "b", "threadId": "b", "mailboxIds": {"ar": true}, "keywords": {"$seen": true, "$flagged": true}}),
+        ];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 2, ..Default::default() });
+        let ids = vec!["a".to_string(), "b".to_string()];
+        // as act does: resolved once from the whole selection (the first is not starred: star)
+        let action = mail::resolve_toggle(&ids, "star");
+        assert_eq!(action, "star");
+        for (_, g) in mail::role_groups(mail::STARRED, &ids) {
+            let p = run_resolved(&g, &action, mail::STARRED, "", &ids);
+            assert_eq!(p.plan.action, "star", "the Archive group (already starred) is not flipped");
+        }
+        for id in &ids { assert_eq!(mail::email(id).unwrap()["keywords"]["$flagged"], true, "{id} starred"); }
+    }
+
+    #[test]
+    fn spam_on_a_mixed_selection_leaves_junk_alone() {
+        let g = |r: &str, i: &str| (r.to_string(), vec![i.to_string()]);
+        let groups = vec![g("inbox", "a"), g("junk", "b"), g("", "c")];
+        let ids = |v: Vec<(String, Vec<String>)>| v.into_iter().flat_map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(ids(group_actions(groups.clone(), "spam")), ["a", "c"]);
+        assert_eq!(ids(group_actions(groups.clone(), "notspam")), ["b"]);
+        assert_eq!(ids(group_actions(groups, "delete")), ["a", "b", "c"]);
+    }
     use serde_json::json;
 
     fn msg(id: &str, boxes: &[&str], seen: bool) -> Value {
