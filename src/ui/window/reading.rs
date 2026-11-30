@@ -17,7 +17,7 @@ use mdshared_ui::infobar::Severity;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Pick { Acct(Acct), Do(Cmd), From(usize) }
+pub enum Pick { Acct(Acct), Do(Cmd), From(usize), Schedule(i64) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
@@ -235,6 +235,12 @@ impl Shell {
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
         match res {
+            // a draft opens in the composer (Bulwark), unless one is open already
+            Ok((m, _, _)) if m["keywords"]["$draft"].as_bool() == Some(true) && self.composer.is_none() && self.view == RailItem::Mail => {
+                self.reader_closed();
+                self.compose_draft(cx, &m);
+                return cx.request_redraw_all();
+            }
             Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client),
             Err(_) => self.reader_closed(),
         }

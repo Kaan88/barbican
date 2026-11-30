@@ -237,6 +237,19 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     v
 }
 
+/// The demo's suggestion sources: its people as contacts, a group of three, and two addresses
+/// written to before.
+pub fn recipients() -> crate::recipients::Sources {
+    let addr = |n: &str| format!("{}@example.com", n.split(' ').next().unwrap_or("x").to_lowercase());
+    let contacts: Vec<(String, String)> = PEOPLE.iter().map(|n| (n.to_string(), addr(n))).collect();
+    let team = PEOPLE[..3].iter().map(|n| crate::recipients::Recipient { name: n.to_string(), email: addr(n), group: None }).collect();
+    crate::recipients::Sources {
+        contacts,
+        groups: vec![("demo-group-team".into(), "Project team".into(), team)],
+        recent: vec![("".into(), "orders@shop.example.net".into()), ("Quinn Avery".into(), "quinn@partner.example.org".into())],
+    }
+}
+
 /// The files a message with attachments carries: one to three of a few kinds.
 fn attachments_of(r: u64) -> Vec<Value> {
     const FILES: [(&str, &str, u64); 5] = [
