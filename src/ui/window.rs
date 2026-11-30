@@ -1632,6 +1632,13 @@ impl Shell {
     }
 
     /// The search field's first refusal of an event; true when it took it.
+    /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
+    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() }
+
+    /// The composer's dialog (lane C's send warnings): the hook lane C fills, e.g. with
+    /// `self.composer.as_ref().is_some_and(composer::modal_open)`.
+    fn composer_modal(&self) -> bool { false }
+
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
         let focused = self.focus.is_focused(Fid::Search);
@@ -2426,7 +2433,8 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && self.search_event(cx, &event) {
+        // a dialog up (the window's or the composer's) has the keyboard: the title row's search does not
+        if self.menu.is_none() && !self.modal_open() && self.search_event(cx, &event) {
             self.after(cx);
             return;
         }
