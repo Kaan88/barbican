@@ -1,11 +1,10 @@
 # Mail, three panes, reading pane right (dark), as the audit's F/mail-3pane pair.
 # Numbers from mockup-audit/fix-plan.md: A1, B1, B2, A3, A2 accept lines.
-# The mock has no account header: steps turn it off (Appearance row 13, sidebarAccountSwitcher).
-# On 619dd96 the setting is stored but the shell still draws the header, so B1.compose-top and
-# B1.inbox-row-top depend on B1 wiring that setting (they measure the header-off layout).
+# The mock has no account header: the step turns it off (setting sidebarAccountHead, off by
+# default since B1; "head off" is the automation command that sets it).
 mock = "mail-3pane"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "open 0", "sleep 1.5"]
+steps = ["head off", "open 0", "sleep 1.5"]
 
 [[probe]]
 id = "A1.page-left"
@@ -112,6 +111,26 @@ rect = [236, 140, 272, 330]
 token = "--text"
 ctol = 3
 max = 0
+
+# only an unread Inbox's count is the accent: none in the other counts, some in the Inbox's
+# (a system folder with subfolders has its chevron at the row's end, its count left of it)
+[[probe]]
+id = "B1.counts-not-accent"
+pkg = "B1"
+kind = "absent"
+rect = [216, 116, 266, 420]
+token = "--accent"
+ctol = 24
+max = 0
+
+[[probe]]
+id = "B1.inbox-count-accent"
+pkg = "B1"
+kind = "present"
+rect = [216, 92, 270, 112]
+token = "--accent"
+ctol = 40
+min = 3
 
 [[probe]]
 id = "B2.tab-all-x"
