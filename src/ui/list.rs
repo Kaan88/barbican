@@ -325,7 +325,9 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let pal = cols.pal;
     let dense = r.h < 40.0;
     let b = Rect::new(r.x + 6.0, r.y, r.w - 14.0, if dense { r.h } else { r.h - 2.0 });
-    if st.selected {
+    // while the rows show ticks the tick says which are selected (kit: no .on fill then)
+    let on = st.selected && !st.ticks;
+    if on {
         p.rbox(b, m.radius, pal.on);
         let inset = if dense { (b.h / 2.0 - 6.0).max(4.0) } else { 10.0 };
         p.rbox(Rect::new(b.x, b.y + inset, 3.0, b.h - 2.0 * inset), 1.5, pal.accent);
@@ -336,7 +338,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     }
     if st.cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
     // the unread dot, left 4 at the middle of the row; not on the selected row
-    if row.unread && !st.selected { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    if row.unread && !on { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
