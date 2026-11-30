@@ -677,7 +677,14 @@
      "label": "Show total message count",
      "desc": "Show the total message count next to folders and tags, alongside the unread count. Disable to show only unread counts.",
      "key": "showFolderTotalCount",
-     "default": true
+     "default": false
+    },
+    {
+     "kind": "toggle",
+     "label": "Show account header in sidebar",
+     "desc": "Show the account name and avatar at the top of the sidebar. When off, switch accounts from the avatar on the navigation rail.",
+     "key": "sidebarAccountHead",
+     "default": false
     },
     {
      "kind": "toggle",
