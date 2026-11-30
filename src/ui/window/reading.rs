@@ -522,6 +522,23 @@ impl Shell {
     pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
         if ids.is_empty() { return; }
         let folder = self.open.clone().unwrap_or_default();
+        // a view over several mailboxes (Starred): each group of messages acts from its own
+        // folder's role (Delete in Trash is permanent, through the usual question; Spam in
+        // Spam is Not spam)
+        let groups = mail::role_groups(&folder, &ids);
+        if groups.len() > 1 {
+            for (role, g) in groups {
+                let a = match action { "spam" | "notspam" => if role == "junk" { "notspam" } else { "spam" }, a => a };
+                self.act_group(cx, g, a, &folder);
+            }
+            cx.request_redraw_all();
+            return;
+        }
+        self.act_group(cx, ids, action, &folder);
+    }
+
+    fn act_group(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str) {
+        let folder = folder.to_string();
         let open = self.reader.guard.current().unwrap_or("").to_string();
         match actions::run_local(&ids, action, &folder, &open, &ids) {
             Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
@@ -614,12 +631,12 @@ impl Shell {
         if settings_single_keys() {
             let ctx = crate::shortcuts::Ctx {
                 has_mail: self.reader.guard.current().is_some(), editor_open: false, has_contact: false, has_file: false,
-                single_keys: true, g_pending: self.go_armed.is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
+                single_keys: true, g_pending: self.go_live.take().is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
             };
             match crate::shortcuts::resolve(crate::shortcuts::Place::Mail, ctx, &text, mods.shift, false, false) {
                 crate::shortcuts::Action::ArmGo => { self.go_armed = Some(std::time::Instant::now()); return true; }
                 crate::shortcuts::Action::GoTo(to) => { self.go_armed = None; return self.go_to(cx, to); }
-                _ => self.go_armed = None,
+                _ => {}
             }
         }
         match actions::key_do(&text) {

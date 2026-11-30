@@ -967,11 +967,51 @@ pub fn is_virtual_folder(id: &str) -> bool { id.starts_with("__") || id == crate
 /// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
 pub fn acting_role(folder: &str, ids: &[String]) -> String {
     if !is_virtual_folder(folder) { return mailbox_role(folder); }
-    let mut roles = ids.iter().filter_map(|i| email(i)).map(|m| {
-        m["mailboxIds"].as_object().and_then(|o| o.keys().map(|k| mailbox_role(k)).find(|r| !r.is_empty())).unwrap_or_default()
-    });
+    let mut roles = ids.iter().map(|i| message_role(i));
     let Some(first) = roles.next() else { return String::new() };
     if roles.all(|r| r == first) { first } else { String::new() }
+}
+
+/// The role a message acts from: "trash" or "junk" only when that is the one mailbox it is in,
+/// else the first other role among its mailboxes ("" for a folder of the user's own).
+pub fn message_role(id: &str) -> String {
+    let Some(m) = email(id) else { return String::new() };
+    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default();
+    roles_role(&roles)
+}
+
+fn roles_role(roles: &[String]) -> String {
+    if roles.len() == 1 && (roles[0] == "trash" || roles[0] == "junk") { return roles[0].clone(); }
+    roles.iter().find(|r| !r.is_empty() && *r != "trash" && *r != "junk").cloned().unwrap_or_default()
+}
+
+/// The messages of an action grouped by the role they act from (one group outside a view over
+/// several mailboxes), in first-seen order.
+pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
+    if !is_virtual_folder(folder) { return vec![(mailbox_role(folder), ids.to_vec())]; }
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for id in ids {
+        let r = message_role(id);
+        match out.iter_mut().find(|(g, _)| *g == r) {
+            Some((_, v)) => v.push(id.clone()),
+            None => out.push((r, vec![id.clone()])),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::roles_role;
+    fn v(x: &[&str]) -> Vec<String> { x.iter().map(|s| s.to_string()).collect() }
+    #[test]
+    fn trash_or_junk_only_when_alone() {
+        assert_eq!(roles_role(&v(&["trash"])), "trash");
+        assert_eq!(roles_role(&v(&["junk"])), "junk");
+        assert_eq!(roles_role(&v(&["trash", "inbox"])), "inbox");
+        assert_eq!(roles_role(&v(&["", "trash"])), "");
+        assert_eq!(roles_role(&v(&["archive"])), "archive");
+    }
 }
 
 /// The list filter for a folder (virtual folders included), optionally searched.

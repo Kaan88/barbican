@@ -210,6 +210,8 @@ pub struct Shell {
     storage_at: Option<std::time::Instant>,
     /// A `g` pressed in the mail view, waiting for its second key (shortcuts::GO_TO_SEQUENCE).
     go_armed: Option<std::time::Instant>,
+    /// `go_armed` as it was when the key now handled came (taken at every key).
+    go_live: Option<std::time::Instant>,
     /// Its body's caret in the last frame (the input method's place).
     comp_caret: Option<Rect>,
     /// The message just sent, held for undo.
@@ -324,6 +326,7 @@ impl Shell {
             storage: None,
             storage_at: None,
             go_armed: None,
+            go_live: None,
             comp_caret: None,
             undo: None,
             demo_out: composing::DemoOut::default(),
@@ -1362,6 +1365,9 @@ impl Shell {
 
     /// Keys that no field took.
     fn key(&mut self, cx: &mut Cx<'_, Msg>, k: KeyPress) {
+        // a pending `g` lasts one key: the very next one (in the list or the reader) or nothing
+        // (any other key, a menu, a press, the focus moving all drop it)
+        self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         let Some(name) = k.name.clone() else { return };
         let focused = self.focus.focused();
@@ -2381,6 +2387,8 @@ impl App for Shell {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // a press (the focus moving, another pane, leaving the list) drops a pending `g`
+        if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.modal_event(cx, &event) {
             self.after(cx);
             return;
