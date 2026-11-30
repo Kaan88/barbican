@@ -543,6 +543,9 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
     ])
 }
 
+/// The demo's mail storage (used, limit): the mockups' "2.1 GB of 10 GB".
+pub fn mail_quota(_account: usize) -> (u64, u64) { (2_100_000_000, 10_000_000_000) }
+
 /// The demo drive's quota: (used, total).
 pub fn files_quota(account: usize) -> Option<(u64, u64)> {
     files(account).map(|f| (f.iter().filter_map(|n| n["size"].as_u64()).sum(), 2_000_000_000))

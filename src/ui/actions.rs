@@ -89,7 +89,7 @@ pub fn run_local(ids: &[String], action: &str, folder: &str, open: &str, selecti
 pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
     let action = mail::resolve_toggle(ids, action);
     let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
-    let role = mail::mailbox_role(folder);
+    let role = mail::acting_role(folder, ids);
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
     let read_after = action == "delete" && delete_how == "trash-and-read";

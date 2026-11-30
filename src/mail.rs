@@ -137,7 +137,7 @@ fn count_text(role: &str, unread: i64, total: i64) -> String {
 pub fn folder_rows() -> Vec<Folder> {
     let prefs = crate::settings::Settings::load();
     let colorful = prefs.bool("colorfulSidebarIcons", false);
-    let totals = prefs.bool("showFolderTotalCount", true);
+    let totals = prefs.bool("showFolderTotalCount", false);
     let style = crate::a11y::A11y::from(&prefs.prefs, crate::a11y::System::default()).unread_style;
     // per-folder settings kept under Bulwark's keys (src/folders.rs)
     let modes = crate::folders::decode_count_modes(prefs.prefs.get(crate::folders::KEY_COUNT_MODES));
@@ -188,6 +188,13 @@ pub fn folder_rows() -> Vec<Folder> {
                     quiet: look.mutes.muted(look.account, id),
                 });
                 if !collapsed { walk(id, d + 1, ch, col, out, colorful, totals, look); }
+                // the mockups: a Starred view under Inbox (every message with $flagged)
+                if role == "inbox" && d == 0 {
+                    out.push(Folder {
+                        id: STARRED.into(), name: "Starred".into(), icon: "\u{E734}".into(), depth: 0,
+                        unread: 0, total: 0, color: rgb(0xfbbf24), count: "".into(), chevron: 0, muted: false, pinned: false, quiet: false,
+                    });
+                }
                 if role == "drafts" && d == 0 {
                     out.push(Folder {
                         id: "__scheduled".into(), name: "Scheduled".into(), icon: "\u{E787}".into(), depth: 0,
@@ -942,12 +949,39 @@ fn unified_text(filter: &Value) -> Option<String> {
     filter["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from)
 }
 
+/// The sidebar's Starred view (not a mailbox: the flagged mail of every folder).
+pub const STARRED: &str = "__starred";
+
+/// Starred: flagged mail of every folder but Trash and Spam (as the global search,
+/// `gsearch::global_mail_filter`).
+fn starred_filter() -> Value {
+    let skip: Vec<String> = ["trash", "junk"].iter().filter_map(|r| role_id(r)).collect();
+    if skip.is_empty() { json!({"hasKeyword": "$flagged"}) }
+    else { json!({"operator": "AND", "conditions": [{"hasKeyword": "$flagged"}, {"inMailboxOtherThan": skip}]}) }
+}
+
+/// Whether a folder id is a view over several mailboxes (Starred, Scheduled, All inboxes).
+pub fn is_virtual_folder(id: &str) -> bool { id.starts_with("__") || id == crate::unified::FOLDER_ID }
+
+/// The role an action on `ids` acts from: the open folder's, or in a view over several
+/// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
+pub fn acting_role(folder: &str, ids: &[String]) -> String {
+    if !is_virtual_folder(folder) { return mailbox_role(folder); }
+    let mut roles = ids.iter().filter_map(|i| email(i)).map(|m| {
+        m["mailboxIds"].as_object().and_then(|o| o.keys().map(|k| mailbox_role(k)).find(|r| !r.is_empty())).unwrap_or_default()
+    });
+    let Some(first) = roles.next() else { return String::new() };
+    if roles.all(|r| r == first) { first } else { String::new() }
+}
+
 /// The list filter for a folder (virtual folders included), optionally searched.
 pub fn folder_filter(folder: &str, text: Option<&str>) -> Value {
     let text = text.map(str::trim).filter(|t| !t.is_empty());
     match (folder, text) {
         (crate::unified::FOLDER_ID, t) => json!({"unified": true, "text": t}),
         ("__scheduled", _) => json!({"scheduled": true}),
+        (STARRED, None) => starred_filter(),
+        (STARRED, Some(t)) => json!({"operator": "AND", "conditions": [starred_filter(), crate::gsearch::mailbox_search_filter(t, None, role_id)]}),
         // the query syntax (from:, has:attachment, before:, in:trash, ...) as JMAP conditions
         (f, Some(t)) => crate::gsearch::mailbox_search_filter(t, Some(f), role_id),
         (f, None) => json!({"inMailbox": f}),
@@ -1366,7 +1400,7 @@ pub struct ApplyPlan {
 /// to open skips all of it). UI thread.
 pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> ApplyPlan {
     // in Trash delete is permanent; in Junk only with permanentlyDeleteJunk (Bulwark)
-    let current_role = mailbox_role(folder);
+    let current_role = acting_role(folder, ids);
     let junk_permanent = crate::settings::bool_pref("permanentlyDeleteJunk", false);
     let permanent = action == "delete" && (current_role == "trash" || (current_role == "junk" && junk_permanent));
     // rows of a shared/group account (unified inbox) go out with that account's id

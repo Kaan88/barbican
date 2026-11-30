@@ -325,7 +325,8 @@ impl Shell {
         if let Some(m) = self.rx.msg.clone() {
             let headers = m["headers"].as_array().cloned().unwrap_or_default();
             if let Some(sp) = crate::spam::analyze(&headers).filter(|s| s.verdict != "clean" && !self.rx.closed.contains("spam")) {
-                let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+                let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
+                let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &id) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Move to Junk") };
                 v.push(BannerView {
                     key: "spam".into(),
@@ -591,7 +592,8 @@ impl Shell {
         let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
         match t {
             Tool::Move => self.open_picker(cx, false),
             Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
@@ -608,12 +610,38 @@ impl Shell {
     pub(super) fn mail_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods, from_list: bool) -> bool {
         if mods.ctrl || mods.alt { return false; }
         let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
+        // Bulwark's go-to sequence: g, then i / s / t / d / a (shortcuts::resolve's mail keys)
+        if settings_single_keys() {
+            let ctx = crate::shortcuts::Ctx {
+                has_mail: self.reader.guard.current().is_some(), editor_open: false, has_contact: false, has_file: false,
+                single_keys: true, g_pending: self.go_armed.is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
+            };
+            match crate::shortcuts::resolve(crate::shortcuts::Place::Mail, ctx, &text, mods.shift, false, false) {
+                crate::shortcuts::Action::ArmGo => { self.go_armed = Some(std::time::Instant::now()); return true; }
+                crate::shortcuts::Action::GoTo(to) => { self.go_armed = None; return self.go_to(cx, to); }
+                _ => self.go_armed = None,
+            }
+        }
         match actions::key_do(&text) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
             None => return false,
         }
         true
+    }
+
+    /// The second key of a `g` sequence: the folder (or view) it names. False: there is none.
+    pub(super) fn go_to(&mut self, cx: &mut Cx<'_, Msg>, to: &str) -> bool {
+        let id = match to {
+            "starred" => Some(mail::STARRED.to_string()),
+            // no "All mail" view yet: Archive is the nearest (Bulwark's "all" is every message)
+            "all" => mail::role_id("archive"),
+            role => mail::role_id(role),
+        };
+        match id {
+            Some(id) => { self.open_folder(cx, &id); cx.request_redraw_all(); true }
+            None => false,
+        }
     }
 
     // ---------------- menus ----------------
@@ -632,7 +660,7 @@ impl Shell {
         let Some(first) = ids.first().and_then(|i| mail::email(i)).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone())) else { return };
         let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
         let unread = first["keywords"]["$seen"].as_bool() != Some(true);
-        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
         let mut items = Vec::new();
@@ -1308,3 +1336,6 @@ impl Shell {
         })
     }
 }
+
+/// Settings > Accessibility > Single-key shortcuts.
+fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcuts", true) }
