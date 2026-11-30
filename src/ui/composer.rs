@@ -41,6 +41,8 @@ pub enum Part {
     Body,
     From,
     CcBcc,
+    /// The "Bcc" link beside "Cc": the two rows, the keyboard in Bcc.
+    BccLink,
     Send,
     Attach,
     /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
@@ -113,9 +115,17 @@ pub struct Composer {
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
     pub own_domains: Vec<String>,
+    /// The bin was pressed once on a draft with something in it: a second press within
+    /// [`DISCARD_ARM`] discards (the note asks for it).
+    pub discard_armed: Option<std::time::Instant>,
     parts: Vec<(Part, Rect)>,
     body_rect: Rect,
 }
+
+/// How long the bin's first press waits for the second.
+pub const DISCARD_ARM: std::time::Duration = std::time::Duration::from_secs(4);
+/// The note while the bin waits for its second press.
+pub const DISCARD_NOTE: &str = "Press again to discard";
 
 impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
@@ -147,6 +157,7 @@ impl Composer {
             sending: None,
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::own_addresses()),
+            discard_armed: None,
             parts: Vec::new(),
             body_rect: Rect::default(),
         }
@@ -372,9 +383,10 @@ impl Composer {
         let mut v = Vec::new();
         if compose::from_list().len() > 1 { v.push(Part::From); }
         v.extend(self.shown_fields().into_iter().map(Part::Field));
-        if !self.show_cc { v.push(Part::CcBcc); }
+        if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
+        v.extend((0..compose::attachment_rows().len().min(u16::MAX as usize)).map(|i| Part::AttRemove(i as u16)));
         v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard, Part::Close]);
         v
     }
@@ -396,6 +408,26 @@ impl Composer {
     pub fn any_menu_open(&self) -> bool {
         self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
+    }
+
+    /// The bin pressed: true when it should discard now (blank, or the second press in time);
+    /// otherwise it waits for the second press and the note says so.
+    pub fn arm_discard(&mut self, now: std::time::Instant) -> bool {
+        if self.is_blank() || self.discard_armed.is_some_and(|t| now.duration_since(t) < DISCARD_ARM) {
+            self.disarm();
+            return true;
+        }
+        self.discard_armed = Some(now);
+        self.note = DISCARD_NOTE.into();
+        self.note_error = false;
+        false
+    }
+
+    /// Anything else happened (or the wait ran out): the bin starts over. True when it was armed.
+    pub fn disarm(&mut self) -> bool {
+        let was = self.discard_armed.take().is_some();
+        if self.note == DISCARD_NOTE { self.note.clear(); }
+        was
     }
 
     /// Whether anything is typed (closing an untouched composer keeps nothing).
@@ -440,7 +472,8 @@ const CARET_W: f32 = 32.0;
 
 /// The warning fill and edge of an external recipient's chip (tokens.css `--warning-fill`, and
 /// `--warning-line`: the warning ink at 45% over the fill).
-fn warning(pal: &Palette) -> (Rgb, Rgb) {
+fn warning(pal: &Palette, hc: bool) -> (Rgb, Rgb) {
+    if hc { return (pal.warn_bg, pal.warn); }
     let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
     (fill, mix(fill, pal.warn, 0.45))
 }
@@ -451,10 +484,12 @@ fn hairline(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32) {
 }
 
 /// A round avatar tile with the name's first letter (kit `.av` in a `.token`).
-fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str) {
-    p.rbox(r, r.w / 2.0, cols.tile(name));
+/// High contrast: the palette's accent and its ink instead of the tile colours.
+fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str, hc: bool) {
+    let (fill, ink) = if hc { (cols.pal.accent, cols.pal.on_accent) } else { (cols.tile(name), [255, 255, 255]) };
+    p.rbox(r, r.w / 2.0, fill);
     let letter: String = name.trim().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    p.text_center(Face::Semibold, (r.w * 0.56).round(), r, &letter, [255, 255, 255]);
+    p.text_center(Face::Semibold, (r.w * 0.56).round(), r, &letter, ink);
 }
 
 /// The file tile colour of an attachment (kit `.bg-pdf` and the rest) and its glyph.
@@ -492,7 +527,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     p.text(Face::Semibold, m.text_body, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
     let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
     button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
-    p.icon(icons::CROSS, 12.0, cr.cx(), cr.cy(), pal.text);
+    p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
     c.parts.push((Part::Close, cr));
     y += HEAD_H;
     hairline(p, pal, x, y - 1.0, w);
@@ -502,13 +537,23 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // ---- From: the identity (a menu when there is a choice)
     {
         let from = compose::from_list();
-        let label = from.get(c.from_index).cloned().unwrap_or_default();
+        // a sender of its own (a catch-all reply, a draft's From) wins over the identity
+        let label = match &c.from_override {
+            Some((n, e)) if n.trim().is_empty() => e.clone(),
+            Some((n, e)) => format!("{n} <{e}>"),
+            None => from.get(c.from_index).cloned().unwrap_or_default(),
+        };
         p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
         let tw = p.measure(Face::Ui, m.text, &label).min((right - x0 - 60.0).max(0.0));
         let more = from.len() > 1;
         let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 28.0 + if more { 22.0 } else { 0.0 }).min(right - x0), ROW_H - 12.0);
         if more && hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
-        avatar(p, cols, Rect::new(x0, y + ROW_H / 2.0 - 8.0, 16.0, 16.0), &label);
+        if label.is_empty() {
+            // the identities are still being read
+            p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, "Loading\u{2026}", pal.muted, right - x0);
+        } else {
+            avatar(p, cols, Rect::new(x0, y + ROW_H / 2.0 - 8.0, 16.0, 16.0), &label, look.high_contrast);
+        }
         p.text(Face::Ui, m.text, x0 + 22.0, y + ROW_H / 2.0, &label, pal.text, tw);
         if more {
             p.icon(icons::DOWN, 12.0, x0 + 22.0 + tw + 12.0, y + ROW_H / 2.0, pal.muted);
@@ -520,19 +565,24 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // ---- the form: chips, then the field for what is typed
     let mut sugg_anchor: Option<Rect> = None;
     let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
-    let (wfill, wline) = warning(pal);
+    let (wfill, wline) = warning(pal, look.high_contrast);
     for fld in c.shown_fields() {
         let top = y;
         p.text(Face::Ui, m.text, label_x, top + ROW_H / 2.0, fld.label(), pal.muted, LABEL_W);
         let mut fr_right = right;
         if fld == Fld::To && !c.show_cc {
-            // "Cc  Bcc": one stop, both open the two rows
-            let lw = p.measure(Face::Ui, m.text_small, "Cc   Bcc") + 12.0;
-            let lr = Rect::new(right - lw, top + 6.0, lw, ROW_H - 12.0);
-            if hot(Part::CcBcc) { p.rbox(lr, m.radius, pal.hover); }
-            p.text_center(Face::Ui, m.text_small, lr, "Cc   Bcc", pal.accent);
-            c.parts.push((Part::CcBcc, lr));
-            fr_right = lr.x - 8.0;
+            // "Cc" and "Bcc": each opens the two rows, the keyboard going to its own
+            let mut lx = right;
+            for (part, label) in [(Part::BccLink, "Bcc"), (Part::CcBcc, "Cc")] {
+                let lw = p.measure(Face::Ui, m.text_small, label) + 12.0;
+                lx -= lw;
+                let lr = Rect::new(lx, top + 6.0, lw, ROW_H - 12.0);
+                if hot(part) { p.rbox(lr, m.radius, pal.hover); }
+                p.text_center(Face::Ui, m.text_small, lr, label, pal.accent);
+                c.parts.push((part, lr));
+                lx -= 2.0;
+            }
+            fr_right = lx - 8.0;
         }
         let (cl, cr) = (x0, fr_right);
         let mut ly = top + 4.0;
@@ -569,7 +619,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
                 _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
             };
             p.frame(r, CHIP_H / 2.0, bg, edge);
-            avatar(p, cols, Rect::new(r.x + 3.0, r.cy() - 8.0, 16.0, 16.0), &chip.label);
+            avatar(p, cols, Rect::new(r.x + 3.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
             p.text(Face::Ui, m.text_small, r.x + 3.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 50.0).max(0.0));
             let xr = Rect::new(r.right() - 21.0, r.y + 3.0, 18.0, 18.0);
@@ -615,40 +665,68 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // ---- the footer, and the attachment tray over it
     let foot_top = area.bottom() - FOOT_H;
     let atts = compose::attachment_rows();
-    let tray_h = if atts.is_empty() { 0.0 } else { 8.0 + 32.0 + 8.0 };
+    // the cards wrap onto up to three lines (fewer when the window is short); what does not fit
+    // is counted at the end of the last line
+    let max_lines = (((foot_top - y - 120.0) / 38.0).floor() as i32).clamp(1, 3);
+    let more_w = p.measure(Face::Ui, m.text_small, "+999 more") + 8.0;
+    let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
+    let mut hidden = 0usize;
+    {
+        let (mut ax, mut line) = (x + ROW_PAD, 0i32);
+        for (i, (name, size, _)) in atts.iter().enumerate() {
+            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
+            let sw = p.measure(Face::Ui, m.text_small, size);
+            let cw = (4.0 + 24.0 + 8.0 + nw + 8.0 + sw + 8.0 + 20.0 + 6.0).min(right - x - ROW_PAD);
+            if ax + cw > right && ax > x + ROW_PAD { line += 1; ax = x + ROW_PAD; }
+            let last = line == max_lines - 1;
+            let rest = i + 1 < atts.len();
+            if line >= max_lines || (last && rest && ax + cw + 6.0 + more_w > right && ax > x + ROW_PAD) {
+                hidden = atts.len() - i;
+                break;
+            }
+            cards.push((i, ax, line as f32, cw, nw));
+            ax += cw + 6.0;
+        }
+    }
+    let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
+    let tray_h = if atts.is_empty() { 0.0 } else { 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
     let tray_top = foot_top - tray_h;
-    // ---- the body: on the page, no frame and no ring
-    let body_r = Rect::new(x, y, w, (tray_top - y).max(40.0));
-    let inner = Rect::new(body_r.x + BODY_PAD_X, body_r.y + BODY_PAD_Y, (body_r.w - 2.0 * BODY_PAD_X).max(1.0), (body_r.h - BODY_PAD_Y - 4.0).max(1.0));
+    // ---- the body: on the page, no frame and no ring; it never reaches into the tray
+    let body_h = (tray_top - y).max(0.0);
+    let inner = Rect::new(x + BODY_PAD_X, y + BODY_PAD_Y.min(body_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - BODY_PAD_Y - 4.0).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
+    let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
+    p.restore(clip);
+    // the keyboard's place in the body (keyboard or high contrast): the underline on its top
+    if focused && strong { p.fill(Rect::new(x, y - 2.0, w, 2.0), pal.accent); }
     if !atts.is_empty() {
         hairline(p, pal, x, tray_top, w);
-        let mut ax = x + ROW_PAD;
-        let ay = tray_top + 8.0;
         let card = cols.card_fill();
-        for (i, (name, size, badge)) in atts.iter().enumerate() {
-            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
-            let sw = p.measure(Face::Ui, m.text_small, size);
-            let cw = 4.0 + 24.0 + 8.0 + nw + 8.0 + sw + 8.0 + 20.0 + 6.0;
-            if ax + cw > right && ax > x + ROW_PAD { break; }
-            let r = Rect::new(ax, ay, cw, 32.0);
+        for &(i, ax, line, cw, nw) in &cards {
+            let (name, size, badge) = &atts[i];
+            let r = Rect::new(ax, tray_top + 8.0 + line * 38.0, cw, 32.0);
             p.frame(r, 6.0, card, pal.line);
             let (tile, glyph) = file_tile(badge);
             let tr = Rect::new(r.x + 4.0, r.y + 4.0, 24.0, 24.0);
+            let (tile, gink) = if look.high_contrast { (pal.accent, pal.on_accent) } else { (tile, [255, 255, 255]) };
             p.rbox(tr, 4.0, tile);
-            p.icon(glyph, 14.0, tr.cx(), tr.cy(), [255, 255, 255]);
+            p.icon(glyph, 14.0, tr.cx(), tr.cy(), gink);
+            let nw = nw.min((r.w - 72.0).max(0.0));
             p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), name, pal.text, nw);
-            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, sw);
+            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 34.0 - (tr.right() + 16.0 + nw)).max(0.0));
             let xr = Rect::new(r.right() - 26.0, r.y + 6.0, 20.0, 20.0);
             if hot(Part::AttRemove(i as u16)) { p.rbox(xr, 4.0, pal.hover); }
             p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
-            ax += cw + 6.0;
+        }
+        if hidden > 0 {
+            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 8.0, tray_top + 8.0 + c.2 * 38.0 + 16.0)).unwrap_or((x + ROW_PAD, tray_top + 24.0));
+            p.text(Face::Ui, m.text_small, lx, ly, &format!("+{hidden} more"), pal.muted, more_w);
         }
     }
     hairline(p, pal, x, foot_top, w);
@@ -656,7 +734,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // Send, joined to the schedule caret (Bulwark's split Send button)
     let send_label = c.busy.unwrap_or("Send");
     let tw = p.measure(Face::Semibold, m.text, send_label);
-    let sr = Rect::new(x + ROW_PAD, by, SEND_W.max(tw + 16.0 + 6.0 + 28.0), button::HEIGHT);
+    let sr = Rect::new(x + ROW_PAD, by, SEND_W, button::HEIGHT);
     button::draw(p, pal, sr, "", button::Kind::Primary, lk(Part::Send));
     let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
     if c.busy.is_none() {
@@ -664,7 +742,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         p.icon(icons::SEND, 16.0, gx + 8.0, sr.cy(), ink);
         p.text(Face::Semibold, m.text, gx + 22.0, sr.cy(), send_label, ink, tw + 1.0);
     } else {
-        p.text(Face::Semibold, m.text, sr.cx() - tw / 2.0, sr.cy(), send_label, ink, tw + 1.0);
+        // the busy label in Send's own 96 px (the footer does not shift)
+        let room = sr.w - 12.0;
+        p.text(Face::Semibold, m.text, sr.cx() - tw.min(room) / 2.0, sr.cy(), send_label, ink, room);
     }
     c.parts.push((Part::Send, sr));
     let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
@@ -858,6 +938,26 @@ mod tests {
         let ch = c.chips(Fld::To);
         assert!(!c.external(&ch[0]));
         assert!(c.external(&ch[1]));
+    }
+
+    #[test]
+    fn the_bin_asks_twice_for_a_draft_with_something_in_it() {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let t0 = std::time::Instant::now();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        assert!(c.arm_discard(t0), "blank: at once");
+        c.set_text(Fld::Subject, "Hello");
+        assert!(!c.arm_discard(t0));
+        assert_eq!(c.note, DISCARD_NOTE);
+        assert!(c.arm_discard(t0 + std::time::Duration::from_secs(1)));
+        assert!(c.note.is_empty());
+        // the wait ran out: it asks again
+        assert!(!c.arm_discard(t0));
+        assert!(!c.arm_discard(t0 + DISCARD_ARM + std::time::Duration::from_millis(1)));
+        // another action in between: it starts over
+        assert!(c.disarm());
+        assert!(c.note.is_empty());
+        assert!(!c.arm_discard(t0));
     }
 
     #[test]

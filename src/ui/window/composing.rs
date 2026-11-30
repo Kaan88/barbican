@@ -265,8 +265,14 @@ impl Shell {
         if let Event::Key(kp) = event {
             if !busy && self.composer_field_key(cx, focused, kp) { return true; }
         }
+        // a pointer over the open suggestion list is the list's, not the field or body under it
+        let over_sugg = match *event {
+            Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } =>
+                matches!(self.composer.as_ref().and_then(|k| k.part_at(x, y)), Some(CPart::Sugg(_))),
+            _ => false,
+        };
         // the fields and the body first: their own presses, keys, menus and timers
-        if !busy {
+        if !busy && !over_sugg {
             let src = self.comp.rcpt.clone();
             let k = self.composer.as_mut().unwrap();
             for fld in k.shown_fields() {
@@ -278,6 +284,7 @@ impl Shell {
                     FieldOutcome::Edited => {
                         k.recip_edited(fld, src.as_deref());
                         k.note.clear();
+                        k.discard_armed = None;
                         cx.request_redraw_all();
                         return true;
                     }
@@ -298,7 +305,7 @@ impl Shell {
             let area = k.body_area(&self.m, scale);
             match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
-                AreaOutcome::Edited => { k.body_dirty = true; k.note.clear(); return true; }
+                AreaOutcome::Edited => { k.body_dirty = true; k.note.clear(); k.discard_armed = None; return true; }
                 AreaOutcome::Find => {
                     k.open_find();
                     self.focus.focus(Fid::Comp(CPart::Find));
@@ -422,15 +429,20 @@ impl Shell {
         let busy = self.composer.as_ref().and_then(|c| c.busy);
         if busy.is_some() && !(part == CPart::Close && busy == Some("Saving\u{2026}")) { return; }
         let src = self.comp.rcpt.clone();
+        // any other action: the bin's first press is forgotten
+        if part != CPart::Discard { if let Some(k) = self.composer.as_mut() { k.disarm(); } }
         match part {
             CPart::Send => self.compose_send(cx, None),
             CPart::Close => self.compose_close(cx),
-            CPart::Discard => self.compose_discard(cx),
+            CPart::Discard => {
+                let now = std::time::Instant::now();
+                if self.composer.as_mut().is_some_and(|k| k.arm_discard(now)) { self.compose_discard(cx); }
+            }
             CPart::Attach => self.compose_attach(cx),
             CPart::FromFiles => self.open_file_picker(cx),
-            CPart::CcBcc => {
+            CPart::CcBcc | CPart::BccLink => {
                 if let Some(k) = self.composer.as_mut() { k.show_cc = true; }
-                self.focus.focus(Fid::Comp(CPart::Field(Fld::Cc)));
+                self.focus.focus(Fid::Comp(CPart::Field(if part == CPart::BccLink { Fld::Bcc } else { Fld::Cc })));
             }
             CPart::From => {
                 let list = compose::from_list();
@@ -702,6 +714,8 @@ impl Shell {
     /// The autosave tick: a draft is saved two seconds after the last change.
     pub(super) fn autosave_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(k) = self.composer.as_mut() else { return };
+        // the bin's first press waits only so long
+        if k.discard_armed.is_some_and(|t| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
