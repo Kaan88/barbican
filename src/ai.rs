@@ -49,10 +49,17 @@ fn key_of(text: &str) -> String {
 
 impl Config {
     pub fn load() -> Config {
-        let v: Value = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
         // the first load is at startup, before a settings file can be imported: a key entry an
         // earlier build wrote without its origin is bound to the address it is used with now
         crate::assistant::config::bind_unbound_keys();
+        Config { key: crate::secrets::get(SECRET).map(|s| key_of(&s)).unwrap_or_default(), ..Config::load_local() }
+    }
+
+    /// The file's part only: the key is left empty and the keystore is not read (the settings
+    /// page in the demo and under automation). Never `save` what this gave: it would store the
+    /// empty key.
+    pub fn load_local() -> Config {
+        let v: Value = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
         let provider = (v["provider"].as_i64().unwrap_or(0) as i32).clamp(0, 1);
         let d = DEFAULTS[provider as usize];
         Config {
@@ -60,7 +67,7 @@ impl Config {
             base: v["base"].as_str().unwrap_or(d.0).into(),
             model: v["model"].as_str().unwrap_or(d.1).into(),
             lang: v["lang"].as_str().unwrap_or("English").into(),
-            key: crate::secrets::get(SECRET).map(|s| key_of(&s)).unwrap_or_default(),
+            key: String::new(),
             show_clean_spam: v["showCleanSpam"].as_bool().unwrap_or(true),
             actions: (v["actions"].as_i64().unwrap_or(1) as i32).clamp(0, 2),
             instructions: v["instructions"].as_str().unwrap_or("").into(),

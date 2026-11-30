@@ -10,6 +10,7 @@
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod composing;
 mod reading;
+mod settings_view;
 mod system;
 
 use reading::Pick;
@@ -55,6 +56,8 @@ pub enum Fid {
     Sign(signin::Part),
     /// A part of the composer.
     Comp(super::composer::Part),
+    /// The settings page (U8).
+    Settings,
 }
 
 /// What the pointer is over.
@@ -184,6 +187,8 @@ pub struct Shell {
     rx: reading::Rx,
     /// The composer (U6), in the content area while it is open.
     composer: Option<super::composer::Composer>,
+    /// The settings view (U8), while it is or was last open.
+    settings_page: Option<super::settings_page::Page>,
     /// Its body's caret in the last frame (the input method's place).
     comp_caret: Option<Rect>,
     /// The message just sent, held for undo.
@@ -291,6 +296,7 @@ impl Shell {
             web: None,
             rx: reading::Rx::default(),
             composer: None,
+            settings_page: None,
             comp_caret: None,
             undo: None,
             demo_out: composing::DemoOut::default(),
@@ -404,6 +410,8 @@ impl Shell {
     /// The session's composer and held message go with the session (nothing of one account
     /// may be saved or sent through another).
     fn drop_composer(&mut self) {
+        // and the settings view, which shows the account's lines (U8)
+        if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         crate::compose::clear_identities();
         self.undo = None;
@@ -1192,7 +1200,8 @@ impl Shell {
                 let r = layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.high_contrast()); }
             }
-            Target::Rail(i) if i.is_view() => { self.view = i; self.status.clear(); }
+            Target::Rail(RailItem::Settings) => self.open_settings(),
+            Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = layout::side_parts(self.frame(cx).side, &self.m).head; self.open_menu(r, cx.high_contrast()); }
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
@@ -1585,6 +1594,7 @@ impl Shell {
         let rest = rest.trim();
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
+        if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -1817,6 +1827,7 @@ impl Shell {
             v
         } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
+        let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -1836,6 +1847,7 @@ impl Shell {
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
+        if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
         f.end_frame();
     }
 
@@ -1952,7 +1964,7 @@ impl Shell {
                 if name.is_empty() { p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), pal.text); } else { self.avatar(p, a, &name); }
                 continue;
             }
-            let on = it == self.view && it.is_view();
+            let on = it == self.view && (it.is_view() || it == RailItem::Settings);
             self.button_fill(p, r, t, on);
             if on {
                 p.rbox(Rect::new(f.rail.x + 3.0, r.y + m.mark_bar_inset, m.mark_bar_w, r.h - 2.0 * m.mark_bar_inset), 1.5, pal.accent);
@@ -2112,6 +2124,7 @@ impl Shell {
         if let Session::Restoring = &self.session {
             return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]);
         }
+        if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
         if self.view != RailItem::Mail {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
@@ -2278,6 +2291,10 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && self.search_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !self.signed_out() && self.settings_event(cx, &event) {
             self.after(cx);
             return;
         }

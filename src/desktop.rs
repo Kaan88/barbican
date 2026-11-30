@@ -1,8 +1,8 @@
 //! Desktop preferences, notification routing and update settings.
 use crate::{jmap::Client, notify, platform, settings, updater};
 
-/// Close to tray is on unless the settings say otherwise, until the settings view (U8) brings
-/// its toggle; the old app's default was off.
+/// Close to tray is on unless the settings say otherwise (Settings > Desktop app, U8); the old
+/// app's default was off. Which default stays is the owner's call.
 pub const CLOSE_TO_TRAY_DEFAULT: bool = true;
 
 /// Settings (prefs.json keys, all per computer like Bulwark's DesktopOsSettings).

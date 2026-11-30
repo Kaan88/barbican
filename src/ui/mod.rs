@@ -33,6 +33,7 @@ pub mod popup;
 pub mod post;
 pub mod reader_pane;
 pub mod shot;
+pub mod settings_page;
 pub mod signin;
 pub mod timers;
 pub mod webview;

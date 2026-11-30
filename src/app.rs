@@ -413,6 +413,8 @@ pub struct NewMailPrefs {
     pub sound: bool,
     /// notificationSoundChoice (lib/notification-sound.ts).
     pub tone: notify::Tone,
+    /// desktop.notificationPreview (default on): the sender, subject and preview in the toast.
+    pub preview: bool,
 }
 
 impl NewMailPrefs {
@@ -422,6 +424,7 @@ impl NewMailPrefs {
             dnd: p.bool("doNotDisturb", false),
             sound: p.bool("emailNotificationSound", true),
             tone: notify::chosen_tone(p),
+            preview: p.bool(notify::PREVIEW_KEY, true),
         }
     }
 }
@@ -432,7 +435,7 @@ pub fn new_mail_note(p: &NewMailPrefs, batch: &[notify::NewMail], login: &str, a
     if !p.enabled || p.dnd { return None; }
     let mut n = notify::mail_note(batch, login, p.sound, archive)?;
     n.tone = p.tone;
-    Some(n)
+    Some(if p.preview { n } else { notify::without_content(n, batch.len()) })
 }
 
 /// Desktop notification for newly arrived unread inbox mail (Bulwark: emailNotificationsEnabled,
@@ -669,6 +672,22 @@ mod tests {
         assert!(new_mail_note(&of(&[("emailNotificationsEnabled", false)]), &batch, "me", true).is_none());
         assert!(!new_mail_note(&of(&[("emailNotificationSound", false)]), &batch, "me", true).unwrap().sound);
         assert!(new_mail_note(&of(&[]), &[], "me", true).is_none());
+    }
+
+    #[test]
+    fn hidden_preview_keeps_the_message_out_of_the_toast() {
+        let m = |id: &str| notify::NewMail { id: id.into(), mailbox: "mb".into(), sender: "Ada".into(), subject: "Plans".into(), preview: "secret".into() };
+        let of = |on: bool| NewMailPrefs::of(&settings::Settings::with_prefs([(notify::PREVIEW_KEY.to_string(), json!(on))].into_iter().collect()));
+        let shown = new_mail_note(&of(true), &[m("e1")], "me", true).unwrap();
+        assert!(shown.body.contains("Plans") && shown.title == "Ada");
+        let one = new_mail_note(&of(false), &[m("e1")], "me", true).unwrap();
+        assert_eq!((one.title.as_str(), one.body.as_str()), ("New mail", ""));
+        // the click and the buttons still work
+        assert_eq!(one.context, shown.context);
+        assert_eq!(one.actions, shown.actions);
+        let two = new_mail_note(&of(false), &[m("e2"), m("e1")], "me", true).unwrap();
+        assert_eq!((two.title.as_str(), two.body.as_str()), ("2 new messages", ""));
+        assert!(NewMailPrefs::of(&settings::Settings::with_prefs(Default::default())).preview);
     }
 
     #[test]

@@ -82,6 +82,7 @@ impl Shell {
     /// One composer at a time: a second one would reset the first's state and drop its text.
     fn composer_busy(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.composer.is_none() { return false; }
+        self.leave_settings();
         self.status = "Send or close the message you are writing first.".into();
         if self.view != RailItem::Mail { self.view = RailItem::Mail; }
         cx.request_redraw_all();
@@ -131,6 +132,9 @@ impl Shell {
         // the own domains before the session's addresses are known: the login's
         if c.own_domains.is_empty() { c.own_domains = crate::trust::own_domains(&[self.compose_login().0]); }
         let first = if c.text(Fld::To).trim().is_empty() { CPart::Field(Fld::To) } else { CPart::Body };
+        // from Settings (Compose, a mailto): the composer is in the Mail view
+        self.leave_settings();
+        self.view = RailItem::Mail;
         self.composer = Some(c);
         self.menu = None;
         self.rx.draft = None;

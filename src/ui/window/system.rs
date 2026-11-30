@@ -268,6 +268,7 @@ impl Shell {
     /// Where the message is now comes from the list or from the server (it may have moved since
     /// the notification, or be gone). `fresh`: the account was switched to just now.
     fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
+        self.leave_settings();
         self.view = RailItem::Mail;
         self.menu = None;
         let then = self.view_now(&r.id);

@@ -373,6 +373,17 @@ pub fn mail_note(batch: &[NewMail], account: &str, sound: bool, archive: bool) -
     })
 }
 
+/// Show the message in notifications (sender, subject, preview): off keeps them out of toasts,
+/// which Windows can show on the lock screen (Barbican's own; Bulwark has none).
+pub const PREVIEW_KEY: &str = "desktop.notificationPreview";
+
+/// A mail note with its message left out: only how many came, with the buttons and the click as
+/// they were (the window opens the message itself).
+pub fn without_content(n: Note, count: usize) -> Note {
+    let title = if count > 1 { format!("{count} new messages") } else { "New mail".to_string() };
+    Note { title, body: String::new(), ..n }
+}
+
 /// Calendar reminder hook for the calendar: "Team call" / "In 10 min · Personal".
 /// Activations come back with context "event:<id>" and action "open" (or a snooze id
 /// "snooze-5|10|15" the calendar handles).

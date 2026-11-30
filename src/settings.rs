@@ -778,6 +778,13 @@ impl Settings {
                         out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes Barbican's registration for mailto: links from this account.", "Remove"));
                     }
                 }
+                if tab == "notifications" {
+                    // Barbican's own: Windows can show a toast on the lock screen
+                    let at = out.iter().position(|r| r.key == "emailNotificationSound").map_or(out.len(), |i| i + 1);
+                    out.insert(at, toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
+                        "The sender, subject and first lines. Turn it off to show only \"New mail\": Windows can show notifications on the lock screen.",
+                        self.bool(crate::notify::PREVIEW_KEY, true)));
+                }
                 if tab == "calendar" {
                     out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views open."));
                 }

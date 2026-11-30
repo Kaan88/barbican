@@ -577,7 +577,26 @@ Last fixes: `jmap::api_url_ok` now needs exactly the base's scheme, host and por
 
 ## U5
 
-**Done** (with "## U5 tray and notifications" below). Where the review notes further down say otherwise, that section is the current state: the risky-attachment question is a modal dialog now.
+**Done** (with "## U8a settings view (v19-u8-settings, 2026-11-30)
+
+Chosen after U6 because U7 is after the switch (UI-TOOLKIT-EVAL) and U8 needs only U4; it does not touch the composer (U6b runs beside it).
+
+* Settings on the rail opens the view in the content area: the page list at the left (Bulwark's groups: top, Mail, Apps, bottom; it scrolls with the wheel), the page at the right in the toolkit's `settings::Form` (one page, no backdrop, small-caps headings). Pages and rows are `Settings::rows`, as in the old app; a change is applied and saved at once (`Settings::set`). `ui/settings_page.rs` (model, tests), `ui/window/settings_view.rs` (window side); window.rs has only the hooks.
+* Text rows are applied when the keyboard leaves them or on Enter, not at each key.
+* Close to tray: its switch is on Settings > Desktop app (`desktop.closeToTray`, read at each close). The default stays ON (`CLOSE_TO_TRAY_DEFAULT`): the owner decides.
+* New: Notifications > "Show the message in notifications" (`desktop.notificationPreview`, default on). Off: a mail toast says only "New mail" or "N new messages", with no sender, subject or preview (Windows can show toasts on the lock screen); its buttons and its click are unchanged (`notify::without_content`, test).
+* Start with Windows calls `desktop::setting_changed` (autostart) in a live session only; the demo and the automation refuse it with a line. The AI and admin pages, and the keys kept with the AI key (`ai.*`, `admin.key`, `spam.showClean`, `desktop.renderMode`), need the keystore: hidden or refused outside a live session (`ai::Config::load_local` reads the file without the keystore).
+* Buttons: Sign out and Reset accessibility work; the rest say "not built yet (U8)". Multi-line rows (trusted senders, AI instructions, prompts) show an Edit button that says it comes later. Read-only values show on a button.
+* A session end drops the page (it holds the account's lines) and goes back to Mail.
+* Automation: `settings open|state|tabs|tab ID|rows|set N VALUE|press N|nav N|close`.
+
+Checked: `cargo test` 1388 passed (5 new); release build no warnings; background demo (profile v19, never foreground): Desktop app page, close to tray off then on (the `desk` probe follows), Start with Windows refused in the demo, the preview switch off then `new-mail 1` gives "New mail" with an empty body, a text row typed and applied on Tab, the Edit line on trusted senders, Escape clears the line, Sign out from the Account page. Not checked: the list's wheel scroll (no wheel probe), a live session (keystore pages, autostart, update buttons), real mouse and IME input.
+
+Review fixes (merged main 730305a with U6b first): keys reach the page only while the focus ring is on it (`Fid::Settings`; a press on the page or opening it puts it there) and a key the form does not use goes on to the window's shortcuts; Compose or a mailto from Settings opens the composer in the Mail view; Theme, Density, Mail layout and Toolbar position apply at once (`Act::Applied`); text typed is applied on every way out (reopening Settings, composer busy, a notification click); Start with Windows registers before it saves, so a refusal leaves it as it was; Escape in a text box puts back the old text. Checked: 1395 tests; demo: theme light/dark live, Tab x4 to Sign out then F6 + Enter does not sign out, Compose from Settings shows the composer.
+
+Left (U8b and on): the settings search; the page list in the side pane as in `docs/mockups/settings-shell.html` (now in the content area; the folder tree stays); multi-line rows; the other buttons (export/import/reset, cache refresh, mailto registration, update check/download, contacts import/export, sender icons); the server pages (Out of office, Filters, Recover, Password) whose rows come from `server_settings` loads not yet wired; account lines in a live session beyond the remembered client; reminder toasts still show the event title with previews off; notices, notification centre, update banner, command palette, shortcuts sheet (the rest of U8).
+
+## U5 tray and notifications" below). Where the review notes further down say otherwise, that section is the current state: the risky-attachment question is a modal dialog now.
 
 Built (reader on mdshared-ui 30f3dcd, `native_children(true)`):
 * `src/ui/webview.rs`: the HTML view is a hidden, unfocused wry =0.57.2 child (`build_as_child`, `register_child_with_bounds`), fed by `msgload::fetch_for_open` + `prepared_body`. One shell page; each message is revealed by sequence number (`ready:N` / `revealed:N` over IPC). Link policy (`link_action`: browser / compose for mailto / refuse), navigation lock (`navigation` over `mailview::nav_decision`), links-off carried from the open page (`actions::links_off_at_open`). Shortcuts in the page come back through `AcceleratorKeyPressed` (`accel_key`; copy, select all, cut, paste, undo and redo stay with the page). Screenshots composite `CapturePreview`, so they hold the real page.
