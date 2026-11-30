@@ -192,8 +192,6 @@ pub struct Shell {
     tab: Tab,
     /// The list head's parts as last drawn (their widths follow the text).
     head_geo: Vec<(HeadPart, Rect)>,
-    /// Messages opened on this visit to an Unread / Starred tab: they stay listed.
-    tab_seen: HashSet<String>,
     /// The head button whose menu is open (drawn pressed).
     head_menu: Option<HeadPart>,
     /// The selection bar's actions that did not fit (its "..." menu).
@@ -329,7 +327,6 @@ impl Shell {
             searching: None,
             tab: Tab::All,
             head_geo: Vec::new(),
-            tab_seen: HashSet::new(),
             head_menu: None,
             sel_hidden: Vec::new(),
             demo_now: 0,
@@ -699,7 +696,6 @@ impl Shell {
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
         if self.open.as_deref() != Some(id) { self.tab = Tab::All; }
-        self.tab_seen.clear();
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
@@ -758,9 +754,8 @@ impl Shell {
 
     /// The same list changed (a page, a sync, a mark): the rows again, the place kept.
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
-        let mut rows = mail::list_rows();
-        self.keep_tab_rows(&mut rows);
-        self.mlist.rebuild(rows);
+        if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
+        self.mlist.rebuild(mail::list_rows());
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if self.mlist.index_of(&id).is_none() && !self.reading { self.close_reader(cx); }
@@ -930,6 +925,8 @@ impl Shell {
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
     /// message from the demo or a worker, and the mark as read by the setting.
     fn open_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
+        if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
         let me = self.me();
         let seq = self.reader.opening(id, listed.as_ref(), &me);
@@ -2318,17 +2315,17 @@ impl Shell {
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
         let body = self.list_body(f);
-        // until the list draws its own empty state (A5)
-        if self.mlist.rows.is_empty() {
-            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
-            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
-            if self.pane_off && self.searching.is_none() { return; }
-        }
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
         let (px, py) = self.content_pointer();
         let pointer_in = body.contains(px, py);
         mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
+        // over the list's own fill, until the list draws its own empty state (A5)
+        if self.mlist.rows.is_empty() {
+            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
+            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
+            if self.pane_off && self.searching.is_none() { return; }
+        }
         if self.pane_off {
             // the focus layout's hint, as the mockup has it
             let r = Rect::new(body.x, body.bottom(), body.w, HINT_H);

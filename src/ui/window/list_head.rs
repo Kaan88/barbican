@@ -106,22 +106,8 @@ impl Shell {
         DemoList::Search(hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect())
     }
 
-    /// On Unread or Starred, rows that leave the tab while this visit lasts (the open message
-    /// once it is read, the ones read before it) stay where they were until the user leaves
-    /// the tab or the folder.
-    pub(super) fn keep_tab_rows(&mut self, rows: &mut Vec<mail::Mail>) {
-        if self.tab == Tab::All { return; }
-        if let Some(id) = self.reader.guard.current() { self.tab_seen.insert(id.to_string()); }
-        for (i, old) in self.mlist.rows.iter().enumerate() {
-            if self.tab_seen.contains(&old.id) && !rows.iter().any(|r| r.id == old.id) {
-                rows.insert(i.min(rows.len()), old.clone());
-            }
-        }
-    }
-
     /// The list shown again from the top (a tab, refresh in the demo).
     fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.tab_seen.clear();
         if self.searching.is_some() {
             self.searching = None;
             self.run_search(cx, false);
