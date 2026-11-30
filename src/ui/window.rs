@@ -1109,9 +1109,12 @@ impl Shell {
         let Some(m) = self.menu.as_mut() else { return false };
         match *event {
             Event::PointerMove { x, y } => {
-                // beside the menu too: the highlight leaves with the pointer
-                if m.pointer(x, y) { cx.request_redraw_all(); }
-                if owned { self.drop_hover(cx); }
+                // beside the menu too: the highlight leaves with the pointer (the toolkit's
+                // routing; `owned` also holds while the menu is not placed yet)
+                let out = m.route_pointer(x, y);
+                if out.changed { cx.request_redraw_all(); }
+                if owned || out.over { self.drop_hover(cx); }
+                return owned || out.over;
             }
             // a press outside only closes the menu
             Event::Press { x, y, button: Button::Left, .. } => {
@@ -1123,8 +1126,9 @@ impl Shell {
                     if let Some(a) = m.chosen() { self.menu_chose(cx, a); }
                 }
             }
+            // over the menu only (the host's wheel event carries no point: the last move's)
             Event::Wheel { dy, .. } => {
-                if m.scroll_by(-dy) { cx.request_redraw_all(); }
+                if m.route_wheel(self.pointer.0, self.pointer.1, -dy).changed { cx.request_redraw_all(); }
             }
             _ => {}
         }
@@ -1136,10 +1140,6 @@ impl Shell {
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
         match t {
             Target::Caption(WinButton::Close) => self.close_window(cx),
-            // both go through `ShowWindow`, which activates: a background window keeps its size
-            Target::Caption(WinButton::Max | WinButton::Min) if self.background => {
-                self.status = "maximize/minimize skipped (background window)".into();
-            }
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
@@ -1480,7 +1480,6 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.background { background::keep(cx.window(), false); }
         // the stops follow the state now, not only at the next frame (a key before it lands on
         // what is there)
         let has_search = self.frame(cx).search.is_some();
@@ -2166,8 +2165,6 @@ impl App for Shell {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
-        // before the host shows the window (after `start`): shown, it must not be activated
-        if self.background { background::keep(cx.window(), true); }
         cx.set_backdrop(Backdrop::Mica, &self.col.pal);
         crate::set_dark(self.dark());
         self.blink = platform::caret_blink_time();
@@ -2242,8 +2239,6 @@ impl App for Shell {
                 if self.focus.is_focused(Fid::Search) && t != Some(Target::Search) { self.focus.blur(); }
                 self.focus.pointer_used();
                 match t {
-                    // maximizes (`ShowWindow`, activating): not in a background window
-                    Some(Target::Title) if clicks == 2 && self.background => {}
                     Some(Target::Title) if clicks == 2 => cx.title_double_click(),
                     // the window is moved by the user's hand only: a synthetic press in a
                     // background window must not start the system's move loop

@@ -70,19 +70,19 @@ impl Shell {
         if !desk::hides_on_close(setting, self.desk.available()) { return cx.exit(); }
         self.desk.hidden = true;
         self.desk.note("window closed to the tray");
-        // a test's background window stays as it is (showing it again would activate it)
-        if !self.background { cx.hide_window(); }
+        // the host hides and shows a background window without activating it
+        cx.hide_window();
     }
 
     /// Shows the window and brings it forward (never a test's background window).
     pub(super) fn show_main(&mut self, cx: &mut Cx<'_, Msg>) {
         self.desk.hidden = false;
         self.desk.note("show window");
-        if !self.background {
-            if cx.hidden() { cx.show_window(); }
-            cx.window().set_minimized(false);
-            cx.window().focus_window();
-        }
+        if cx.hidden() { cx.show_window(); }
+        // the host's restore never activates a background window; the keyboard is asked for
+        // only outside one
+        if cx.window().is_minimized() == Some(true) { cx.restore(); }
+        if !self.background { cx.window().focus_window(); }
         // the window's taskbar button may be a new one: the overlay again, once it is there
         self.timers.arm(Timer::Badge, cx.now());
         cx.request_redraw_all();

@@ -69,7 +69,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .icon_png(include_bytes!("../../packaging/icons/barbican-64.png"))
         .dark(shell.dark())
         // the reader's HTML view is a WebView2 child (U5, `webview`)
-        .native_children(true);
+        .native_children(true)
+        // a test's window never takes the keyboard or comes to the front (`background`)
+        .background(background::wanted());
     let res = mdshared_ui::host::run(config, shell);
     post::close();
     res.map_err(std::io::Error::other)

@@ -623,6 +623,15 @@ U6 (compose) needs: `actions::Draft` (kind, to, cc, bcc, subject, the message it
 * The toolkit will add `route_pointer(..) -> { over, changed }`; switch to it at the next pin bump.
 * Checked: `cargo test` 1378 passed, 2 ignored (+ versioninfo 1 passed); `cargo build --release`, no warnings; background demo, screenshots in `barbican-wt\scratch-menuhover\` (context menu over Delete, move picker). Not checked: a real mouse, the field edit menus and the sign-in menus on screen (automation has no right click), the risky-attachment dialog on screen, Linux.
 
+## Toolkit pin 1a70cd7 (v16-pin, 2026-11-30)
+
+* Pin 30f3dcd -> 1a70cd7 (#112 background windows, #113 sections append, #116 field keys, #117 tip_beside/small badge, #111 K9 textarea, #119 DirectWrite on by default, #123 seltext LongText, #124, #125 popup routing). Built with no code change needed.
+* Background windows: `host::Config::background(background::wanted())`; our `WS_EX_NOACTIVATE` workaround is gone. Maximize, minimize, title double click, hide to tray and show from the tray now run in the background window too (the host never activates it). Still skipped there: `focus_window`, the system move loop from a synthetic press, `set_maximized` at start, native focus into the HTML view.
+* Popups: the window menu uses `Menu::route_pointer` / `route_wheel` (wheel only over the menu now); `ui/popup.rs` keeps what the toolkit does not cover (dialogs, field edit menus, a menu not placed yet).
+* DirectWrite text is on (toolkit default); the owner decides whether to keep it.
+* Left for later: `seltext::LongText` for the plain-text reader (press, drag and keys need the painter's lines; the window's event path has no painter), `tip_beside` and small badges for the rail, `Sections` append/remove for paging and moves, re-export of `mdshared_text` Image (toolkit, queued).
+* Checked: cargo test 1378 passed; release build no warnings; background demo: menu hover over the list clean, maximize, close to tray and tray open, never foreground.
+
 ## U5 tray and notifications
 
 **Done.** Close to tray is ON by default (`desktop::CLOSE_TO_TRAY_DEFAULT`; the old app's was off) until U8 adds the toggle; a stored `desktop.closeToTray: false` is kept. The tray icon is always there while Barbican runs; Quit is in its menu. Automation and demo stay inert. U8: add the toggle and decide the default.

@@ -2,8 +2,9 @@
 //! a field's edit menu, a dialog) takes a pointer event, so that nothing under it lights up,
 //! is pressed or scrolls.
 //!
-//! The toolkit will add `route_pointer(..) -> { over, changed }`; switch to it at the next pin
-//! bump.
+//! The window's menu itself answers through the toolkit's `Menu::route_pointer` and
+//! `route_wheel` (`mdshared_ui::popup`); this adds what the toolkit's routing does not cover:
+//! dialogs, the fields' edit menus and a menu not placed yet.
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::Event;
