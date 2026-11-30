@@ -756,3 +756,11 @@ the draft-18 shape).
 view, preview, cut/copy/paste, duplicate, zip download, folder upload and drag and drop, the
 upload conflict dialog (keep both is the default), a context menu, progress for long jobs,
 live updates while the view is open, a confirm before delete for good.
+
+### v21 review fixes
+* Open: the cleaned name (`safe_file_name`) is checked; the file streams into its own
+  `fresh_open_dir()` folder and is marked (`open_copy`); a risky type is never opened from Files.
+* Delete for good (the trash, a shared drive) asks first; the same Delete again confirms.
+* The picker closes only on a press beside it; the streamed upload fails when the file cannot be
+  read again; the download's part file is a `PartGuard`; a vanished move target is no move; a
+  reload asked while one runs follows it; the Move list has the keys while open; no F2 in the trash.

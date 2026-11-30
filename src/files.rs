@@ -699,7 +699,8 @@ pub fn move_targets(k: &str) -> Vec<(String, String)> {
 /// Moving a node into folder `dest` ("" = the root): the account and the FileNode/set arguments.
 pub fn move_plan(k: &str, dest: &str) -> Option<(String, Value)> {
     let n = node(k)?;
-    let parent = if dest.is_empty() { Value::Null } else { node(dest).map(|d| json!(raw_id(&d))).unwrap_or(Value::Null) };
+    // a target that went away is no move (never the root by surprise)
+    let parent = if dest.is_empty() { Value::Null } else { json!(raw_id(&node(dest)?)) };
     Some((acc_of(&n), json!({"update": { raw_id(&n): {"parentId": parent} }, "onExists": "rename"})))
 }
 

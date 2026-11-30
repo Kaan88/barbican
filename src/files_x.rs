@@ -469,7 +469,7 @@ pub fn create_part(target: &std::path::Path) -> std::io::Result<(PathBuf, std::f
 }
 
 /// Removes the part file unless the zip was moved into place (a failure, a cancel, a panic).
-struct PartGuard { part: PathBuf, keep: bool }
+pub struct PartGuard { pub part: PathBuf, pub keep: bool }
 impl Drop for PartGuard { fn drop(&mut self) { if !self.keep { let _ = std::fs::remove_file(&self.part); } } }
 
 /// Write the plan's zip to `target`: into a part file beside it first, moved over it only once

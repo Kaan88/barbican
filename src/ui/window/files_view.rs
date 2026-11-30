@@ -23,6 +23,8 @@ pub(super) struct FilesUi {
     no_storage: bool,
     error: Option<String>,
     quota: Option<String>,
+    /// A reload was asked for while one ran.
+    again: bool,
 }
 
 impl Shell {
@@ -74,7 +76,9 @@ impl Shell {
             }
             Session::Live { client, .. } => {
                 if !client.has(CAP) { self.files.no_storage = true; }
-                else if !self.files.loading && (again || !self.files.loaded) {
+                // a reload asked while one runs: read again once it lands (it may predate the change)
+                else if self.files.loading { if again { self.files.again = true; } }
+                else if again || !self.files.loaded {
                     self.files.loading = true;
                     let c = client.clone();
                     std::thread::spawn(move || {
@@ -89,6 +93,7 @@ impl Shell {
                             }
                             sh.files.quota = files_page::quota_line(quota);
                             sh.files_refresh();
+                            if std::mem::take(&mut sh.files.again) { sh.files_load(true); }
                             cx.request_redraw_all();
                         });
                     });
@@ -151,12 +156,33 @@ impl Shell {
             Act::Download(k) => self.files_download(cx, &k),
             Act::Open(k) => {
                 let Some(n) = files::node(&k) else { return };
-                let name = name_of(&k);
+                // the name as it is written to disk (bidi marks and bad characters gone), so
+                // the check sees the type Windows will see
+                let name = crate::attachments::safe_file_name(&name_of(&k));
+                let (acc, blob, mime) = (files::acc_of(&n), n["blobId"].as_str().unwrap_or("").to_string(), files::mime(&n));
                 match &self.session {
-                    // a type Windows runs is never opened from here (as attachments): saved only
+                    // a type Windows runs is never opened from here: saved only
                     _ if crate::platform::risky_attachment(&name) => self.status = format!("{name} could run code: download it instead."),
-                    Session::Live { client, .. } => { files::note_recent(&k); files::open_external(client.clone(), n); self.status = format!("Opening {name}\u{2026}"); }
-                    _ => self.status = "Files are not opened in the demo.".into(),
+                    Session::Live { client, .. } => {
+                        files::note_recent(&k);
+                        self.status = format!("Opening {name}\u{2026}");
+                        let c = client.clone();
+                        std::thread::spawn(move || {
+                            let res = open_copy(&name, |out| c.download_to(&acc, &blob, &name, &mime, out).map(|_| ()));
+                            post::hop(move |sh, cx| {
+                                if !sh.is_live(&c) { return; }
+                                match res {
+                                    Ok(p) => { crate::oauth::open_browser(&p.to_string_lossy()); sh.status.clear(); }
+                                    Err(e) => sh.status = format!("Could not open {name}: {e}"),
+                                }
+                                cx.request_redraw_all();
+                            });
+                        });
+                    }
+                    _ => {
+                        let res = open_copy(&name, |out| out.write_all(&demo::blob_bytes(&blob, &name)).map_err(|e| e.to_string()));
+                        self.status = match res { Ok(_) => format!("Demo: {name} was written to the temp folder; it is not opened."), Err(e) => format!("Could not open {name}: {e}") };
+                    }
                 }
             }
             Act::NewFolder(name) => {
@@ -361,7 +387,7 @@ impl Shell {
                 page.press(x, y, clicks.min(3) as u8)
             }
             // a press beside the picker closes it (as Bulwark's dialog backdrop)
-            Event::Press { x, y, .. } if picker && f.content.contains(x, y) => Act::Cancel,
+            Event::Press { x, y, .. } if picker && f.content.contains(x, y) && !area.contains(x, y) => Act::Cancel,
             Event::Press { x, y, .. } if area.contains(x, y) => return true,
             Event::Release { x, y, button: Button::Left } => {
                 let a = page.release(x, y);
@@ -476,14 +502,35 @@ impl Shell {
 /// (a failure never leaves half a file, nor destroys the file chosen to be replaced).
 fn save_blob(c: &jmap::Client, acc: &str, blob: &str, name: &str, mime: &str, path: &std::path::Path) -> Result<(), String> {
     let (part, file) = crate::files_x::create_part(path).map_err(|e| e.to_string())?;
+    // the part file goes on any way out but the rename (an error, a panic)
+    let mut guard = crate::files_x::PartGuard { part, keep: false };
     let mut out = std::io::BufWriter::new(file);
-    let res = c.download_to(acc, blob, name, mime, &mut out)
+    c.download_to(acc, blob, name, mime, &mut out)
         .and_then(|_| out.into_inner().map_err(|e| e.to_string()))
         .and_then(|f| f.sync_all().map_err(|e| e.to_string()))
-        .and_then(|_| std::fs::rename(&part, path).map_err(|e| e.to_string()));
-    if res.is_err() { let _ = std::fs::remove_file(&part); return res; }
+        .and_then(|_| std::fs::rename(&guard.part, path).map_err(|e| e.to_string()))?;
+    guard.keep = true;
     let _ = crate::platform::mark_from_internet(path);
     Ok(())
+}
+
+/// A file to open: written by `fill` into its own new folder under the mail temp folder (no
+/// other copy is overwritten), streamed, and marked as from the internet. A file that could
+/// run code and cannot be marked is not kept (as `open_att_confirmed`).
+fn open_copy(name: &str, fill: impl FnOnce(&mut dyn std::io::Write) -> Result<(), String>) -> Result<std::path::PathBuf, String> {
+    let dir = crate::platform::fresh_open_dir().map_err(|e| e.to_string())?;
+    let path = dir.join(name);
+    let res = (|| {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(file);
+        fill(&mut out)?;
+        out.into_inner().map_err(|e| e.to_string())?;
+        if let Err(e) = crate::platform::mark_from_internet(&path) {
+            if crate::platform::risky_attachment(name) { return Err(format!("the file could not be marked as downloaded: {e}")); }
+        }
+        Ok(())
+    })();
+    match res { Ok(()) => Ok(path), Err(e) => { let _ = std::fs::remove_dir_all(&dir); Err(e) } }
 }
 
 /// The demo: a FileNode/set's arguments applied to the nodes held in memory (what the server
@@ -548,5 +595,25 @@ mod tests {
         assert_eq!(demo::files(1), Some(vec![]));
         assert_eq!(demo::files(2), None);
         assert!(demo::files_quota(0).is_some() && demo::files_quota(2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn each_open_gets_its_own_marked_copy() {
+        let a = open_copy("same.txt", |o| o.write_all(b"one").map_err(|e| e.to_string())).unwrap();
+        let b = open_copy("same.txt", |o| o.write_all(b"two").map_err(|e| e.to_string())).unwrap();
+        assert_ne!(a, b, "a copy open already is never overwritten");
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        // a failed fill leaves nothing behind
+        let dir_count = |p: &std::path::Path| std::fs::read_dir(p.parent().unwrap().parent().unwrap()).unwrap().count();
+        let before = dir_count(&a);
+        assert!(open_copy("bad.txt", |_| Err("x".into())).is_err());
+        assert_eq!(dir_count(&a), before);
+        let _ = std::fs::remove_dir_all(a.parent().unwrap());
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
     }
 }

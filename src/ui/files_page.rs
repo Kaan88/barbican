@@ -126,12 +126,16 @@ pub struct Page {
     list_area: Rect,
     /// The pressed hit, acted on at the release over it (buttons).
     pressed: Option<Hit>,
+    /// A delete for good asked about once (the key): the next Delete on it goes through.
+    pub confirm: Option<String>,
+    /// The keyboard's row in the Move list.
+    pub move_at: usize,
 }
 
 impl Page {
     pub fn new(pick: bool) -> Page {
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, quota: None, busy: None, hover: None, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None }
+            note: None, quota: None, busy: None, hover: None, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -156,6 +160,7 @@ impl Page {
     pub fn open(&mut self, key: &str) {
         self.cwd = key.to_string();
         self.sel = None;
+        self.confirm = None;
         self.scroll = 0.0;
         self.edit = None;
         self.moving = None;
@@ -202,10 +207,16 @@ impl Page {
                 if targets.is_empty() { return Act::Say("There is no other folder to move it to.".into()); }
                 self.edit = None;
                 self.moving = Some((k, targets));
+                self.move_at = 0;
                 self.scroll = 0.0;
                 Act::Redraw
             }
-            (Tool::Delete, Some((k, _, _))) => Act::Delete(k),
+            // gone for good (in the trash, a shared drive): asked first, the same press again confirms
+            (Tool::Delete, Some((k, name, _))) if files::deletes_permanently(&k) && self.confirm.as_deref() != Some(k.as_str()) => {
+                self.confirm = Some(k);
+                Act::Say(format!("Delete \u{201c}{name}\u{201d} for good? Press Delete again to confirm."))
+            }
+            (Tool::Delete, Some((k, _, _))) => { self.confirm = None; Act::Delete(k) }
             (Tool::Restore, Some((k, _, _))) => Act::Restore(k),
             (Tool::PublicLink, Some((k, _, _))) if public_link_available() => Act::PublicLink(k),
             (Tool::Trash, _) => { if self.in_trash() { self.open("") } else { self.open(files::TRASH_LOC) } Act::Redraw }
@@ -281,6 +292,7 @@ impl Page {
         self.pressed = h;
         match h {
             Some(Hit::Row(i)) => {
+                if self.sel != Some(i) { self.confirm = None; }
                 self.sel = Some(i);
                 if clicks >= 2 { return self.activate(i); }
                 if self.pick && self.rows.get(i).is_some_and(|r| !r.folder) { self.toggle_pick(i); }
@@ -339,7 +351,17 @@ impl Page {
                 _ => return match e.field.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
             }
         }
-        if self.moving.is_some() && *name == KeyName::Escape { self.moving = None; return Act::Redraw; }
+        // the Move list has the keys while it is open (the rows under it are hidden)
+        if let Some((k, targets)) = self.moving.as_ref() {
+            let n = targets.len();
+            return match name {
+                KeyName::Escape => { self.moving = None; Act::Redraw }
+                KeyName::Down if n > 0 => { self.move_at = (self.move_at + 1).min(n - 1); Act::Redraw }
+                KeyName::Up => { self.move_at = self.move_at.saturating_sub(1); Act::Redraw }
+                KeyName::Enter => match targets.get(self.move_at) { Some((d, _)) => { let a = Act::Move(k.clone(), d.clone()); self.moving = None; a } None => Act::None },
+                _ => Act::None,
+            };
+        }
         if mods.ctrl || mods.alt && *name != KeyName::Up { return Act::Unused; }
         let n = self.rows.len();
         match name {
@@ -351,7 +373,7 @@ impl Page {
             KeyName::Enter => self.sel.map(|i| self.activate(i)).unwrap_or(Act::None),
             KeyName::Space if self.pick => { if let Some(i) = self.sel { self.toggle_pick(i); } Act::Redraw }
             KeyName::Backspace => self.up(),
-            KeyName::F(2) if !self.pick => self.tool(Tool::Rename),
+            KeyName::F(2) if !self.pick && !self.in_trash() => self.tool(Tool::Rename),
             KeyName::Delete if !self.pick => self.tool(Tool::Delete),
             KeyName::F(5) => Act::Refresh,
             KeyName::Escape if self.pick => Act::Cancel,
@@ -439,7 +461,7 @@ impl Page {
             for (i, (_, label)) in targets.iter().enumerate() {
                 let rr = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H);
                 if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
-                if self.hover == Some(Hit::Target(i)) { p.rbox(rr, 4.0, pal.hover); }
+                if self.move_at == i { p.rbox(rr, 4.0, pal.selection); } else if self.hover == Some(Hit::Target(i)) { p.rbox(rr, 4.0, pal.hover); }
                 let indent = label.len() - label.trim_start().len();
                 let lx = rr.x + 10.0 + indent as f32 * 4.0;
                 p.icon(icons::FOLDER, 14.0, lx + 7.0, rr.cy(), pal.folder);
@@ -603,6 +625,33 @@ mod tests {
         assert_eq!(targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["d1"]);
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.moving.is_none());
+        // the keys go to the list, not the rows under it
+        p.tool(Tool::Move);
+        assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::None);
+        assert_eq!(p.key(&KeyName::Down, Mods::default(), None), Act::Redraw);
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Move("f2".into(), "d1".into()));
+        // a target that went away is no move
+        assert!(files::move_plan("f2", "gone").is_none());
+    }
+
+    #[test]
+    fn a_delete_for_good_is_asked_first_and_f2_is_off_in_the_trash() {
+        let nodes = vec![
+            json!({"id": "t", "parentId": null, "name": files::TRASH_NAME, "@type": "Directory"}),
+            json!({"id": "x", "parentId": "t", "name": "old.txt", "@type": "File", "blobId": "b", "size": 1}),
+            json!({"id": "y", "parentId": null, "name": "keep.txt", "@type": "File", "blobId": "c", "size": 1}),
+        ];
+        files::install(nodes, "A");
+        let mut p = Page::new(false);
+        p.refresh();
+        p.sel = Some(0);
+        assert_eq!(p.tool(Tool::Delete), Act::Delete("y".into()), "to the trash: no question");
+        p.open(files::TRASH_LOC);
+        p.sel = Some(0);
+        assert!(matches!(p.key(&KeyName::Delete, Mods::default(), None), Act::Say(_)));
+        assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::Delete("x".into()));
+        assert_eq!(p.key(&KeyName::F(2), Mods::default(), None), Act::Unused);
+        assert!(p.edit.is_none());
     }
 
     #[test]

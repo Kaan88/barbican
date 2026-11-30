@@ -1190,15 +1190,20 @@ impl Client {
         let _p = self.uploads.enter();
         let limit = std::time::Duration::from_secs(300u64.max(len / 32_000));
         // each attempt (a redirect, a retry after 401) sends the file from its start
+        // a file that cannot be read again from its start fails the upload (never an empty body)
+        let failed: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         let body = || -> reqwest::blocking::Body {
             match file.try_clone().and_then(|mut f| f.rewind().map(|_| f)) {
                 Ok(f) => reqwest::blocking::Body::sized(f, len),
-                // the length no longer matches: the server refuses it
-                Err(_) => reqwest::blocking::Body::from(Vec::new()),
+                Err(x) => { *failed.borrow_mut() = Some(format!("Could not read the file: {x}")); reqwest::blocking::Body::from(Vec::new()) }
             }
         };
-        let send = |auth: String| crate::redirect::send(&url, false, |u| self.http.post(u).header("Authorization", auth.clone())
-            .header("Content-Type", mime).timeout(limit).body(body()));
+        let send = |auth: String| -> R<reqwest::blocking::Response> {
+            let r = crate::redirect::send(&url, false, |u| self.http.post(u).header("Authorization", auth.clone())
+                .header("Content-Type", mime).timeout(limit).body(body()));
+            if let Some(x) = failed.borrow_mut().take() { return Err(x); }
+            r
+        };
         let sent = self.auth_header();
         let mut resp = send(sent.clone())?;
         if resp.status() == 401 && self.oauth.is_some() {
