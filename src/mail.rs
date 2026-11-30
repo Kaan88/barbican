@@ -886,6 +886,19 @@ fn server_len(st: &ListState) -> usize { st.emails.len().saturating_sub(st.extra
 /// opened on the Unread or Starred tab, read since). Ends with the list.
 pub fn keep_listed(id: &str) { LIST.with(|l| { l.borrow_mut().kept.insert(id.to_string()); }) }
 
+/// A sync's delta applied with the kept extras stepped out (its indexes are the query's), then
+/// put back where they were.
+fn apply_delta_keeping(st: &mut ListState, d: &crate::jmap::ListDelta) {
+    let before = st.emails.clone();
+    if !st.extra.is_empty() {
+        let extra = std::mem::take(&mut st.extra);
+        st.emails.retain(|m| !m["id"].as_str().is_some_and(|i| extra.contains(i)));
+    }
+    crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, d);
+    let fresh: Vec<Value> = d.emails.values().cloned().collect();
+    restore_kept(st, before, &fresh);
+}
+
 /// After the rows were replaced (`before`: the rows until then): kept messages the new rows
 /// lack go back where they were, as `fresh` has them if it does (their new keywords).
 fn restore_kept(st: &mut ListState, before: Vec<Value>, fresh: &[Value]) {
@@ -1302,10 +1315,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
         match res {
             Ok(Some(d)) => {
                 let st = &mut *l;
-                let before = st.emails.clone();
-                crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, &d);
-                let fresh: Vec<Value> = d.emails.values().cloned().collect();
-                restore_kept(st, before, &fresh);
+                apply_delta_keeping(st, &d);
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
                 crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
                 let ids: HashSet<String> = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
@@ -2057,6 +2067,27 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert!(!has_more());
         LIST.with(|l| *l.borrow_mut() = ListState::default());
+    }
+
+    /// A message a push adds lands at the query's index, not shifted by a kept row above it.
+    #[test]
+    fn a_pushed_row_lands_at_its_query_index_past_a_kept_row() {
+        let day = |id: &str| msg(id, "Ann", "2024-06-16T12:00:00Z");
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            *l = ListState::default();
+            // the query returns a, c; b is kept above c
+            l.emails = vec![day("a"), day("b"), day("c")];
+            l.total = 2;
+            l.kept.insert("b".into());
+            l.extra.insert("b".into());
+            let d = crate::jmap::ListDelta { added: vec![("n".into(), 1)], emails: [("n".to_string(), day("n"))].into_iter().collect(), ..Default::default() };
+            apply_delta_keeping(&mut l, &d);
+            let st = &*l;
+            // n is second in the query (after a), b back at its place
+            assert_eq!(st.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b", "n", "c"]);
+            *l = ListState::default();
+        });
     }
 
     /// An action on a kept row (moved or deleted) drops it without taking it off the total,
