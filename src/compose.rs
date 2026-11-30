@@ -94,6 +94,9 @@ pub fn composer_blank(f: &Fields) -> bool {
 /// The quoted original of `m` as HTML (cleaned) and text.
 fn quoted_of(m: &Value) -> (String, String) {
     let (_, text) = crate::body_text(m);
+    // an HTML-only message lists its HTML part as the text body too (RFC 8621 4.1.4): that
+    // is markup, not text to quote
+    let text = if text_is_html(m, &text) { String::new() } else { text };
     let html = cid_html(m);
     if !html.trim().is_empty() {
         let h = rte::html::clean_quoted_html(&html);
@@ -141,6 +144,15 @@ pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 fn text_of(m: &Value) -> String {
     let (html, text) = crate::body_text(m);
     if text.trim().is_empty() { crate::html_to_text(&html) } else { text }
+}
+
+/// Whether the message's text body is its HTML part (no plain alternative).
+fn text_is_html(m: &Value, text: &str) -> bool {
+    let parts = m["textBody"].as_array().cloned().unwrap_or_default();
+    if !parts.is_empty() && parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/html"))) { return true; }
+    // parts without a type (the demo's): markup from the first character
+    let t = text.trim_start().to_ascii_lowercase();
+    parts.iter().all(|p| p["type"].is_null()) && (t.starts_with("<html") || t.starts_with("<!doctype") || t.starts_with("<body") || t.starts_with("<div"))
 }
 
 /// The short type badge on a composer attachment chip: the extension, upper case, at most 4 letters.
@@ -951,6 +963,25 @@ pub fn take_draft_id() -> Option<String> { ST.with(|s| s.borrow_mut().draft_id.t
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_html_only_message_is_quoted_as_text_not_markup() {
+        let m = serde_json::json!({
+            "textBody": [{"partId": "1", "type": "text/html"}],
+            "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "bodyValues": {"1": {"value": "<html><body><p>Hello <b>there</b></p></body></html>"}},
+        });
+        let (_, text) = super::quoted_of(&m);
+        assert!(!text.contains('<'), "{text}");
+        assert!(text.contains("Hello"), "{text}");
+        // a real plain alternative is kept as it is
+        let m = serde_json::json!({
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "htmlBody": [{"partId": "2", "type": "text/html"}],
+            "bodyValues": {"1": {"value": "Plain <words> here"}, "2": {"value": "<p>Plain</p>"}},
+        });
+        assert_eq!(super::quoted_of(&m).1, "Plain <words> here");
+    }
+
     #[test]
     fn blank_drafts() {
         use super::is_blank;

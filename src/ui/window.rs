@@ -8,6 +8,7 @@
 //! inbox" still only say so. U5: the reader's HTML view, banners, actions, menus, picker,
 //! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
 //! notifications, reminders and server notices are in `system` (window/system.rs).
+mod composing;
 mod reading;
 mod system;
 
@@ -52,6 +53,8 @@ pub enum Fid {
     Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
     /// A part of the sign-in form.
     Sign(signin::Part),
+    /// A part of the composer.
+    Comp(super::composer::Part),
 }
 
 /// What the pointer is over.
@@ -78,6 +81,8 @@ enum Target {
     Part(rp::Part),
     /// A part of the sign-in form.
     Sign(signin::Part),
+    /// A part of the composer.
+    Comp(super::composer::Part),
 }
 
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
@@ -175,6 +180,14 @@ pub struct Shell {
     /// The reader's HTML view (made on the first HTML message) and the reader's U5 state.
     web: Option<super::webview::MailWeb>,
     rx: reading::Rx,
+    /// The composer (U6), in the content area while it is open.
+    composer: Option<super::composer::Composer>,
+    /// Its body's caret in the last frame (the input method's place).
+    comp_caret: Option<Rect>,
+    /// The message just sent, held for undo.
+    undo: Option<composing::Sent>,
+    /// The demo's outbox (nothing goes out).
+    demo_out: composing::DemoOut,
     /// Tray, badge and what waits on a notification (`system`).
     desk: super::desk::Desk,
     /// The live session's reminder runner.
@@ -273,6 +286,10 @@ impl Shell {
             long_bytes: 1_000_000,
             web: None,
             rx: reading::Rx::default(),
+            composer: None,
+            comp_caret: None,
+            undo: None,
+            demo_out: composing::DemoOut::default(),
             desk: Shell::desk_new(),
             reminders: None,
         }
@@ -304,10 +321,10 @@ impl Shell {
     }
 
     /// Whether the list pane is drawn (the mail view, signed in, no message over it).
-    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading }
+    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && self.composer.is_none() }
 
     /// Whether the reader is drawn.
-    fn reader_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading) }
+    fn reader_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading) && self.composer.is_none() }
 
     /// The live session's client, when `c` is still it (a worker's answer for a session that
     /// ended or was replaced meanwhile is dropped).
@@ -432,6 +449,9 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        // whatever ends the session ends its composer (nothing of it may go out through another)
+        if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
+        self.undo = None;
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
             Session::Live { user, .. } => {
@@ -1037,6 +1057,7 @@ impl Shell {
             Target::Part(rp::Part::ReplyMenu) => self.reader.tool_rect(Tool::ReplyAll)?.inset(-2.0),
             Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
+            Target::Comp(p) => self.composer.as_ref()?.rect(p)?.inset(-4.0),
             Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip => return None,
         })
     }
@@ -1069,7 +1090,7 @@ impl Shell {
 
     /// The popups open now (`popup`): they own the pointer.
     fn popups(&self) -> Popups {
-        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() };
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some(),
             field_menu,
@@ -1152,7 +1173,7 @@ impl Shell {
             Target::Rail(i) if i.is_view() => { self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = layout::side_parts(self.frame(cx).side, &self.m).head; self.open_menu(r, cx.high_contrast()); }
-            Target::Compose => self.status = "The composer is not built yet (U6).".into(),
+            Target::Compose => self.compose_new(cx, "", "", "", "", ""),
             Target::Fold => self.toggle_fold(cx),
             Target::Strip(i) => {
                 if let Some(Key::Folder(id)) = self.tree.strip().get(i).cloned() { self.open_folder(cx, &id); }
@@ -1206,7 +1227,14 @@ impl Shell {
         let a = match a {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
+            Pick::From(i) => return self.compose_from(cx, i),
         };
+        // a message being written belongs to this account: it is finished or closed first
+        let leaves = matches!(a, Acct::Switch(i) if i != self.active) || a == Acct::SignOut;
+        if leaves && self.composer.is_some() {
+            self.status = "Send or close the message you are writing first.".into();
+            return cx.request_redraw_all();
+        }
         match a {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
@@ -1503,10 +1531,13 @@ impl Shell {
     /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
     /// the next event or frame sends it.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
-        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
+        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if want == self.ime { return; }
         let caret = match want {
             Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
+            Some(Fid::Comp(super::composer::Part::Field(f))) => self.composer.as_ref().and_then(|k| k.rect(super::composer::Part::Field(f)).map(|r| k.fields[f as usize].0.text_rect(r))),
+            Some(Fid::Comp(super::composer::Part::Body)) => self.comp_caret,
+            Some(Fid::Comp(_)) => None,
             Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
             _ => None,
         };
@@ -1522,6 +1553,7 @@ impl Shell {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -1753,6 +1785,7 @@ impl Shell {
             v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }, signin::Part::CodeLink]);
             v
         } else { Vec::new() };
+        let comp = self.composer.as_ref().map(|k| k.stops()).unwrap_or_default();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -1770,6 +1803,8 @@ impl Shell {
         // the list and the reader only where they are drawn
         if list { f.add_in_group(Fid::GList, Fid::List); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
+        // the composer takes the list's and the reader's place
+        for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         f.end_frame();
     }
 
@@ -1779,6 +1814,7 @@ impl Shell {
         match id {
             Fid::Rail(i) => layout::rail_items(f.rail, &self.m).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
             Fid::Head => Some(layout::side_parts(f.side, &self.m).head),
+            Fid::Comp(p) => self.composer.as_ref().and_then(|k| k.rect(p)),
             Fid::Compose if self.folded() => Some(layout::strip_parts(f.side, &self.m).compose),
             Fid::Compose => Some(layout::side_parts(f.side, &self.m).compose),
             Fid::Fold if self.folded() => Some(layout::strip_parts(f.side, &self.m).unfold),
@@ -2049,6 +2085,7 @@ impl Shell {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
+        if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
         if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
@@ -2063,7 +2100,7 @@ impl Shell {
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
-        if !self.pane_off {
+        if !self.pane_off && self.composer.is_none() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
             splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
         }
@@ -2197,6 +2234,10 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && self.search_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !self.signed_out() && self.composer_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2353,6 +2394,15 @@ impl App for Shell {
             let (field, input) = &mut self.signin.fields[f as usize];
             if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
         }
+        if let Some(k) = self.composer.as_mut() {
+            for fld in k.shown_fields() {
+                let Some(r) = k.rect(super::composer::Part::Field(fld)) else { continue };
+                let (field, input) = &mut k.fields[fld as usize];
+                if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
+            }
+            let area = k.body_area(&self.m, cx.scale());
+            if k.body.on_timer(cx, area, name).taken() { return self.after(cx); }
+        }
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
@@ -2374,6 +2424,8 @@ impl App for Shell {
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
             Some(Timer::Notices) => self.notices_tick(cx),
+            Some(Timer::Autosave) => self.autosave_tick(cx),
+            Some(Timer::Undo) => self.undo_tick(cx),
             // U6+ the others
             Some(_) | None => {}
         }
@@ -2450,6 +2502,7 @@ impl App for Shell {
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }

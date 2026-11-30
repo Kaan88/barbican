@@ -43,13 +43,15 @@ pub enum Timer {
     /// The tray and taskbar badge drawn again after the window came back (its taskbar button
     /// is new then).
     Badge,
+    /// Undo send: the status line and the held message go when the delay is over.
+    Undo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 12] = [Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 13] = [Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -67,6 +69,7 @@ impl Timer {
             Timer::Shot => "barbican.shot",
             Timer::Risky => "barbican.risky",
             Timer::Badge => "barbican.badge",
+            Timer::Undo => "barbican.undo",
         }
     }
 
@@ -87,6 +90,7 @@ impl Timer {
             Timer::Shot => Duration::from_secs(5),
             Timer::Risky => crate::ui::actions::RISKY_TTL,
             Timer::Badge => Duration::from_millis(1500),
+            Timer::Undo => Duration::from_millis(500),
         }
     }
 
@@ -95,7 +99,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo => Policy::Once,
         }
     }
 }

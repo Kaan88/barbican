@@ -17,7 +17,7 @@ use mdshared_ui::infobar::Severity;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Pick { Acct(Acct), Do(Cmd) }
+pub enum Pick { Acct(Acct), Do(Cmd), From(usize) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
@@ -153,15 +153,8 @@ impl Shell {
             LinkAct::Browser(u) => { self.rx.links.push(format!("browser {u}")); crate::oauth::open_browser(&u); }
             LinkAct::Compose(u) => {
                 self.rx.links.push(format!("compose {u}"));
-                let m = crate::mailto::parse(&u);
-                self.rx.draft = Some(Draft {
-                    kind: "New message".into(),
-                    to: m.as_ref().map(|m| m.to.join(", ")).unwrap_or_default(),
-                    cc: m.as_ref().map(|m| m.cc.join(", ")).unwrap_or_default(),
-                    bcc: m.as_ref().map(|m| m.bcc.join(", ")).unwrap_or_default(),
-                    subject: m.map(|m| m.subject).unwrap_or_default(),
-                    of: String::new(),
-                });
+                let m = crate::mailto::parse(&u).unwrap_or_default();
+                self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
             }
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
@@ -571,10 +564,8 @@ impl Shell {
             Session::Live { user, .. } => user.clone(),
             _ => self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(),
         };
-        let d = actions::draft_for(kind, &m, &login, &self.me());
-        self.rx.last = format!("compose {} to={} cc={} subject={}", d.kind, d.to, d.cc, d.subject);
-        self.rx.draft = Some(d);
-        cx.request_redraw_all();
+        let _ = login;
+        self.compose_answer(cx, kind, &m);
     }
 
     /// A toolbar button.

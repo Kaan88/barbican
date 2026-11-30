@@ -21,6 +21,7 @@
 //!   `window::system`).
 pub mod actions;
 pub mod background;
+pub mod composer;
 pub mod demo;
 pub mod desk;
 pub mod folder_tree;
