@@ -214,6 +214,9 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     if r % 17 == 0 { keywords.insert("$flagged".into(), json!(true)); }
     if r % 11 == 0 && role != "sent" { keywords.insert("$answered".into(), json!(true)); }
     if role == "drafts" { keywords.insert("$draft".into(), json!(true)); }
+    // a few inbox rows carry tags, as the mockups' Work and Urgent (the default tags' ids: blue, red)
+    if role == "inbox" && k % 4 == 1 { keywords.insert("$label:blue".into(), json!(true)); }
+    if role == "inbox" && k % 7 == 3 { keywords.insert("$label:red".into(), json!(true)); }
     let attach = r % 5 == 0;
     let files: Vec<Value> = if attach { attachments_of(r) } else { Vec::new() };
     let subject = pick(&SUBJECTS, r / 13);
