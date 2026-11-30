@@ -508,9 +508,18 @@ struct DraftBody {
 /// references (the reader's data: copy of it is not used), so every image is bound to its part
 /// by Content-ID, never by position (Bulwark email-composer.tsx:1245 keeps inline parts, cid and
 /// all, and tests them by `cid:` reference, not by order).
+/// Whether message `m` has no HTML body (JMAP then lists its text/plain part as htmlBody).
+pub fn is_plain_draft(m: &Value) -> bool {
+    m["htmlBody"].as_array().is_some_and(|parts| !parts.is_empty()
+        && parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
+}
+
 fn draft_body(m: &Value) -> DraftBody {
-    let html = cid_html(m);
-    let html = if html.trim().is_empty() { crate::body_text(m).0 } else { html };
+    // a plain-text draft: JMAP lists its text/plain part as the HTML body too; read as HTML its
+    // line breaks would be lost
+    let plain_only = is_plain_draft(m);
+    let html = if plain_only { String::new() } else { cid_html(m) };
+    let html = if html.trim().is_empty() && !plain_only { crate::body_text(m).0 } else { html };
     let inline = inline_parts(m, &html);
     let attachments = m["attachments"].as_array().map(|all| all.iter().filter(|a| {
         !a["cid"].as_str().is_some_and(|c| html.contains(&format!("cid:{}", c.trim_matches(['<', '>']))))
@@ -963,6 +972,24 @@ pub fn take_draft_id() -> Option<String> { ST.with(|s| s.borrow_mut().draft_id.t
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_plain_text_draft_keeps_its_lines() {
+        let m = serde_json::json!({
+            "id": "d1", "subject": "Hi", "to": [{"name": "", "email": "a@example.org"}],
+            "textBody": [{"partId": "1", "type": "text/plain"}], "htmlBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "line one
+line two
+
+> quoted"}},
+        });
+        let (o, _) = start_draft(&m);
+        assert_eq!(o.to, "a@example.org");
+        let t = crate::rte::to_text();
+        assert!(t.contains("line one
+line two"), "{t:?}");
+        assert_eq!(take_draft_id().as_deref(), Some("d1"));
+    }
+
     #[test]
     fn an_html_only_message_is_quoted_as_text_not_markup() {
         let m = serde_json::json!({
