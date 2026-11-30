@@ -893,7 +893,7 @@ impl Shell {
     // ---------------- drawing and automation ----------------
 
     pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
-        let pal = self.col.pal;
+        let cols = self.col;
         let m = self.m;
         let now = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         let look = composer::Look {
@@ -910,7 +910,7 @@ impl Shell {
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
             k.last_focus = now;
         }
-        composer::draw(p, &pal, &m, area, k, &look)
+        composer::draw(p, &cols, &m, area, k, &look)
     }
 
     /// The automation channel's `composer ...` commands.

@@ -13,12 +13,12 @@
 //! area is plain text only; PLAN.md U6b has the ask), so every composer is plain text.
 
 use super::icons;
-use super::metrics::Metrics;
+use super::metrics::{Colours, Metrics};
 use crate::compose::{self, Fields};
 use crate::recipients::{Sources, Suggestion};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::textarea::{Area, AreaColors, FindOptions, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
@@ -122,7 +122,7 @@ impl Composer {
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
         let mk = |ph: &str| (FramedField::new().with_placeholder(ph), FieldInput::new());
-        let mut fields = [mk(""), mk(""), mk(""), mk("Subject")];
+        let mut fields = [mk(""), mk(""), mk(""), mk("")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let mut body = TextArea::with_text(&crate::rte::to_text()).tab_key(TabKey::MoveFocus).placeholder("Write your message");
         body.set_caret(0);
@@ -415,20 +415,66 @@ pub struct Look {
     pub high_contrast: bool,
 }
 
-const LABEL_W: f32 = 64.0;
-const CHIP_H: f32 = 26.0;
+/// The label column of a form row (kit `.cfield > .k`).
+const LABEL_W: f32 = 56.0;
+/// A recipient chip (kit `.token`).
+const CHIP_H: f32 = 24.0;
 /// The narrowest the typing field gets beside the chips before it goes to a line of its own.
 const INPUT_MIN: f32 = 140.0;
+/// The head bar, a form row's least height, the footer (kit `.compose-foot`).
+const HEAD_H: f32 = 44.0;
+const ROW_H: f32 = 40.0;
+const FOOT_H: f32 = 56.0;
+/// The room at the sides of a form row and the footer (kit `.cfield`, `.compose-foot`).
+const ROW_PAD: f32 = 12.0;
+/// A line of chips in a form row (four above and below it make the row's 40).
+const LINE_H: f32 = 32.0;
+/// An icon button of the head and the footer.
+const ICON_BTN: f32 = 32.0;
+/// The body's room (kit `.editor`: 16 above, 20 at the sides).
+const BODY_PAD_Y: f32 = 16.0;
+const BODY_PAD_X: f32 = 20.0;
+/// Send and its schedule caret (kit `.splitbtn`).
+const SEND_W: f32 = 96.0;
+const CARET_W: f32 = 32.0;
 
-/// Draws the composer in `area` and lays out its parts. Returns the body's caret (for the
-/// input method) when the body has the keyboard.
-pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+/// The warning fill and edge of an external recipient's chip (tokens.css `--warning-fill`, and
+/// `--warning-line`: the warning ink at 45% over the fill).
+fn warning(pal: &Palette) -> (Rgb, Rgb) {
+    let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
+    (fill, mix(fill, pal.warn, 0.45))
+}
+
+/// A 1 px `--line` hairline.
+fn hairline(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32) {
+    p.fill(Rect::new(x, y, w, 1.0), pal.line);
+}
+
+/// A round avatar tile with the name's first letter (kit `.av` in a `.token`).
+fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str) {
+    p.rbox(r, r.w / 2.0, cols.tile(name));
+    let letter: String = name.trim().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    p.text_center(Face::Semibold, (r.w * 0.56).round(), r, &letter, [255, 255, 255]);
+}
+
+/// The file tile colour of an attachment (kit `.bg-pdf` and the rest) and its glyph.
+fn file_tile(badge: &str) -> (Rgb, &'static str) {
+    match badge {
+        "PDF" => ([0xc4, 0x31, 0x4b], icons::PDF),
+        "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "SVG" | "HEIC" => ([0x87, 0x64, 0xb8], icons::IMAGE),
+        "XLS" | "XLSX" | "CSV" | "ODS" => ([0x49, 0x82, 0x05], icons::SHEET),
+        "ZIP" | "7Z" | "RAR" | "GZ" | "TAR" => ([0x98, 0x6f, 0x0b], icons::ZIP),
+        _ => ([0x0f, 0x6c, 0xbd], icons::DOC),
+    }
+}
+
+/// Draws the composer in `area` and lays out its parts (`docs/mockups/compose-new.html`: a head
+/// bar, borderless form rows on hairlines, the body on the page, the attachment tray and the
+/// footer). Returns the body's caret (for the input method) when the body has the keyboard.
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+    let pal = &cols.pal;
     p.fill(area, pal.page);
     c.parts.clear();
-    let pad = 20.0;
-    let x = area.x + pad;
-    let w = (area.w - 2.0 * pad).max(120.0);
-    let mut y = area.y + 14.0;
     let hot = |part: Part| look.hover == Some(part);
     let lk = |part: Part| button::Look {
         hovered: hot(part),
@@ -436,104 +482,118 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
         disabled: c.busy.is_some() && !matches!(part, Part::Close),
         ..Default::default()
     };
-    // the head: what it is, and the way out
-    p.text(Face::Semibold, 16.0, x, y + 16.0, &c.title, pal.text, w - 220.0);
-    let mut bx = x + w;
-    for (part, label) in [(Part::Close, "Close"), (Part::Discard, "Discard")] {
-        let bw = button::width(p, label, button::Kind::Subtle);
-        bx -= bw;
-        let r = Rect::new(bx, y, bw, button::HEIGHT);
-        button::draw(p, pal, r, label, button::Kind::Subtle, lk(part));
-        c.parts.push((part, r));
-        bx -= 6.0;
-    }
-    y += button::HEIGHT + 10.0;
-    // From, when there is a choice
-    let from = compose::from_list();
-    if from.len() > 1 {
-        let r = Rect::new(x, y, w, 30.0);
-        p.text(Face::Ui, m.text_small, x, r.cy(), "From", pal.muted, LABEL_W);
-        let fr = Rect::new(x + LABEL_W, y, w - LABEL_W, 30.0);
-        if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
+    // the fields sit on the page with no box of their own (the toolkit field's fill is the page)
+    let mut bare = *pal;
+    bare.field = pal.page;
+    let (x, w) = (area.x, area.w.max(200.0));
+    // ---- the head: the pencil, what it is, and the way out (the draft is kept)
+    let mut y = area.y;
+    p.icon(icons::EDIT, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
+    p.text(Face::Semibold, m.text_body, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
+    let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
+    button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
+    p.icon(icons::CROSS, 12.0, cr.cx(), cr.cy(), pal.text);
+    c.parts.push((Part::Close, cr));
+    y += HEAD_H;
+    hairline(p, pal, x, y - 1.0, w);
+    let label_x = x + ROW_PAD;
+    let x0 = label_x + LABEL_W + 8.0;
+    let right = x + w - ROW_PAD;
+    // ---- From: the identity (a menu when there is a choice)
+    {
+        let from = compose::from_list();
         let label = from.get(c.from_index).cloned().unwrap_or_default();
-        let tw = p.text(Face::Ui, m.text, fr.x + 8.0, fr.cy(), &label, pal.text, fr.w - 30.0);
-        p.icon(icons::DOWN, 12.0, (fr.x + 8.0 + tw + 12.0).min(fr.right() - 12.0), fr.cy(), pal.muted);
-        c.parts.push((Part::From, fr));
-        y += 36.0;
-    }
-    // the form: chips, then the field for what is typed
-    let mut sugg_anchor: Option<Rect> = None;
-    for fld in c.shown_fields() {
-        p.text(Face::Ui, m.text_small, x, y + 16.0, fld.label(), pal.muted, LABEL_W);
-        let mut fw = w - LABEL_W;
-        if fld == Fld::To && !c.show_cc {
-            let lw = p.measure(Face::Ui, m.text_small, "Cc Bcc") + 16.0;
-            let lr = Rect::new(x + w - lw, y + 2.0, lw, 28.0);
-            if hot(Part::CcBcc) { p.rbox(lr, m.radius, pal.hover); }
-            p.text_center(Face::Ui, m.text_small, lr, "Cc Bcc", pal.accent);
-            c.parts.push((Part::CcBcc, lr));
-            fw -= lw + 6.0;
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
+        let tw = p.measure(Face::Ui, m.text, &label).min((right - x0 - 60.0).max(0.0));
+        let more = from.len() > 1;
+        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 28.0 + if more { 22.0 } else { 0.0 }).min(right - x0), ROW_H - 12.0);
+        if more && hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
+        avatar(p, cols, Rect::new(x0, y + ROW_H / 2.0 - 8.0, 16.0, 16.0), &label);
+        p.text(Face::Ui, m.text, x0 + 22.0, y + ROW_H / 2.0, &label, pal.text, tw);
+        if more {
+            p.icon(icons::DOWN, 12.0, x0 + 22.0 + tw + 12.0, y + ROW_H / 2.0, pal.muted);
+            c.parts.push((Part::From, fr));
         }
-        // one box holds the chips and the field for what is typed: its edge, the accent and the
-        // halo while the keyboard is in it (see fieldstyle), and nothing of the inner field's own
-        let x0 = x + LABEL_W;
+        y += ROW_H;
+        hairline(p, pal, x, y - 1.0, w);
+    }
+    // ---- the form: chips, then the field for what is typed
+    let mut sugg_anchor: Option<Rect> = None;
+    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
+    let (wfill, wline) = warning(pal);
+    for fld in c.shown_fields() {
         let top = y;
-        let (cl, cr) = (x0 + 4.0, x0 + fw - 4.0);
+        p.text(Face::Ui, m.text, label_x, top + ROW_H / 2.0, fld.label(), pal.muted, LABEL_W);
+        let mut fr_right = right;
+        if fld == Fld::To && !c.show_cc {
+            // "Cc  Bcc": one stop, both open the two rows
+            let lw = p.measure(Face::Ui, m.text_small, "Cc   Bcc") + 12.0;
+            let lr = Rect::new(right - lw, top + 6.0, lw, ROW_H - 12.0);
+            if hot(Part::CcBcc) { p.rbox(lr, m.radius, pal.hover); }
+            p.text_center(Face::Ui, m.text_small, lr, "Cc   Bcc", pal.accent);
+            c.parts.push((Part::CcBcc, lr));
+            fr_right = lr.x - 8.0;
+        }
+        let (cl, cr) = (x0, fr_right);
+        let mut ly = top + 4.0;
         let mut cx = cl;
         let mut placed = Vec::new();
         if fld != Fld::Subject {
             for (i, chip) in c.chips(fld).iter().enumerate() {
                 let tw = p.measure(Face::Ui, m.text_small, &chip.label).min(220.0);
-                let cw = tw + 40.0;
-                if cx + cw > cr && cx > cl { cx = cl; y += CHIP_H + 6.0; }
-                placed.push((i, Rect::new(cx, y + 3.0, cw.min(cr - cl), CHIP_H)));
-                cx += cw.min(cr - cl) + 6.0;
+                let cw = (3.0 + 16.0 + 6.0 + tw + 4.0 + 18.0 + 3.0).min(cr - cl);
+                if cx + cw > cr && cx > cl { cx = cl; ly += LINE_H; }
+                placed.push((i, Rect::new(cx, ly + (LINE_H - CHIP_H) / 2.0, cw, CHIP_H)));
+                cx += cw + 4.0;
             }
-            if cx + INPUT_MIN > cr && cx > cl { cx = cl; y += CHIP_H + 6.0; }
+            if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += LINE_H; }
         }
-        // no chip on its line: the field starts at the box's edge, as a plain field's text does
-        let fx = if cx == cl { x0 + 1.0 } else { cx };
-        let r = Rect::new(fx, y + 1.0, (x0 + fw - 1.0 - fx).max(INPUT_MIN.min(fw)), 30.0);
+        // no chip on its line: the field's text lines up with the From line's
+        let fx = if cx == cl { x0 - 8.0 } else { cx };
+        let r = Rect::new(fx, ly + 1.0, (cr - fx).max(INPUT_MIN.min(cr - cl)), LINE_H - 2.0);
+        let row_h = (ly + LINE_H + 4.0 - top).max(ROW_H);
         let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
-        let boxr = Rect::new(x0, top, fw, r.bottom() + 1.0 - top);
-        let on = fl.focused && !fl.disabled;
-        let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
-        if on { super::fieldstyle::before(p, pal, boxr, field::RADIUS, strong); }
-        p.frame(boxr, field::RADIUS, pal.field, super::fieldstyle::rest_edge(pal, look.high_contrast));
-        // the input's rect first (what `rect` finds), then the box: a press on its padding or
-        // between the chips is the input's (`part_at` takes the last that holds the point)
+        let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
+        // the input's rect first (what `rect` finds), then the row: a press between the chips
+        // or beside them is the input's (`part_at` takes the last that holds the point)
         c.parts.push((Part::Field(fld), r));
-        c.parts.push((Part::Field(fld), boxr));
+        c.parts.push((Part::Field(fld), rowr));
         for (i, r) in placed {
             let chip = &c.chips(fld)[i];
             let ext = c.external(chip);
             let (bg, edge) = match () {
-                _ if chip.selected => (pal.selection, pal.accent),
-                _ if chip.kind == 2 => (pal.pane, pal.danger),
-                _ if ext => (pal.warn_bg, pal.warn),
-                _ if chip.kind == 1 => (pal.pane, pal.accent),
-                _ => (if hot(Part::Chip(fld, i as u16)) { pal.hover } else { pal.pane }, pal.line),
+                _ if chip.selected => (pal.on, pal.accent),
+                _ if chip.kind == 2 => (pal.hover, pal.danger),
+                _ if ext => (wfill, wline),
+                _ if chip.kind == 1 => (pal.hover, pal.accent),
+                _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
             };
             p.frame(r, CHIP_H / 2.0, bg, edge);
+            avatar(p, cols, Rect::new(r.x + 3.0, r.cy() - 8.0, 16.0, 16.0), &chip.label);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-            p.text(Face::Ui, m.text_small, r.x + 10.0, r.cy(), &chip.label, ink, r.w - 34.0);
-            let xr = Rect::new(r.right() - 22.0, r.y + 4.0, 18.0, 18.0);
-            if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.hover); }
+            p.text(Face::Ui, m.text_small, r.x + 3.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 50.0).max(0.0));
+            let xr = Rect::new(r.right() - 21.0, r.y + 3.0, 18.0, 18.0);
+            if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.press); }
             p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::Chip(fld, i as u16), r));
             c.parts.push((Part::ChipX(fld, i as u16), xr));
         }
         let caret = look.caret_on && fl.focused;
-        super::fieldstyle::draw_bare(p, pal, r, &mut c.fields[fld as usize].0, fl, caret);
-        // the edge last: the inner field's fill would cover the strong edge's inner pixel
-        if on { super::fieldstyle::edge(p, pal, boxr, field::RADIUS, strong); }
-        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, r.y - 1.0, fw, 32.0)); }
-        y += 38.0;
+        super::fieldstyle::draw_bare(p, &bare, r, &mut c.fields[fld as usize].0, fl, caret);
+        y = top + row_h;
+        hairline(p, pal, x, y - 1.0, w);
+        // the keyboard's place: the row's hairline turns the accent (the mockups' underline;
+        // the toolkit's own underline takes over when it lands), 2 px from the keyboard
+        if fl.focused && !fl.disabled {
+            let t = if strong { 2.0 } else { 1.0 };
+            p.fill(Rect::new(x, y - t, w, t), pal.accent);
+        }
+        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, top, cr - x0, row_h)); }
     }
-    y += 4.0;
-    // the find bar (Ctrl+F)
+    // ---- the find bar (Ctrl+F), a row of its own
     if c.find.is_some() {
-        let fr = Rect::new(x, y, 260.0f32.min(w - 160.0).max(120.0), 32.0);
+        let fr = Rect::new(x0 - 8.0, y + 4.0, 260.0f32.min(w - 240.0).max(120.0), 32.0);
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, LABEL_W);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
         if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, caret); }
@@ -548,68 +608,91 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
             c.parts.push((part, br));
             bx += 32.0;
         }
-        y += 38.0;
+        y += ROW_H;
+        hairline(p, pal, x, y - 1.0, w);
     }
-    // the foot: Send, Attach, the note; the attachments over it
+    // the format bar's row (kit `.fmtbar`) stays out until the toolkit's rich text editor (K-f)
+    // ---- the footer, and the attachment tray over it
+    let foot_top = area.bottom() - FOOT_H;
     let atts = compose::attachment_rows();
-    let foot_h = button::HEIGHT + 24.0;
-    let att_h = if atts.is_empty() { 0.0 } else { 34.0 };
-    let body_bottom = area.bottom() - foot_h - att_h - 8.0;
-    let body_r = Rect::new(x, y, w, (body_bottom - y).max(60.0));
-    let body_on = look.focus == Some(Part::Body);
-    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
-    if body_on { super::fieldstyle::before(p, pal, body_r, m.radius, strong); }
-    p.frame(body_r, m.radius, pal.pane, pal.line);
-    if body_on { super::fieldstyle::edge(p, pal, body_r, m.radius, strong); }
-    let inner = Rect::new(body_r.x + 10.0, body_r.y + 6.0, (body_r.w - 14.0).max(1.0), (body_r.h - 8.0).max(1.0));
+    let tray_h = if atts.is_empty() { 0.0 } else { 8.0 + 32.0 + 8.0 };
+    let tray_top = foot_top - tray_h;
+    // ---- the body: on the page, no frame and no ring
+    let body_r = Rect::new(x, y, w, (tray_top - y).max(40.0));
+    let inner = Rect::new(body_r.x + BODY_PAD_X, body_r.y + BODY_PAD_Y, (body_r.w - 2.0 * BODY_PAD_X).max(1.0), (body_r.h - BODY_PAD_Y - 4.0).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
     let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
-    let mut ay = body_r.bottom() + 8.0;
     if !atts.is_empty() {
-        let mut ax = x;
-        for (i, (name, size, _)) in atts.iter().enumerate() {
-            let label = format!("{name}  {size}");
-            let cw = (p.measure(Face::Ui, m.text_small, &label) + 52.0).min(260.0);
-            if ax + cw > x + w && ax > x { break; }
-            let r = Rect::new(ax, ay, cw, 28.0);
-            p.frame(r, m.radius, pal.pane, pal.line);
-            p.icon(icons::CLIP, 12.0, r.x + 12.0, r.cy(), pal.muted);
-            p.text(Face::Ui, m.text_small, r.x + 24.0, r.cy(), &label, pal.text, cw - 50.0);
-            let xr = Rect::new(r.right() - 24.0, r.y + 4.0, 20.0, 20.0);
+        hairline(p, pal, x, tray_top, w);
+        let mut ax = x + ROW_PAD;
+        let ay = tray_top + 8.0;
+        let card = cols.card_fill();
+        for (i, (name, size, badge)) in atts.iter().enumerate() {
+            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
+            let sw = p.measure(Face::Ui, m.text_small, size);
+            let cw = 4.0 + 24.0 + 8.0 + nw + 8.0 + sw + 8.0 + 20.0 + 6.0;
+            if ax + cw > right && ax > x + ROW_PAD { break; }
+            let r = Rect::new(ax, ay, cw, 32.0);
+            p.frame(r, 6.0, card, pal.line);
+            let (tile, glyph) = file_tile(badge);
+            let tr = Rect::new(r.x + 4.0, r.y + 4.0, 24.0, 24.0);
+            p.rbox(tr, 4.0, tile);
+            p.icon(glyph, 14.0, tr.cx(), tr.cy(), [255, 255, 255]);
+            p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), name, pal.text, nw);
+            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, sw);
+            let xr = Rect::new(r.right() - 26.0, r.y + 6.0, 20.0, 20.0);
             if hot(Part::AttRemove(i as u16)) { p.rbox(xr, 4.0, pal.hover); }
-            p.icon(icons::DELETE, 11.0, xr.cx(), xr.cy(), pal.muted);
+            p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
-            ax += cw + 8.0;
+            ax += cw + 6.0;
         }
-        ay += att_h;
     }
+    hairline(p, pal, x, foot_top, w);
+    let by = foot_top + (FOOT_H - button::HEIGHT) / 2.0;
+    // Send, joined to the schedule caret (Bulwark's split Send button)
     let send_label = c.busy.unwrap_or("Send");
-    let sw = button::width(p, send_label, button::Kind::Primary).max(88.0);
-    let sr = Rect::new(x, ay, sw, button::HEIGHT);
-    button::draw(p, pal, sr, send_label, button::Kind::Primary, lk(Part::Send));
+    let tw = p.measure(Face::Semibold, m.text, send_label);
+    let sr = Rect::new(x + ROW_PAD, by, SEND_W.max(tw + 16.0 + 6.0 + 28.0), button::HEIGHT);
+    button::draw(p, pal, sr, "", button::Kind::Primary, lk(Part::Send));
+    let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
+    if c.busy.is_none() {
+        let gx = sr.cx() - (16.0 + 6.0 + tw) / 2.0;
+        p.icon(icons::SEND, 16.0, gx + 8.0, sr.cy(), ink);
+        p.text(Face::Semibold, m.text, gx + 22.0, sr.cy(), send_label, ink, tw + 1.0);
+    } else {
+        p.text(Face::Semibold, m.text, sr.cx() - tw / 2.0, sr.cy(), send_label, ink, tw + 1.0);
+    }
     c.parts.push((Part::Send, sr));
-    // the schedule arrow joined to Send (Bulwark's split Send button)
-    let dr = Rect::new(sr.right() + 1.0, ay, 28.0, button::HEIGHT);
+    let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
     button::draw(p, pal, dr, "", button::Kind::Primary, lk(Part::Schedule));
-    p.icon(icons::CLOCK, 13.0, dr.cx(), dr.cy(), pal.on_accent);
+    p.icon(icons::DOWN, 12.0, dr.cx(), dr.cy(), ink);
     c.parts.push((Part::Schedule, dr));
-    let aw = button::width(p, "Attach", button::Kind::Secondary);
-    let ar = Rect::new(dr.right() + 8.0, ay, aw, button::HEIGHT);
-    button::draw(p, pal, ar, "Attach", button::Kind::Secondary, lk(Part::Attach));
-    c.parts.push((Part::Attach, ar));
-    let fw = button::width(p, "From Files", button::Kind::Secondary);
-    let ar = Rect::new(ar.right() + 8.0, ay, fw, button::HEIGHT);
-    button::draw(p, pal, ar, "From Files", button::Kind::Secondary, lk(Part::FromFiles));
-    c.parts.push((Part::FromFiles, ar));
+    // Attach, Attach from Files: subtle icon buttons
+    let tool_ink = if c.busy.is_some() { pal.faint } else { pal.text };
+    let mut bx = dr.right() + 8.0 + 4.0;
+    for (part, glyph) in [(Part::Attach, icons::CLIP), (Part::FromFiles, icons::FOLDER)] {
+        let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
+        button::draw(p, pal, r, "", button::Kind::Subtle, lk(part));
+        p.icon(glyph, 16.0, r.cx(), r.cy(), tool_ink);
+        c.parts.push((part, r));
+        bx += ICON_BTN + 4.0;
+    }
+    // the bin (Discard) at the right, the note ("Draft saved 10:44", a warning) before it
+    let dbr = Rect::new(right - ICON_BTN, by, ICON_BTN, ICON_BTN);
+    button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
+    p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
+    c.parts.push((Part::Discard, dbr));
     if !c.note.is_empty() {
         let ink = if c.note_error { pal.danger } else { pal.muted };
-        p.text(Face::Ui, m.text_small, ar.right() + 14.0, ar.cy(), &c.note, ink, (x + w - ar.right() - 14.0).max(0.0));
+        let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
+        let nw = p.measure(Face::Ui, m.text_small, &c.note).min(room);
+        p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), &c.note, ink, room);
     }
-    // the suggestions, over the body
+    // ---- the suggestions, over the body
     if let (Some(anchor), Some(s)) = (sugg_anchor, c.sugg.clone()) {
         let hl = c.highlight();
         let row_h = 40.0;
