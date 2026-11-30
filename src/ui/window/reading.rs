@@ -541,7 +541,7 @@ impl Shell {
             }
             self.status.clear();
             for (_, g) in groups {
-                let p = actions::run_confirmed(&g, action, &folder, &open, &ids);
+                let p = actions::run_resolved(&g, action, &folder, &open, &ids);
                 self.applied(cx, p, &g, &open);
             }
             return cx.request_redraw_all();

@@ -88,7 +88,13 @@ pub fn run_local(ids: &[String], action: &str, folder: &str, open: &str, selecti
 /// [`run_local`] for an action that is not asked about (a notification's button: there is
 /// nowhere to press it again).
 pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
-    let action = mail::resolve_toggle(ids, action);
+    run_resolved(ids, &mail::resolve_toggle(ids, action), folder, open, selection)
+}
+
+/// [`run_confirmed`] with star / read already resolved (from a whole selection run in groups:
+/// every group goes the same way).
+pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
+    let action = action.to_string();
     let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
     let role = mail::acting_role(folder, ids);
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
@@ -277,10 +283,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_toggle_resolved_for_the_selection_stays_put_per_group() {
-        // act resolves star/read once from the whole selection; each group's resolve keeps it
-        assert_eq!(mail::resolve_toggle(&["x".to_string()], "unstar"), "unstar");
-        assert_eq!(mail::resolve_toggle(&["x".to_string()], "unread"), "unread");
+    fn a_star_on_a_mixed_selection_goes_one_way_for_every_group() {
+        use serde_json::json;
+        mail::install_mailboxes("acc", "acc", vec![
+            json!({"id": "in", "role": "inbox", "name": "Inbox"}), json!({"id": "ar", "role": "archive", "name": "Archive"})]);
+        let load = mail::start_list(json!({"hasKeyword": "$flagged"}));
+        let emails = vec![
+            json!({"id": "a", "threadId": "a", "mailboxIds": {"in": true}, "keywords": {"$seen": true}}),
+            json!({"id": "b", "threadId": "b", "mailboxIds": {"ar": true}, "keywords": {"$seen": true, "$flagged": true}}),
+        ];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 2, ..Default::default() });
+        let ids = vec!["a".to_string(), "b".to_string()];
+        // as act does: resolved once from the whole selection (the first is not starred: star)
+        let action = mail::resolve_toggle(&ids, "star");
+        assert_eq!(action, "star");
+        for (_, g) in mail::role_groups(mail::STARRED, &ids) {
+            let p = run_resolved(&g, &action, mail::STARRED, "", &ids);
+            assert_eq!(p.plan.action, "star", "the Archive group (already starred) is not flipped");
+        }
+        for id in &ids { assert_eq!(mail::email(id).unwrap()["keywords"]["$flagged"], true, "{id} starred"); }
     }
 
     #[test]
