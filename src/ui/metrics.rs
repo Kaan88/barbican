@@ -100,11 +100,11 @@ impl Metrics {
         mark_bar_inset: 11.0,
         sidebar_w: 232.0,
         sidebar_min: 180.0,
-        strip_w: 48.0,
+        strip_w: 52.0,
         list_w: 380.0,
         list_min: 280.0,
         reader_min: 320.0,
-        head_h: 52.0,
+        head_h: 48.0,
         head_avatar: 32.0,
         compose_h: 32.0,
         foot_h: 40.0,
@@ -124,11 +124,11 @@ impl Metrics {
         text_label: 11.0,
         text_title: 14.0,
         pane_head: mdshared_ui::pane::HEAD,
-        list_head: 28.0,
+        list_head: 30.0,
         list_avatar: 32.0,
         toolbar_h: 44.0,
         reader_avatar: 40.0,
-        text_subject: 20.0,
+        text_subject: 22.0,
         text_body: 14.0,
         body_x: 76.0,
         att_w: 220.0,
@@ -162,6 +162,11 @@ impl Colours {
     pub fn tile(&self, name: &str) -> Rgb {
         let h = name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
         self.tiles[(h % self.tiles.len() as u32) as usize]
+    }
+
+    /// Card and well fill (tokens.css --card-fill): the field colour on light, the bar on dark.
+    pub fn card_fill(&self) -> Rgb {
+        if self.pal == DARK { self.pal.bar } else { self.pal.field }
     }
 }
 
