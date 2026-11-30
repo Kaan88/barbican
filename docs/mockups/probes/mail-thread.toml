@@ -1,0 +1,25 @@
+# A4 thread as cards (F/mail-thread): card fill, collapsed 50 tall (plan 48), gap 8.
+# steps unverified: a demo thread (row 0 may not be one).
+mock = "mail-thread"
+theme = "dark"
+steps = ["open 0", "sleep 1.5"]
+
+[[probe]]
+id = "A4.card-fill"
+pkg = "A4"
+kind = "color"
+at = [690, 170]
+token = "--card-fill"
+tol = 3
+
+[[probe]]
+id = "A4.card-h"
+pkg = "A4"
+kind = "span"
+axis = "y"
+at = [1200, 170]
+scan = [1180, 1220]
+token = "--card-fill"
+ctol = 3
+expect = 48
+tol = 1

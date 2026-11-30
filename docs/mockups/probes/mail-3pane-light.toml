@@ -1,0 +1,63 @@
+# Mail, three panes, light: the A1 accept lines for the light theme (F/mail-3pane-light),
+# after a runtime switch from dark (A1: re-render on theme switch).
+mock = "mail-3pane"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "theme dark", "open 0", "sleep 1.5", "theme light", "sleep 1.5"]
+
+[[probe]]
+id = "A1.page-left"
+pkg = "A1"
+kind = "color"
+at = [700, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "A1.page-right"
+pkg = "A1"
+kind = "color"
+at = [1265, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "A1.body-glyph-x"
+pkg = "A1"
+kind = "edge"
+axis = "x"
+band = [210, 400]
+from = 680
+to = 900
+bg = "--page"
+expect = 742
+tol = 4
+
+[[probe]]
+id = "A1.attachment-x"
+pkg = "A1"
+kind = "edge"
+axis = "x"
+line = 646
+from = 680
+to = 900
+bg = "--page"
+delta = 6
+expect = 742
+tol = 2
+
+# plan: no pixel darker than #e0e0e0 below the header; on the page margins left and right of the text column
+[[probe]]
+id = "A1.no-dark-left"
+pkg = "A1"
+kind = "absent"
+rect = [668, 200, 738, 590]
+darker_than = "#e0e0e0"
+max = 0
+
+[[probe]]
+id = "A1.no-dark-right"
+pkg = "A1"
+kind = "absent"
+rect = [1230, 260, 1268, 590]
+darker_than = "#e0e0e0"
+max = 0

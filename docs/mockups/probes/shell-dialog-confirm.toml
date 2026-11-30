@@ -1,0 +1,49 @@
+# B3 dialog (F/shell-dialog-confirm): footer band, red button.
+# steps unverified: no automation command opens the permanent-delete dialog on 619dd96 (B3 adds the dialog;
+# its step goes here then). Without the dialog these probes fail, as they should.
+mock = "shell-dialog-confirm"
+theme = "dark"
+steps = []
+
+# the footer band starts at 439 (ctol 1: --page #202020 is 2 off #222222)
+[[probe]]
+id = "B3.footer-top"
+pkg = "B3"
+kind = "edge"
+axis = "y"
+line = 640
+from = 300
+to = 600
+token = "--dialog-footer-fill"
+ctol = 1
+expect = 439
+tol = 2
+
+[[probe]]
+id = "B3.footer-h"
+pkg = "B3"
+kind = "span"
+axis = "y"
+at = [500, 470]
+token = "--dialog-footer-fill"
+ctol = 1
+expect = 71
+tol = 2
+
+# a different colour above the band (the card)
+[[probe]]
+id = "B3.card-above"
+pkg = "B3"
+kind = "not-color"
+at = [640, 434]
+token = "--dialog-footer-fill"
+tol = 1
+
+[[probe]]
+id = "B3.danger-button"
+pkg = "B3"
+kind = "present"
+rect = [300, 200, 980, 700]
+token = "--danger"
+ctol = 4
+min = 200

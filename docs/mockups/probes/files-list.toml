@@ -1,0 +1,27 @@
+# C4 Files workspace (A/files-list): breadcrumb y 67, header 30, details x 980.
+mock = "files-list"
+theme = "light"
+steps = ["files open", "sleep 1"]
+
+[[probe]]
+id = "C4.details-x"
+pkg = "C4"
+kind = "edge"
+axis = "x"
+line = 400
+from = 940
+to = 1020
+token = "--line"
+ctol = 3
+expect = 980
+tol = 4
+
+[[probe]]
+id = "C4.header-h"
+pkg = "C4"
+kind = "span"
+axis = "y"
+at = [700, 108]
+scan = [690, 720]
+expect = 30
+tol = 1

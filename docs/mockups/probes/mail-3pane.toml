@@ -1,0 +1,183 @@
+# Mail, three panes, reading pane right (dark), as the audit's F/mail-3pane pair.
+# Numbers from mockup-audit/fix-plan.md: A1, B1, B2, A3, A2 accept lines.
+# The mock has no account header: steps turn it off (Appearance row 13, sidebarAccountSwitcher).
+# On 619dd96 the setting is stored but the shell still draws the header, so B1.compose-top and
+# B1.inbox-row-top depend on B1 wiring that setting (they measure the header-off layout).
+mock = "mail-3pane"
+theme = "dark"
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "open 0", "sleep 1.5"]
+
+[[probe]]
+id = "A1.page-left"
+pkg = "A1"
+kind = "color"
+at = [700, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "A1.page-right"
+pkg = "A1"
+kind = "color"
+at = [1265, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "A1.body-glyph-x"
+pkg = "A1"
+kind = "edge"
+axis = "x"
+band = [210, 400]
+from = 680
+to = 900
+bg = "--page"
+expect = 742
+tol = 4
+
+# no 1px frame round the body: no long vertical --line run in x 738-746, started anywhere in y 520-600 (below the banners, above the attachments); the mock's quote rail (kit .quoted, 3 px --line, x 742-744) is 38 long, a frame runs the body's height
+[[probe]]
+id = "A1.no-body-frame"
+pkg = "A1"
+kind = "span"
+axis = "y"
+at = [742, 520]
+scan = [738, 746]
+along = [520, 600, 10]
+token = "--line"
+ctol = 3
+expect = 0
+tol = 60
+
+[[probe]]
+id = "A1.attachment-x"
+pkg = "A1"
+kind = "edge"
+axis = "x"
+line = 646
+from = 680
+to = 900
+bg = "--page"
+delta = 6
+expect = 742
+tol = 2
+
+[[probe]]
+id = "B1.compose-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 110
+from = 40
+to = 120
+token = "--accent"
+expect = 46
+tol = 2
+
+[[probe]]
+id = "B1.inbox-row-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 200
+from = 84
+to = 200
+token = "--on"
+expect = 90
+tol = 2
+
+[[probe]]
+id = "B1.storage-bar"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 80
+from = 700
+to = 799
+token = "--accent"
+expect = 786
+tol = 3
+
+# counts are muted (the column right of the folder names, below Inbox): glyph cores at --muted ±3, none at --text
+[[probe]]
+id = "B1.count-muted"
+pkg = "B1"
+kind = "present"
+rect = [236, 140, 272, 330]
+token = "--muted"
+ctol = 3
+min = 3
+
+[[probe]]
+id = "B1.count-not-text"
+pkg = "B1"
+kind = "absent"
+rect = [236, 140, 272, 330]
+token = "--text"
+ctol = 3
+max = 0
+
+[[probe]]
+id = "B2.tab-all-x"
+pkg = "B2"
+kind = "edge"
+axis = "x"
+band = [54, 68]
+from = 342
+to = 375
+expect = 355
+tol = 3
+
+[[probe]]
+id = "B2.tab-unread-x"
+pkg = "B2"
+kind = "edge"
+axis = "x"
+band = [54, 68]
+from = 380
+to = 420
+expect = 389
+tol = 3
+
+[[probe]]
+id = "B2.tab-starred-x"
+pkg = "B2"
+kind = "edge"
+axis = "x"
+band = [54, 68]
+from = 440
+to = 480
+expect = 449
+tol = 3
+
+[[probe]]
+id = "B2.tab-underline"
+pkg = "B2"
+kind = "present"
+rect = [345, 70, 380, 81]
+token = "--accent"
+ctol = 3
+min = 16
+
+# the selected regular row: the longest --on run over x 600-655
+[[probe]]
+id = "A3.selected-row-h"
+pkg = "A3"
+kind = "span"
+axis = "y"
+at = [650, 120]
+scan = [600, 655]
+token = "--on"
+ctol = 4
+expect = 76
+tol = 1
+
+# subject 22 px: ink width of the demo's first subject, 'This week: twelve small tools worth a look', Segoe UI Semibold: 386 at 20 px, 420 at 22 (PIL metrics); the mock's 'Q3 planning: draft agenda for Thursday' is 393 at 22
+[[probe]]
+id = "A2.subject-size"
+pkg = "A2"
+kind = "ink-width"
+rect = [680, 100, 1180, 128]
+on_mock = { rect = [680, 100, 1090, 134], expect = 393 }
+expect = 420
+tol = 8

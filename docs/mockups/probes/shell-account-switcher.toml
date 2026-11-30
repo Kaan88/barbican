@@ -1,0 +1,15 @@
+# B5 account switcher, 330 wide (F/shell-account-switcher).
+mock = "shell-account-switcher"
+theme = "dark"
+steps = ["menu", "sleep 0.5"]
+
+[[probe]]
+id = "B5.flyout-w"
+pkg = "B5"
+kind = "span"
+axis = "x"
+at = [225, 390]
+token = "--popup"
+ctol = 2
+expect = 330
+tol = 4

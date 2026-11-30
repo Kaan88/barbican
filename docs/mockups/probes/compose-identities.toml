@@ -1,0 +1,16 @@
+# C3 identities flyout 440 wide (F/compose-identities).
+# steps unverified: the From picker command.
+mock = "compose-identities"
+theme = "dark"
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new", "sleep 0.5"]
+
+[[probe]]
+id = "C3.flyout-w"
+pkg = "C3"
+kind = "span"
+axis = "x"
+at = [584, 134]
+token = "--popup"
+ctol = 2
+expect = 440
+tol = 6
