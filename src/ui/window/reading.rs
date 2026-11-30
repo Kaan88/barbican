@@ -29,6 +29,8 @@ pub enum Cmd {
     DownloadAll,
     OpenAtt(usize),
     SaveAtt(usize),
+    /// The list's Select all (the list head's menu).
+    SelectAll,
 }
 
 /// Why the page's own picture was asked for.
@@ -510,7 +512,7 @@ impl Shell {
     // ---------------- actions ----------------
 
     /// The open message's id, or the list's selection.
-    fn targets(&self, from_list: bool) -> Vec<String> {
+    pub(super) fn targets(&self, from_list: bool) -> Vec<String> {
         if from_list {
             self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
         } else {
@@ -672,7 +674,7 @@ impl Shell {
 
     // ---------------- menus ----------------
 
-    fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
+    pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
@@ -766,6 +768,7 @@ impl Shell {
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
+            Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
         }
         cx.request_redraw_all();
     }
