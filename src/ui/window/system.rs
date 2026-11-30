@@ -70,8 +70,9 @@ impl Shell {
         if !desk::hides_on_close(setting, self.desk.available()) { return cx.exit(); }
         self.desk.hidden = true;
         self.desk.note("window closed to the tray");
-        // the host hides and shows a background window without activating it
-        cx.hide_window();
+        // an inert tray (a test run) has no icon to bring the window back: it stays shown and
+        // only records the close
+        if !self.desk.inert { cx.hide_window(); }
     }
 
     /// Shows the window and brings it forward (never a test's background window).

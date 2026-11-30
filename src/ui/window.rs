@@ -933,7 +933,10 @@ impl Shell {
     fn save_layout(&mut self, cx: &Cx<'_, Msg>) {
         self.saved.sidebar = Some(self.side.to_setting());
         self.saved.list = Some(self.list.to_setting());
-        if let Some(w) = window_state::capture(cx.window()) { self.saved.window = Some(w.to_setting()); }
+        // a test run's (background) size and maximized state are not the user's next start
+        if !self.background {
+            if let Some(w) = window_state::capture(cx.window()) { self.saved.window = Some(w.to_setting()); }
+        }
         layout::save(&self.saved);
     }
 
@@ -1571,6 +1574,9 @@ impl Shell {
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
             "resize" => match (num(args.next()), num(args.next())) {
                 (Some(w), Some(h)) => {
+                    // winit's resize of a maximized window restores it outside the host's guard
+                    // (it would raise a background window): the host's restore first
+                    if cx.window().is_maximized() { cx.restore(); }
                     let _ = cx.window().request_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
                     "ok".into()
                 }
