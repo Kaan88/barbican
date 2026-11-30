@@ -252,7 +252,7 @@ impl Shell {
             // a held key repeats: only the press itself sends (a repeat would confirm a warning)
             KeyName::Enter if k.mods.ctrl => { if !k.repeat { self.composer_act(cx, CPart::Send); } true }
             KeyName::Escape if focused.is_some() && !k.repeat && self.composer.as_ref().is_some_and(|c| !c.any_menu_open()) => { self.composer_act(cx, CPart::Close); true }
-            KeyName::Enter | KeyName::Space if matches!(focused, Some(p) if !matches!(p, CPart::Field(_) | CPart::Body)) => {
+            KeyName::Enter | KeyName::Space if !k.repeat && matches!(focused, Some(p) if !matches!(p, CPart::Field(_) | CPart::Body)) => {
                 self.focus.key_used();
                 self.composer_act(cx, focused.unwrap());
                 true
@@ -438,7 +438,7 @@ impl Shell {
                 [o.to, o.cc, o.bcc, o.subject] = u.fields.clone();
                 if self.composer.is_some() {
                     // opened meanwhile (the hop came late): the message stays in Drafts
-                    self.status = "Sending undone: the message is in Drafts.".into();
+                    self.status = if draft.is_some() { "Sending undone: the message is in Drafts.".into() } else { "Sending undone, but the server kept no draft of it.".into() };
                     return cx.request_redraw_all();
                 }
                 // the composer again with what it was sent with: threading, attachments,
@@ -452,12 +452,14 @@ impl Shell {
                     k.from_override = u.from_override;
                     k.from_chosen = true;
                     let gen = k.gen;
-                    if let Some(id) = draft {
-                        compose::set_draft_id(&id, gen);
+                    if let Some(id) = &draft {
+                        compose::set_draft_id(id, gen);
                         let f = k.form();
                         crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
                     }
                 }
+                // no draft came back: save one now, or a Close would keep nothing
+                if draft.is_none() { self.compose_save(cx, false); }
             }
             Err(e) => self.status = format!("Could not undo: {e}"),
         }
