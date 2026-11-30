@@ -101,3 +101,5 @@ pub const INFO: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 7.3v3.9M7.825 4.9a
 
 /// invented: a cross (a recipient chip's remove, the find bar's close)
 pub const CROSS: &str = "M4 4l8 8M12 4l-8 8";
+/// Settings > Appearance (mockups' `ic-palette`).
+pub const PALETTE: &str = "M8 1.8a6.2 6.2 0 0 0 0 12.4c1 0 1.3-.7 1-1.5-.4-1 .2-1.9 1.3-1.9H12a2.3 2.3 0 0 0 2.2-2.4A6.2 6.2 0 0 0 8 1.8zM4.2 7.3a.4 .4 0 1 0 .8 0a.4 .4 0 1 0-.8 0zM6.6 4.6a.4 .4 0 1 0 .8 0a.4 .4 0 1 0-.8 0zM9.8 4.9a.4 .4 0 1 0 .8 0a.4 .4 0 1 0-.8 0z";

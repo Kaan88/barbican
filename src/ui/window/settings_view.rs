@@ -37,16 +37,39 @@ impl Shell {
         self.view = RailItem::Settings;
         self.status.clear();
         self.focus.focus(Fid::Settings);
+        // the page is read from the server again before any change to it is taken
+        self.settings_server_load();
     }
 
-    /// Leaving the view: what was typed is applied.
+    /// Leaving the view: what was typed is applied (a server row's text is written too), and
+    /// typed passwords, codes and new secrets are forgotten.
     pub(super) fn leave_settings(&mut self) {
-        if let Some(p) = self.settings_page.as_mut() { let _ = p.flush(); }
+        let Some(p) = self.settings_page.as_mut() else { return };
+        let mut acts = p.take_deferred();
+        acts.push(p.flush());
+        for a in acts {
+            match a {
+                Act::Server(key, value) => self.settings_server_edit(&key, value),
+                Act::Say(t) => self.status = t,
+                _ => {}
+            }
+        }
+        self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
+    }
+
+    /// A server row's change: written by `server_settings::edit` on the job worker, or kept in
+    /// the page's cache until a button sends it.
+    fn settings_server_edit(&mut self, key: &str, value: Value) {
+        match crate::server_settings::edit(key, &value, &self.srv) {
+            Some(job) => self.settings_server_job(Box::new(move |c, _| job(c))),
+            // kept in the page until a button sends it (a new rule's fields, a typed password)
+            None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
+        }
     }
 
     /// A server-backed page shown for the first time since it opened: its data is read on a
     /// worker, and the page is built again when it lands (for the same page only).
-    fn settings_server_load(&mut self, _cx: &mut Cx<'_, Msg>) {
+    fn settings_server_load(&mut self) {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
@@ -58,7 +81,7 @@ impl Shell {
             crate::server_settings::load(&tab, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = true; p.load(); }
                 cx.request_redraw_all();
             });
         });
@@ -74,7 +97,9 @@ impl Shell {
         let (c, srv) = (client.clone(), self.srv.clone());
         let tab = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
         self.status = "Saving\u{2026}".into();
-        std::thread::spawn(move || {
+        // one write at a time, in the order made: two filter changes each rebuild the whole Sieve
+        // script, so a later one must not reach the server first
+        server_queue(Box::new(move || {
             let r = job(&c, &srv);
             // what the server has now
             if sp::server_tab(&tab) { crate::server_settings::load(&tab, &c, &srv); }
@@ -84,26 +109,23 @@ impl Shell {
                 if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.load(); }
                 cx.request_redraw_all();
             });
-        });
+        }));
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
         match a {
-            Act::Server(key, value) => {
-                match crate::server_settings::edit(&key, &value, &self.srv) {
-                    Some(job) => self.settings_server_job(Box::new(move |c, _| job(c))),
-                    // kept in the page until a button sends it (a new rule's fields, a typed password)
-                    None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
-                }
-            }
-            Act::None | Act::Unused => return,
+            Act::Server(key, value) => self.settings_server_edit(&key, value),
+            Act::None | Act::Unused => {}
             Act::Redraw => {}
             Act::Applied(key) => self.settings_applied(cx, &key),
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
             Act::Say(s) => self.status = s,
             Act::Button(key) => self.settings_button(cx, &key),
         }
-        self.settings_server_load(cx);
+        // what the page did meanwhile (text typed on a row left by this change)
+        let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
+        for a in more { self.settings_act(cx, a); }
+        self.settings_server_load();
         cx.request_redraw_all();
     }
 
@@ -131,6 +153,11 @@ impl Shell {
     /// After an import or a reset: what the window read at start follows, and the page is read
     /// again (its rows and its list).
     fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Start with Windows follows the new value (a live session only: never from a test run)
+        if self.settings_page.as_ref().is_some_and(|p| p.store) {
+            let on = settings::Settings::load().bool("desktop.startAtLogin", false);
+            if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on) { self.status = e; }
+        }
         for key in ["theme", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
         // the same page, read again (open_settings keeps it)
         if self.settings_page.is_some() { self.open_settings(); }
@@ -165,7 +192,8 @@ impl Shell {
                 let mut done = Err(String::new());
                 if let Ok(v) = &read { settings::with_live(|s| done = s.import(v)); }
                 self.status = match read.and(done) {
-                    Ok(()) => { self.settings_reapply(cx); "Settings imported.".into() }
+                    Ok(0) => { self.settings_reapply(cx); "Settings imported.".into() }
+                    Ok(n) => { self.settings_reapply(cx); format!("Settings imported; {n} entries this app does not use were left out.") }
                     Err(e) => format!("Not imported: {e}"),
                 };
             }
@@ -174,7 +202,7 @@ impl Shell {
                 let armed = self.settings_page.as_ref().is_some_and(|p| p.armed("backup.reset"));
                 if !armed {
                     if let Some(p) = self.settings_page.as_mut() { p.arm("backup.reset"); }
-                    self.status = "Press Reset again to put every setting back to its default.".into();
+                    self.status = "Press Reset again: every setting goes back to its default, settings sync is switched back on and the defaults are sent to your other devices.".into();
                     return;
                 }
                 settings::with_live(|s| s.reset());
@@ -204,6 +232,9 @@ impl Shell {
                     });
                 });
                 crate::trustbook::apply_pending(done, c);
+            }
+            k if k.starts_with("server.") && self.settings_page.as_ref().is_some_and(|p| p.waits_for_server()) => {
+                self.status = sp::SERVER_WAIT.into();
             }
             k if k.starts_with("server.") => match crate::server_settings::button(k, &self.srv) {
                 Some(job) => self.settings_server_job(job),
@@ -242,7 +273,7 @@ impl Shell {
         // the multi-line editor's text area: its presses, typing, menus and input method
         if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
             let l = page.lines.as_mut().unwrap();
-            match l.area.on_event(cx, area, keyed, event) {
+            match l.area.on_event(cx, area, keyed && !page.find_focus, event) {
                 AreaOutcome::Focus => {
                     page.find_focus = false;
                     self.focus.focus(Fid::Settings);
@@ -267,6 +298,7 @@ impl Shell {
             FieldOutcome::Edited => {
                 let q = page.find.text().to_string();
                 page.search(&q);
+                self.settings_server_load();
                 cx.request_redraw_all();
                 return true;
             }
@@ -418,6 +450,7 @@ impl Shell {
             "search" => {
                 page.find.field_mut().set_text(arg);
                 page.search(arg);
+                let page = { self.settings_server_load(); self.settings_page.as_mut().unwrap() };
                 let shown: Vec<String> = page.shown().iter().map(|&i| page.tabs[i].id.clone()).collect();
                 format!("tab {} shown {}", page.tab_id(), shown.join(" "))
             }
@@ -426,4 +459,15 @@ impl Shell {
         cx.request_redraw_all();
         out
     }
+}
+
+/// Runs server writes one at a time, in the order they were made, on one worker.
+fn server_queue(job: Box<dyn FnOnce() + Send>) {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    let q = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || { for job in rx { job(); } });
+        std::sync::Mutex::new(tx)
+    });
+    let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send(job);
 }

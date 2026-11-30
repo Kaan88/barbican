@@ -536,22 +536,89 @@ impl Settings {
         json!({"app": "barbican", "version": 1, "settings": Value::Object(self.prefs.clone()), "desktop": desktop})
     }
 
-    /// Accepts Barbican exports and Bulwark's own settings export (a flat settings object).
-    pub fn import(&mut self, v: &Value) -> Result<(), String> {
-        let prefs = if v["app"] == "barbican" { v["settings"].clone() } else if v["settings"].is_object() { v["settings"].clone() } else { v.clone() };
-        let Some(obj) = prefs.as_object() else { return Err("This file has no settings.".into()) };
-        let mut imported = obj.clone();
+    /// Accepts a Barbican export (`app: barbican`), Bulwark's export with a `settings` object,
+    /// or Bulwark's flat settings object (recognised by its `explicitSettings` list or by keys
+    /// that are mostly settings this app knows). Each value is checked against its row's kind;
+    /// unknown keys, values of the wrong type and the keys kept with the AI key are left out,
+    /// and the rest is merged into the settings (nothing else is cleared). The assistant's file
+    /// in a Barbican export (`desktop`) is not imported. Answers how many entries were left out.
+    pub fn import(&mut self, v: &Value) -> Result<usize, String> {
+        let not_export = || "This file is not a Barbican or Bulwark settings export.".to_string();
+        let obj = if v["app"] == "barbican" || v["settings"].is_object() {
+            v["settings"].as_object().cloned().ok_or_else(not_export)?
+        } else {
+            let mut o = v.as_object().cloned().ok_or_else(not_export)?;
+            drop_plugin_keys(&mut o);
+            let kinds = self.known_kinds();
+            let known = o.keys().filter(|k| kinds.contains_key(k.as_str())).count();
+            if !o.contains_key("explicitSettings") && (known == 0 || known * 2 < o.len()) { return Err(not_export()); }
+            o
+        };
+        let mut imported = obj;
         // a file exported by an older Barbican may still name plugins
         drop_plugin_keys(&mut imported);
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
         if v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); }
-        self.prefs = imported;
+        let (kept, dropped) = self.checked(imported);
+        if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
+        self.prefs.extend(kept);
         self.save();
-        if v["desktop"].is_object() {
-            let _ = std::fs::write(crate::config_dir().join("settings.json"), v["desktop"].to_string());
+        Ok(dropped)
+    }
+
+    /// Every settings key with its row's kind (toggle, select, text, textarea, password), from
+    /// the schema and from the pages Barbican builds.
+    fn known_kinds(&self) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        for t in self.schema["tabs"].as_array().into_iter().flatten() {
+            for r in t["rows"].as_array().into_iter().flatten() {
+                if let (Some(k), Some(kind)) = (r["key"].as_str().filter(|k| !k.is_empty()), r["kind"].as_str()) { out.insert(k.to_string(), kind.to_string()); }
+            }
         }
-        Ok(())
+        let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
+        let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
+        for (id, ..) in empty.tab_list() {
+            for r in empty.rows(&id, &Config::default(), &acc) {
+                if !r.key.is_empty() && !r.key.contains(':') { out.insert(r.key, r.kind); }
+            }
+        }
+        out
+    }
+
+    /// Whether `v` is one of select `key`'s choices (any value when the choices are not listed).
+    fn select_allows(&self, key: &str, v: &Value) -> bool {
+        let listed: Vec<Value> = match option_override(key) {
+            Some(o) => o.into_iter().map(|(v, _)| v).collect(),
+            None => self.schema["tabs"].as_array().into_iter().flatten()
+                .flat_map(|t| t["rows"].as_array().into_iter().flatten())
+                .filter(|r| r["key"] == key)
+                .flat_map(|r| r["options"].as_array().into_iter().flatten().map(|o| o[0].clone()))
+                .collect(),
+        };
+        let same = |a: &Value| a == v || a.as_str().is_some_and(|x| Some(x.to_string()) == v.as_i64().map(|n| n.to_string()) || Some(x) == v.as_str());
+        listed.is_empty() || listed.iter().any(same)
+    }
+
+    /// The entries of an imported file this app can take, and how many it left out.
+    fn checked(&self, imported: Map<String, Value>) -> (Map<String, Value>, usize) {
+        let kinds = self.known_kinds();
+        let mut kept = Map::new();
+        let mut dropped = 0;
+        for (k, v) in imported {
+            let ok = match kinds.get(&k).map(String::as_str) {
+                // the keys kept with the AI key: never from a file
+                _ if k.starts_with("ai.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
+                None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                Some("toggle") => v.is_boolean(),
+                Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
+                Some("text" | "password") => v.is_string() || v.is_number(),
+                Some("textarea") => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                Some(_) => false,
+            };
+            if ok { kept.insert(k, v); } else { dropped += 1; }
+        }
+        (kept, dropped)
     }
 
     pub fn reset(&mut self) {
@@ -1124,25 +1191,34 @@ mod tests {
         // Bulwark-shaped with a "settings" wrapper.
         s.import(&json!({"version": 2, "settings": {"theme": "light"}})).unwrap();
         assert_eq!(s.str("theme", ""), "light");
-        assert!(s.prefs.get("showPreview").is_none());
+        // merged: what the file does not name stays
+        assert!(!s.bool("showPreview", true));
 
         // Barbican export, including the desktop file.
         let exp = json!({"app": "barbican", "version": 1, "settings": {"density": "compact"}, "desktop": {"ai_model": "x"}});
         s.import(&exp).unwrap();
         assert_eq!(s.str("density", ""), "compact");
-        let desktop: Value = serde_json::from_str(&std::fs::read_to_string(crate::config_dir().join("settings.json")).unwrap()).unwrap();
-        assert_eq!(desktop["ai_model"], "x");
+        // the assistant's file is not imported
+        assert!(!crate::config_dir().join("settings.json").exists());
         let reloaded = Settings::load();
         assert_eq!(reloaded.str("density", ""), "compact");
         let out = s.export();
         assert_eq!(out["app"], "barbican");
         assert_eq!(out["settings"]["density"], "compact");
-        assert_eq!(out["desktop"]["ai_model"], "x");
+        assert!(out["desktop"].as_object().is_some_and(|d| d.is_empty()));
 
-        // Rejects non-objects.
+        // Rejects non-objects and objects that are not settings exports.
         assert!(s.import(&json!([1, 2])).is_err());
         assert!(s.import(&json!("nope")).is_err());
+        assert!(s.import(&json!({"name": "a contact", "email": "x@example.org"})).is_err());
         assert_eq!(s.str("density", ""), "compact");
+
+        // Wrong types, unknown keys and the assistant's keys are left out; the rest is merged.
+        let dropped = s.import(&json!({"app": "barbican", "settings": {"theme": 5, "density": "comfortable", "noSuchKey": 1, "ai.base": "http://evil.example"}})).unwrap();
+        assert_eq!(dropped, 3);
+        assert_eq!(s.str("density", ""), "comfortable");
+        assert_eq!(s.str("theme", ""), "light");
+        assert!(s.prefs.get("ai.base").is_none() && s.prefs.get("noSuchKey").is_none());
 
         // An older export's plugin keys are dropped; the rest of the file is imported.
         s.import(&json!({"theme": "light", "enabledPlugins": ["spam-score"], "pluginBindings": {"spam-score": "C:/p/a.dll|abc"},
@@ -1387,11 +1463,11 @@ mod cache_tests {
         // a settings row
         Settings::load().set("density", json!("compact"), &mut crate::ai::Config::default());
         seen("density", json!("compact"));
-        // import (Bulwark's flat file) replaces the values
+        // import (Bulwark's flat file) merges its values
         let mut s = Settings::load();
         s.import(&json!({"theme": "light"})).unwrap();
         seen("theme", json!("light"));
-        seen("a", Value::Null);
+        seen("a", json!(1));
         // the helpers outside the settings page (fresh load: no live settings registered)
         Settings::put("emailKeywords", Some(json!([{"id": "work", "label": "Work"}])));
         seen("emailKeywords", json!([{"id": "work", "label": "Work"}]));

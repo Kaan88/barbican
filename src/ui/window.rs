@@ -1849,7 +1849,8 @@ impl Shell {
         if sign.is_empty() {
             for it in RailItem::TOP.iter().chain(RailItem::FOOT.iter()) { f.add_in_group(Fid::GRail, Fid::Rail(*it)); }
         }
-        if has_folders {
+        // the settings view's page list takes the side pane: the head, Compose and the tree are not there
+        if has_folders && !(settings_on && !folded) {
             if !folded { f.add_in_group(Fid::GSide, Fid::Head); }
             f.add_in_group(Fid::GSide, Fid::Compose);
             f.add_in_group(Fid::GSide, Fid::Tree);

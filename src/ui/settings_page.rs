@@ -49,6 +49,9 @@ pub enum Act {
     Server(String, Value),
 }
 
+/// Said when a server row is changed before the page has read the server.
+pub const SERVER_WAIT: &str = "Still reading this page from the server: try again in a moment.";
+
 /// The pages whose rows come from the server, in part or whole (`server_settings::rows`).
 pub fn server_tab(id: &str) -> bool {
     matches!(id, "account" | "security" | "composing" | "organize" | "filters" | "vacation" | "recover" | "calendars" | "addressbooks")
@@ -56,7 +59,9 @@ pub fn server_tab(id: &str) -> bool {
 
 /// A multi-line row being edited: the text in a text area, with Save and Cancel under it.
 pub struct Lines {
-    pub id: u32,
+    /// The row's settings key and its page: a rebuilt page finds the row by them.
+    pub key: String,
+    pub tab: String,
     pub label: String,
     pub desc: String,
     pub area: TextArea,
@@ -148,6 +153,7 @@ pub fn tab_icon(id: &str) -> &'static str {
         "contacts" | "addressbooks" => i::CONTACTS,
         "spam" => i::SPAM,
         "backup" => i::ARCHIVE,
+        "appearance" => i::PALETTE,
         "about" => i::INFO,
         "ai" => i::STAR,
         "admin" => i::BUILDING,
@@ -159,7 +165,9 @@ pub fn tab_icon(id: &str) -> &'static str {
 /// them when `q` is empty or the page's own name matches.
 pub fn filter_rows(rows: Vec<SettingRow>, q: &str, page: &str) -> Vec<SettingRow> {
     if q.is_empty() || page.to_lowercase().contains(q) { return rows; }
-    let hit = |r: &SettingRow| [&r.label, &r.desc].into_iter().chain(r.options.iter()).any(|t| t.to_lowercase().contains(q));
+    // a button's or a value's own text too ("Export", "Sign out")
+    let hit = |r: &SettingRow| [&r.label, &r.desc].into_iter().chain(r.options.iter())
+        .chain(matches!(r.kind.as_str(), "button" | "value").then_some(&r.text)).any(|t| t.to_lowercase().contains(q));
     let mut out: Vec<SettingRow> = vec![];
     let mut section: Option<SettingRow> = None;
     for r in rows {
@@ -185,6 +193,16 @@ pub fn stored_value(s: &Settings, r: &SettingRow, v: &FormValue) -> Value {
     }
 }
 
+/// A text row typed into and not yet applied: the form's id while the page is unchanged, and the
+/// row's key and page, by which it is applied (a rebuilt page may have moved or dropped it).
+#[derive(Clone, Debug)]
+pub struct Typed {
+    pub id: u32,
+    pub key: String,
+    pub tab: String,
+    pub text: String,
+}
+
 /// The settings view's state.
 pub struct Page {
     pub tabs: Vec<SettingTab>,
@@ -200,7 +218,7 @@ pub struct Page {
     pub hover: Option<usize>,
     /// A text row typed into and not yet applied: (id, text). Applied when the keyboard leaves
     /// it, on Enter and when the page or the view changes, not at each key.
-    pending: Option<(u32, String)>,
+    pending: Option<Typed>,
     nav: Vec<(usize, Rect)>,
     /// The list's scroll and its height when drawn.
     nav_scroll: f32,
@@ -223,6 +241,10 @@ pub struct Page {
     pub lines: Option<Lines>,
     /// A button that asks to be pressed again to act (Reset), and until when.
     armed: Option<(String, std::time::Instant)>,
+    /// The page's server data has been read since it was shown: until then a server row's
+    /// change is refused (it would be written over data the page has not seen).
+    pub server_ready: bool,
+    deferred: Vec<Act>,
 }
 
 impl Page {
@@ -231,7 +253,7 @@ impl Page {
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, lines: None, armed: None };
+            find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -246,7 +268,10 @@ impl Page {
     pub fn search(&mut self, q: &str) {
         let q = q.trim().to_lowercase();
         if q == self.query { return; }
-        self.flush();
+        self.flush_deferred();
+        // the editor's row may leave the page: it closes
+        self.lines = None;
+        let was = self.tab;
         self.query = q;
         let s = Settings::load();
         // the AI page's rows read the assistant's file only, never the keystore, to match
@@ -258,6 +283,7 @@ impl Page {
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
         }
+        if self.tab != was { self.server_ready = false; }
         self.form = Form::new("", vec![]);
         self.load();
     }
@@ -301,8 +327,9 @@ impl Page {
     /// Shows page `i` of the list.
     pub fn open(&mut self, i: usize) -> bool {
         if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
-        self.flush();
+        self.flush_deferred();
         self.lines = None;
+        if i != self.tab { self.server_ready = false; }
         self.tab = i;
         self.form = Form::new("", vec![]);
         self.load();
@@ -314,13 +341,31 @@ impl Page {
         match self.tabs.iter().position(|t| t.id == id) { Some(i) => self.open(i), None => false }
     }
 
-    /// Applies a text typed and not yet applied.
+    /// Applies a text typed and not yet applied, to the row with its key on its page; dropped
+    /// when that row is gone.
     pub fn flush(&mut self) -> Act {
-        match self.pending.take() {
-            Some((id, t)) => self.apply(id, FormValue::Text(t)),
+        let Some(t) = self.pending.take() else { return Act::None };
+        match self.row_by_key(&t.tab, &t.key) {
+            Some(i) => self.apply(i as u32, FormValue::Text(t.text)),
             None => Act::None,
         }
     }
+
+    /// Row `key`'s index on the page shown, when that page is `tab`.
+    pub fn row_by_key(&self, tab: &str, key: &str) -> Option<usize> {
+        if key.is_empty() || tab != self.tab_id() { return None; }
+        self.rows.iter().position(|r| r.key == key)
+    }
+
+    /// [`flush`](Self::flush) where the window does not hear the answer at once: kept for it
+    /// (`take_deferred`), so a server row's typed text still goes out.
+    fn flush_deferred(&mut self) {
+        let a = self.flush();
+        if !matches!(a, Act::None | Act::Redraw) { self.deferred.push(a); }
+    }
+
+    /// What the page did that the window has not handled yet.
+    pub fn take_deferred(&mut self) -> Vec<Act> { std::mem::take(&mut self.deferred) }
 
     /// Applies a change of the form's row `id`.
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
@@ -333,6 +378,11 @@ impl Page {
             FormValue::Number(n) => json!(n),
             FormValue::Text(t) => json!(t),
         };
+        let server = r.kind == "rule" || r.key.starts_with("server.");
+        if server && self.waits_for_server() {
+            self.load();
+            return Act::Say(SERVER_WAIT.into());
+        }
         if r.kind == "rule" { return Act::Server(format!("server.rule.toggle:{}", r.key), json_of(&v)); }
         if r.key.starts_with("server.") { return Act::Server(r.key.clone(), json_of(&v)); }
         if needs_store(&r.key) && !self.store {
@@ -372,28 +422,32 @@ impl Page {
             Outcome::Unused => Act::Unused,
             Outcome::Redraw => Act::Redraw,
             Outcome::Changed { id, value: FormValue::Text(t) } => {
-                if let Some((was, _)) = &self.pending { if *was != id { self.flush(); } }
-                self.pending = Some((id, t));
+                if self.pending.as_ref().is_some_and(|p| p.id != id) { self.flush_deferred(); }
+                let key = self.rows.get(id as usize).map(|r| r.key.clone()).unwrap_or_default();
+                self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 Act::Redraw
             }
-            Outcome::Changed { id, value } => { self.flush(); self.apply(id, value) }
+            Outcome::Changed { id, value } => { self.flush_deferred(); self.apply(id, value) }
             Outcome::Action(id) => {
-                self.flush();
+                self.flush_deferred();
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
                         let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus);
                         area.set_caret(r.text.len());
-                        self.lines = Some(Lines { id, label: r.label.clone(), desc: r.desc.clone(), area, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
+                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
                     "button" => Act::Button(r.key.clone()),
                     _ => Act::None,
                 }
             }
-            Outcome::Closed => { self.flush(); Act::Close }
+            Outcome::Closed => { self.flush_deferred(); Act::Close }
         }
     }
+
+    /// A live page whose server data has not been read since it was shown.
+    pub fn waits_for_server(&self) -> bool { self.srv.is_some() && !self.server_ready }
 
     /// Asks for a second press of button `key` within 5 seconds.
     pub fn arm(&mut self, key: &str) { self.armed = Some((key.to_string(), std::time::Instant::now() + std::time::Duration::from_secs(5))); }
@@ -416,7 +470,10 @@ impl Page {
         let Some(l) = self.lines.take() else { return Act::None };
         if !keep { return Act::Redraw; }
         let t = l.area.text().to_string();
-        let a = self.apply(l.id, FormValue::Text(t));
+        let Some(i) = self.row_by_key(&l.tab, &l.key) else {
+            return Act::Say(format!("{}: the row is no longer on this page, so nothing was saved.", l.label));
+        };
+        let a = self.apply(i as u32, FormValue::Text(t));
         // the form is laid out again with the new text
         self.load();
         a
@@ -438,7 +495,7 @@ impl Page {
     /// The keyboard left a text row: apply what was typed.
     fn after_focus(&mut self) -> Act {
         match (&self.pending, self.form.focus_id()) {
-            (Some((id, _)), f) if f != Some(*id) => self.flush(),
+            (Some(p), f) if f != Some(p.id) => self.flush(),
             _ => Act::None,
         }
     }
@@ -463,7 +520,7 @@ impl Page {
             return Act::Redraw;
         }
         // Escape in a text box puts back what was there before the typing
-        if *key == KeyName::Escape && self.pending.is_some() && self.form.focus_id() == self.pending.as_ref().map(|p| p.0) {
+        if *key == KeyName::Escape && self.pending.is_some() && self.form.focus_id() == self.pending.as_ref().map(|p| p.id) {
             self.pending = None;
             self.load();
             return Act::Redraw;
@@ -607,12 +664,27 @@ impl Page {
             p.text(Face::Ui, text, nav.x + 16.0, nav.y + 20.0, "No settings match", pal.muted, nav.w - 24.0);
             return;
         }
+        // a search shows the matching pages without the group headings
+        let filtered = !self.query.is_empty();
+        // Backup & reset is pinned under the list (the mockup), unless a search is on
+        let pinned = (!filtered).then(|| self.tabs.iter().position(|t| t.id == "backup")).flatten();
+        let nav = match pinned {
+            Some(_) => Rect::new(nav.x, nav.y, nav.w, (nav.h - NAV_ROW - 13.0).max(0.0)),
+            None => nav,
+        };
+        self.nav_area = nav;
+        if let Some(i) = pinned {
+            let line = nav.bottom() + 6.0;
+            p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
+            let r = Rect::new(nav.x + 6.0, line + 6.0, nav.w - 12.0, NAV_ROW - 2.0);
+            self.draw_nav_row(p, pal, i, r, text, radius);
+            self.nav.push((i, r));
+        }
         let clip = p.clip(nav);
         let top = nav.y + 10.0;
         let mut y = top - self.nav_scroll;
-        // a search shows the matching pages without the group headings
-        let filtered = !self.query.is_empty();
         for &i in &self.shown {
+            if Some(i) == pinned { continue; }
             let t = &self.tabs[i];
             if !filtered && !t.header.is_empty() && t.header != "-" {
                 y += 6.0;
@@ -625,15 +697,21 @@ impl Page {
             let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW - 2.0);
             y += NAV_ROW;
             if r.bottom() < nav.y || r.y > nav.bottom() { continue; }
-            if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 2.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
-            let indent = if t.indent > 0 { 14.0 } else { 0.0 };
-            let ink = if i == self.tab { pal.text } else { pal.muted };
-            p.icon(tab_icon(&t.id), 14.0, r.x + 18.0 + indent, r.cy(), ink);
-            p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, pal.text, r.w - 40.0 - indent);
+            self.draw_nav_row(p, pal, i, r, text, radius);
             self.nav.push((i, r));
         }
         self.nav_content = y + self.nav_scroll - nav.y + 10.0;
         p.restore(clip);
+    }
+
+    /// One page in the list: its icon and name, the selection with its accent bar.
+    fn draw_nav_row(&self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, text: f32, radius: f32) {
+        let t = &self.tabs[i];
+        if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 2.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
+        let indent = if t.indent > 0 { 14.0 } else { 0.0 };
+        let ink = if i == self.tab { pal.text } else { pal.muted };
+        p.icon(tab_icon(&t.id), 14.0, r.x + 18.0 + indent, r.cy(), ink);
+        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, pal.text, r.w - 40.0 - indent);
     }
 
     /// The page inline, as Bulwark's: its title at the top left, the rows below in a column of
@@ -701,10 +779,56 @@ mod tests {
         assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Unused);
         let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row") as u32;
         assert!(p.form.focus_row(id));
-        p.pending = Some((id, "typed".into()));
+        p.pending = Some(Typed { id, key: "phishingReportAddress".into(), tab: "privacy".into(), text: "typed".into() });
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
         assert_eq!(p.rows[id as usize].text, "");
+    }
+
+    #[test]
+    fn typed_text_and_the_editor_follow_their_row_by_key() {
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("privacy"));
+        // the page was rebuilt and the typed row is gone: nothing is applied anywhere
+        p.pending = Some(Typed { id: 1, key: "server.gone".into(), tab: "privacy".into(), text: "x".into() });
+        assert_eq!(p.flush(), Act::None);
+        // text typed on another page is never applied to this one
+        p.pending = Some(Typed { id: 1, key: "phishingReportAddress".into(), tab: "general".into(), text: "x".into() });
+        assert_eq!(p.flush(), Act::None);
+        // the row moved: it is found by its key
+        let at = p.rows.iter().position(|r| r.key == "phishingReportAddress").unwrap();
+        p.rows.insert(0, SettingRow { kind: "section".into(), label: "New".into(), ..Default::default() });
+        assert_eq!(p.row_by_key("privacy", "phishingReportAddress"), Some(at + 1));
+        // the editor of a row that left the page saves nothing, and a search closes it
+        let i = p.rows.iter().position(|r| r.kind == "textarea").unwrap();
+        assert_eq!(p.open_lines(i), Act::Redraw);
+        p.lines.as_mut().unwrap().key = "gone".into();
+        assert!(matches!(p.close_lines(true), Act::Say(_)));
+        assert_eq!(p.open_lines(i), Act::Redraw);
+        p.search("remote");
+        assert!(p.lines.is_none());
+    }
+
+    #[test]
+    fn server_rows_wait_for_the_server() {
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("vacation"));
+        p.srv = Some(Default::default());
+        p.rows = vec![SettingRow { kind: "toggle".into(), key: "server.vacation.isEnabled".into(), label: "Automatic reply".into(), ..Default::default() },
+            SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
+        assert!(p.waits_for_server());
+        assert_eq!(p.apply(0, FormValue::Bool(true)), Act::Say(SERVER_WAIT.into()));
+        p.rows = vec![SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
+        assert_eq!(p.apply(0, FormValue::Bool(false)), Act::Say(SERVER_WAIT.into()));
+        // read since shown: the change goes to the window
+        p.server_ready = true;
+        p.rows = vec![SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
+        assert_eq!(p.apply(0, FormValue::Bool(false)), Act::Server("server.rule.toggle:r1".into(), json!(false)));
+        // another page shown: it waits again
+        assert!(p.open_id("filters"));
+        assert!(p.waits_for_server());
     }
 
     #[test]
