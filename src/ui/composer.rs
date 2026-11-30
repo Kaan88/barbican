@@ -127,6 +127,10 @@ pub struct Composer {
     /// The header rows' viewport and how far they can scroll, from the last frame.
     pub head_view: Rect,
     pub head_max: f32,
+    /// The focus the rows were last scrolled for, and every header part's place in the rows
+    /// (unscrolled) in the last frame.
+    head_focus: Option<Part>,
+    head_rects: Vec<(Part, Rect)>,
     /// What the From row says when there is no identity to show (loading, none, failed).
     pub ids_note: String,
     parts: Vec<(Part, Rect)>,
@@ -175,6 +179,8 @@ impl Composer {
             head_scroll: 0.0,
             head_view: Rect::default(),
             head_max: 0.0,
+            head_focus: None,
+            head_rects: Vec::new(),
             ids_note: "Loading\u{2026}".into(),
             parts: Vec::new(),
             body_rect: Rect::default(),
@@ -630,6 +636,17 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // short for them and the body's least height
     let rows_top = y;
     let rows_limit = (tray_top - BODY_MIN).max(rows_top + ROW_H);
+    // the keyboard came to a row scrolled out of view: it scrolls in (once per move, so the
+    // wheel can still scroll away from it); the rows' places are the last frame's
+    if look.focus != c.head_focus {
+        c.head_focus = look.focus;
+        if let Some(r) = look.focus.and_then(|f| c.head_rects.iter().find(|(p, _)| *p == f).map(|(_, r)| *r)) {
+            let (top, bottom) = (r.y - 4.0 - c.head_scroll, r.bottom() + 4.0 - c.head_scroll);
+            let view = c.head_view;
+            if top < view.y { c.head_scroll -= view.y - top; }
+            else if bottom > view.bottom() && view.h > 0.0 { c.head_scroll += bottom - view.bottom(); }
+        }
+    }
     c.head_scroll = c.head_scroll.clamp(0.0, c.head_max);
     y -= c.head_scroll.round();
     let parts_before = c.parts.len();
@@ -768,6 +785,10 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     c.head_view = Rect::new(x, rows_top, w, rows_limit - rows_top);
     // a part scrolled out of the viewport takes no press
     let view = c.head_view;
+    // every header part where it is in the rows, scrolled out or not (the next frame's
+    // scroll-into-view reads them)
+    let sc = c.head_scroll.round();
+    c.head_rects = c.parts[parts_before..].iter().map(|(p, r)| (*p, Rect::new(r.x, r.y + sc, r.w, r.h))).collect();
     let mut i = parts_before;
     while i < c.parts.len() {
         let r = c.parts[i].1;
