@@ -395,7 +395,8 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
     let (mut done, mut skipped, mut failed) = (0usize, 0usize, vec![]);
     let put = |path: &std::path::Path, name: &str| -> Result<String, String> {
         let t = crate::compose::mime_for(name);
-        std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| c.upload_to(acc, b, t)).map(|(blob, _)| blob)
+        // streamed from the file, never read whole into memory
+        c.upload_file_to(acc, path, t).map(|(blob, _)| blob)
     };
     let res: Result<(), String> = (|| {
         match job {
@@ -468,7 +469,7 @@ pub fn create_part(target: &std::path::Path) -> std::io::Result<(PathBuf, std::f
 }
 
 /// Removes the part file unless the zip was moved into place (a failure, a cancel, a panic).
-struct PartGuard { part: PathBuf, keep: bool }
+pub struct PartGuard { pub part: PathBuf, pub keep: bool }
 impl Drop for PartGuard { fn drop(&mut self) { if !self.keep { let _ = std::fs::remove_file(&self.part); } } }
 
 /// Write the plan's zip to `target`: into a part file beside it first, moved over it only once

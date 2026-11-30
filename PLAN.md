@@ -745,3 +745,42 @@ Left:
 * A toast clicked after Barbican quit does nothing (no COM activator, as before). The overlay is not redrawn after an Explorer restart until the count changes.
 
 Toolkit asks: `mdshared-ui` re-export of `mdshared_text::image::Image` (or a tray icon from raw RGBA); the taskbar overlay badge in the toolkit; a host option to show/focus without activation for test runs. The toolkit says its tray's clicks and menu were never used by a person.
+
+## v21 Files view and Attach from Files (v21-files, 2026-11-30)
+
+**Built** (not merged): the rail's Files opens `ui::files_page` (the page: breadcrumb, toolbar,
+rows, quota foot) through `ui/window/files_view.rs` (loading, workers, demo, `files` automation
+command). The data layer is the old app's `files.rs` / `files_x.rs` (FileNode, both the 0.16 and
+the draft-18 shape).
+* Browse folders (double click, Enter, Backspace / Alt+Up, the breadcrumb), the trash
+  (`.Trash`, Restore, delete for good there).
+* Upload: picked files, streamed from disk (`Client::upload_file_to`, a sized body read from the
+  file; `files_x::run_upload` uses it, so folder uploads stream too); a taken name gets a number.
+* Download: streamed into a part file beside the target, moved into place when whole, marked as
+  from the internet. Double click opens a file in its program unless `risky_attachment`.
+* Rename (F2), Move (a folder list), Delete (to the trash; for good in the trash or a shared
+  drive), New folder.
+* Quota line: `Client::files_quota`, an octets quota whose `types` hold FileNode, else the mail
+  one (Bulwark files-app); nothing when the server reports none.
+* No `urn:ietf:params:jmap:filenode` capability: the view says so and offers only Refresh; the
+  composer's From Files says so in its note.
+* Composer "From Files" (Bulwark file-picker-dialog): a modal picker over the composer with its
+  own folder, check boxes, Attach (n). The FileNode's blob goes on the message as it is; a file
+  of another account is copied first with Blob/copy. Nothing is uploaded again.
+* Public links: not built (they wait for plugins). `files_page::public_link_available()` is the
+  hook; "Get public link" shows and `Act::PublicLink` is sent only when it says yes.
+* Demo: account 1 has folders, files and a trash item; account 2 an empty drive; account 3 no
+  file storage. Changes are applied to the nodes in memory (`demo_set`, a FileNode/set applier).
+
+**Left:** the Files sidebar (Favorites, Recent, Shared with me), grid view, sort and search in the
+view, preview, cut/copy/paste, duplicate, zip download, folder upload and drag and drop, the
+upload conflict dialog (keep both is the default), a context menu, progress for long jobs,
+live updates while the view is open, a confirm before delete for good.
+
+### v21 review fixes
+* Open: the cleaned name (`safe_file_name`) is checked; the file streams into its own
+  `fresh_open_dir()` folder and is marked (`open_copy`); a risky type is never opened from Files.
+* Delete for good (the trash, a shared drive) asks first; the same Delete again confirms.
+* The picker closes only on a press beside it; the streamed upload fails when the file cannot be
+  read again; the download's part file is a `PartGuard`; a vanished move target is no move; a
+  reload asked while one runs follows it; the Move list has the keys while open; no F2 in the trash.

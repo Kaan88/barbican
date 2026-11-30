@@ -9,6 +9,7 @@
 //! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod composing;
+mod files_view;
 mod reading;
 mod settings_view;
 mod system;
@@ -56,6 +57,8 @@ pub enum Fid {
     Sign(signin::Part),
     /// A part of the composer.
     Comp(super::composer::Part),
+    /// The Files view, or the composer's Files picker over it.
+    Files,
     /// The settings page (U8).
     Settings,
 }
@@ -191,6 +194,8 @@ pub struct Shell {
     composer: Option<super::composer::Composer>,
     /// The settings view (U8), while it is or was last open.
     settings_page: Option<super::settings_page::Page>,
+    /// The Files view and the composer's Files picker (v21).
+    files: files_view::FilesUi,
     /// Its body's caret in the last frame (the input method's place).
     comp_caret: Option<Rect>,
     /// The message just sent, held for undo.
@@ -300,6 +305,7 @@ impl Shell {
             rx: reading::Rx::default(),
             composer: None,
             settings_page: None,
+            files: Default::default(),
             comp_caret: None,
             undo: None,
             demo_out: composing::DemoOut::default(),
@@ -416,6 +422,7 @@ impl Shell {
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
+        self.files_reset();
         crate::compose::clear_identities();
         self.undo = None;
         self.comp.rcpt = None;
@@ -1204,6 +1211,7 @@ impl Shell {
                 if let Some(r) = r { self.open_menu(r, cx.high_contrast()); }
             }
             Target::Rail(RailItem::Settings) => self.open_settings(),
+            Target::Rail(RailItem::Files) => self.open_files(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = layout::side_parts(self.frame(cx).side, &self.m).head; self.open_menu(r, cx.high_contrast()); }
@@ -1598,6 +1606,7 @@ impl Shell {
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
+        if cmd == "files" { return Some(self.files_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -1831,6 +1840,7 @@ impl Shell {
         } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
+        let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -1851,6 +1861,7 @@ impl Shell {
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
+        if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
         f.end_frame();
     }
 
@@ -1894,13 +1905,14 @@ impl Shell {
         p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "Barbican", pal.text, m.mark_w - 44.0);
         if let Some(r) = f.search {
             let look = field::Look {
-                focused: self.focus.is_focused(Fid::Search) && cx.focused(),
+                // a background (automation) window never has the keyboard but is drawn as if it had
+                focused: self.focus.is_focused(Fid::Search) && (cx.focused() || self.background),
                 hovered_clear: self.over_clear,
                 pressed_clear: self.search.clear_held(),
                 high_contrast: cx.high_contrast(),
                 ..field::Look::default()
             };
-            field::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look);
+            super::fieldstyle::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look, self.focus.ring_visible(Fid::Search));
             if look.focused { cx.animating(r); }
             // the "/" that puts the keyboard here, while the field is empty and not in use
             if self.search.text().is_empty() && !look.focused {
@@ -2129,11 +2141,13 @@ impl Shell {
             return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]);
         }
         if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
+        if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
         if self.view != RailItem::Mail {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
         if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
+        if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
         if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
@@ -2295,6 +2309,10 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && self.search_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !self.signed_out() && self.files_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2561,8 +2579,10 @@ impl App for Shell {
                 self.draw_content(p, &f, damage, focused, hc);
             }
         }
-        // the keyboard's place, when the keyboard was used last
-        if let Some(id) = self.focus.focused().filter(|id| *id != Fid::Search && self.focus.ring_visible(*id)) {
+        // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
+        // a second ring around it would double the edge)
+        let own_mark = |id: &Fid| matches!(id, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find));
+        if let Some(id) = self.focus.focused().filter(|id| !own_mark(id) && self.focus.ring_visible(*id)) {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }
