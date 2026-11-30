@@ -57,6 +57,8 @@ pub struct CompState {
     pub undo_link: Option<Rect>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
+    /// Why the sending identities could not be read (the From row says it).
+    pub ids_error: Option<String>,
 }
 
 impl Shell {
@@ -184,6 +186,7 @@ impl Shell {
                 let c = client.clone();
                 let gen = crate::autosave::gen();
                 self.comp.ids_pending = Some(reply.clone());
+                self.comp.ids_error = None;
                 std::thread::spawn(move || {
                     let ids = c.identities();
                     post::hop(move |sh, cx| {
@@ -195,7 +198,12 @@ impl Shell {
                                 if let Some(k) = sh.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; }
                             }
                             Ok(ids) => { sh.comp.ids_pending = None; sh.identities_loaded(cx, &login, &base, &ids, &reply) }
-                            Err(e) => if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; },
+                            Err(e) => {
+                                // not loading any more: the From row says why there is no sender
+                                sh.comp.ids_pending = None;
+                                sh.comp.ids_error = Some(e.to_string());
+                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; }
+                            }
                         }
                         cx.request_redraw_all();
                     });
@@ -525,7 +533,13 @@ impl Shell {
                     if let Some(k) = self.composer.as_mut() { k.note = "Your sending addresses are not loaded yet. Try again in a moment.".into(); k.note_error = true; }
                     self.load_identities(reply);
                 }
-                None => if let Some(k) = self.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; },
+                None => {
+                    let why = match &self.comp.ids_error {
+                        Some(e) => format!("Could not read your sending addresses: {e}"),
+                        None => "The server has no sending identity for this account: set one up before sending.".into(),
+                    };
+                    if let Some(k) = self.composer.as_mut() { k.note = why; k.note_error = true; }
+                }
             }
             return cx.request_redraw_all();
         }
@@ -939,9 +953,11 @@ impl Shell {
         };
         let live = matches!(self.session, Session::Live { .. });
         let pending = self.comp.ids_pending.is_some();
+        let failed = self.comp.ids_error.clone();
         let k = self.composer.as_mut()?;
         k.ids_note = match () {
             _ if pending || !live => "Loading\u{2026}".into(),
+            _ if failed.is_some() => format!("Could not read your sending addresses: {}", failed.unwrap_or_default()),
             _ => "No sending address is set up for this account (Settings, Account).".into(),
         };
         k.check_armed();

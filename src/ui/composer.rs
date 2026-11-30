@@ -792,7 +792,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let mut i = parts_before;
     while i < c.parts.len() {
         let r = c.parts[i].1;
-        if r.bottom() <= view.y + 1.0 || r.y >= view.bottom() - 1.0 { c.parts.remove(i); } else { i += 1; }
+        // the keyboard's part stays (its keys still need it), scrolled out or not
+        let out = r.bottom() <= view.y + 1.0 || r.y >= view.bottom() - 1.0;
+        if out && look.focus != Some(c.parts[i].0) { c.parts.remove(i); } else { i += 1; }
     }
     if c.head_max > 0.0 {
         // a thin thumb at the right edge says the rows scroll
