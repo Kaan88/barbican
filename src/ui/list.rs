@@ -268,8 +268,8 @@ fn col(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
 /// A rounded avatar tile with the sender's letters, as the mockups draw it.
 pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: &str) {
-    p.rbox(r, (r.w * 0.2).round(), cols.tile(name));
-    let size = (r.w * 0.4).round().max(10.0);
+    p.rbox(r, (r.w * 0.23).round(), cols.tile(name));
+    let size = (r.w * 0.47).round().max(10.0);
     p.text_center(Face::Semibold, size, r, letters, [255, 255, 255]);
 }
 
