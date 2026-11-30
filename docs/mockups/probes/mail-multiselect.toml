@@ -1,0 +1,26 @@
+# B2 selection bar, A5 many-selected state (A/mail-multiselect).
+# steps unverified: the selection keys.
+mock = "mail-multiselect"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "sleep 2", "select 0", "key shift+down", "key shift+down", "sleep 0.5"]
+
+[[probe]]
+id = "B2.selbar-on"
+pkg = "B2"
+kind = "color"
+at = [560, 60]
+token = "--on"
+tol = 3
+
+# A5: the icon tile at the reader centre (±8)
+[[probe]]
+id = "A5.icon-tile"
+pkg = "A5"
+kind = "span"
+axis = "x"
+at = [968, 277]
+scan = [269, 285]
+token = "--line"
+ctol = 3
+expect = 76
+tol = 3

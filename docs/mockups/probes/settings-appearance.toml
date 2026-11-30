@@ -1,0 +1,23 @@
+# C1 settings, Appearance (A/settings-appearance).
+mock = "settings-appearance"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "sleep 0.8"]
+
+[[probe]]
+id = "C1.page-fill"
+pkg = "C1"
+kind = "color"
+at = [1000, 720]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "C1.nav-pitch"
+pkg = "C1"
+kind = "pitch"
+axis = "y"
+band = [100, 180]
+from = 90
+to = 325
+expect = 34
+tol = 1

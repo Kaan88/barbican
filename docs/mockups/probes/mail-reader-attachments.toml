@@ -1,0 +1,14 @@
+# A2 attachments (A/mail-reader-attachments): card fill --card-fill.
+# steps unverified: the demo message with attachments.
+mock = "mail-reader-attachments"
+theme = "light"
+steps = ["open 0", "sleep 1.5"]
+
+[[probe]]
+id = "A2.att-card-fill"
+pkg = "A2"
+kind = "present"
+rect = [742, 600, 960, 760]
+token = "--card-fill"
+ctol = 2
+min = 500

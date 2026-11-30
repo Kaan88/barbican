@@ -1,0 +1,35 @@
+# B4 toasts 36 tall (F/shell-toasts); A1 page colour on a short mail.
+# steps unverified: archiving with `e` to raise the toast.
+mock = "shell-toasts"
+theme = "dark"
+steps = ["open 0", "key e", "sleep 0.3"]
+
+[[probe]]
+id = "A1.page"
+pkg = "A1"
+kind = "color"
+at = [1265, 600]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "B4.toast-popup"
+pkg = "B4"
+kind = "present"
+rect = [400, 640, 1200, 790]
+token = "--popup"
+ctol = 2
+min = 1000
+
+# 36 outer, 34 inside the 1 px --popup-line edge
+[[probe]]
+id = "B4.toast-h"
+pkg = "B4"
+kind = "span"
+axis = "y"
+at = [640, 740]
+scan = [600, 680]
+token = "--popup"
+ctol = 2
+expect = 34
+tol = 1

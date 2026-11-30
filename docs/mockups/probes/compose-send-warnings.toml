@@ -1,0 +1,16 @@
+# C3 send warnings (F/compose-send-warnings): a dialog with a footer band.
+# steps unverified: no automation step raises the warnings yet.
+mock = "compose-send-warnings"
+theme = "dark"
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new", "composer send", "sleep 0.5"]
+
+[[probe]]
+id = "C3.dialog-w"
+pkg = "C3"
+kind = "span"
+axis = "x"
+at = [640, 230]
+token = "--popup"
+ctol = 2
+expect = 500
+tol = 6
