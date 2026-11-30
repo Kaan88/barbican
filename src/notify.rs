@@ -384,6 +384,13 @@ pub fn without_content(n: Note, count: usize) -> Note {
     Note { title, body: String::new(), ..n }
 }
 
+/// A reminder note with the event left out (the preview setting off): "Calendar reminder"
+/// with its buttons and click as they were; the missed-reminders note keeps only its count.
+pub fn reminder_without_content(n: Note) -> Note {
+    let title = if n.id == "reminder:missed" { n.title.clone() } else { "Calendar reminder".to_string() };
+    Note { title, body: String::new(), ..n }
+}
+
 /// Calendar reminder hook for the calendar: "Team call" / "In 10 min · Personal".
 /// Activations come back with context "event:<id>" and action "open" (or a snooze id
 /// "snooze-5|10|15" the calendar handles).
@@ -811,6 +818,8 @@ mod tests {
         let silent = toast_xml(&Note { sound: false, ..n });
         assert!(silent.contains("<audio silent=\"true\"/>"));
         let r = reminder_note("ev1", 1000, "Call", "In 10 min", true);
+        let hidden = reminder_without_content(r.clone());
+        assert_eq!((hidden.title.as_str(), hidden.body.as_str(), &hidden.context), ("Calendar reminder", "", &r.context));
         let x = toast_xml(&r);
         assert!(x.contains("scenario=\"reminder\"") && x.contains("snooze-5|event:ev1"), "{x}");
     }
