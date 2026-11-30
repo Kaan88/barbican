@@ -409,6 +409,8 @@ impl Shell {
         self.undo = None;
         self.comp.rcpt = None;
         self.comp.ids_pending = None;
+        self.comp.quitting = false;
+        self.timers.cancel(Timer::QuitWait);
         self.timers.cancel(Timer::Autosave);
         self.timers.cancel(Timer::SendWait);
     }
@@ -1309,8 +1311,8 @@ impl Shell {
             // undo send while the status offers it (not in a text field: there it is the text's)
             KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
-            // Bulwark's "n": a new message
-            KeyName::Char('n') if plain && !k.repeat && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
+            // Bulwark's "c": a new message (a single key: off with singleKeyShortcuts)
+            KeyName::Char('c') if plain && !k.repeat && settings::bool_pref("singleKeyShortcuts", true) && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
                 self.compose_new(cx, "", "", "", "", "");
             }
             KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),

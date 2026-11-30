@@ -55,6 +55,8 @@ pub struct CompState {
     pub quit_anyway: Option<Instant>,
     /// Where the status line's Undo link was drawn.
     pub undo_link: Option<Rect>,
+    /// Counts sends: each send's own token (`Composer::sending`).
+    pub send_seq: u64,
 }
 
 impl Shell {
@@ -69,7 +71,7 @@ impl Shell {
     }
 
     /// The login and server the composer's identities are ordered for.
-    fn compose_login(&self) -> (String, String) {
+    pub(super) fn compose_login(&self) -> (String, String) {
         match &self.session {
             Session::Live { client, user } => (user.clone(), client.base.clone()),
             _ => (self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(), String::new()),
@@ -184,6 +186,10 @@ impl Shell {
                         // for this session and this composer only
                         if !sh.is_live(&c) || sh.composer.as_ref().is_none_or(|k| k.gen != gen) || crate::autosave::gen() != gen { return; }
                         match ids {
+                            Ok(ids) if ids.is_empty() => {
+                                sh.comp.ids_pending = None;
+                                if let Some(k) = sh.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; }
+                            }
                             Ok(ids) => { sh.comp.ids_pending = None; sh.identities_loaded(cx, &login, &base, &ids, &reply) }
                             Err(e) => if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; },
                         }
@@ -478,9 +484,13 @@ impl Shell {
         if self.compose_offline() { return cx.request_redraw_all(); }
         // no identities yet: the server would pick the sender; ask for them again instead
         if matches!(self.session, Session::Live { .. }) && compose::from_list().is_empty() {
-            if let Some(k) = self.composer.as_mut() { k.note = "Your sending addresses are not loaded yet. Try again in a moment.".into(); k.note_error = true; }
-            let reply = self.comp.ids_pending.clone().unwrap_or_default();
-            self.load_identities(reply);
+            match self.comp.ids_pending.clone() {
+                Some(reply) => {
+                    if let Some(k) = self.composer.as_mut() { k.note = "Your sending addresses are not loaded yet. Try again in a moment.".into(); k.note_error = true; }
+                    self.load_identities(reply);
+                }
+                None => if let Some(k) = self.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; },
+            }
             return cx.request_redraw_all();
         }
         let Some(k) = self.composer.as_mut() else { return };
@@ -507,7 +517,9 @@ impl Shell {
                     state: compose::snapshot(),
                 };
                 let gen = crate::autosave::begin();
-                k.sending = Some(gen);
+                self.comp.send_seq += 1;
+                let seq = self.comp.send_seq;
+                k.sending = Some(seq);
                 match &self.session {
                     Session::Live { client, .. } => {
                         let c = client.clone();
@@ -516,7 +528,7 @@ impl Shell {
                             let r = c.send_message(&o);
                             post::hop(move |sh, cx| {
                                 if !sh.is_live(&c) { return; }
-                                sh.sent(cx, gen, r, delay, at, snap);
+                                sh.sent(cx, gen, seq, r, delay, at, snap);
                             });
                         });
                     }
@@ -526,7 +538,7 @@ impl Shell {
                         let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
                         self.demo_out.sent.push(line);
                         let sub = (delay > 0 && at.is_none()).then(|| "demo-submission".to_string());
-                        self.sent(cx, gen, Ok(sub), delay, at, snap);
+                        self.sent(cx, gen, seq, Ok(sub), delay, at, snap);
                     }
                 }
             }
@@ -534,9 +546,9 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, r: Result<Option<String>, String>, delay: u64, at: Option<i64>, mut snap: Sent) {
-        // the composer still waits for this send (not given back after the wait ran out)
-        let ours = crate::autosave::gen() == gen && self.composer.as_ref().is_some_and(|k| k.sending == Some(gen));
+    fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, seq: u64, r: Result<Option<String>, String>, delay: u64, at: Option<i64>, mut snap: Sent) {
+        // the composer still waits for this very send (not given back after the wait ran out)
+        let ours = crate::autosave::gen() == gen && self.composer.as_ref().is_some_and(|k| k.sending == Some(seq));
         let late = !ours && crate::autosave::gen() == gen && self.composer.is_some();
         if ours { self.timers.cancel(Timer::SendWait); }
         if ours || !late { crate::autosave::finish(gen, None); }
@@ -545,7 +557,9 @@ impl Shell {
                 if ours { self.composer_gone(cx); }
                 if late {
                     // the composer was given back: it stays, and says the message went
+                    // and no longer saves drafts of a message that went out
                     if let Some(k) = self.composer.as_mut() { k.note = "The server sent the message after all: do not send it again.".into(); k.note_error = true; }
+                    self.timers.cancel(Timer::Autosave);
                 }
                 match sub {
                     _ if at.is_some() => self.status = compose::scheduled_toast(at.unwrap_or(0)),
@@ -565,6 +579,7 @@ impl Shell {
                     Some(k) => { k.busy = None; k.sending = None; k.note = format!("Not sent: {e}"); k.note_error = true; }
                     None => self.status = format!("Not sent: {e}"),
                 }
+                if self.comp.quitting && ours { self.quit_refused(cx, "The message was not sent"); }
             }
         }
         self.quit_when_done(cx);
@@ -575,11 +590,12 @@ impl Shell {
     /// may still go out (a late answer is then only reported).
     pub(super) fn send_wait_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(k) = self.composer.as_mut() else { return };
-        let Some(gen) = k.sending.take() else { return };
+        if k.sending.take().is_none() { return; }
         k.busy = None;
         k.note = "No answer from the server. The message may still go out: look in Sent before sending it again.".into();
         k.note_error = true;
-        crate::autosave::finish(gen, None);
+        crate::autosave::finish(crate::autosave::gen(), None);
+        if self.comp.quitting { self.quit_refused(cx, "The message got no answer from the server"); }
         cx.request_redraw_all();
     }
 
@@ -825,13 +841,20 @@ impl Shell {
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
         self.save_layout(cx);
         if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return cx.exit(); }
-        let keep = self.composer.as_ref().is_some_and(|k| !k.is_blank() && k.sending.is_none())
-            && matches!(self.session, Session::Live { .. } | Session::Demo { .. });
+        let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
+        let busy = self.composer.as_ref().and_then(|k| k.busy);
+        let keep = self.composer.as_ref().is_some_and(|k| !k.is_blank() || k.busy.is_some()) && online;
         if !keep { return cx.exit(); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
-        self.status = "Saving the draft before quitting\u{2026}".into();
         self.timers.arm(Timer::QuitWait, cx.now());
+        if let Some(b) = busy {
+            // a send, save or discard runs (or a send waits behind a save): it finishes the quit;
+            // a save now would replace a queued send
+            self.status = format!("{b} Quitting when it is done.");
+            return cx.request_redraw_all();
+        }
+        self.status = "Saving the draft before quitting\u{2026}".into();
         self.compose_save(cx, true);
         self.quit_when_done(cx);
         cx.request_redraw_all();
@@ -853,7 +876,7 @@ impl Shell {
     }
 
     pub(super) fn quit_wait_tick(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting { self.quit_refused(cx, "Saving the draft takes too long"); }
+        if self.comp.quitting { self.quit_refused(cx, "Saving or sending takes too long"); }
     }
 
     // ---------------- drawing and automation ----------------
