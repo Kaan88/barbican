@@ -45,6 +45,17 @@ pub enum Part {
     BccLink,
     /// "+N more" (or "Show fewer") at the end of the attachment tray.
     AttMore,
+    /// "Override" at the right of From: a name and an address of its own.
+    Override,
+    /// The override editor: its name and address fields, Done, Cancel.
+    OverName,
+    OverAddr,
+    OverDone,
+    OverCancel,
+    /// The send warnings dialog: "Don't warn me" check, Back to editing, Send anyway.
+    WarnDont,
+    WarnBack,
+    WarnSend,
     Send,
     Attach,
     /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
@@ -133,8 +144,32 @@ pub struct Composer {
     head_rects: Vec<(Part, Rect)>,
     /// What the From row says when there is no identity to show (loading, none, failed).
     pub ids_note: String,
+    /// The sender override being edited: name, address.
+    pub over: Option<[(FramedField, FieldInput); 2]>,
+    /// What is wrong with the override's address.
+    pub over_error: Option<String>,
+    /// The send warnings dialog, while open.
+    pub warn: Option<SendWarn>,
+    /// High contrast in the last frame (for what `draw_menus` draws).
+    high_contrast: bool,
     parts: Vec<(Part, Rect)>,
     body_rect: Rect,
+}
+
+/// The From menu's width (mockup compose-identities).
+pub const FROM_MENU_W: f32 = 440.0;
+/// The From menu's rows past the identities, as the index `Pick::From` carries (the identities
+/// are 0..n): edit the identities, another sender, a new masked address, a group heading, and
+/// masked address `i` at `from_masked(i)`.
+pub const FROM_EDIT_IDS: usize = usize::MAX;
+pub const FROM_OVERRIDE: usize = usize::MAX - 1;
+pub const FROM_NEW_MASKED: usize = usize::MAX - 2;
+pub const FROM_NONE: usize = usize::MAX - 3;
+const FROM_MASKED0: usize = usize::MAX - 16;
+const MASKED_MAX: usize = 1 << 20;
+pub fn from_masked(i: usize) -> usize { FROM_MASKED0 - i.min(MASKED_MAX - 1) }
+pub fn masked_of(pick: usize) -> Option<usize> {
+    (pick <= FROM_MASKED0 && pick > FROM_MASKED0 - MASKED_MAX).then(|| FROM_MASKED0 - pick)
 }
 
 /// How long the bin's first press waits for the second.
@@ -182,6 +217,10 @@ impl Composer {
             head_focus: None,
             head_rects: Vec::new(),
             ids_note: "Loading\u{2026}".into(),
+            over: None,
+            over_error: None,
+            warn: None,
+            high_contrast: false,
             parts: Vec::new(),
             body_rect: Rect::default(),
         }
@@ -405,7 +444,8 @@ impl Composer {
     /// The focus stops, in tab order.
     pub fn stops(&self) -> Vec<Part> {
         let mut v = vec![Part::Close];
-        if compose::from_list().len() > 1 { v.push(Part::From); }
+        if self.over.is_some() { v.extend([Part::OverName, Part::OverAddr, Part::OverDone, Part::OverCancel]); }
+        else { v.extend([Part::From, Part::Override]); }
         v.push(Part::Field(Fld::To));
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
@@ -418,11 +458,22 @@ impl Composer {
     }
 
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
-        self.parts.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+        // the send warnings dialog is modal: only its own parts answer
+        let modal = self.warn.is_some();
+        self.parts.iter().rev()
+            .filter(|(p, _)| !modal || matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend))
+            .find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
+
+    /// A part's rect from the last frame, or an empty one.
+    pub fn parts_rect(&self, part: Part) -> Rect { self.rect(part).unwrap_or_default() }
 
     pub fn rect(&self, part: Part) -> Option<Rect> {
         if part == Part::Body { return Some(self.body_rect); }
+        // the dialog's parts are pushed last (`draw_menus`): they come before the form's
+        if matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend) {
+            return self.parts.iter().rev().find(|(p, _)| *p == part).map(|(_, r)| *r);
+        }
         self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
     }
 
@@ -433,6 +484,7 @@ impl Composer {
 
     pub fn any_menu_open(&self) -> bool {
         self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
+            || self.over.as_ref().is_some_and(|o| o.iter().any(|(_, i)| i.menu_open()))
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
     }
 
@@ -473,6 +525,45 @@ impl Composer {
         }
     }
 
+    /// Opens the sender override editor, seeded with the sender shown now.
+    pub fn open_override(&mut self) {
+        let (n, e) = match &self.from_override {
+            Some(o) => o.clone(),
+            None => crate::recipients::split_mailbox(compose::from_list().get(self.from_index).map(String::as_str).unwrap_or("")),
+        };
+        let mk = |ph: &str, t: &str| {
+            let mut f = FramedField::new().with_placeholder(ph);
+            f.field_mut().set_text(t);
+            (f, FieldInput::new())
+        };
+        self.over = Some([mk("Name", &n), mk("Address", &e)]);
+        self.over_error = None;
+    }
+
+    /// Done in the override editor: the name and address become From (true), or the address is
+    /// not one and the editor stays with the reason.
+    pub fn commit_override(&mut self) -> bool {
+        let Some(ov) = &self.over else { return false };
+        let name = ov[0].0.text().trim().to_string();
+        let addr = ov[1].0.text().trim().to_string();
+        let list = crate::recipients::parse_list(&addr);
+        if addr.is_empty() || list.len() != 1 || !crate::recipients::invalid_addresses(&list).is_empty() || !addr.contains('@') {
+            self.over_error = Some("Enter one address, like name@example.com.".into());
+            return false;
+        }
+        self.from_override = Some((name, addr));
+        self.from_chosen = true;
+        self.over = None;
+        self.over_error = None;
+        true
+    }
+
+    /// Cancel in the override editor.
+    pub fn cancel_override(&mut self) {
+        self.over = None;
+        self.over_error = None;
+    }
+
     /// Anything else happened (or the wait ran out): the bin starts over. True when it was armed.
     pub fn disarm(&mut self) -> bool {
         let was = self.discard_armed.take().is_some();
@@ -484,6 +575,150 @@ impl Composer {
     pub fn is_blank(&self) -> bool {
         Fld::ALL.iter().all(|f| self.text(*f).trim().is_empty()) && self.body.text().trim().is_empty()
             && compose::attachment_rows().is_empty()
+    }
+}
+
+/// What a send warning is about: the setting its "Don't warn me" check turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm }
+
+impl WarnKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            WarnKind::Subject => "emptySubjectWarningEnabled",
+            WarnKind::Placeholder => "placeholderWarningEnabled",
+            WarnKind::Attachment => "attachmentReminderEnabled",
+            WarnKind::External => crate::trust::RECIPIENT_CONFIRM_KEY,
+            WarnKind::Confirm => "sendConfirmation",
+        }
+    }
+    pub fn check_label(self) -> &'static str {
+        match self {
+            WarnKind::Subject => "Don't warn me about an empty subject again",
+            WarnKind::Placeholder => "Don't warn me about placeholders again",
+            WarnKind::Attachment => "Don't warn me about attachments again",
+            WarnKind::External => "Don't warn me about recipients outside my organisation again",
+            WarnKind::Confirm => "Don't ask before sending again",
+        }
+    }
+}
+
+/// The send warnings dialog (mockup compose-send-warnings): the warning `compose::check_send`
+/// stopped on, as a row, with "Back to editing" and "Send anyway". `compose` raises one warning at
+/// a time (its stages), so the dialog holds one row; the next stage's opens the dialog again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendWarn {
+    pub kind: WarnKind,
+    pub title: String,
+    pub msg: String,
+    /// The schedule time it was raised for (None: send now): Send anyway repeats it.
+    pub at: Option<i64>,
+    /// "Don't warn me … again" is ticked.
+    pub dont: bool,
+    /// The keyboard's place: the check, Back, Send anyway.
+    pub focus: Part,
+    /// The keyboard moved in it: the focus ring shows.
+    pub kbd: bool,
+    pub hover: Option<Part>,
+}
+
+impl SendWarn {
+    /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
+    pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
+        const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
+        let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
+        let body = text[..text.len() - adv.len()].trim().to_string();
+        let (kind, title, msg) = if *adv == ADVICE[2] && body.is_empty() {
+            (WarnKind::Confirm, "Send this message now?".to_string(), String::new())
+        } else if body.starts_with("The subject is empty") {
+            (WarnKind::Subject, "The subject is empty.".into(), String::new())
+        } else if body.starts_with("Still to fill in") {
+            (WarnKind::Placeholder, body.clone(), String::new())
+        } else if body.starts_with("You mention an attachment") {
+            (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
+        } else if let Some(list) = body.strip_prefix("This message goes outside your organisation to ") {
+            let list = list.trim_end_matches('.').to_string();
+            let n = list.split(", ").count();
+            let title = if n == 1 { "1 recipient is outside your organisation.".to_string() } else { format!("{n} recipients are outside your organisation.") };
+            (WarnKind::External, title, list)
+        } else {
+            return None;
+        };
+        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnSend, kbd: false, hover: None })
+    }
+
+    /// The dialog's title.
+    pub fn heading(&self) -> &'static str {
+        if self.kind == WarnKind::Confirm { "Send this message?" } else { "Send this message anyway?" }
+    }
+
+    /// Tab (or Shift+Tab) in the dialog.
+    pub fn step(&mut self, forward: bool) {
+        let order = [Part::WarnDont, Part::WarnBack, Part::WarnSend];
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(2) as i32;
+        self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(3) as usize];
+        self.kbd = true;
+    }
+}
+
+/// The dialog's width (the mockup's 500) and its room inside.
+const WARN_W: f32 = 500.0;
+const WARN_PAD: f32 = 24.0;
+
+/// Draws the send warnings dialog over the window and lays out its parts.
+fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
+    use mdshared_ui::infobar::{self, InfoBar, Severity};
+    use mdshared_ui::overlay;
+    let Some(w) = c.warn.clone() else { return };
+    let inner_w = WARN_W - 2.0 * WARN_PAD;
+    let sev = if w.kind == WarnKind::External { Severity::Info } else { Severity::Warning };
+    let bar = (w.kind != WarnKind::Confirm).then(|| InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false));
+    let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
+    let title_h = 28.0;
+    let check_h = 32.0;
+    let body_h = WARN_PAD + title_h + 12.0 + if bar.is_some() { bar_h + 12.0 } else { 0.0 } + check_h + 12.0;
+    let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
+    overlay::draw_backdrop(p, pal, window.w, window.h);
+    let foot = overlay::draw_dialog_card(p, pal, card);
+    let x = card.x + WARN_PAD;
+    let mut y = card.y + WARN_PAD;
+    p.text(Face::Semibold, 20.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
+    y += title_h + 12.0;
+    if let Some(b) = &bar {
+        let r = Rect::new(x, y, inner_w, bar_h);
+        infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
+        y += bar_h + 12.0;
+    }
+    // the check: "Don't warn me ... again"
+    let label = w.kind.check_label();
+    let cr = Rect::new(x - 4.0, y, p.measure(Face::Ui, 13.0, label) + 34.0, check_h);
+    if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
+    let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
+    if w.dont {
+        p.rbox(bx, 4.0, pal.accent);
+        p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
+    } else {
+        p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+    }
+    p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
+    c.parts.push((Part::WarnDont, cr));
+    // the footer: Back to editing, Send anyway
+    let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+    let sw = overlay::dialog_button_w(p, "Send anyway") + 20.0;
+    let bw = overlay::dialog_button_w(p, "Back to editing");
+    let sr = Rect::new(card.right() - WARN_PAD - sw, by, sw, 32.0);
+    let br = Rect::new(sr.x - 8.0 - bw, by, bw, 32.0);
+    overlay::draw_dialog_button(p, pal, br, "Back to editing", false, w.hover == Some(Part::WarnBack), false);
+    overlay::draw_dialog_button(p, pal, sr, "", true, w.hover == Some(Part::WarnSend), false);
+    let tw = p.measure(Face::Semibold, 13.0, "Send anyway");
+    let gx = sr.cx() - (16.0 + 6.0 + tw) / 2.0;
+    p.icon(icons::SEND, 16.0, gx + 8.0, sr.cy(), pal.on_accent);
+    p.text(Face::Semibold, 13.0, gx + 22.0, sr.cy(), "Send anyway", pal.on_accent, tw + 1.0);
+    c.parts.push((Part::WarnBack, br));
+    c.parts.push((Part::WarnSend, sr));
+    if w.kbd || high_contrast {
+        let r = match w.focus { Part::WarnDont => cr, Part::WarnBack => br, _ => sr };
+        mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
     }
 }
 
@@ -578,6 +813,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let pal = &cols.pal;
     p.fill(area, pal.page);
     c.parts.clear();
+    c.high_contrast = look.high_contrast;
     let hot = |part: Part| look.hover == Some(part);
     let lk = |part: Part| button::Look {
         hovered: hot(part),
@@ -651,31 +887,64 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     y -= c.head_scroll.round();
     let parts_before = c.parts.len();
     let rows_clip = p.clip(Rect::new(x, rows_top, w, rows_limit - rows_top));
-    // ---- From: the identity (a menu when there is a choice)
-    {
+    // ---- From: the identity, the From menu (identities, masked addresses, another sender) and
+    // "Override"; or, while overriding, a name and an address of its own
+    if c.over.is_some() {
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
+        let dw = button::width(p, "Done", button::Kind::Primary);
+        let cw = button::width(p, "Cancel", button::Kind::Subtle);
+        let br = right - dw - 6.0 - cw;
+        let nw = ((br - 12.0 - x0) * 0.4).clamp(80.0, 220.0);
+        let nr = Rect::new(x0 - 8.0, y + 4.0, nw, ROW_H - 8.0);
+        let ar = Rect::new(nr.right() + 8.0, y + 4.0, (br - 12.0 - nr.right() - 8.0).max(80.0), ROW_H - 8.0);
+        let over_err = c.over_error.clone();
+        if let Some(ov) = c.over.as_mut() {
+            for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
+                let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
+                let caret = look.caret_on && fl.focused;
+                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, caret);
+                c.parts.push((part, r));
+            }
+        }
+        let dr = Rect::new(right - dw - 6.0 - cw, y + (ROW_H - button::HEIGHT) / 2.0, dw, button::HEIGHT);
+        button::draw(p, pal, dr, "Done", button::Kind::Primary, lk(Part::OverDone));
+        c.parts.push((Part::OverDone, dr));
+        let xr = Rect::new(dr.right() + 6.0, dr.y, cw, button::HEIGHT);
+        button::draw(p, pal, xr, "Cancel", button::Kind::Subtle, lk(Part::OverCancel));
+        c.parts.push((Part::OverCancel, xr));
+        y += ROW_H;
+        if let Some(e) = over_err {
+            // what is wrong with the address, under the row
+            p.text(Face::Ui, m.text_small, x0, y + 8.0, &e, pal.danger, right - x0);
+            y += 18.0;
+        }
+        hairline(p, pal, x, y - 1.0, w);
+    } else {
         let from = compose::from_list();
-        // a sender of its own (a catch-all reply, a draft's From) wins over the identity
+        // a sender of its own (a catch-all reply, a draft's From, a masked address) wins
         let label = match &c.from_override {
             Some((n, e)) if n.trim().is_empty() => e.clone(),
             Some((n, e)) => format!("{n} <{e}>"),
             None => from.get(c.from_index).cloned().unwrap_or_default(),
         };
         p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
-        let tw = p.measure(Face::Ui, m.text, &label).min((right - x0 - 60.0).max(0.0));
-        let more = from.len() > 1;
-        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 28.0 + if more { 22.0 } else { 0.0 }).min(right - x0), ROW_H - 12.0);
-        if more && hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
+        let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
+        let orr = Rect::new(right - ow, y + 6.0, ow, ROW_H - 12.0);
+        if hot(Part::Override) { p.rbox(orr, m.radius, pal.hover); }
+        p.text_center(Face::Ui, m.text_small, orr, "Override", pal.accent);
+        c.parts.push((Part::Override, orr));
+        let tw = p.measure(Face::Ui, m.text, &label).min((orr.x - 8.0 - x0 - 60.0).max(0.0));
+        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 28.0 + 22.0).min(orr.x - 8.0 - x0), ROW_H - 12.0);
+        if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
         if label.is_empty() {
             // the identities are still being read
             p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, &c.ids_note, pal.muted, right - x0);
         } else {
             avatar(p, cols, Rect::new(x0, y + ROW_H / 2.0 - 8.0, 16.0, 16.0), &label, look.high_contrast);
-        }
-        p.text(Face::Ui, m.text, x0 + 22.0, y + ROW_H / 2.0, &label, pal.text, tw);
-        if more {
+            p.text(Face::Ui, m.text, x0 + 22.0, y + ROW_H / 2.0, &label, pal.text, tw);
             p.icon(icons::DOWN, 12.0, x0 + 22.0 + tw + 12.0, y + ROW_H / 2.0, pal.muted);
-            c.parts.push((Part::From, fr));
         }
+        c.parts.push((Part::From, fr));
         y += ROW_H;
         hairline(p, pal, x, y - 1.0, w);
     }
@@ -884,7 +1153,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
     p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
     c.parts.push((Part::Discard, dbr));
-    if !c.note.is_empty() {
+    if !c.note.is_empty() && c.warn.is_none() {
         let ink = if c.note_error { pal.danger } else { pal.muted };
         let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
         let nw = p.measure(Face::Ui, m.text_small, &c.note).min(room);
@@ -925,7 +1194,11 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
 pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer) {
     for (_, i) in c.fields.iter_mut() { i.draw_menu(p, pal, window); }
     if let Some((_, i)) = c.find.as_mut() { i.draw_menu(p, pal, window); }
+    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { i.draw_menu(p, pal, window); } }
     c.body.draw_menu(p, pal, window);
+    // the send warnings dialog over everything (B3's dialog helper can take this over)
+    let hc = c.high_contrast;
+    draw_warn(p, pal, window, c, hc);
 }
 
 #[cfg(test)]
@@ -1082,6 +1355,39 @@ mod tests {
         c.set_text(Fld::Subject, "Hello again");
         assert!(c.check_armed());
         assert!(c.discard_armed.is_none());
+    }
+
+    #[test]
+    fn send_warnings_are_told_from_errors() {
+        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None).unwrap();
+        assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
+        let w = SendWarn::classify("This message goes outside your organisation to ivo@example.com (To). Press Send again to send anyway.", Some(5)).unwrap();
+        assert_eq!((w.kind, w.title.as_str(), w.msg.as_str(), w.at), (WarnKind::External, "1 recipient is outside your organisation.", "ivo@example.com (To)", Some(5)));
+        let w = SendWarn::classify("Press Send again to send.", None).unwrap();
+        assert_eq!(w.kind, WarnKind::Confirm);
+        assert!(SendWarn::classify("Add at least one recipient.", None).is_none());
+        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None).unwrap();
+        assert_eq!(w.focus, Part::WarnSend);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnDont);
+        w.step(false);
+        assert_eq!(w.focus, Part::WarnSend);
+    }
+
+    #[test]
+    fn the_override_takes_one_address() {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.open_override();
+        let ov = c.over.as_mut().unwrap();
+        ov[0].0.field_mut().set_text("Robin");
+        ov[1].0.field_mut().set_text("not an address");
+        assert!(!c.commit_override());
+        assert!(c.over_error.is_some());
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("robin@example.org");
+        assert!(c.commit_override());
+        assert_eq!(c.from_override, Some(("Robin".into(), "robin@example.org".into())));
+        assert!(c.over.is_none() && c.from_chosen);
     }
 
     #[test]
