@@ -17,7 +17,7 @@ use mdshared_ui::infobar::Severity;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Pick { Acct(Acct), Do(Cmd), From(usize) }
+pub enum Pick { Acct(Acct), Do(Cmd), From(usize), Schedule(i64) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
@@ -235,11 +235,29 @@ impl Shell {
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
         match res {
+            // a draft opens in the composer (Bulwark), unless one is open already; only the active
+            // login's own account (a unified row of another login or a shared account would be
+            // saved and sent through this one) and only a plain one (the composer has no rich text:
+            // an HTML draft would lose its formatting and images)
+            Ok((m, _, _)) if m["keywords"]["$draft"].as_bool() == Some(true) && self.composer.is_none() && self.view == RailItem::Mail
+                && self.draft_is_ours(id) && crate::compose::is_plain_draft(&m) => {
+                self.reader_closed();
+                self.compose_draft(cx, &m);
+                return cx.request_redraw_all();
+            }
             Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client),
             Err(_) => self.reader_closed(),
         }
         self.mark_when_shown(cx, id, plan);
         cx.request_redraw_all();
+    }
+
+    /// Whether list row `id` is a message of the active login's own account.
+    fn draft_is_ours(&self, id: &str) -> bool {
+        match crate::unified::parse_row(id) {
+            None => true,
+            Some((user, acct, _)) => acct.is_none() && user == self.compose_login().0,
+        }
     }
 
     fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>) {

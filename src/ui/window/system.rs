@@ -67,7 +67,7 @@ impl Shell {
     pub(super) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
         self.save_layout(cx);
         let setting = self.desk.close_override.unwrap_or_else(|| desktop::Prefs::load().close_to_tray);
-        if !desk::hides_on_close(setting, self.desk.available()) { return cx.exit(); }
+        if !desk::hides_on_close(setting, self.desk.available()) { return self.quit(cx); }
         self.desk.hidden = true;
         self.desk.note("window closed to the tray");
         // an inert tray (a test run) has no icon to bring the window back: it stays shown and
@@ -111,10 +111,11 @@ impl Shell {
             desk::OPEN => self.show_main(cx),
             desk::NEW => {
                 self.show_main(cx);
-                self.status = "The composer is not built yet (U6).".into();
+                self.view = RailItem::Mail;
+                if self.has_folders() { self.compose_new(cx, "", "", "", "", ""); }
             }
             desk::CHECK => self.check_mail(cx),
-            desk::QUIT => { self.save_layout(cx); cx.exit(); }
+            desk::QUIT => self.quit(cx),
             _ => {}
         }
         cx.request_redraw_all();

@@ -84,6 +84,8 @@ enum Target {
     Sign(signin::Part),
     /// A part of the composer.
     Comp(super::composer::Part),
+    /// The status line's Undo link (undo send).
+    Undo,
 }
 
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
@@ -191,6 +193,8 @@ pub struct Shell {
     undo: Option<composing::Sent>,
     /// The demo's outbox (nothing goes out).
     demo_out: composing::DemoOut,
+    /// What the composer keeps between composers (suggestion sources, quitting, the Undo link).
+    comp: composing::CompState,
     /// Tray, badge and what waits on a notification (`system`).
     desk: super::desk::Desk,
     /// The live session's reminder runner.
@@ -294,6 +298,7 @@ impl Shell {
             comp_caret: None,
             undo: None,
             demo_out: composing::DemoOut::default(),
+            comp: composing::CompState::default(),
             desk: Shell::desk_new(),
             reminders: None,
         }
@@ -408,7 +413,12 @@ impl Shell {
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         crate::compose::clear_identities();
         self.undo = None;
+        self.comp.rcpt = None;
+        self.comp.ids_pending = None;
+        self.comp.quitting = false;
+        self.timers.cancel(Timer::QuitWait);
         self.timers.cancel(Timer::Autosave);
+        self.timers.cancel(Timer::SendWait);
     }
 
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
@@ -1016,6 +1026,7 @@ impl Shell {
         // the search field's hit comes before the title row's, which takes the rest of the row
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
+        if self.undo_offered() && self.comp.undo_link.is_some_and(|r| r.contains(x, y)) { return Some(Target::Undo); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
@@ -1075,7 +1086,7 @@ impl Shell {
             Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
             Target::Comp(p) => self.composer.as_ref()?.rect(p)?.inset(-4.0),
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo => return None,
         })
     }
 
@@ -1199,6 +1210,7 @@ impl Shell {
             Target::Tool(t) => self.tool(cx, t),
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
+            Target::Undo => { self.undo_send(cx); }
             _ => {}
         }
         cx.request_redraw_all();
@@ -1246,6 +1258,7 @@ impl Shell {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
+            Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
         };
         // a message being written belongs to this account: it is finished or closed first
         let leaves = matches!(a, Acct::Switch(i) if i != self.active) || a == Acct::SignOut;
@@ -1305,6 +1318,10 @@ impl Shell {
             // undo send while the status offers it (not in a text field: there it is the text's)
             KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            // Bulwark's "c": a new message (a single key: off with singleKeyShortcuts)
+            KeyName::Char('c') if plain && !k.repeat && settings::bool_pref("singleKeyShortcuts", true) && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
+                self.compose_new(cx, "", "", "", "", "");
+            }
             KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
             // Escape in the search field clears it (the folder's list comes back), then leaves it
             KeyName::Escape if focused == Some(Fid::Search) => {
@@ -1551,12 +1568,13 @@ impl Shell {
     /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
     /// the next event or frame sends it.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
-        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
+        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if want == self.ime { return; }
         let caret = match want {
             Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
             Some(Fid::Comp(super::composer::Part::Field(f))) => self.composer.as_ref().and_then(|k| k.rect(super::composer::Part::Field(f)).map(|r| k.fields[f as usize].0.text_rect(r))),
             Some(Fid::Comp(super::composer::Part::Body)) => self.comp_caret,
+            Some(Fid::Comp(super::composer::Part::Find)) => self.composer.as_ref().and_then(|k| Some(k.find.as_ref()?.0.text_rect(k.rect(super::composer::Part::Find)?))),
             Some(Fid::Comp(_)) => None,
             Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
             _ => None,
@@ -2127,12 +2145,25 @@ impl Shell {
             splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
         }
         // a line for what is not built yet (the reader's actions), over the foot of the content
+        self.comp.undo_link = None;
         if !self.status.is_empty() {
-            let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
+            // a sent message held for undo: an Undo link after the line (Bulwark's toast action)
+            let undo = self.undo_offered();
+            let link_w = if undo { p.measure(Face::Semibold, m.text_small, "Undo") + 20.0 } else { 0.0 };
+            let tw = p.measure(Face::Ui, m.text_small, &self.status);
+            let w = (tw + 28.0 + link_w).min(f.content.w - 24.0);
             let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 44.0, w, 30.0);
             p.shadow(r, 6.0, pal.dark);
             p.frame(r, 6.0, pal.popup, pal.line);
-            p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
+            if undo {
+                p.text(Face::Ui, m.text_small, r.x + 14.0, r.cy(), &self.status, pal.text, r.w - 28.0 - link_w);
+                let lr = Rect::new(r.right() - link_w - 6.0, r.y + 3.0, link_w, r.h - 6.0);
+                if self.hover == Some(Target::Undo) { p.rbox(lr, 4.0, pal.hover); }
+                p.text_center(Face::Semibold, m.text_small, lr, "Undo", pal.accent);
+                self.comp.undo_link = Some(lr);
+            } else {
+                p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
+            }
         }
     }
 
@@ -2452,6 +2483,8 @@ impl App for Shell {
             Some(Timer::Notices) => self.notices_tick(cx),
             Some(Timer::Autosave) => self.autosave_tick(cx),
             Some(Timer::Undo) => self.undo_tick(cx),
+            Some(Timer::SendWait) => self.send_wait_tick(cx),
+            Some(Timer::QuitWait) => self.quit_wait_tick(cx),
             // U6+ the others
             Some(_) | None => {}
         }
@@ -2468,7 +2501,7 @@ impl App for Shell {
                 self.push_types.extend(types);
                 self.timers.arm(Timer::Push, cx.now());
             }
-            Msg::Quit => { self.save_layout(cx); cx.exit(); }
+            Msg::Quit => self.quit(cx),
         }
         self.after(cx);
     }

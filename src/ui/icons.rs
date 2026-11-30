@@ -96,3 +96,6 @@ pub const EYE_OFF: &str = "M2 2l12 12M6.6 3.7A6.6 6.6 0 0 1 8 3.5c2.5 0 4.7 1.5 
 pub const BUILDING: &str = "M3 14.5v-12h7v12M10 6h3v8.5M1.5 14.5h13M5 5h1M7.5 5h.5M5 7.5h1M7.5 7.5h.5M5 10h1M7.5 10h.5";
 /// toolkit glyph.rs
 pub const INFO: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 7.3v3.9M7.825 4.9a.175 .175 0 1 0 .35 0a.175 .175 0 1 0-.35 0z";
+
+/// invented: a cross (a recipient chip's remove, the find bar's close)
+pub const CROSS: &str = "M4 4l8 8M12 4l-8 8";
