@@ -44,6 +44,8 @@ pub const SIDEBAR: &str = "M2 2.5h12a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H2a.5
 pub const CHEV_DOUBLE: &str = "M8.5 3.5L4 8l4.5 4.5M12.5 3.5L8 8l4.5 4.5";
 /// invented
 pub const CHEV_LEFT: &str = "M10.2 3.5L5.7 8l4.5 4.5";
+/// invented (the left one mirrored)
+pub const CHEV_RIGHT: &str = "M5.8 3.5L10.3 8l-4.5 4.5";
 /// invented
 pub const PEOPLE: &str = "M3.5 5.5a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0zM1.5 13.5c.3-2.4 2-3.8 4.2-3.8s3.9 1.4 4.2 3.8M10 3.6a2 2 0 1 1 .8 3.8M11.8 9.9c1.6 .4 2.6 1.7 2.7 3.6";
 /// examples/purge_mockup.rs

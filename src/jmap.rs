@@ -1169,6 +1169,65 @@ impl Client {
         Ok((v["blobId"].as_str().ok_or("No blobId in upload response")?.to_string(), v["size"].as_u64().map(|s| s as usize).unwrap_or(len)))
     }
 
+    /// Upload a file on disk into a given account, streamed from the file as it is sent (never
+    /// read whole into memory; Files uploads of any size).
+    pub fn upload_file_to(&self, account: &str, path: &std::path::Path, mime: &str) -> R<(String, usize)> {
+        use std::io::Seek;
+        let file = std::fs::File::open(path).map_err(|x| x.to_string())?;
+        let len = file.metadata().map_err(|x| x.to_string())?.len();
+        if len > self.max_upload() as u64 {
+            return Err(format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000));
+        }
+        #[cfg(test)]
+        if self.fake.is_some() {
+            return self.upload_to(account, std::fs::read(path).map_err(|x| x.to_string())?, mime);
+        }
+        let t = self.url_template("uploadUrl").ok_or("The server has no upload URL.")?;
+        let url = t.replace("{accountId}", &pct(account));
+        let mime = if mime.is_empty() { "application/octet-stream" } else { mime };
+        self.renew_if_due()?;
+        // RFC 8620 §6.1 maxConcurrentUpload
+        let _p = self.uploads.enter();
+        let limit = std::time::Duration::from_secs(300u64.max(len / 32_000));
+        // each attempt (a redirect, a retry after 401) sends the file from its start
+        let body = || -> reqwest::blocking::Body {
+            match file.try_clone().and_then(|mut f| f.rewind().map(|_| f)) {
+                Ok(f) => reqwest::blocking::Body::sized(f, len),
+                // the length no longer matches: the server refuses it
+                Err(_) => reqwest::blocking::Body::from(Vec::new()),
+            }
+        };
+        let send = |auth: String| crate::redirect::send(&url, false, |u| self.http.post(u).header("Authorization", auth.clone())
+            .header("Content-Type", mime).timeout(limit).body(body()));
+        let sent = self.auth_header();
+        let mut resp = send(sent.clone())?;
+        if resp.status() == 401 && self.oauth.is_some() {
+            self.renew()?;
+            resp = send(self.auth_header())?;
+        } else if resp.status() == 401 && retry_after_401(&sent, &self.auth_header()) {
+            resp = send(self.auth_header())?;
+        }
+        if resp.status() == 401 { return Err(self.reject()); }
+        if !resp.status().is_success() {
+            let s = resp.status().as_u16();
+            let v: Value = resp.json().unwrap_or(json!({}));
+            return Err(if s == 413 { format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000) } else { format!("Upload failed: {}", problem_message(s, &v)) });
+        }
+        let v: Value = resp.json().map_err(e)?;
+        Ok((v["blobId"].as_str().ok_or("No blobId in upload response")?.to_string(), v["size"].as_u64().map(|s| s as usize).unwrap_or(len as usize)))
+    }
+
+    /// The headline storage quota for Files (Bulwark files-app: the files quota, else the mail
+    /// one): an octets quota that counts FileNode (Stalwart's account quota lists Email,
+    /// SieveScript, FileNode, CalendarEvent, ContactCard), else [`Client::quota`]'s. None: the
+    /// server reports no quota.
+    pub fn files_quota(&self) -> R<Option<(u64, u64)>> {
+        let list = self.quotas()?;
+        let files = list.iter().filter(|q| q["resourceType"] == "octets" && q["types"].as_array().is_some_and(|t| t.iter().any(|x| x == "FileNode")))
+            .min_by_key(|q| q["scope"] != "account");
+        Ok(files.or_else(|| crate::quota::pick(&list)).map(|q| (q["used"].as_u64().unwrap_or(0), crate::quota::effective_limit(q))))
+    }
+
     // ------------------------------------------------------------------
     // Identities and sending (RFC 8621 §6, §7)
     // ------------------------------------------------------------------

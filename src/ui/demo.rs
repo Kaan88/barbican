@@ -515,6 +515,39 @@ pub fn inbox_unread(account: usize) -> i64 {
     mailboxes(account).iter().find(|m| m["role"] == "inbox").and_then(|m| m["unreadEmails"].as_i64()).unwrap_or(0)
 }
 
+/// The account's files (FileNode, the draft-18 shape Stalwart sends): a few folders, files of
+/// the common types, and one item in the trash. The second account has none (an empty drive);
+/// the third has no file storage at all (the view's note).
+pub fn files(account: usize) -> Option<Vec<Value>> {
+    if account == 2 { return None; }
+    if account == 1 { return Some(vec![]); }
+    let dir = |id: &str, parent: Option<&str>, name: &str| json!({"id": id, "parentId": parent, "name": name, "@type": "Directory", "modified": "2026-11-20T09:30:00Z"});
+    let file = |id: &str, parent: Option<&str>, name: &str, size: u64, day: u32| json!({
+        "id": id, "parentId": parent, "name": name, "@type": "File", "blobId": format!("demo-{id}"), "size": size,
+        "mediaType": crate::compose::mime_for(name), "modified": format!("2026-11-{day:02}T14:05:00Z"),
+    });
+    Some(vec![
+        dir("fd-docs", None, "Documents"),
+        dir("fd-photos", None, "Photos"),
+        dir("fd-projects", Some("fd-docs"), "Projects"),
+        dir("fd-trash", None, crate::files::TRASH_NAME),
+        file("ff-1", None, "Quarterly report.pdf", 1_482_113, 18),
+        file("ff-2", None, "Budget 2027.xlsx", 48_902, 21),
+        file("ff-3", None, "notes.txt", 2_311, 27),
+        file("ff-4", Some("fd-docs"), "Contract draft.docx", 88_410, 12),
+        file("ff-5", Some("fd-docs"), "Meeting minutes.txt", 5_120, 25),
+        file("ff-6", Some("fd-projects"), "Roadmap.pdf", 402_557, 9),
+        file("ff-7", Some("fd-photos"), "Harbour.jpg", 3_204_998, 3),
+        file("ff-8", Some("fd-photos"), "Team lunch.png", 1_877_002, 14),
+        file("ff-9", Some("fd-trash"), "old draft.txt", 912, 2),
+    ])
+}
+
+/// The demo drive's quota: (used, total).
+pub fn files_quota(account: usize) -> Option<(u64, u64)> {
+    files(account).map(|f| (f.iter().filter_map(|n| n["size"].as_u64()).sum(), 2_000_000_000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

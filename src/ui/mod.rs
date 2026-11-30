@@ -22,6 +22,7 @@
 pub mod actions;
 pub mod background;
 pub mod composer;
+pub mod files_page;
 pub mod demo;
 pub mod desk;
 pub mod folder_tree;

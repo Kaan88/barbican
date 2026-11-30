@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-const CAP: &str = "urn:ietf:params:jmap:filenode";
+pub(crate) const CAP: &str = "urn:ietf:params:jmap:filenode";
 
 #[derive(Default)]
 struct State {
@@ -326,6 +326,22 @@ pub(crate) fn store(l: Listing) {
 
 /// Open folder `folder` (a key, "" for My files, or [`TRASH_LOC`]).
 pub(crate) fn set_cwd(folder: &str) { ST.with(|s| s.borrow_mut().cwd = folder.to_string()); }
+
+/// The demo (and the tests): `nodes` of account `primary` as a listing, in the draft-18 shape.
+pub(crate) fn install(nodes: Vec<Value>, primary: &str) {
+    store(Listing { nodes: nodes.into_iter().map(|n| prepare(n, primary, false)).collect(), draft18: true, primary: primary.into(), ..Default::default() });
+}
+
+/// The demo: changes the nodes held in memory in place (what the server would do).
+pub(crate) fn edit_nodes<R>(f: impl FnOnce(&mut Vec<Value>, &str) -> R) -> R {
+    ST.with(|s| { let mut s = s.borrow_mut(); let p = s.primary.clone(); f(&mut s.nodes, &p) })
+}
+
+/// A node made by the demo, as the view holds it.
+pub(crate) fn prepared(n: Value, acc: &str) -> Value { prepare(n, acc, false) }
+
+/// Forget every node (another account, a sign-out).
+pub(crate) fn reset() { ST.with(|s| *s.borrow_mut() = State::default()); }
 
 /// Apply FileNode deltas of each account to the nodes as the view holds them.
 fn apply_deltas(nodes: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Applied]) {

@@ -427,6 +427,7 @@ impl Shell {
             CPart::Close => self.compose_close(cx),
             CPart::Discard => self.compose_discard(cx),
             CPart::Attach => self.compose_attach(cx),
+            CPart::FromFiles => self.open_file_picker(cx),
             CPart::CcBcc => {
                 if let Some(k) = self.composer.as_mut() { k.show_cc = true; }
                 self.focus.focus(Fid::Comp(CPart::Field(Fld::Cc)));
@@ -1005,6 +1006,7 @@ impl Shell {
             "close" => { self.composer_act(cx, CPart::Close); "ok".into() }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
             "attach" => { self.composer_act(cx, CPart::Attach); "ok".into() }
+            "fromfiles" => { self.composer_act(cx, CPart::FromFiles); "ok".into() }
             "save" => { self.compose_save(cx, false); "ok".into() }
             "undo" => if self.undo_send(cx) { "ok".into() } else { "nothing to undo".into() },
             "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),

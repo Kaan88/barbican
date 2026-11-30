@@ -395,7 +395,8 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
     let (mut done, mut skipped, mut failed) = (0usize, 0usize, vec![]);
     let put = |path: &std::path::Path, name: &str| -> Result<String, String> {
         let t = crate::compose::mime_for(name);
-        std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| c.upload_to(acc, b, t)).map(|(blob, _)| blob)
+        // streamed from the file, never read whole into memory
+        c.upload_file_to(acc, path, t).map(|(blob, _)| blob)
     };
     let res: Result<(), String> = (|| {
         match job {

@@ -43,6 +43,8 @@ pub enum Part {
     CcBcc,
     Send,
     Attach,
+    /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
+    FromFiles,
     Discard,
     Close,
     /// An attachment's remove button.
@@ -373,7 +375,7 @@ impl Composer {
         if !self.show_cc { v.push(Part::CcBcc); }
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::Discard, Part::Close]);
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard, Part::Close]);
         v
     }
 
@@ -575,6 +577,10 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
     let ar = Rect::new(dr.right() + 8.0, ay, aw, button::HEIGHT);
     button::draw(p, pal, ar, "Attach", button::Kind::Secondary, lk(Part::Attach));
     c.parts.push((Part::Attach, ar));
+    let fw = button::width(p, "From Files", button::Kind::Secondary);
+    let ar = Rect::new(ar.right() + 8.0, ay, fw, button::HEIGHT);
+    button::draw(p, pal, ar, "From Files", button::Kind::Secondary, lk(Part::FromFiles));
+    c.parts.push((Part::FromFiles, ar));
     if !c.note.is_empty() {
         let ink = if c.note_error { pal.danger } else { pal.muted };
         p.text(Face::Ui, m.text_small, ar.right() + 14.0, ar.cy(), &c.note, ink, (x + w - ar.right() - 14.0).max(0.0));
