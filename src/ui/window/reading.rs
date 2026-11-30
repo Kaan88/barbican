@@ -528,6 +528,9 @@ impl Shell {
         let open = self.reader.guard.current().unwrap_or("").to_string();
         let groups = mail::role_groups(&folder, &ids);
         if groups.len() > 1 {
+            // star / read flip once, from the whole selection, for every group alike
+            let resolved = mail::resolve_toggle(&ids, action);
+            let action = resolved.as_str();
             // one question for the whole selection, then every group unasked; the next message
             // to open is worked out from the whole selection
             let groups = actions::group_actions(groups, action);

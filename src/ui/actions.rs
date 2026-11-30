@@ -80,7 +80,8 @@ pub struct Planned {
 /// the open message, `selection` all that was acted on.
 pub fn run_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Result<Planned, String> {
     if ids.is_empty() { return Err("Nothing selected.".into()); }
-    mail::confirm_action(ids.len(), action)?;
+    let destroys = action == "delete" && mail::delete_destroys(&mail::acting_role(folder, ids));
+    mail::confirm_action(ids, action, destroys)?;
     Ok(run_confirmed(ids, action, folder, open, selection))
 }
 
@@ -274,6 +275,13 @@ pub fn links_off_at_open(m: &Value, carried: bool) -> bool { carried || crate::p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toggle_resolved_for_the_selection_stays_put_per_group() {
+        // act resolves star/read once from the whole selection; each group's resolve keeps it
+        assert_eq!(mail::resolve_toggle(&["x".to_string()], "unstar"), "unstar");
+        assert_eq!(mail::resolve_toggle(&["x".to_string()], "unread"), "unread");
+    }
 
     #[test]
     fn spam_on_a_mixed_selection_leaves_junk_alone() {

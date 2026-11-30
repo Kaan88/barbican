@@ -1008,15 +1008,31 @@ mod role_tests {
     #[test]
     fn a_mixed_delete_that_destroys_asks_once_whatever_the_count() {
         for groups in [vec![g("inbox", &["a"]), g("trash", &["b"])], vec![g("inbox", &["a", "c"]), g("trash", &["b", "d"])]] {
-            CONFIRM_BULK.with(|x| x.set(None));
+            CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
             let q = confirm_groups(&groups, "delete").unwrap_err();
             assert!(q.contains("for good") && q.contains("to Trash"), "{q}");
             // the second press goes through, once for the whole selection
             assert!(confirm_groups(&groups, "delete").is_ok());
             // and the arm is spent: the next delete asks again
             assert!(confirm_groups(&groups, "delete").is_err());
-            CONFIRM_BULK.with(|x| x.set(None));
+            CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn the_second_press_confirms_only_the_same_action_on_the_same_selection() {
+        use super::confirm_action;
+        let ids = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
+        assert!(confirm_action(&ids(&["a", "b"]), "delete", false).is_err());
+        // another selection asks anew (and arms for itself)
+        assert!(confirm_action(&ids(&["a", "c"]), "delete", false).is_err());
+        assert!(confirm_action(&ids(&["c", "a"]), "delete", false).is_ok(), "the same selection, in any order");
+        // a single delete for good asks too
+        assert!(confirm_action(&ids(&["a"]), "delete", true).unwrap_err().contains("for good"));
+        assert!(confirm_action(&ids(&["a"]), "delete", true).is_ok());
+        assert!(confirm_action(&ids(&["a"]), "delete", false).is_ok(), "a single move to Trash does not ask");
+        CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
     }
 
     fn v(x: &[&str]) -> Vec<String> { x.iter().map(|s| s.to_string()).collect() }
@@ -1386,37 +1402,55 @@ pub fn mark_phishing_local(id: &str) {
 /// Ask once before deleting or archiving: a second request within this time goes ahead.
 const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
 
-thread_local! { static CONFIRM_BULK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
+// The armed question: when it was asked, and of what (the action and the selection's ids).
+thread_local! { static CONFIRM_BULK: std::cell::RefCell<Option<(std::time::Instant, String)>> = const { std::cell::RefCell::new(None) }; }
 
 /// Put text on the clipboard (platform layer).
 pub fn copy_to_clipboard(text: &str) -> bool {
     crate::platform::copy_text(text)
 }
 
-/// confirmBulkDelete (several messages), and Settings > Accessibility > Confirm before
-/// deleting / archiving (also single messages): asks once for the whole selection of `n`
-/// messages (Press ... again). Ok: go ahead now; Err: the question to show.
-pub fn confirm_action(n: usize, action: &str) -> Result<(), String> {
-    let a11y = crate::a11y::A11y::load();
+/// Whether a delete asks first: always with Settings > Accessibility > Confirm before deleting;
+/// with confirmBulkDelete (on by default) for several messages and for any delete for good.
+/// Both off: no delete asks.
+fn delete_asks(n: usize, destroys: bool) -> bool {
+    crate::a11y::A11y::load().confirm_delete || (crate::settings::bool_pref("confirmBulkDelete", true) && (n > 1 || destroys))
+}
+
+/// confirmBulkDelete (several messages, or any delete for good), and Settings > Accessibility >
+/// Confirm before deleting / archiving (also single messages): asks once for the whole
+/// selection `ids` (Press ... again). `destroys`: the delete is for good. Ok: go ahead now;
+/// Err: the question to show.
+pub fn confirm_action(ids: &[String], action: &str, destroys: bool) -> Result<(), String> {
+    let n = ids.len();
     let ask = match action {
-        "delete" => (n > 1 && crate::settings::bool_pref("confirmBulkDelete", true)) || a11y.confirm_delete,
-        "archive" => a11y.confirm_archive,
+        "delete" => delete_asks(n, destroys),
+        "archive" => crate::a11y::A11y::load().confirm_archive,
         _ => false,
     };
     let what = if n > 1 { format!("{n} messages") } else { "this message".into() };
     let (verb, key) = if action == "archive" { ("Archive", "Archive") } else { ("Delete", "Delete") };
-    ask_once(ask, || format!("{verb} {what}? Press {key} again to confirm."))
+    let good = if action == "delete" && destroys { " for good" } else { "" };
+    ask_once(&arm_key(action, ids), ask, || format!("{verb} {what}{good}? Press {key} again to confirm."))
 }
 
-/// The "press again" arm: Err(question) the first time when `ask`, Ok the second time within
-/// CONFIRM_WINDOW (or when not asked).
-fn ask_once(ask: bool, question: impl FnOnce() -> String) -> Result<(), String> {
-    let armed = CONFIRM_BULK.with(|x| x.get()).is_some_and(|t| t.elapsed() < CONFIRM_WINDOW);
+/// What a confirmation is about: the action and the selection, in any order.
+fn arm_key(action: &str, ids: &[String]) -> String {
+    let mut v: Vec<&str> = ids.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    format!("{action}:{}", v.join(","))
+}
+
+/// The "press again" arm: Err(question) the first time when `ask`; Ok when the same action on
+/// the same selection comes again within CONFIRM_WINDOW (or when not asked). Anything else asks
+/// anew.
+fn ask_once(key: &str, ask: bool, question: impl FnOnce() -> String) -> Result<(), String> {
+    let armed = CONFIRM_BULK.with(|x| x.borrow().as_ref().is_some_and(|(t, k)| t.elapsed() < CONFIRM_WINDOW && k == key));
     if ask && !armed {
-        CONFIRM_BULK.with(|x| x.set(Some(std::time::Instant::now())));
+        CONFIRM_BULK.with(|x| *x.borrow_mut() = Some((std::time::Instant::now(), key.to_string())));
         return Err(question());
     }
-    CONFIRM_BULK.with(|x| x.set(None));
+    CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
     Ok(())
 }
 
@@ -1428,23 +1462,25 @@ pub fn delete_destroys(role: &str) -> bool {
 }
 
 /// One question for an action on a selection split by folder role (a view over several
-/// mailboxes): the selection counts as a whole, and a delete that destroys any of it always
-/// asks ("Delete 2 for good and move 2 to Trash?"). Ok: run every group, unasked.
+/// mailboxes): the selection counts as a whole, and a delete that destroys any of it asks as
+/// a single delete for good does ("Delete 2 for good and move 2 to Trash?"). Ok: run every
+/// group, unasked.
 pub fn confirm_groups(groups: &[(String, Vec<String>)], action: &str) -> Result<(), String> {
-    let n: usize = groups.iter().map(|g| g.1.len()).sum();
+    let ids: Vec<String> = groups.iter().flat_map(|g| g.1.iter().cloned()).collect();
+    let n = ids.len();
     if action == "delete" {
         let gone: usize = groups.iter().filter(|g| delete_destroys(&g.0)).map(|g| g.1.len()).sum();
         if gone > 0 {
             let moved = n - gone;
             let them = |k: usize| if k == 1 { "1 message".to_string() } else { format!("{k} messages") };
-            return ask_once(true, || if moved > 0 {
+            return ask_once(&arm_key(action, &ids), delete_asks(n, true), || if moved > 0 {
                 format!("Delete {} for good and move {moved} to Trash? Press Delete again to confirm.", them(gone))
             } else {
                 format!("Delete {} for good? Press Delete again to confirm.", them(gone))
             });
         }
     }
-    confirm_action(n, action)
+    confirm_action(&ids, action, false)
 }
 
 /// "read!" / "unread!": the plain action, never toggled.
