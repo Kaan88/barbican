@@ -31,6 +31,8 @@ pub enum Cmd {
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
     SelectAll,
+    /// Mark all of the list read (on the server, past the loaded rows).
+    MarkAllRead,
 }
 
 /// Why the page's own picture was asked for.
@@ -768,6 +770,7 @@ impl Shell {
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
+            Cmd::MarkAllRead => self.mark_all_read(cx),
             Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
         }
         cx.request_redraw_all();

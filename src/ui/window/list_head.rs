@@ -5,7 +5,7 @@ use super::*;
 use mdshared_ui::controls::{checkbox, ChoiceLook};
 
 /// The list's tab: which of the folder's messages it shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tab { #[default] All, Unread, Starred }
 
 impl Tab {
@@ -24,7 +24,7 @@ impl Tab {
 }
 
 /// What the selection bar does to the selected messages (the mockup's order).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SelAct { Archive, Delete, Read, Move, Tag, Spam }
 
 impl SelAct {
@@ -35,11 +35,31 @@ impl SelAct {
             SelAct::Move => icons::MOVE_TO, SelAct::Tag => icons::TAG, SelAct::Spam => icons::SPAM,
         }
     }
+    fn label(self) -> &'static str {
+        match self {
+            SelAct::Archive => "Archive", SelAct::Delete => "Delete", SelAct::Read => "Mark as read",
+            SelAct::Move => "Move to", SelAct::Tag => "Tag", SelAct::Spam => "Report spam",
+        }
+    }
 }
 
 /// A part of the list head.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), Clear }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear }
+
+impl HeadPart {
+    /// The tooltip of an icon button.
+    fn tip(self) -> Option<&'static str> {
+        Some(match self {
+            HeadPart::Refresh => "Refresh",
+            HeadPart::More => "More",
+            HeadPart::SelMore => "More actions",
+            HeadPart::Check => "Select all",
+            HeadPart::Sel(a) => a.label(),
+            _ => return None,
+        })
+    }
+}
 
 const PAD_L: f32 = 14.0;
 const PAD_R: f32 = 8.0;
@@ -54,9 +74,12 @@ impl Shell {
     /// Whether the head is the selection bar.
     pub(super) fn selection_bar(&self) -> bool { self.mlist.selected_count() > 1 }
 
+    /// Whether the open list has tabs (the scheduled view has none).
+    pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") }
+
     /// The search text a list asks for: `text` with the tab's predicate added.
     pub(super) fn with_tab(&self, text: Option<String>) -> Option<String> {
-        match (text, self.tab.predicate()) {
+        match (text, self.tab.predicate().filter(|_| self.tabs_shown())) {
             (t, None) => t,
             (Some(t), Some(p)) => Some(format!("{t} {p}")),
             (None, Some(p)) => Some(p.to_string()),
@@ -75,7 +98,7 @@ impl Shell {
     /// whose keywords the tab shows.
     pub(super) fn demo_tabbed(&self, base: DemoList) -> DemoList {
         let Session::Demo { account } = self.session else { return base };
-        if self.tab == Tab::All { return base; }
+        if self.tab == Tab::All || !self.tabs_shown() { return base; }
         let hits: Vec<(String, usize)> = match base {
             DemoList::Folder(id) => (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect(),
             DemoList::Search(h) => h,
@@ -83,8 +106,22 @@ impl Shell {
         DemoList::Search(hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect())
     }
 
+    /// On Unread or Starred, rows that leave the tab while this visit lasts (the open message
+    /// once it is read, the ones read before it) stay where they were until the user leaves
+    /// the tab or the folder.
+    pub(super) fn keep_tab_rows(&mut self, rows: &mut Vec<mail::Mail>) {
+        if self.tab == Tab::All { return; }
+        if let Some(id) = self.reader.guard.current() { self.tab_seen.insert(id.to_string()); }
+        for (i, old) in self.mlist.rows.iter().enumerate() {
+            if self.tab_seen.contains(&old.id) && !rows.iter().any(|r| r.id == old.id) {
+                rows.insert(i.min(rows.len()), old.clone());
+            }
+        }
+    }
+
     /// The list shown again from the top (a tab, refresh in the demo).
     fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.tab_seen.clear();
         if self.searching.is_some() {
             self.searching = None;
             self.run_search(cx, false);
@@ -95,9 +132,45 @@ impl Shell {
         }
     }
 
-    /// A press on the head let go over the same part.
+    /// Everything the list's filter finds is marked read (on the server, past the loaded rows),
+    /// then the list and the counts are fetched again.
+    pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
+        let filter = mail::list_filter();
+        let virtual_list = filter["unified"] == true || filter["scheduled"] == true;
+        match &self.session {
+            Session::Live { client, .. } if !virtual_list => {
+                let c = client.clone();
+                let q = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
+                self.status = "Marking as read\u{2026}".into();
+                std::thread::spawn(move || {
+                    let res = crate::ctxmenu::mark_read_by_query(&c, q);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        sh.status = match res {
+                            Ok(n) => marked_note(n),
+                            Err(e) => format!("Could not mark them as read: {e}"),
+                        };
+                        sh.reload_folders();
+                        sh.reload_list();
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+            // the demo, and the virtual lists (no one query finds them): the loaded rows
+            _ => {
+                let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone())
+                    .filter(|i| mail::email(i).is_some_and(|m| m["keywords"]["$seen"] != true)).collect();
+                let n = ids.len();
+                if n > 0 { self.act(cx, ids, "read!"); }
+                self.status = marked_note(n);
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// A press on the head let go over the same part (or Enter on it).
     pub(super) fn head_part(&mut self, cx: &mut Cx<'_, Msg>, part: HeadPart) {
-        let rect = self.head_geo.iter().find(|(p, _)| *p == part).map(|(_, r)| *r).unwrap_or_default();
+        let rect = self.head_rect(part).unwrap_or_default();
         match part {
             HeadPart::Name => {}
             HeadPart::Tab(t) => if t != self.tab { self.tab = t; self.relist(cx); },
@@ -107,32 +180,49 @@ impl Shell {
             },
             HeadPart::More => {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+                let all = if mail::has_more() { "Select all loaded" } else { "Select all" };
                 let items = vec![
-                    Item::new(Pick::Do(reading::Cmd::SelectAll), "Select all").icon(icons::CHECK).hint("Ctrl+A"),
-                    Item::new(Pick::Do(reading::Cmd::Mail("read!".into())), "Mark all as read").icon(icons::UNREAD),
+                    Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
+                    Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD),
                 ];
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.head_menu = Some(part);
+            }
+            HeadPart::SelMore => {
+                let ids = self.targets(true);
+                let items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| Item::new(Pick::Do(self.sel_cmd(*a, &ids)), a.label()).icon(a.icon())).collect();
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.head_menu = Some(part);
             }
             HeadPart::Check => {
                 if self.mlist.selected_count() >= self.mlist.rows.len() { self.mlist.sel.clear(); } else { self.mlist.select_all(); }
                 self.selection_changed(cx);
             }
             HeadPart::Clear => { self.mlist.sel.clear(); self.selection_changed(cx); }
+            HeadPart::Sel(SelAct::Tag) => self.tag_menu(cx, true, (rect.x, rect.bottom())),
             HeadPart::Sel(a) => {
                 let ids = self.targets(true);
-                let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
-                let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
-                match a {
-                    SelAct::Archive => self.act(cx, ids, "archive"),
-                    SelAct::Delete => self.act(cx, ids, "delete"),
-                    SelAct::Read => self.act(cx, ids, if unread { "read!" } else { "unread!" }),
-                    SelAct::Spam => self.act(cx, ids, if junk { "notspam" } else { "spam" }),
-                    SelAct::Move => self.open_picker(cx, true),
-                    SelAct::Tag => self.tag_menu(cx, true, (rect.x, rect.bottom())),
-                }
+                let c = self.sel_cmd(a, &ids);
+                self.rx.menu_for = ids;
+                self.mail_cmd(cx, c);
             }
         }
         cx.request_redraw_all();
+    }
+
+    /// The mail command of a selection bar action on `ids`.
+    fn sel_cmd(&self, a: SelAct, ids: &[String]) -> reading::Cmd {
+        use reading::Cmd;
+        let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
+        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        match a {
+            SelAct::Archive => Cmd::Mail("archive".into()),
+            SelAct::Delete => Cmd::Mail("delete".into()),
+            SelAct::Read => Cmd::Mail(if unread { "read!" } else { "unread!" }.into()),
+            SelAct::Spam => Cmd::Mail(if junk { "notspam" } else { "spam" }.into()),
+            SelAct::Move => Cmd::Move,
+            SelAct::Tag => Cmd::Tag,
+        }
     }
 
     /// The head's part under the pointer.
@@ -140,9 +230,19 @@ impl Shell {
         self.head_geo.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
 
+    /// The head's keyboard stops, in order (the name is not one).
+    pub(super) fn head_stops(&self) -> Vec<HeadPart> {
+        self.head_geo.iter().map(|(p, _)| *p).filter(|p| *p != HeadPart::Name).collect()
+    }
+
+    pub(super) fn head_rect(&self, part: HeadPart) -> Option<Rect> {
+        self.head_geo.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
+    }
+
     /// Draws the head (or the selection bar) in `head` and records its parts.
     pub(super) fn draw_list_head(&mut self, p: &mut Painter, head: Rect) {
         self.head_geo.clear();
+        if self.menu.is_none() { self.head_menu = None; }
         if self.selection_bar() { return self.draw_selection_bar(p, head); }
         let pal = self.col.pal;
         let m = self.m;
@@ -152,7 +252,9 @@ impl Shell {
         };
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
         let refresh = Rect::new(more.x - GAP - BTN, more.y, BTN, BTN);
-        let tabs: Vec<(Tab, f32)> = Tab::ALL.iter().map(|t| (*t, p.measure(Face::Semibold, m.text_small, t.label()) + 2.0 * SWITCH_PAD)).collect();
+        let tabs: Vec<(Tab, f32)> = if self.tabs_shown() {
+            Tab::ALL.iter().map(|t| (*t, p.measure(Face::Semibold, m.text_small, t.label()) + 2.0 * SWITCH_PAD)).collect()
+        } else { Vec::new() };
         let tabs_w: f32 = tabs.iter().map(|(_, w)| w + GAP).sum();
         let room = (refresh.x - GAP - head.x - PAD_L - 8.0 - GAP - tabs_w).max(0.0);
         let name_w = p.measure(Face::Semibold, m.text_title, &name).min(room);
@@ -171,12 +273,12 @@ impl Shell {
             self.head_geo.push((part, r));
             x += w + GAP;
         }
-        for (part, r, icon) in [(HeadPart::Refresh, refresh, icons::RELOAD), (HeadPart::More, more, icons::MORE)] {
-            self.part_fill(p, r, part);
-            let ink = if self.hover == Some(Target::ListHead(part)) { pal.text } else { pal.muted };
-            p.icon(icon, m.icon, r.cx(), r.cy(), ink);
-            self.head_geo.push((part, r));
+        // a list on its way: said in the head, not only in a tooltip
+        if mail::list_loading() && refresh.x - GAP - x > 60.0 {
+            p.text_right(Face::Ui, m.text_small, refresh.x - GAP - 4.0, head.cy(), "Loading\u{2026}", pal.muted);
         }
+        self.icon_button(p, refresh, HeadPart::Refresh, icons::RELOAD);
+        self.icon_button(p, more, HeadPart::More, icons::MORE);
     }
 
     fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {
@@ -185,12 +287,14 @@ impl Shell {
         p.fill(head, pal.on);
         p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
         let n = self.mlist.selected_count();
-        let state = if n >= self.mlist.rows.len() { checkbox::State::Checked } else { checkbox::State::Mixed };
+        let all = n >= self.mlist.rows.len();
+        let state = if all { checkbox::State::Checked } else { checkbox::State::Mixed };
         // the toolkit's mark sits 4 in from its rect and is as tall as the rect
         let tick = Rect::new(head.x + PAD_L, (head.cy() - TICK / 2.0).round(), TICK, TICK);
         checkbox::draw(p, &pal, Rect::new(tick.x - 4.0, tick.y, TICK + 4.0, TICK), "", state, ChoiceLook::default());
         self.head_geo.push((HeadPart::Check, tick.inset(-4.0)));
-        let label = format!("{n} selected");
+        // all the loaded rows of a longer list: said so (Select all reaches the loaded ones only)
+        let label = if all && mail::has_more() { format!("{n} selected (loaded)") } else { format!("{n} selected") };
         let mut x = tick.right() + SEL_GAP + 10.0;
         let lw = p.measure(Face::Semibold, m.text, &label);
         p.text(Face::Semibold, m.text, x, head.cy(), &label, pal.text, lw + 1.0);
@@ -198,37 +302,57 @@ impl Shell {
         let cw = p.measure(Face::Ui, m.text, "Clear") + 24.0;
         let clear = Rect::new(head.right() - PAD_R - cw, (head.cy() - SWITCH_H / 2.0).round(), cw, SWITCH_H);
         let by = (head.cy() - BTN / 2.0).round();
-        for a in SelAct::ALL {
-            let r = Rect::new(x, by, BTN, BTN);
-            if r.right() > clear.x - SEL_GAP { break; }
-            let part = HeadPart::Sel(a);
-            self.part_fill(p, r, part);
-            let ink = if self.hover == Some(Target::ListHead(part)) { pal.text } else { pal.muted };
-            p.icon(a.icon(), m.icon, r.cx(), r.cy(), ink);
-            self.head_geo.push((part, r));
+        // the buttons that fit; the rest go into a "..." menu at the end
+        let room = clear.x - SEL_GAP - x;
+        let slots = ((room / (BTN + SEL_GAP)).floor().max(0.0)) as usize;
+        let shown = if slots >= SelAct::ALL.len() { SelAct::ALL.len() } else { slots.saturating_sub(1) };
+        self.sel_hidden = SelAct::ALL[shown..].to_vec();
+        for a in &SelAct::ALL[..shown] {
+            self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::Sel(*a), a.icon());
             x += BTN + SEL_GAP;
+        }
+        if !self.sel_hidden.is_empty() && slots >= 1 {
+            self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::SelMore, icons::MORE);
         }
         self.part_fill(p, clear, HeadPart::Clear);
         p.text_center(Face::Ui, m.text, clear, "Clear", pal.text);
         self.head_geo.push((HeadPart::Clear, clear));
     }
 
-    /// A head part's hover or pressed fill.
+    fn icon_button(&mut self, p: &mut Painter, r: Rect, part: HeadPart, icon: &str) {
+        self.part_fill(p, r, part);
+        let ink = if self.hover == Some(Target::ListHead(part)) { self.col.pal.text } else { self.col.pal.muted };
+        p.icon(icon, self.m.icon, r.cx(), r.cy(), ink);
+        self.head_geo.push((part, r));
+    }
+
+    /// A head part's hover or pressed fill; pressed too while the menu it opened is up.
     fn part_fill(&self, p: &mut Painter, r: Rect, part: HeadPart) {
         let t = Target::ListHead(part);
-        if self.hover == Some(t) {
+        if self.head_menu == Some(part) && self.menu.is_some() {
+            p.rbox(r, self.m.radius, self.col.pal.press);
+        } else if self.hover == Some(t) {
             p.rbox(r, self.m.radius, if self.pressed == Some(t) { self.col.pal.press } else { self.col.pal.hover });
         }
     }
 
-    /// The name's tooltip: the folder's count (or what the list is doing).
+    /// The hovered part's tooltip: the name's is the folder's count, a button's its name.
     pub(super) fn draw_head_tip(&self, p: &mut Painter, w: f32, h: f32) {
-        if self.hover != Some(Target::ListHead(HeadPart::Name)) || self.selection_bar() { return; }
-        let Some(r) = self.head_geo.iter().find(|(p, _)| *p == HeadPart::Name).map(|(_, r)| *r) else { return };
-        let (total, loaded) = mail::list_counts();
-        let text = if mail::list_loading() && loaded == 0 { "Loading\u{2026}".to_string() }
-            else if total == 1 { "1 message".to_string() } else { format!("{} messages", fmt_count(total)) };
+        let Some(Target::ListHead(part)) = self.hover else { return };
+        if self.menu.is_some() { return; }
+        let Some(r) = self.head_rect(part) else { return };
+        let text = match part {
+            HeadPart::Name => {
+                let (total, _) = mail::list_counts();
+                if total == 1 { "1 message".to_string() } else { format!("{} messages", fmt_count(total)) }
+            }
+            part => match part.tip() { Some(t) => t.to_string(), None => return },
+        };
         let tip = Bubble::tip(p, &text, r, w, h);
         tip.draw(p, &self.col.pal);
     }
+}
+
+fn marked_note(n: usize) -> String {
+    match n { 0 => "Nothing to mark as read.".into(), 1 => "Marked 1 as read.".into(), n => format!("Marked {} as read.", fmt_count(n)) }
 }

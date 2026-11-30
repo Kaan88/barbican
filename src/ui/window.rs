@@ -15,7 +15,7 @@ mod reading;
 mod settings_view;
 mod system;
 
-use list_head::{HeadPart, Tab};
+use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
@@ -68,6 +68,8 @@ pub enum Fid {
     Files,
     /// The settings page (U8).
     Settings,
+    /// A part of the list's head or selection bar.
+    ListHead(HeadPart),
 }
 
 /// What the pointer is over.
@@ -190,6 +192,12 @@ pub struct Shell {
     tab: Tab,
     /// The list head's parts as last drawn (their widths follow the text).
     head_geo: Vec<(HeadPart, Rect)>,
+    /// Messages opened on this visit to an Unread / Starred tab: they stay listed.
+    tab_seen: HashSet<String>,
+    /// The head button whose menu is open (drawn pressed).
+    head_menu: Option<HeadPart>,
+    /// The selection bar's actions that did not fit (its "..." menu).
+    sel_hidden: Vec<SelAct>,
     /// The demo's clock (fixed at its start, so the dates and pages agree) and its list.
     demo_now: i64,
     demo_list: Option<DemoList>,
@@ -321,6 +329,9 @@ impl Shell {
             searching: None,
             tab: Tab::All,
             head_geo: Vec::new(),
+            tab_seen: HashSet::new(),
+            head_menu: None,
+            sel_hidden: Vec::new(),
             demo_now: 0,
             demo_list: None,
             signin: SignIn::default(),
@@ -688,6 +699,7 @@ impl Shell {
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
         if self.open.as_deref() != Some(id) { self.tab = Tab::All; }
+        self.tab_seen.clear();
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
@@ -746,7 +758,9 @@ impl Shell {
 
     /// The same list changed (a page, a sync, a mark): the rows again, the place kept.
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.mlist.rebuild(mail::list_rows());
+        let mut rows = mail::list_rows();
+        self.keep_tab_rows(&mut rows);
+        self.mlist.rebuild(rows);
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if self.mlist.index_of(&id).is_none() && !self.reading { self.close_reader(cx); }
@@ -1166,8 +1180,8 @@ impl Shell {
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
             Target::Comp(p) => self.composer.as_ref()?.rect(p)?.inset(-4.0),
             // the name's tooltip reaches outside the head
-            Target::ListHead(HeadPart::Name) => return None,
-            Target::ListHead(p) => self.head_geo.iter().find(|(x, _)| *x == p)?.1.inset(-2.0),
+            // their tooltips reach outside the head
+            Target::ListHead(_) => return None,
             Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo => return None,
         })
     }
@@ -1415,6 +1429,11 @@ impl Shell {
                 if self.search.text().is_empty() && self.searching.is_none() { self.focus.focus(Fid::List); } else { self.clear_search(cx); }
             }
             KeyName::Escape if self.reading => self.back_to_list(cx),
+            // Escape leaves a selection of several (the selection bar's Clear)
+            KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.selected_count() > 1 => {
+                self.mlist.sel.clear();
+                self.selection_changed(cx);
+            }
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
             KeyName::Escape if focused == Some(Fid::List) && self.searching.is_some() => self.clear_search(cx),
             KeyName::Escape => {}
@@ -1437,6 +1456,7 @@ impl Shell {
                 Some(Fid::Head) if matches!(name, KeyName::Enter | KeyName::Space | KeyName::Down) => self.activate(cx, Target::Head),
                 Some(Fid::Compose) if matches!(name, KeyName::Enter | KeyName::Space) => self.activate(cx, Target::Compose),
                 Some(Fid::Fold) if matches!(name, KeyName::Enter | KeyName::Space) => self.toggle_fold(cx),
+                Some(Fid::ListHead(p)) if matches!(name, KeyName::Enter | KeyName::Space) => self.activate(cx, Target::ListHead(p)),
                 _ => {}
             },
         }
@@ -1922,6 +1942,7 @@ impl Shell {
         } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
+        let head_stops = if list { self.head_stops() } else { Vec::new() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
         let f = &mut self.focus;
         f.begin_frame();
@@ -1939,6 +1960,7 @@ impl Shell {
             f.add_in_group(Fid::GSide, Fid::Fold);
         }
         // the list and the reader only where they are drawn
+        for p in head_stops { f.add_in_group(Fid::GList, Fid::ListHead(p)); }
         if list { f.add_in_group(Fid::GList, Fid::List); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
@@ -1974,6 +1996,7 @@ impl Shell {
             Fid::List if self.mlist.sel.cursor().is_some() => None,
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
+            Fid::ListHead(p) => self.head_rect(p),
             // the form's fields and buttons draw their own focus
             _ => None,
         }
@@ -2295,8 +2318,12 @@ impl Shell {
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
         let body = self.list_body(f);
-        // the empty list's line is the list's own (A5)
-        if self.mlist.rows.is_empty() && self.pane_off && self.searching.is_none() { return; }
+        // until the list draws its own empty state (A5)
+        if self.mlist.rows.is_empty() {
+            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
+            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
+            if self.pane_off && self.searching.is_none() { return; }
+        }
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
         let (px, py) = self.content_pointer();

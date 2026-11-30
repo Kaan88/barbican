@@ -257,7 +257,8 @@ impl Shell {
         notify::View {
             account,
             folder: self.open.clone().unwrap_or_default(),
-            narrowed: self.searching.is_some(),
+            // a tab narrows the list as a search does
+            narrowed: self.searching.is_some() || self.tab != Tab::All,
             listed: !id.is_empty() && self.mlist.index_of(id).is_some(),
             current_mail: self.reader.guard.current().unwrap_or("").to_string(),
             inbox: mail::role_id("inbox").filter(|i| folders.contains(i)),
@@ -300,7 +301,8 @@ impl Shell {
 
     fn finish_open(&mut self, cx: &mut Cx<'_, Msg>, r: &notify::MailRef, v: &notify::View, at: &notify::Location) {
         let plan = notify::plan_mail_open(r, v, at);
-        if let Some(f) = &plan.folder { self.open_folder(cx, f); }
+        // the folder comes back whole: a tab goes back to All
+        if let Some(f) = &plan.folder { self.tab = Tab::All; self.open_folder(cx, f); }
         if let Some(n) = plan.notice { self.status = n.into(); }
         if plan.open {
             // opened once its row is there, so it is marked read as a click would
