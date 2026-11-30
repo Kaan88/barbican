@@ -258,6 +258,16 @@ impl Shell {
     pub(super) fn composer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.composer.is_none() { return false; }
         let content = self.frame(cx).content;
+        {
+            let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
+            let k = self.composer.as_mut().unwrap();
+            let on_bin = match *event {
+                Event::Press { x, y, .. } | Event::Release { x, y, .. } => k.part_at(x, y) == Some(CPart::Discard),
+                Event::Key(ref kp) => focused == Some(CPart::Discard) && matches!(kp.name, Some(KeyName::Enter | KeyName::Space)),
+                _ => true,
+            };
+            if !on_bin && k.disarm() { cx.request_redraw_all(); }
+        }
         let scale = cx.scale();
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
@@ -352,7 +362,15 @@ impl Shell {
             }
             // other buttons and the wheel over the composer go no further
             Event::Press { x, y, .. } if content.contains(x, y) => true,
-            Event::Wheel { .. } if content.contains(self.pointer.0, self.pointer.1) => true,
+            Event::Wheel { dy, .. } if content.contains(self.pointer.0, self.pointer.1) => {
+                if let Some(k) = self.composer.as_mut() {
+                    if k.head_max > 0.0 && k.head_view.contains(self.pointer.0, self.pointer.1) {
+                        k.head_scroll = (k.head_scroll - dy).clamp(0.0, k.head_max);
+                        cx.request_redraw(content);
+                    }
+                }
+                true
+            }
             Event::Key(ref k) => self.composer_key(cx, k),
             _ => false,
         }
@@ -440,6 +458,7 @@ impl Shell {
             }
             CPart::Attach => self.compose_attach(cx),
             CPart::FromFiles => self.open_file_picker(cx),
+            CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
             CPart::CcBcc | CPart::BccLink => {
                 if let Some(k) = self.composer.as_mut() { k.show_cc = true; }
                 self.focus.focus(Fid::Comp(CPart::Field(if part == CPart::BccLink { Fld::Bcc } else { Fld::Cc })));
@@ -715,7 +734,7 @@ impl Shell {
     pub(super) fn autosave_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(k) = self.composer.as_mut() else { return };
         // the bin's first press waits only so long
-        if k.discard_armed.is_some_and(|t| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
+        if k.discard_armed.is_some_and(|(t, _)| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
@@ -918,7 +937,14 @@ impl Shell {
             caret_on: focused,
             high_contrast: hc,
         };
+        let live = matches!(self.session, Session::Live { .. });
+        let pending = self.comp.ids_pending.is_some();
         let k = self.composer.as_mut()?;
+        k.ids_note = match () {
+            _ if pending || !live => "Loading\u{2026}".into(),
+            _ => "No sending address is set up for this account (Settings, Account).".into(),
+        };
+        k.check_armed();
         // the keyboard left a recipient field: what is typed there becomes a chip
         if k.last_focus != now {
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }

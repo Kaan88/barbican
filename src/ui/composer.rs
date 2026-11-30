@@ -43,6 +43,8 @@ pub enum Part {
     CcBcc,
     /// The "Bcc" link beside "Cc": the two rows, the keyboard in Bcc.
     BccLink,
+    /// "+N more" (or "Show fewer") at the end of the attachment tray.
+    AttMore,
     Send,
     Attach,
     /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
@@ -117,13 +119,24 @@ pub struct Composer {
     pub own_domains: Vec<String>,
     /// The bin was pressed once on a draft with something in it: a second press within
     /// [`DISCARD_ARM`] discards (the note asks for it).
-    pub discard_armed: Option<std::time::Instant>,
+    pub discard_armed: Option<(std::time::Instant, u64)>,
+    /// The attachment tray shows every card ("+N more" pressed).
+    pub atts_open: bool,
+    /// How far the header rows are scrolled (a short window keeps the body's least height).
+    pub head_scroll: f32,
+    /// The header rows' viewport and how far they can scroll, from the last frame.
+    pub head_view: Rect,
+    pub head_max: f32,
+    /// What the From row says when there is no identity to show (loading, none, failed).
+    pub ids_note: String,
     parts: Vec<(Part, Rect)>,
     body_rect: Rect,
 }
 
 /// How long the bin's first press waits for the second.
 pub const DISCARD_ARM: std::time::Duration = std::time::Duration::from_secs(4);
+/// A second press sooner than this after arming is the same click (a double click).
+pub const DISCARD_SEPARATE: std::time::Duration = std::time::Duration::from_millis(300);
 /// The note while the bin waits for its second press.
 pub const DISCARD_NOTE: &str = "Press again to discard";
 
@@ -158,6 +171,11 @@ impl Composer {
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::own_addresses()),
             discard_armed: None,
+            atts_open: false,
+            head_scroll: 0.0,
+            head_view: Rect::default(),
+            head_max: 0.0,
+            ids_note: "Loading\u{2026}".into(),
             parts: Vec::new(),
             body_rect: Rect::default(),
         }
@@ -380,14 +398,16 @@ impl Composer {
 
     /// The focus stops, in tab order.
     pub fn stops(&self) -> Vec<Part> {
-        let mut v = Vec::new();
+        let mut v = vec![Part::Close];
         if compose::from_list().len() > 1 { v.push(Part::From); }
-        v.extend(self.shown_fields().into_iter().map(Part::Field));
+        v.push(Part::Field(Fld::To));
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
+        v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
-        v.extend((0..compose::attachment_rows().len().min(u16::MAX as usize)).map(|i| Part::AttRemove(i as u16)));
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard, Part::Close]);
+        // the attachments drawn (a hidden card is reached through "+N more")
+        v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard]);
         v
     }
 
@@ -413,14 +433,38 @@ impl Composer {
     /// The bin pressed: true when it should discard now (blank, or the second press in time);
     /// otherwise it waits for the second press and the note says so.
     pub fn arm_discard(&mut self, now: std::time::Instant) -> bool {
-        if self.is_blank() || self.discard_armed.is_some_and(|t| now.duration_since(t) < DISCARD_ARM) {
-            self.disarm();
-            return true;
+        if self.is_blank() { self.disarm(); return true; }
+        let key = self.draft_hash();
+        if let Some((t, k)) = self.discard_armed {
+            let since = now.saturating_duration_since(t);
+            // the second click of a double click is not a second press
+            if since < DISCARD_SEPARATE { return false; }
+            if since < DISCARD_ARM && k == key { self.disarm(); return true; }
         }
-        self.discard_armed = Some(now);
+        self.discard_armed = Some((now, key));
         self.note = DISCARD_NOTE.into();
         self.note_error = false;
         false
+    }
+
+    /// What the draft holds now (fields, chips, typed text, body, attachments, sender): an armed
+    /// bin forgets its press when this changes.
+    pub fn draft_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for f in Fld::ALL { self.text(f).hash(&mut h); }
+        self.body.text().hash(&mut h);
+        compose::attachment_rows().hash(&mut h);
+        (self.from_index, &self.from_override).hash(&mut h);
+        h.finish()
+    }
+
+    /// The bin's press is forgotten when the draft changed since (call it each frame).
+    pub fn check_armed(&mut self) -> bool {
+        match self.discard_armed {
+            Some((_, k)) if k != self.draft_hash() => self.disarm(),
+            _ => false,
+        }
     }
 
     /// Anything else happened (or the wait ran out): the bin starts over. True when it was armed.
@@ -492,6 +536,24 @@ fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str, hc: bool) {
     p.text_center(Face::Semibold, (r.w * 0.56).round(), r, &letter, ink);
 }
 
+/// The body's least height: the header rows scroll before it shrinks further.
+const BODY_MIN: f32 = 60.0;
+
+/// `name` in `w` px: the middle gives way, so the end (the extension) stays.
+fn mid_ellipsis(p: &mut Painter, size: f32, name: &str, w: f32) -> String {
+    if p.measure(Face::Ui, size, name) <= w { return name.to_string(); }
+    let ch: Vec<char> = name.chars().collect();
+    let tail_n = name.rsplit_once('.').map(|(_, e)| e.chars().count() + 4).unwrap_or(6).min(ch.len());
+    let tail: String = ch[ch.len() - tail_n..].iter().collect();
+    let mut head = ch.len() - tail_n;
+    while head > 0 {
+        let t = format!("{}\u{2026}{tail}", ch[..head].iter().collect::<String>());
+        if p.measure(Face::Ui, size, &t) <= w { return t; }
+        head -= 1;
+    }
+    format!("\u{2026}{tail}")
+}
+
 /// The file tile colour of an attachment (kit `.bg-pdf` and the rest) and its glyph.
 fn file_tile(badge: &str) -> (Rgb, &'static str) {
     match badge {
@@ -534,6 +596,44 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let label_x = x + ROW_PAD;
     let x0 = label_x + LABEL_W + 8.0;
     let right = x + w - ROW_PAD;
+    // ---- the attachment tray's layout first (the rows and the body share what is left)
+    let foot_top = area.bottom() - FOOT_H;
+    let atts = compose::attachment_rows();
+    let room_lines = (((foot_top - y - BODY_MIN - ROW_H) / 38.0).floor() as i32).max(1);
+    let max_lines = if c.atts_open { room_lines } else { room_lines.min(3) };
+    let more_w = p.measure(Face::Ui, m.text_small, "Show fewer") + 16.0;
+    let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
+    let mut hidden = 0usize;
+    {
+        let (mut ax, mut line) = (x + ROW_PAD, 0i32);
+        for (i, (name, size, _)) in atts.iter().enumerate() {
+            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
+            let sw = p.measure(Face::Ui, m.text_small, size);
+            let cw = (4.0 + 24.0 + 8.0 + nw + 8.0 + sw + 8.0 + 20.0 + 6.0).min(right - x - ROW_PAD - more_w - 6.0);
+            if ax + cw > right && ax > x + ROW_PAD { line += 1; ax = x + ROW_PAD; }
+            let last = line == max_lines - 1;
+            let rest = i + 1 < atts.len();
+            if line >= max_lines || (last && rest && ax + cw + 6.0 + more_w > right && ax > x + ROW_PAD) {
+                hidden = atts.len() - i;
+                break;
+            }
+            cards.push((i, ax, line as f32, cw, nw));
+            ax += cw + 6.0;
+        }
+    }
+    // nothing hidden: the tray needs no button (unless it was opened and can close again)
+    if hidden == 0 && c.atts_open && cards.iter().all(|c| c.2 < 3.0) { c.atts_open = false; }
+    let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
+    let tray_h = if atts.is_empty() { 0.0 } else { 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
+    let tray_top = foot_top - tray_h;
+    // ---- the header rows: scrolled (wheel, or the keyboard's place) when the window is too
+    // short for them and the body's least height
+    let rows_top = y;
+    let rows_limit = (tray_top - BODY_MIN).max(rows_top + ROW_H);
+    c.head_scroll = c.head_scroll.clamp(0.0, c.head_max);
+    y -= c.head_scroll.round();
+    let parts_before = c.parts.len();
+    let rows_clip = p.clip(Rect::new(x, rows_top, w, rows_limit - rows_top));
     // ---- From: the identity (a menu when there is a choice)
     {
         let from = compose::from_list();
@@ -550,7 +650,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         if more && hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
         if label.is_empty() {
             // the identities are still being read
-            p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, "Loading\u{2026}", pal.muted, right - x0);
+            p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, &c.ids_note, pal.muted, right - x0);
         } else {
             avatar(p, cols, Rect::new(x0, y + ROW_H / 2.0 - 8.0, 16.0, 16.0), &label, look.high_contrast);
         }
@@ -662,35 +762,24 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         hairline(p, pal, x, y - 1.0, w);
     }
     // the format bar's row (kit `.fmtbar`) stays out until the toolkit's rich text editor (K-f)
-    // ---- the footer, and the attachment tray over it
-    let foot_top = area.bottom() - FOOT_H;
-    let atts = compose::attachment_rows();
-    // the cards wrap onto up to three lines (fewer when the window is short); what does not fit
-    // is counted at the end of the last line
-    let max_lines = (((foot_top - y - 120.0) / 38.0).floor() as i32).clamp(1, 3);
-    let more_w = p.measure(Face::Ui, m.text_small, "+999 more") + 8.0;
-    let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
-    let mut hidden = 0usize;
-    {
-        let (mut ax, mut line) = (x + ROW_PAD, 0i32);
-        for (i, (name, size, _)) in atts.iter().enumerate() {
-            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
-            let sw = p.measure(Face::Ui, m.text_small, size);
-            let cw = (4.0 + 24.0 + 8.0 + nw + 8.0 + sw + 8.0 + 20.0 + 6.0).min(right - x - ROW_PAD);
-            if ax + cw > right && ax > x + ROW_PAD { line += 1; ax = x + ROW_PAD; }
-            let last = line == max_lines - 1;
-            let rest = i + 1 < atts.len();
-            if line >= max_lines || (last && rest && ax + cw + 6.0 + more_w > right && ax > x + ROW_PAD) {
-                hidden = atts.len() - i;
-                break;
-            }
-            cards.push((i, ax, line as f32, cw, nw));
-            ax += cw + 6.0;
-        }
+    p.restore(rows_clip);
+    let rows_end = y + c.head_scroll.round();
+    c.head_max = (rows_end - rows_limit).max(0.0);
+    c.head_view = Rect::new(x, rows_top, w, rows_limit - rows_top);
+    // a part scrolled out of the viewport takes no press
+    let view = c.head_view;
+    let mut i = parts_before;
+    while i < c.parts.len() {
+        let r = c.parts[i].1;
+        if r.bottom() <= view.y + 1.0 || r.y >= view.bottom() - 1.0 { c.parts.remove(i); } else { i += 1; }
     }
-    let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
-    let tray_h = if atts.is_empty() { 0.0 } else { 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
-    let tray_top = foot_top - tray_h;
+    if c.head_max > 0.0 {
+        // a thin thumb at the right edge says the rows scroll
+        let th = (view.h * view.h / (view.h + c.head_max)).max(16.0);
+        let ty = view.y + (view.h - th) * (c.head_scroll / c.head_max);
+        p.rbox(Rect::new(view.right() - 4.0, ty, 2.0, th), 1.0, pal.faint);
+    }
+    let y = y.min(rows_limit).max(rows_top);
     // ---- the body: on the page, no frame and no ring; it never reaches into the tray
     let body_h = (tray_top - y).max(0.0);
     let inner = Rect::new(x + BODY_PAD_X, y + BODY_PAD_Y.min(body_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - BODY_PAD_Y - 4.0).max(1.0));
@@ -702,8 +791,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
-    // the keyboard's place in the body (keyboard or high contrast): the underline on its top
-    if focused && strong { p.fill(Rect::new(x, y - 2.0, w, 2.0), pal.accent); }
+    // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
+    // edge, unlike a form row's underline
+    if focused && strong { p.fill(Rect::new(x, y + 4.0, 3.0, (body_h - 8.0).max(0.0)), pal.accent); }
     if !atts.is_empty() {
         hairline(p, pal, x, tray_top, w);
         let card = cols.card_fill();
@@ -717,16 +807,21 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
             p.rbox(tr, 4.0, tile);
             p.icon(glyph, 14.0, tr.cx(), tr.cy(), gink);
             let nw = nw.min((r.w - 72.0).max(0.0));
-            p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), name, pal.text, nw);
+            let shown = mid_ellipsis(p, m.text, name, nw);
+            p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), &shown, pal.text, nw + 1.0);
             p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 34.0 - (tr.right() + 16.0 + nw)).max(0.0));
             let xr = Rect::new(r.right() - 26.0, r.y + 6.0, 20.0, 20.0);
             if hot(Part::AttRemove(i as u16)) { p.rbox(xr, 4.0, pal.hover); }
             p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
         }
-        if hidden > 0 {
-            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 8.0, tray_top + 8.0 + c.2 * 38.0 + 16.0)).unwrap_or((x + ROW_PAD, tray_top + 24.0));
-            p.text(Face::Ui, m.text_small, lx, ly, &format!("+{hidden} more"), pal.muted, more_w);
+        if hidden > 0 || c.atts_open {
+            let label = if hidden > 0 { format!("+{hidden} more") } else { "Show fewer".to_string() };
+            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 6.0, tray_top + 8.0 + c.2 * 38.0)).unwrap_or((x + ROW_PAD, tray_top + 8.0));
+            let mr = Rect::new(lx, ly, p.measure(Face::Ui, m.text_small, &label) + 16.0, 32.0);
+            if hot(Part::AttMore) { p.rbox(mr, m.radius, pal.hover); }
+            p.text_center(Face::Ui, m.text_small, mr, &label, pal.accent);
+            c.parts.push((Part::AttMore, mr));
         }
     }
     hairline(p, pal, x, foot_top, w);
@@ -949,6 +1044,8 @@ mod tests {
         c.set_text(Fld::Subject, "Hello");
         assert!(!c.arm_discard(t0));
         assert_eq!(c.note, DISCARD_NOTE);
+        // a double click's second click is not the second press
+        assert!(!c.arm_discard(t0 + std::time::Duration::from_millis(100)));
         assert!(c.arm_discard(t0 + std::time::Duration::from_secs(1)));
         assert!(c.note.is_empty());
         // the wait ran out: it asks again
@@ -957,7 +1054,11 @@ mod tests {
         // another action in between: it starts over
         assert!(c.disarm());
         assert!(c.note.is_empty());
+        // the draft changed after the first press: the bin forgets it
         assert!(!c.arm_discard(t0));
+        c.set_text(Fld::Subject, "Hello again");
+        assert!(c.check_armed());
+        assert!(c.discard_armed.is_none());
     }
 
     #[test]
