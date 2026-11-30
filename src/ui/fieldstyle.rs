@@ -22,38 +22,56 @@ pub fn halo(p: &mut Painter, pal: &Palette, r: Rect, radius: f32) {
     p.rbox_a(r.inset(-HALO), radius + HALO, pal.accent, halo_alpha(pal));
 }
 
+/// Whether the focus gets the strong mark: it came from the keyboard, or high contrast is on.
+/// The pointer's focus keeps the calm one.
+pub fn strong(ring: bool, high_contrast: bool) -> bool { ring || high_contrast }
+
+/// What goes before a focused box: the halo for the calm mark, nothing for the strong one.
+pub fn before(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, strong: bool) {
+    if !strong { halo(p, pal, r, radius); }
+}
+
+/// The focused box's edge, over it: one solid accent line, 1px for the calm mark, 2px (inside
+/// `r`) for the strong one.
+pub fn edge(p: &mut Painter, pal: &Palette, r: Rect, radius: f32, strong: bool) {
+    p.outline(r, radius, pal.accent);
+    if strong { p.outline(r.inset(1.0), (radius - 1.0).max(0.0), pal.accent); }
+}
+
 /// The resting edge of a box: the toolkit field's own (the line mixed toward the text, kept at
 /// 3:1 against the field; the line itself under high contrast).
 pub fn rest_edge(pal: &Palette, high_contrast: bool) -> Rgb {
     if high_contrast { pal.line } else { mdshared_ui::tokens::legible(mix(pal.line, pal.text, 0.3), pal.field, 3.0) }
 }
 
-/// A palette under which the toolkit's field draws no edge and no focus bar of its own (with
-/// `Look::high_contrast` set, its edge is the line): for a field drawn inside a box of ours.
-pub fn borderless(pal: &Palette) -> Palette {
-    let mut q = *pal;
-    q.accent = pal.field;
-    q.line = pal.field;
-    q
-}
-
-/// A framed field: the toolkit's field with one edge, the accent and a halo while focused.
-pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, caret_on: bool) {
-    let focused = look.focused && !look.disabled;
-    if focused { halo(p, pal, r, field::RADIUS); }
-    if ff.error().is_some() || !focused {
-        field::draw(p, pal, r, ff, look, caret_on);
-        return;
-    }
+/// A field drawn inside a box of ours: the toolkit's field with no focus bar (its accent is its
+/// fill) and its edge painted over in the fill.
+pub fn draw_bare(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, caret_on: bool) {
     let mut quiet = *pal;
     quiet.accent = pal.field;
     field::draw(p, &quiet, r, ff, look, caret_on);
-    p.outline(r, field::RADIUS, pal.accent);
+    if ff.error().is_none() { p.outline(r, field::RADIUS, pal.field); }
+}
+
+/// A framed field: the toolkit's field with one edge, and while focused the accent with the
+/// halo (pointer) or a solid 2px edge (`ring`: the keyboard, or high contrast).
+pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, ring: bool, caret_on: bool) {
+    let focused = look.focused && !look.disabled;
+    if !focused || ff.error().is_some() {
+        field::draw(p, pal, r, ff, look, caret_on);
+        return;
+    }
+    let strong = strong(ring, look.high_contrast);
+    before(p, pal, r, field::RADIUS, strong);
+    let mut quiet = *pal;
+    quiet.accent = pal.field;
+    field::draw(p, &quiet, r, ff, look, caret_on);
+    edge(p, pal, r, field::RADIUS, strong);
 }
 
 /// [`draw`] with the caret's blink, as [`field::draw_blinking`].
 #[allow(clippy::too_many_arguments)]
-pub fn draw_blinking(p: &mut Painter, pal: &Palette, anim: &mut Animator, id: impl AsId, blink: Option<std::time::Duration>, r: Rect, ff: &mut FramedField, look: Look) {
+pub fn draw_blinking(p: &mut Painter, pal: &Palette, anim: &mut Animator, id: impl AsId, blink: Option<std::time::Duration>, r: Rect, ff: &mut FramedField, look: Look, ring: bool) {
     let caret_on = ff.field_mut().blink_caret(anim, id, blink, look.focused && !look.disabled);
-    draw(p, pal, r, ff, look, caret_on);
+    draw(p, pal, r, ff, look, ring, caret_on);
 }

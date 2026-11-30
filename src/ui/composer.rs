@@ -492,12 +492,16 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
         // no chip on its line: the field starts at the box's edge, as a plain field's text does
         let fx = if cx == cl { x0 + 1.0 } else { cx };
         let r = Rect::new(fx, y + 1.0, (x0 + fw - 1.0 - fx).max(INPUT_MIN.min(fw)), 30.0);
-        let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: true, disabled: c.busy.is_some(), ..field::Look::default() };
+        let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
         let boxr = Rect::new(x0, top, fw, r.bottom() + 1.0 - top);
         let on = fl.focused && !fl.disabled;
-        if on { super::fieldstyle::halo(p, pal, boxr, field::RADIUS); }
-        let edge = if on { pal.accent } else { super::fieldstyle::rest_edge(pal, look.high_contrast) };
-        p.frame(boxr, field::RADIUS, pal.field, edge);
+        let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
+        if on { super::fieldstyle::before(p, pal, boxr, field::RADIUS, strong); }
+        p.frame(boxr, field::RADIUS, pal.field, super::fieldstyle::rest_edge(pal, look.high_contrast));
+        // the input's rect first (what `rect` finds), then the box: a press on its padding or
+        // between the chips is the input's (`part_at` takes the last that holds the point)
+        c.parts.push((Part::Field(fld), r));
+        c.parts.push((Part::Field(fld), boxr));
         for (i, r) in placed {
             let chip = &c.chips(fld)[i];
             let ext = c.external(chip);
@@ -518,9 +522,10 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
             c.parts.push((Part::ChipX(fld, i as u16), xr));
         }
         let caret = look.caret_on && fl.focused;
-        field::draw(p, &super::fieldstyle::borderless(pal), r, &mut c.fields[fld as usize].0, fl, caret);
-        c.parts.push((Part::Field(fld), r));
-        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, r.y, fw, r.h)); }
+        super::fieldstyle::draw_bare(p, pal, r, &mut c.fields[fld as usize].0, fl, caret);
+        // the edge last: the inner field's fill would cover the strong edge's inner pixel
+        if on { super::fieldstyle::edge(p, pal, boxr, field::RADIUS, strong); }
+        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, r.y - 1.0, fw, 32.0)); }
         y += 38.0;
     }
     y += 4.0;
@@ -529,7 +534,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
         let fr = Rect::new(x, y, 260.0f32.min(w - 160.0).max(120.0), 32.0);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
-        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, caret); }
+        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, caret); }
         c.parts.push((Part::Find, fr));
         let label = c.find_label();
         let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
@@ -550,8 +555,10 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
     let body_bottom = area.bottom() - foot_h - att_h - 8.0;
     let body_r = Rect::new(x, y, w, (body_bottom - y).max(60.0));
     let body_on = look.focus == Some(Part::Body);
-    if body_on { super::fieldstyle::halo(p, pal, body_r, m.radius); }
-    p.frame(body_r, m.radius, pal.pane, if body_on { pal.accent } else { pal.line });
+    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
+    if body_on { super::fieldstyle::before(p, pal, body_r, m.radius, strong); }
+    p.frame(body_r, m.radius, pal.pane, pal.line);
+    if body_on { super::fieldstyle::edge(p, pal, body_r, m.radius, strong); }
     let inner = Rect::new(body_r.x + 10.0, body_r.y + 6.0, (body_r.w - 14.0).max(1.0), (body_r.h - 8.0).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);

@@ -1898,7 +1898,7 @@ impl Shell {
                 high_contrast: cx.high_contrast(),
                 ..field::Look::default()
             };
-            super::fieldstyle::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look);
+            super::fieldstyle::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look, self.focus.ring_visible(Fid::Search));
             if look.focused { cx.animating(r); }
             // the "/" that puts the keyboard here, while the field is empty and not in use
             if self.search.text().is_empty() && !look.focused {
