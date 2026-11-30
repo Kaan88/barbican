@@ -609,6 +609,13 @@ impl Settings {
             let ok = match kinds.get(&k).map(String::as_str) {
                 // the keys kept with the AI key: never from a file
                 _ if k.starts_with("ai.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
+                // state without a settings row, kept so an export and import round trip keeps it:
+                // tags, pinned folders, calendar colours
+                _ if k == "emailKeywords" => v.as_array().is_some_and(|a| a.iter().all(|t| t["id"].is_string())),
+                _ if k == crate::folders::KEY_PINNED => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                _ if k == "sharedCalendarColors" => v.is_object(),
+                _ if k == "birthdayCalendarColor" => v.is_string(),
+                _ if k == "nestedTags" => v.is_boolean(),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
@@ -1219,6 +1226,13 @@ mod tests {
         assert_eq!(s.str("density", ""), "comfortable");
         assert_eq!(s.str("theme", ""), "light");
         assert!(s.prefs.get("ai.base").is_none() && s.prefs.get("noSuchKey").is_none());
+        // tags, pinned folders and calendar colours survive a round trip; a wrong type does not
+        let state = json!({"emailKeywords": [{"id": "work", "label": "Work"}], "pinnedFolders": ["m1"], "sharedCalendarColors": {"a": "#fff"}, "birthdayCalendarColor": "#f00"});
+        assert_eq!(s.import(&json!({"app": "barbican", "settings": state})).unwrap(), 0);
+        let back = s.export();
+        for k in ["emailKeywords", "pinnedFolders", "sharedCalendarColors", "birthdayCalendarColor"] { assert_eq!(back["settings"][k], state[k], "{k}"); }
+        assert_eq!(s.import(&json!({"app": "barbican", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
+        assert_eq!(s.prefs["pinnedFolders"], json!(["m1"]));
 
         // An older export's plugin keys are dropped; the rest of the file is imported.
         s.import(&json!({"theme": "light", "enabledPlugins": ["spam-score"], "pluginBindings": {"spam-score": "C:/p/a.dll|abc"},

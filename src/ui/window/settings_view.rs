@@ -76,15 +76,18 @@ impl Shell {
         let Session::Live { client, .. } = &self.session else { return };
         if !sp::server_tab(&tab) { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
-        std::thread::spawn(move || {
+        // through the write queue: a read never lands after a later write and puts back old data
+        server_queue(Box::new(move || {
             crate::server_settings::set_account(&srv, &c.state_key());
             crate::server_settings::load(&tab, &c, &srv);
+            // writes are allowed only from data that was read: not after a failed read
+            let ok = srv.lock().unwrap_or_else(|e| e.into_inner()).error.is_empty();
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = true; p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = ok; p.load(); }
                 cx.request_redraw_all();
             });
-        });
+        }));
     }
 
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
@@ -466,8 +469,33 @@ fn server_queue(job: Box<dyn FnOnce() + Send>) {
     static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
     let q = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        std::thread::spawn(move || { for job in rx { job(); } });
+        std::thread::spawn(move || {
+            for job in rx {
+                // a job that panics is reported; the worker goes on with the next one
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    post::hop(|sh, cx| {
+                        sh.status = "A server change failed with an internal error: it was not saved.".into();
+                        cx.request_redraw_all();
+                    });
+                }
+            }
+        });
         std::sync::Mutex::new(tx)
     });
     let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_write_queue_survives_a_panicking_job_and_keeps_its_order() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::server_queue(Box::new(|| panic!("a job fails")));
+        for i in 0..3 {
+            let tx = tx.clone();
+            super::server_queue(Box::new(move || { let _ = tx.send(i); }));
+        }
+        let got: Vec<i32> = (0..3).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
+        assert_eq!(got, [0, 1, 2]);
+    }
 }
