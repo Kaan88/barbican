@@ -47,20 +47,29 @@ function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='
 // margin stays above it instead of collapsing through the body), plus the body's own bottom edge
 // and anything positioned that reaches lower. Everything is read through the saved prototypes and
 // the shell's own getComputedStyle. Posted once before `revealed`, then whenever the body changes
-// size; a height that comes back after another (a scrollbar that comes and goes) settles on the
-// larger and only grows from there.
+// size or its view does; a height that comes back within 400 ms (a scrollbar that comes and
+// goes, or a cycle of them) settles on the largest of them.
 var gCS=window.getComputedStyle,mkEl=DP.createElement,addC=Node.prototype.appendChild,gBCR=EP.getBoundingClientRect,
-gST=Object.getOwnPropertyDescriptor(EP,'scrollTop').get;
-function height(f){try{var d=f.contentDocument,b=gBody.call(d),top=gST.call(gDE.call(d))||0;
+gST=Object.getOwnPropertyDescriptor(EP,'scrollTop').get,sST=Object.getOwnPropertyDescriptor(EP,'scrollTop').set,
+gSW=Object.getOwnPropertyDescriptor(EP,'scrollWidth').get,gCW=Object.getOwnPropertyDescriptor(EP,'clientWidth').get,
+gCH=Object.getOwnPropertyDescriptor(EP,'clientHeight').get,gSH=Object.getOwnPropertyDescriptor(EP,'scrollHeight').get;
+function height(f,asked){try{var d=f.contentDocument,b=gBody.call(d),top=gST.call(gDE.call(d))||0;
 if(!f._sent){var x=mkEl.call(d,'div');x.style.cssText='clear:both;display:block;height:1px;margin:0;padding:0;border:0;visibility:hidden';addC.call(b,x);f._sent=x}
 var cs=gCS(b),h=gBCR.call(f._sent).bottom+top+(parseFloat(cs.paddingBottom)||0)+(parseFloat(cs.borderBottomWidth)||0)+(parseFloat(cs.marginBottom)||0);
 var pos=qsa.call(d,'body *');for(var i=0;i<pos.length&&i<4000;i++){var p=gCS(pos[i]).position;if(p==='absolute'||p==='fixed'){var r=gBCR.call(pos[i]);if(r.height>0)h=Math.max(h,r.bottom+top)}}
+// a page wider than its view also carries the horizontal scrollbar under it
+var de=gDE.call(d);if(gSW.call(de)>gCW.call(de)+1)h+=Math.max(0,gCH.call(f)-gCH.call(de));
+// and whatever still overflows the view it has now is room it needs, over the height asked for
+// (the slot is placed on whole device pixels and can come out a pixel short of it)
+var over=gSH.call(de)-gCH.call(de);if(over>0)h=Math.max(h,Math.max(asked,gCH.call(f))+over);
 return Math.ceil(h)}catch(e){return 0}}
 // wider than the view (a fixed-width newsletter): the reader gives it its full width
 function wide(f){try{var e=gDE.call(f.contentDocument);return gSW.call(e)>gCW.call(e)+1?1:0}catch(e){return 0}}
-function watch(f,s){var last=-1,seen={},floor=0;function m(first){if(seq!==s||cur!==f)return;var h=height(f);
-if(seen[h]&&h!==last)floor=Math.max(floor,last,h);seen[h]=1;h=Math.max(h,floor);if(h===last)return;last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
-m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}}
+function watch(f,s){var last=-1,hist=[];function m(first){if(seq!==s||cur!==f)return;var h=height(f,last),now=Date.now(),rep=false,top=h;for(var i=0;i<hist.length;i++){if(now-hist[i].t<400){if(hist[i].h===h&&hist[i].h!==last)rep=true;top=Math.max(top,hist[i].h)}}if(rep)h=top;if(h===last)return;
+hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
+m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}
+// the view itself resized (the slot took the new height or width): what overflows it now counts
+try{addL.call(gView.call(f.contentDocument),'resize',function(){requestAnimationFrame(function(){m(false)})})}catch(e){}}
 window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
@@ -367,6 +376,31 @@ fn sanitize_pass(s: &str, links_off: bool) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod tests {
     use super::{nav_decision, parse_key, sanitize_mail_html as san, Nav};
+
+    /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a
+    /// ReferenceError its try/catch would swallow, and the feature behind it silently never runs.
+    #[test]
+    fn the_shell_defines_every_prototype_it_calls() {
+        let js = super::SHELL_JS;
+        let b = js.as_bytes();
+        let mut missing = Vec::new();
+        let mut i = 0;
+        while let Some(p) = js[i..].find(".call(") {
+            let end = i + p;
+            let mut start = end;
+            while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') { start -= 1; }
+            let name = &js[start..end];
+            // a member (`x.y.call`) is not a saved name
+            let member = start > 0 && b[start - 1] == b'.';
+            if !name.is_empty() && !member {
+                let defined = [format!("var {name}="), format!(",{name}="), format!("\n{name}="), format!("function {name}(")].iter().any(|d| js.contains(d.as_str()));
+                if !defined { missing.push(name.to_string()); }
+            }
+            i = end + 6;
+        }
+        missing.dedup();
+        assert!(missing.is_empty(), "the shell calls undefined names: {missing:?}");
+    }
     use crate::ui_types::input::{Key, Modifier};
 
     #[test]

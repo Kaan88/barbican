@@ -711,7 +711,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         // sized to the page once the shell measured it, so the attachments follow a short mail;
         // a longer page (or one not measured yet) takes the room the view has left and scrolls itself
         let fill = (view.h - body_y - att_h - 40.0).max(240.0);
-        match super::webview::page_height() { Some(h) if h < fill => h.max(24.0), _ => fill }
+        // (a pixel over: the view is placed on whole device pixels and must not come out short of it)
+        match super::webview::page_height() { Some(h) if h + 1.0 < fill => (h + 1.0).max(24.0), _ => fill }
     } else {
         match rd.shown {
             Shown::Ready if !rd.body.text().is_empty() => {
