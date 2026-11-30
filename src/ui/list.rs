@@ -395,11 +395,17 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         sx = pill.x - 6.0;
     }
     p.text(strong, m.text, x, y2, &row.subject, pal.text, sx - x);
-    // line 3: preview and tag dots
+    // line 3: preview and the tags as chips (kit .chip: 20 px, radius 10, a 7 px dot and the name)
     let mut px = right;
-    for c in row.tags.iter().take(4).rev() {
-        p.rbox(Rect::new(px - 8.0, y3 - 4.0, 8.0, 8.0), 4.0, col(*c));
-        px -= 12.0;
+    for (c, name) in row.tags.iter().zip(&row.tag_names).take(3).rev() {
+        let tw = p.measure(Face::Ui, 11.5, name).min(90.0);
+        let w = 8.0 + 7.0 + 5.0 + tw + 8.0;
+        if px - w < x + 60.0 { break; }
+        let chip = Rect::new(px - w, y3 - 10.0, w, 20.0);
+        p.frame(chip, 10.0, pal.hover, pal.line);
+        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), 3.5, col(*c));
+        p.text(Face::Ui, 11.5, chip.x + 20.0, chip.cy(), name, pal.muted, tw);
+        px = chip.x - 6.0;
     }
     if !row.code.is_empty() {
         let w = p.measure(Face::Semibold, m.text_small, &row.code) + 12.0;
