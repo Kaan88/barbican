@@ -166,7 +166,7 @@ impl Colours {
 
     /// Card and well fill (tokens.css --card-fill): the field colour on light, the bar on dark.
     pub fn card_fill(&self) -> Rgb {
-        if self.pal == DARK { self.pal.bar } else { self.pal.field }
+        if self.pal.dark { self.pal.bar } else { self.pal.field }
     }
 }
 
