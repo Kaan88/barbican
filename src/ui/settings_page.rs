@@ -291,6 +291,9 @@ impl Page {
         if self.tab != was { self.server_ready = false; }
         self.form = Form::new("", vec![]);
         self.load();
+        // the list changed (or the page did): its page is scrolled into view at the next draw,
+        // as `open` asks, so clearing a search never leaves the page's row out of view
+        self.nav_reveal = true;
     }
 
     /// The pages the list shows (all, or those the search matched).
