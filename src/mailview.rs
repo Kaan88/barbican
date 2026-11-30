@@ -42,6 +42,13 @@ function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 addL.call(d,'keydown',kd,true);addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'barbican-dark-pending')}catch(e){return false}}
+// the page's height, for the reader to size the body's slot to (webview.rs page_height): the
+// document's when it overflows the view, else down to the body's margin box; posted once before
+// `revealed`, then again whenever the body changes size (images, a new width)
+function height(f){try{var d=f.contentDocument,w=gView.call(d),sh=gDE.call(d).scrollHeight;if(sh>w.innerHeight+1)return sh;
+var b=gBody.call(d),r=EP.getBoundingClientRect.call(b),mb=parseFloat(w.getComputedStyle(b).marginBottom)||0;return Math.ceil(r.bottom+mb+(w.scrollY||0))}catch(e){return 0}}
+function watch(f,s){var last=-1;function m(first){if(seq!==s||cur!==f)return;var h=height(f);if(h===last)return;last=h;post((first?'height:':'resize:')+s+':'+h)}
+m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}}
 window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
@@ -53,7 +60,7 @@ addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.s
 if(d&&laidOut(d)){fix(d);requestAnimationFrame(ready);return}
 requestAnimationFrame(poll)})();},
 reveal:function(s){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
-f.style.visibility='visible';if(cur)cur.remove();cur=f;requestAnimationFrame(function(){post('revealed:'+s)})},
+f.style.visibility='visible';if(cur)cur.remove();cur=f;watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
 // the Files preview: Left / Right go back to the app (previous / next file), scroll keys sent from it
@@ -70,9 +77,10 @@ if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.d
 requestAnimationFrame(function(){post('revealed:'+s)})}
 };post('shell')})();"#;
 
-/// The reader's background in the current theme (Theme.reader, the tile colour).
+/// The reader's background in the current theme: the page colour (`pal.page`, tokens.css --page),
+/// so a mail's body sits on the same colour as the reader's header around it.
 pub fn reader_bg() -> &'static str {
-    if crate::DARK.with(|d| d.get()) { "#141414" } else { "#ffffff" }
+    if crate::DARK.with(|d| d.get()) { "#202020" } else { "#fbfbfb" }
 }
 
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page

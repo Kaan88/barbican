@@ -7,12 +7,17 @@
 // sender's colours. The page starts with <html class="barbican-dark-pending"> (body hidden, with
 // a 1.5 s failsafe) so the light original never flashes. Runs once on DOMContentLoaded.
 (function () {
-  var CANVAS = { r: 10, g: 10, b: 10, a: 1 };
+  // the reader's page colour, handed over as <html data-canvas="#rrggbb"> (dark_mail.rs); white
+  // maps onto it, so the converted mail sits on the same colour as the reader around it
+  var CANVAS = (function (v) {
+    var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(v || '');
+    return m ? { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16), a: 1 } : { r: 32, g: 32, b: 32, a: 1 };
+  })(document.documentElement.getAttribute('data-canvas'));
   var PENDING = 'barbican-dark-pending';
   var WHITE = { r: 255, g: 255, b: 255, a: 1 };
   var SIDES = ['top', 'right', 'bottom', 'left'];
   var SKIP = { IMG: 1, VIDEO: 1, CANVAS: 1, PICTURE: 1, SOURCE: 1, svg: 1, SVG: 1, STYLE: 1, SCRIPT: 1, BR: 1, WBR: 1, HEAD: 1, TITLE: 1, META: 1, LINK: 1 };
-  var BG_WHITE_L = 0.2, BG_DARK_L = 0.45, VIVID_CHROMA = 0.1;
+  var BG_WHITE_L = toLch(CANVAS).l, BG_DARK_L = 0.45, VIVID_CHROMA = 0.1;
 
   function parse(v) {
     var m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(v || '');
