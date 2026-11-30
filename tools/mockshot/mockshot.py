@@ -28,6 +28,62 @@ TOKENS = ["page", "pane", "bar", "field", "popup", "popup-line", "text", "muted"
           "dialog-footer-fill"]
 
 
+class _JobLimits(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_int64 * 2), ("LimitFlags", ctypes.c_uint32), ("b", ctypes.c_size_t * 2),
+                ("ActiveProcessLimit", ctypes.c_uint32), ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32), ("io", ctypes.c_uint64 * 6), ("c", ctypes.c_size_t * 4)]
+
+
+_JOB = None
+
+
+def tie_to_job(proc):
+    """Puts `proc` in a job closed with this process: a killed or crashed run leaves no Chrome or
+    Barbican behind (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)."""
+    global _JOB
+    k = ctypes.windll.kernel32
+    k.CreateJobObjectW.restype = ctypes.c_void_p
+    k.OpenProcess.restype = ctypes.c_void_p
+    if _JOB is None:
+        _JOB = k.CreateJobObjectW(None, None)
+        info = _JobLimits()
+        info.LimitFlags = 0x2000
+        k.SetInformationJobObject(ctypes.c_void_p(_JOB), 9, ctypes.byref(info), ctypes.sizeof(info))
+    h = k.OpenProcess(0x0101, False, proc.pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    if h:
+        k.AssignProcessToJobObject(ctypes.c_void_p(_JOB), ctypes.c_void_p(h))
+        k.CloseHandle(ctypes.c_void_p(h))
+
+
+def port_free(port):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def free_port(start):
+    """`start` when nothing listens there, else the next free one."""
+    for p in range(start, start + 200):
+        if port_free(p):
+            return p
+    raise SystemExit("mockshot: no free port")
+
+
+def listener_pid(port):
+    """The pid listening on 127.0.0.1:`port` (netstat), or None."""
+    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 5 and f[1] in (f"127.0.0.1:{port}", f"0.0.0.0:{port}") and f[3] == "LISTENING":
+            return int(f[4])
+    return None
+
+
 # ---------------------------------------------------------------- the mockups (headless Chrome)
 
 def render_mocks(jobs, out):
@@ -42,6 +98,7 @@ def render_mocks(jobs, out):
                           "--disable-breakpad", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
                           "--remote-debugging-port=0", "--user-data-dir=" + str(data), "about:blank"],
                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tie_to_job(p)
     tokens = {}
     try:
         ws = None
@@ -135,7 +192,12 @@ class App:
         self.cmd = "(start)"
         self.foreground = []  # (seconds since start, command running)
         root = out / "runtime" / "app"
+        # a fresh profile per screen: settings a screen's steps change do not leak to the next
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True, exist_ok=True)
+        if not port_free(port):
+            raise SystemExit(f"mockshot: port {port} is taken: another app would be driven")
         env = dict(os.environ, BARBICAN_AUTOMATION="1", BARBICAN_DEMO="1", BARBICAN_PROFILE=profile,
                    BARBICAN_AUTOMATION_PORT=str(port), BARBICAN_SHOTS_DIR=str(out),
                    APPDATA=str(root), LOCALAPPDATA=str(root), TEMP=str(root), TMP=str(root),
@@ -146,17 +208,25 @@ class App:
         self.log = open(out / "runtime" / "app.log", "ab")
         self.t0 = time.time()
         self.p = subprocess.Popen([str(exe)], env=env, startupinfo=si, stdout=self.log, stderr=self.log)
+        tie_to_job(self.p)
         self.stop = False
         threading.Thread(target=self._watch, daemon=True).start()
         self.sock = None
-        for _ in range(100):
-            try:
-                self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+        # connect only once our child is the one listening: never drive (or quit) another app
+        for _ in range(150):
+            if self.p.poll() is not None:
                 break
-            except OSError:
-                if self.p.poll() is not None:
+            owner = listener_pid(port)
+            if owner is not None and owner != self.p.pid:
+                self.close()
+                raise SystemExit(f"mockshot: port {port} is held by pid {owner}, not our app (pid {self.p.pid})")
+            if owner == self.p.pid:
+                try:
+                    self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
                     break
-                time.sleep(0.2)
+                except OSError:
+                    pass
+            time.sleep(0.2)
         if self.sock is None:
             self.close()
             raise SystemExit(f"mockshot: the app did not open port {port} (see {out / 'runtime' / 'app.log'})")
@@ -178,11 +248,15 @@ class App:
         self.cmd = line
         self.f.write(line + "\n")
         self.f.flush()
-        return self.f.readline().rstrip("\n")
+        try:
+            r = self.f.readline()
+        except (OSError, socket.timeout):
+            return "timeout (no answer)"
+        return r.rstrip("\n") if r else "timeout (connection closed)"
 
     def close(self):
         try:
-            if self.sock:
+            if self.sock and self.p.poll() is None and listener_pid(self.port) == self.p.pid:
                 self.f.write("tray quit\n")
                 self.f.flush()
             self.p.wait(timeout=8)
@@ -193,29 +267,41 @@ class App:
 
 
 def capture_app(screen, cfg, exe, out, port, verbose):
+    """Returns (notes, came to the front, failed): any failed note fails the screen."""
+    shot = out / f"{screen}-app.png"
+    shot.unlink(missing_ok=True)  # never check a stale capture
     app = App(exe, out, port, "mockshot")
-    notes = []
+    notes, failed = [], False
     try:
         app.send("sleep 1.5")
         for line in ["resize 1280 800", f"theme {cfg.get('theme', 'light')}"] + list(cfg.get("steps", [])) + ["sleep 0.8"]:
             r = app.send(line)
-            if verbose or r.startswith(("error", "usage", "unknown", "no ")):
+            bad = r.startswith(("error", "usage", "unknown", "no ", "timeout", "refused"))
+            if verbose or bad:
                 print(f"    > {line} | {r[:160]}")
-            if r.startswith(("error", "usage", "unknown")):
-                notes.append(f"step `{line}`: {r[:120]}")
-        shell = json.loads(app.send("shell"))
+            if bad:
+                notes.append(f"FAIL step `{line}`: {r[:120]}")
+                failed = True
+        try:
+            shell = json.loads(app.send("shell"))
+        except ValueError:
+            shell = {}
         if shell.get("size") != [W, H] or shell.get("scale") != 1.0:
-            notes.append(f"window {shell.get('size')} at scale {shell.get('scale')}, not {W}x{H} at 1")
+            notes.append(f"FAIL window {shell.get('size')} at scale {shell.get('scale')}, not {W}x{H} at 1")
+            failed = True
         if not shell.get("background") or shell.get("focused"):
-            notes.append(f"background {shell.get('background')}, focused {shell.get('focused')}")
-        r = app.send("screenshot " + str(out / f"{screen}-app.png"))
-        if not r.startswith("ok"):
-            notes.append(f"screenshot: {r}")
+            notes.append(f"FAIL background {shell.get('background')}, focused {shell.get('focused')}")
+            failed = True
+        r = app.send("screenshot " + str(shot))
+        if not r.startswith("ok") or not shot.exists():
+            notes.append(f"FAIL screenshot: {r}")
+            failed = True
     finally:
         app.close()
     if app.foreground:
-        notes.append("BARBICAN CAME TO THE FRONT during: " + "; ".join(f"{t}s `{c}`" for t, c in app.foreground))
-    return notes, bool(app.foreground)
+        notes.append("FAIL BARBICAN CAME TO THE FRONT during: " + "; ".join(f"{t}s `{c}`" for t, c in app.foreground))
+        failed = True
+    return notes, bool(app.foreground), failed
 
 
 # ---------------------------------------------------------------- probes
@@ -293,7 +379,17 @@ def measure(im, p, tokens):
         got = statistics.median(gaps) if gaps else None
         return got, got is not None and abs(got - p["expect"]) <= p.get("tol", 1), f"{p['expect']}±{p.get('tol', 1)}"
     if k == "span":
-        # the length of the run of the colour at `at` (within `ctol`) through `at` along the axis
+        # the length of the run of the colour at `at` (within `ctol`) through `at` along the axis;
+        # with `scan = [a, b]`, the longest such run with `at` moved across a..b (the other axis)
+        if "scan" in p:
+            best = None
+            for c in range(p["scan"][0], p["scan"][1] + 1):
+                q = dict(p, at=[c, p["at"][1]] if p["axis"] == "y" else [p["at"][0], c])
+                del q["scan"]
+                r = measure(im, q, tokens)
+                if best is None or r[0] > best[0]:
+                    best = r
+            return best
         x, y = p["at"]
         ref = px[x, y][:3]
         if "token" in p or "hex" in p:
@@ -324,6 +420,23 @@ def measure(im, p, tokens):
             lim = sum(hexrgb(p["darker_than"]))
             n = sum(1 for y in range(y0, y1 + 1, 2) for x in range(x0, x1 + 1, 2) if sum(px[x, y][:3]) < lim)
             return f"{n} px", n <= p.get("max", 0), f"none darker than {p['darker_than']}"
+        if "saturated" in p:
+            # coloured pixels (max - min channel above the value): avatar tiles, tag dots
+            s = p["saturated"]
+            if "min_run" in p:
+                # rows holding a run of at least `min_run` coloured pixels: a tile, not the
+                # coloured fringes of subpixel text
+                n = 0
+                for y in range(y0, y1 + 1):
+                    run = 0
+                    for x in range(x0, x1 + 1):
+                        run = run + 1 if max(px[x, y][:3]) - min(px[x, y][:3]) > s else 0
+                        if run >= p["min_run"]:
+                            n += 1
+                            break
+                return f"{n} rows", n <= p.get("max", 0), f"no colour run >= {p['min_run']} px"
+            n = sum(1 for y in range(y0, y1 + 1) for x in range(x0, x1 + 1) if max(px[x, y][:3]) - min(px[x, y][:3]) > s)
+            return f"{n} px", n <= p.get("max", 0), f"no colour (chroma > {s})"
         want = colour_of(p, tokens)
         n = sum(1 for y in range(y0, y1 + 1) for x in range(x0, x1 + 1) if close(px[x, y][:3], want, p.get("ctol", 3)))
         return f"{n} px", n <= p.get("max", 0), "none of " + p.get("token", p.get("hex", ""))
@@ -340,14 +453,17 @@ def check(screen, cfg, tokens, out):
     mock = Image.open(out / f"{screen}-mock.png").convert("RGB")
     app = Image.open(out / f"{screen}-app.png").convert("RGB")
     if app.size != mock.size:
-        app = app.resize(mock.size)
+        # never scaled to fit: the probes' pixels would not be the app's
+        raise ValueError(f"app picture is {app.size[0]}x{app.size[1]}, mock {mock.size[0]}x{mock.size[1]}")
     diff = ImageChops.difference(mock, app).convert("L").point(lambda v: min(255, v * 3))
     diff_rgb = Image.merge("RGB", (diff, diff.point(lambda v: v // 3), diff.point(lambda v: v // 3)))
     rows = []
-    marks = ImageDraw.Draw(app)
+    marked = app.copy()  # marks go on a copy, never on the picture later probes measure
+    marks = ImageDraw.Draw(marked)
     for p in cfg.get("probe", []):
         try:
-            mv, mok, want = measure(mock, p, tokens)
+            # `on_mock`: keys that differ on the mock (a mock that lays out several states side by side)
+            mv, mok, want = measure(mock, dict(p, **p.get("on_mock", {})), tokens)
             av, aok, _ = measure(app, p, tokens)
         except (KeyError, IndexError, ValueError) as e:
             rows.append((p.get("id", "?"), p.get("pkg", ""), p["kind"], "probe error", "", str(e), False, False))
@@ -361,7 +477,7 @@ def check(screen, cfg, tokens, out):
             marks.rectangle([x - 4, y - 4, x + 4, y + 4], outline=colour, width=2)
     diff_rgb.save(out / f"{screen}-diff.png")
     comp = Image.new("RGB", (mock.width * 3 + 16, mock.height), (128, 128, 128))
-    for i, im in enumerate((mock, app, diff_rgb)):
+    for i, im in enumerate((mock, marked, diff_rgb)):
         comp.paste(im, (i * (mock.width + 8), 0))
     comp.save(out / f"{screen}-composite.png")
     return rows
@@ -395,6 +511,7 @@ def main():
     a = ap.parse_args()
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    (out / "report.md").unlink(missing_ok=True)  # a crashed run leaves no old verdict behind
     names = sorted(p.stem for p in PROBES.glob("*.toml")) if a.all else a.screens
     if not names:
         ap.error("name a screen or use --all")
@@ -410,30 +527,52 @@ def main():
         tokens = old
         tok_file.write_text(json.dumps(tokens, indent=1))
     exe = Path(a.exe)
+    port = None
     report, summary, front = [], [], False
     for n, c in cfgs.items():
-        notes = []
+        notes, failed = [], False
         if not (a.check_only or a.no_app):
             if not exe.exists():
                 raise SystemExit(f"mockshot: no app at {exe} (build it, or --exe)")
+            # the asked port when free, else the next free one: never someone else's app
+            port = free_port(a.port)
+            if port != a.port:
+                print(f"  port {a.port} is taken; using {port}")
             print(f"capturing {n} ...")
-            notes, fg = capture_app(n, c, exe, out, a.port, a.verbose)
+            try:
+                notes, fg, failed = capture_app(n, c, exe, out, port, a.verbose)
+            except SystemExit as e:
+                notes, fg, failed = [f"FAIL capture: {e}"], False, True
             front |= fg
         if a.no_app:
             (out / f"{n}-app.png").write_bytes((out / f"{n}-mock.png").read_bytes())
-        rows = check(n, c, tokens.get(c.get("theme", "light"), {}), out)
+        rows = []
+        if not c.get("probe"):
+            notes.append("FAIL no probes in this file")
+            failed = True
+        if (out / f"{n}-app.png").exists():
+            try:
+                rows = check(n, c, tokens.get(c.get("theme", "light"), {}), out)
+            except ValueError as e:
+                notes.append(f"FAIL {e}")
+                failed = True
+        else:
+            notes.append("FAIL no app picture")
+            failed = True
         report.append(table(n, rows, notes))
-        summary.append((n, sum(r[7] for r in rows), len(rows), sum(not r[6] for r in rows)))
+        ok, bad = sum(r[7] for r in rows), sum(not r[6] for r in rows)
+        failed |= bad > 0 or ok < len(rows)
+        summary.append((n, ok, len(rows), bad, failed))
     head = ["# mockshot", "", f"app: {exe}" + ("" if not (a.check_only or a.no_app) else " (not run)"),
             f"Barbican came to the front: {'YES' if front else 'no'}", "",
-            "| screen | app pass | probes | bad probes (fail on mock) |", "|---|---|---|---|"]
-    head += [f"| {n} | {ok} | {t} | {b} |" for n, ok, t, b in summary]
+            "| screen | app pass | probes | bad probes (fail on mock) | screen |", "|---|---|---|---|---|"]
+    head += [f"| {n} | {ok} | {t} | {b} | {'FAIL' if f else 'pass'} |" for n, ok, t, b, f in summary]
     text = "\n".join(head) + "\n\n" + "\n".join(report)
     (out / "report.md").write_text(text, encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     print(text)
     print(f"written to {out}")
-    return 1 if any(ok < t for _, ok, t, _ in summary) else 0
+    return 1 if front or any(f for *_, f in summary) else 0
 
 
 if __name__ == "__main__":

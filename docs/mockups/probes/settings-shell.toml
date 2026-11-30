@@ -41,10 +41,11 @@ to = 325
 expect = 34
 tol = 1
 
+# h1 28 px: cap height of the first glyph (26 px gives 18-19, 28 px gives 20)
 [[probe]]
 id = "C1.h1-28px"
 pkg = "C1"
 kind = "ink-height"
 rect = [313, 58, 335, 96]
 expect = 20
-tol = 1
+tol = 0

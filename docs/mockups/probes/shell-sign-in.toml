@@ -1,4 +1,16 @@
-# B6 sign-in (F/shell-sign-in). Probes to add: card 400x530 ±6, no ring on Sign in at rest.
+# B6 sign-in (F/shell-sign-in): card 400 x 530.
 mock = "shell-sign-in"
 theme = "dark"
 steps = ["signin", "sleep 0.8"]
+
+[[probe]]
+id = "B6.card-w"
+pkg = "B6"
+kind = "span"
+axis = "x"
+at = [640, 160]
+scan = [158, 162]
+token = "--popup"
+ctol = 2
+expect = 400
+tol = 6

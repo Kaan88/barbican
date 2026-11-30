@@ -1,4 +1,5 @@
-# B3 dialog (F/shell-dialog-confirm). Steps unverified.
+# B3 dialog (F/shell-dialog-confirm): footer band, red button.
+# steps unverified: no automation command opens the permanent-delete dialog yet (it is a B3 change).
 mock = "shell-dialog-confirm"
 theme = "dark"
 steps = []

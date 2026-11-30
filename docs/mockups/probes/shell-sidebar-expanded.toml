@@ -1,4 +1,4 @@
-# B1 sidebar, header on (A/shell-sidebar-expanded). Steps unverified.
+# B1 sidebar, header on (A/shell-sidebar-expanded): head 48, rounded-square avatar, Compose at 94.
 mock = "shell-sidebar-expanded"
 theme = "light"
 steps = ["fold off"]
@@ -25,4 +25,29 @@ from = 700
 to = 799
 token = "--accent"
 expect = 786
+tol = 3
+
+# head 48: the avatar tile (32) top at 50; ~20 of its top row within the tile colour with 23% corners (a circle has far fewer) and the Compose button at 94 bracket it; avatar top
+[[probe]]
+id = "B1.head-avatar-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 80
+from = 40
+to = 90
+delta = 60
+expect = 50
+tol = 1
+
+# rounded square, radius 23% of 32 (~7): the tile's top row is 32 - 2*7 = 18 wide (a circle's is far narrower)
+[[probe]]
+id = "B1.avatar-radius"
+pkg = "B1"
+kind = "span"
+axis = "x"
+at = [80, 50]
+scan = [50, 50]
+ctol = 40
+expect = 20
 tol = 3

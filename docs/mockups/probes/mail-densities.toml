@@ -1,13 +1,16 @@
-# A3 densities (F/mail-densities): the mock shows the columns; app steps pick compact. Unverified.
+# A3 densities: the compact column of F/mail-densities against the app at Compact.
+# steps unverified: the density choice index (settings row 5 on Appearance).
 mock = "mail-densities"
 theme = "light"
-steps = []
+steps = ["settings open", "settings tab appearance", "settings set 5 2", "settings close", "sleep 0.5"]
 
+# no avatar tile at compact: no coloured pixels where the regular avatar column is (column x + 20..52)
 [[probe]]
 id = "A3.compact-no-avatar"
 pkg = "A3"
 kind = "absent"
-rect = [300, 120, 340, 780]
-token = "--accent"
-ctol = 10
+rect = [310, 90, 332, 780]
+on_mock = { rect = [385, 90, 407, 780] }
+saturated = 60
+min_run = 12
 max = 0

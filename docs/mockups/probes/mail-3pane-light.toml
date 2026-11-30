@@ -1,8 +1,8 @@
-# Mail, three panes, light: the A1 accept lines for the light theme (F/mail-3pane-light).
+# Mail, three panes, light: the A1 accept lines for the light theme (F/mail-3pane-light),
+# after a runtime switch from dark (A1: re-render on theme switch).
 mock = "mail-3pane"
 theme = "light"
-# after a runtime switch from dark (A1: re-render on theme switch)
-steps = ["theme dark", "open 0", "sleep 1.5", "theme light", "sleep 1.5"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "theme dark", "open 0", "sleep 1.5", "theme light", "sleep 1.5"]
 
 [[probe]]
 id = "A1.page-left"
@@ -45,13 +45,19 @@ delta = 6
 expect = 742
 tol = 2
 
+# plan: no pixel darker than #e0e0e0 below the header; on the page margins left and right of the text column
 [[probe]]
-id = "A1.no-dark-in-reader-light"
+id = "A1.no-dark-left"
 pkg = "A1"
 kind = "absent"
-rect = [700, 210, 1250, 590]
-# no dark-page (#202020) background left in the reader: text may be dark, the page may not
-hex = "#202020"
-ctol = 6
-# text antialiasing near #1b1b1b lands here too (the mock has ~1000 px); a dark page is ~200k
-max = 5000
+rect = [668, 200, 738, 590]
+darker_than = "#e0e0e0"
+max = 0
+
+[[probe]]
+id = "A1.no-dark-right"
+pkg = "A1"
+kind = "absent"
+rect = [1230, 260, 1268, 590]
+darker_than = "#e0e0e0"
+max = 0

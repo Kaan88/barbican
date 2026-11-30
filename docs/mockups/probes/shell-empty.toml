@@ -1,0 +1,14 @@
+# A5 empty state (A/shell-empty): 64 px icon tile, 18 px heading.
+# steps unverified: an empty folder of the demo (search for nothing).
+mock = "shell-empty"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "search zzzzzz-nothing", "sleep 0.8"]
+
+[[probe]]
+id = "A5.empty-tile"
+pkg = "A5"
+kind = "present"
+rect = [400, 300, 560, 460]
+token = "--line"
+ctol = 3
+min = 20

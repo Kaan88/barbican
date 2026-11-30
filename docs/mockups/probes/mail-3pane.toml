@@ -1,10 +1,12 @@
 # Mail, three panes, reading pane right (dark), as the audit's F/mail-3pane pair.
 # Numbers from mockup-audit/fix-plan.md: A1, B1, B2, A3, A2 accept lines.
+# The mock has no account header: steps turn it off (Appearance row 13, sidebarAccountSwitcher).
+# On 619dd96 the setting is stored but the shell still draws the header, so B1.compose-top and
+# B1.inbox-row-top depend on B1 wiring that setting (they measure the header-off layout).
 mock = "mail-3pane"
 theme = "dark"
-steps = ["open 0", "sleep 1.5"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "open 0", "sleep 1.5"]
 
-# --- A1: reader body on the page
 [[probe]]
 id = "A1.page-left"
 pkg = "A1"
@@ -33,7 +35,29 @@ bg = "--page"
 expect = 742
 tol = 4
 
-# --- B1: sidebar (the mock has no account header: Compose at 46, Inbox at 90)
+# no 1px frame round the body: no --line pixels in a column left of the body
+[[probe]]
+id = "A1.no-body-frame"
+pkg = "A1"
+kind = "absent"
+rect = [684, 220, 700, 560]
+token = "--line"
+ctol = 3
+max = 0
+
+[[probe]]
+id = "A1.attachment-x"
+pkg = "A1"
+kind = "edge"
+axis = "x"
+line = 646
+from = 680
+to = 900
+bg = "--page"
+delta = 6
+expect = 742
+tol = 2
+
 [[probe]]
 id = "B1.compose-top"
 pkg = "B1"
@@ -70,16 +94,25 @@ token = "--accent"
 expect = 786
 tol = 3
 
+# counts are muted (the column right of the folder names, below Inbox): glyph cores at --muted ±3, none at --text
 [[probe]]
 id = "B1.count-muted"
 pkg = "B1"
 kind = "present"
-rect = [250, 272, 272, 296]
+rect = [236, 140, 272, 330]
 token = "--muted"
-ctol = 14
+ctol = 3
 min = 3
 
-# --- B2: list head tabs All / Unread / Starred, underline under the selected tab
+[[probe]]
+id = "B1.count-not-text"
+pkg = "B1"
+kind = "absent"
+rect = [236, 140, 272, 330]
+token = "--text"
+ctol = 3
+max = 0
+
 [[probe]]
 id = "B2.tab-all-x"
 pkg = "B2"
@@ -119,26 +152,27 @@ pkg = "B2"
 kind = "present"
 rect = [345, 70, 380, 81]
 token = "--accent"
-ctol = 12
+ctol = 3
 min = 16
 
-# --- A3: the selected regular row is 76 tall (111-187)
+# the selected regular row: the longest --on run over x 600-655
 [[probe]]
 id = "A3.selected-row-h"
 pkg = "A3"
 kind = "span"
 axis = "y"
 at = [650, 120]
+scan = [600, 655]
 token = "--on"
 ctol = 4
 expect = 76
 tol = 1
 
-# --- A2: subject at 22 px (cap height of the first glyph)
+# subject 22 px: cap height of the first glyph (20 px gives 14, 22 px gives 15-16); the rect stops above the sender row and avatar (y 144)
 [[probe]]
 id = "A2.subject-cap"
 pkg = "A2"
 kind = "ink-height"
-rect = [690, 100, 700, 136]
-expect = 16
-tol = 2
+rect = [690, 104, 702, 126]
+expect = 15.5
+tol = 0.5

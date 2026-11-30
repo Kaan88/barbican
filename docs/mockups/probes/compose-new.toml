@@ -1,7 +1,7 @@
-# C2 composer chrome (F/compose-new).
+# C2 composer chrome (F/compose-new): hairlines 124/164, body --page, footer 744, Send x 297.
 mock = "compose-new"
 theme = "dark"
-steps = ["composer new", "sleep 0.8"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new", "sleep 0.8"]
 
 [[probe]]
 id = "C2.body-page"
@@ -15,7 +15,59 @@ tol = 3
 id = "C2.no-accent-round-body"
 pkg = "C2"
 kind = "absent"
-rect = [300, 190, 1260, 600]
+rect = [300, 210, 1260, 600]
 token = "--accent"
 ctol = 6
 max = 0
+
+[[probe]]
+id = "C2.hairline-124"
+pkg = "C2"
+kind = "edge"
+axis = "y"
+line = 1200
+from = 110
+to = 135
+token = "--line"
+ctol = 3
+expect = 124
+tol = 2
+
+[[probe]]
+id = "C2.hairline-164"
+pkg = "C2"
+kind = "edge"
+axis = "y"
+line = 1200
+from = 150
+to = 175
+token = "--line"
+ctol = 3
+expect = 164
+tol = 2
+
+[[probe]]
+id = "C2.send-x"
+pkg = "C2"
+kind = "edge"
+axis = "x"
+line = 772
+from = 285
+to = 420
+token = "--accent"
+ctol = 3
+expect = 297
+tol = 4
+
+[[probe]]
+id = "C2.footer-top"
+pkg = "C2"
+kind = "edge"
+axis = "y"
+line = 1200
+from = 720
+to = 760
+token = "--line"
+ctol = 3
+expect = 744
+tol = 3
