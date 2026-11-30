@@ -140,10 +140,9 @@ impl Shell {
         match &self.session {
             Session::Live { client, .. } if !virtual_list => {
                 let c = client.clone();
-                let q = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
                 self.status = "Marking as read\u{2026}".into();
                 std::thread::spawn(move || {
-                    let res = crate::ctxmenu::mark_read_by_query(&c, q);
+                    let res = crate::ctxmenu::mark_read_by_query(&c, filter);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         sh.status = match res {

@@ -346,13 +346,23 @@ pub fn hex_color(h: &str) -> crate::ui_types::Color {
     crate::ui_types::Color::from_rgb_u8((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }
 
-/// Mark everything `filter` finds as read, in batches of maxObjectsInSet: how many were marked.
+/// Mark the unread messages `filter` finds as read, in batches of maxObjectsInSet: how many
+/// were marked. Each round asks for the unread ones only, and the rounds stop after as many as
+/// the first round's total needs (plus one), so a server that keeps answering cannot loop it.
 pub fn mark_read_by_query(c: &jmap::Client, filter: Value) -> Result<usize, String> {
+    let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
     let mut n = 0;
+    let mut rounds: Option<usize> = None;
     loop {
-        let q = c.call(json!([["Email/query", {"accountId": c.account, "filter": filter.clone(), "limit": c.max_set()}, "q"]]))?;
+        let q = c.call(json!([["Email/query", {"accountId": c.account, "filter": filter.clone(), "limit": c.max_set(), "calculateTotal": true}, "q"]]))?;
         let ids: Vec<String> = q[0][1]["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         if ids.is_empty() { return Ok(n); }
+        let left = rounds.get_or_insert_with(|| {
+            let total = q[0][1]["total"].as_u64().map(|t| t as usize).unwrap_or(ids.len());
+            total.div_ceil(c.max_set()) + 1
+        });
+        if *left == 0 { return Ok(n); }
+        *left -= 1;
         let (ok, bad) = c.set_keyword(&ids, "$seen", true)?;
         if !bad.is_empty() { return Err(bad.join("; ")); }
         if ok == 0 { return Ok(n); }
