@@ -227,9 +227,6 @@ pub struct Page {
     nav_scroll: f32,
     nav_area: Rect,
     nav_content: f32,
-    /// A dropdown's menu is open (as far as the presses and keys tell): drawn on the popup
-    /// colour, not the card fill.
-    menu_open: bool,
     /// The chosen page's row is scrolled into view at the next draw.
     nav_reveal: bool,
     /// The page's title, drawn at the top left.
@@ -259,7 +256,7 @@ impl Page {
     pub fn new(store: bool, account: settings::Account) -> Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, menu_open: false, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
             find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
@@ -342,7 +339,6 @@ impl Page {
         if i != self.tab { self.server_ready = false; }
         self.tab = i;
         self.form = Form::new("", vec![]);
-        self.menu_open = false;
         self.load();
         // the list scrolls to it at the next draw, when its height is known
         self.nav_reveal = true;
@@ -539,9 +535,6 @@ impl Page {
             return Act::Redraw;
         }
         let enter = *key == KeyName::Enter && self.pending.is_some();
-        let opens = matches!(key, KeyName::Enter | KeyName::F(4)) || (*key == KeyName::Char(' ') && typed.is_none()) || (*key == KeyName::Down && mods.alt);
-        let focused = self.form.focus_id().and_then(|id| self.form.rows().iter().position(|r| r.id() == Some(id)));
-        self.menu_open = if self.menu_open { !matches!(key, KeyName::Enter | KeyName::Escape | KeyName::Tab) } else { opens && focused.is_some_and(|i| self.is_dropdown(i)) };
         let mut o = self.form.key(key, mods, typed);
         // the form's Close button is not shown: Tab goes past it
         if *key == KeyName::Tab && self.form.focus_on_close() { o = self.form.key(key, mods, typed); }
@@ -559,9 +552,7 @@ impl Page {
             return Act::Redraw;
         }
         // a press beside the card closes an open dropdown, never the view: the card is the page
-        let dropdown = !self.menu_open && (0..self.form.rows().len()).any(|i| self.is_dropdown(i) && self.form.control_rect(i).contains(x, y));
         let o = self.form.press(x, y, mods, clicks);
-        self.menu_open = dropdown;
         let a = if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) };
         match self.after_focus() { Act::None => a, b => b }
     }
@@ -601,11 +592,6 @@ impl Page {
         self.nav.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i)
     }
 
-    /// Form row `i` is a choice drawn as a dropdown (not segments).
-    fn is_dropdown(&self, i: usize) -> bool {
-        matches!(self.form.rows().get(i), Some(Row::Choice { .. })) && !self.form.is_segmented(i)
-    }
-
     /// The space above page `i`'s row in the list: a group label or a separator.
     fn nav_gap(&self, i: usize, filtered: bool) -> f32 {
         let h = &self.tabs[i].header;
@@ -613,8 +599,10 @@ impl Page {
     }
 
     /// Scrolls the list so page `i`'s row is whole in view (after a draw has sized the list).
+    /// The request stays until it can be applied (a drawn list, no search).
     pub fn reveal_nav(&mut self, i: usize) {
-        if self.nav_area.h <= 0.0 || !self.query.is_empty() { return; }
+        if self.nav_area.h <= 0.0 || !self.query.is_empty() { self.nav_reveal = true; return; }
+        self.nav_reveal = false;
         if self.tabs.get(i).is_some_and(|t| t.id == "backup") { return; }
         let mut y = 10.0;
         for &j in &self.shown {
@@ -721,7 +709,7 @@ impl Page {
             None => nav,
         };
         self.nav_area = nav;
-        if std::mem::take(&mut self.nav_reveal) { self.reveal_nav(self.tab); }
+        if self.nav_reveal { self.reveal_nav(self.tab); }
         if let Some(i) = pinned {
             let line = nav.bottom() + 6.0;
             p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
@@ -755,7 +743,7 @@ impl Page {
             let h = (nav.h * nav.h / self.nav_content).max(24.0);
             let max = self.nav_content - nav.h;
             let y = nav.y + (nav.h - h) * (self.nav_scroll / max).clamp(0.0, 1.0);
-            p.rbox(Rect::new(nav.right() - 6.0, y, 3.0, h), 1.5, pal.line);
+            p.rbox(Rect::new(nav.right() - 6.0, y, 3.0, h), 1.5, pal.muted);
         }
     }
 
@@ -781,8 +769,9 @@ impl Page {
         // card fill, so its body reads as the mockups' cards (tokens.css --card-fill)
         p.fill(page, pal.page);
         let mut card = *pal;
-        // an open menu keeps the popup colour (the form draws it with the rows' palette)
-        if !self.menu_open { card.popup = crate::ui::metrics::Colours::new(pal.dark).card_fill(); }
+        // (an open dropdown's menu draws in the card fill too, until the toolkit's card-fill
+        // style field, asked with K-a)
+        card.popup = crate::ui::metrics::Colours::new(pal.dark).card_fill();
         let pal = &card;
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
