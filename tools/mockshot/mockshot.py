@@ -392,16 +392,28 @@ def measure(im, p, tokens):
     if k == "span":
         # the length of the run of the colour at `at` (within `ctol`) through `at` along the axis;
         # with `scan = [a, b]`, the longest such run with `at` moved across a..b (the other axis)
-        if "scan" in p:
+        # (`along = [a, b, step]` also moves `at` along the axis); `chroma = N`: a start pixel
+        # that is not coloured counts 0 (a tile's rows, not the background)
+        if "scan" in p or "along" in p:
             best = None
-            for c in range(p["scan"][0], p["scan"][1] + 1):
-                q = dict(p, at=[c, p["at"][1]] if p["axis"] == "y" else [p["at"][0], c])
-                del q["scan"]
-                r = measure(im, q, tokens)
-                if best is None or r[0] > best[0]:
-                    best = r
+            sa, sb = p.get("scan", [None, None])
+            al = p.get("along", [None, None, 1])
+            for c in (range(sa, sb + 1) if sa is not None else [None]):
+                for g in (range(al[0], al[1] + 1, al[2]) if al[0] is not None else [None]):
+                    x, y = p["at"]
+                    if p["axis"] == "y":
+                        x, y = (c if c is not None else x), (g if g is not None else y)
+                    else:
+                        x, y = (g if g is not None else x), (c if c is not None else y)
+                    q = {k2: v for k2, v in p.items() if k2 not in ("scan", "along")}
+                    q["at"] = [x, y]
+                    r = measure(im, q, tokens)
+                    if best is None or r[0] > best[0]:
+                        best = r
             return best
         x, y = p["at"]
+        if "chroma" in p and max(px[x, y][:3]) - min(px[x, y][:3]) <= p["chroma"]:
+            return 0, abs(p["expect"]) <= p.get("tol", 2), f"{p['expect']}±{p.get('tol', 2)}"
         ref = px[x, y][:3]
         if "token" in p or "hex" in p:
             ref = colour_of(p, tokens)

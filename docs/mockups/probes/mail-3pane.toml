@@ -35,18 +35,19 @@ bg = "--page"
 expect = 742
 tol = 4
 
-# no 1px frame round the body: no long vertical --line run in x 738-746 (glyph strokes are short)
+# no 1px frame round the body: no long vertical --line run in x 738-746, started anywhere in y 520-600 (below the banners, above the attachments); the mock's quote rail (kit .quoted, 3 px --line, x 742-744) is 38 long, a frame runs the body's height
 [[probe]]
 id = "A1.no-body-frame"
 pkg = "A1"
 kind = "span"
 axis = "y"
-at = [742, 500]
+at = [742, 520]
 scan = [738, 746]
+along = [520, 600, 10]
 token = "--line"
 ctol = 3
 expect = 0
-tol = 20
+tol = 60
 
 [[probe]]
 id = "A1.attachment-x"
@@ -176,7 +177,7 @@ tol = 1
 id = "A2.subject-size"
 pkg = "A2"
 kind = "ink-width"
-rect = [680, 100, 1090, 128]
+rect = [680, 100, 1180, 128]
 on_mock = { rect = [680, 100, 1090, 134], expect = 393 }
 expect = 420
 tol = 8

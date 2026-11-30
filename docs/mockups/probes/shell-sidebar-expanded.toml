@@ -27,7 +27,7 @@ token = "--accent"
 expect = 786
 tol = 3
 
-# head 48: the avatar tile (32) top at 50; the widest of its top three rows ~28 with 23% corners with 23% corners (a circle has far fewer) and the Compose button at 94 bracket it; avatar top
+# head 48: the avatar tile (32) top at 50; the widest of its first rows (top found within 49-53, uncoloured rows count 0) ~29 with 23% corners with 23% corners (a circle has far fewer) and the Compose button at 94 bracket it; avatar top
 [[probe]]
 id = "B1.head-avatar-top"
 pkg = "B1"
@@ -47,7 +47,8 @@ pkg = "B1"
 kind = "span"
 axis = "x"
 at = [80, 50]
-scan = [50, 52]
+scan = [49, 53]
+chroma = 40
 ctol = 40
-expect = 28
+expect = 29
 tol = 3

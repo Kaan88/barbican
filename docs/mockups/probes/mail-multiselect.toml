@@ -2,7 +2,7 @@
 # steps unverified: the selection keys.
 mock = "mail-multiselect"
 theme = "light"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "select 0", "key shift+down", "key shift+down", "sleep 0.5"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "sleep 2", "select 0", "key shift+down", "key shift+down", "sleep 0.5"]
 
 [[probe]]
 id = "B2.selbar-on"
