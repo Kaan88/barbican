@@ -62,6 +62,8 @@ pub struct CompState {
     /// The account's masked addresses (description, address) for the From menu, read when a
     /// composer opens.
     pub masked: Vec<(String, String)>,
+    /// A masked address is being made (New masked address waits for it).
+    pub masked_making: bool,
 }
 
 impl Shell {
@@ -165,13 +167,14 @@ impl Shell {
         crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), false);
     }
 
-    /// The suggestions' sources: the address book and the people written to (Bulwark reads them
-    /// again for each composer); the demo has its own people.
     /// Reads the masked addresses for the From menu (live sessions only; a server without them
     /// leaves the list empty). `use_id`: a masked address just made, to send from once read.
     fn load_masked(&mut self, use_id: Option<String>) {
         let Session::Live { client, .. } = &self.session else { self.comp.masked.clear(); return };
         let c = client.clone();
+        // the composer it is for, and its From now: a new one goes in only if neither changed
+        let gen = crate::autosave::gen();
+        let from_then = self.composer.as_ref().map(|k| (k.gen, k.from_index, k.from_override.clone()));
         std::thread::spawn(move || {
             let r = crate::masked::list(&c);
             post::hop(move |sh, cx| {
@@ -182,13 +185,15 @@ impl Shell {
                         sh.comp.masked = list.into_iter().filter(|m| m.enabled)
                             .map(|m| (m.description.clone().filter(|d| !d.trim().is_empty()).or(m.for_domain.clone()).unwrap_or_else(|| "Masked address".into()), m.email))
                             .collect();
-                        if let (Some(e), Some(k)) = (found, sh.composer.as_mut()) {
+                        let same = crate::autosave::gen() == gen
+                            && sh.composer.as_ref().map(|k| (k.gen, k.from_index, k.from_override.clone())) == from_then;
+                        if let (Some(e), Some(k), true) = (found, sh.composer.as_mut(), same) {
                             k.from_override = Some((String::new(), e));
                             k.from_chosen = true;
                             k.note.clear();
                         }
                     }
-                    Err(e) => if use_id.is_some() {
+                    Err(e) => if use_id.is_some() && crate::autosave::gen() == gen {
                         if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read the masked addresses: {}", e.desc); k.note_error = true; }
                     },
                 }
@@ -203,14 +208,22 @@ impl Shell {
             if let Some(k) = self.composer.as_mut() { k.note = "Masked addresses need a server that offers them.".into(); k.note_error = true; }
             return cx.request_redraw_all();
         };
+        // one at a time: a second press while one is being made does nothing
+        if self.comp.masked_making { return; }
+        self.comp.masked_making = true;
         let c = client.clone();
+        let gen = crate::autosave::gen();
         if let Some(k) = self.composer.as_mut() { k.note = "Making a masked address\u{2026}".into(); k.note_error = false; }
         std::thread::spawn(move || {
             let r = crate::masked::create(&c, "", "");
             post::hop(move |sh, cx| {
+                sh.comp.masked_making = false;
                 if !sh.is_live(&c) { return; }
+                // made for a composer that is gone: the list is read again, nothing is chosen
+                let ours = crate::autosave::gen() == gen && sh.composer.is_some();
                 match r {
-                    Ok(id) => sh.load_masked(Some(id)),
+                    Ok(id) => sh.load_masked(ours.then_some(id)),
+                    Err(_) if !ours => {}
                     Err(e) => if let Some(k) = sh.composer.as_mut() {
                         k.note = if e.unavailable() { "This server does not offer masked addresses.".into() } else { format!("Could not make a masked address: {}", e.desc) };
                         k.note_error = true;
@@ -222,6 +235,8 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// The suggestions' sources: the address book and the people written to (Bulwark reads them
+    /// again for each composer); the demo has its own people.
     fn load_recipients(&mut self) {
         match &self.session {
             Session::Live { client, .. } => {
@@ -475,6 +490,10 @@ impl Shell {
             }
             Event::Key(ref kp) => {
                 let Some(name) = kp.name.clone() else { return true };
+                // the dialog has the keyboard only while the composer does (a key typed in the
+                // titlebar search is the search's), and Ctrl+Enter is never "Send anyway"
+                if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { return false; }
+                if kp.mods.ctrl || kp.mods.alt { return true; }
                 let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) else { return true };
                 match name {
                     KeyName::Tab => { w.step(!kp.mods.shift); cx.request_redraw_all(); }
@@ -672,7 +691,7 @@ impl Shell {
                 let on = over.as_deref() == Some(email.to_lowercase().as_str());
                 items.push(Item::new(Pick::From(composer::from_masked(i)), menu::escape_access(desc)).hint(email.clone()).icon(icons::SHIELD).radio(on));
             }
-            items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).into());
+            items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
         items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit identities and signatures").icon(icons::GEAR).into());
@@ -733,7 +752,8 @@ impl Shell {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
             SendCheck::Stop(why) => {
                 k.busy = None;
-                k.warn = composer::SendWarn::classify(&why, at);
+                let ext: Vec<String> = crate::trust::external_recipients(&f.to, &f.cc, &f.bcc, &k.own_domains).into_iter().map(|r| r.address).collect();
+                k.warn = composer::SendWarn::classify(&why, at, &ext);
                 k.note = why; k.note_error = true;
                 // a quit waiting on this send (queued behind a save) is not going to happen
                 if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }

@@ -156,6 +156,10 @@ pub struct Composer {
     body_rect: Rect,
 }
 
+/// A modal of the composer is open (the send warnings dialog): the window keeps its other
+/// handlers (the titlebar search) out while it is (window.rs `composer_modal`).
+pub fn modal_open(c: &Composer) -> bool { c.warn.is_some() }
+
 /// The From menu's width (mockup compose-identities).
 pub const FROM_MENU_W: f32 = 440.0;
 /// The From menu's rows past the identities, as the index `Pick::From` carries (the identities
@@ -544,14 +548,19 @@ impl Composer {
     /// not one and the editor stays with the reason.
     pub fn commit_override(&mut self) -> bool {
         let Some(ov) = &self.over else { return false };
-        let name = ov[0].0.text().trim().to_string();
+        let typed_name = ov[0].0.text().trim().to_string();
         let addr = ov[1].0.text().trim().to_string();
         let list = crate::recipients::parse_list(&addr);
-        if addr.is_empty() || list.len() != 1 || !crate::recipients::invalid_addresses(&list).is_empty() || !addr.contains('@') {
+        let one = list.len() == 1 && list[0].group.is_none() && !addr.ends_with([',', ';']) && !addr.contains([',', ';'])
+            && crate::recipients::invalid_addresses(&list).is_empty() && list[0].email.contains('@');
+        if !one {
             self.over_error = Some("Enter one address, like name@example.com.".into());
             return false;
         }
-        self.from_override = Some((name, addr));
+        // the address as parsed ("Robin <r@x>" gives r@x); its name when Name is empty
+        let entry = &list[0];
+        let name = if typed_name.is_empty() { entry.name.trim().to_string() } else { typed_name };
+        self.from_override = Some((name, entry.email.trim().to_string()));
         self.from_chosen = true;
         self.over = None;
         self.over_error = None;
@@ -624,7 +633,8 @@ pub struct SendWarn {
 
 impl SendWarn {
     /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
-    pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
+    /// `ext`: the recipients outside the organisation, from the parsed recipient lists.
+    pub fn classify(text: &str, at: Option<i64>, ext: &[String]) -> Option<SendWarn> {
         const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
         let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
         let body = text[..text.len() - adv.len()].trim().to_string();
@@ -636,9 +646,9 @@ impl SendWarn {
             (WarnKind::Placeholder, body.clone(), String::new())
         } else if body.starts_with("You mention an attachment") {
             (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
-        } else if let Some(list) = body.strip_prefix("This message goes outside your organisation to ") {
-            let list = list.trim_end_matches('.').to_string();
-            let n = list.split(", ").count();
+        } else if body.starts_with("This message goes outside your organisation") {
+            let list = ext.join(", ");
+            let n = ext.len().max(1);
             let title = if n == 1 { "1 recipient is outside your organisation.".to_string() } else { format!("{n} recipients are outside your organisation.") };
             (WarnKind::External, title, list)
         } else {
@@ -716,7 +726,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     p.text(Face::Semibold, 13.0, gx + 22.0, sr.cy(), "Send anyway", pal.on_accent, tw + 1.0);
     c.parts.push((Part::WarnBack, br));
     c.parts.push((Part::WarnSend, sr));
-    if w.kbd || high_contrast {
+    {
         let r = match w.focus { Part::WarnDont => cr, Part::WarnBack => br, _ => sr };
         mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
     }
@@ -1359,14 +1369,16 @@ mod tests {
 
     #[test]
     fn send_warnings_are_told_from_errors() {
-        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None).unwrap();
+        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None, &[]).unwrap();
         assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
-        let w = SendWarn::classify("This message goes outside your organisation to ivo@example.com (To). Press Send again to send anyway.", Some(5)).unwrap();
-        assert_eq!((w.kind, w.title.as_str(), w.msg.as_str(), w.at), (WarnKind::External, "1 recipient is outside your organisation.", "ivo@example.com (To)", Some(5)));
-        let w = SendWarn::classify("Press Send again to send.", None).unwrap();
+        // a display name with a comma does not count twice: the parsed list decides
+        let ext = vec!["ivo@example.com".to_string()];
+        let w = SendWarn::classify("This message goes outside your organisation to Petrak, Ivo <ivo@example.com> (To). Press Send again to send anyway.", Some(5), &ext).unwrap();
+        assert_eq!((w.kind, w.title.as_str(), w.msg.as_str(), w.at), (WarnKind::External, "1 recipient is outside your organisation.", "ivo@example.com", Some(5)));
+        let w = SendWarn::classify("Press Send again to send.", None, &[]).unwrap();
         assert_eq!(w.kind, WarnKind::Confirm);
-        assert!(SendWarn::classify("Add at least one recipient.", None).is_none());
-        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None).unwrap();
+        assert!(SendWarn::classify("Add at least one recipient.", None, &[]).is_none());
+        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None, &[]).unwrap();
         assert_eq!(w.focus, Part::WarnSend);
         w.step(true);
         assert_eq!(w.focus, Part::WarnDont);
@@ -1384,9 +1396,19 @@ mod tests {
         ov[1].0.field_mut().set_text("not an address");
         assert!(!c.commit_override());
         assert!(c.over_error.is_some());
+        for bad in ["a@example.org, b@example.org", "a@example.org,", "a@example.org;"] {
+            c.over.as_mut().unwrap()[1].0.field_mut().set_text(bad);
+            assert!(!c.commit_override(), "{bad}");
+        }
         c.over.as_mut().unwrap()[1].0.field_mut().set_text("robin@example.org");
         assert!(c.commit_override());
         assert_eq!(c.from_override, Some(("Robin".into(), "robin@example.org".into())));
+        // the name from the address when Name is empty, and the address alone kept
+        c.open_override();
+        c.over.as_mut().unwrap()[0].0.field_mut().set_text("");
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("Robin Work <robin@work.example.org>");
+        assert!(c.commit_override());
+        assert_eq!(c.from_override, Some(("Robin Work".into(), "robin@work.example.org".into())));
         assert!(c.over.is_none() && c.from_chosen);
     }
 
