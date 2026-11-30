@@ -16,8 +16,11 @@ tol = 3
 [[probe]]
 id = "A5.icon-tile"
 pkg = "A5"
-kind = "present"
-rect = [930, 330, 1010, 420]
+kind = "span"
+axis = "x"
+at = [968, 277]
+scan = [269, 285]
 token = "--line"
 ctol = 3
-min = 20
+expect = 76
+tol = 3

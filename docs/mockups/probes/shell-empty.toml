@@ -4,11 +4,15 @@ mock = "shell-empty"
 theme = "light"
 steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "search zzzzzz-nothing", "sleep 0.8"]
 
+# the 64 px tile: the straight part of its top edge (64 - 2 x radius 16 ~ 34) in --line, within ±8 of the mock
 [[probe]]
 id = "A5.empty-tile"
 pkg = "A5"
-kind = "present"
-rect = [400, 300, 560, 460]
+kind = "span"
+axis = "x"
+at = [973, 339]
+scan = [331, 347]
 token = "--line"
 ctol = 3
-min = 20
+expect = 34
+tol = 3

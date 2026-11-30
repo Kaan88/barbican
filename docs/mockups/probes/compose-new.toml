@@ -21,6 +21,19 @@ ctol = 6
 max = 0
 
 [[probe]]
+id = "C2.hairline-84"
+pkg = "C2"
+kind = "edge"
+axis = "y"
+line = 1200
+from = 70
+to = 95
+token = "--line"
+ctol = 3
+expect = 84
+tol = 2
+
+[[probe]]
 id = "C2.hairline-124"
 pkg = "C2"
 kind = "edge"

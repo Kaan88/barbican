@@ -22,4 +22,4 @@ scan = [1180, 1220]
 token = "--card-fill"
 ctol = 3
 expect = 48
-tol = 2
+tol = 1

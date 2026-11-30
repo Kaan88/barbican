@@ -75,12 +75,20 @@ def free_port(start):
 
 
 def listener_pid(port):
-    """The pid listening on 127.0.0.1:`port` (netstat), or None."""
-    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        f = line.split()
-        if len(f) >= 5 and f[1] in (f"127.0.0.1:{port}", f"0.0.0.0:{port}") and f[3] == "LISTENING":
-            return int(f[4])
+    """The pid listening on IPv4 `port` (GetExtendedTcpTable, listeners only; no text to parse), or None."""
+    iphlp = ctypes.windll.iphlpapi
+    size = ctypes.c_ulong(0)
+    iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, 2, 3, 0)  # AF_INET, TCP_TABLE_OWNER_PID_LISTENER
+    buf = ctypes.create_string_buffer(size.value + 4096)
+    size = ctypes.c_ulong(len(buf))
+    if iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2, 3, 0) != 0:
+        return None
+    n = ctypes.c_ulong.from_buffer(buf).value
+    rows = (ctypes.c_ulong * 6 * n).from_buffer(buf, 4)  # state, local addr, local port, remote addr, remote port, pid
+    for r in rows:
+        lport = ((r[2] & 0xFF) << 8) | ((r[2] >> 8) & 0xFF)
+        if lport == port:
+            return int(r[5])
     return None
 
 
@@ -275,8 +283,11 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     try:
         app.send("sleep 1.5")
         for line in ["resize 1280 800", f"theme {cfg.get('theme', 'light')}"] + list(cfg.get("steps", [])) + ["sleep 0.8"]:
+            # "CMD ?? TEXT": the answer to CMD must contain TEXT (a step that answers ok but set
+            # the wrong thing fails)
+            line, _, want = line.partition(" ?? ")
             r = app.send(line)
-            bad = r.startswith(("error", "usage", "unknown", "no ", "timeout", "refused"))
+            bad = r.startswith(("error", "usage", "unknown", "no ", "timeout", "refused")) or bool(want and want not in r)
             if verbose or bad:
                 print(f"    > {line} | {r[:160]}")
             if bad:
@@ -395,7 +406,7 @@ def measure(im, p, tokens):
         if "token" in p or "hex" in p:
             ref = colour_of(p, tokens)
             if not close(px[x, y][:3], ref, p.get("ctol", 3)):
-                return 0, False, f"{p['expect']}±{p.get('tol', 2)}"
+                return 0, abs(p["expect"]) <= p.get("tol", 2), f"{p['expect']}±{p.get('tol', 2)}"
         ctol = p.get("ctol", 3)
         dx, dy = (1, 0) if p["axis"] == "x" else (0, 1)
         lo = hi = 0
@@ -413,6 +424,15 @@ def measure(im, p, tokens):
         rows = [y for y in range(y0, y1 + 1) if any(not close(px[x, y][:3], bg, p.get("delta", 60)) for x in range(x0, x1 + 1))]
         got = (rows[-1] - rows[0] + 1) if rows else 0
         return got, abs(got - p["expect"]) <= p.get("tol", 1), f"{p['expect']}±{p.get('tol', 1)}"
+    if k == "ink-width":
+        # the width of the ink in `rect`: a text size check on a known string (its width at the
+        # named size, from the font's metrics)
+        x0, y0, x1, y1 = p["rect"]
+        bg = px[x0, y0][:3]
+        d = p.get("delta", 40)
+        cols = [x for x in range(x0, x1 + 1) if any(max(abs(a - b) for a, b in zip(px[x, y][:3], bg)) > d for y in range(y0, y1 + 1))]
+        got = (cols[-1] - cols[0] + 1) if cols else 0
+        return got, abs(got - p["expect"]) <= p.get("tol", 4), f"{p['expect']}±{p.get('tol', 4)}"
     if k == "absent":
         # no pixel of the colour (within `ctol`) in `rect`; or none darker than `darker_than`
         x0, y0, x1, y1 = p["rect"]
@@ -463,8 +483,10 @@ def check(screen, cfg, tokens, out):
     for p in cfg.get("probe", []):
         try:
             # `on_mock`: keys that differ on the mock (a mock that lays out several states side by side)
-            mv, mok, want = measure(mock, dict(p, **p.get("on_mock", {})), tokens)
-            av, aok, _ = measure(app, p, tokens)
+            mv, mok, mwant = measure(mock, dict(p, **p.get("on_mock", {})), tokens)
+            av, aok, want = measure(app, p, tokens)
+            if mwant != want:
+                want = f"{want} (mock {mwant})"
         except (KeyError, IndexError, ValueError) as e:
             rows.append((p.get("id", "?"), p.get("pkg", ""), p["kind"], "probe error", "", str(e), False, False))
             continue

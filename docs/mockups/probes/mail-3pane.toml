@@ -35,15 +35,18 @@ bg = "--page"
 expect = 742
 tol = 4
 
-# no 1px frame round the body: no --line pixels in a column left of the body
+# no 1px frame round the body: no long vertical --line run in x 738-746 (glyph strokes are short)
 [[probe]]
 id = "A1.no-body-frame"
 pkg = "A1"
-kind = "absent"
-rect = [684, 220, 700, 560]
+kind = "span"
+axis = "y"
+at = [742, 500]
+scan = [738, 746]
 token = "--line"
 ctol = 3
-max = 0
+expect = 0
+tol = 20
 
 [[probe]]
 id = "A1.attachment-x"
@@ -168,11 +171,12 @@ ctol = 4
 expect = 76
 tol = 1
 
-# subject 22 px: cap height of the first glyph (20 px gives 14, 22 px gives 15-16); the rect stops above the sender row and avatar (y 144)
+# subject 22 px: ink width of the demo's first subject, 'This week: twelve small tools worth a look', Segoe UI Semibold: 386 at 20 px, 420 at 22 (PIL metrics); the mock's 'Q3 planning: draft agenda for Thursday' is 393 at 22
 [[probe]]
-id = "A2.subject-cap"
+id = "A2.subject-size"
 pkg = "A2"
-kind = "ink-height"
-rect = [690, 104, 702, 126]
-expect = 15.5
-tol = 0.5
+kind = "ink-width"
+rect = [680, 100, 1090, 128]
+on_mock = { rect = [680, 100, 1090, 134], expect = 393 }
+expect = 420
+tol = 8
