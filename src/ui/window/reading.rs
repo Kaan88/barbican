@@ -652,6 +652,15 @@ impl Shell {
                 _ => {}
             }
         }
+        match crate::shortcuts::mail_key_action(&text) {
+            Some("tag-menu") => {
+                let at = if from_list { self.pointer } else { self.reader.tool_rect(Tool::Tag).map(|r| (r.x, r.bottom())).unwrap_or(self.pointer) };
+                self.tag_menu(cx, from_list, at);
+                return true;
+            }
+            Some("move-menu") => { self.open_picker(cx, from_list); return true; }
+            _ => {}
+        }
         match actions::key_do(&text) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
