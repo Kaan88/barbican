@@ -50,6 +50,8 @@ pub struct MessageList {
     pub sel: Selection,
     /// The row whose tick the last hit test landed on (the next click toggles it).
     tick_at: std::cell::Cell<Option<usize>>,
+    /// A ticked row pressed on its tick: it leaves the selection on release (`release_tick`).
+    untick: Option<usize>,
     row_h: f32,
     head_h: f32,
 }
@@ -63,6 +65,7 @@ impl MessageList {
             entry_of_row: Vec::new(),
             sel: Selection::new(),
             tick_at: std::cell::Cell::new(None),
+            untick: None,
             row_h,
             head_h,
         }
@@ -221,11 +224,25 @@ impl MessageList {
 
     /// A click on row `r` with these modifiers: alone, Ctrl adds or removes, Shift a run.
     pub fn click(&mut self, r: usize, mods: Mods) {
-        // a plain click on a row's tick adds or takes away that row, as Ctrl+click
+        // a plain press on a row's tick adds that row (as Ctrl+click); on a ticked row it waits for
+        // the release (`release_tick`), so a drag that starts there keeps the row
         let tick = self.tick_at.take() == Some(r) && !mods.shift && !mods.ctrl;
+        if tick && self.sel.contains(r) { self.untick = Some(r); return; }
         let mods = if tick { Mods { ctrl: true, ..mods } } else { mods };
         if r < self.rows.len() { self.sel.click(r, mods); }
     }
+
+    /// The release after a press on a ticked row's tick: still on that tick (no drag away), the row
+    /// leaves the selection. True when the selection changed.
+    pub fn release_tick(&mut self, area: Rect, x: f32, y: f32) -> bool {
+        let Some(r) = self.untick.take() else { return false };
+        let on = self.row_rect(area, r).is_some_and(|rr| { let t = tick_rect(rr); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) });
+        if on && self.sel.contains(r) { self.sel.click(r, Mods { ctrl: true, ..Mods::default() }); }
+        on
+    }
+
+    /// A press that is not a left click (the context menu): the tick under it means nothing.
+    pub fn forget_tick(&self) { self.tick_at.set(None); }
 
     pub fn select_all(&mut self) { self.sel.select_all(self.rows.len()); }
 
@@ -362,7 +379,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
         let mx = marks(p, &pal, row, right - tw - 6.0, y);
         // the sender column gives way first so the subject keeps some room; the preview goes before either
-        let col_w = 160.0_f32.min(((mx - x) * 0.4).max(60.0)).min((mx - x - 12.0).max(0.0));
+        let col_w = if mx - x >= 300.0 { 160.0 } else { 160.0_f32.min(((mx - x) * 0.4).max(60.0)).min((mx - x - 12.0).max(0.0)) };
         p.text(strong, size, x, y, &sender, sender_c, col_w);
         let sx = x + col_w + 12.0;
         let room = (mx - sx - 4.0).max(0.0);
@@ -544,10 +561,27 @@ mod tests {
         l.hit(area, t.cx(), t.cy());
         l.click(4, Mods::default());
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
+        // a ticked row: the press keeps it (a drag may start there), the release on the tick drops it
         let t = tick_rect(l.row_rect(area, 3).unwrap());
         l.hit(area, t.cx(), t.cy());
         l.click(3, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert!(l.release_tick(area, t.cx(), t.cy()));
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 4]);
+        // released elsewhere (dragged away): it stays
+        let t = tick_rect(l.row_rect(area, 2).unwrap());
+        l.hit(area, t.cx(), t.cy());
+        l.click(2, Mods::default());
+        assert!(!l.release_tick(area, t.cx() + 200.0, t.cy() + 100.0));
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 4]);
+        // a right press on a tick is a press on the row
+        let t = tick_rect(l.row_rect(area, 1).unwrap());
+        l.hit(area, t.cx(), t.cy());
+        l.forget_tick();
+        l.click(1, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1]);
+        l.click(2, Mods { ctrl: true, ..Mods::default() });
+        l.click(4, Mods { ctrl: true, ..Mods::default() });
         // off the tick a plain click selects the row alone
         let r = l.row_rect(area, 5).unwrap();
         l.hit(area, r.right() - 20.0, r.cy());

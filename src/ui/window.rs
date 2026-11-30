@@ -2415,6 +2415,7 @@ impl App for Shell {
             Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
                     Some(Target::ListRow(r)) => {
+                        self.mlist.forget_tick();
                         if !self.mlist.sel.contains(r) { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
                         self.focus.focus(Fid::List);
                         self.context_menu(cx, (x, y), true);
@@ -2437,6 +2438,8 @@ impl App for Shell {
                     cx.request_redraw_all();
                 }
                 if self.reader.release() { cx.request_redraw(f.reader); }
+                // a ticked row's tick released where it was pressed: the row leaves the selection
+                if self.mlist.release_tick(self.list_body(&f), x, y) { self.selection_changed(cx); cx.request_redraw_all(); }
                 if let Some(t) = self.pressed.take() {
                     if self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
                     cx.request_redraw_all();
