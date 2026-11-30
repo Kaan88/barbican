@@ -613,7 +613,7 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::From));
             }
             CPart::WarnDont => if let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) { w.dont = !w.dont; w.focus = CPart::WarnDont; },
-            CPart::WarnBack => if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); },
+            CPart::WarnBack => if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); compose::clear_acks(); },
             CPart::WarnSend => {
                 let w = self.composer.as_mut().and_then(|k| k.warn.take());
                 if let Some(w) = w {
