@@ -1,7 +1,7 @@
 # B1 sidebar, header on (A/shell-sidebar-expanded): head 48, rounded-square avatar, Compose at 94.
 mock = "shell-sidebar-expanded"
 theme = "light"
-steps = ["fold off"]
+steps = ["fold off", "head on"]
 
 [[probe]]
 id = "B1.compose-top-header-on"

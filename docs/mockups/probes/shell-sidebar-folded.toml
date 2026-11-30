@@ -1,7 +1,7 @@
 # B1 folded strip: search stays at x = 294 (A/shell-sidebar-folded).
 mock = "shell-sidebar-folded"
 theme = "light"
-steps = ["fold on"]
+steps = ["head off", "fold on"]
 
 [[probe]]
 id = "B1.search-x"
