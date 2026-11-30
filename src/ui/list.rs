@@ -48,6 +48,8 @@ pub struct MessageList {
     /// Each row's index in `sections`.
     entry_of_row: Vec<usize>,
     pub sel: Selection,
+    /// The row whose tick the last hit test landed on (the next click toggles it).
+    tick_at: std::cell::Cell<Option<usize>>,
     row_h: f32,
     head_h: f32,
 }
@@ -60,6 +62,7 @@ impl MessageList {
             groups: Vec::new(),
             entry_of_row: Vec::new(),
             sel: Selection::new(),
+            tick_at: std::cell::Cell::new(None),
             row_h,
             head_h,
         }
@@ -167,10 +170,16 @@ impl MessageList {
 
     /// What is under `(x, y)` in the list's `area`.
     pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
+        self.tick_at.set(None);
         let e = self.sections.entry_at(area, x, y)?;
         match self.sections.entry(e)? {
             Entry::Heading(g) => Some(Hit::Heading(g)),
-            Entry::Row { .. } => self.row_of_entry(e).map(Hit::Row),
+            Entry::Row { .. } => {
+                let r = self.row_of_entry(e)?;
+                // on a shown tick: the click that follows toggles the row (see `click`)
+                if self.selected_count() > 1 && { let t = tick_rect(self.sections.rect(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
+                Some(Hit::Row(r))
+            }
         }
     }
 
@@ -212,6 +221,9 @@ impl MessageList {
 
     /// A click on row `r` with these modifiers: alone, Ctrl adds or removes, Shift a run.
     pub fn click(&mut self, r: usize, mods: Mods) {
+        // a plain click on a row's tick adds or takes away that row, as Ctrl+click
+        let tick = self.tick_at.take() == Some(r) && !mods.shift && !mods.ctrl;
+        let mods = if tick { Mods { ctrl: true, ..mods } } else { mods };
         if r < self.rows.len() { self.sel.click(r, mods); }
     }
 
@@ -337,8 +349,8 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         p.rbox(b, m.radius, mix(pal.page, col(row.row_tint), row.row_tint.alpha() as f32 / 255.0));
     }
     if st.cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
-    // the unread dot, left 4 at the middle of the row; not on the selected row
-    if row.unread && !on { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    // the unread dot, left 4 at the middle of the row (the open row keeps it too)
+    if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
@@ -346,15 +358,19 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
         let y = b.cy();
-        let x = b.x + 14.0;
+        let x = if st.ticks { draw_tick(p, &pal, tick_rect(r), st.selected); tick_rect(r).right() + 10.0 } else { b.x + 14.0 };
         let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
         let mx = marks(p, &pal, row, right - tw - 6.0, y);
-        p.text(strong, size, x, y, &sender, sender_c, 160.0);
-        let sx = x + 160.0 + 12.0;
-        let room = (mx - sx).max(0.0);
-        let sw = p.text(strong, size, sx, y, &row.subject, pal.text, room.min((b.w - 26.0) * 0.48));
-        let px = sx + sw + 12.0;
-        if mx - px > 24.0 { p.text(Face::Ui, size, px, y, &row.preview, pal.muted, mx - px - 6.0); }
+        // the sender column gives way first so the subject keeps some room; the preview goes before either
+        let col_w = 160.0_f32.min(((mx - x) * 0.4).max(60.0)).min((mx - x - 12.0).max(0.0));
+        p.text(strong, size, x, y, &sender, sender_c, col_w);
+        let sx = x + col_w + 12.0;
+        let room = (mx - sx - 4.0).max(0.0);
+        if room > 0.0 {
+            let sw = p.text(strong, size, sx, y, &row.subject, pal.text, room.min(((b.w - 26.0) * 0.48).max(80.0)));
+            let px = sx + sw + 12.0;
+            if mx - px > 40.0 { p.text(Face::Ui, size, px, y, &row.preview, pal.muted, mx - px - 6.0); }
+        }
         return;
     }
     let relaxed = r.h >= 84.0;
@@ -365,13 +381,8 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let y3 = y2 + line;
     let x = if st.ticks {
         // the tick in place of the avatar (kit .tick: 16 px, top 8)
-        let t = Rect::new(b.x + 14.0, b.y + pad + 8.0, 16.0, 16.0);
-        if st.selected {
-            p.rbox(t, 4.0, pal.accent);
-            p.icon(icons::CHECK, 12.0, t.cx(), t.cy(), pal.on_accent);
-        } else {
-            p.frame(t, 4.0, pal.field, pal.muted);
-        }
+        let t = tick_rect(r);
+        draw_tick(p, &pal, t, st.selected);
         t.right() + 12.0
     } else {
         let side = if relaxed { 40.0 } else { m.list_avatar };
@@ -415,6 +426,24 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         px = chip.x - 6.0;
     }
     p.text(Face::Ui, 12.5, x, y3, &row.preview, pal.muted, px - x);
+}
+
+/// Where a row's tick is (kit .tick: 16 px at left 14, top 8 under the padding; centred in a
+/// one-line row): drawn while more than one row is selected, and a click there toggles the row.
+fn tick_rect(r: Rect) -> Rect {
+    let x = r.x + 6.0 + 14.0;
+    if r.h < 40.0 { return Rect::new(x, r.y + (r.h / 2.0 - 8.0).round(), 16.0, 16.0); }
+    let pad = if r.h >= 84.0 { 13.0 } else { 9.0 };
+    Rect::new(x, r.y + pad + 8.0, 16.0, 16.0)
+}
+
+fn draw_tick(p: &mut Painter, pal: &Palette, t: Rect, on: bool) {
+    if on {
+        p.rbox(t, 4.0, pal.accent);
+        p.icon(icons::CHECK, 12.0, t.cx(), t.cy(), pal.on_accent);
+    } else {
+        p.frame(t, 4.0, pal.field, pal.muted);
+    }
 }
 
 /// The star and the clip, right to left from `mx`; answers where they end.
@@ -497,6 +526,33 @@ mod tests {
         // a page moves by the view
         let r = l.key(Nav::PageDown, false).unwrap();
         assert!(r >= 2, "{r}");
+    }
+
+    #[test]
+    fn a_click_on_a_shown_tick_toggles_its_row() {
+        let mut l = list(&[("", 6)], 600.0);
+        let area = Rect::new(0.0, 0.0, 300.0, 600.0);
+        l.click(0, Mods::default());
+        // one selected: no ticks, a click there selects that row alone
+        let t = tick_rect(l.row_rect(area, 2).unwrap());
+        assert!(matches!(l.hit(area, t.cx(), t.cy()), Some(Hit::Row(2))));
+        l.click(2, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2]);
+        l.click(3, Mods { ctrl: true, ..Mods::default() });
+        // two selected: the ticks show, and a plain click on one adds or takes away its row
+        let t = tick_rect(l.row_rect(area, 4).unwrap());
+        l.hit(area, t.cx(), t.cy());
+        l.click(4, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
+        let t = tick_rect(l.row_rect(area, 3).unwrap());
+        l.hit(area, t.cx(), t.cy());
+        l.click(3, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 4]);
+        // off the tick a plain click selects the row alone
+        let r = l.row_rect(area, 5).unwrap();
+        l.hit(area, r.right() - 20.0, r.cy());
+        l.click(5, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![5]);
     }
 
     #[test]
