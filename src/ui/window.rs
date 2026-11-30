@@ -1891,13 +1891,14 @@ impl Shell {
         p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "Barbican", pal.text, m.mark_w - 44.0);
         if let Some(r) = f.search {
             let look = field::Look {
-                focused: self.focus.is_focused(Fid::Search) && cx.focused(),
+                // a background (automation) window never has the keyboard but is drawn as if it had
+                focused: self.focus.is_focused(Fid::Search) && (cx.focused() || self.background),
                 hovered_clear: self.over_clear,
                 pressed_clear: self.search.clear_held(),
                 high_contrast: cx.high_contrast(),
                 ..field::Look::default()
             };
-            field::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look);
+            super::fieldstyle::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look);
             if look.focused { cx.animating(r); }
             // the "/" that puts the keyboard here, while the field is empty and not in use
             if self.search.text().is_empty() && !look.focused {
@@ -2557,8 +2558,10 @@ impl App for Shell {
                 self.draw_content(p, &f, damage, focused, hc);
             }
         }
-        // the keyboard's place, when the keyboard was used last
-        if let Some(id) = self.focus.focused().filter(|id| *id != Fid::Search && self.focus.ring_visible(*id)) {
+        // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
+        // a second ring around it would double the edge)
+        let own_mark = |id: &Fid| matches!(id, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find));
+        if let Some(id) = self.focus.focused().filter(|id| !own_mark(id) && self.focus.ring_visible(*id)) {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }

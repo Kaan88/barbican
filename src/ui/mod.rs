@@ -24,6 +24,7 @@ pub mod background;
 pub mod composer;
 pub mod demo;
 pub mod desk;
+pub mod fieldstyle;
 pub mod folder_tree;
 pub mod icons;
 pub mod layout;

@@ -472,38 +472,53 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
             c.parts.push((Part::CcBcc, lr));
             fw -= lw + 6.0;
         }
+        // one box holds the chips and the field for what is typed: its edge, the accent and the
+        // halo while the keyboard is in it (see fieldstyle), and nothing of the inner field's own
         let x0 = x + LABEL_W;
-        let mut cx = x0;
+        let top = y;
+        let (cl, cr) = (x0 + 4.0, x0 + fw - 4.0);
+        let mut cx = cl;
+        let mut placed = Vec::new();
         if fld != Fld::Subject {
             for (i, chip) in c.chips(fld).iter().enumerate() {
                 let tw = p.measure(Face::Ui, m.text_small, &chip.label).min(220.0);
                 let cw = tw + 40.0;
-                if cx + cw > x0 + fw && cx > x0 { cx = x0; y += CHIP_H + 6.0; }
-                let r = Rect::new(cx, y + 3.0, cw.min(fw), CHIP_H);
-                let ext = c.external(chip);
-                let (bg, edge) = match () {
-                    _ if chip.selected => (pal.selection, pal.accent),
-                    _ if chip.kind == 2 => (pal.pane, pal.danger),
-                    _ if ext => (pal.warn_bg, pal.warn),
-                    _ if chip.kind == 1 => (pal.pane, pal.accent),
-                    _ => (if hot(Part::Chip(fld, i as u16)) { pal.hover } else { pal.pane }, pal.line),
-                };
-                p.frame(r, CHIP_H / 2.0, bg, edge);
-                let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-                p.text(Face::Ui, m.text_small, r.x + 10.0, r.cy(), &chip.label, ink, r.w - 34.0);
-                let xr = Rect::new(r.right() - 22.0, r.y + 4.0, 18.0, 18.0);
-                if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.hover); }
-                p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
-                c.parts.push((Part::Chip(fld, i as u16), r));
-                c.parts.push((Part::ChipX(fld, i as u16), xr));
-                cx += r.w + 6.0;
+                if cx + cw > cr && cx > cl { cx = cl; y += CHIP_H + 6.0; }
+                placed.push((i, Rect::new(cx, y + 3.0, cw.min(cr - cl), CHIP_H)));
+                cx += cw.min(cr - cl) + 6.0;
             }
-            if cx + INPUT_MIN > x0 + fw && cx > x0 { cx = x0; y += CHIP_H + 6.0; }
+            if cx + INPUT_MIN > cr && cx > cl { cx = cl; y += CHIP_H + 6.0; }
         }
-        let r = Rect::new(cx, y, (x0 + fw - cx).max(INPUT_MIN.min(fw)), 32.0);
-        let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
+        // no chip on its line: the field starts at the box's edge, as a plain field's text does
+        let fx = if cx == cl { x0 + 1.0 } else { cx };
+        let r = Rect::new(fx, y + 1.0, (x0 + fw - 1.0 - fx).max(INPUT_MIN.min(fw)), 30.0);
+        let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: true, disabled: c.busy.is_some(), ..field::Look::default() };
+        let boxr = Rect::new(x0, top, fw, r.bottom() + 1.0 - top);
+        let on = fl.focused && !fl.disabled;
+        if on { super::fieldstyle::halo(p, pal, boxr, field::RADIUS); }
+        let edge = if on { pal.accent } else { super::fieldstyle::rest_edge(pal, look.high_contrast) };
+        p.frame(boxr, field::RADIUS, pal.field, edge);
+        for (i, r) in placed {
+            let chip = &c.chips(fld)[i];
+            let ext = c.external(chip);
+            let (bg, edge) = match () {
+                _ if chip.selected => (pal.selection, pal.accent),
+                _ if chip.kind == 2 => (pal.pane, pal.danger),
+                _ if ext => (pal.warn_bg, pal.warn),
+                _ if chip.kind == 1 => (pal.pane, pal.accent),
+                _ => (if hot(Part::Chip(fld, i as u16)) { pal.hover } else { pal.pane }, pal.line),
+            };
+            p.frame(r, CHIP_H / 2.0, bg, edge);
+            let ink = if chip.kind == 2 { pal.danger } else { pal.text };
+            p.text(Face::Ui, m.text_small, r.x + 10.0, r.cy(), &chip.label, ink, r.w - 34.0);
+            let xr = Rect::new(r.right() - 22.0, r.y + 4.0, 18.0, 18.0);
+            if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.hover); }
+            p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
+            c.parts.push((Part::Chip(fld, i as u16), r));
+            c.parts.push((Part::ChipX(fld, i as u16), xr));
+        }
         let caret = look.caret_on && fl.focused;
-        field::draw(p, pal, r, &mut c.fields[fld as usize].0, fl, caret);
+        field::draw(p, &super::fieldstyle::borderless(pal), r, &mut c.fields[fld as usize].0, fl, caret);
         c.parts.push((Part::Field(fld), r));
         if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, r.y, fw, r.h)); }
         y += 38.0;
@@ -514,7 +529,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
         let fr = Rect::new(x, y, 260.0f32.min(w - 160.0).max(120.0), 32.0);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
-        if let Some((ff, _)) = c.find.as_mut() { field::draw(p, pal, fr, ff, fl, caret); }
+        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, caret); }
         c.parts.push((Part::Find, fr));
         let label = c.find_label();
         let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
@@ -534,7 +549,9 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
     let att_h = if atts.is_empty() { 0.0 } else { 34.0 };
     let body_bottom = area.bottom() - foot_h - att_h - 8.0;
     let body_r = Rect::new(x, y, w, (body_bottom - y).max(60.0));
-    p.frame(body_r, m.radius, pal.pane, if look.focus == Some(Part::Body) { pal.accent } else { pal.line });
+    let body_on = look.focus == Some(Part::Body);
+    if body_on { super::fieldstyle::halo(p, pal, body_r, m.radius); }
+    p.frame(body_r, m.radius, pal.pane, if body_on { pal.accent } else { pal.line });
     let inner = Rect::new(body_r.x + 10.0, body_r.y + 6.0, (body_r.w - 14.0).max(1.0), (body_r.h - 8.0).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);

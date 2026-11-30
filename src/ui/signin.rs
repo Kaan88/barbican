@@ -291,7 +291,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         let r = Rect::new(x, y, w, fh);
         let lk = field::Look { focused: focused(Part::Field(fld)), high_contrast: look.high_contrast, disabled: f.busy, ..field::Look::default() };
         let caret = f.fields[fld as usize].0.field_mut().blink_caret(anim, ("signin", fld as usize), blink, look.caret_on && lk.focused);
-        field::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, caret);
+        super::fieldstyle::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, caret);
         f.parts.push((Part::Field(fld), r));
         if fld == Field::Password {
             let eye = Rect::new(r.right() - 30.0, r.y + 4.0, 24.0, r.h - 8.0);
