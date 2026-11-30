@@ -56,6 +56,8 @@ pub enum Fid {
     Sign(signin::Part),
     /// A part of the composer.
     Comp(super::composer::Part),
+    /// The settings page (U8).
+    Settings,
 }
 
 /// What the pointer is over.
@@ -1825,6 +1827,7 @@ impl Shell {
             v
         } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
+        let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -1844,6 +1847,7 @@ impl Shell {
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
+        if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
         f.end_frame();
     }
 

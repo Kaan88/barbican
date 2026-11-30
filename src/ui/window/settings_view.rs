@@ -16,6 +16,8 @@ impl Shell {
             }),
             _ => (false, settings::Account::from_client(None)),
         };
+        // what was typed on the page open before is kept
+        self.leave_settings();
         let page = match self.settings_page.take() {
             // the same page as before, read again
             Some(old) => { let mut p = Page::new(store, account); p.open_id(old.tab_id()); p }
@@ -24,6 +26,7 @@ impl Shell {
         self.settings_page = Some(page);
         self.view = RailItem::Settings;
         self.status.clear();
+        self.focus.focus(Fid::Settings);
     }
 
     /// Leaving the view: what was typed is applied.
@@ -33,13 +36,29 @@ impl Shell {
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
         match a {
-            Act::None => return,
+            Act::None | Act::Unused => return,
             Act::Redraw => {}
+            Act::Applied(key) => self.settings_applied(cx, &key),
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
             Act::Say(s) => self.status = s,
             Act::Button(key) => self.settings_button(cx, &key),
         }
         cx.request_redraw_all();
+    }
+
+    /// What the window read at start follows a saved change at once.
+    fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        match key {
+            "theme" => {
+                self.theme = settings::str_pref("theme", "dark");
+                self.system_dark = crate::platform::system_dark();
+                self.set_theme(cx);
+            }
+            "density" => self.mlist.set_row_h(mail::row_height(&settings::Settings::load())),
+            "mailLayout" => self.pane_off = settings::str_pref("mailLayout", "split") == "focus",
+            "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
+            _ => {}
+        }
     }
 
     /// A row's button.
@@ -71,6 +90,8 @@ impl Shell {
             }
             Event::Press { x, y, button: Button::Left, clicks } if content.contains(x, y) => {
                 self.status.clear();
+                self.focus.focus(Fid::Settings);
+                self.focus.pointer_used();
                 page.press(x, y, Mods::default(), clicks.min(3) as u8)
             }
             Event::Press { x, y, .. } if content.contains(x, y) => return true,
@@ -83,19 +104,21 @@ impl Shell {
                 if page.wheel(self.pointer.0, self.pointer.1, -dy) { cx.request_redraw(content); }
                 return true;
             }
-            Event::Key(ref k) if self.focus.focused() != Some(Fid::Search) => {
+            // keys only while the keyboard is on the page (not on the rail, the tree or the search)
+            Event::Key(ref k) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(name) = k.name.clone() else { return false };
                 // F6 and the window's own shortcuts are not the page's
                 if matches!(name, KeyName::F(_)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
-            Event::Text(ref t) if self.focus.focused() != Some(Fid::Search) => {
+            Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(c) = t.chars().next() else { return true };
                 page.key(&KeyName::Char(c), Mods::default(), Some(t))
             }
             _ => return false,
         };
+        if act == Act::Unused { return false; }
         self.settings_act(cx, act);
         true
     }

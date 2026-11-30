@@ -32,6 +32,10 @@ pub enum Act {
     Button(String),
     /// A line for the status: what was refused or is not built yet.
     Say(String),
+    /// A setting was saved: the window applies what it read at start (the theme, the density).
+    Applied(String),
+    /// A key the page does not use: the window's shortcuts may have it.
+    Unused,
 }
 
 /// Keys whose value lives in the assistant's file or the keystore (`Settings::set` saves
@@ -175,6 +179,10 @@ impl Page {
             self.load();
             return Act::Say("Not in the demo: this would change what Windows starts.".into());
         }
+        // Start with Windows: registered first, so a refusal leaves the setting as it was
+        if needs_system(&r.key) {
+            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true)) { self.load(); return Act::Say(e); }
+        }
         let mut cfg = self.config();
         settings::with_live(|s| {
             let value = stored_value(s, &r, &v);
@@ -182,20 +190,21 @@ impl Page {
         });
         if r.key == "ai.base" { cfg.commit_base(); cfg.save(); }
         // Bulwark's desktop page: autostart is registered, a channel change checks again
-        let said = if r.key.starts_with("desktop.") && self.store {
+        let said = if r.key.starts_with("desktop.") && !needs_system(&r.key) && self.store {
             let on = !matches!(v, FormValue::Bool(false));
             crate::desktop::setting_changed(&r.key, on).err()
         } else { None };
         if let Some(e) = said { self.load(); return Act::Say(e); }
         // a change can bring rows in or take them out (Start in the tray under Start with Windows)
         self.load();
-        Act::Redraw
+        Act::Applied(r.key)
     }
 
     /// What the form said, as the window's act.
     fn outcome(&mut self, o: Outcome) -> Act {
         match o {
-            Outcome::None | Outcome::Unused => Act::None,
+            Outcome::None => Act::None,
+            Outcome::Unused => Act::Unused,
             Outcome::Redraw => Act::Redraw,
             Outcome::Changed { id, value: FormValue::Text(t) } => {
                 if let Some((was, _)) = &self.pending { if *was != id { self.flush(); } }
@@ -233,6 +242,12 @@ impl Page {
             if n == 0 { return Act::None; }
             let i = if *key == KeyName::PageDown { (self.tab + 1) % n } else { (self.tab + n - 1) % n };
             self.open(i);
+            return Act::Redraw;
+        }
+        // Escape in a text box puts back what was there before the typing
+        if *key == KeyName::Escape && self.pending.is_some() && self.form.focus_id() == self.pending.as_ref().map(|p| p.0) {
+            self.pending = None;
+            self.load();
             return Act::Redraw;
         }
         let enter = *key == KeyName::Enter && self.pending.is_some();
@@ -335,6 +350,22 @@ mod tests {
         assert!(needs_store("ai.key") && needs_store("admin.key") && needs_store("desktop.renderMode"));
         assert!(!needs_store("desktop.closeToTray") && !needs_store(crate::notify::PREVIEW_KEY));
         assert!(needs_system("desktop.startAtLogin") && !needs_system("desktop.closeToTray"));
+    }
+
+    #[test]
+    fn unused_keys_go_back_and_escape_cancels_a_typed_text() {
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("privacy"));
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        // the first row is a choice: Ctrl+Z is the window's
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Unused);
+        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row") as u32;
+        assert!(p.form.focus_row(id));
+        p.pending = Some((id, "typed".into()));
+        assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(p.pending.is_none());
+        assert_eq!(p.rows[id as usize].text, "");
     }
 
     #[test]

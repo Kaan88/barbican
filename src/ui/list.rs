@@ -108,6 +108,14 @@ impl MessageList {
         true
     }
 
+    /// A new density's row height (Settings > Appearance): the rows laid out again.
+    pub fn set_row_h(&mut self, h: f32) {
+        if h == self.row_h { return; }
+        self.row_h = h;
+        let rows = std::mem::take(&mut self.rows);
+        self.layout(rows);
+    }
+
     /// Groups `rows` under their headings and lays them out (the scroll is kept as a number).
     fn layout(&mut self, rows: Vec<Mail>) {
         let scroll = self.sections.scroll;
