@@ -279,6 +279,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     list.set_view(area.h);
     let clip = p.clip(area);
     p.fill(area, pal.page);
+    // the rows show their ticks while more than one is selected
+    let multi = list.selected_count() > 1;
     for e in list.sections.visible() {
         let r = list.sections.rect(area, e);
         match list.sections.entry(e) {
@@ -288,7 +290,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let selected = list.sel.contains(i);
                 let hot = look.hover == Some(i);
                 let cursor = look.ring && list.sel.cursor() == Some(i);
-                draw_row(p, cols, m, r, &list.rows[i], selected, hot, hot && look.pressed, cursor);
+                let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, ticks: multi };
+                draw_row(p, cols, m, r, &list.rows[i], st);
             }
             None => {}
         }
@@ -310,47 +313,75 @@ fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str
     p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() + 2.0, text, pal.muted, r.w - 32.0);
 }
 
-#[allow(clippy::too_many_arguments)] // drawing call: a rectangle, the row and its state
-fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, selected: bool, hot: bool, pressed: bool, cursor: bool) {
+/// How a row is drawn: selected, under the pointer (pressed), the keyboard's, and whether the
+/// rows show their ticks (more than one selected).
+#[derive(Clone, Copy, Debug, Default)]
+struct RowState { selected: bool, hot: bool, pressed: bool, cursor: bool, ticks: bool }
+
+/// A row as the kit's `.mrow`: a box inset 6 at the sides with a 2 px gap under it, padding 9
+/// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
+/// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
+fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState) {
     let pal = cols.pal;
-    let b = Rect::new(r.x + 6.0, r.y + 1.0, r.w - 14.0, r.h - 2.0);
-    if selected {
+    let dense = r.h < 40.0;
+    let b = Rect::new(r.x + 6.0, r.y, r.w - 14.0, if dense { r.h } else { r.h - 2.0 });
+    if st.selected {
         p.rbox(b, m.radius, pal.on);
-        p.rbox(Rect::new(b.x, b.y + 4.0, 3.0, b.h - 8.0), 1.5, pal.accent);
-    } else if hot {
-        p.rbox(b, m.radius, if pressed { pal.press } else { pal.hover });
+        let inset = if dense { (b.h / 2.0 - 6.0).max(4.0) } else { 10.0 };
+        p.rbox(Rect::new(b.x, b.y + inset, 3.0, b.h - 2.0 * inset), 1.5, pal.accent);
+    } else if st.hot {
+        p.rbox(b, m.radius, if st.pressed { pal.press } else { pal.hover });
     } else if row.row_tint.alpha() > 0 {
         p.rbox(b, m.radius, mix(pal.page, col(row.row_tint), row.row_tint.alpha() as f32 / 255.0));
     }
-    if cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
-    let compact = r.h < 70.0;
-    let lines = if compact { 2.0 } else { 3.0 };
+    if st.cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
+    // the unread dot, left 4 at the middle of the row; not on the selected row
+    if row.unread && !st.selected { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    let strong = if row.unread { Face::Semibold } else { Face::Ui };
+    let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
+    let sender_c = if row.draft { pal.danger } else { pal.text };
+    let right = b.right() - 12.0;
+    if dense {
+        let size = if r.h < 30.0 { m.text_small } else { m.text };
+        let y = b.cy();
+        let x = b.x + 14.0;
+        let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
+        let mx = marks(p, &pal, row, right - tw - 6.0, y);
+        p.text(strong, size, x, y, &sender, sender_c, 160.0);
+        let sx = x + 160.0 + 12.0;
+        let room = (mx - sx).max(0.0);
+        let sw = p.text(strong, size, sx, y, &row.subject, pal.text, room.min((b.w - 26.0) * 0.48));
+        let px = sx + sw + 12.0;
+        if mx - px > 24.0 { p.text(Face::Ui, size, px, y, &row.preview, pal.muted, mx - px - 6.0); }
+        return;
+    }
+    let relaxed = r.h >= 84.0;
+    let pad = if relaxed { 13.0 } else { 9.0 };
     let line = 19.0;
-    let top = r.y + ((r.h - lines * line) / 2.0).round();
-    let y1 = top + line / 2.0;
+    let y1 = b.y + pad + line / 2.0;
     let y2 = y1 + line;
     let y3 = y2 + line;
-    // the unread dot and the avatar
-    let av = Rect::new(b.x + 14.0, top + 2.0, m.list_avatar, m.list_avatar);
-    if row.unread { p.rbox(Rect::new(b.x + 4.0, av.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
-    // the letters of the first two words, as the reader and the switcher draw them
-    draw_tile(p, cols, av, &row.sender, &super::reader_pane::initials(&row.sender));
-    let x = av.right() + 12.0;
-    let right = b.right() - 10.0;
-    let strong = if row.unread { Face::Semibold } else { Face::Ui };
+    let x = if st.ticks {
+        // the tick in place of the avatar (kit .tick: 16 px, top 8)
+        let t = Rect::new(b.x + 14.0, b.y + pad + 8.0, 16.0, 16.0);
+        if st.selected {
+            p.rbox(t, 4.0, pal.accent);
+            p.icon(icons::CHECK, 12.0, t.cx(), t.cy(), pal.on_accent);
+        } else {
+            p.frame(t, 4.0, pal.field, pal.muted);
+        }
+        t.right() + 12.0
+    } else {
+        let side = if relaxed { 40.0 } else { m.list_avatar };
+        let av = Rect::new(b.x + 14.0, b.y + pad + 2.0, side, side);
+        // the letters of the first two words, as the reader and the switcher draw them
+        draw_tile(p, cols, av, &row.sender, &super::reader_pane::initials(&row.sender));
+        av.right() + 12.0
+    };
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
-    let mut mx = right - tw - 8.0;
-    if row.flagged {
-        p.icon(icons::STAR, 13.0, mx - 6.0, y1, [0xc2, 0x8a, 0x00]);
-        mx -= 18.0;
-    }
-    if row.attach {
-        p.icon(icons::CLIP, 13.0, mx - 6.0, y1, pal.muted);
-        mx -= 18.0;
-    }
-    let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
-    p.text(strong, m.text, x, y1, &sender, if row.draft { pal.danger } else { pal.text }, mx - x - 4.0);
+    let mx = marks(p, &pal, row, right - tw - 6.0, y1);
+    p.text(strong, m.text, x, y1, &sender, sender_c, mx - x - 4.0);
     // line 2: subject and the conversation's size
     let mut sx = right;
     if row.threads > 1 {
@@ -362,7 +393,6 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         sx = pill.x - 6.0;
     }
     p.text(strong, m.text, x, y2, &row.subject, pal.text, sx - x);
-    if compact { return; }
     // line 3: preview and tag dots
     let mut px = right;
     for c in row.tags.iter().take(4).rev() {
@@ -376,7 +406,20 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         p.text_center(Face::Semibold, m.text_small, chip, &row.code, pal.text);
         px = chip.x - 6.0;
     }
-    p.text(Face::Ui, m.text_small, x, y3, &row.preview, pal.muted, px - x);
+    p.text(Face::Ui, 12.5, x, y3, &row.preview, pal.muted, px - x);
+}
+
+/// The star and the clip, right to left from `mx`; answers where they end.
+fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32) -> f32 {
+    if row.flagged {
+        p.icon(icons::STAR, 13.0, mx - 6.0, y, [0xc2, 0x8a, 0x00]);
+        mx -= 19.0;
+    }
+    if row.attach {
+        p.icon(icons::CLIP, 13.0, mx - 6.0, y, pal.muted);
+        mx -= 19.0;
+    }
+    mx
 }
 
 #[cfg(test)]

@@ -847,7 +847,8 @@ pub fn attachment_names(m: &Value, hide_inline: bool) -> Vec<String> {
 /// Bulwark density: extra-compact / compact / regular / comfortable, as a row height.
 pub fn row_height(p: &crate::settings::Settings) -> f32 {
     match p.str("density", "regular").as_str() {
-        "extra-compact" => 60.0, "compact" => 74.0, "comfortable" => 92.0, _ => 82.0,
+        // the kit's .mrow.dense/.xdense (one line, no gap), .mrow (76 + 2 gap), .relaxed (40 px avatar)
+        "extra-compact" => 26.0, "compact" => 32.0, "comfortable" => 86.0, _ => 78.0,
     }
 }
 
