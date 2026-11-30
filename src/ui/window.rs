@@ -353,6 +353,7 @@ impl Shell {
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
         let Some(a) = demo::accounts().into_iter().nth(account) else { return };
+        self.drop_composer();
         self.session = Session::Demo { account };
         self.active = account;
         mail::forget_list();
@@ -395,7 +396,17 @@ impl Shell {
         std::thread::spawn(move || restore_worker(&st, v, None));
     }
 
+    /// The session's composer and held message go with the session (nothing of one account
+    /// may be saved or sent through another).
+    fn drop_composer(&mut self) {
+        if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
+        crate::compose::clear_identities();
+        self.undo = None;
+        self.timers.cancel(Timer::Autosave);
+    }
+
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
+        self.drop_composer();
         // the list of the session that ended, and every page of it still on its way
         mail::forget_list();
         self.timers.cancel(Timer::Push);
@@ -450,8 +461,7 @@ impl Shell {
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
         // whatever ends the session ends its composer (nothing of it may go out through another)
-        if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
-        self.undo = None;
+        self.drop_composer();
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
             Session::Live { user, .. } => {
@@ -561,6 +571,7 @@ impl Shell {
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
     fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: Result<mail::MailboxLoad, String>, names: Vec<String>) {
+        self.drop_composer();
         let client = s.client.clone();
         self.accounts = names.iter().map(|n| Account { name: n.clone(), email: n.clone(), unread: 0 }).collect();
         self.active = names.iter().position(|n| *n == s.user).unwrap_or_else(|| {
@@ -1284,6 +1295,8 @@ impl Shell {
             }
             KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
             // Bulwark's "/" puts the keyboard in the search field
+            // undo send while the status offers it (not in a text field: there it is the text's)
+            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
             KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
             // Escape in the search field clears it (the folder's list comes back), then leaves it
@@ -1785,7 +1798,7 @@ impl Shell {
             v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }, signin::Part::CodeLink]);
             v
         } else { Vec::new() };
-        let comp = self.composer.as_ref().map(|k| k.stops()).unwrap_or_default();
+        let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -2237,7 +2250,7 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.composer_event(cx, &event) {
+        if self.menu.is_none() && !self.signed_out() && self.view == RailItem::Mail && self.composer_event(cx, &event) {
             self.after(cx);
             return;
         }

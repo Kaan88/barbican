@@ -1332,6 +1332,20 @@ mod gate_tests {
 }
 
 /// The open composer is a new message (not a reply or forward).
+/// The composer's own state (threading, attachments, draft id, identities), kept aside: undo
+/// send reopens the message with the state it was sent with.
+#[derive(Clone, Default)]
+pub struct Snapshot(State);
+
+pub fn snapshot() -> Snapshot { ST.with(|s| Snapshot(s.borrow().clone())) }
+
+pub fn restore(snap: Snapshot) { ST.with(|s| *s.borrow_mut() = snap.0); }
+
+/// Forget the identity list (another account's, or one about to be read again).
+pub fn clear_identities() {
+    ST.with(|s| { let mut s = s.borrow_mut(); s.identities.clear(); s.identity_ids.clear(); s.identity_names.clear(); s.signatures.clear(); });
+}
+
 pub fn is_new_message() -> bool { ST.with(|s| s.borrow().kind_new) }
 
 /// The sender's name for {{sender_name}}: the custom sender's, else the selected identity's.

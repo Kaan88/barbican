@@ -62,6 +62,12 @@ pub struct Composer {
     pub note_error: bool,
     /// The body changed since it was last copied into `rte` (`sync_body`).
     pub body_dirty: bool,
+    /// From as a name and an address of its own (a catch-all reply, a draft's sender).
+    pub from_override: Option<(String, String)>,
+    /// The user picked From: identities read late do not change it.
+    pub from_chosen: bool,
+    /// The autosave generation it opened in (late answers for another composer are dropped).
+    pub gen: u64,
     parts: Vec<(Part, Rect)>,
     body_rect: Rect,
 }
@@ -88,6 +94,9 @@ impl Composer {
             note: String::new(),
             note_error: false,
             body_dirty: false,
+            from_override: None,
+            from_chosen: false,
+            gen: 0,
             parts: Vec::new(),
             body_rect: Rect::default(),
         }
@@ -106,6 +115,9 @@ impl Composer {
             subject: self.text(Fld::Subject).to_string(),
             from_index: self.from_index as i32,
             plain: true,
+            from_custom: self.from_override.is_some(),
+            from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
+            from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             ..Fields::default()
         }
     }

@@ -19,6 +19,10 @@ pub struct Sent {
     pub of: String,
     pub fields: [String; 4],
     pub body: String,
+    pub from_index: usize,
+    pub from_override: Option<(String, String)>,
+    /// `compose`'s state (threading, attachments, identities) as it was sent.
+    pub state: compose::Snapshot,
 }
 
 /// The demo's record of what would have gone out (the automation channel reads it).
@@ -48,7 +52,17 @@ impl Shell {
     }
 
     /// A new message (the Compose button, `N`); `to`/`cc`/`bcc`/`subject` from a mailto link.
+    /// One composer at a time: a second one would reset the first's state and drop its text.
+    fn composer_busy(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if self.composer.is_none() { return false; }
+        self.status = "Send or close the message you are writing first.".into();
+        if self.view != RailItem::Mail { self.view = RailItem::Mail; }
+        cx.request_redraw_all();
+        true
+    }
+
     pub(super) fn compose_new(&mut self, cx: &mut Cx<'_, Msg>, to: &str, cc: &str, bcc: &str, subject: &str, body: &str) {
+        if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
         let mut o = compose::start(ComposeKind::New, None, &me, &self.me());
         o.to = to.into();
@@ -56,27 +70,33 @@ impl Shell {
         o.bcc = bcc.into();
         o.subject = subject.into();
         if !body.is_empty() { crate::rte::set_doc(crate::rte::model::Doc::from_text(body)); }
-        self.open_composer(cx, "New message", "", o);
+        self.open_composer(cx, "New message", "", o, true);
     }
 
     /// Reply, reply all or forward of message `m`.
     pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, m: &serde_json::Value) {
+        if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
         let o = compose::start(kind.compose(), Some(m), &me, &self.me());
         let of = m["id"].as_str().unwrap_or("").to_string();
         self.rx.last = format!("compose {} to={} cc={} subject={}", kind.label(), o.to, o.cc, o.subject);
-        self.open_composer(cx, kind.label(), &of, o);
+        self.open_composer(cx, kind.label(), &of, o, true);
     }
 
-    fn open_composer(&mut self, cx: &mut Cx<'_, Msg>, title: &str, of: &str, o: compose::Opening) {
+    fn open_composer(&mut self, cx: &mut Cx<'_, Msg>, title: &str, of: &str, o: compose::Opening, reload_ids: bool) {
         crate::autosave::reset();
         let reply = o.reply.clone();
-        let c = Composer::new(title, of, &o);
+        let mut c = Composer::new(title, of, &o);
+        c.gen = crate::autosave::gen();
         let first = if c.text(Fld::To).trim().is_empty() { CPart::Field(Fld::To) } else { CPart::Body };
         self.composer = Some(c);
         self.menu = None;
         self.rx.draft = None;
-        self.load_identities(reply);
+        if reload_ids {
+            // read again for this composer (the list may be another account's)
+            compose::clear_identities();
+            self.load_identities(reply);
+        }
         self.compose_baseline();
         self.focus.focus(Fid::Comp(first));
         self.timers.arm(Timer::Autosave, cx.now());
@@ -99,10 +119,12 @@ impl Shell {
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
+                let gen = crate::autosave::gen();
                 std::thread::spawn(move || {
                     let ids = c.identities();
                     post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
+                        // for this session and this composer only
+                        if !sh.is_live(&c) || sh.composer.as_ref().is_none_or(|k| k.gen != gen) || crate::autosave::gen() != gen { return; }
                         match ids {
                             Ok(ids) => sh.identities_loaded(cx, &login, &base, &ids, &reply),
                             Err(e) => if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; },
@@ -111,7 +133,8 @@ impl Shell {
                     });
                 });
             }
-            _ => {
+            Session::Restoring | Session::SignIn(_) => {}
+            Session::Demo { .. } => {
                 // the demo: one identity per demo account, the open one first
                 let ids: Vec<serde_json::Value> = demo::accounts().iter().map(|a| serde_json::json!({
                     "id": a.id, "name": a.name, "email": a.email, "textSignature": "", "htmlSignature": "",
@@ -135,8 +158,12 @@ impl Shell {
             crate::autosave::unedited(compose::content_key(&f))
         };
         let Some(k) = self.composer.as_mut() else { return };
-        k.from_index = idx;
-        if let Some((name, email)) = over { k.note = format!("Sending as {name} <{email}>"); }
+        // what the user picked meanwhile stays
+        if !k.from_chosen {
+            k.from_index = idx;
+            if let Some((name, email)) = &over { k.note = format!("Sending as {name} <{email}>"); k.note_error = false; }
+            k.from_override = over;
+        }
         // the signature goes in while nothing is typed (it does not count as an edit)
         if unedited && compose::apply_signature(idx as i32) {
             k.body.set_text(&crate::rte::to_text());
@@ -222,8 +249,9 @@ impl Shell {
         let Some(name) = k.name.clone() else { return false };
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         match name {
-            KeyName::Enter if k.mods.ctrl => { self.composer_act(cx, CPart::Send); true }
-            KeyName::Escape if self.composer.as_ref().is_some_and(|c| !c.any_menu_open()) => { self.composer_act(cx, CPart::Close); true }
+            // a held key repeats: only the press itself sends (a repeat would confirm a warning)
+            KeyName::Enter if k.mods.ctrl => { if !k.repeat { self.composer_act(cx, CPart::Send); } true }
+            KeyName::Escape if focused.is_some() && !k.repeat && self.composer.as_ref().is_some_and(|c| !c.any_menu_open()) => { self.composer_act(cx, CPart::Close); true }
             KeyName::Enter | KeyName::Space if matches!(focused, Some(p) if !matches!(p, CPart::Field(_) | CPart::Body)) => {
                 self.focus.key_used();
                 self.composer_act(cx, focused.unwrap());
@@ -234,8 +262,9 @@ impl Shell {
     }
 
     pub(super) fn composer_act(&mut self, cx: &mut Cx<'_, Msg>, part: CPart) {
-        let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
-        if busy && part != CPart::Close { return; }
+        // while a send or a discard runs nothing else may; Close waits only for a save
+        let busy = self.composer.as_ref().and_then(|c| c.busy);
+        if busy.is_some() && !(part == CPart::Close && busy == Some("Saving\u{2026}")) { return; }
         match part {
             CPart::Send => self.compose_send(cx),
             CPart::Close => self.compose_close(cx),
@@ -267,7 +296,7 @@ impl Shell {
 
     /// The From menu chose identity `i`.
     pub(super) fn compose_from(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        if let Some(k) = self.composer.as_mut() { k.from_index = i; }
+        if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; }
         cx.request_redraw_all();
     }
 
@@ -282,7 +311,7 @@ impl Shell {
         k.show_form(&f);
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
-            SendCheck::Stop(why) => { k.note = why; k.note_error = true; }
+            SendCheck::Stop(why) => { k.busy = None; k.note = why; k.note_error = true; }
             SendCheck::Go(o, delay) => {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
@@ -293,6 +322,9 @@ impl Shell {
                     of: k.of.clone(),
                     fields: Fld::ALL.map(|f| k.text(f).to_string()),
                     body: k.body.text().to_string(),
+                    from_index: k.from_index,
+                    from_override: k.from_override.clone(),
+                    state: compose::snapshot(),
                 };
                 let gen = crate::autosave::begin();
                 match &self.session {
@@ -321,10 +353,11 @@ impl Shell {
     }
 
     fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, r: Result<Option<String>, String>, delay: u64, mut snap: Sent) {
+        let ours = crate::autosave::gen() == gen && self.composer.is_some();
         crate::autosave::finish(gen, None);
         match r {
             Ok(sub) => {
-                self.composer_gone(cx);
+                if ours { self.composer_gone(cx); }
                 match sub {
                     Some(s) if delay > 0 => {
                         snap.submission = s;
@@ -338,7 +371,10 @@ impl Shell {
                 if self.demo { self.status = format!("Demo: {}", self.status); }
             }
             Err(e) => {
-                if let Some(k) = self.composer.as_mut() { k.busy = None; k.note = format!("Not sent: {e}"); k.note_error = true; }
+                match self.composer.as_mut().filter(|_| ours) {
+                    Some(k) => { k.busy = None; k.note = format!("Not sent: {e}"); k.note_error = true; }
+                    None => self.status = format!("Not sent: {e}"),
+                }
             }
         }
         cx.request_redraw_all();
@@ -360,6 +396,13 @@ impl Shell {
     /// Undo send: the held submission is cancelled and the composer comes back as it was.
     pub(super) fn undo_send(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { self.undo = None; return false; }
+        if self.undo.is_none() { return false; }
+        // the message comes back into the composer: not over one being written
+        if self.composer.is_some() {
+            self.status = "Close the message you are writing to undo the send.".into();
+            cx.request_redraw_all();
+            return true;
+        }
         let Some(u) = self.undo.take() else { return false };
         if Instant::now() >= u.until { return false; }
         self.status = "Undoing\u{2026}".into();
@@ -371,7 +414,7 @@ impl Shell {
                     let r = c.cancel_submission(&sub);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.undone(cx, r.map(|_| ()), u);
+                        sh.undone(cx, r, u);
                     });
                 });
             }
@@ -379,23 +422,41 @@ impl Shell {
             Session::Restoring | Session::SignIn(_) => {}
             Session::Demo { .. } => {
                 self.demo_out.sent.pop();
-                self.undone(cx, Ok(()), u);
+                self.undone(cx, Ok(None), u);
             }
         }
         cx.request_redraw_all();
         true
     }
 
-    fn undone(&mut self, cx: &mut Cx<'_, Msg>, r: Result<(), String>, u: Sent) {
+    /// The send was taken back: the server put the message back in Drafts as `draft` (its id).
+    fn undone(&mut self, cx: &mut Cx<'_, Msg>, r: Result<Option<String>, String>, u: Sent) {
         match r {
-            Ok(()) => {
+            Ok(draft) => {
                 self.status = "Sending undone.".into();
-                // the composer again, as it was (a new one: the server's draft went with the send)
                 let mut o = compose::Opening::default();
                 [o.to, o.cc, o.bcc, o.subject] = u.fields.clone();
-                if self.composer.is_none() {
-                    crate::rte::set_doc(crate::rte::model::Doc::from_text(&u.body));
-                    self.open_composer(cx, &u.title, &u.of, o);
+                if self.composer.is_some() {
+                    // opened meanwhile (the hop came late): the message stays in Drafts
+                    self.status = "Sending undone: the message is in Drafts.".into();
+                    return cx.request_redraw_all();
+                }
+                // the composer again with what it was sent with: threading, attachments,
+                // identities and From; the draft is the one the server restored
+                compose::restore(u.state);
+                let _ = compose::take_draft_id();
+                crate::rte::set_doc(crate::rte::model::Doc::from_text(&u.body));
+                self.open_composer(cx, &u.title, &u.of, o, false);
+                if let Some(k) = self.composer.as_mut() {
+                    k.from_index = u.from_index;
+                    k.from_override = u.from_override;
+                    k.from_chosen = true;
+                    let gen = k.gen;
+                    if let Some(id) = draft {
+                        compose::set_draft_id(&id, gen);
+                        let f = k.form();
+                        crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
+                    }
                 }
             }
             Err(e) => self.status = format!("Could not undo: {e}"),
@@ -512,11 +573,13 @@ impl Shell {
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
+                let gen = crate::autosave::gen();
                 if let Some(k) = self.composer.as_mut() { k.note = "Uploading\u{2026}".into(); k.note_error = false; }
                 std::thread::spawn(move || {
                     let (atts, err) = compose::upload_files(&c, files);
                     post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) || sh.composer.is_none() { return; }
+                        // only into the composer it was picked for
+                        if !sh.is_live(&c) || sh.composer.as_ref().is_none_or(|k| k.gen != gen) || crate::autosave::gen() != gen { return; }
                         compose::add_attachments(atts);
                         if let Some(k) = sh.composer.as_mut() {
                             match err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() }
