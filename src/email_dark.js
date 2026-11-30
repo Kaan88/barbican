@@ -67,7 +67,8 @@
     if (c.a === 0) return c;
     var x = toLch(c);
     if (x.l <= BG_DARK_L || x.c >= VIVID_CHROMA) return c;
-    var l = x.l >= 0.7 ? BG_WHITE_L + (1 - x.l) * 0.6 : BG_DARK_L - ((x.l - BG_DARK_L) / (0.7 - BG_DARK_L)) * (BG_DARK_L - 0.38);
+    // the two ranges meet at L 0.7 (white maps onto the canvas, 0.7 onto 0.18 above it)
+    var l = x.l >= 0.7 ? BG_WHITE_L + (1 - x.l) * 0.6 : BG_DARK_L - ((x.l - BG_DARK_L) / (0.7 - BG_DARK_L)) * (BG_DARK_L - (BG_WHITE_L + 0.18));
     return fromLch({ l: l, c: x.c, h: x.h }, c.a);
   }
   function ensure(c, bg, min) {

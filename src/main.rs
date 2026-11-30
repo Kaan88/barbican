@@ -172,6 +172,18 @@ mod reader_page_tests {
         set_dark(true);
     }
 
+    #[test]
+    fn a_light_mail_in_the_dark_app_sits_on_the_light_page() {
+        // dark app, "Always show emails in light mode", a mail with no background: dark text on
+        // the light page colour, never on the dark one
+        let prefs: settings::Snapshot = std::sync::Arc::new(serde_json::from_str(r#"{"emailAlwaysLightMode":true}"#).unwrap());
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        set_dark(true);
+        let (h, _, bg) = page("<p style=\"color:#333\">x</p>", false, true, &prefs, &a);
+        assert_eq!(bg, "#fbfbfb");
+        assert!(h.contains("color:#111;background:#fbfbfb") && !h.contains("#202020"), "{h}");
+    }
+
     fn html_msg(html: &str) -> Value {
         json!({
             "htmlBody": [{"partId": "1", "type": "text/html"}],
@@ -477,13 +489,13 @@ pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, 
     })
 }
 
-/// HTML without colours, backgrounds or a stylesheet: simple prose (most personal mail).
 /// Whether a mail paints a background of its own (then it keeps the white it was made on).
 fn html_sets_background(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
     l.contains("background") || l.contains("bgcolor")
 }
 
+/// HTML without colours, backgrounds or a stylesheet: simple prose (most personal mail).
 fn html_uncolored(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
     !["color", "background", "<style", "<font", "<svg", "<body"].iter().any(|k| l.contains(k))
@@ -539,10 +551,10 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // form, or a script read from a CRLF checkout (include_str!) is blocked
     let script = script.map(|s| s.replace("\r\n", "\n").replace('\r', "\n"));
     let has_script = script.is_some();
-    // the accessibility override paints its own page colour (a11y.rs)
-    // the page colour (mailview::reader_bg) under everything the reader paints itself; white only
-    // under a light mail that brings its own colours
-    let bg = if dark && a.override_active() { "#0a0a0a" } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND } else if plain || !html_sets_background(body) { mailview::reader_bg() } else { "#ffffff" };
+    // the accessibility override paints its own page colour (a11y.rs); otherwise the page colour
+    // of the theme the mail is shown in (a light mail in the dark app, "Always show emails in light
+    // mode", takes the light one), white only under a light mail that brings its own background
+    let bg = if dark && a.override_active() { "#0a0a0a" } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND } else if plain || !html_sets_background(body) { mailview::LIGHT_PAGE } else { "#ffffff" };
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };

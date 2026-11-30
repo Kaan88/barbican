@@ -1015,10 +1015,10 @@ impl Shell {
             self.col = Colours::new(dark);
             if crate::set_dark(dark) {
                 // the page carries the theme's colours (main.rs page): the open message is shown
-                // again in the new ones, an empty view takes the new page colour
+                // again in the new ones where it was scrolled to, an empty view takes the new page colour
                 match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                     Some((html, script, bg)) => if let Some(w) = self.web.as_mut() {
-                        self.rx.seq = w.show(&html, script, bg);
+                        self.rx.seq = w.reshow(&html, script, bg);
                         self.reader.web_waiting = true;
                         // a still parked under a popup was the old theme: the page shows again
                         if !self.rx.covered { self.reader.show_still = false; }

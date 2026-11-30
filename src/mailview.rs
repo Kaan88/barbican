@@ -43,11 +43,23 @@ try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAni
 addL.call(d,'keydown',kd,true);addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'barbican-dark-pending')}catch(e){return false}}
 // the page's height, for the reader to size the body's slot to (webview.rs page_height): the
-// document's when it overflows the view, else down to the body's margin box; posted once before
-// `revealed`, then again whenever the body changes size (images, a new width)
-function height(f){try{var d=f.contentDocument,w=gView.call(d),sh=gDE.call(d).scrollHeight;if(sh>w.innerHeight+1)return sh;
-var b=gBody.call(d),r=EP.getBoundingClientRect.call(b),mb=parseFloat(w.getComputedStyle(b).marginBottom)||0;return Math.ceil(r.bottom+mb+(w.scrollY||0))}catch(e){return 0}}
-function watch(f,s){var last=-1;function m(first){if(seq!==s||cur!==f)return;var h=height(f);if(h===last)return;last=h;post((first?'height:':'resize:')+s+':'+h)}
+// bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
+// margin stays above it instead of collapsing through the body), plus the body's own bottom edge
+// and anything positioned that reaches lower. Everything is read through the saved prototypes and
+// the shell's own getComputedStyle. Posted once before `revealed`, then whenever the body changes
+// size; a height that comes back after another (a scrollbar that comes and goes) settles on the
+// larger and only grows from there.
+var gCS=window.getComputedStyle,mkEl=DP.createElement,addC=Node.prototype.appendChild,gBCR=EP.getBoundingClientRect,
+gST=Object.getOwnPropertyDescriptor(EP,'scrollTop').get;
+function height(f){try{var d=f.contentDocument,b=gBody.call(d),top=gST.call(gDE.call(d))||0;
+if(!f._sent){var x=mkEl.call(d,'div');x.style.cssText='clear:both;display:block;height:1px;margin:0;padding:0;border:0;visibility:hidden';addC.call(b,x);f._sent=x}
+var cs=gCS(b),h=gBCR.call(f._sent).bottom+top+(parseFloat(cs.paddingBottom)||0)+(parseFloat(cs.borderBottomWidth)||0)+(parseFloat(cs.marginBottom)||0);
+var pos=qsa.call(d,'body *');for(var i=0;i<pos.length&&i<4000;i++){var p=gCS(pos[i]).position;if(p==='absolute'||p==='fixed'){var r=gBCR.call(pos[i]);if(r.height>0)h=Math.max(h,r.bottom+top)}}
+return Math.ceil(h)}catch(e){return 0}}
+// wider than the view (a fixed-width newsletter): the reader gives it its full width
+function wide(f){try{var e=gDE.call(f.contentDocument);return gSW.call(e)>gCW.call(e)+1?1:0}catch(e){return 0}}
+function watch(f,s){var last=-1,seen={},floor=0;function m(first){if(seq!==s||cur!==f)return;var h=height(f);
+if(seen[h]&&h!==last)floor=Math.max(floor,last,h);seen[h]=1;h=Math.max(h,floor);if(h===last)return;last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
 m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}}
 window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
@@ -60,7 +72,9 @@ addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.s
 if(d&&laidOut(d)){fix(d);requestAnimationFrame(ready);return}
 requestAnimationFrame(poll)})();},
 reveal:function(s){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
+if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
 f.style.visibility='visible';if(cur)cur.remove();cur=f;watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
+keep:function(){if(nxt)nxt._keep=1},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
 // the Files preview: Left / Right go back to the app (previous / next file), scroll keys sent from it
@@ -77,10 +91,13 @@ if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.d
 requestAnimationFrame(function(){post('revealed:'+s)})}
 };post('shell')})();"#;
 
+/// The light page colour (tokens.css --page, light): under a mail shown light.
+pub const LIGHT_PAGE: &str = "#fbfbfb";
+
 /// The reader's background in the current theme: the page colour (`pal.page`, tokens.css --page),
 /// so a mail's body sits on the same colour as the reader's header around it.
 pub fn reader_bg() -> &'static str {
-    if crate::DARK.with(|d| d.get()) { "#202020" } else { "#fbfbfb" }
+    if crate::DARK.with(|d| d.get()) { "#202020" } else { LIGHT_PAGE }
 }
 
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page

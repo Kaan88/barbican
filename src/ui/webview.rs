@@ -26,6 +26,12 @@ use mdshared_ui::keys::{KeyName, Mods};
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static HEIGHT_OF: AtomicU64 = AtomicU64::new(0);
 static HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// The show that turned out wider than its view (kept for the show: a wide slot must not narrow
+/// again when the page then fits it).
+static WIDE_OF: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the page on screen is wider than the body column (it gets the reader's full width).
+pub fn page_wide() -> bool { let w = WIDE_OF.load(Ordering::Relaxed); w != 0 && w == SHOWN.load(Ordering::Relaxed) }
 
 /// The page height of the show on screen, once the shell measured it.
 pub fn page_height() -> Option<f32> {
@@ -35,10 +41,12 @@ pub fn page_height() -> Option<f32> {
 
 fn shown(seq: u64) { SHOWN.store(seq, Ordering::Relaxed); }
 
-/// "s:h" from the shell: show `s` measures `h` px. Answers the show.
+/// "s:h:w" from the shell: show `s` measures `h` px, and is wider than its view when `w` is 1.
+/// Answers the show.
 fn measured(spec: &str) -> Option<u64> {
-    let (s, h) = spec.split_once(':')?;
-    let (s, h) = (s.parse::<u64>().ok()?, h.parse::<f32>().ok()?);
+    let mut it = spec.split(':');
+    let (s, h) = (it.next()?.parse::<u64>().ok()?, it.next()?.parse::<f32>().ok()?);
+    if it.next() == Some("1") { WIDE_OF.store(s, Ordering::Relaxed); }
     if !h.is_finite() || h < 0.0 { return None; }
     HEIGHT.store(h.min(1.0e7) as u32, Ordering::Relaxed);
     HEIGHT_OF.store(s, Ordering::Relaxed);
@@ -332,6 +340,16 @@ mod imp {
             self.seq
         }
 
+        /// Shows the open message again (new colours), at the scroll position it had.
+        pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+            self.seq += 1;
+            let js = format!("window.__bb.show({},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+                serde_json::Value::from(crate::mailview::mail_sandbox(script)));
+            self.run(js);
+            super::shown(self.seq);
+            self.seq
+        }
+
         /// Show `n` is laid out: swap it in (a later show wins).
         pub fn reveal(&mut self, n: u64) {
             if n == self.seq { let _ = self.view.evaluate_script(&format!("window.__bb.reveal({n})")); }
@@ -417,6 +435,7 @@ impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
+    pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reveal(&mut self, _n: u64) {}
     pub fn blank(&mut self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}

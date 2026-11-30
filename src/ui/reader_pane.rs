@@ -729,7 +729,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
     // in from there, so the slot starts that much to the left
-    rd.geo.body = if web { Rect::new(body_x - WEB_MARGIN, body_y, body_w + WEB_MARGIN, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
+    // a page wider than that column (a fixed-width newsletter) takes the reader's full width
+    let wide = web && super::webview::page_wide();
+    rd.geo.body = if wide { Rect::new(pad / 2.0, body_y, w - pad, body_h) } else if web { Rect::new(body_x - WEB_MARGIN, body_y, body_w + WEB_MARGIN, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
     let (ox, oy) = rd.scroll.offset();
     let (ox, oy) = (ox as f32, oy as f32);
     let to_screen = move |r: Rect| Rect::new(r.x + view.x - ox, r.y + view.y - oy, r.w, r.h);
