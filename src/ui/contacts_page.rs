@@ -820,9 +820,9 @@ impl Page {
         }
         // the inputs' menus, over everything
         let win = r;
-        self.search_input.draw_menu(p, &pal, win);
-        if let Some((_, _, i)) = self.name_edit.as_mut() { i.draw_menu(p, &pal, win); }
-        self.group_add_input.draw_menu(p, &pal, win);
+        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, win);
+        if let Some((_, _, i)) = self.name_edit.as_mut() { crate::ui::elevation::draw_field_menu(i, p, &pal, win); }
+        crate::ui::elevation::draw_field_menu(&mut self.group_add_input, p, &pal, win);
     }
 
     fn look(&self, h: Hit) -> button::Look { button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() } }

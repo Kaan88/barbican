@@ -3060,11 +3060,11 @@ impl App for Shell {
             m.draw_in(p, &pal, area);
         }
         self.paint_tag_dots(p);
-        self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         if self.signed_out() {
-            for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+            for (_, input) in self.signin.fields.iter_mut() { crate::ui::elevation::draw_field_menu(input, p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {

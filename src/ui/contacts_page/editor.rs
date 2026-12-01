@@ -433,7 +433,7 @@ impl Editor {
         hits.push((Hit::EdSave, sr));
         // the boxes' own menus last
         let win = area;
-        for i in &mut self.inputs { i.i.draw_menu(p, &pal, win); }
+        for i in &mut self.inputs { crate::ui::elevation::draw_field_menu(&mut i.i, p, &pal, win); }
         self.notes.draw_menu(p, &pal, win);
     }
 

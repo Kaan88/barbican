@@ -1612,9 +1612,9 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
 
 /// Draws the fields' and the body's edit menus (last, over everything).
 pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer) {
-    for (_, i) in c.fields.iter_mut() { i.draw_menu(p, pal, window); }
-    if let Some((_, i)) = c.find.as_mut() { i.draw_menu(p, pal, window); }
-    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { i.draw_menu(p, pal, window); } }
+    for (_, i) in c.fields.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
+    if let Some((_, i)) = c.find.as_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
+    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); } }
     c.body.draw_menu(p, pal, window);
     // the send warnings dialog over everything (B3's dialog helper can take this over)
     let hc = c.high_contrast;

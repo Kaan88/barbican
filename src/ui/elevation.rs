@@ -63,6 +63,21 @@ fn cast_at(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32, scale: f32
 /// shadow). The toolkit's own menu shadow can only be set by `shadow_strength`, which steps coarsely.
 pub fn menu(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MENU); }
 
+/// A text field's right-click menu, drawn with the shadow cast here (`FieldInput::draw_menu` would
+/// use the toolkit's, which steps coarsely at a strength under 1). Same as the window's menu.
+pub fn draw_field_menu(input: &mut mdshared_ui::textfield::FieldInput, p: &mut Painter, pal: &mdshared_ui::theme::Palette, window: Rect) {
+    if let Some(c) = input.menu_mut() {
+        c.place_in(p, window);
+        for k in 0..c.depth() {
+            let Some(m) = c.menu_mut(k) else { continue };
+            let mut l = m.look();
+            if l.shadow || l.soft_shadow { l.shadow = false; l.soft_shadow = false; m.set_look(l); }
+            menu(p, m.rect(), l.radius, pal.dark);
+            m.draw_in(p, pal, window);
+        }
+    }
+}
+
 pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, LOW); }
 pub fn mid(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MID); }
 pub fn high(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, HIGH); }
