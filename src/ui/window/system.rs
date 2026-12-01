@@ -385,7 +385,7 @@ impl Shell {
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
         let owner = self.reminder_owner().unwrap_or_default();
-        let target = notices::calendar_target(&owner);
+        let target = reminder_target(&self.reminder_login());
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
@@ -402,6 +402,15 @@ impl Shell {
         match &self.session {
             Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| reminders::owner_key("demo", &a.email)),
             _ => self.reminders.as_ref().map(|r| r.owner.clone()),
+        }
+    }
+
+    /// The login the account's mail entries carry (what sign-out forgets by), not the owner key.
+    fn reminder_login(&self) -> String {
+        match &self.session {
+            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| a.email).unwrap_or_default(),
+            Session::Live { client, .. } => crate::unified::login_of(client),
+            _ => String::new(),
         }
     }
 
@@ -549,4 +558,26 @@ impl Shell {
     }
 
     pub(super) fn desk_new() -> Desk { Desk::new(crate::automation::enabled()) }
+}
+
+/// The centre entry target of a calendar notice: the account's login, as sign-out matches it.
+fn reminder_target(login: &str) -> String { notices::calendar_target(login) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_target_uses_the_login_so_sign_out_drops_it() {
+        // a live runner's owner key is "<base>|<user>", lowercased: not what sign-out is given
+        let owner = reminders::owner_key("https://Mail.X.test/", "Alice@X.test");
+        let login = "alice@x.test";
+        assert_ne!(reminder_target(&owner), reminder_target(login));
+        let mut c = notices::Center::default();
+        c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Standup", "in 5 min", &reminder_target(login), 1);
+        c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Other", "in 5 min", &reminder_target("bob@x.test"), 2);
+        c.drop_accounts(&[login, "alice@x.test"]);
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.entries[0].title, "Other");
+    }
 }
