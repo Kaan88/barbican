@@ -367,6 +367,7 @@ impl Shell {
         // the invitation (the card with its own buttons) goes last, as in the mock
         v.sort_by_key(|b| b.actions.len() > 2);
         self.reader.banners = v;
+        self.reader.unsub_tip = crate::reader::unsub_link();
     }
 
     /// A banner's button.
@@ -396,7 +397,7 @@ impl Shell {
                 }
             }
             ("spam", a) => { let a = a.to_string(); self.act(cx, vec![id.clone()], &a); }
-            ("unsub", "start") => step(Banner::Unsubscribe, Step::Confirm),
+            ("unsub", "start") => self.unsub_start(&id),
             ("unsub", "cancel") => step(Banner::Unsubscribe, Step::Idle),
             ("unsub", "dismiss") => crate::reader::hide_unsubscribe(),
             ("unsub", "confirm") => self.unsubscribe(cx, &id),
@@ -431,6 +432,8 @@ impl Shell {
     fn on_server(&mut self, id: &str, b: Banner, done: &str, work: impl FnOnce(&jmap::Client, &Value) -> Result<(), String> + Send + 'static) {
         let Session::Live { client, .. } = &self.session else {
             crate::reader::set_banner_step(id, b, Step::Done(format!("{done} (Demo: nothing was sent.)")));
+            // a finished unsubscribe is said as a toast: its banner is gone
+            if matches!(b, Banner::Unsubscribe) { self.status = format!("{done} (Demo: nothing was sent.)"); }
             self.rx.last.push_str(" (demo)");
             // the demo's report applies the local move, so it can be seen
             if matches!(b, Banner::Phishing) && matches!(self.session, Session::Demo { .. }) { self.phishing_done_demo(id); }
@@ -442,6 +445,7 @@ impl Shell {
             let res = work(&c, &m);
             post::hop(move |sh, cx| {
                 let ok = res.is_ok();
+                if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone(); }
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
                 let open = crate::reader::set_banner_step(&id, b, s);
                 // the report moved the message to Junk on the server: this side follows
@@ -477,15 +481,25 @@ impl Shell {
         self.rx.last.push_str(if moved { " (moved to Junk)" } else { " (marked; already in Junk)" });
     }
 
+    /// The header's "Unsubscribe" link: the confirm step (what goes where) shows as a banner.
+    fn unsub_start(&mut self, id: &str) { crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Confirm); }
+
+    /// The list's name for the toast: the sender's name, else its address.
+    fn unsub_list(&self) -> String {
+        self.reader.head.as_ref().map(|h| if h.from.is_empty() { h.email.clone() } else { h.from.clone() }).unwrap_or_default()
+    }
+
     fn unsubscribe(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         use crate::reader::UnsubHow;
+        let done = format!("Unsubscribed from {}.", self.unsub_list());
         match crate::reader::unsub_how() {
-            Some(UnsubHow::Post(url)) => self.on_server(id, Banner::Unsubscribe, "Unsubscribed.", move |_, _| crate::reader::one_click_post(&url)),
+            Some(UnsubHow::Post(url)) => self.on_server(id, Banner::Unsubscribe, &done, move |_, _| crate::reader::one_click_post(&url)),
             Some(UnsubHow::Browser(url)) => {
                 self.follow_link(cx, &url);
-                crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Done("The unsubscribe page was opened in the browser.".into()));
+                crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Done(done.clone()));
+                self.status = "The unsubscribe page was opened in the browser.".into();
             }
-            Some(UnsubHow::Mail { to, subject, body }) => self.on_server(id, Banner::Unsubscribe, "The unsubscribe email was sent.", move |c, m| crate::reader::send_unsubscribe(c, m, to, subject, body)),
+            Some(UnsubHow::Mail { to, subject, body }) => self.on_server(id, Banner::Unsubscribe, &done, move |c, m| crate::reader::send_unsubscribe(c, m, to, subject, body)),
             Some(UnsubHow::Invalid(e)) => { crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Failed(e)); }
             None => {}
         }
@@ -1177,6 +1191,13 @@ impl Shell {
                 if let Some(v) = self.reader.banners.get(b as usize) { self.rx.closed.insert(v.key.clone()); }
                 self.refresh_banners();
             }
+            Part::Unsub => {
+                let id = self.reader.guard.current().unwrap_or("").to_string();
+                self.rx.last = "unsub start".into();
+                self.unsub_start(&id);
+                self.refresh_banners();
+                cx.request_redraw_all();
+            }
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),
@@ -1501,6 +1522,13 @@ impl Shell {
                 let found = self.reader.banners.iter().enumerate().find(|(_, b)| b.key == key)
                     .and_then(|(bi, b)| b.actions.iter().position(|a| a.0 == act).map(|ai| (bi, ai)));
                 match found {
+                    None if key == "unsub" && act == "start" && self.reader.unsub_tip.is_some() => {
+                        let id = self.reader.guard.current().unwrap_or("").to_string();
+                        self.unsub_start(&id);
+                        self.refresh_banners();
+                        cx.request_redraw_all();
+                        "ok unsub start".into()
+                    }
                     Some((bi, ai)) => { self.banner_action(cx, bi, ai); format!("ok {}", self.rx.last) }
                     None if act == "close" => {
                         self.rx.closed.insert(key.to_string());

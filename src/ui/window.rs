@@ -3006,6 +3006,9 @@ impl App for Shell {
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }
         if self.list_shown() { self.draw_head_tip(p, w, h); }
         if self.composer.is_some() { self.draw_comp_tip(p, w, h); }
+        if let (Some(Target::Part(rp::Part::Unsub)), Some(tip)) = (self.hover, self.reader.unsub_tip.as_ref()) {
+            if let Some(r) = self.reader.part_rect(rp::Part::Unsub) { Bubble::tip(p, tip, r, w, h).draw(p, &self.col.pal); }
+        }
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);

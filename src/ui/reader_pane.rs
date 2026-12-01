@@ -267,6 +267,8 @@ pub enum Part {
     /// Banner `n`'s action `i`.
     Banner(u8, u8),
     BannerClose(u8),
+    /// The header's "Unsubscribe" link.
+    Unsub,
     /// The attachment card `n` (opens it) and its save button.
     Att(u16),
     AttSave(u16),
@@ -386,6 +388,8 @@ pub struct Reader {
     /// The body shows in the HTML view (else as text).
     pub html: bool,
     pub banners: Vec<BannerView>,
+    /// The header's "Unsubscribe" link (a list message): its tooltip.
+    pub unsub_tip: Option<String>,
     /// The conversation's other messages, oldest first, and whether all are shown.
     pub thread: Vec<ThreadRow>,
     pub thread_all: bool,
@@ -423,6 +427,7 @@ impl Reader {
             selecting: false,
             html: false,
             banners: Vec::new(),
+            unsub_tip: None,
             thread: Vec::new(),
             thread_all: false,
             still: None,
@@ -986,8 +991,19 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let date_w = p.measure(Face::Ui, m.text_small, &head.date);
     let tw = (date_right - tx - date_w - 12.0).max(40.0);
     let nw = p.text(Face::Semibold, m.text, tx, from_y + 10.0, &head.from, pal.text, tw);
+    // a list message's quiet "Unsubscribe" link, right after the address (muted, the accent on hover)
+    let link_w = if rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
+    let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
+    let mut after = tx + nw;
     if !head.email.is_empty() && head.email != head.from {
-        p.text(Face::Ui, m.text_small, tx + nw + 8.0, from_y + 10.0, &format!("<{}>", head.email), pal.muted, tw - nw - 8.0);
+        let ew = p.text(Face::Ui, m.text_small, tx + nw + 8.0, from_y + 10.0, &format!("<{}>", head.email), pal.muted, (tw - nw - 8.0 - reserve).max(20.0));
+        after = tx + nw + 8.0 + ew;
+    }
+    if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
+        let r = Rect::new(after + 10.0, from_y + 8.0, link_w, 18.0);
+        let hot = rd.hover_part == Some(Part::Unsub);
+        p.text(Face::Ui, m.text_small, r.x, from_y + 10.0, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
+        rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
     }
     p.text_right(Face::Ui, m.text_small, date_right, from_y + 10.0, &head.date, pal.muted);
     if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }

@@ -155,6 +155,10 @@ pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
     m["htmlBody"] = json!([{"partId": "1", "type": "text/plain"}]);
     m["bodyValues"] = json!({"1": {"value": text}});
     if k == 0 && crate::ui::demo::mockup_banners() { banners(&mut m, &text); }
+    // the digest is a mailing-list message: its header row shows the quiet Unsubscribe link
+    if k == 2 {
+        m["headers"] = json!([{"name": "List-Unsubscribe", "value": "<https://news.example.net/unsub?u=42>"}, {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"}]);
+    }
     m
 }
 

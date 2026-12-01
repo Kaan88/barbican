@@ -437,6 +437,8 @@ mark.find.cur { background: var(--find-current); }
 .rfrom .who { flex: 1; min-width: 0; }
 .rfrom .who .n { font-weight: var(--weight-semibold); }
 .rfrom .who .a { color: var(--muted); font-size: var(--sizes-text-small); }
+.rfrom .who .a.unsub { cursor: pointer; }
+.rfrom .who .a.unsub:hover { color: var(--accent); }
 .rfrom .when { color: var(--muted); font-size: var(--sizes-text-small); white-space: nowrap; }
 .rbody { padding: 4px 24px 24px 76px; font-size: 14px; line-height: 1.6; color: var(--text); }
 .rbody p { margin: 0 0 12px; max-width: 640px; }

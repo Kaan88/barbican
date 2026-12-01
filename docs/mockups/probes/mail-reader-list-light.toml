@@ -1,0 +1,43 @@
+# List message (mail-reader-list), light: no banner; the quiet "Unsubscribe" link after the sender address (muted, not the accent until hovered).
+# On the mockup demo (MDMAIL_DEMO=mockups) the open message is row 2, The Example Digest.
+mock = "mail-reader-list"
+theme = "light"
+steps = ["open 2", "sleep 1.5", "theme light", "sleep 1.5"]
+
+[[probe]]
+id = "L.page"
+pkg = "L"
+kind = "color"
+at = [700, 600]
+token = "--page"
+tol = 3
+
+# the link is muted text in the header row, to the right of the address
+[[probe]]
+id = "L.link-muted"
+pkg = "L"
+kind = "present"
+rect = [1010, 136, 1090, 158]
+token = "--muted"
+ctol = 20
+min = 12
+
+# not hovered: no accent in the header row
+[[probe]]
+id = "L.link-not-accent"
+pkg = "L"
+kind = "absent"
+rect = [900, 136, 1100, 158]
+token = "--accent"
+ctol = 3
+max = 0
+
+# no infobar (its info fill, thousands of px) under the sender row: the banner is gone; a few px are text fringes
+[[probe]]
+id = "L.no-banner"
+pkg = "L"
+kind = "absent"
+rect = [742, 176, 1256, 300]
+hex = "#eef5fc"
+ctol = 2
+max = 60
