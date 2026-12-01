@@ -409,7 +409,7 @@ impl Shell {
     }
 
     /// Whether the list pane is drawn (the mail view, signed in, no message over it).
-    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && self.composer.is_none() }
+    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && !self.comp_full() }
 
     /// Whether the reader is drawn.
     fn reader_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading) && self.composer.is_none() }
@@ -2135,6 +2135,10 @@ impl Shell {
         let folded = self.folded();
         let has_folders = self.has_folders();
         let (list, reader) = (self.list_shown(), self.reader_shown());
+        // an inline reply leaves the list, the folders and the search out of the focus order
+        let inline = self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.inline.is_some());
+        let keep = |id: Fid| !(inline && composing::inline_skips(id));
+        let has_search = has_search && keep(Fid::Search);
         let sign: Vec<signin::Part> = if self.signed_out() {
             let mut v: Vec<signin::Part> = Vec::new();
             for fld in self.signin.shown() {
@@ -2165,12 +2169,12 @@ impl Shell {
         if has_folders && !(settings_on && !folded) && !files_side {
             if !folded && self.show_head { f.add_in_group(Fid::GSide, Fid::Head); }
             f.add_in_group(Fid::GSide, Fid::Compose);
-            f.add_in_group(Fid::GSide, Fid::Tree);
+            if keep(Fid::Tree) { f.add_in_group(Fid::GSide, Fid::Tree); }
             f.add_in_group(Fid::GSide, Fid::Fold);
         }
         // the list and the reader only where they are drawn
-        for p in head_stops { f.add_in_group(Fid::GList, Fid::ListHead(p)); }
-        if list { f.add_in_group(Fid::GList, Fid::List); }
+        for p in head_stops { if keep(Fid::ListHead(p)) { f.add_in_group(Fid::GList, Fid::ListHead(p)); } }
+        if list && keep(Fid::List) { f.add_in_group(Fid::GList, Fid::List); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
@@ -2531,7 +2535,7 @@ impl Shell {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
-        if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
+        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         if self.forced == states::Forced::Error {
             let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
@@ -2560,7 +2564,7 @@ impl Shell {
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
-        if !self.pane_off && self.composer.is_none() {
+        if !self.pane_off && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
             splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
         }
@@ -2712,6 +2716,11 @@ impl App for Shell {
             return;
         }
         if !composer_modal && self.menu_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        // an inline reply keeps the list, the folders and the search out of reach
+        if self.menu.is_none() && !composer_modal && self.inline_guard(cx, &event) {
             self.after(cx);
             return;
         }

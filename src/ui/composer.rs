@@ -73,6 +73,12 @@ pub enum Part {
     Schedule,
     /// The "•••" pill under the body: shows or hides the trimmed quoted original.
     Quote,
+    /// Inline reply: write in the full pane instead.
+    PopOut,
+    /// The footer's priority button: Normal, High, Low.
+    Priority,
+    /// A row of the @mention list.
+    Mention(u16),
     /// The find bar: its field, previous, next, close.
     Find,
     FindPrev,
@@ -91,8 +97,37 @@ pub struct Sugg {
     pub moved: Option<i32>,
 }
 
+/// The message an inline reply is written under: the compact header over the composer
+/// (`docs/mockups/compose-inline.html`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InlineHead {
+    pub name: String,
+    pub preview: String,
+    pub when: String,
+}
+
+/// The "@" list over the body (G-075): who the typed "@query" can name.
+#[derive(Clone, Debug)]
+pub struct MentionList {
+    /// Where the "@" is in the body (a byte offset).
+    pub start: usize,
+    pub list: Vec<compose::Mention>,
+    pub hl: usize,
+    /// The arrows moved the highlight.
+    pub moved: bool,
+}
+
 /// The composer's state on screen.
 pub struct Composer {
+    /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
+    /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
+    pub inline: Option<InlineHead>,
+    /// Addresses a reply opened with (the people being answered): their chips are plain, not
+    /// marked as outside (mockup compose-inline); the send warning still counts them.
+    pub quiet: Vec<String>,
+    /// Importance (G-077): 1 high, -1 low, 0 normal.
+    pub priority: i8,
+    pub mention: Option<MentionList>,
     /// "New message", "Reply", "Reply all", "Forward", "Draft".
     pub title: String,
     /// The message it answers or forwards (empty for a new one).
@@ -201,6 +236,10 @@ impl Composer {
         let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE);
         body.set_caret(0);
         Composer {
+            inline: None,
+            quiet: Vec::new(),
+            priority: 0,
+            mention: None,
             title: title.to_string(),
             of: of.to_string(),
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
@@ -269,6 +308,7 @@ impl Composer {
     pub fn external(&self, chip: &crate::chips::RChip) -> bool {
         if chip.kind != 0 || self.own_domains.is_empty() { return false; }
         let (_, email) = crate::recipients::split_mailbox(&chip.full);
+        if self.quiet.iter().any(|q| q.eq_ignore_ascii_case(&email)) { return false; }
         let d = email.rsplit_once('@').map(|x| x.1.to_lowercase()).unwrap_or_default();
         !d.is_empty() && !crate::trust::domain_matches(&d, &self.own_domains)
     }
@@ -422,6 +462,7 @@ impl Composer {
             from_custom: self.from_override.is_some(),
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
+            priority: self.priority,
             ..Fields::default()
         }
     }
@@ -505,6 +546,7 @@ impl Composer {
     /// The focus stops, in tab order.
     pub fn stops(&self) -> Vec<Part> {
         let mut v = vec![Part::Close];
+        if self.inline.is_some() { v.push(Part::PopOut); }
         if self.over.is_some() { v.extend([Part::OverName, Part::OverAddr, Part::OverDone, Part::OverCancel]); }
         else { v.extend([Part::From, Part::Override]); }
         v.push(Part::Field(Fld::To));
@@ -515,7 +557,7 @@ impl Composer {
         if self.quote_pill() { v.push(Part::Quote); }
         // the attachments drawn (a hidden card is reached through "+N more")
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard]);
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Priority, Part::Discard]);
         v
     }
 
@@ -576,7 +618,7 @@ impl Composer {
         self.body.text().hash(&mut h);
         self.quote.as_ref().map(|q| q.open).hash(&mut h);
         compose::attachment_rows().hash(&mut h);
-        (self.from_index, &self.from_override).hash(&mut h);
+        (self.from_index, &self.from_override, self.priority).hash(&mut h);
         h.finish()
     }
 
@@ -637,6 +679,82 @@ impl Composer {
         let was = self.discard_armed.take().is_some();
         if self.note == DISCARD_NOTE { self.note.clear(); }
         was
+    }
+
+    /// Priority: Normal, then High, then Low.
+    pub fn cycle_priority(&mut self) {
+        self.priority = match self.priority { 0 => 1, 1 => -1, _ => 0 };
+        self.note.clear();
+    }
+
+    /// "High" or "Low" (empty for Normal): the footer's label.
+    pub fn priority_label(&self) -> &'static str {
+        match self.priority { 1.. => "High", ..=-1 => "Low", 0 => "" }
+    }
+
+    /// The inline reply becomes the full composer (same message, same state).
+    pub fn pop_out(&mut self) { self.inline = None; }
+
+    /// The "@" list for what is typed at the caret: recipients first, then `contacts` (name,
+    /// address) not on the message. Off, or with a selection, it is none.
+    pub fn mention_refresh(&mut self, enabled: bool, contacts: &[(String, String)]) {
+        self.mention = None;
+        if !enabled || self.body.has_selection() { return; }
+        let Some((start, q)) = compose::mention_query(self.body.text(), self.body.caret().0) else { return };
+        let recips = compose::mention_recipients(&self.recip[0], &self.recip[1]);
+        // everyone on the message, Bcc too: an "@" never offers them as someone to add
+        let on: Vec<String> = self.recip.iter()
+            .flat_map(|f| crate::recipients::expand(&crate::recipients::parse_list(f)).into_iter().map(|r| r.email))
+            .collect();
+        let list = compose::mention_suggestions(&recips, contacts, &on, &q);
+        if !list.is_empty() { self.mention = Some(MentionList { start, list, hl: 0, moved: false }); }
+    }
+
+    /// Whether the "@" list still belongs to what is at the caret (the caret may have moved).
+    pub fn mention_current(&self) -> bool {
+        let Some(mn) = self.mention.as_ref() else { return false };
+        matches!(compose::mention_query(self.body.text(), self.body.caret().0), Some((s, _)) if s == mn.start)
+    }
+
+    /// Whether Enter picks from the "@" list: with just "@" and one letter typed it is a new
+    /// line (Tab or a click picks), with two or more letters, or once the arrows moved the
+    /// highlight, it picks.
+    pub fn mention_enter_picks(&self) -> bool {
+        let Some(mn) = self.mention.as_ref() else { return false };
+        mn.moved || self.body.caret().0.saturating_sub(mn.start + 1) >= 2
+    }
+
+    /// Moves the "@" list's highlight.
+    pub fn mention_step(&mut self, down: bool) {
+        if let Some(m) = self.mention.as_mut() {
+            let n = m.list.len();
+            m.hl = if down { (m.hl + 1) % n } else { (m.hl + n - 1) % n };
+            m.moved = true;
+        }
+    }
+
+    /// Takes entry `i` of the "@" list: "@Name " goes into the body in place of the query (one
+    /// undo step), and a contact who was not on the message goes into To (or Cc).
+    pub fn mention_take(&mut self, i: usize, adds_cc: bool) -> bool {
+        let Some(mn) = self.mention.take() else { return false };
+        let Some(pick) = mn.list.get(i).cloned() else { return false };
+        let caret = self.body.caret().0;
+        let old = self.body.text().to_string();
+        if mn.start > caret || caret > old.len() { return false; }
+        let (text, at) = compose::mention_apply(&old, mn.start, caret, &pick.label);
+        let tail = old.len() - caret;
+        let ins = text[mn.start..text.len() - tail].to_string();
+        self.body.replace_range(mn.start..caret, &ins);
+        self.body.set_caret(at.min(self.body.text().len()));
+        self.body_dirty = true;
+        self.track_quote();
+        if pick.adds {
+            let f = if adds_cc { Fld::Cc } else { Fld::To };
+            let one = crate::recipients::format_recipient(&pick.name, &pick.email);
+            self.recip[f as usize] = crate::chips::commit(&self.recip[f as usize], &one);
+            if adds_cc { self.show_cc = true; }
+        }
+        true
     }
 
     /// Whether anything is typed (closing an untouched composer keeps nothing).
@@ -982,10 +1100,44 @@ fn file_tile(badge: &str) -> (Rgb, &'static str) {
     }
 }
 
-/// Draws the composer in `area` and lays out its parts (`docs/mockups/compose-new.html`: a head
+/// The inline reply's compact header over the card (kit: 10 px above and below a 24 px avatar).
+const INLINE_HEAD_H: f32 = 45.0;
+/// Glyphs the icon set lacks (16 grid): pop out to the full pane, the priority flag.
+const POP_OUT: &str = "M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9";
+const FLAG: &str = "M3.5 14V2.5M3.5 3h8l-2 3 2 3h-8";
+
+/// Draws the composer in `area`: all of it, or (an inline reply) the message's compact header and
+/// the form as a card under it (`docs/mockups/compose-inline.html`).
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+    let Some(h) = c.inline.clone() else { return draw_form(p, cols, m, area, c, look) };
+    let pal = &cols.pal;
+    p.fill(area, pal.page);
+    let bar = Rect::new(area.x, area.y, area.w, INLINE_HEAD_H);
+    let av = Rect::new(bar.x + 20.0, bar.cy() - 12.0, 24.0, 24.0);
+    avatar(p, cols, av, &h.name, look.high_contrast);
+    let nx = av.right() + 8.0;
+    let nw = p.text(Face::Semibold, m.text, nx, bar.cy(), &h.name, pal.text, bar.w * 0.4);
+    let tw = p.measure(Face::Ui, m.text_small, &h.when);
+    p.text(Face::Ui, m.text_small, bar.right() - 20.0 - tw, bar.cy(), &h.when, pal.muted, tw + 1.0);
+    let px = nx + nw + 8.0;
+    p.text(Face::Ui, m.text, px, bar.cy(), &h.preview, pal.muted, (bar.right() - 20.0 - tw - 12.0 - px).max(0.0));
+    hairline(p, pal, area.x, bar.bottom() - 1.0, area.w);
+    // the card: 12 px under the header, 16 at the sides (kit: margin 12 16, line, popup shadow)
+    let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
+    // the mock's --shadow-popup is three faint layers (3px down, 3, 9 and 16 px blur), lighter
+    // than the toolkit's popup shadow at full strength
+    p.shadow_with(card, 8.0, pal.dark, 0.4);
+    p.frame(card, 8.0, pal.page, pal.line);
+    let clip = p.clip(card.inset(1.0));
+    let r = draw_form(p, cols, m, card.inset(1.0), c, look);
+    p.restore(clip);
+    r
+}
+
+/// Draws the composer form in `area` and lays out its parts (`docs/mockups/compose-new.html`: a head
 /// bar, borderless form rows on hairlines, the body on the page, the attachment tray and the
 /// footer). Returns the body's caret (for the input method) when the body has the keyboard.
-pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
     let pal = &cols.pal;
     p.fill(area, pal.page);
     c.parts.clear();
@@ -1004,12 +1156,20 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let (x, w) = (area.x, area.w.max(200.0));
     // ---- the head: the pencil, what it is, and the way out (the draft is kept)
     let mut y = area.y;
-    p.icon(icons::EDIT, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
+    let head_glyph = match (c.inline.is_some(), c.title.as_str()) { (false, _) => icons::EDIT, (_, "Reply all") => icons::REPLY_ALL, (_, "Forward") => icons::FWD, _ => icons::REPLY };
+    p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
     p.text(Face::Semibold, m.text_body, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
     let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
     button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
     p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
     c.parts.push((Part::Close, cr));
+    if c.inline.is_some() {
+        // write in the full pane (kit: the expand button left of the close)
+        let pr = Rect::new(cr.x - 4.0 - ICON_BTN, cr.y, ICON_BTN, ICON_BTN);
+        button::draw(p, pal, pr, "", button::Kind::Subtle, lk(Part::PopOut));
+        p.icon(POP_OUT, 16.0, pr.cx(), pr.cy(), pal.text);
+        c.parts.push((Part::PopOut, pr));
+    }
     y += HEAD_H;
     hairline(p, pal, x, y - 1.0, w);
     let label_x = x + ROW_PAD;
@@ -1368,6 +1528,18 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         c.parts.push((part, r));
         bx += ICON_BTN + 4.0;
     }
+    // Priority (G-077): a flag, and what it is set to when it is not Normal
+    {
+        let label = c.priority_label();
+        let lw = if label.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text, label) + 6.0 };
+        let r = Rect::new(bx, by, ICON_BTN + lw, ICON_BTN);
+        button::draw(p, pal, r, "", button::Kind::Subtle, lk(Part::Priority));
+        let ink = if c.priority == 0 { tool_ink } else { pal.accent };
+        p.icon(FLAG, 16.0, r.x + ICON_BTN / 2.0, r.cy(), ink);
+        if lw > 0.0 { p.text(Face::Ui, m.text, r.x + ICON_BTN - 2.0, r.cy(), label, ink, lw); }
+        c.parts.push((Part::Priority, r));
+        bx += r.w + 4.0;
+    }
     // the bin (Discard) at the right, the note ("Draft saved 10:44", a warning) before it
     let dbr = Rect::new(right - ICON_BTN, by, ICON_BTN, ICON_BTN);
     button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
@@ -1401,13 +1573,42 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
             c.parts.push((Part::Sugg(i as u16), rr));
         }
     }
+    // ---- the "@" list at the caret
+    let caret_abs = caret.map(|r| Rect::new(r.x + inner.x, r.y + inner.y, r.w, r.h)).filter(|_| focused);
+    if !focused { c.mention = None; }
+    if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
+        let row_h = 36.0;
+        let shown = mn.list.len().min(6);
+        let first = mn.hl.saturating_sub(shown - 1);
+        let lw = 300.0f32.min(w - 16.0);
+        let lh = row_h * shown as f32 + 8.0;
+        let lx = cr.x.min(area.right() - lw - 8.0).max(area.x + 8.0);
+        let ly = if cr.bottom() + 4.0 + lh <= area.bottom() { cr.bottom() + 4.0 } else { (cr.y - 4.0 - lh).max(area.y) };
+        let lr = Rect::new(lx, ly, lw, lh);
+        p.shadow(lr, 8.0, pal.dark);
+        p.frame(lr, m.radius, pal.popup, pal.popup_line);
+        for (row, (i, x)) in mn.list.iter().enumerate().skip(first).take(shown).enumerate() {
+            let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + row as f32 * row_h, lr.w - 8.0, row_h);
+            if i == mn.hl || hot(Part::Mention(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
+            p.icon(icons::USER, 14.0, rr.x + 16.0, rr.cy(), pal.muted);
+            let name = if x.name.is_empty() { x.email.clone() } else { x.name.clone() };
+            let detail = if x.adds { format!("{} (adds to the message)", x.email) } else { x.email.clone() };
+            if x.name.is_empty() && !x.adds {
+                p.text(Face::Ui, m.text, rr.x + 34.0, rr.cy(), &name, pal.text, rr.w - 40.0);
+            } else {
+                p.text(Face::Ui, m.text, rr.x + 34.0, rr.y + 12.0, &name, pal.text, rr.w - 40.0);
+                p.text(Face::Ui, m.text_small, rr.x + 34.0, rr.y + 27.0, &detail, pal.muted, rr.w - 40.0);
+            }
+            c.parts.push((Part::Mention(i as u16), rr));
+        }
+    }
     // the keyboard's place on the buttons
     if look.ring {
         if let Some(r) = look.focus.filter(|f| !matches!(f, Part::Field(_) | Part::Body | Part::Find)).and_then(|f| c.rect(f)) {
             mdshared_ui::focus::draw_ring(p, pal, r, m.radius);
         }
     }
-    caret.map(|r| Rect::new(r.x + inner.x, r.y + inner.y, r.w, r.h)).filter(|_| focused)
+    caret_abs
 }
 
 /// Draws the fields' and the body's edit menus (last, over everything).
@@ -1779,6 +1980,166 @@ mod tests {
     fn sent(c: &mut Composer) -> crate::jmap::Outgoing {
         c.sync_body();
         compose::outgoing(&c.form())
+    }
+
+    fn inline_head() -> InlineHead { InlineHead { name: "Ada".into(), preview: "Lunch at one?".into(), when: "02 Mar 09:00".into() } }
+
+    #[test]
+    fn an_inline_reply_sends_the_message_the_full_composer_sends() {
+        for kind in [compose::ComposeKind::Reply, compose::ComposeKind::ReplyAll, compose::ComposeKind::Forward] {
+            let mut m = reply_msg();
+            m["references"] = serde_json::json!(["r0@x"]);
+            m["cc"] = serde_json::json!([{"name": "Basil", "email": "basil@example.org"}]);
+            let go = |inline: bool, pop: bool| {
+                let o = compose::start(kind, Some(&m), "me@example.com", &["me@example.com".to_string()]);
+                let mut c = Composer::new("Reply", "m1", &o);
+                if inline { c.inline = Some(inline_head()); }
+                type_body(&mut c, "Sounds good.");
+                if pop { c.pop_out(); assert!(c.inline.is_none()); }
+                let mut o = sent(&mut c);
+                // the same `form` too: what the checks and the draft see
+                let f = c.form();
+                o.hold_seconds = 0;
+                (o, f)
+            };
+            let (full, ff) = go(false, false);
+            let (inl, fi) = go(true, false);
+            let (popped, _) = go(true, true);
+            for (name, o) in [("inline", &inl), ("popped out", &popped)] {
+                assert_eq!((&o.to, &o.cc, &o.bcc, &o.subject), (&full.to, &full.cc, &full.bcc, &full.subject), "{kind:?} {name}: recipients and subject");
+                assert_eq!((&o.in_reply_to, &o.references, &o.answering, o.forwarding), (&full.in_reply_to, &full.references, &full.answering, full.forwarding), "{kind:?} {name}: threading");
+                assert_eq!((&o.text, &o.html), (&full.text, &full.html), "{kind:?} {name}: the body with its quote");
+                assert_eq!((o.priority, o.read_receipt, o.attachments.len()), (full.priority, full.read_receipt, full.attachments.len()));
+            }
+            assert_eq!(ff, fi, "{kind:?}: the form is the same");
+            if kind != compose::ComposeKind::Forward { assert_eq!(inl.in_reply_to, vec!["a@x".to_string()]); assert_eq!(inl.references, vec!["r0@x".to_string(), "a@x".to_string()]); }
+        }
+    }
+
+    #[test]
+    fn an_inline_reply_keeps_plain_text_mode_and_the_send_checks() {
+        let _scope = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        let mut c = opened_reply(&reply_msg());
+        c.inline = Some(inline_head());
+        type_body(&mut c, "Thanks");
+        let o = sent(&mut c);
+        assert!(o.html.is_none(), "plainTextMode sends text only, inline too");
+        assert!(o.text.contains("Thanks") && o.text.contains("> older"));
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        // the checks run on the same form: an outside recipient stops the send with its warning
+        crate::set_own_addresses(vec!["me@example.com".into()]);
+        let mut f = c.form();
+        f.typed[0] = "ivo@elsewhere.test".into();
+        f.from_index = -1;
+        let prefs = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
+        assert!(matches!(compose::check_send(&mut f, &prefs, None, ""), compose::SendCheck::Stop(_)));
+        // the inline reply has the pop out right after Close in the tab order
+        assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
+        assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
+    }
+
+    #[test]
+    fn priority_goes_out_as_x_priority_and_importance_and_normal_as_nothing() {
+        let mut c = opened_reply(&reply_msg());
+        let ident = serde_json::json!({"id": "i1", "email": "me@example.com"});
+        let headers = |c: &mut Composer| {
+            let o = sent(c);
+            let e = crate::jmap::build_email_object(&o, &ident, "mb", false, "me@example.com").unwrap();
+            (e["header:X-Priority:asText"].clone(), e["header:Importance:asText"].clone())
+        };
+        assert_eq!(headers(&mut c), (serde_json::Value::Null, serde_json::Value::Null));
+        c.cycle_priority();
+        assert_eq!((c.priority, c.priority_label()), (1, "High"));
+        assert_eq!(headers(&mut c), (serde_json::json!("1 (Highest)"), serde_json::json!("high")));
+        c.cycle_priority();
+        assert_eq!((c.priority, c.priority_label()), (-1, "Low"));
+        assert_eq!(headers(&mut c), (serde_json::json!("5 (Lowest)"), serde_json::json!("low")));
+        c.cycle_priority();
+        assert_eq!(c.priority, 0);
+        // a priority change alone is an edit worth saving
+        let before = compose::content_key(&c.form());
+        c.cycle_priority();
+        assert_ne!(before, compose::content_key(&c.form()));
+        assert_ne!(compose::cheap_key(&c.form()), { c.cycle_priority(); compose::cheap_key(&c.form()) });
+    }
+
+    #[test]
+    fn the_people_a_reply_answers_are_plain_chips_and_an_added_outsider_is_marked() {
+        let mut c = Composer::new("Reply", "m1", &opening("Ada <ada@elsewhere.test>", "", "Re: Hi"));
+        c.own_domains = vec!["example.com".into()];
+        let chip = |c: &Composer, i: usize| c.chips(Fld::To)[i].clone();
+        assert!(c.external(&chip(&c, 0)), "marked until the reply says whom it answers");
+        c.quiet = vec!["ada@elsewhere.test".into()];
+        assert!(!c.external(&chip(&c, 0)));
+        c.recip[0] = crate::chips::commit(&c.recip[0], "Ivo <ivo@elsewhere.test>");
+        assert!(c.external(&chip(&c, 1)), "someone the user added is still marked");
+    }
+
+    #[test]
+    fn enter_in_the_at_list_is_a_new_line_until_two_letters_or_an_arrow() {
+        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>, Adam West <adam@example.org>", "", "Hi"));
+        c.body.set_text("@");
+        c.body.set_caret(1);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention.is_some() && !c.mention_enter_picks(), "just the at");
+        c.body.set_text("@a");
+        c.body.set_caret(2);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention.is_some() && !c.mention_enter_picks(), "one letter: Enter is a new line");
+        c.mention_step(true);
+        assert!(c.mention_enter_picks(), "the arrows moved the highlight");
+        c.body.set_text("@ad");
+        c.body.set_caret(3);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention_enter_picks(), "two letters");
+        assert!(c.mention_take(0, false), "Tab or a click picks at any length");
+    }
+
+    #[test]
+    fn an_at_in_the_body_offers_people_and_a_pick_names_them_and_adds_a_contact() {
+        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>", "", "Hi"));
+        let contacts = vec![("Adam West".to_string(), "adam@example.net".to_string()), ("Bcc Person".to_string(), "hidden@example.net".to_string())];
+        c.recip[2] = "hidden@example.net".into();
+        c.body.set_text("Hello @ad");
+        c.body.set_caret(9);
+        c.mention_refresh(true, &contacts);
+        let labels: Vec<_> = c.mention.as_ref().unwrap().list.iter().map(|m| m.label.clone()).collect();
+        assert_eq!(labels, ["Ada", "Adam"]);
+        // off, or an address typed with an at, offers nothing
+        c.mention_refresh(false, &contacts);
+        assert!(c.mention.is_none());
+        c.body.set_text("mail ada@ad");
+        c.body.set_caret(11);
+        c.mention_refresh(true, &contacts);
+        assert!(c.mention.is_none());
+        c.body.set_text("Hello @ad");
+        c.body.set_caret(9);
+        c.mention_refresh(true, &contacts);
+        c.mention_step(true);
+        assert!(c.mention_take(1, false));
+        assert_eq!(c.body.text(), "Hello @Adam ");
+        assert_eq!(c.body.caret().0, 12);
+        assert!(c.recip[0].contains("adam@example.net"), "{}", c.recip[0]);
+        assert!(c.mention.is_none() && c.body_dirty);
+        // a recipient is named without being added again; a Cc pick opens the Cc row
+        c.body.set_text("@bas");
+        c.body.set_caret(4);
+        c.mention_refresh(true, &[("Basil Quarry".into(), "basil@example.net".into())]);
+        assert!(c.mention_take(0, true));
+        assert!(c.show_cc && c.recip[1].contains("basil@example.net"));
+        c.body.set_text("@ad");
+        c.body.set_caret(3);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention_take(0, false));
+        assert_eq!(c.recip[0].matches("ada@example.org").count(), 1);
+        // the caret moved off the query: the list is stale
+        c.body.set_text("Hi @ad");
+        c.body.set_caret(6);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention_current());
+        c.body.set_caret(2);
+        assert!(!c.mention_current());
     }
 
     #[test]
