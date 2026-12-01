@@ -11,6 +11,7 @@
 use crate::settings::{self, Settings};
 use crate::ui_types::{SettingRow, SettingTab};
 use mdshared_ui::controls::field::{self, FramedField};
+use mdshared_ui::anim::{document, fluent, Animator};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::controls::button;
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
@@ -277,6 +278,9 @@ pub struct Page {
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
     deferred: Vec<Act>,
+    /// The dropdown row the user opened and has not closed (the form keeps its menu to itself, so
+    /// this follows the presses and keys that open and close it; only the menu's fade reads it).
+    menu_row: Option<usize>,
 }
 
 impl Page {
@@ -285,11 +289,37 @@ impl Page {
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![] };
+            find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![], menu_row: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
         p
+    }
+
+    /// The page pinned under the list (Backup & reset) while no search is on.
+    fn pinned_tab(&self) -> Option<usize> {
+        if !self.query.is_empty() { return None; }
+        self.tabs.iter().position(|t| t.id == "backup")
+    }
+
+    /// Whether a dropdown's menu is open (as far as presses and keys say; see `menu_row`).
+    pub fn dropdown_open(&self) -> bool { self.menu_row.is_some() }
+
+    /// The form row of the dropdown (a choice drawn as one) whose control holds (x, y).
+    fn dropdown_at(&self, x: f32, y: f32) -> Option<usize> {
+        let n = self.form.rows().len();
+        (0..n).find(|&i| matches!(self.form.rows()[i], Row::Choice { .. }) && !self.form.is_segmented(i) && self.form.control_rect(i).contains(x, y))
+    }
+
+    /// A key that opens or closes the focused dropdown's menu.
+    fn menu_by_key(&mut self, key: &KeyName) {
+        if self.menu_row.is_some() {
+            if matches!(key, KeyName::Escape | KeyName::Enter | KeyName::Space | KeyName::Tab) { self.menu_row = None; }
+            return;
+        }
+        if !matches!(key, KeyName::Enter | KeyName::Space | KeyName::Down) { return; }
+        self.menu_row = self.form.focus_id().and_then(|id| self.form.rows().iter().position(|r| r.id() == Some(id)))
+            .filter(|&i| matches!(self.form.rows()[i], Row::Choice { .. }) && !self.form.is_segmented(i));
     }
 
     fn title_of(&self, id: &str) -> String { self.tabs.iter().find(|t| t.id == id).map(|t| t.label.clone()).unwrap_or_default() }
@@ -629,6 +659,7 @@ impl Page {
         }
         let was = self.form.focus_id();
         let enter = *key == KeyName::Enter && self.pending.is_some();
+        self.menu_by_key(key);
         let mut o = self.form.key(key, mods, typed);
         // the form's Close button is not shown: Tab goes past it
         if *key == KeyName::Tab && self.form.focus_on_close() { o = self.form.key(key, mods, typed); }
@@ -660,6 +691,8 @@ impl Page {
             if h.more.is_some_and(|m| m.contains(x, y)) { self.more_focus = true; return self.identity_menu(h.row); }
             return Act::Redraw;
         }
+        let was_open = self.menu_row.take().is_some();
+        if !was_open { self.menu_row = self.dropdown_at(x, y); }
         let o = self.form.press(x, y, mods, clicks);
         let a = if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) };
         match self.after_focus() { Act::None => a, b => b }
@@ -851,18 +884,18 @@ impl Page {
     }
 
     /// The list in `area`'s left column, the page in the rest (the side pane is folded).
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool) {
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool, anim: &mut Animator) {
         p.fill(area, pal.page);
         let nav = Rect::new(area.x, area.y, NAV_W.min(area.w * 0.4), area.h);
         p.fill(Rect::new(nav.right() - 1.0, nav.y, 1.0, nav.h), pal.line);
-        self.draw_list(p, pal, nav, text, radius, caret_on);
+        self.draw_list(p, pal, nav, text, radius, caret_on, anim);
         let page = Rect::new(nav.right(), area.y, (area.right() - nav.right()).max(0.0), area.h);
-        self.draw_page(p, pal, page, text, caret_on);
+        self.draw_page(p, pal, page, text, caret_on, anim);
     }
 
     /// The search field and the page list in `area` (the side pane, as in
     /// `docs/mockups/settings-shell.html`).
-    pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool) {
+    pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool, anim: &mut Animator) {
         let fr = Rect::new(area.x + 6.0, area.y + 6.0, (area.w - 16.0).max(0.0), 28.0);
         self.find_rect = fr;
         let look = field::Look { focused: self.find_focus, ..field::Look::default() };
@@ -888,11 +921,28 @@ impl Page {
             let line = nav.bottom() + 6.0;
             p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
             let r = Rect::new(nav.x + 4.0, line + 6.0, nav.w - 12.0, NAV_ROW);
-            self.draw_nav_row(p, pal, i, r, text, radius);
+            self.draw_nav_row(p, pal, i, r, text, radius, anim);
             self.nav.push((i, r));
         }
         let clip = p.clip(nav);
         let top = nav.y + 10.0;
+        // the chosen page's fill and accent bar glide to the page chosen (`fluent::MOVE`), held as
+        // the row's place in the list, so scrolling the list moves it with the rows and is no motion
+        let mut yy = top;
+        let mut chosen: Option<f32> = None;
+        for &i in &self.shown {
+            if Some(i) == pinned { continue; }
+            yy += self.nav_gap(i, filtered);
+            if i == self.tab { chosen = Some(yy); }
+            yy += NAV_ROW;
+        }
+        if let Some(c) = chosen {
+            let at = anim.value("settings-nav-y", c, fluent::MOVE);
+            p.rbox(Rect::new(nav.x + 4.0, at - self.nav_scroll, nav.w - 12.0, NAV_ROW), radius, pal.on);
+            p.rbox(Rect::new(nav.x + 8.0, at - self.nav_scroll + NAV_ROW / 2.0 - 8.0, 3.0, 16.0), 1.5, pal.accent);
+        } else if let Some(r) = pinned.filter(|&i| i == self.tab).and_then(|_| self.nav.iter().find(|(j, _)| Some(*j) == pinned).map(|(_, r)| *r)) {
+            anim.set("settings-nav-y", r.y + self.nav_scroll);
+        }
         let mut y = top - self.nav_scroll;
         for &i in &self.shown {
             if Some(i) == pinned { continue; }
@@ -906,7 +956,7 @@ impl Page {
             let r = Rect::new(nav.x + 4.0, y, nav.w - 12.0, NAV_ROW);
             y += NAV_ROW;
             if r.bottom() < nav.y || r.y > nav.bottom() { continue; }
-            self.draw_nav_row(p, pal, i, r, text, radius);
+            self.draw_nav_row(p, pal, i, r, text, radius, anim);
             // only a whole row takes a press (the automation's `settings nav` too)
             if r.y >= nav.y && r.bottom() <= nav.bottom() { self.nav.push((i, r)); }
         }
@@ -922,9 +972,13 @@ impl Page {
     }
 
     /// One page in the list: its icon and name, the selection with its accent bar.
-    fn draw_nav_row(&self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, text: f32, radius: f32) {
+    fn draw_nav_row(&self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, text: f32, radius: f32, anim: &mut Animator) {
         let t = &self.tabs[i];
-        if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 4.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
+        // the chosen row's fill is the gliding one drawn under the rows (the pinned row's own)
+        if i == self.tab && self.pinned_tab() == Some(i) { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 4.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); }
+        // the hover fill fades in and out (`document::HOVER`)
+        let h = anim.toggle(("settings-nav-hover", i), self.hover == Some(i) && i != self.tab, document::HOVER);
+        if h > 0.0 { p.rbox_a(r, radius, pal.hover, h); }
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
         p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
@@ -934,7 +988,7 @@ impl Page {
     /// The page inline, as the mockups: its title at the top left and the toolkit's inline form
     /// below it (rounded group cards, each heading above its card, an 820 px column), scrolling
     /// under the title.
-    pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, text: f32, caret_on: bool) {
+    pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, text: f32, caret_on: bool, anim: &mut Animator) {
         p.fill(page, pal.page);
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
@@ -945,7 +999,9 @@ impl Page {
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
         // the form's own scrollbar sits at this rectangle's right edge
         let body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
-        self.form.draw(p, pal, body, caret_on);
+        // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
+        // move by the toolkit's own motion (`Form::draw_animated`)
+        self.form.draw_animated(p, pal, body, caret_on, anim, "settings-form");
         self.draw_identities(p, pal, body);
     }
 }

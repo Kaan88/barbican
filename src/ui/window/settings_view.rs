@@ -323,10 +323,10 @@ impl Shell {
     }
 
     /// The side pane in the settings view: the search and the page list.
-    pub(super) fn draw_settings_list(&mut self, p: &mut Painter, f: &Frame) {
+    pub(super) fn draw_settings_list(&mut self, p: &mut Painter, f: &Frame, anim: &mut mdshared_ui::anim::Animator) {
         let (pal, m) = (self.col.pal, self.m);
         let caret = true;
-        if let Some(page) = self.settings_page.as_mut() { page.draw_list(p, &pal, f.side, m.text, m.radius, caret); }
+        if let Some(page) = self.settings_page.as_mut() { page.draw_list(p, &pal, f.side, m.text, m.radius, caret, anim); }
     }
 
     /// The settings view's events; false for what is not its own (the rail, the title row).
@@ -433,21 +433,15 @@ impl Shell {
     }
 
     /// Draws the view in the content area.
-    pub(super) fn draw_settings(&mut self, p: &mut Painter, f: &Frame) {
+    pub(super) fn draw_settings(&mut self, p: &mut Painter, f: &Frame, anim: &mut mdshared_ui::anim::Animator) {
         let pal = self.col.pal;
         let m = self.m;
         let side = self.settings_side();
         if let Some(page) = self.settings_page.as_mut() {
-            if side { page.draw_page(p, &pal, f.content, m.text, true); } else { page.draw(p, &pal, f.content, m.text, m.radius, true); }
+            if side { page.draw_page(p, &pal, f.content, m.text, true, anim); } else { page.draw(p, &pal, f.content, m.text, m.radius, true, anim); }
         }
         // the status line, as over the mail
-        if !self.status.is_empty() {
-            let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
-            let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 44.0, w, 30.0);
-            p.shadow(r, 6.0, pal.dark);
-            p.frame(r, 6.0, pal.popup, pal.line);
-            p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
-        }
+        self.draw_status_line(p, anim, f.content);
     }
 
     /// `settings [open|tab ID|tabs|rows|set N VALUE|press N|close]` for the automation channel.

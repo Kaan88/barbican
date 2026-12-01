@@ -15,6 +15,7 @@ mod files_view;
 mod calendar_view;
 mod list_head;
 mod motion;
+mod motion_settings;
 mod preload;
 mod overlays;
 mod reading;
@@ -244,6 +245,7 @@ pub struct Shell {
     preload_for: String,
     /// What moves between frames (`window/motion.rs`).
     fx: motion::Fx,
+    sfx: motion_settings::SettingsFx,
     demo_list: Option<DemoList>,
     /// The sign-in form and the server settings a sign-out resets.
     signin: SignIn,
@@ -391,6 +393,7 @@ impl Shell {
             demo_now: 0,
             preload_for: String::new(),
             fx: motion::Fx::new(),
+            sfx: motion_settings::SettingsFx::new(),
             demo_list: None,
             signin: SignIn::default(),
             srv: Default::default(),
@@ -2521,7 +2524,7 @@ impl Shell {
         p.fill(f.side, pal.title);
         cx.frost(p, f.side);
         if !self.has_folders() { return; }
-        if self.settings_side() { return self.draw_settings_list(p, f); }
+        if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
         if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() {
@@ -2710,7 +2713,7 @@ impl Shell {
         p.restore(clip);
     }
 
-    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool) {
+    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator) {
         let pal = self.col.pal;
         let m = self.m;
         // click areas of the mail view are drawn again by it, or gone
@@ -2727,7 +2730,7 @@ impl Shell {
         if let Session::Restoring = &self.session {
             return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]);
         }
-        if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
+        if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f, anim); }
         if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
         if self.cal_on() { return self.draw_calendar(p, f, focused); }
         if self.view == RailItem::Contacts && self.contacts.page.is_some() { return self.draw_contacts(p, f, focused); }
@@ -3240,6 +3243,7 @@ impl App for Shell {
         let pal = self.col.pal;
         // what changed since the last frame is saved to blend from, before this one draws
         self.motion_begin(cx, p, &f);
+        self.settings_motion_begin(cx, p, &f);
         p.fill(damage, pal.page);
         // each part is drawn only where the damage reaches it (the painter's clip is the damage)
         if meets(damage, f.title) { self.draw_title(cx, p, &f); }
@@ -3270,8 +3274,10 @@ impl App for Shell {
             }
             if meets(damage, f.content) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
-                self.draw_content(p, &f, damage, focused, hc);
+                self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 self.motion_content(cx, p);
+                self.settings_motion_content(cx, p);
+                if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
             self.motion_hover(cx, p);
@@ -3301,6 +3307,7 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
