@@ -1,4 +1,4 @@
-/* Barbican mockups, skin "Cool": a full token set with the same names as tokens.css.
+/* mdmail mockups, skin "Cool": a full token set with the same names as tokens.css.
  *
  * The toolkit's COOL scheme (appearance.rs): blue-tinted greys, blue-black text, LIGHT's accent. The dark half is invented: slate greys with a lighter blue.
  *
@@ -21,7 +21,7 @@
   --press: #d8dee5; /* skin: appearance.rs COOL */
   --on: color-mix(in srgb, var(--accent) 16%, var(--pane)); /* skin: tokens.rs accented(): on = mix(pane, accent, .16) */
   --line: #dce3eb; /* skin: appearance.rs COOL */
-  --accent: #d5254c;      /* brand crimson (tokens.css) */
+  --accent: #af553b;      /* brand accent (tokens.css) */
   --on-accent: #ffffff;
   --field: #ffffff; /* skin: appearance.rs COOL */
   --popup: #fbfcfe; /* skin: appearance.rs COOL */
