@@ -366,7 +366,9 @@ pub(crate) fn shown_body(cur: &Current, plain_view: bool) -> String {
     // a text-only message shows its text in either view
     let Some(raw) = cur.html.as_deref() else { return format!("<pre>{}</pre>", esc(&cur.text)); };
     if !plain_view {
-        return cur.sanitized.clone().unwrap_or_else(|| mailview::sanitize_mail_html_opts(raw, cur.links_off));
+        let body = cur.sanitized.clone().unwrap_or_else(|| mailview::sanitize_mail_html_opts(raw, cur.links_off));
+        // the quoted history of a reply folds behind a "•••" toggle (reader_pane::fold_html)
+        return ui::reader_pane::fold_html(&body);
     }
     let text = if cur.text.trim().is_empty() { html_to_text(raw) } else { cur.text.clone() };
     format!("<pre>{}</pre>", esc(&text))
