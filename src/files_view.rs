@@ -351,7 +351,7 @@ pub fn icon_path(kind: &str) -> &'static str {
 // ---------------------------------------------------------------- preview kinds and caps (pure)
 
 /// Bulwark FilePreviewKind (lib/file-preview.ts); SVG is split from the raster images: Bulwark
-/// shows it in an <img>, Barbican opens it in another app (see [`plan`]).
+/// shows it in an <img>, mdmail opens it in another app (see [`plan`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Image, Svg, Html, Eml, Pdf, Audio, Video, Markdown, Text, Unsupported }
 
@@ -429,7 +429,7 @@ pub fn plan(name: &str, mime: &str, size: u64) -> Plan {
 }
 
 /// Bulwark canShowThumbnail: an image file with a blob, within the thumbnail cap. SVGs keep
-/// their icon (Barbican never draws an SVG, see [`plan`]).
+/// their icon (mdmail never draws an SVG, see [`plan`]).
 pub fn can_thumb(name: &str, mime: &str, size: u64, has_blob: bool, on: bool) -> bool {
     on && has_blob && is_image_name(name) && size <= MAX_THUMB_BYTES && matches!(plan(name, mime, size), Plan::Preview(Kind::Image, true))
 }

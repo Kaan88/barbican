@@ -1,9 +1,18 @@
-//! Barbican's icon drawn from ui/barbican.svg at any size, with an optional unread badge,
-//! for the tray, the taskbar overlay and the installers' icon files. The badge digits are
-//! stroked segments, so no font has to be found on the system.
-const APP_SVG: &str = include_str!("../ui/barbican.svg");
+//! mdmail's icon ("Letter Pocket": a cream envelope with a letter on a brown tile) drawn from
+//! ui/mdmail.svg at any size, with an optional unread badge, for the tray, the taskbar overlay
+//! and the installers' icon files. ui/mdmail-16.svg is the kit's own drawing for 16 px and
+//! smaller, where the master's details blur. The badge digits are stroked segments, so no
+//! font has to be found on the system.
+const APP_SVG: &str = include_str!("../ui/mdmail.svg");
+const SMALL_SVG: &str = include_str!("../ui/mdmail-16.svg");
 
-/// Amber = attention in the design language (design/README.md).
+/// The icon drawing for a picture of `size` px: the small drawing up to 20 px.
+pub fn for_size(size: u32) -> &'static str {
+    if size <= 20 { SMALL_SVG } else { APP_SVG }
+}
+
+/// Amber = attention in the design language (design/README.md). On the brown tile it reads
+/// 3.3:1, and the badge's white ring sets it off further.
 const BADGE_FILL: &str = "#fbbf24";
 const BADGE_TEXT: &str = "#3b2503";
 
@@ -126,15 +135,19 @@ mod tests {
     fn renders_icon_and_badge() {
         let plain = render(&app_svg(0), 32).unwrap();
         assert_eq!(plain.len(), 32 * 32 * 4);
-        // the rose tile in the middle, transparent corner
+        // the brown tile at the left edge, transparent corner
         let px = |b: &[u8], x: usize, y: usize| b[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4].to_vec();
         assert_eq!(px(&plain, 0, 0)[3], 0);
-        assert_eq!(&px(&plain, 4, 16)[..3], &[0xdb, 0x2d, 0x54]);
+        assert_eq!(&px(&plain, 4, 16)[..3], &[0xa4, 0x51, 0x39]);
         let badged = render(&app_svg(3), 32).unwrap();
         assert_ne!(plain, badged);
         // amber appears in the top-right corner
         let corner = px(&badged, 26, 6);
         assert!(corner[0] > 200 && corner[1] > 150 && corner[2] < 120, "{corner:?}");
+        let small = render(for_size(16), 16).unwrap();
+        assert_eq!(small.len(), 16 * 16 * 4);
+        assert_eq!(&small[(8 * 16 + 1) * 4..(8 * 16 + 1) * 4 + 3], &[0xa4, 0x51, 0x39]);
+        assert_ne!(for_size(16), for_size(32));
         let overlay = render(&overlay_svg(12), 16).unwrap();
         assert!(overlay.chunks(4).any(|p| p[3] > 0));
     }
@@ -149,7 +162,8 @@ mod tests {
         assert_eq!(&data[38..], &[1, 2, 3, 4, 5]);
     }
 
-    /// Writes packaging/icons from the SVG: `cargo test --release write_icon_assets -- --ignored`.
+    /// Writes packaging/icons from the SVGs (tools/make-icons.ps1 runs this):
+    /// `cargo test --release write_icon_assets -- --ignored`.
     #[test]
     #[ignore]
     fn write_icon_assets() {
@@ -157,11 +171,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut ico_imgs = vec![];
         for size in [16, 24, 32, 48, 64, 128, 256, 512] {
-            let p = png(&render(APP_SVG, size).unwrap(), size);
-            std::fs::write(dir.join(format!("barbican-{size}.png")), &p).unwrap();
+            let p = png(&render(for_size(size), size).unwrap(), size);
+            std::fs::write(dir.join(format!("mdmail-{size}.png")), &p).unwrap();
             if size <= 256 { ico_imgs.push((size, p)); }
         }
-        std::fs::write(dir.join("barbican.ico"), ico(&ico_imgs)).unwrap();
-        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/barbican.svg"), dir.join("barbican.svg")).unwrap();
+        std::fs::write(dir.join("mdmail.ico"), ico(&ico_imgs)).unwrap();
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/mdmail.svg"), dir.join("mdmail.svg")).unwrap();
     }
 }

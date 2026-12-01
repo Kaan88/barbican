@@ -192,7 +192,7 @@ fn post_form(url: &str, pin: Option<(&str, std::net::SocketAddr)>) -> Result<(),
     let mut b = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("Barbican");
+        .user_agent("mdmail");
     if let Some((h, a)) = pin { b = b.resolve(h, a); }
     let http = b.build().map_err(|e| e.to_string())?;
     let r = http.post(url).header("Content-Type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().map_err(|e| e.to_string())?;

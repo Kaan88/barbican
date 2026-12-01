@@ -1,4 +1,4 @@
-/* Barbican mockups, skin "Soft": a full token set with the same names as tokens.css.
+/* mdmail mockups, skin "Soft": a full token set with the same names as tokens.css.
  *
  * The opt-in soft shadow (gfx/soft.rs Shade::POPUP) for every popup and dialog, corners at 12 (within appearance.rs MAX_RADIUS 16), and a custom violet accent run through tokens.rs accented(). The larger card, chip and dialog corners are this skin's own choice.
  *

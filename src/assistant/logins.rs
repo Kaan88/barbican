@@ -7,7 +7,7 @@
 //! An id is made the first time the assistant needs one for that login, and kept. The file is read
 //! once per run; a write that fails leaves the map in memory as it is, so an id stays the same for
 //! the rest of the run. Every write merges over the file as it is then, so another instance of
-//! Barbican never loses its entries and an id it made is adopted rather than replaced.
+//! mdmail never loses its entries and an id it made is adopted rather than replaced.
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 
@@ -70,7 +70,7 @@ pub fn login_key(base: &str, user: &str) -> String {
 }
 
 /// Write the map whole or not at all, merged over the file as it is now (another instance of
-/// Barbican may have written entries since this run read it), and with the settings' own writer:
+/// mdmail may have written entries since this run read it), and with the settings' own writer:
 /// its temporary file, its Windows retry and its `sync_all`. An entry only that instance has is
 /// never erased; ours win for a key both have. The merged map (theirs included) stays in memory.
 fn write(map: &mut Map<String, Value>) {
@@ -91,7 +91,7 @@ fn write(map: &mut Map<String, Value>) {
 /// The assistant's id for one login, made the first time it is needed and kept. `key` is
 /// [`login_key`]: the server address and the user, never the address alone. The id is random, so
 /// nothing of the login can be read from it or checked against it; a write that fails still keeps
-/// it for the rest of the run, and an id another instance of Barbican made meanwhile is adopted
+/// it for the rest of the run, and an id another instance of mdmail made meanwhile is adopted
 /// rather than replaced.
 pub fn assistant_login_id(key: &str) -> String {
     let cell = cache();
@@ -239,7 +239,7 @@ mod tests {
     fn an_entry_another_instance_wrote_survives_and_is_adopted() {
         let scope = TestScope::new();
         let mine = assistant_login_id(&work());
-        // a second Barbican writes its own login and makes an id for ours before we ask for it
+        // a second mdmail writes its own login and makes an id for ours before we ask for it
         let theirs = "0123456789abcdef0123456789abcdef";
         let adopted = "fedcba9876543210fedcba9876543210";
         let mut other = Map::new();

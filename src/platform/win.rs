@@ -9,30 +9,30 @@ const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Per
 
 /// The app id toasts, the taskbar and the Start menu shortcut share. The MSI writes the
 /// shortcut with this id and registers it under HKCU\Software\Classes\AppUserModelId.
-pub const APP_ID: &str = "Barbican.Mail";
+pub const APP_ID: &str = "mdmail.Mail";
 
-/// Hold the per-session "Barbican is running" mutex for the life of the process. False when
-/// another Barbican already holds it (the update installer must not run under it).
+/// Hold the per-session "mdmail is running" mutex for the life of the process. False when
+/// another mdmail already holds it (the update installer must not run under it).
 pub fn first_instance() -> bool {
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    // one per profile: a test or automation run must not count as the user's Barbican
-    let shared = wide(r"Local\Barbican.Instance");
+    // one per profile: a test or automation run must not count as the user's mdmail
+    let shared = wide(r"Local\mdmail.Instance");
     let name = match crate::profile::current() {
         p if crate::profile::is_default(p) => shared.clone(),
-        p => wide(&format!(r"Local\Barbican.Instance.{p}")),
+        p => wide(&format!(r"Local\mdmail.Instance.{p}")),
     };
-    // Any profile also holds the shared name, so the installer never replaces a running Barbican.
-    // And when the shared name was already held (the user's Barbican, or another profile's, is
+    // Any profile also holds the shared name, so the installer never replaces a running mdmail.
+    // And when the shared name was already held (the user's mdmail, or another profile's, is
     // running), a non-default profile is not "first" either: the update in the shared data_dir()
-    // must never be installed from under a running Barbican by a test, automation or dev run.
+    // must never be installed from under a running mdmail by a test, automation or dev run.
     let mut other_running = false;
     if !crate::profile::is_default(crate::profile::current()) {
         if unsafe { CreateMutexW(None, false, PCWSTR(shared.as_ptr())) }.is_ok() {
             other_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         }
     }
-    // the per-profile "a Barbican of this profile runs" mutex (see `other_of_profile_running`)
+    // the per-profile "a mdmail of this profile runs" mutex (see `other_of_profile_running`)
     PROFILE_FIRST.store(hold_profile_mutex(), std::sync::atomic::Ordering::SeqCst);
     // the handles are leaked on purpose: Windows releases them when the process ends
     let mine = match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
@@ -48,7 +48,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 // ---- who else uses this profile's folders (the WebView's profile folder above all) ----
 //
-// Every process holds a named mutex per profile from its start (`Local\Barbican.Profile.<name>`,
+// Every process holds a named mutex per profile from its start (`Local\mdmail.Profile.<name>`,
 // default profile `...default`). The WebView folder, the temp folder and the config folder
 // are the profile's, so another process holding the same name may have them open. A
 // process cannot tell itself from another by opening the name (its own handle counts), so the
@@ -59,7 +59,7 @@ static PROFILE_MUTEX: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 /// Whether this process created the profile's mutex (no other process of the profile at start).
 static PROFILE_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-fn profile_mutex_name(profile: &str) -> Vec<u16> { wide(&format!(r"Local\Barbican.Profile.{profile}")) }
+fn profile_mutex_name(profile: &str) -> Vec<u16> { wide(&format!(r"Local\mdmail.Profile.{profile}")) }
 
 /// Take this process's hold on the profile mutex; true when nobody held it before.
 fn hold_profile_mutex() -> bool {
@@ -97,7 +97,7 @@ fn held_by_another(name: &[u16], own: &mut isize) -> bool {
 /// Whether this process was the first of its profile to start (decided once, atomically).
 pub fn first_of_profile() -> bool { PROFILE_FIRST.load(std::sync::atomic::Ordering::SeqCst) }
 
-/// Live: whether another Barbican process of this profile is running now.
+/// Live: whether another mdmail process of this profile is running now.
 pub fn other_of_profile_running() -> bool {
     let mut slot = PROFILE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     held_by_another(&profile_mutex_name(crate::profile::current()), &mut slot)
@@ -135,7 +135,7 @@ pub fn apps_use_light_theme() -> Option<bool> {
     read_dword(PERSONALIZE, "AppsUseLightTheme").map(|v| v != 0)
 }
 
-/// The Run value Barbican starts at sign-in with.
+/// The Run value mdmail starts at sign-in with.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn run_value(name: &str) -> Option<String> {
     read_string(RUN_KEY, Some(name))
@@ -220,11 +220,11 @@ pub fn set_overlay(hwnd: isize, rgba: Option<(&[u8], u32)>, label: &str) {
     }
 }
 
-// ---- the quit signal (the installer asks a running Barbican to quit, tray or not) ----
+// ---- the quit signal (the installer asks a running mdmail to quit, tray or not) ----
 
-/// Name of the auto-reset event a Barbican process listens on for "quit gracefully".
-/// The installer (packaging/inno/barbican.iss StopBarbican) opens `Local\Barbican.Quit.<pid>` and sets it.
-pub fn quit_event_name(pid: u32) -> String { format!(r"Local\Barbican.Quit.{pid}") }
+/// Name of the auto-reset event a mdmail process listens on for "quit gracefully".
+/// The installer (packaging/inno/mdmail.iss Stopmdmail) opens `Local\mdmail.Quit.<pid>` and sets it.
+pub fn quit_event_name(pid: u32) -> String { format!(r"Local\mdmail.Quit.{pid}") }
 
 /// Create this process's quit event and wait for it on a background thread. Each signal calls
 /// `on_signal` on that thread (it must hand the work to the UI thread itself). A failure to create
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn quit_event_name_is_session_local_and_per_pid() {
-        assert_eq!(quit_event_name(4242), r"Local\Barbican.Quit.4242");
+        assert_eq!(quit_event_name(4242), r"Local\mdmail.Quit.4242");
         assert_ne!(quit_event_name(1), quit_event_name(2));
     }
 
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn another_holder_is_told_from_my_own_hold() {
-        let name = wide(&format!(r"Local\Barbican.Test.{}", std::process::id()));
+        let name = wide(&format!(r"Local\mdmail.Test.{}", std::process::id()));
         // nobody holds it: my own hold does not count as another process
         let (mut own, first) = hold(&name);
         assert!(first && own != 0);
@@ -294,6 +294,6 @@ mod tests {
     fn reads_without_writing() {
         // present on every Windows 10/11 desktop; reading never changes anything
         let _ = super::apps_use_light_theme();
-        assert!(super::run_value("Barbican-test-value-that-does-not-exist").is_none());
+        assert!(super::run_value("mdmail-test-value-that-does-not-exist").is_none());
     }
 }

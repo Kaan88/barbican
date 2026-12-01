@@ -17,7 +17,7 @@ pub struct ReleaseAsset {
 pub fn asset_key(file: &str) -> Option<&'static str> {
     let f = file.to_ascii_lowercase();
     if f.ends_with(".msi") { Some("windows-x86_64-msi") }
-    else if f.starts_with("barbican-setup-") && f.ends_with(".exe") { Some("windows-x86_64-inno") }
+    else if f.starts_with("mdmail-setup-") && f.ends_with(".exe") { Some("windows-x86_64-inno") }
     else if f.ends_with("-windows-x86_64.zip") { Some("windows-x86_64-zip") }
     else if f.ends_with(".appimage") { Some("linux-x86_64-appimage") }
     else if f.ends_with(".deb") { Some("linux-x86_64-deb") }
@@ -86,7 +86,7 @@ pub fn sign(seed_b64: &str, bytes: &[u8]) -> Result<String, String> {
     Ok(b64.encode(SigningKey::from_bytes(&seed).sign(bytes).to_bytes()))
 }
 
-/// base64 public key for a base64 seed (what goes into BARBICAN_UPDATE_PUBKEY).
+/// base64 public key for a base64 seed (what goes into MDMAIL_UPDATE_PUBKEY).
 pub fn public_key(seed_b64: &str) -> Result<String, String> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -100,13 +100,13 @@ mod tests {
 
     #[test]
     fn keys_and_channels() {
-        assert_eq!(asset_key("Barbican-1.0.0-x86_64.msi"), Some("windows-x86_64-msi"));
-        assert_eq!(asset_key("Barbican-Setup-1.0.0.exe"), Some("windows-x86_64-inno"));
-        assert_eq!(asset_key("Barbican-Setup-1.0.0-beta.1.exe"), Some("windows-x86_64-inno"));
-        assert_eq!(asset_key("barbican.exe"), None);
-        assert_eq!(asset_key("barbican-1.0.0-windows-x86_64.zip"), Some("windows-x86_64-zip"));
-        assert_eq!(asset_key("Barbican-1.0.0-x86_64.AppImage"), Some("linux-x86_64-appimage"));
-        assert_eq!(asset_key("barbican_1.0.0-1_amd64.deb"), Some("linux-x86_64-deb"));
+        assert_eq!(asset_key("mdmail-1.0.0-x86_64.msi"), Some("windows-x86_64-msi"));
+        assert_eq!(asset_key("mdmail-Setup-1.0.0.exe"), Some("windows-x86_64-inno"));
+        assert_eq!(asset_key("mdmail-Setup-1.0.0-beta.1.exe"), Some("windows-x86_64-inno"));
+        assert_eq!(asset_key("mdmail.exe"), None);
+        assert_eq!(asset_key("mdmail-1.0.0-windows-x86_64.zip"), Some("windows-x86_64-zip"));
+        assert_eq!(asset_key("mdmail-1.0.0-x86_64.AppImage"), Some("linux-x86_64-appimage"));
+        assert_eq!(asset_key("mdmail_1.0.0-1_amd64.deb"), Some("linux-x86_64-deb"));
         assert_eq!(asset_key("SHA256SUMS"), None);
         assert_eq!(channel_for("v1.2.0"), "stable");
         assert_eq!(channel_for("1.2.0-beta.1"), "beta");

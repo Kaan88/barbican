@@ -1,6 +1,6 @@
-//! The mockup data set of the demo (`BARBICAN_DEMO=mockups`): the messages, folders and tags the
+//! The mockup data set of the demo (`MDMAIL_DEMO=mockups`): the messages, folders and tags the
 //! mockups in `docs/mockups/` show (mail-3pane, mail-densities, mail-multiselect, mail-tag), so a
-//! screen can be put next to its mockup. The old demo (`BARBICAN_DEMO=1`) is untouched. Everything
+//! screen can be put next to its mockup. The old demo (`MDMAIL_DEMO=1`) is untouched. Everything
 //! is made up (example.com / example.org / example.net) and built in: no picture or file comes
 //! from the network.
 use serde_json::{json, Value};

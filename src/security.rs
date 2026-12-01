@@ -710,7 +710,7 @@ pub fn classify_session(header_pass: &str, typed_current: &str, otp_on: bool) ->
 /// The message when the key was in use: encryption is already off, the key is still there.
 pub fn key_not_deleted(err: &str) -> String { format!("Encryption was turned off, but the key was not deleted: {err}") }
 
-const ENCRYPT_WARNING: &str = "Mail stored encrypted can only be read with your private key, and Barbican cannot show encrypted messages. Without the key the mail is lost. Press the button again to turn encryption on.";
+const ENCRYPT_WARNING: &str = "Mail stored encrypted can only be read with your private key, and mdmail cannot show encrypted messages. Without the key the mail is lost. Press the button again to turn encryption on.";
 
 /// A button on the page (`what` is the key after `server.sec.`). Validation problems are written to
 /// the page's status line right away; the job does the server work on a background thread.
@@ -1127,8 +1127,8 @@ mod tests {
         assert_eq!(base32(b"f"), "MY");
         assert_eq!(base32(b"fooba"), "MZXW6YTB");
         assert_eq!(base32(b"foobar"), "MZXW6YTBOI");
-        let uri = Totp::uri(b"foobar", "ann@example.test", "Barbican");
-        assert_eq!(uri, "otpauth://totp/Barbican:ann%40example.test?issuer=Barbican&secret=MZXW6YTBOI&algorithm=SHA1&digits=6&period=30");
+        let uri = Totp::uri(b"foobar", "ann@example.test", "mdmail");
+        assert_eq!(uri, "otpauth://totp/mdmail:ann%40example.test?issuer=mdmail&secret=MZXW6YTBOI&algorithm=SHA1&digits=6&period=30");
         let t = Totp::generate("ann@example.test", TOTP_ISSUER).unwrap();
         assert_eq!(t.secret.len(), 20);
         assert!(t.uri.contains(&format!("secret={}", base32(&t.secret))));

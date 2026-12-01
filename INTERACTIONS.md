@@ -1,6 +1,6 @@
-# Bulwark → Barbican interaction inventory
+# Bulwark → mdmail interaction inventory
 
-**Method.** Read-only audit, Nov 2026. Each Bulwark component in `components/` (and `lib/keyboard-shortcuts/`) was read for every user interaction (click, right-click, double-click, hover, drag, keys, passive display that the user acts on). For each one, the Barbican main checkout (`desktop/ui/app.slint`, `src/main.rs`, `src/ctxmenu.rs`, `src/mail.rs`, `src/settings.rs`, `ui/settings-schema.json` and siblings) was searched for an equivalent. Nothing was built or run, so "done" means the code path exists, not that it was clicked through.
+**Method.** Read-only audit, Nov 2026. Each Bulwark component in `components/` (and `lib/keyboard-shortcuts/`) was read for every user interaction (click, right-click, double-click, hover, drag, keys, passive display that the user acts on). For each one, the mdmail main checkout (`desktop/ui/app.slint`, `src/main.rs`, `src/ctxmenu.rs`, `src/mail.rs`, `src/settings.rs`, `ui/settings-schema.json` and siblings) was searched for an equivalent. Nothing was built or run, so "done" means the code path exists, not that it was clicked through.
 
 Cut since the audit (docs/FEATURE-CUT.md, removed from the code): the plugin platform, the app lock, sharing mail folders, calendars and address books (the Files share stays), all printing, and find a time with the guests' free/busy. The plugin rows are marked N; the other cut rows keep their audited status for the record and are not planned.
 
@@ -95,11 +95,11 @@ Counts are table rows (grouped interactions), not single Bulwark handlers.
 
 ## Full tables
 
-Bulwark paths are under `components/` unless noted; Barbican paths are under `desktop/`.
+Bulwark paths are under `components/` unless noted; mdmail paths are under `desktop/`.
 
 ### Rail and account menu
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Bottom-left avatar click opens account popover | layout/account-switcher.tsx:311 | ui/app.slint:1466-1505 |
 | M | Avatar tooltip + other-accounts unread dot | account-switcher.tsx:318-330 | — |
@@ -136,7 +136,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Sidebar and folder menu
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Compose button | sidebar.tsx:2739 | app.slint:1526 |
 | M | Collapse/expand sidebar toggle | sidebar.tsx:2719 | — |
@@ -175,7 +175,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Layout, desktop host, session, auth, app lock, offline, tour, top-level
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | M | Skip to content link | app-landmarks.tsx:13 | — |
 | M | F6 / Shift+F6 pane cycling | pane-cycle.tsx:56 | — |
@@ -214,7 +214,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 | M | Login: unsupported-provider notice, language picker, theme menu | login-*.tsx | — |
 | N | Mobile hand-off consent | mobile-handoff-consent.tsx | — |
 | P | OAuth status action | oauth-status-card.tsx:103 | status text, no action button |
-| D | Remember me / 2FA / client ID (Barbican extras) | — | app.slint:1393-1424 |
+| D | Remember me / 2FA / client ID (mdmail extras) | — | app.slint:1393-1424 |
 | M | App lock: PIN setup, unlock, Windows Hello, passkey, forgot PIN, auto-lock | lock-screen.tsx, app-lock-gate.tsx | schema placeholders only |
 | M | Impersonation return bar | impersonation-return-bar.tsx:45 | — |
 | M | Org announcement dismiss / link | org-announcement.tsx | — |
@@ -232,7 +232,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Mail: list, rows, selection, keyboard
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Row click opens | email-list.tsx:1209 | app.slint:1834 |
 | P | Ctrl-click / Shift-click / checkbox tick | email-list.tsx:1221 | no Shift range, no checkbox |
@@ -287,7 +287,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Mail: menus and message actions
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Reply, Reply all, Forward, Archive, Read/unread, Star, Tag, Spam, Print, Export .eml, Find from sender | message-actions.ts | ctxmenu.rs:492-563 |
 | M | Forward as attachment | message-actions.ts:253 | — |
@@ -317,7 +317,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Mail: reader
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Toolbar Reply / Reply all / Forward / Archive / Delete / Print / Star | email-viewer.tsx:4820-5083 | app.slint:1933-1998 |
 | P | Toolbar Move (filter, Choose folder) | email-viewer.tsx:4953 | plain popup |
@@ -362,7 +362,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Mail: composer
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | P | Close / Esc asks save or discard | email-composer.tsx:5111 | saves silently |
 | M | Close dialog Cancel / Discard / Save draft | email-composer.tsx:6916-6923 | — |
@@ -403,7 +403,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Mail app shell, search, transfer, templates, identities, popout, print
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | M | Skip to message list | mail-app.tsx:6328 | — |
 | M | Pane resize (sidebar, list, horizontal split) | mail-app.tsx:6502-6945 | fixed |
@@ -434,7 +434,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Calendar and tasks
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | M | All calendar keys (arrows, t, m/w/d/a/k, n/c, /, e, Ctrl+Enter, F5) | calendar-shortcuts.ts | main.rs:1446 |
 | M | Menu commands / palette entries | calendar-app.tsx:1954-1995 | — |
@@ -488,7 +488,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Contacts
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | P | Sidebar "+ New" menu | contacts-sidebar.tsx:294 | separate + buttons |
 | D | New contact; All contacts; book rows and menu | contacts-sidebar.tsx | ctxmenu.rs:322-330 |
@@ -519,7 +519,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Files, files-sync, file drop
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | New menu Upload files / folder / New folder | files-sidebar.tsx | ctxmenu.rs:397-400 |
 | M | New file dialog | new-file-dialog.tsx | — |
@@ -548,7 +548,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Settings, notifications, accessibility, protocol
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Tabs; Back to mail; toggles; selects | settings-app.tsx | app.slint:3842-4000 |
 | P | Settings search | settings-app.tsx:1097 | no sub-result jumps |
@@ -611,7 +611,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Command palette, global search, shortcuts help
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | M | Command palette (Ctrl+K, filter, keys, commands) | command-palette.tsx | — |
 | P | Palette Go-to / compose / search / theme / switch account / sign out | command-palette.tsx:201-279 | outside palette only |
@@ -622,7 +622,7 @@ Bulwark paths are under `components/` unless noted; Barbican paths are under `de
 
 ### Admin, connector, plugins, Pro shell
 
-| st | element / interaction | Bulwark | Barbican note / location |
+| st | element / interaction | Bulwark | mdmail note / location |
 |---|---|---|---|
 | D | Admin rail tab | admin-shell.tsx:458 | app.slint:1211 (Stalwart admin) |
 | P | Admin navigation | admin-shell.tsx | Stalwart sections, no unsaved guard |

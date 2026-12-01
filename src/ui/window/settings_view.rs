@@ -179,7 +179,7 @@ impl Shell {
             // Backup > Export settings: a JSON file (the AI key is not in it: it is in the keystore)
             "backup.export" => {
                 let text = serde_json::to_string_pretty(&settings::Settings::load().export()).unwrap_or_default();
-                self.status = match crate::automation::save_file("barbican-settings.json", "Settings", &["json"]) {
+                self.status = match crate::automation::save_file("mdmail-settings.json", "Settings", &["json"]) {
                     Some(path) => match std::fs::write(&path, text) {
                         Ok(()) => format!("Settings saved to {}.", path.display()),
                         Err(e) => format!("Could not save the settings: {e}"),
@@ -187,7 +187,7 @@ impl Shell {
                     None => String::new(),
                 };
             }
-            // Backup > Import settings: a Barbican export or Bulwark's own; applied at once
+            // Backup > Import settings: a mdmail export or Bulwark's own; applied at once
             "backup.import" => {
                 let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
                 let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())

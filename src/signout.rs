@@ -8,7 +8,7 @@
 //! form's list of user names (`webmail_usernames`). A sign-out that leaves other accounts
 //! signed in only takes what is that account's (stores/auth-store.ts `removeAccount`).
 //!
-//! Barbican keeps no mail, calendar, contact or search index on disk and drafts live on the
+//! mdmail keeps no mail, calendar, contact or search index on disk and drafts live on the
 //! server, so the list in [`targets`] is short. The one thing inside a kept file that goes is the trusted-senders list
 //! in `prefs.json` (`trustedSenders`, [`crate::settings::forget_trusted_senders`], called by the sign-out handler before the wipe starts), when the last account signs out. The one list lives there; [`wipe`] runs it.
 //!
@@ -281,7 +281,7 @@ mod tests {
     struct Tmp(PathBuf);
     impl Tmp {
         fn new(tag: &str) -> Tmp {
-            let d = std::env::temp_dir().join(format!("barbican-signout-{tag}-{}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("mdmail-signout-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&d);
             fs::create_dir_all(&d).unwrap();
             Tmp(d)
@@ -294,7 +294,7 @@ mod tests {
                 Some(sub) => self.0.join("config").join(sub),
                 None => self.0.join("config"),
             };
-            let exe = self.0.join("app/barbican.exe");
+            let exe = self.0.join("app/mdmail.exe");
             let r = Roots::for_profile(profile, &config, &self.0.join("data"), &self.0.join("temp"), Some(&exe));
             fs::create_dir_all(&r.config).unwrap();
             fs::create_dir_all(self.0.join("data")).unwrap();
@@ -311,7 +311,7 @@ mod tests {
         fs::write(p, text).unwrap();
     }
 
-    /// A config folder with everything Barbican writes there, for two accounts.
+    /// A config folder with everything mdmail writes there, for two accounts.
     fn fill(r: &Roots) {
         let c = &r.config;
         for (f, t) in [
@@ -486,7 +486,7 @@ mod tests {
         sweep_pending_with(&r, &remove_any);
         assert!(!old.exists());
         // the folder next to the exe is not a general license: its parent is not deletable
-        let beside = old.parent().unwrap().join("barbican.exe");
+        let beside = old.parent().unwrap().join("mdmail.exe");
         put(&beside, "exe");
         put(&r.config.join("pending-delete.txt"), &format!("{}
 ", beside.to_string_lossy()));
@@ -559,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn the_start_only_deletes_inside_barbicans_folders() {
+    fn the_start_only_deletes_inside_mdmails_folders() {
         let t = Tmp::new("sweep");
         let r = t.roots();
         let outside = t.0.join("precious.txt");

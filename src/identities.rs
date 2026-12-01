@@ -12,7 +12,7 @@
 //!   `preferredIdentityIds` {accountKey: identityId}, keyed by Bulwark's account id
 //!   (`username@host`, lib/account-utils.ts generateAccountId), so a settings export carries it.
 //! * Sub-addressing is lib/sub-addressing.ts. Recent tags and the tags used per domain are
-//!   Bulwark's browser-local `identity-storage` state (stores/identity-store.ts); Barbican keeps
+//!   Bulwark's browser-local `identity-storage` state (stores/identity-store.ts); mdmail keeps
 //!   the same shape in prefs.json under its own key `subAddressTags`.
 use serde_json::{json, Map, Value};
 
@@ -395,7 +395,7 @@ pub fn destroy(c: &crate::jmap::Client, id: &str) -> Result<(), String> {
 // ---------------- the automatic Bcc (RFC 8621 Identity.bcc) ----------------
 
 /// The identity's own Bcc addresses a send adds (email-composer.tsx:4245): each once, and none
-/// already on the message. The server does not add them. Barbican puts them in the submission's
+/// already on the message. The server does not add them. mdmail puts them in the submission's
 /// envelope only, never in the message, so no copy in Drafts (a saved draft, the draft an undone
 /// send brings back, or one whose submission failed) carries them.
 pub fn identity_bcc_extra(to: &str, cc: &str, bcc: &str, ident: &Value) -> Vec<String> {

@@ -97,26 +97,26 @@ pub fn sign_in_message(m: &Mailto) -> String {
 
 // ---------------------------------------------------------------- default mail app
 
-pub const PROG_ID: &str = "Barbican.Url.mailto";
+pub const PROG_ID: &str = "mdmail.Url.mailto";
 
-/// HKCU registry values that register Barbican as a mail client for mailto: links
+/// HKCU registry values that register mdmail as a mail client for mailto: links
 /// (key, value name or "" for the default value, data). Windows 10/11 then lets the user
 /// pick it in Settings > Default apps; the user choice itself cannot be set by a program.
 pub fn windows_plan(exe: &str) -> Vec<(String, String, String)> {
     let cmd = format!("\"{exe}\" \"%1\"");
-    let base = r"HKCU\Software\Clients\Mail\Barbican".to_string();
+    let base = r"HKCU\Software\Clients\Mail\mdmail".to_string();
     let class = format!(r"HKCU\Software\Classes\{PROG_ID}");
     vec![
-        (class.clone(), "".into(), "Barbican mailto link".into()),
+        (class.clone(), "".into(), "mdmail mailto link".into()),
         (class.clone(), "URL Protocol".into(), "".into()),
         (format!(r"{class}\DefaultIcon"), "".into(), format!("\"{exe}\",0")),
         (format!(r"{class}\shell\open\command"), "".into(), cmd.clone()),
-        (base.clone(), "".into(), "Barbican".into()),
-        (format!(r"{base}\Capabilities"), "ApplicationName".into(), "Barbican".into()),
+        (base.clone(), "".into(), "mdmail".into()),
+        (format!(r"{base}\Capabilities"), "ApplicationName".into(), "mdmail".into()),
         (format!(r"{base}\Capabilities"), "ApplicationDescription".into(), "Mail, calendar and contacts for Stalwart".into()),
         (format!(r"{base}\Capabilities\URLAssociations"), "mailto".into(), PROG_ID.into()),
         (format!(r"{base}\shell\open\command"), "".into(), format!("\"{exe}\"")),
-        (r"HKCU\Software\RegisteredApplications".into(), "Barbican".into(), r"Software\Clients\Mail\Barbican\Capabilities".into()),
+        (r"HKCU\Software\RegisteredApplications".into(), "mdmail".into(), r"Software\Clients\Mail\mdmail\Capabilities".into()),
     ]
 }
 
@@ -133,13 +133,13 @@ fn desktop_quote(p: &str) -> String {
     s
 }
 
-/// The barbican.desktop file that makes Barbican a handler for mailto: links on Linux.
+/// The mdmail.desktop file that makes mdmail a handler for mailto: links on Linux.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn desktop_entry(exe: &str) -> String {
-    format!("[Desktop Entry]\nType=Application\nName=Barbican\nComment=Mail, calendar and contacts for Stalwart\nExec={} %u\nIcon=barbican\nTerminal=false\nCategories=Network;Email;\nMimeType=x-scheme-handler/mailto;\nStartupNotify=true\n", desktop_quote(exe))
+    format!("[Desktop Entry]\nType=Application\nName=mdmail\nComment=Mail, calendar and contacts for Stalwart\nExec={} %u\nIcon=mdmail\nTerminal=false\nCategories=Network;Email;\nMimeType=x-scheme-handler/mailto;\nStartupNotify=true\n", desktop_quote(exe))
 }
 
-/// Register Barbican as the default mail app (Settings button). Returns what to tell the user.
+/// Register mdmail as the default mail app (Settings button). Returns what to tell the user.
 pub fn register_default() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
     let r = write_registration(&exe, true);
@@ -169,18 +169,18 @@ fn write_registration(exe: &str, interactive: bool) -> Result<String, String> {
             if !out.status.success() { return Err(format!("Could not write {key}: {}", String::from_utf8_lossy(&out.stderr).trim())); }
         }
         // Windows asks the user to confirm the default themselves
-        if interactive { crate::oauth::open_browser("ms-settings:defaultapps?registeredAppUser=Barbican"); }
-        Ok("Barbican is registered for mailto: links. Choose it as the email app in the Windows settings that just opened.".into())
+        if interactive { crate::oauth::open_browser("ms-settings:defaultapps?registeredAppUser=mdmail"); }
+        Ok("mdmail is registered for mailto: links. Choose it as the email app in the Windows settings that just opened.".into())
     }
     #[cfg(not(windows))]
     {
         let _ = interactive;
         let dir = desktop_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("barbican.desktop"), desktop_entry(&exe)).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("mdmail.desktop"), desktop_entry(&exe)).map_err(|e| e.to_string())?;
         let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
-        let ok = std::process::Command::new("xdg-mime").args(["default", "barbican.desktop", "x-scheme-handler/mailto"]).status().is_ok_and(|s| s.success());
-        if ok { Ok("Barbican now opens mailto: links.".into()) } else { Err("barbican.desktop was written, but xdg-mime could not set it as the default.".into()) }
+        let ok = std::process::Command::new("xdg-mime").args(["default", "mdmail.desktop", "x-scheme-handler/mailto"]).status().is_ok_and(|s| s.success());
+        if ok { Ok("mdmail now opens mailto: links.".into()) } else { Err("mdmail.desktop was written, but xdg-mime could not set it as the default.".into()) }
     }
 }
 
@@ -197,7 +197,7 @@ fn status() -> (bool, bool) {
     v
 }
 
-/// Whether mailto: links open Barbican now.
+/// Whether mailto: links open mdmail now.
 pub fn is_default() -> bool { status().0 }
 
 /// Whether a registration of ours exists (Settings then offers to remove it).
@@ -211,8 +211,8 @@ pub fn refresh_default() { STATUS.with(|c| c.set(None)); }
 pub fn windows_unplan() -> Vec<(String, String)> {
     vec![
         (format!(r"HKCU\Software\Classes\{PROG_ID}"), "".into()),
-        (r"HKCU\Software\Clients\Mail\Barbican".into(), "".into()),
-        (r"HKCU\Software\RegisteredApplications".into(), "Barbican".into()),
+        (r"HKCU\Software\Clients\Mail\mdmail".into(), "".into()),
+        (r"HKCU\Software\RegisteredApplications".into(), "mdmail".into()),
     ]
 }
 
@@ -229,20 +229,20 @@ pub fn unregister() -> Result<String, String> {
             c.arg("/f").creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
         }
         refresh_default();
-        Ok("Barbican no longer handles mailto: links.".into())
+        Ok("mdmail no longer handles mailto: links.".into())
     }
     #[cfg(not(windows))]
     {
         let dir = desktop_dir()?;
-        let _ = std::fs::remove_file(dir.join("barbican.desktop"));
+        let _ = std::fs::remove_file(dir.join("mdmail.desktop"));
         let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
         refresh_default();
-        Ok("Barbican no longer handles mailto: links.".into())
+        Ok("mdmail no longer handles mailto: links.".into())
     }
 }
 
 /// Whether a registered command line still starts `exe` (pure, for tests): false when it
-/// names another file, e.g. after Barbican was moved or updated into a new folder.
+/// names another file, e.g. after mdmail was moved or updated into a new folder.
 pub fn command_matches(registered: &str, exe: &str) -> bool {
     let t = registered.trim();
     let path = match t.strip_prefix('"') {
@@ -252,8 +252,8 @@ pub fn command_matches(registered: &str, exe: &str) -> bool {
     if cfg!(windows) { path.eq_ignore_ascii_case(exe) } else { path == exe }
 }
 
-/// At startup: Barbican is the default but its registration names an old path (moved or
-/// updated). Writes it again for this exe. Acts only when the user made Barbican the default
+/// At startup: mdmail is the default but its registration names an old path (moved or
+/// updated). Writes it again for this exe. Acts only when the user made mdmail the default
 /// before; never in automation runs.
 pub fn repair_registration() {
     if crate::automation::enabled() { return; }
@@ -277,7 +277,7 @@ fn registered_command() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        let s = std::fs::read_to_string(desktop_dir().ok()?.join("barbican.desktop")).ok()?;
+        let s = std::fs::read_to_string(desktop_dir().ok()?.join("mdmail.desktop")).ok()?;
         let exec = s.lines().find_map(|l| l.strip_prefix("Exec="))?.to_string();
         Some(desktop_unquote(&exec))
     }
@@ -294,7 +294,7 @@ pub fn desktop_unquote(exec: &str) -> String {
     out
 }
 
-/// Whether mailto: links open Barbican now (read-only check of the user's choice).
+/// Whether mailto: links open mdmail now (read-only check of the user's choice).
 fn query_default() -> bool {
     #[cfg(windows)]
     {
@@ -307,7 +307,7 @@ fn query_default() -> bool {
     #[cfg(not(windows))]
     {
         std::process::Command::new("xdg-mime").args(["query", "default", "x-scheme-handler/mailto"]).output().ok()
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "barbican.desktop")
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "mdmail.desktop")
     }
 }
 
@@ -342,12 +342,12 @@ mod tests {
 
     #[test]
     fn registration_plans() {
-        let plan = windows_plan(r"C:\Apps\Barbican\barbican.exe");
+        let plan = windows_plan(r"C:\Apps\mdmail\mdmail.exe");
         let get = |k: &str, n: &str| plan.iter().find(|(a, b, _)| a == k && b == n).map(|x| x.2.clone());
-        assert_eq!(get(r"HKCU\Software\Classes\Barbican.Url.mailto\shell\open\command", ""), Some(r#""C:\Apps\Barbican\barbican.exe" "%1""#.into()));
-        assert_eq!(get(r"HKCU\Software\Classes\Barbican.Url.mailto", "URL Protocol"), Some("".into()));
-        assert_eq!(get(r"HKCU\Software\Clients\Mail\Barbican\Capabilities\URLAssociations", "mailto"), Some(PROG_ID.into()));
-        assert_eq!(get(r"HKCU\Software\RegisteredApplications", "Barbican"), Some(r"Software\Clients\Mail\Barbican\Capabilities".into()));
+        assert_eq!(get(r"HKCU\Software\Classes\mdmail.Url.mailto\shell\open\command", ""), Some(r#""C:\Apps\mdmail\mdmail.exe" "%1""#.into()));
+        assert_eq!(get(r"HKCU\Software\Classes\mdmail.Url.mailto", "URL Protocol"), Some("".into()));
+        assert_eq!(get(r"HKCU\Software\Clients\Mail\mdmail\Capabilities\URLAssociations", "mailto"), Some(PROG_ID.into()));
+        assert_eq!(get(r"HKCU\Software\RegisteredApplications", "mdmail"), Some(r"Software\Clients\Mail\mdmail\Capabilities".into()));
         // everything stays in the user's own hive
         assert!(plan.iter().all(|(k, _, _)| k.starts_with(r"HKCU\Software\")));
         let d = desktop_entry("/opt/bar bican/$bin");
@@ -363,10 +363,10 @@ mod tests {
 
     #[test]
     fn moved_exe_is_detected() {
-        let cmd = r#""C:\Old\barbican.exe" "%1""#;
-        assert!(command_matches(cmd, r"C:\Old\barbican.exe"));
-        assert!(!command_matches(cmd, r"C:\New\barbican.exe"));
-        assert!(command_matches("/usr/bin/barbican %u", "/usr/bin/barbican"));
+        let cmd = r#""C:\Old\mdmail.exe" "%1""#;
+        assert!(command_matches(cmd, r"C:\Old\mdmail.exe"));
+        assert!(!command_matches(cmd, r"C:\New\mdmail.exe"));
+        assert!(command_matches("/usr/bin/mdmail %u", "/usr/bin/mdmail"));
     }
 
     #[test]

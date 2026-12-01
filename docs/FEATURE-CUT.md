@@ -1,7 +1,7 @@
 # Feature cut-down
 
 Decided by the owner on 2026-11-25, in two review sessions (the second, on the features that drive
-the new toolkit items, is its own section below). Barbican stays a functional Bulwark
+the new toolkit items, is its own section below). mdmail stays a functional Bulwark
 clone, but only for the features the owner uses. Every feature cut now is UI the move to
 markdown-shared-rs (`docs/UI-TOOLKIT-EVAL.md`) does not have to port.
 
@@ -28,7 +28,7 @@ a rough measure of the porting work.
 | Files app | done, preview and zip partial | ~3,300 Rust + ~725 Slint, ~180 UI refs | **Keep** | Used, with the mail links to Files (attach from, link to, save to). Files keeps its own share flyout. | G-013, G-017, G-076, G-079 | - |
 | Files sync, WebDAV, WOPI editing | missing | L, plus a sync engine to maintain and an Office server for WOPI | **Cut** (final round) | Not worth the cost. | G-083 | none (unmade) |
 | Light renderer (Blitz) | done | ~80 lines, but the `blitz-*` dependency tree (Stylo, Taffy) | **Cut** (final round) | Slower builds and version bumps for a view not used. The Files preview of .eml and HTML files moves to WebView2. | part of G-013 | `src/lite.rs`, the `blitz-*` crates in `Cargo.toml`, the light mode in `src/main.rs` (around line 262) and `mailview.rs`, the "Show messages with" setting's light choice; `render_doc` in `src/files_view.rs` replaced by a WebView2 preview |
-| Offline mode and outbox | missing | L | **Cut** | Not needed; Barbican needs a connection. | G-082 | none (unmade) |
+| Offline mode and outbox | missing | L | **Cut** | Not needed; mdmail needs a connection. | G-082 | none (unmade) |
 | Language and time zone | missing | i18n L, picker S | **Cut** | English only; time zone and date format follow the OS. | G-060, G-071, G-072, S-timeZone, S-dateLocale, S-keyless-021; part of G-069 | none (unmade) |
 | Delegation, impersonation, Pro interface, organisation announcements | missing | M + M | **Cut** | Not used. | G-084, G-086, S-proInterface | none (unmade) |
 | App lock | made (row said missing) | ~1,760 Rust + 254 Slint, ~120 UI refs | **Cut** | The Windows lock screen covers it; one of the heaviest files to port. | G-031, S-keyless-015 | `src/applock.rs`, `ui/applock.slint`, the Security settings rows and the idle and session-timeout wiring in `main.rs` |
@@ -38,7 +38,7 @@ a rough measure of the porting work.
 | Linux support | unverified, never compiled | platform layer, hunspell, packaging | **Later** | Decide after the UI rewrite. | G-007, G-090 | - |
 | Packaging | unverified | Inno, MSI, portable zip, deb, AppImage | **Keep all** | All formats stay. | G-087 | - |
 | Pop-out windows | missing | M, plus multi-window toolkit work | **Cut** | Single window. | G-055, S-desktopOpenOnDoubleClick, S-desktopComposeInWindow, S-desktopRestoreWindows | none (unmade) |
-| Themes (built-in, accents, import) | missing | M | **Later** | Barbican gets its own look in the rewrite; decide then. | G-070 | - |
+| Themes (built-in, accents, import) | missing | M | **Later** | mdmail gets its own look in the rewrite; decide then. | G-070 | - |
 | Tour and onboarding | missing | M | **Cut** | Not needed. | G-085, S-keyless-020, S-showOnboardingOnNewDevices | none (unmade) |
 | Mobile and web-only items | missing | S each | **Cut** | Desktop only: swipe actions, push relay, phone-width layout, freeing the mail view's memory in the background. | S-swipeLeftAction, S-swipeRightAction, S-pushRelayUrl, S-webviewBackgroundCloseMinutes; part of G-059 | none (unmade) |
 | Printing | partial (one message prints) | small; calendar and contact print on branch `v05-print` | **Cut all** | Never used. Single-message print goes too; `v05-print` is dropped. | G-008, G-010, G-074; printTheme in G-065 | the print paths in `src/mailview.rs` and `src/platform/mod.rs`, the Print menu entries and shortcut; branch `v05-print` |
@@ -60,7 +60,7 @@ a rough measure of the porting work.
 | Composer: right-to-left editing | missing | S | **Cut** | | S-rtlEditingSupport | none (unmade) |
 | Rich signature editor | partial (HTML source editor) | M | **Later** | | G-024 | - |
 | Command palette and Search everything, schedule send, read receipts | done or unverified | ~2,100 | **Keep all** | | G-095, G-103, G-104 | - |
-| At-a-glance mail header | done (Barbican's own) | ~260 + UI | **Keep** | | - | - |
+| At-a-glance mail header | done (mdmail's own) | ~260 + UI | **Keep** | | - | - |
 | Mail layout: reading pane position, toolbar position, Compose placement | missing / unverified | S each | **Keep**, but the reading pane at the bottom is cut (owner, later on 2026-11-25): right and off only | Out of scope. | S-mailLayout, S-toolbarPosition, S-composePlacement | - |
 
 ### Calendar and contacts
@@ -78,14 +78,14 @@ a rough measure of the porting work.
 
 | Unit | Decision | Parity ids |
 |---|---|---|
-| Tray with "keep running in the tray", start at login, the link handling rows ("open email/calendar links in Barbican", "how links open") | **Keep** | S-keepRunningInTray, G-089, S-keyless-022, -023, -024; protocolOpenMode in G-068 |
+| Tray with "keep running in the tray", start at login, the link handling rows ("open email/calendar links in mdmail", "how links open") | **Keep** | S-keepRunningInTray, G-089, S-keyless-022, -023, -024; protocolOpenMode in G-068 |
 | "Turn on for this device" (per-PC notification switch) | **Keep** | S-keyless-019 |
 | Default reply mode, "Calendar opens in" | **Keep** | defaultReplyMode in G-065, S-keyless-049 |
 | Attachment reminder keywords, sidebar apps | **Cut** | G-067 |
 | Hide company calendars, download name templates, detailed logging switch | **Cut** | hiddenCompanyCalendars in G-065, download templates in G-068, S-debugMode |
 | "Organize invitations as" (organiser identity) | **Cut**: the organiser stays the login address | S-keyless-050 |
 | Keep apps loaded (web tab memory) | **Cut** | S-keepAppsLoaded; part of G-061 |
-| Font pass side by side with Bulwark | **Cut**: Barbican no longer copies Bulwark's look | G-092 |
+| Font pass side by side with Bulwark | **Cut**: mdmail no longer copies Bulwark's look | G-092 |
 
 Core mail, calendar and contacts (reading, writing, folders, events, cards, reminders,
 invitations, live updates, search, shortcuts, accessibility settings) were not up for review and
@@ -144,7 +144,7 @@ row.
 ### Still open
 
 **Multi-line text (K9).** To be revisited later: either K9 in the toolkit (M-L as planned, or a
-smaller M without find), or Barbican's own RTE in a plain mode with no toolbar for every
+smaller M without find), or mdmail's own RTE in a plain mode with no toolbar for every
 multi-line field. The four source editors above are Later, but K9 in some form is still needed at the
 switch: event descriptions, task and contact notes, the AI chat input and the AI instructions,
 prompts and memory, vacation and template bodies, plain signatures, the trusted senders list and

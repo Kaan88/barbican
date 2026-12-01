@@ -1,5 +1,5 @@
 //! Every size and colour the shell draws with, in one value (docs/UI-TOOLKIT-EVAL.md section 6:
-//! "from U4 on, Barbican's own screens read their sizes and colours from one Barbican value").
+//! "from U4 on, mdmail's own screens read their sizes and colours from one mdmail value").
 //! A later skin changes this value, not the screens. Sizes are logical px and follow the approved
 //! mockups (`docs/mockups/tokens.css`), which take most of them from the toolkit.
 use mdshared_ui::gfx::Rgb;
@@ -143,7 +143,7 @@ impl Default for Metrics {
     fn default() -> Metrics { Metrics::DEFAULT }
 }
 
-/// The shell's colours: the toolkit's palette (light or dark) and the few Barbican adds.
+/// The shell's colours: the toolkit's palette (light or dark) and the few mdmail adds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Colours {
     pub pal: Palette,
@@ -156,15 +156,15 @@ const TILES: [Rgb; 10] = [
     [0x03, 0x83, 0x87], [0x98, 0x6f, 0x0b], [0x4f, 0x6b, 0xed], [0x3b, 0x3b, 0x3b], [0xc4, 0x31, 0x4b],
 ];
 
-/// The owner's brand colour, crimson #db2d54: the mark's exact colour (`ui/barbican.svg`) and
-/// the starting point of the default accent. White on it reads at 4.65:1, but as ink on the
-/// light pane it falls short of 4.5:1 and on the dark bar it reads 3.1:1, so each theme gets
-/// a shade of the same hue (an accent is both a fill and ink in this chrome).
-pub const BRAND: Rgb = [0xdb, 0x2d, 0x54];
-/// Light: slightly darker, 5.0:1 against white text and 4.5:1 or better on every light surface.
-pub const ACCENT_LIGHT: Rgb = [0xd5, 0x25, 0x4c];
-/// Dark: lighter, 4.5:1 or better on the page, the bar and the popup.
-pub const ACCENT_DARK: Rgb = [0xe6, 0x6b, 0x86];
+/// The brand colour (mdmail's "Letter Pocket" identity), brown #a45139: the mark's tile in
+/// `ui/mdmail.svg`, under its cream envelope; white reads on it at 5.5:1. The accent is the
+/// kit's own accent per theme (an accent is both a fill and ink in this chrome).
+pub const BRAND: Rgb = [0xa4, 0x51, 0x39];
+/// Light: #af553b, white text on it 5.0:1, and 4.5:1 or better as ink on every light surface.
+pub const ACCENT_LIGHT: Rgb = [0xaf, 0x55, 0x3b];
+/// Dark: a deeper terracotta of the brand, #dc7b53: 4.66:1 or better on the page, the bar and
+/// the popup, and black text on it 7.0:1.
+pub const ACCENT_DARK: Rgb = [0xdc, 0x7b, 0x53];
 
 /// A theme's palette with the brand accent. The toolkit's `accented` derives the selected row,
 /// the selection and the text on the accent from it, as it does for a chosen accent.
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_accent_is_the_brand_crimson_and_reads() {
+    fn the_default_accent_is_the_brand_and_reads() {
         assert_eq!(branded(false).accent, ACCENT_LIGHT);
         assert_eq!(branded(true).accent, ACCENT_DARK);
         for dark in [true, false] {

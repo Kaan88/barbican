@@ -955,9 +955,9 @@ pub fn token_in(dir: &std::path::Path) -> String {
         match read() {
             Ok(t) if token_valid(&t) => return t,
             Ok(t) if t.is_empty() && attempt < 5 => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Ok(_) => { eprintln!("barbican: draft-mark.txt holds no token; replacing it"); replace = true; break; }
+            Ok(_) => { eprintln!("mdmail: draft-mark.txt holds no token; replacing it"); replace = true; break; }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => { eprintln!("barbican: draft-mark.txt cannot be read ({:?}); using a token for this session", e.kind()); return fresh_token(); }
+            Err(e) => { eprintln!("mdmail: draft-mark.txt cannot be read ({:?}); using a token for this session", e.kind()); return fresh_token(); }
         }
     }
     let token = fresh_token();
@@ -972,7 +972,7 @@ pub fn token_in(dir: &std::path::Path) -> String {
         o.open(&tmp).and_then(|mut f| f.write_all(token.as_bytes()).and_then(|_| f.sync_all()))
     };
     if let Err(e) = written {
-        eprintln!("barbican: the draft mark file cannot be written ({:?}); the token lives for this session only", e.kind());
+        eprintln!("mdmail: the draft mark file cannot be written ({:?}); the token lives for this session only", e.kind());
         let _ = std::fs::remove_file(&tmp);
         return token;
     }
@@ -994,7 +994,7 @@ pub fn token_in(dir: &std::path::Path) -> String {
             }
         }
     };
-    done.unwrap_or_else(|e| { eprintln!("barbican: the draft mark file cannot be stored ({:?}); the token lives for this session only", e.kind()); token })
+    done.unwrap_or_else(|e| { eprintln!("mdmail: the draft mark file cannot be stored ({:?}); the token lives for this session only", e.kind()); token })
 }
 
 /// The secret of this installation's draft marks: a mail's author cannot know it, so a received

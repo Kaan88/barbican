@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Barbican — Calendar, Nordic style</title>
+<title>mdmail — Calendar, Nordic style</title>
 <script src="./support.js"></script>
 </head>
 <body>
@@ -17,7 +17,7 @@ a{color:#c8234a}a:hover{color:#8c1733}
 <div style="width: 1440px; height: 900px; display: flex; overflow: hidden; font-family: 'Segoe UI Variable Text', 'Segoe UI', Inter, system-ui, sans-serif; color: {{t.text}}; background: {{t.ground}}">
 
   <nav aria-label="Apps" style="width: 76px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; padding: 26px 0; gap: 12px; box-sizing: border-box">
-    <svg width="34" height="34" viewBox="0 0 34 34" role="img" aria-label="Barbican"><rect x="3" y="12" width="7" height="19" rx="3.5" fill="{{t.accent}}"></rect><rect x="13.5" y="3" width="7" height="28" rx="3.5" fill="{{t.accent}}" opacity="0.7"></rect><rect x="24" y="8" width="7" height="23" rx="3.5" fill="{{t.accent}}" opacity="0.4"></rect></svg>
+    <svg width="34" height="34" viewBox="0 0 34 34" role="img" aria-label="mdmail"><rect x="3" y="12" width="7" height="19" rx="3.5" fill="{{t.accent}}"></rect><rect x="13.5" y="3" width="7" height="28" rx="3.5" fill="{{t.accent}}" opacity="0.7"></rect><rect x="24" y="8" width="7" height="23" rx="3.5" fill="{{t.accent}}" opacity="0.4"></rect></svg>
     <div style="height: 14px"></div>
     <sc-for list="{{rail}}" as="r" hint-placeholder-count="6">
       <button aria-label="{{r.label}}" style="{{r.style}}"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{r.icon}}"></path></svg></button>
@@ -124,7 +124,7 @@ class Component extends DCLogic {
     const events = [
       [0, 10.5, 0.5, 'Stand-up', '10:30', 'w'], [0, 13, 1, 'Lunch with Ada', '13:00', 'f'], [0, 15, 2, 'Focus: identity', '15:00 – 17:00', 'm'],
       [1, 9, 1.5, 'Q4 numbers', '09:00', 'w'], [1, 14, 1, 'Dentist', '14:00', 'p'],
-      [2, 10.5, 0.5, 'Stand-up', '10:30', 'w'], [2, 11, 3, 'Focus: Barbican release', '11:00 – 14:00', 'm'],
+      [2, 10.5, 0.5, 'Stand-up', '10:30', 'w'], [2, 11, 3, 'Focus: mdmail release', '11:00 – 14:00', 'm'],
       [3, 8, 1, 'Flight TP668', '07:25 LIS → AMS', 'v'], [3, 14, 1.5, 'Design review', '14:00 · invite', 'f'],
       [4, 10.5, 0.5, 'Stand-up', '10:30', 'w'], [4, 16, 2, 'Drinks, Studio North', '16:00', 'p'], [6, 12, 2, 'Sunday dinner', '12:00', 'f']
     ].map(([d, start, len, title, time, k]) => ({

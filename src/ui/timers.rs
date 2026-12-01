@@ -63,22 +63,22 @@ impl Timer {
     /// edit menu among them).
     pub fn name(self) -> &'static str {
         match self {
-            Timer::Push => "barbican.push",
-            Timer::SaveLayout => "barbican.save-layout",
-            Timer::Search => "barbican.search",
-            Timer::ServerWrite => "barbican.server-write",
-            Timer::Autosave => "barbican.autosave",
-            Timer::Reminders => "barbican.reminders",
-            Timer::Notices => "barbican.notices",
-            Timer::MarkRead => "barbican.mark-read",
-            Timer::Open => "barbican.open",
-            Timer::Shot => "barbican.shot",
-            Timer::Risky => "barbican.risky",
-            Timer::Badge => "barbican.badge",
-            Timer::Undo => "barbican.undo",
-            Timer::Toast => "barbican.toast",
-            Timer::SendWait => "barbican.send-wait",
-            Timer::QuitWait => "barbican.quit-wait",
+            Timer::Push => "mdmail.push",
+            Timer::SaveLayout => "mdmail.save-layout",
+            Timer::Search => "mdmail.search",
+            Timer::ServerWrite => "mdmail.server-write",
+            Timer::Autosave => "mdmail.autosave",
+            Timer::Reminders => "mdmail.reminders",
+            Timer::Notices => "mdmail.notices",
+            Timer::MarkRead => "mdmail.mark-read",
+            Timer::Open => "mdmail.open",
+            Timer::Shot => "mdmail.shot",
+            Timer::Risky => "mdmail.risky",
+            Timer::Badge => "mdmail.badge",
+            Timer::Undo => "mdmail.undo",
+            Timer::Toast => "mdmail.toast",
+            Timer::SendWait => "mdmail.send-wait",
+            Timer::QuitWait => "mdmail.quit-wait",
         }
     }
 
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn names_are_ours_and_round_trip() {
         for t in Timer::ALL {
-            assert!(t.name().starts_with("barbican."));
+            assert!(t.name().starts_with("mdmail."));
             assert_eq!(Timer::from_name(t.name()), Some(t));
         }
         assert_eq!(Timer::from_name("mdshared.field"), None);
@@ -238,7 +238,7 @@ mod tests {
         assert!(!t.arm(Timer::Push, t0 + ms(300)), "a second push does not move it");
         assert_eq!(t.deadline(Timer::Push), Some(t0 + ms(700)));
         assert_eq!(t.take_changes(), vec![Change::Set(Timer::Push, t0 + ms(700))]);
-        assert_eq!(t.fired("barbican.push", t0 + ms(700)), Some(Timer::Push));
+        assert_eq!(t.fired("mdmail.push", t0 + ms(700)), Some(Timer::Push));
         assert!(!t.is_armed(Timer::Push));
         assert!(t.take_changes().is_empty());
         assert!(t.arm(Timer::Push, t0 + ms(800)), "after it fired the next push arms it again");

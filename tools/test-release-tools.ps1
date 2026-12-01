@@ -6,7 +6,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$scratch = Join-Path ([IO.Path]::GetTempPath()) ("barbican-tools-test-" + [guid]::NewGuid().ToString('N'))
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ("mdmail-tools-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $scratch | Out-Null
 $script:fails = 0
 function Check([bool]$ok, [string]$what) { if ($ok) { Write-Host "ok    $what" } else { Write-Host "FAIL  $what"; $script:fails++ } }
@@ -59,24 +59,24 @@ Plain paragraph first.
     Check ((Run-Child @($notes, '-Version', 'banana', '-Path', $cl)) -eq 1) 'a bad version fails'
 
     # ---- write-hub-txt, called as the workflow calls it (in-process, hashtable list)
-    $setup = Join-Path $scratch 'Barbican-Setup-1.2.0.exe'
-    $zip = Join-Path $scratch 'barbican-1.2.0-windows-x86_64.zip'
+    $setup = Join-Path $scratch 'mdmail-Setup-1.2.0.exe'
+    $zip = Join-Path $scratch 'mdmail-1.2.0-windows-x86_64.zip'
     [IO.File]::WriteAllBytes($setup, (1..5000 | ForEach-Object { [byte]($_ % 251) }))
     [IO.File]::WriteAllBytes($zip, [byte[]](1..10))
     $long = 'x' * 700 + ([string][char]0xE9) * 200   # 1100 bytes of UTF-8
-    $files = @(@{ Name = 'Barbican-Setup-1.2.0.exe'; Path = $setup; Role = 'setup'; Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Scope = 'user' })
+    $files = @(@{ Name = 'mdmail-Setup-1.2.0.exe'; Path = $setup; Role = 'setup'; Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Scope = 'user' })
     $out = Join-Path $scratch 'hub.txt'
-    & $writer -App barbican -Repo barbican -Version 1.2.0 -Date 2026-12-01 -Notes $long -NotesFile 'release-notes-1.2.0.md' `
-        -Kind setup -Exe barbican.exe -Uninstall '{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}_is1' -Wait barbican.exe -Files $files -Out $out | Out-Null
+    & $writer -App mdmail -Repo mdmail -Version 1.2.0 -Date 2026-12-01 -Notes $long -NotesFile 'release-notes-1.2.0.md' `
+        -Kind setup -Exe mdmail.exe -Uninstall '{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}_is1' -Wait 'mdmail.exe,barbican.exe' -Files $files -Out $out | Out-Null
     $lines = [IO.File]::ReadAllText($out) -split "`n" | Where-Object { $_ -ne '' }
     $get = { param($k) ($lines | Where-Object { $_ -like "${k}: *" } | Select-Object -First 1) -replace '^[^:]+: ', '' }
     $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-    Check ($lines[0] -eq 'hub: 1' -and (& $get 'app') -eq 'barbican') 'hub.txt starts with hub: 1 and the app id'
+    Check ($lines[0] -eq 'hub: 1' -and (& $get 'app') -eq 'mdmail') 'hub.txt starts with hub: 1 and the app id'
     Check ((& $get 'windows-x86_64.setup.sha256') -eq $sha -and (& $get 'windows-x86_64.setup.size') -eq '5000') 'sha256 and size are those of the file'
-    Check ((& $get 'windows-x86_64.setup.url') -eq 'https://github.com/Kaan88/barbican/releases/download/v1.2.0/Barbican-Setup-1.2.0.exe') 'url points at the release asset'
+    Check ((& $get 'windows-x86_64.setup.url') -eq 'https://github.com/Kaan88/mdmail/releases/download/v1.2.0/mdmail-Setup-1.2.0.exe') 'url points at the release asset'
     Check ([Text.Encoding]::UTF8.GetByteCount((& $get 'notes')) -le 1024 -and (& $get 'notes') -match '\.\.\.$') 'notes are cut to 1024 bytes'
     Check (-not ((& $get 'notes') -match [char]0xFFFD)) 'notes are cut on a character boundary'
-    Check ((& $get 'windows-x86_64.uninstall') -eq '{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}_is1' -and (& $get 'windows-x86_64.wait') -eq 'barbican.exe') 'uninstall key and wait list'
+    Check ((& $get 'windows-x86_64.uninstall') -eq '{ACE04D99-4564-4E70-9A43-FE47A6A0E3B5}_is1' -and (& $get 'windows-x86_64.wait') -eq 'mdmail.exe, barbican.exe') 'uninstall key and wait list'
     Check ((& $get 'notes.file') -eq 'release-notes-1.2.0.md') 'notes.file names the notes asset'
 
     # ---- verify-hub-txt
@@ -87,19 +87,20 @@ Plain paragraph first.
     [IO.File]::AppendAllText($setup, 'x')
     Check ((Run-Child @($verify, '-HubTxt', $out, '-Dir', $scratch)) -eq 1) 'verify refuses a changed installer'
 
-    # ---- the installer asks a running Barbican to quit by its event, then falls back to closing the window
-    $iss = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\packaging\inno\barbican.iss'))
-    Check ($iss.Contains("OpenExisting(''Local\Barbican.Quit.'' + `$pr.Id).Set()")) 'barbican.iss sets the Local\Barbican.Quit.<pid> event'
-    Check ($iss.Contains('CloseMainWindow()')) 'barbican.iss still falls back to CloseMainWindow'
-    Check (-not ($iss -match '[^\x00-\x7F]')) 'barbican.iss is plain ASCII'
+    # ---- the installer asks a running mdmail to quit by its event, then falls back to closing the window
+    $iss = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\packaging\inno\mdmail.iss'))
+    Check ($iss.Contains("''Local\mdmail.Quit.''") -and $iss.Contains("OpenExisting(`$q[[string]`$pr.Path] + `$pr.Id).Set()")) 'mdmail.iss sets the Local\mdmail.Quit.<pid> event'
+    Check ($iss.Contains("''Local\Barbican.Quit.''") -and $iss.Contains('Get-Process -Name mdmail, barbican')) 'mdmail.iss also asks a barbican.exe from before the rename to quit'
+    Check ($iss.Contains('CloseMainWindow()')) 'mdmail.iss still falls back to CloseMainWindow'
+    Check (-not ($iss -match '[^\x00-\x7F]')) 'mdmail.iss is plain ASCII'
 
     # ---- the installer compiles (only where Inno Setup is installed; CI always has it)
     $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($iscc) {
-        $stand = Join-Path $scratch 'barbican.exe'
+        $stand = Join-Path $scratch 'mdmail.exe'
         [IO.File]::WriteAllText($stand, 'stand-in')
         & (Join-Path $PSScriptRoot 'build-inno.ps1') -Version 1.2.0-beta.1 -Exe $stand -Out (Join-Path $scratch 'inno') | Out-Null
-        Check (Test-Path (Join-Path $scratch 'inno\Barbican-Setup-1.2.0-beta.1.exe')) 'barbican.iss compiles (stand-in exe)'
+        Check (Test-Path (Join-Path $scratch 'inno\mdmail-Setup-1.2.0-beta.1.exe')) 'mdmail.iss compiles (stand-in exe)'
     } else { Write-Host 'skip  Inno Setup not installed' }
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

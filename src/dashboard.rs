@@ -694,7 +694,7 @@ fn fetch(a: &Admin, names: &[&str], from: i64, to: i64) -> Result<Vec<Sample>, S
             });
         }
     }
-    if std::env::var("BARBICAN_DASH_DUMP").is_ok() {
+    if std::env::var("MDMAIL_DASH_DUMP").is_ok() {
         let mut seen: HashMap<String, usize> = HashMap::new();
         for s in &out { *seen.entry(s.metric.clone()).or_default() += 1; }
         eprintln!("dashboard: {} samples {:?}", out.len(), seen);

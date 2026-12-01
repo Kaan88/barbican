@@ -33,11 +33,11 @@ impl Refused {
         match self {
             Refused::TooManyHops => format!("The server redirected more than {MAX_HOPS} times; check the server address."),
             Refused::MissingLocation => "The server redirected without saying where to; check the server address.".into(),
-            Refused::BadLocation => "The server redirected to an address Barbican cannot use.".into(),
+            Refused::BadLocation => "The server redirected to an address mdmail cannot use.".into(),
             Refused::NotHttp => "The server redirected to an address that is not http or https.".into(),
-            Refused::Downgrade => "The server redirected from https to http; Barbican will not send your sign-in over an unencrypted connection.".into(),
-            Refused::OtherOrigin(o) => format!("The server redirected to {o}, a different address. Barbican does not send your sign-in there; enter that address as the server instead."),
-            Refused::MethodChange(s) => format!("The server answered a request that changes data with a redirect ({s}); Barbican does not repeat it elsewhere."),
+            Refused::Downgrade => "The server redirected from https to http; mdmail will not send your sign-in over an unencrypted connection.".into(),
+            Refused::OtherOrigin(o) => format!("The server redirected to {o}, a different address. mdmail does not send your sign-in there; enter that address as the server instead."),
+            Refused::MethodChange(s) => format!("The server answered a request that changes data with a redirect ({s}); mdmail does not repeat it elsewhere."),
         }
     }
 }

@@ -134,7 +134,7 @@ fn client_id(m: &Meta, redirect: &str, fallback: &str) -> String {
     let mut cache: Value = std::fs::read_to_string(clients_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     if let Some(id) = cache[reg.as_str()].as_str() { return id.to_string(); }
     let body = json!({
-        "client_name": "Barbican",
+        "client_name": "mdmail",
         "redirect_uris": [redirect, "http://127.0.0.1:8791/callback", "http://127.0.0.1/callback"],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
@@ -209,11 +209,11 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Re
                 }
                 let q: std::collections::HashMap<String, String> = u.query_pairs().into_owned().collect();
                 let (title, msg) = if q.contains_key("code") {
-                    ("Signed in", "You are signed in to Barbican. You can close this tab.")
+                    ("Signed in", "You are signed in to mdmail. You can close this tab.")
                 } else {
-                    ("Sign-in failed", "Barbican could not sign you in. Return to the app for details.")
+                    ("Sign-in failed", "mdmail could not sign you in. Return to the app for details.")
                 };
-                let page = format!("<!doctype html><meta charset=utf-8><title>{title}</title><body style=\"font-family:Segoe UI,sans-serif;background:#111;color:#eee;display:grid;place-items:center;height:90vh\"><div><h2 style=\"color:#db2d54\">{title}</h2><p>{msg}</p></div>");
+                let page = format!("<!doctype html><meta charset=utf-8><title>{title}</title><body style=\"font-family:Segoe UI,sans-serif;background:#111;color:#eee;display:grid;place-items:center;height:90vh\"><div><h2 style=\"color:#dc7b53\">{title}</h2><p>{msg}</p></div>");
                 let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes());
                 if let Some(e) = q.get("error") {
                     return Err(format!("The provider refused the sign-in: {e} {}", q.get("error_description").cloned().unwrap_or_default()));
@@ -297,7 +297,7 @@ fn is_rejection(e: &str) -> bool {
 struct RefreshLock(std::fs::File);
 impl RefreshLock {
     fn acquire() -> Option<RefreshLock> { RefreshLock::acquire_within(Duration::from_secs(15)) }
-    /// The lock, waiting at most `wait` for another Barbican holding it.
+    /// The lock, waiting at most `wait` for another mdmail holding it.
     fn acquire_within(wait: Duration) -> Option<RefreshLock> {
         let dir = crate::config_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -641,7 +641,7 @@ pub const RETIRED_LOCK_ENTRY: &str = "applock";
 pub const APP_LOCK_RETIRED_FILE: &str = "app-lock-retired";
 /// The app lock's own file in the config folder (it serialised the PIN checks).
 const RETIRED_LOCK_FILE: &str = "applock.lock";
-/// How long a start waits for another Barbican holding the refresh lock: busy means "next start".
+/// How long a start waits for another mdmail holding the refresh lock: busy means "next start".
 const RETIRE_LOCK_WAIT: Duration = Duration::from_millis(300);
 
 /// What a start's clean-up of the app lock did.
@@ -690,7 +690,7 @@ pub fn retire_app_lock_in(b: &dyn crate::secrets::Backend, profile: &str, dir: &
 }
 
 /// [`retire_app_lock_in`] on the real store and this profile's config folder, under the refresh
-/// lock. A start never waits long for it: when another Barbican holds the lock, the clean-up is
+/// lock. A start never waits long for it: when another mdmail holds the lock, the clean-up is
 /// left to the next start.
 pub fn retire_app_lock() -> Retire {
     let dir = crate::config_dir();
@@ -781,7 +781,7 @@ mod tests {
     }
 
     fn acct(user: &str, endpoint: &str, refresh: &str) -> Value {
-        json!({"kind": "oauth", "server": "https://mail.example.test", "user": user, "refresh": refresh, "endpoint": endpoint, "client": "barbican"})
+        json!({"kind": "oauth", "server": "https://mail.example.test", "user": user, "refresh": refresh, "endpoint": endpoint, "client": "mdmail"})
     }
 
     #[test]
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn the_refresh_lock_excludes_a_second_holder_until_released() {
-        let dir = std::env::temp_dir().join(format!("barbican-lock-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-lock-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let open = || std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("l.lock")).unwrap();
         let (a, b) = (open(), open());
@@ -1287,7 +1287,7 @@ mod tests {
 
     /// A fresh config folder of its own for one retire test.
     fn retire_dir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("barbican-retire-test-{}-{name}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("mdmail-retire-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

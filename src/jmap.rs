@@ -167,10 +167,10 @@ pub fn probe(server: &str) -> R<String> {
     probe_verdict(&base, status, www.as_deref(), body.as_ref())
 }
 
-/// With BARBICAN_JMAP_TRACE=<file>, append each request's method names and the response
+/// With MDMAIL_JMAP_TRACE=<file>, append each request's method names and the response
 /// method names (no arguments, no data) for diagnosing sync behaviour.
 fn trace(calls: &Value, resp: &Value) {
-    let Ok(path) = std::env::var("BARBICAN_JMAP_TRACE") else { return };
+    let Ok(path) = std::env::var("MDMAIL_JMAP_TRACE") else { return };
     let names = |a: &Value| a.as_array().map(|a| a.iter().filter_map(|c| {
         let n = c[0].as_str()?;
         Some(match c[1]["limit"].as_u64() { Some(l) => format!("{n}(limit={l})"), None => n.to_string() })
@@ -1508,7 +1508,7 @@ impl Client {
         for line in std::io::BufRead::lines(reader) {
             let line = line.map_err(e)?;
             if let Some(ev) = parser.line(&line) {
-                if let Ok(path) = std::env::var("BARBICAN_JMAP_TRACE") {
+                if let Ok(path) = std::env::var("MDMAIL_JMAP_TRACE") {
                     let what = match &ev { PushEvent::State(v) => format!("state {}", v["changed"]), PushEvent::Ping => "ping".into(), e => format!("{e:?}") };
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                         use std::io::Write; let _ = writeln!(f, "{} PUSH {what}", chrono::Local::now().format("%H:%M:%S%.3f"));
@@ -2571,7 +2571,7 @@ mod tests {
         });
         let tokens_in = crate::oauth::Tokens {
             access: "old-access".into(), refresh: Some("r1".into()), expires: None,
-            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "barbican-test".into(), user: String::new(),
+            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), user: String::new(),
         };
         let c = Client::connect_oauth(&format!("http://127.0.0.1:{port}"), tokens_in).unwrap();
         assert_eq!(tokens.load(Ordering::SeqCst), 0);

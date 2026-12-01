@@ -1,4 +1,4 @@
-/* Barbican mockups: the look of markdown-shared-rs (mdshared-ui) as CSS custom properties.
+/* mdmail mockups: the look of markdown-shared-rs (mdshared-ui) as CSS custom properties.
  *
  * Read from github.com/Kaan88/markdown-shared-rs at 48eb3ce. Paths below are relative to
  * crates/mdshared-ui/src/ unless they say otherwise.
@@ -26,9 +26,9 @@
   --faint: #858585;
   --hover: #e2e2e2;
   --press: #d6d6d6;
-  --on: #eed2d8;          /* a toggled button or the selected row */
+  --on: #e8dad6;          /* a toggled button or the selected row */
   --line: #dcdcdc;
-  --accent: #d5254c;      /* brand crimson #db2d54, a hair darker for 4.5:1 as ink on the light surfaces (metrics.rs ACCENT_LIGHT) */
+  --accent: #af553b;      /* mdmail Letter Pocket accent: white on it 5.0:1, 4.5:1 or better as ink on the light surfaces (metrics.rs ACCENT_LIGHT) */
   --on-accent: #ffffff;
   --field: #ffffff;
   --popup: #fcfcfc;
@@ -37,7 +37,7 @@
   --thumb: #8a8a8a;       /* scrollbar thumb */
   --find-mark: #ffd400;
   --find-current: #ff8a1f;
-  --selection: #df5b78;   /* selected text; accented(): mix(page, accent, .75) */
+  --selection: #c27f6b;   /* selected text; accented(): mix(page, accent, .75) */
   --danger: #c42b1c;      /* close button hover; destructive */
   --warn: #9d5d00;
   --warn-bg: #fff4ce;
@@ -246,9 +246,9 @@
   --faint: #767676;
   --hover: #3a3a3a;
   --press: #444444;
-  --on: #5c3941;
+  --on: #593e33;
   --line: #383838;
-  --accent: #e66b86;      /* brand crimson, lighter for 4.5:1 on the dark surfaces (metrics.rs ACCENT_DARK) */
+  --accent: #dc7b53;      /* Letter Pocket terracotta for dark: 4.66:1 or better on the dark surfaces, black on it 7.0:1 (metrics.rs ACCENT_DARK) */
   --on-accent: #000000;
   --field: #1d1d1d;
   --popup: #2c2c2c;
@@ -257,7 +257,7 @@
   --thumb: #9a9a9a;
   --find-mark: #c9a400;
   --find-current: #ff8c1a;
-  --selection: #8d4958;
+  --selection: #87523c;
   --danger: #c42b1c;
   --warn: #fcb54a;
   --warn-bg: #3a3020;

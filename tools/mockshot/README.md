@@ -1,6 +1,6 @@
 # mockshot: the mockup gate (fix-plan WP0)
 
-Renders a mockup, captures Barbican's demo in the same state, and checks the probes in
+Renders a mockup, captures mdmail's demo in the same state, and checks the probes in
 `docs/mockups/probes/<screen>.toml` on both pictures.
 
     python tools/mockshot/mockshot.py mail-3pane settings-shell
@@ -9,13 +9,13 @@ Renders a mockup, captures Barbican's demo in the same state, and checks the pro
     python tools/mockshot/mockshot.py --check-only mail-3pane # re-check the PNGs already written
 
 Needs Python 3.11+, Pillow, websockets, Chrome, and a release build (`--exe`, default
-`$CARGO_TARGET_DIR/release/barbican.exe`). Output goes to `target/mockshot/` (`--out`):
+`$CARGO_TARGET_DIR/release/mdmail.exe`). Output goes to `target/mockshot/` (`--out`):
 `<screen>-mock.png`, `-app.png`, `-diff.png`, `-composite.png` (mock | app | diff, probe marks
 on the app) and `report.md` (removed at the start of each run). Exit code 1 when any probe fails,
 a probe fails on the mock, a screen has no probes, a step answers `error`/`usage`/`no ...`/`timeout`,
-the screenshot fails, the window is not 1280x800 at scale 1 (never rescaled), or Barbican came to the front.
+the screenshot fails, the window is not 1280x800 at scale 1 (never rescaled), or mdmail came to the front.
 
-The app runs with `BARBICAN_AUTOMATION=1 BARBICAN_DEMO=1` (`BARBICAN_DEMO=mockups`, the mockups' own senders, folders, tags and open message, for the screens whose mock is `mail-*`; a probe file can say `demo = "1"` or `"mockups"`) on profile `mockshot`, port 8893
+The app runs with `MDMAIL_AUTOMATION=1 MDMAIL_DEMO=1` (`MDMAIL_DEMO=mockups`, the mockups' own senders, folders, tags and open message, for the screens whose mock is `mail-*`; a probe file can say `demo = "1"` or `"mockups"`) on profile `mockshot`, port 8893
 (`--port`; when taken, the next free port: the tool connects only once `netstat` shows its own child
 listening, so it never drives or quits another app), on a fresh profile per screen, with APPDATA, LOCALAPPDATA, TEMP and the WebView2 folder under `--out/runtime`: never
 the real profile. It starts with SW_SHOWNOACTIVATE and is a background window; a watcher logs

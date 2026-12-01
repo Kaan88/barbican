@@ -390,7 +390,7 @@ pub fn save_script(c: &Client, text: &str, scripts: &[Value]) -> Result<(), Stri
     let existing = scripts.iter().find(|x| x["isActive"] == true).or(scripts.first()).and_then(|x| x["id"].as_str().map(String::from));
     let r = match existing {
         Some(id) => c.call(json!([["SieveScript/set", {"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}, "s"]]))?,
-        None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "barbican", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
+        None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
     };
     if r[0][1]["updated"].is_object() || r[0][1]["created"].is_object() { Ok(()) } else {
         Err(format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
@@ -1311,7 +1311,7 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
             };
             let r = match existing {
                 Some(id) => c.call(json!([["SieveScript/set", {"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}, "s"]]))?,
-                None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "barbican", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
+                None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
             };
             let ok = r[0][1]["updated"].is_object() || r[0][1]["created"].is_object();
             k.lock().unwrap_or_else(|e| e.into_inner()).script_status = if ok { "Saved and active.".into() } else {

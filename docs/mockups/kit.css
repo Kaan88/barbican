@@ -1,4 +1,4 @@
-/* Barbican mockups: the toolkit's widgets as CSS classes.
+/* mdmail mockups: the toolkit's widgets as CSS classes.
  *
  * One class per widget, named after the mdshared-ui module that draws it (or marked NEW where the
  * toolkit has none yet). Every colour, size, radius, shadow and font comes from tokens.css (or a

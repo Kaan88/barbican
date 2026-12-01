@@ -196,7 +196,7 @@ pub fn mailbox_path(mailboxes: &[Value], id: &str) -> Option<String> {
 /// One message as one login and one of its accounts knows it. An email id is unique only within
 /// its account, an account id only within its server (Stalwart's are short and sequential, and
 /// two servers both call them "d"), so a message is named by all three: the login's own id —
-/// Barbican's random id for that login ([`super::logins::assistant_login_id`]), never an
+/// mdmail's random id for that login ([`super::logins::assistant_login_id`]), never an
 /// address — the server's account id and the email id. `load` and the tools take this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageRef<'a> {

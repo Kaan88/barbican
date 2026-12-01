@@ -1,4 +1,4 @@
-/* Barbican mockups, skin "Warm": a full token set with the same names as tokens.css.
+/* mdmail mockups, skin "Warm": a full token set with the same names as tokens.css.
  *
  * The toolkit's WARM scheme (appearance.rs): paper pages, brown-black text, LIGHT's accent. The toolkit has no dark Warm, so the dark half is invented in the same spirit, with an amber accent.
  *
@@ -21,7 +21,7 @@
   --press: #dfd7cd; /* skin: appearance.rs WARM */
   --on: color-mix(in srgb, var(--accent) 16%, var(--pane)); /* skin: tokens.rs accented(): on = mix(pane, accent, .16) */
   --line: #e5ddd0; /* skin: appearance.rs WARM */
-  --accent: #d5254c;      /* brand crimson (tokens.css) */
+  --accent: #af553b;      /* brand accent (tokens.css) */
   --on-accent: #ffffff;
   --field: #fffdf9; /* skin: appearance.rs WARM */
   --popup: #fdfbf7; /* skin: appearance.rs WARM */

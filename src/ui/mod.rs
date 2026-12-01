@@ -12,7 +12,7 @@
 //! * `list`: the message list on `sections` (U4b); `reader_pane`: the read-only reader (U4b);
 //! * `signin`: the sign-in screen (U4b);
 //! * `timers`: the named debounces and ticks; `post`: the worker -> UI path;
-//! * `demo`: generated accounts, folders and mail (`BARBICAN_DEMO=1`, automation only);
+//! * `demo`: generated accounts, folders and mail (`MDMAIL_DEMO=1`, automation only);
 //! * `shot`: the screenshot writer; `icons`: the line icons;
 //! * `background`: automation windows never take focus or come to the front;
 //! * `webview`: the reader's HTML view, a WebView2 child (U5); `actions`: what the reader's
@@ -69,11 +69,11 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     if !crate::automation::enabled() { crate::platform::win::set_process_app_id(); }
     let shell = window::Shell::new(demo);
-    let config = mdshared_ui::host::Config::new("Barbican")
+    let config = mdshared_ui::host::Config::new("mdmail")
         .size(SIZE.0, SIZE.1)
         .min_size(MIN_SIZE.0, MIN_SIZE.1)
-        .app_id("barbican")
-        .icon_png(include_bytes!("../../packaging/icons/barbican-64.png"))
+        .app_id("mdmail")
+        .icon_png(include_bytes!("../../packaging/icons/mdmail-64.png"))
         .dark(shell.dark())
         // the reader's HTML view is a WebView2 child (U5, `webview`)
         .native_children(true)

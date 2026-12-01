@@ -4,7 +4,7 @@
 //!
 //! "Report phishing" sends the message to an address and moves it to Junk with `$junk` and
 //! `$phishing` (RFC 9051 §2.3.2: clients should warn and disable links in such a message). Bulwark
-//! takes the address from the admin's policy (`organisation.phishingReport`); Barbican has no
+//! takes the address from the admin's policy (`organisation.phishingReport`); mdmail has no
 //! policy file, so it is the user's own setting (Settings > Privacy & security > Phishing
 //! reports); empty means reporting is off.
 //!
@@ -88,7 +88,7 @@ pub fn report_subject(subject: Option<&str>) -> String {
 /// The short text of a forwarded report (English: the security team reads it, not the user).
 pub fn report_text(name: &str, email: &str) -> String {
     let who = if name.trim().is_empty() { email.to_string() } else { format!("{} <{email}>", name.trim()) };
-    format!("Reported as phishing by {who} with Barbican.\r\nThe reported message is attached unchanged.\r\n")
+    format!("Reported as phishing by {who} with mdmail.\r\nThe reported message is attached unchanged.\r\n")
 }
 
 /// The identity a report goes out from: the login's own address first, never a wildcard.
@@ -156,8 +156,8 @@ pub fn arf_parts(i: &ArfInput) -> (String, String) {
     let domain = from_email.split('@').nth(1).filter(|d| !d.is_empty()).unwrap_or("localhost").to_string();
     let boundary = format!("----=_ARF_{}", i.token);
     let from_name = if i.reporter_name.trim().is_empty() { String::new() } else { display_name(i.reporter_name.trim()) };
-    let human = [format!("This is a phishing report (RFC 5965) sent by {from_email} with Barbican."), String::new(), "The reported message is attached unchanged.".into()].join("\r\n");
-    let mut report = vec!["Feedback-Type: fraud".to_string(), format!("User-Agent: Barbican/{}", env!("CARGO_PKG_VERSION")), "Version: 1".into()];
+    let human = [format!("This is a phishing report (RFC 5965) sent by {from_email} with mdmail."), String::new(), "The reported message is attached unchanged.".into()].join("\r\n");
+    let mut report = vec!["Feedback-Type: fraud".to_string(), format!("User-Agent: mdmail/{}", env!("CARGO_PKG_VERSION")), "Version: 1".into()];
     if let Some(t) = i.message["receivedAt"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
         report.push(format!("Arrival-Date: {}", rfc5322_date(t.with_timezone(&chrono::Utc))));
     }
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(report_subject(Some("  a\r\nBcc: x ")), "Phishing: a  Bcc: x");
         assert_eq!(report_subject(None), "Phishing");
         assert_eq!(report_subject(Some("  ")), "Phishing");
-        assert_eq!(report_text("Ann", "ann@example.test"), "Reported as phishing by Ann <ann@example.test> with Barbican.\r\nThe reported message is attached unchanged.\r\n");
+        assert_eq!(report_text("Ann", "ann@example.test"), "Reported as phishing by Ann <ann@example.test> with mdmail.\r\nThe reported message is attached unchanged.\r\n");
         assert!(report_text("", "ann@example.test").contains("by ann@example.test with"));
     }
 
@@ -482,7 +482,7 @@ mod tests {
         assert!(text.contains("Message-ID: <arf.tok@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=feedback-report;\r\n\tboundary=\"----=_ARF_tok\"\r\n\r\n"));
         // three parts: a note for people, the feedback report, the original unchanged
         assert_eq!(text.matches("\r\n------=_ARF_tok\r\n").count() + text.starts_with("------=_ARF_tok").then_some(1).unwrap_or(0), 3);
-        assert!(text.contains("Content-Type: message/feedback-report\r\nContent-Transfer-Encoding: 7bit\r\n\r\nFeedback-Type: fraud\r\nUser-Agent: Barbican/"));
+        assert!(text.contains("Content-Type: message/feedback-report\r\nContent-Transfer-Encoding: 7bit\r\n\r\nFeedback-Type: fraud\r\nUser-Agent: mdmail/"));
         assert!(text.contains("\r\nVersion: 1\r\nArrival-Date: Tue, 24 Nov 2026 10:00:00 +0000\r\nOriginal-Rcpt-To: me@example.test\r\nReported-Domain: bank.example\r\n"));
         assert!(text.contains("Content-Type: message/rfc822\r\nContent-Disposition: attachment; filename=\"reported-message.eml\"\r\nContent-Transfer-Encoding: 7bit\r\n\r\nFrom: alerts@bank.example"));
         // the original goes in byte for byte and the closing boundary follows on its own line
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(email["bodyStructure"]["type"], "multipart/mixed");
         assert_eq!((parts[1]["blobId"].as_str(), parts[1]["type"].as_str(), parts[1]["disposition"].as_str()), (Some("B1"), Some("message/rfc822"), Some("attachment")));
         assert!(parts[1]["name"].as_str().unwrap().ends_with("-Your account.eml"), "{}", parts[1]["name"]);
-        assert!(email["bodyValues"]["t"]["value"].as_str().unwrap().starts_with("Reported as phishing by Ann <ann@example.test> with Barbican."));
+        assert!(email["bodyValues"]["t"]["value"].as_str().unwrap().starts_with("Reported as phishing by Ann <ann@example.test> with mdmail."));
         assert!(email.get("header:Disposition-Notification-To:asAddresses").is_none());
         let calls = forward_calls("A1", "S1", email, "I1", "ann@example.test", "report@security.example");
         assert_eq!(calls[0][0], "Email/set");

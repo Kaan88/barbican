@@ -480,7 +480,7 @@ impl Shell {
         };
         self.session = Session::Restoring;
         self.signin.retry = false;
-        cx.set_title("Barbican");
+        cx.set_title("mdmail");
         let st = self.shared.clone();
         std::thread::spawn(move || restore_worker(&st, v, None));
     }
@@ -522,7 +522,7 @@ impl Shell {
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
-        cx.set_title("Barbican");
+        cx.set_title("mdmail");
         self.update_badge(cx);
         cx.request_redraw_all();
     }
@@ -2212,7 +2212,7 @@ impl Shell {
         p.fill(f.title, pal.title);
         cx.frost(p, f.title);
         p.icon(icons::MAIL, m.mark_icon, 22.0, f.title.cy(), pal.accent);
-        p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "Barbican", pal.text, m.mark_w - 44.0);
+        p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "mdmail", pal.text, m.mark_w - 44.0);
         if let Some(r) = f.search {
             let look = field::Look {
                 // a background (automation) window never has the keyboard but is drawn as if it had

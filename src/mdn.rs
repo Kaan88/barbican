@@ -96,7 +96,7 @@ pub fn build(o: &MdnOptions, now: chrono::DateTime<chrono::Utc>, token: &str) ->
         "recipient's computer. There is no guarantee that the recipient has read or".into(),
         "understood the message contents.".into(),
     ].join("\r\n");
-    let mut fields = vec![format!("Reporting-UA: {domain}; Barbican"), format!("Final-Recipient: rfc822;{final_rcpt}")];
+    let mut fields = vec![format!("Reporting-UA: {domain}; mdmail"), format!("Final-Recipient: rfc822;{final_rcpt}")];
     if !orig_rcpt.is_empty() { fields.push(format!("Original-Recipient: rfc822;{orig_rcpt}")); }
     if !orig_id.is_empty() { fields.push(format!("Original-Message-ID: {orig_id}")); }
     fields.push(format!("Disposition: {disposition}"));
@@ -303,7 +303,7 @@ mod tests {
         assert!(raw.starts_with("Date: Thu, 28 May 2026 14:23:00 +0000\r\nFrom: Me Myself <me@example.org>\r\nTo: anna@example.com\r\nSubject: Read: Hello\r\n"));
         assert!(raw.contains("Message-ID: <mdn.tok@example.org>\r\nIn-Reply-To: <abc@x>\r\n"));
         assert!(raw.contains("Content-Type: multipart/report; report-type=disposition-notification;\r\n\tboundary=\"----=_MDN_tok\""));
-        assert!(raw.contains("Reporting-UA: example.org; Barbican\r\nFinal-Recipient: rfc822;me@example.org\r\nOriginal-Recipient: rfc822;me@example.org\r\nOriginal-Message-ID: <abc@x>\r\nDisposition: manual-action/MDN-sent-manually; displayed"));
+        assert!(raw.contains("Reporting-UA: example.org; mdmail\r\nFinal-Recipient: rfc822;me@example.org\r\nOriginal-Recipient: rfc822;me@example.org\r\nOriginal-Message-ID: <abc@x>\r\nDisposition: manual-action/MDN-sent-manually; displayed"));
         assert!(raw.ends_with("\r\n------=_MDN_tok--\r\n"));
         assert!(!raw.replace("\r\n", "").contains('\n'), "only CRLF line ends");
         let auto = build(&MdnOptions { automatic: true, ..o }, now(), "t");

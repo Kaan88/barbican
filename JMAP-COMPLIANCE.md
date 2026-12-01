@@ -1,6 +1,6 @@
-# JMAP compliance review: Barbican
+# JMAP compliance review: mdmail
 
-What this covers: Barbican's JMAP client (`src/jmap.rs`) and every caller (`mail.rs`, `compose.rs`,
+What this covers: mdmail's JMAP client (`src/jmap.rs`) and every caller (`mail.rs`, `compose.rs`,
 `contacts.rs`, `calendar.rs`, `files.rs`, `server_settings.rs`, `templates.rs`, `agent.rs`,
 `unified.rs`, `admin.rs`, `dashboard.rs`, `main.rs`), checked against:
 
@@ -8,14 +8,14 @@ What this covers: Barbican's JMAP client (`src/jmap.rs`) and every caller (`mail
 - RFC 9007 (MDN), RFC 9425 (Quotas), RFC 9610 (Contacts), RFC 9661 (Sieve) and the JMAP Calendars draft
 - Stalwart's extensions: `urn:stalwart:jmap`, `x:ArchivedItem`, FileNode and the Mailbox metadata
 
-For each requirement it compares Barbican with Bulwark (`lib/jmap/client.ts`, `stores/email-store.ts`) and with what the Stalwart server source actually does (`stalwart-main/crates/...`).
+For each requirement it compares mdmail with Bulwark (`lib/jmap/client.ts`, `stores/email-store.ts`) and with what the Stalwart server source actually does (`stalwart-main/crates/...`).
 
 **Status values**
 
 - **compliant**: already correct before this branch.
 - **fixed**: changed on branch `jmap-audit`.
 - **deviation**: a deliberate difference, with the reason.
-- **n.a.**: the feature is not used by Barbican.
+- **n.a.**: the feature is not used by mdmail.
 - **not done**: a gap that is still open.
 
 Line numbers for Bulwark and Stalwart are approximate. They refer to the trees in `webmail-main/` and `stalwart-main.zip`.
@@ -34,7 +34,7 @@ Line numbers for Bulwark and Stalwart are approximate. They refer to the trees i
 | `maxObjectsInGet` | 8620 §5.1 | **fixed** | New `get_all()` chunks the ids. Used by the list (pages larger than the limit), Scheduled, calendar (was one back-referenced `CalendarEvent/get` of up to 5000 ids, which Stalwart answers with requestTooLarge), contacts, files and mailboxes. |
 | `maxObjectsInSet` | 8620 §5.3 | compliant | `update()`, `destroy()`, `empty_mailbox()` chunk. |
 | `maxSizeRequest` | 8620 §2 | **fixed** | Checked before sending, with a readable error. |
-| `maxConcurrentRequests` | 8620 §2 | **fixed** | `Gate` semaphore around each API POST. Barbican starts many background threads at once (folders, list, tag counts, new-mail check), so bursts could hit Stalwart's limit. |
+| `maxConcurrentRequests` | 8620 §2 | **fixed** | `Gate` semaphore around each API POST. mdmail starts many background threads at once (folders, list, tag counts, new-mail check), so bursts could hit Stalwart's limit. |
 | `maxSizeUpload` / `maxConcurrentUpload` | 8620 §2, §6.1 | **fixed** | Size checked up front (413 mapped). Concurrent uploads gated. |
 | Server query limits (a server may cap `limit`) | 8620 §5.5 | **fixed** | New `query_all()` pages by `position` until `total`. Used for contacts (was one query with `limit:5000`), files (`limit:20000`) and calendar. |
 | Back-references `#ids` with `resultOf/name/path` | 8620 §3.7 | compliant | List, thread and scheduled requests, plus the new delta request (`/added/*/id`, `/updated`, `/created`). |
@@ -51,12 +51,12 @@ Line numbers for Bulwark and Stalwart are approximate. They refer to the trees i
 |---|---|---|---|
 | `/get` `state` remembered for later `/changes` | 8620 §5.1 | **fixed** | `mailboxes_with_state()`. `ListPage` carries `queryState`, the Email state and the Thread state, all from the same request as the ids. |
 | `Mailbox/changes` instead of re-reading the tree on push | 8620 §5.2, 8621 §2.2 | **fixed** | `mailbox_delta()` and `mail::load_mailboxes`. When `updatedProperties` lists only counts (Stalwart "container-only" changes, `jmap/src/changes/get.rs`), only those properties are fetched. `hasMoreChanges` is paged. The state is stored with its account id, so it never crosses accounts. Bulwark: `getMailboxChanges`, `email-store.ts` ~7479. |
-| `Email/queryChanges` + `Email/changes` instead of re-querying the list on push | 8620 §5.2, §5.6 | **fixed** | `list_delta()` sends one request: `Email/changes`, `Email/queryChanges`, `Email/get` of the added and updated messages, `Thread/changes` and `Thread/get`. `apply_list_delta()` follows the §5.6 algorithm: remove every `removed` id, insert `added` by ascending index, refresh rows updated in place. Additions past the loaded prefix are left to paging. Bulwark applies `Email/changes` only to plain folder views (`applyEmailDeltaNow`, `email-store.ts` ~1186). Barbican covers folders, tags and search, because Stalwart's queryChanges re-runs the query (`jmap/src/changes/query.rs`). |
+| `Email/queryChanges` + `Email/changes` instead of re-querying the list on push | 8620 §5.2, §5.6 | **fixed** | `list_delta()` sends one request: `Email/changes`, `Email/queryChanges`, `Email/get` of the added and updated messages, `Thread/changes` and `Thread/get`. `apply_list_delta()` follows the §5.6 algorithm: remove every `removed` id, insert `added` by ascending index, refresh rows updated in place. Additions past the loaded prefix are left to paging. Bulwark applies `Email/changes` only to plain folder views (`applyEmailDeltaNow`, `email-store.ts` ~1186). mdmail covers folders, tags and search, because Stalwart's queryChanges re-runs the query (`jmap/src/changes/query.rs`). |
 | `canCalculateChanges` respected | 8620 §5.5 | **fixed** | No delta is tried when the query says false. |
 | `cannotCalculateChanges` / `tooManyChanges`: full refetch | 8620 §5.2, §5.6 | **fixed** | Any method error or `hasMoreChanges` makes `list_delta`/`mailbox_delta` return `None`, and the caller reloads. `maxChanges` is 256. Stalwart answers a truncated change log with cannotCalculateChanges (`changes/get.rs` ~213). |
 | Stalwart states that go backwards | Stalwart | **fixed** | `stalwart_change_id()` / `went_back()` port Bulwark's `lib/jmap/stalwart-state.ts`, tested against its captured vectors. A delta whose new state is below the old one is treated as a full refetch (after a restore, Stalwart would otherwise answer an empty delta). |
-| `Email/queryChanges` without `maxChanges` | 8620 §5.6 | deviation | Stalwart's queryChanges would cut off at an intermediate state without saying so (`changes/query.rs`). Barbican bounds the change set with `Email/changes maxChanges` in the same request instead. |
-| `upToId` | 8620 §5.6 | n.a. | Optional. Barbican applies the whole delta. |
+| `Email/queryChanges` without `maxChanges` | 8620 §5.6 | deviation | Stalwart's queryChanges would cut off at an intermediate state without saying so (`changes/query.rs`). mdmail bounds the change set with `Email/changes maxChanges` in the same request instead. |
+| `upToId` | 8620 §5.6 | n.a. | Optional. mdmail applies the whole delta. |
 | `ifInState` / `stateMismatch` on read-modify-write | 8620 §5.3 | **fixed** where it matters | `templates::delete` rewrites the whole tombstone map in the Inbox metadata. It now sends `ifInState` and starts over on `stateMismatch`, up to 3 tries. Flag, move and label patches are single-property and idempotent, so they do not need it (Bulwark sends none either). |
 | `ifInState` on Sieve script replace | 8620 §5.3, 9661 | deviation | The script blob is replaced whole, so the last writer wins. Same as Bulwark. |
 | `/query` `anchor` / `anchorOffset` paging | 8620 §5.5 | **fixed** | "Load more" anchors on the last loaded message, so mail arriving meanwhile cannot shift the page. `anchorNotFound` falls back to `position`. A page from a different `queryState` drops the sync states, forcing a full refetch next time. |
@@ -94,7 +94,7 @@ Line numbers for Bulwark and Stalwart are approximate. They refer to the trees i
 | `myRights` enforcement in the UI | 8621 §2 | deviation | Actions are offered and the server's `forbidden` is reported. |
 | Thread/get, Thread/changes | 8621 §3 | compliant / **fixed** | Thread sizes come from `Thread/get`. Deltas use `Thread/changes`. |
 | Email/query `sort` (`receivedAt` is mandatory to support), `calculateTotal` | 8621 §4.4 | compliant | `list_sort()` is shared by query and queryChanges, as §5.6 requires. |
-| `collapseThreads` | 8621 §4.4 | n.a. | Barbican lists messages and shows conversation size. Bulwark does the same. |
+| `collapseThreads` | 8621 §4.4 | n.a. | mdmail lists messages and shows conversation size. Bulwark does the same. |
 | Email/get `bodyProperties`, `fetchHTMLBodyValues`, `maxBodyValueBytes` | 8621 §4.2 | **fixed** | The reader asked for `fetchAllBodyValues`, which includes text attachments' contents. It now asks for `fetchTextBodyValues` + `fetchHTMLBodyValues` only, still with `maxBodyValueBytes` 2 MB. |
 | `isTruncated` surfaced | 8621 §4.1.4 | not done | A body over 2 MB is shown truncated without a notice. Bulwark refetches truncated bodies. |
 | Header forms (`header:X:asAddresses`, `:all`) | 8621 §4.1.2 | compliant | `Authentication-Results:all`, `Disposition-Notification-To:asAddresses`. |
@@ -106,7 +106,7 @@ Line numbers for Bulwark and Stalwart are approximate. They refer to the trees i
 | Identity/get, Identity/set | 8621 §6 | compliant | `replyTo` from the identity. Name and signature are edited with Identity/set. |
 | EmailSubmission: `identityId`, `emailId` creation ref, `onSuccessUpdateEmail` (Drafts to Sent, clear `$draft`) | 8621 §7.5 | compliant | `send_message`. |
 | Envelope: derived by the server when null; explicit (with Bcc) when parameters are needed | 8621 §7.5 | compliant | The explicit envelope is used only with `HOLDFOR`. It includes To, Cc and Bcc recipients. |
-| Delayed send: `maxDelayedSend` + FUTURERELEASE `HOLDFOR` | 8621 §1.3.2, RFC 4865 | **fixed** | Read at account level (see §1). FUTURERELEASE is required in `submissionExtensions`. Stalwart's advertised 30 days is clamped to its 7-day MTA default (Bulwark `getMaxDelayedSend`, client.ts ~7123). Before this fix, Barbican always fell back to its in-app timer. |
+| Delayed send: `maxDelayedSend` + FUTURERELEASE `HOLDFOR` | 8621 §1.3.2, RFC 4865 | **fixed** | Read at account level (see §1). FUTURERELEASE is required in `submissionExtensions`. Stalwart's advertised 30 days is clamped to its 7-day MTA default (Bulwark `getMaxDelayedSend`, client.ts ~7123). Before this fix, mdmail always fell back to its in-app timer. |
 | `undoStatus: canceled` | 8621 §7 | **fixed** | `cancel_submission` checks the result. A message already sent gives "already sent". The canceled record is destroyed, and the message (which `onSuccessUpdateEmail` had already filed in Sent) goes back to Drafts. The composer then reuses that draft id. This mirrors Bulwark's `cancelEmailSubmission` + `restoreSentToDraft` (client.ts ~12812, email-store.ts ~9207). |
 | `onSuccessDestroyEmail` | 8621 §7.5 | n.a. | The sent copy is kept and filed in Sent. |
 | EmailSubmission/query `undoStatus: pending` (Scheduled view) | 8621 §7.3 | compliant | Email/get of the results is now chunked. |
@@ -116,7 +116,7 @@ Line numbers for Bulwark and Stalwart are approximate. They refer to the trees i
 
 | Requirement | Spec | Status | Notes / refs |
 |---|---|---|---|
-| MDN/send, MDN/parse | RFC 9007 | n.a. / not done | Stalwart does not implement `urn:ietf:params:jmap:mdn` (no match in its source). Barbican requests receipts with `Disposition-Notification-To`, but does not answer requests. Bulwark builds an RFC 8098 report itself (`sendReadReceipt`, client.ts ~6811). |
+| MDN/send, MDN/parse | RFC 9007 | n.a. / not done | Stalwart does not implement `urn:ietf:params:jmap:mdn` (no match in its source). mdmail requests receipts with `Disposition-Notification-To`, but does not answer requests. Bulwark builds an RFC 8098 report itself (`sendReadReceipt`, client.ts ~6811). |
 | Quota/get: `resourceType`, `scope`, `types` | RFC 9425 §4 | **fixed** | `pick_quota()` prefers an `octets` quota that covers Mail at account scope, then the tightest one. It used to take the first `octets` quota, whatever its scope. |
 | Quota/changes, queryChanges | RFC 9425 | n.a. | Stalwart answers cannotCalculateChanges for Quota queryChanges (`changes/query.rs`). The quota is re-read when the view opens. |
 | AddressBook/get, ContactCard query/get/set, `onSuccessSetIsDefault` | RFC 9610 | compliant / **fixed** | Paging and chunking fixed. Category edits send the whole `keywords` map, because Stalwart refuses a `keywords/x` patch on a card without keywords (`contacts.rs` `keywords_with`, as in Bulwark). |
@@ -136,7 +136,7 @@ Line numbers for Bulwark and Stalwart are approximate. They refer to the trees i
 
 ## Verified against the live server (hidden automation, read-only)
 
-Run with `BARBICAN_JMAP_TRACE=<file>`, which logs method names only.
+Run with `MDMAIL_JMAP_TRACE=<file>`, which logs method names only.
 
 - Push connects, and Stalwart sends `ping` every 30 s.
 - On open, `Mailbox/changes` replaces the full `Mailbox/get`.

@@ -1,5 +1,5 @@
-//! Test automation over loopback, enabled only when BARBICAN_AUTOMATION=1 (a test profile).
-//! Listens on 127.0.0.1:<BARBICAN_AUTOMATION_PORT|8792> for one command per line; each line is
+//! Test automation over loopback, enabled only when MDMAIL_AUTOMATION=1 (a test profile).
+//! Listens on 127.0.0.1:<MDMAIL_AUTOMATION_PORT|8792> for one command per line; each line is
 //! handed to the window's UI thread (`ui::post`) and answered from there. The window's own
 //! commands are in `ui::window` (`screenshot PATH`, `shell`, `fold`, `theme`, `click`, `hover`,
 //! `key`, `type`, `resize`, `folder`, `account`, `menu`); the others are here:
@@ -41,7 +41,7 @@ pub fn save_file(name: &str, filter: &str, exts: &[&str]) -> Option<std::path::P
 }
 
 pub fn enabled() -> bool {
-    std::env::var("BARBICAN_AUTOMATION").is_ok_and(|v| v == "1")
+    std::env::var("MDMAIL_AUTOMATION").is_ok_and(|v| v == "1")
 }
 
 /// How long a client waits for a command's answer before it reads "timeout".
@@ -50,7 +50,7 @@ const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Starts the listener on its own thread: each line goes to the window's UI thread, which
 /// answers it ("timeout" after [`ANSWER_WAIT`]); `tray quit` ends the program.
 pub fn listen() {
-    let port = std::env::var("BARBICAN_AUTOMATION_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8792);
+    let port = std::env::var("MDMAIL_AUTOMATION_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8792);
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => { std::thread::spawn(move || serve(listener)); }
         Err(e) => eprintln!("automation: cannot listen on port {port}: {e}"),

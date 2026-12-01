@@ -1,7 +1,7 @@
 //! The assistant's settings (spec 4): one object with a slot per provider kind, so the
 //! OpenAI-compatible service, Anthropic and Claude on this computer can all be set up at once; the
 //! provider list and the pick the panel's menu uses (4.3, 4.5); the connection test and the
-//! Anthropic model list (4.4); the migration from Barbican's earlier assistant settings.
+//! Anthropic model list (4.4); the migration from mdmail's earlier assistant settings.
 //!
 //! Where things live:
 //! * The object is the `"assistant"` entry of `settings.json` (the desktop and assistant settings
@@ -127,7 +127,7 @@ impl Actions {
     }
 }
 
-/// The settings object (`DEFAULTS` of `lib/settings.js`, plus Barbican's two extras at the end).
+/// The settings object (`DEFAULTS` of `lib/settings.js`, plus mdmail's two extras at the end).
 #[derive(Clone, PartialEq)]
 pub struct Settings {
     /// `defaultProvider`: used when several services are set up (an unknown value reads as
@@ -161,9 +161,9 @@ pub struct Settings {
     pub prompts: String,
     /// `translateTo`
     pub translate_to: String,
-    /// Barbican: keep remembered notes (`memory.txt`), as the earlier settings had
+    /// mdmail: keep remembered notes (`memory.txt`), as the earlier settings had
     pub memory: bool,
-    /// Barbican: the assistant panel and quick actions are hidden (`ai.visible` off)
+    /// mdmail: the assistant panel and quick actions are hidden (`ai.visible` off)
     pub hidden: bool,
 }
 
@@ -528,7 +528,7 @@ const OLD_OPENAI_MODEL: &str = "gpt-4o-mini";
 /// | `actions` 0 / 1 / 2 | `off` / `ask` / `auto` |
 /// | `lang` | `translateTo` |
 /// | `instructions`, `prompts` | as they are |
-/// | `memory`, `hidden` | as they are (Barbican's extras) |
+/// | `memory`, `hidden` | as they are (mdmail's extras) |
 /// | `showCleanSpam`, `renderMode`, `remoteImages` | none: reader settings, left where they are |
 ///
 /// The key keeps the origin its entry is bound to (never one from the file): see [`key_check`].
@@ -717,7 +717,7 @@ pub fn chat(
         }
         Kind::OpenAi => OpenAi::new(&p.base_url, &p.model, s.openai_key.trim()).chat(system, history, tools, cancel, on_text),
         // milestone M11
-        Kind::Claude => Err(ProviderError::new("Claude on this computer is not available in Barbican yet.")),
+        Kind::Claude => Err(ProviderError::new("Claude on this computer is not available in mdmail yet.")),
     }
 }
 

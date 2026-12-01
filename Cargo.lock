@@ -303,47 +303,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "barbican"
-version = "0.2.1"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "crc32fast",
- "ed25519-dalek",
- "flate2",
- "getrandom 0.2.17",
- "hyper",
- "iana-time-zone",
- "icu_normalizer",
- "idna",
- "image",
- "keyring",
- "mdshared-app",
- "mdshared-text",
- "mdshared-ui",
- "notify-rust",
- "parley 0.11.1",
- "png 0.17.16",
- "regex",
- "reqwest",
- "resvg",
- "rfd",
- "rustls-pki-types",
- "rustls-webpki",
- "serde_json",
- "sha1",
- "sha2",
- "tokio",
- "webview2-com",
- "windows",
- "windows-sys 0.60.2",
- "winit",
- "wry",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2089,6 +2048,47 @@ dependencies = [
  "log",
  "tendril",
  "web_atoms",
+]
+
+[[package]]
+name = "mdmail"
+version = "0.2.1"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "crc32fast",
+ "ed25519-dalek",
+ "flate2",
+ "getrandom 0.2.17",
+ "hyper",
+ "iana-time-zone",
+ "icu_normalizer",
+ "idna",
+ "image",
+ "keyring",
+ "mdshared-app",
+ "mdshared-text",
+ "mdshared-ui",
+ "notify-rust",
+ "parley 0.11.1",
+ "png 0.17.16",
+ "regex",
+ "reqwest",
+ "resvg",
+ "rfd",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+ "webview2-com",
+ "windows",
+ "windows-sys 0.60.2",
+ "winit",
+ "wry",
 ]
 
 [[package]]

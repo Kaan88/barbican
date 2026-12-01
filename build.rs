@@ -1,16 +1,16 @@
 //! On Windows (MSVC), embeds the application icon and a VERSIONINFO
-//! resource into barbican.exe. Hub (the owner's launcher) reads the exe's own version first, so
+//! resource into mdmail.exe. Hub (the owner's launcher) reads the exe's own version first, so
 //! FILEVERSION and ProductVersion follow Cargo.toml's version (the release workflow sets it
 //! from the tag). The resource compiler is the SDK's `rc.exe` (PATH, else the newest x64 one under
-//! the Windows 10/11 SDK) or, when cross-compiling, LLVM's `llvm-rc` (`BARBICAN_LLVM_RC` or PATH).
+//! the Windows 10/11 SDK) or, when cross-compiling, LLVM's `llvm-rc` (`MDMAIL_LLVM_RC` or PATH).
 //! Without one the build still succeeds, without icon and version, and says so; a build that did
-//! embed them sets `BARBICAN_VERSIONINFO` for tests/versioninfo.rs.
+//! embed them sets `MDMAIL_VERSIONINFO` for tests/versioninfo.rs.
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=packaging/icons/barbican.ico");
-    println!("cargo:rerun-if-env-changed=BARBICAN_LLVM_RC");
+    println!("cargo:rerun-if-changed=packaging/icons/mdmail.ico");
+    println!("cargo:rerun-if-env-changed=MDMAIL_LLVM_RC");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
@@ -19,14 +19,14 @@ fn main() {
 
 fn embed_resources() {
     let Some((rc, llvm)) = find_rc() else {
-        println!("cargo:warning=rc.exe and llvm-rc not found; barbican.exe is built without its icon and version resource");
+        println!("cargo:warning=rc.exe and llvm-rc not found; mdmail.exe is built without its icon and version resource");
         return;
     };
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let icon = manifest.join("packaging/icons/barbican.ico");
-    let script = out.join("barbican.rc");
-    let res = out.join("barbican.res");
+    let icon = manifest.join("packaging/icons/mdmail.ico");
+    let script = out.join("mdmail.rc");
+    let res = out.join("mdmail.res");
     let part = |name: &str| std::env::var(name).unwrap_or_default();
     let numeric = format!("{},{},{},0", part("CARGO_PKG_VERSION_MAJOR"), part("CARGO_PKG_VERSION_MINOR"), part("CARGO_PKG_VERSION_PATCH"));
     let version = part("CARGO_PKG_VERSION");
@@ -35,9 +35,9 @@ fn embed_resources() {
         "1 ICON \"{}\"\n\
          1 VERSIONINFO\nFILEVERSION {numeric}\nPRODUCTVERSION {numeric}\nFILEOS 0x40004\nFILETYPE 0x1\n{{\n\
          BLOCK \"StringFileInfo\" {{ BLOCK \"040904B0\" {{\n\
-         VALUE \"CompanyName\", \"Kaan88\"\nVALUE \"FileDescription\", \"Barbican\"\n\
+         VALUE \"CompanyName\", \"Kaan88\"\nVALUE \"FileDescription\", \"mdmail\"\n\
          VALUE \"FileVersion\", \"{version}\"\nVALUE \"ProductVersion\", \"{version}\"\n\
-         VALUE \"InternalName\", \"barbican\"\nVALUE \"OriginalFilename\", \"barbican.exe\"\nVALUE \"ProductName\", \"Barbican\"\n\
+         VALUE \"InternalName\", \"mdmail\"\nVALUE \"OriginalFilename\", \"mdmail.exe\"\nVALUE \"ProductName\", \"mdmail\"\n\
          }} }}\nBLOCK \"VarFileInfo\" {{ VALUE \"Translation\", 0x0409, 0x04B0 }}\n}}\n",
         icon.display().to_string().replace('\\', "/")
     );
@@ -50,9 +50,9 @@ fn embed_resources() {
     }
     if command.status().map(|s| s.success()).unwrap_or(false) {
         println!("cargo:rustc-link-arg-bins={}", res.display());
-        println!("cargo:rustc-env=BARBICAN_VERSIONINFO=1");
+        println!("cargo:rustc-env=MDMAIL_VERSIONINFO=1");
     } else {
-        println!("cargo:warning=the resource compiler failed; barbican.exe is built without its icon and version resource");
+        println!("cargo:warning=the resource compiler failed; mdmail.exe is built without its icon and version resource");
     }
 }
 
@@ -69,6 +69,6 @@ fn find_rc() -> Option<(PathBuf, bool)> {
         found.sort();
         if let Some(rc) = found.pop() { return Some((rc, false)); }
     }
-    if let Some(rc) = std::env::var_os("BARBICAN_LLVM_RC").map(PathBuf::from) { return rc.is_file().then_some((rc, true)); }
+    if let Some(rc) = std::env::var_os("MDMAIL_LLVM_RC").map(PathBuf::from) { return rc.is_file().then_some((rc, true)); }
     on_path("llvm-rc").map(|rc| (rc, true))
 }

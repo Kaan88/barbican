@@ -1,5 +1,5 @@
-//! A demo data source, so the window can be seen with no server: `BARBICAN_DEMO=1`, and only
-//! together with the automation channel's throwaway profile (`BARBICAN_AUTOMATION=1`, never the
+//! A demo data source, so the window can be seen with no server: `MDMAIL_DEMO=1`, and only
+//! together with the automation channel's throwaway profile (`MDMAIL_AUTOMATION=1`, never the
 //! user's own profile). It makes up accounts, a nested folder tree with unread counts and a few
 //! thousand messages over many dates, all generated (example.com / example.org / example.net),
 //! and hands them over in the shapes the server path uses: Mailbox/get objects for
@@ -20,20 +20,20 @@ pub fn allowed(asked: bool, automation: bool, profile: &str) -> bool {
 
 /// This process runs on the demo source.
 pub fn enabled() -> bool {
-    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1" || v == "mockups" || v == "mockups-banners");
+    let asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "1" || v == "mockups" || v == "mockups-banners");
     allowed(asked, crate::automation::enabled(), crate::profile::current())
 }
 
-/// The mockup data set runs (`BARBICAN_DEMO=mockups`, `demo_mock`): the first account's Inbox,
+/// The mockup data set runs (`MDMAIL_DEMO=mockups`, `demo_mock`): the first account's Inbox,
 /// folders and tags are what `docs/mockups/` shows.
 pub fn mockups() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups" || v == "mockups-banners") && enabled())
+    *ON.get_or_init(|| std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups" || v == "mockups-banners") && enabled())
 }
 
-/// The mockup set with every reader banner on its first message (`BARBICAN_DEMO=mockups-banners`,
+/// The mockup set with every reader banner on its first message (`MDMAIL_DEMO=mockups-banners`,
 /// for the banners mockup only): spam, remote images, a read receipt and an invitation.
-pub fn mockup_banners() -> bool { mockups() && std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups-banners") }
+pub fn mockup_banners() -> bool { mockups() && std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups-banners") }
 
 fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 
@@ -457,7 +457,7 @@ pub fn image_bytes(w: u32, h: u32) -> Vec<u8> {
 
 /// What a demo attachment's bytes are (no download): the picture, or a short text.
 pub fn blob_bytes(blob: &str, name: &str) -> Vec<u8> {
-    if blob == DEMO_IMAGE_BLOB { image_bytes(640, 420) } else { format!("Barbican demo file: {name}\r\n").into_bytes() }
+    if blob == DEMO_IMAGE_BLOB { image_bytes(640, 420) } else { format!("mdmail demo file: {name}\r\n").into_bytes() }
 }
 
 /// The id of the made-up long message (`long_message`).

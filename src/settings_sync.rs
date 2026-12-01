@@ -1,8 +1,8 @@
-//! Barbican's own settings sync. Bulwark keeps a login's settings as one encrypted blob on its
+//! mdmail's own settings sync. Bulwark keeps a login's settings as one encrypted blob on its
 //! own web server (lib/settings-sync.ts, app/api/settings/route.ts) and pulls / pushes it from
 //! the settings store (stores/settings-store.ts loadFromServer, enableSync, the auto-sync block).
-//! Barbican has no web server, so the blob lives in the account itself: the Inbox's JMAP metadata
-//! (`urn:ietf:params:jmap:metadata`, as the templates in src/templates.rs), under Barbican's own
+//! mdmail has no web server, so the blob lives in the account itself: the Inbox's JMAP metadata
+//! (`urn:ietf:params:jmap:metadata`, as the templates in src/templates.rs), under mdmail's own
 //! namespace `org.barbican.settings` (not Bulwark's: the two apps' settings differ).
 //!
 //! * The blob is split over entries of at most 8 KB each (Stalwart's per-entry limit), named by a
@@ -26,6 +26,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+/// Keeps the app's old name (Barbican): it names the settings already stored on the server.
 const NS: &str = "org.barbican.settings";
 const FORMAT: i64 = 1;
 /// Stalwart's limit for one metadata value (the value's JSON in UTF-8).
@@ -69,8 +70,8 @@ const DENY: &[&str] = &[
     "deleteAction", "permanentlyDeleteJunk",
 ];
 
-/// Whether `key` may never sync, whatever the lists say: any key of Barbican's own desktop,
-/// assistant or server pages (they have a dot), and [`DENY`]. The plugin keys an older Barbican
+/// Whether `key` may never sync, whatever the lists say: any key of mdmail's own desktop,
+/// assistant or server pages (they have a dot), and [`DENY`]. The plugin keys an older mdmail
 /// kept (`enabledPlugins` and the like) have no schema row and are not in [`EXTRA`]: they are
 /// neither pushed nor read.
 fn denied(key: &str) -> bool {
@@ -86,7 +87,7 @@ const PER_ACCOUNT: &[&str] = &["preferredIdentityIds"];
 #[derive(Clone, Debug, PartialEq)]
 enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static str]), Days, Retention, Delimiter, Obj, Arr }
 
-/// Bulwark-keyed values Barbican keeps that have no schema row of their own.
+/// Bulwark-keyed values mdmail keeps that have no schema row of their own.
 const EXTRA: &[(&str, &str)] = &[
     ("theme", "oneof"), ("hoverActions", "hover"), ("hoverActionsMode", "oneof"), ("hoverActionsCorner", "oneof"),
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
@@ -104,7 +105,7 @@ fn kind_of_default(d: &Value) -> Kind {
 }
 
 /// Every synced key and what its value must be: the schema's rows (a toggle a boolean, a select
-/// one of Barbican's own options or the type of its default, a text a string), then [`EXTRA`]
+/// one of mdmail's own options or the type of its default, a text a string), then [`EXTRA`]
 /// and the accessibility keys, minus everything [`denied`].
 fn kinds() -> &'static HashMap<String, Kind> {
     static K: std::sync::OnceLock<HashMap<String, Kind>> = std::sync::OnceLock::new();
@@ -289,7 +290,7 @@ pub enum Remote {
     /// A manifest whose parts are missing, do not match its hash, or are not a blob this version
     /// reads (a write in progress, or a newer format): the local settings stay.
     NotReady,
-    /// A manifest of a newer format (a newer Barbican wrote it): neither applied nor overwritten.
+    /// A manifest of a newer format (a newer mdmail wrote it): neither applied nor overwritten.
     Newer,
     Blob { manifest: Manifest, settings: Map<String, Value> },
 }
@@ -566,7 +567,7 @@ fn store_gen(c: &Client, settings: &Map<String, Value>, updated: &str, old: &[St
     set_answer(&r, &inbox)
 }
 
-const NEWER: &str = "Another computer synced these settings with a newer Barbican. Update Barbican here to sync again.";
+const NEWER: &str = "Another computer synced these settings with a newer mdmail. Update mdmail here to sync again.";
 /// Writes made only in the state that was read; the one after them goes regardless.
 const GUARDED_TRIES: usize = 4;
 
@@ -622,9 +623,9 @@ type Applied = Box<dyn Fn() + Send + Sync>;
 static ON_APPLIED: std::sync::OnceLock<Applied> = std::sync::OnceLock::new();
 
 const UNSUPPORTED: &str = "Not available: this server keeps no account metadata (Stalwart 1.0 or later does), so your settings stay on this computer.";
-const BLOCKED: &str = "Paused: this account's settings could not be read while another account's were here. Barbican shows the default settings and tries again at the next sign-in.";
-const FROZEN: &str = "Paused: Barbican could not read your settings file when it started, so nothing is synced until you restart it.";
-const ABOUT: &str = "Your other computers signed in to this account get the same Barbican settings, kept in your account on the server (anyone you share your Inbox with can read them). Sign-ins, trusted senders, remote content, warnings and this computer's desktop settings stay here.";
+const BLOCKED: &str = "Paused: this account's settings could not be read while another account's were here. mdmail shows the default settings and tries again at the next sign-in.";
+const FROZEN: &str = "Paused: mdmail could not read your settings file when it started, so nothing is synced until you restart it.";
+const ABOUT: &str = "Your other computers signed in to this account get the same mdmail settings, kept in your account on the server (anyone you share your Inbox with can read them). Sign-ins, trusted senders, remote content, warnings and this computer's desktop settings stay here.";
 
 /// The row's text: what the sync does (or why it cannot), and the last push's error.
 fn describe(note: Option<&str>, err: Option<&str>) -> String {
@@ -1017,7 +1018,7 @@ mod tests {
             "theme": "dark", "density": "compact", "showPreview": false, "firstDayOfWeek": 0, "retentionTrashDays": 30,
             "calendarWorkingDays": [1, 2, 3], "hoverActions": ["delete", "star"], "subAddressDelimiter": "-",
             "fontSize": "large", "mailTextScale": 1.25, "reduceTransparency": "system", "showRowActionButton": null,
-            // never applied, whatever a server copy says (the plugin keys are an older Barbican's)
+            // never applied, whatever a server copy says (the plugin keys are an older mdmail's)
             "enabledPlugins": ["evil"], "pluginBindings": {"evil": "C:/x.dll|h"}, "pluginGrants": {"evil": ["net"]}, "plugin:evil": true,
             "settingsSyncDisabled": true, "trustedSenders": ["a@example.test"], "externalContentPolicy": "allow",
             "pushRelayUrl": "https://relay.example.test", "proInterface": true, "ai.key": "k", "desktop.startAtLogin": true,

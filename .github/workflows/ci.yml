@@ -35,14 +35,14 @@ jobs:
         run: cargo build --release --locked -j 4
       - name: Test
         run: cargo test --release --locked -j 4
-      - name: barbican.exe carries a version resource (Hub reads it)
+      - name: mdmail.exe carries a version resource (Hub reads it)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $want = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $i = (Get-Item target\release\barbican.exe).VersionInfo
+          $i = (Get-Item target\release\mdmail.exe).VersionInfo
           Write-Host "ProductVersion $($i.ProductVersion), FileVersion $($i.FileVersion)"
-          if ($i.ProductVersion -ne $want) { throw "barbican.exe has no version resource, or not $want" }
+          if ($i.ProductVersion -ne $want) { throw "mdmail.exe has no version resource, or not $want" }
       - name: Release tools (changelog notes, hub.txt writer and checker)
         if: runner.os == 'Windows'
         shell: pwsh

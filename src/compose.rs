@@ -74,7 +74,7 @@ pub fn save_failures() -> u64 { SAVE_FAILS.with(|f| f.get()) }
 pub fn note_save_failed() { SAVE_FAILS.with(|f| f.set(f.get() + 1)); }
 
 /// Nothing worth keeping: no recipients, subject or attachments, and a body that is empty
-/// apart from the signature Barbican put there.
+/// apart from the signature mdmail put there.
 pub fn is_blank(fields: &[&str], body: &str, signatures: &[&str], attachments: usize) -> bool {
     if attachments > 0 || fields.iter().any(|f| !f.trim().is_empty()) { return false; }
     let mut rest = body.to_string();
@@ -1082,7 +1082,7 @@ line two"), "{t:?}");
     fn blank_drafts() {
         use super::is_blank;
         assert!(is_blank(&["", " ", "", ""], "", &[], 0));
-        // only the signature Barbican inserted
+        // only the signature mdmail inserted
         assert!(is_blank(&["", "", "", ""], "\n\n-- \nAda Lovelace\nExample Ltd\n", &["Ada Lovelace\nExample Ltd"], 0));
         assert!(!is_blank(&["ada@example.org", "", "", ""], "", &[], 0));
         assert!(!is_blank(&["", "", "", "Hi"], "", &[], 0));

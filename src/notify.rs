@@ -1,19 +1,19 @@
 //! Native notifications (Bulwark lib/desktop/mail-notifications.ts and
-//! reminder-notifications.ts): WinRT toasts on Windows with Barbican's app id, a tag and a
+//! reminder-notifications.ts): WinRT toasts on Windows with mdmail's app id, a tag and a
 //! group per account, buttons and a click handler; freedesktop notifications on Linux with
 //! the same actions. A click or a button comes back as an [`Activation`] through the handler
 //! main.rs installs, on the UI thread.
 use std::sync::Mutex;
 
 /// Bulwark's notification tones (its `notificationSoundChoice`, lib/notification-sound.ts:8-14):
-/// four mp3 files it ships plus a synthesized beep. Barbican bundles no audio, so each tone maps
+/// four mp3 files it ships plus a synthesized beep. mdmail bundles no audio, so each tone maps
 /// to the Windows toast sound (`ms-winsoundevent:Notification.*`) that comes closest:
 ///
 /// - Beep (`default`): Bulwark plays no file, an 800 Hz enveloped sine beep
 ///   (notification-sound.ts:16-42). `Notification.Default` is Windows' plain generic chime.
 /// - Cheerful (`cheerful-527.mp3`, bright and rising): `Notification.IM`, the bright two-note ping.
 /// - Involved (`involved-notification.mp3`, Bulwark's default and the fallback for any unknown
-///   value): `Notification.Mail`, the new-mail chime Barbican's mail toast has always played, so
+///   value): `Notification.Mail`, the new-mail chime mdmail's mail toast has always played, so
 ///   the default sounds as it did before the choice existed.
 /// - Swift (`notification-tone-swift-gesture.mp3`, one short note): `Notification.SMS`, the
 ///   shortest of the five Windows sounds.
@@ -61,7 +61,7 @@ impl Tone {
 
     /// A stored id back to its tone. Bulwark's `playNotificationSound` falls back to `involved`
     /// only when *no* choice is stored (`sound ?? 'involved'`, notification-sound.ts:58); a value
-    /// this Barbican does not know (one from a newer Bulwark, a hand-edited file, an empty string)
+    /// this mdmail does not know (one from a newer Bulwark, a hand-edited file, an empty string)
     /// plays Beep, Bulwark's first tone and the sound it made before Involved became the default.
     pub fn from_id(id: &str) -> Tone {
         Tone::ALL.into_iter().find(|t| t.id() == id).unwrap_or(Tone::Beep)
@@ -113,7 +113,7 @@ pub fn desktop_sound_name(tone: Tone) -> &'static str {
 }
 
 /// Bulwark's v9 migration (settings-store.ts:2581-2585) for a settings file that is not
-/// Barbican's own: `default` (the beep) was the default tone until Involved replaced it, so a file
+/// mdmail's own: `default` (the beep) was the default tone until Involved replaced it, so a file
 /// that says `default` without listing the key in `explicitSettings` never chose it and moves to
 /// `involved`. A `default` the file lists as chosen is the user's own beep and stays.
 pub fn migrate_sound_default(state: &mut serde_json::Map<String, serde_json::Value>) {
@@ -374,7 +374,7 @@ pub fn mail_note(batch: &[NewMail], account: &str, sound: bool, archive: bool) -
 }
 
 /// Show the message in notifications (sender, subject, preview): off keeps them out of toasts,
-/// which Windows can show on the lock screen (Barbican's own; Bulwark has none).
+/// which Windows can show on the lock screen (mdmail's own; Bulwark has none).
 pub const PREVIEW_KEY: &str = "desktop.notificationPreview";
 
 /// A mail note with its message left out: only how many came, with the buttons and the click as
@@ -491,7 +491,7 @@ mod sys {
         })();
         if res.is_err() {
             // a Windows without the toast platform: the plain notification from before
-            let _ = notify_rust::Notification::new().appname("Barbican").summary(&n.title).body(&n.body).show();
+            let _ = notify_rust::Notification::new().appname("mdmail").summary(&n.title).body(&n.body).show();
         }
     }
 }
@@ -503,7 +503,7 @@ mod sys {
     pub fn show(n: Note) {
         std::thread::spawn(move || {
             let mut x = notify_rust::Notification::new();
-            x.appname("Barbican").summary(&n.title).body(&n.body).icon("barbican");
+            x.appname("mdmail").summary(&n.title).body(&n.body).icon("mdmail");
             if n.sound { x.sound_name(n.tone.freedesktop_name()); }
             if n.group.starts_with("mail:") { x.hint(notify_rust::Hint::Category("email.arrived".into())); }
             // "default" is a click on the notification itself
@@ -834,7 +834,7 @@ mod tests {
         for t in Tone::ALL {
             assert_eq!(Tone::from_id(t.id()), t);
         }
-        // a value this Barbican does not know is not a stored "no choice": it plays the beep
+        // a value this mdmail does not know is not a stored "no choice": it plays the beep
         assert_eq!(Tone::from_id("chime"), Tone::Beep);
         assert_eq!(Tone::from_id(""), Tone::Beep);
         assert_eq!(Tone::default(), Tone::Involved);
@@ -855,7 +855,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 5);
-        // the default keeps the mail sound Barbican played before the choice existed
+        // the default keeps the mail sound mdmail played before the choice existed
         assert_eq!(Tone::Involved.freedesktop_name(), "message-new-email");
     }
 
@@ -896,7 +896,7 @@ mod tests {
         // the beep, stored
         prefs.insert(TONE_KEY.into(), serde_json::json!("default"));
         assert_eq!(chosen_tone(&crate::settings::Settings::with_prefs(prefs.clone())), Tone::Beep);
-        // a value stored but not known: no choice this Barbican can honour, so the beep
+        // a value stored but not known: no choice this mdmail can honour, so the beep
         prefs.insert(TONE_KEY.into(), serde_json::json!("nonsense"));
         assert_eq!(chosen_tone(&crate::settings::Settings::with_prefs(prefs.clone())), Tone::Beep);
         prefs.insert(TONE_KEY.into(), serde_json::json!(""));

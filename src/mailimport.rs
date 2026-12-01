@@ -190,7 +190,7 @@ pub fn envelope_date(from_line: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// When an mbox message arrived (Bulwark `arrivalTime`): the envelope line is trusted where it is
-/// the arrival time for sure, Barbican's and Bulwark's own export and lines with a time zone
+/// the arrival time for sure, mdmail's and Bulwark's own export and lines with a time zone
 /// (Google Takeout); elsewhere it may be when the message was copied into the folder
 /// (Thunderbird's `From - <date>`, local time), so the Date header comes first and a plausible
 /// envelope date is the fallback.
@@ -200,7 +200,7 @@ pub fn arrival_time(from_line: &str, f: &[(String, String)]) -> Option<String> {
     let zone = ZONE.get_or_init(|| regex::Regex::new(r"\s[+-]\d{4}\s+\d{4}\s*$").unwrap());
     let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let envelope = plausible(envelope_date(from_line)).map(fmt);
-    let trusted = from_line.starts_with("From barbican-export ") || from_line.starts_with("From bulwark-export ") || zone.is_match(from_line);
+    let trusted = from_line.starts_with("From mdmail-export ") || from_line.starts_with("From barbican-export ") || from_line.starts_with("From bulwark-export ") || zone.is_match(from_line);
     if trusted { envelope.or_else(|| received_at(f)) } else { received_at(f).or(envelope) }
 }
 
@@ -656,11 +656,11 @@ mod arrival_tests {
     #[test]
     fn own_exports_and_zoned_lines_trust_the_envelope() {
         let date = hdr(Some("Mon, 01 Jan 2018 00:00:00 +0000"));
-        assert_eq!(arrival_time("From barbican-export Tue May  5 10:11:12 2020", &date).as_deref(), Some("2020-05-05T10:11:12Z"));
+        assert_eq!(arrival_time("From mdmail-export Tue May  5 10:11:12 2020", &date).as_deref(), Some("2020-05-05T10:11:12Z"));
         assert_eq!(arrival_time("From bulwark-export Tue May  5 10:11:12 2020", &date).as_deref(), Some("2020-05-05T10:11:12Z"));
         assert_eq!(arrival_time("From x Tue May  5 10:11:12 +0200 2020", &date).as_deref(), Some("2020-05-05T08:11:12Z"));
         // trusted but unusable (before 1980): the Date header
-        assert_eq!(arrival_time("From barbican-export Thu Jan  1 00:00:00 1970", &date).as_deref(), Some("2018-01-01T00:00:00Z"));
+        assert_eq!(arrival_time("From mdmail-export Thu Jan  1 00:00:00 1970", &date).as_deref(), Some("2018-01-01T00:00:00Z"));
     }
 
     #[test]
@@ -688,7 +688,7 @@ mod arrival_tests {
 
     #[test]
     fn mbox_items_lose_their_state_headers_and_eml_files_keep_them() {
-        let mbox = b"From barbican-export Tue May  5 10:11:12 2020\nStatus: RO\nX-Status: F\nX-Keywords: a\n b\nSubject: s\nX-Mozilla-Status: 0001\n\nStatus: in the body\n";
+        let mbox = b"From mdmail-export Tue May  5 10:11:12 2020\nStatus: RO\nX-Status: F\nX-Keywords: a\n b\nSubject: s\nX-Mozilla-Status: 0001\n\nStatus: in the body\n";
         let it = items_of("x.mbox", mbox);
         assert_eq!(it.len(), 1);
         assert_eq!(it[0].bytes, b"Subject: s\n\nStatus: in the body\n".to_vec());

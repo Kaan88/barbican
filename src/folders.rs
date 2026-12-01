@@ -4,7 +4,7 @@
 //! between the two apps: `folderIcons` {mailboxId: icon name}, `folderCountModes` {mailboxId:
 //! "unread" | "all" | "none"} and `notificationMutes` {accounts: [accountId], mailboxes:
 //! {"accountId/mailboxId": bool}} (lib/notification-mutes.ts, lib/folder-counts.ts,
-//! stores/settings-store.ts:946-947). Pinned folders have no Bulwark key; they use Barbican's own
+//! stores/settings-store.ts:946-947). Pinned folders have no Bulwark key; they use mdmail's own
 //! `pinnedFolders` (a list of mailbox ids).
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,7 +75,7 @@ pub fn count_text(mode: CountMode, unread: i64, total: i64) -> String {
 // ---------------- icons (folderIcons) ----------------
 
 /// The icons Bulwark's folder menu offers (folder-settings.tsx ICON_CHOICES :64-82) with the glyph
-/// Barbican draws for each (Segoe Fluent Icons code points).
+/// mdmail draws for each (Segoe Fluent Icons code points).
 pub const ICON_CHOICES: [(&str, &str); 18] = [
     ("Folder", "\u{E8B7}"), ("Star", "\u{E734}"), ("Heart", "\u{EB51}"), ("Bookmark", "\u{E8A4}"), ("Tag", "\u{E8EC}"),
     ("Flag", "\u{E7C1}"), ("Briefcase", "\u{E821}"), ("Users", "\u{E716}"), ("Bell", "\u{EA8F}"), ("Zap", "\u{E945}"),
@@ -83,7 +83,7 @@ pub const ICON_CHOICES: [(&str, &str); 18] = [
     ("Inbox", "\u{E715}"), ("Archive", "\u{E7B8}"), ("FileText", "\u{E70B}"),
 ];
 
-/// The glyph of a stored icon name; None for a name Barbican has no picture for (a Tabler name
+/// The glyph of a stored icon name; None for a name mdmail has no picture for (a Tabler name
 /// from Bulwark's newer picker), which then falls back to the role icon.
 pub fn icon_glyph(name: &str) -> Option<&'static str> {
     ICON_CHOICES.iter().find(|(n, _)| *n == name).map(|(_, g)| *g)
@@ -105,7 +105,7 @@ pub fn encode_icon(v: Option<&Value>, id: &str, icon: Option<&str>) -> Value {
 
 /// The key of a pin: "scope/mailboxId". Mailbox ids repeat across accounts and servers (Stalwart
 /// numbers them from the same small ids), so the scope is the client's state key (server, login
-/// and account; its line breaks written as "|"). Pins are Barbican's own, so unlike
+/// and account; its line breaks written as "|"). Pins are mdmail's own, so unlike
 /// notificationMutes (Bulwark's "accountId/mailboxId" format, kept for export) they can carry
 /// the server. NOTE: mutes can therefore still collide between two servers that use the same
 /// account id; that is the price of keeping Bulwark's format.

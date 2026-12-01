@@ -1,4 +1,4 @@
-"""Drive a Barbican started with BARBICAN_AUTOMATION=1 (headless).
+"""Drive a mdmail started with MDMAIL_AUTOMATION=1 (headless).
 Usage: python tools/auto.py [--port N] "cache" "notes" "tray quit" ...
 """
 import socket, sys, time

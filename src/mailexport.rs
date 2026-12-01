@@ -16,9 +16,9 @@ pub struct MsgRef { pub blob_id: String, pub keywords: Vec<String>, pub received
 /// A message larger than this is not downloaded into memory for an export (no server takes one).
 pub const MAX_MESSAGE: usize = 200_000_000;
 
-/// The sender on the envelope lines Barbican writes (Bulwark EXPORT_ENVELOPE_SENDER is
+/// The sender on the envelope lines mdmail writes (Bulwark EXPORT_ENVELOPE_SENDER is
 /// "bulwark-export").
-pub const ENVELOPE_SENDER: &str = "barbican-export";
+pub const ENVELOPE_SENDER: &str = "mdmail-export";
 
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -28,7 +28,7 @@ const STATE_HEADERS: [&str; 6] = ["status", "x-status", "x-keywords", "x-mozilla
 /// Keywords the server works out itself, or that have their own header.
 const NOT_IN_X_KEYWORDS: [&str; 7] = ["$seen", "$flagged", "$answered", "$draft", "$recent", "$hasattachment", "$hasnoattachment"];
 
-/// `From barbican-export Tue May  5 10:11:12 2020` for a JMAP UTCDate (UTC asctime).
+/// `From mdmail-export Tue May  5 10:11:12 2020` for a JMAP UTCDate (UTC asctime).
 pub fn envelope_line(received_at: Option<&str>, eol: &str) -> String {
     use chrono::{Datelike, Timelike};
     let d = received_at.and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok()).map(|t| t.with_timezone(&chrono::Utc))
@@ -412,10 +412,10 @@ mod tests {
 
     #[test]
     fn envelope_line_is_utc_asctime() {
-        assert_eq!(envelope_line(Some(AT), "\n"), "From barbican-export Tue May  5 10:11:12 2020\n");
-        assert_eq!(envelope_line(Some("2021-12-25T23:59:59+02:00"), "\r\n"), "From barbican-export Sat Dec 25 21:59:59 2021\r\n");
-        assert_eq!(envelope_line(None, "\n"), "From barbican-export Thu Jan  1 00:00:00 1970\n");
-        assert_eq!(envelope_line(Some("nonsense"), "\n"), "From barbican-export Thu Jan  1 00:00:00 1970\n");
+        assert_eq!(envelope_line(Some(AT), "\n"), "From mdmail-export Tue May  5 10:11:12 2020\n");
+        assert_eq!(envelope_line(Some("2021-12-25T23:59:59+02:00"), "\r\n"), "From mdmail-export Sat Dec 25 21:59:59 2021\r\n");
+        assert_eq!(envelope_line(None, "\n"), "From mdmail-export Thu Jan  1 00:00:00 1970\n");
+        assert_eq!(envelope_line(Some("nonsense"), "\n"), "From mdmail-export Thu Jan  1 00:00:00 1970\n");
         assert!(crate::mailimport::is_envelope_line(envelope_line(Some(AT), "\n").as_bytes()));
     }
 
@@ -455,7 +455,7 @@ mod tests {
     fn crlf_messages_get_crlf_lines() {
         let raw = b"Subject: s\r\n\r\nFrom x\r\n";
         let t = mbox_entry(raw, &kw(&["$seen"]), Some(AT));
-        assert!(t.starts_with(b"From barbican-export Tue May  5 10:11:12 2020\r\nStatus: RO\r\nSubject: s\r\n\r\n>From x\r\n"));
+        assert!(t.starts_with(b"From mdmail-export Tue May  5 10:11:12 2020\r\nStatus: RO\r\nSubject: s\r\n\r\n>From x\r\n"));
         assert!(t.ends_with(b"\r\n\r\n"));
     }
 
@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn free_dir_avoids_existing_folders() {
-        let base = std::env::temp_dir().join(format!("barbican-export-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("mdmail-export-test-{}", std::process::id()));
         std::fs::create_dir_all(base.join("Inbox")).unwrap();
         std::fs::create_dir_all(base.join("Inbox (2)")).unwrap();
         assert_eq!(free_dir(&base, "Inbox"), base.join("Inbox (3)"));
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn make_dir_never_reuses_an_existing_folder() {
-        let base = std::env::temp_dir().join(format!("barbican-export-mk-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("mdmail-export-mk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("Inbox")).unwrap();
         std::fs::write(base.join("Inbox").join("keep.txt"), b"x").unwrap();
@@ -576,7 +576,7 @@ mod tests {
     fn eml_files_round_trip_byte_for_byte() {
         let list = msgs();
         let refs: Vec<MsgRef> = list.iter().map(|(r, _)| r.clone()).collect();
-        let dir = std::env::temp_dir().join(format!("barbican-export-eml-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-export-eml-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut fetch = |r: &MsgRef| list.iter().find(|(x, _)| x.blob_id == r.blob_id).map(|(_, b)| b.clone()).ok_or("gone".to_string());
@@ -671,7 +671,7 @@ mod tests {
 
     #[test]
     fn tree_writes_one_mbox_per_folder_with_messages() {
-        let root = std::env::temp_dir().join(format!("barbican-export-tree-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mdmail-export-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let f = |id: &str, p: &[&str]| PlanFolder { id: id.into(), path: p.iter().map(|s| s.to_string()).collect() };
@@ -693,7 +693,7 @@ body
 
     #[test]
     fn tree_as_eml_keeps_empty_folders_and_cancel_leaves_no_part() {
-        let root = std::env::temp_dir().join(format!("barbican-export-tree-eml-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mdmail-export-tree-eml-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let f = |id: &str, p: &[&str]| PlanFolder { id: id.into(), path: p.iter().map(|s| s.to_string()).collect() };

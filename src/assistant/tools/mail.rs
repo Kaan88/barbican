@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- the mail the tools work on
 
-/// One login the assistant may use: Barbican's own id for it (2.0) and its JMAP client.
+/// One login the assistant may use: mdmail's own id for it (2.0) and its JMAP client.
 pub struct Login {
     /// `logins::assistant_login_id(&logins::login_key(&client.base, &client.username))`
     pub id: String,
@@ -1373,7 +1373,7 @@ fn archive_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         let folder = match role_folder(ctx, &t, "archive")? {
             Some(folder) => folder,
             None => {
-                // Like Barbican's manual Archive action, create the role the first time.
+                // Like mdmail's manual Archive action, create the role the first time.
                 let r = t.request(ctx, "Mailbox/set", json!({"create": {
                     "a": {"name": "Archive", "role": "archive", "parentId": null, "isSubscribed": true}
                 }}))?;
@@ -1497,7 +1497,7 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let groups = groups(&ids, ctx)?;
     if !patch.is_empty() {
         check_messages(ctx, &groups)?;
-        // §8.4 calls for Barbican's spam flow, which also moves mail. Resolve all destinations
+        // §8.4 calls for mdmail's spam flow, which also moves mail. Resolve all destinations
         // before writing anything, including when flags and tags are changed in this same call.
         let destinations = groups.iter().map(|(t, _)| {
             let Some(is_junk) = junk else { return Ok(None) };
@@ -2007,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn marking_junk_uses_the_barbican_spam_move_and_refuses_missing_roles() {
+    fn marking_junk_uses_the_mdmail_spam_move_and_refuses_missing_roles() {
         let f = Fixture::new();
         let args = json!({"ids": [fake::message("M2")], "junk": true, "read": true});
         assert!(f.call("mark_messages", args.clone()).is_error);

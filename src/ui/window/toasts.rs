@@ -4,7 +4,7 @@
 //! fading in and out. `status` stays the model (the automation channel reads it, Escape clears
 //! it); this file turns a change of it into a toast, ticks the stack, and answers a press on a
 //! toast's Undo link or close button. A sent message held for undo keeps the Undo link and counts
-//! its seconds down; no other toast has an action (Barbican has no other undo).
+//! its seconds down; no other toast has an action (mdmail has no other undo).
 use super::*;
 use mdshared_ui::anim::Animator;
 use mdshared_ui::overlay::{toast_stack, toast_stack_new, RichToast, Toast, ToastHit};

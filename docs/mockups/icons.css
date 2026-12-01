@@ -1,4 +1,4 @@
-/* Barbican mockups: icons as CSS masks, one class per icon.
+/* mdmail mockups: icons as CSS masks, one class per icon.
  * The toolkit's icons are SVG path data on a 16 px grid, stroked 1.25 wide with round ends
  * and joins, never filled (glyph.rs). Each rule says where its path came from: the toolkit's
  * glyph.rs, the toolkit's examples/purge_mockup.rs, or invented here on the same grid.

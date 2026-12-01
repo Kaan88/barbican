@@ -732,7 +732,7 @@ const FEED_MAX_BYTES: u64 = 20_000_000;
 fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     crate::feed_guard::follow(url, &crate::feed_guard::system_resolve, |hop| {
-        let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("Barbican calendar")
+        let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("mdmail calendar")
             .redirect(reqwest::redirect::Policy::none()).no_proxy();
         if let Some(pin) = &hop.pin { b = b.resolve_to_addrs(&hop.host, pin); }
         let http = b.build().map_err(|e| e.to_string())?;
@@ -759,6 +759,7 @@ pub fn stable_uid(url: &str, e: &Value) -> String {
     for part in [url, e["start"].as_str().unwrap_or(""), e["title"].as_str().unwrap_or("")] {
         for b in part.bytes().chain(std::iter::once(0x1f)) { f = (f ^ b as u64).wrapping_mul(0x100000001b3); }
     }
+    // the old app name stays in the prefix: feed events already on the server carry it
     format!("barbican-feed-{f:016x}")
 }
 

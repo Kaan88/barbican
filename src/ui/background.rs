@@ -1,5 +1,5 @@
 //! Test windows stay in the background (the owner's rule): in automation mode
-//! (`BARBICAN_AUTOMATION=1`) the window never takes the keyboard or comes to the front.
+//! (`MDMAIL_AUTOMATION=1`) the window never takes the keyboard or comes to the front.
 //!
 //! The toolkit's host does it (`host::Config::background`): the window is made inactive, kept
 //! behind the foreground window, and the host's show, hide, maximize, minimize and restore never

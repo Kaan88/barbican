@@ -1,11 +1,11 @@
-//! Profiles: `BARBICAN_PROFILE` selects a separate set of settings, caches and secrets, so a
+//! Profiles: `MDMAIL_PROFILE` selects a separate set of settings, caches and secrets, so a
 //! development, test or automation run never reads or overwrites the user's own sign-in.
 //!
 //! * Unset (or `default`): the user's own profile. Its folder and secrets are the ones every
 //!   earlier version used.
 //! * Anything else: its own folder (`<config>/profiles/<name>`) and its own secret names
-//!   (`Barbican/<name>/<secret>`, see `secrets.rs`).
-//! * An automation run (`BARBICAN_AUTOMATION=1`) is never allowed on the default profile:
+//!   (`mdmail/<name>/<secret>`, see `secrets.rs`).
+//! * An automation run (`MDMAIL_AUTOMATION=1`) is never allowed on the default profile:
 //!   without a profile it gets `auto-<port>` (the automation port), and naming `default`
 //!   counts as naming none.
 use std::sync::OnceLock;
@@ -23,7 +23,7 @@ pub fn sanitize(raw: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The profile for a given environment: `env_profile` is `BARBICAN_PROFILE`, `automation_port`
+/// The profile for a given environment: `env_profile` is `MDMAIL_PROFILE`, `automation_port`
 /// is `Some(port)` for an automation run.
 pub fn resolve(env_profile: Option<&str>, automation_port: Option<&str>) -> String {
     let named = env_profile.and_then(sanitize).filter(|p| p != DEFAULT);
@@ -39,8 +39,8 @@ pub fn current() -> &'static str {
     static P: OnceLock<String> = OnceLock::new();
     P.get_or_init(|| {
         let port = crate::automation::enabled()
-            .then(|| std::env::var("BARBICAN_AUTOMATION_PORT").unwrap_or_else(|_| "8792".into()));
-        let profile = resolve(std::env::var("BARBICAN_PROFILE").ok().as_deref(), port.as_deref());
+            .then(|| std::env::var("MDMAIL_AUTOMATION_PORT").unwrap_or_else(|_| "8792".into()));
+        let profile = resolve(std::env::var("MDMAIL_PROFILE").ok().as_deref(), port.as_deref());
         // a test process never touches the user's own sign-in or settings
         #[cfg(test)]
         let profile = if is_default(&profile) { test_profile() } else { profile };

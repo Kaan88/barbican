@@ -7,7 +7,7 @@
 //! passed DMARC for exactly the From domain in the results our own server wrote
 //! (`auth::brand_domain`, the one trusted parse); this module only answers per domain.
 //!
-//! Bulwark does all of this in its own server route (it is a web app); Barbican is the client, so
+//! Bulwark does all of this in its own server route (it is a web app); mdmail is the client, so
 //! it does it here: the DMARC policy (quarantine or reject at pct=100), the assertion record
 //! (`default._bimi.<domain>`, else the organisational domain's), the evidence document (the PEM
 //! chain at `a=`), the chain checked against the pinned roots (`bimi_roots.pem`, the same four

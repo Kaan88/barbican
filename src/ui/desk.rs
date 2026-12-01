@@ -22,7 +22,7 @@ const LOG_MAX: usize = 100;
 
 /// The tray icon's menu (the old tray's).
 pub fn menu() -> Vec<Item<u32>> {
-    vec![Item::new(OPEN, "Open Barbican"), Item::new(NEW, "New message"), Item::new(CHECK, "Check mail"), Item::new(QUIT, "Quit").sep()]
+    vec![Item::new(OPEN, "Open mdmail"), Item::new(NEW, "New message"), Item::new(CHECK, "Check mail"), Item::new(QUIT, "Quit").sep()]
 }
 
 /// The badge's number: the unread Inbox mail of the account shown and, with
@@ -31,7 +31,7 @@ pub fn badge_count(own: i64, others: i64, all_accounts: bool) -> i64 {
     own.max(0).saturating_add(if all_accounts { others.max(0) } else { 0 })
 }
 
-/// Closing the window keeps Barbican running: only with the setting, and only with a tray icon
+/// Closing the window keeps mdmail running: only with the setting, and only with a tray icon
 /// to come back from.
 pub fn hides_on_close(setting: bool, tray: bool) -> bool { setting && tray }
 
@@ -105,7 +105,7 @@ pub fn reminder_note(d: &Due, owner: &str, dnd: bool, sound: bool, tone: notify:
     Some(n)
 }
 
-/// One notification for the reminders that came due while Barbican was closed.
+/// One notification for the reminders that came due while mdmail was closed.
 pub fn missed_note(missed: &[Due], dnd: bool) -> Option<notify::Note> {
     if dnd || missed.is_empty() { return None; }
     Some(notify::Note {
@@ -168,7 +168,7 @@ impl Desk {
     pub fn start(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         if self.inert { self.note("tray: inert (automation)"); return; }
         let Some(img) = image(0) else { return };
-        match Tray::new_within(&Identity { name: "Barbican", id: "barbican" }, &img, wake, TRAY_WAIT) {
+        match Tray::new_within(&Identity { name: "mdmail", id: "mdmail" }, &img, wake, TRAY_WAIT) {
             Ok(mut t) => {
                 if let Err(e) = t.set_menu(&menu()) { self.note(format!("tray menu: {e}")); }
                 self.tray = Some(t);
@@ -220,7 +220,7 @@ mod tests {
         let mut d = Desk::new(true);
         d.set_count(8, None);
         d.set_count(8, None);
-        assert_eq!((d.count, d.tooltip.as_str()), (Some(8), "Barbican: 8 unread messages"));
+        assert_eq!((d.count, d.tooltip.as_str()), (Some(8), "mdmail: 8 unread messages"));
         assert_eq!(d.log, ["badge 8"], "an unchanged count is not drawn again");
     }
 

@@ -1,6 +1,6 @@
-//! Barbican: a mail, calendar and contacts client for Stalwart. The UI is being rebuilt on the
+//! mdmail: a mail, calendar and contacts client for Stalwart. The UI is being rebuilt on the
 //! owner's toolkit (docs/UI-TOOLKIT-EVAL.md, U4 onwards; `src/ui`): the executable hands a
-//! mailto: link to a running Barbican, installs an approved update, and otherwise opens the
+//! mailto: link to a running mdmail, installs an approved update, and otherwise opens the
 //! window (with the opt-in automation channel when asked for).
 // A GUI app: no console window opens with it (mailto: and update starts included).
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -812,26 +812,26 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
 
 fn main() -> std::io::Result<()> {
     // an update the user approved ("Install next time") installs before anything else (only when
-    // no other Barbican runs: the installer would replace it while it is open). first_instance()
+    // no other mdmail runs: the installer would replace it while it is open). first_instance()
     // takes the instance mutex for the life of the process; only the default profile installs.
     let first = platform::first_instance();
     if first && profile::is_default(profile::current()) && updater::on_start() { return Ok(()); }
-    // a mailto: link from the OS while Barbican already runs: hand it over and quit
+    // a mailto: link from the OS while mdmail already runs: hand it over and quit
     let link = instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)
-    let demo_asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
+    let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => ui::run(demo),
         Start::DemoRefused => {
             platform::attach_parent_console();
-            eprintln!("BARBICAN_DEMO runs only with BARBICAN_AUTOMATION=1 on a test profile (BARBICAN_PROFILE); not starting on this profile.");
+            eprintln!("MDMAIL_DEMO runs only with MDMAIL_AUTOMATION=1 on a test profile (MDMAIL_PROFILE); not starting on this profile.");
             std::process::exit(2)
         }
         Start::AlreadyRunning => {
             platform::attach_parent_console();
-            eprintln!("Barbican is already running for this profile.");
+            eprintln!("mdmail is already running for this profile.");
             Ok(())
         }
     }
@@ -843,12 +843,12 @@ enum Start {
     Window { demo: bool },
     /// The demo was asked for where it may not run: never fall back to the real profile.
     DemoRefused,
-    /// Another Barbican of this profile has its window: a second one would share its files.
+    /// Another mdmail of this profile has its window: a second one would share its files.
     AlreadyRunning,
 }
 
-/// What a start does: `demo_asked` (BARBICAN_DEMO set), `demo_allowed` (`ui::demo::enabled`),
-/// `first` (no other Barbican of this profile runs), `automation` (a test run, which may start
+/// What a start does: `demo_asked` (MDMAIL_DEMO set), `demo_allowed` (`ui::demo::enabled`),
+/// `first` (no other mdmail of this profile runs), `automation` (a test run, which may start
 /// beside another on its own port).
 fn start_decision(demo_asked: bool, demo_allowed: bool, first: bool, automation: bool) -> Start {
     if demo_asked && !demo_allowed { return Start::DemoRefused; }

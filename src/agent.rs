@@ -467,7 +467,7 @@ fn iana_time_zone() -> Option<String> {
 pub fn system_prompt(cfg: &Config, c: &Client, ctx: &Ctx) -> String {
     let now = Local::now().format("%A %Y-%m-%d %H:%M (UTC%:z)");
     let mut p = format!(
-        "You are the assistant built into Barbican, a desktop mail client for Stalwart Mail Server. \
+        "You are the assistant built into mdmail, a desktop mail client for Stalwart Mail Server. \
 You act for the signed-in user {user}. Now: {now}.\n\
 Use the tools to look things up instead of guessing; search before saying something does not exist. \
 Refer to emails by sender, subject and date, never by raw id. When an action needs several messages, search first, then act on all ids in one call. \
