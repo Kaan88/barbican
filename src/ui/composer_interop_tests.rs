@@ -398,7 +398,7 @@ fn our_html_needs_no_class_for_its_look_and_loads_nothing() {
     for bad in ["http://", "https://", "<script", "<link", "<style", "display:flex", "display:grid", "position:", "@import"] {
         assert!(!html.contains(bad), "{bad}: {html}");
     }
-    assert!(html.contains("style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow:hidden\""));
+    assert!(html.contains("style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\""));
     assert!(html.contains("font-family:") && html.contains("margin:4px 0"));
 }
 
