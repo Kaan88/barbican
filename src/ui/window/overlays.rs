@@ -149,7 +149,7 @@ impl Shell {
     /// Ctrl+K: opens the palette, or closes it when it is open.
     pub(super) fn palette_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.ov.pal.is_some() { self.ov.pal = None; return cx.request_redraw_all(); }
-        if self.signed_out() || self.modal_open() || self.menu.is_some() { return; }
+        if self.signed_out() || self.modal_open() || self.cal_modal() || self.menu.is_some() { return; }
         self.ov.sheet = None;
         self.ov.centre = None;
         self.contacts_prime();
@@ -347,7 +347,7 @@ impl Shell {
     pub(super) fn chord_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         use crate::ui::reader_pane::Tool;
         let Some(name) = &k.name else { return false };
-        if self.signed_out() || self.ov.modal() || self.modal_open() || k.repeat { return false; }
+        if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.repeat { return false; }
         if !(k.mods.ctrl || k.mods.alt || matches!(name, KeyName::F(5 | 9))) { return false; }
         let Some(text) = Self::key_text(name) else { return false };
         let mail = self.view == RailItem::Mail;
@@ -378,7 +378,7 @@ impl Shell {
     /// Keys no field took: `?` opens the sheet (a single key: off with singleKeyShortcuts).
     pub(super) fn late_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = &k.name else { return false };
-        if self.signed_out() || self.ov.modal() || self.modal_open() || k.mods.ctrl || k.mods.alt { return false; }
+        if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.mods.ctrl || k.mods.alt { return false; }
         let Some(text) = Self::key_text(name) else { return false };
         if keys::resolve(self.key_place(), self.key_ctx(), &text, k.mods.shift, false, false) == keys::Action::Help {
             self.sheet_open(cx);
