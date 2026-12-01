@@ -1,0 +1,12 @@
+# v24-s: a dropdown open inside the inline page draws in the menu colour, not the card fill.
+mock = "settings-appearance"
+theme = "dark"
+steps = ["settings open", "settings tab appearance", "sleep 0.8", "settings press 1", "sleep 0.5"]
+
+[[probe]]
+id = "S.page-fill"
+pkg = "S"
+kind = "color"
+at = [1180, 780]
+token = "--page"
+tol = 3

@@ -7,7 +7,7 @@ steps = ["settings open", "settings tab appearance", "sleep 0.8"]
 id = "C1.page-fill"
 pkg = "C1"
 kind = "color"
-at = [1000, 720]
+at = [1180, 780]
 token = "--page"
 tol = 3
 

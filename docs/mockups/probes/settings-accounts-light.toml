@@ -1,0 +1,12 @@
+# v24-s: the settings page inline (rounded cards, headings above them); the page colour beside the column.
+mock = "settings-accounts"
+theme = "light"
+steps = ["settings open", "settings tab account", "sleep 0.8"]
+
+[[probe]]
+id = "S.page-fill"
+pkg = "S"
+kind = "color"
+at = [1180, 780]
+token = "--page"
+tol = 3

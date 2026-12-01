@@ -788,3 +788,9 @@ live updates while the view is open, a confirm before delete for good.
 * The picker closes only on a press beside it; the streamed upload fails when the file cannot be
   read again; the download's part file is a `PartGuard`; a vanished move target is no move; a
   reload asked while one runs follows it; the Move list has the keys while open; no F2 in the trash.
+
+## v24-s settings on the toolkit's inline layout (v24-s)
+- v23-c1 was already an ancestor of v24-base, so its grey segment, 34 px nav rows, muted labels, 28 px title and the Backup row came with the base; nothing to merge. The palette-copy card workaround and `draw_cards` (four-line frames) are gone: `Form::inline(820)` draws rounded group cards, headings above them, per-group descriptions (`describe_group` from each section's desc), and the dropdown menu keeps the menu colour (checked: `settings-appearance-menu`).
+- `Style::on_pill` is on (selected segment in the grey `on`). Appearance: the theme choice is `show_as_theme_cards` (Light, Dark, System split), Mail layout is `show_as_layouts`. Done in `Page::decorate`.
+- Probes: settings-shell and settings-appearance coordinates moved for the 820 column (app segment rect via `on_mock`); new probe files for both themes of shell, appearance, notifications, accounts, security, and an open-dropdown state.
+- Open: no accent swatches, slider rows or child rows yet (the schema has no accent/radius/shadow rows; the mockup's Warm/Cool themes do not exist); Reading-pane-at-bottom preview reuses the focused-list columns; the notifications page has no volume or quiet-hours rows (not in the schema).
