@@ -1,0 +1,49 @@
+# Calendar event editor: the dialog's edges and its Save button.
+mock = "cal-event-editor"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view week", "cal goto 2026-11-26", "cal edit e-q3", "sleep 1"]
+
+[[probe]]
+id = "CAL.card-left"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 300
+from = 200
+to = 300
+delta = 24
+expect = 260
+tol = 2
+
+[[probe]]
+id = "CAL.card-top"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 700
+from = 150
+to = 230
+delta = 24
+expect = 186
+tol = 3
+
+[[probe]]
+id = "CAL.card-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 700
+from = 560
+to = 700
+delta = 24
+expect = 613
+tol = 3
+
+[[probe]]
+id = "CAL.save"
+pkg = "CAL"
+kind = "present"
+rect = [880, 565, 985, 595]
+token = "--accent"
+min = 300

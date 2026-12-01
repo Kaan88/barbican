@@ -543,8 +543,7 @@ pub fn search_events(c: &crate::jmap::Client, p: &Parsed) -> Result<Vec<Hit>, St
     if let Some(b) = &p.mail.before { conds.push(json!({"before": format!("{b}T23:59:59Z")})); }
     let r = c.call(json!([
         ["CalendarEvent/query", {"accountId": acc, "filter": and_all(conds), "sort": [{"property": "start", "isAscending": false}], "limit": REMOTE_LIMIT}, "q"],
-        ["CalendarEvent/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"},
-            "properties": ["id", "@type", "title", "start", "locations", "recurrenceRules", "uid"]}, "g"]
+        ["CalendarEvent/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"}}, "g"]
     ]))?;
     let mut seen = std::collections::HashSet::new();
     Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default().iter()

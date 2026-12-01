@@ -311,13 +311,13 @@ impl Shell {
 
     /// The suggestions' sources: the address book and the people written to (Bulwark reads them
     /// again for each composer); the demo has its own people.
-    fn load_recipients(&mut self) {
+    pub(super) fn load_recipients(&mut self) {
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
                 std::thread::spawn(move || {
                     let src = crate::chips::fetch_sources(&c);
-                    post::hop(move |sh, _cx| { if sh.is_live(&c) { sh.comp.rcpt = Some(Rc::new(src)); } });
+                    post::hop(move |sh, _cx| { if sh.is_live(&c) { let src = Rc::new(src); sh.cal_sources_arrived(&src); sh.comp.rcpt = Some(src); } });
                 });
             }
             Session::Demo { .. } => self.comp.rcpt = Some(Rc::new(demo::recipients())),

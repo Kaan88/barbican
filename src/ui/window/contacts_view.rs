@@ -796,7 +796,7 @@ mod tests {
 impl Shell {
     /// The title row's search hint for the view that is open.
     pub(super) fn search_hint(&self) -> &'static str {
-        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", _ => "Search mail" }
+        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", RailItem::Calendar => "Search calendar", _ => "Search mail" }
     }
 
     /// The title row's search was edited: in Contacts and Files it filters the view's list
