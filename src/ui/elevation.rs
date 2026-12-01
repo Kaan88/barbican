@@ -102,9 +102,20 @@ fn area_menu_rect(b: Rect, window: Rect) -> Rect {
 /// reports for the menu as last placed, so the very first frame of a menu has none.
 /// TOOLKIT ask: a menu accessor on `TextArea` (like `FieldInput::menu_mut`), then this is exact.
 pub fn draw_area_menu(a: &mut mdshared_ui::textarea::TextArea, p: &mut Painter, pal: &mdshared_ui::theme::Palette, window: Rect) {
-    if let Some(b) = a.edit_menu_bounds() { menu(p, area_menu_rect(b, window), 8.0, pal.dark); }
+    match a.edit_menu_bounds() {
+        Some(b) => menu(p, area_menu_rect(b, window), 8.0, pal.dark),
+        // just opened, not placed yet: no bounds, so no shadow this frame; ask for one more frame
+        None if a.menu_open() => AREA_MENU_UNPLACED.store(true, std::sync::atomic::Ordering::Relaxed),
+        None => {}
+    }
     a.draw_menu(p, pal, window);
 }
+
+static AREA_MENU_UNPLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once if a `draw_area_menu` this frame met a menu that was open but not yet placed (so it
+/// cast no shadow); the shell then asks for another frame (`Shell::draw`).
+pub fn take_area_menu_unplaced() -> bool { AREA_MENU_UNPLACED.swap(false, std::sync::atomic::Ordering::Relaxed) }
 
 pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, LOW); }
 pub fn mid(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MID); }
