@@ -1,37 +1,54 @@
-//! The drop shadows mdmail casts, in three steps (low, mid, high) so they are tuned in one place.
-//! Each is `Painter::soft_shadow` (`Shade::POPUP`) at a strength `k`, times the toolkit's light-palette
-//! factor on a light page; dark takes `k` as is (it was lowered by hand, and the soft shadow shows less there).
-//! docs/mockups/tokens.css (`--shadow-popup`, `--shadow-dialog`, `--shadow-k`) follows these.
-use mdshared_ui::gfx::{LIGHT_SHADOW, Painter, Rect, Shade};
+//! The drop shadows mdmail casts, in one place. Each is the toolkit's plain stepped shadow
+//! (`Painter::shadow_with`, what every popup had before) at that step's factor of the old strength,
+//! times `SHADOW_SCALE`: the one knob for how strong every shadow is (1.0 is the old strength).
+//! docs/mockups/tokens.css (`--shadow-scale`, `--shadow-popup`, `--shadow-dialog`) follows these.
+use mdshared_ui::gfx::{Painter, Rect};
 
-/// A small thing set on the page: a status pill, a list under a field.
-pub const LOW: f32 = 0.10;
+/// How strong every shadow is, relative to the old (plain, full strength) one. The owner asked for
+/// about 70%. The toolkit's coming global shadow scale (K-shadow) should be set to this too.
+pub const SHADOW_SCALE: f32 = 0.7;
+
+/// A small thing set on the page: a status pill, a list under a field (x the old strength).
+pub const LOW: f32 = 1.0;
 /// A popover or card: the sign-in card, suggestion lists, panels.
-pub const MID: f32 = 0.15;
+pub const MID: f32 = 1.0;
 /// A panel over a dimmed window (the pickers).
-pub const HIGH: f32 = 0.20;
-/// A dialog card (`overlay::draw_dialog_card_with`: the soft popup shadow, times the toolkit's
-/// own light-palette factor).
-pub const DIALOG: f32 = 0.15;
-/// A menu (`menu::Look::shadow_strength`, with `soft_shadow` on; the toolkit applies the light factor).
-pub const MENU: f32 = 0.15;
+pub const HIGH: f32 = 1.0;
+/// The inline composer card, which was already drawn at .4 of the old strength.
+pub const CARD: f32 = 0.4;
+/// A dialog card (the toolkit's own dialog shadow: the old strength, twice on a dark page).
+pub const DIALOG: f32 = 1.0;
+/// A menu (`menu::Look::shadow_strength`, the plain shadow).
+pub const MENU: f32 = 1.0;
+
+/// A menu's `Look::shadow_strength`.
+pub fn menu_strength() -> f32 { MENU * SHADOW_SCALE }
 
 /// The look of a text field's or text area's right-click menu (`FieldInput::menu_look`,
-/// `TextArea::menu_look`): the rounded soft menu at the `MENU` shadow, as `Shell.menu` is drawn.
-pub fn menu_look() -> mdshared_ui::menu::Look { let mut l = mdshared_ui::menu::Look::ROUNDED; l.shadow_strength = MENU; l.soft_shadow = true; l }
+/// `TextArea::menu_look`): the rounded menu at the menu shadow, as `Shell.menu` is drawn.
+pub fn menu_look() -> mdshared_ui::menu::Look { let mut l = mdshared_ui::menu::Look::ROUNDED; l.shadow_strength = menu_strength(); l.soft_shadow = false; l }
 
-/// The soft popup shadow at step `k`; it scales smoothly (`shadow_with` rounds each box to 8 bits,
-/// so anything under about .4 drew nothing and every dark step looked the same).
+/// The plain shadow at step `k` of the old strength, times `SHADOW_SCALE`.
 fn cast(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32) {
-    p.soft_shadow(r, radius, &Shade::POPUP, k * if dark { 1.0 } else { LIGHT_SHADOW });
+    p.shadow_with(r, radius, dark, k * SHADOW_SCALE);
 }
 
 pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, LOW); }
 pub fn mid(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MID); }
 pub fn high(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, HIGH); }
+/// The inline composer card's shadow.
+pub fn card(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, CARD); }
 
-/// A tooltip drawn at the mid step (the mock's `--shadow-toast` is the popup step); the toolkit's
-/// own `Bubble::draw` casts it at full strength. Same frame and text as the toolkit's tip.
+/// A dialog card: the shadow here (twice on a dark page, as the toolkit's own), then the toolkit's
+/// card and footer with no shadow of its own. Returns the footer rectangle.
+pub fn dialog_card(p: &mut Painter, pal: &mdshared_ui::theme::Palette, r: Rect) -> Rect {
+    cast(p, r, 10.0, pal.dark, DIALOG);
+    if pal.dark { cast(p, r, 10.0, true, DIALOG); }
+    mdshared_ui::overlay::draw_dialog_card_with(p, pal, r, 10.0, Some(0.0))
+}
+
+/// A tooltip with its shadow at the mid step; the toolkit's own `Bubble::draw` casts it at the old
+/// strength. Same frame and text as the toolkit's tip.
 pub fn tip(p: &mut Painter, b: &mdshared_ui::overlay::Bubble, pal: &mdshared_ui::theme::Palette) {
     mid(p, b.rect, 5.0, pal.dark);
     p.frame(b.rect, 5.0, pal.popup, pal.popup_line);
@@ -42,8 +59,10 @@ pub fn tip(p: &mut Painter, b: &mdshared_ui::overlay::Bubble, pal: &mdshared_ui:
 mod tests {
     use super::*;
     #[test]
-    fn the_steps_rise_and_stay_well_under_the_toolkits_full_shadow() {
-        assert!(LOW < MID && MID < HIGH && HIGH <= 0.3);
-        assert!(DIALOG <= 0.3 && MENU <= 0.3);
+    fn every_shadow_is_a_factor_of_the_old_one_and_the_scale_is_the_one_knob() {
+        assert!((0.0..=1.0).contains(&SHADOW_SCALE));
+        for k in [LOW, MID, HIGH, CARD, DIALOG, MENU] { assert!(k > 0.0 && k <= 1.0); }
+        assert_eq!(menu_look().shadow_strength, MENU * SHADOW_SCALE);
+        assert!(!menu_look().soft_shadow);
     }
 }

@@ -271,7 +271,7 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
 
 /* overlay.rs Bubble: tooltip, toast, link hint */
 .tip { position: absolute; z-index: 35; height: var(--tip-h); padding: 0 9px; display: flex; align-items: center; gap: 8px; white-space: nowrap;
-  font-size: var(--sizes-text-small); background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--radius-tip); box-shadow: var(--shadow-toast); }
+  font-size: var(--sizes-text-small); background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--radius-tip); box-shadow: var(--shadow-popup); }
 .toast { height: var(--toast-h); padding: 0 18px; display: inline-flex; align-items: center; gap: 14px; white-space: nowrap; background: var(--popup);
   border: 1px solid var(--popup-line); border-radius: var(--radius-toast); box-shadow: var(--shadow-toast); font-size: var(--sizes-text); }
 .toast .link { font-weight: var(--weight-semibold); }    /* NEW: Bubble::toast has no action */

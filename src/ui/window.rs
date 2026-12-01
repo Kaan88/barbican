@@ -3050,9 +3050,10 @@ impl App for Shell {
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() {
-            // one elevation for every menu (ui::elevation::MENU), whichever code opened it
+            // one elevation for every menu (ui::elevation::menu_strength), whichever code opened it
             let mut look = m.look();
-            if look.shadow_strength != super::elevation::MENU || !look.soft_shadow { look.shadow_strength = super::elevation::MENU; look.soft_shadow = true; m.set_look(look); }
+            let want = super::elevation::menu_strength();
+            if look.shadow_strength != want || look.soft_shadow { look.shadow_strength = want; look.soft_shadow = false; m.set_look(look); }
             m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
         }
         self.paint_tag_dots(p);

@@ -958,7 +958,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
     let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
     overlay::draw_backdrop(p, pal, window.w, window.h);
-    let foot = overlay::draw_dialog_card_with(p, pal, card, 10.0, Some(crate::ui::elevation::DIALOG));
+    let foot = crate::ui::elevation::dialog_card(p, pal, card);
     let x = card.x + 1.0 + WARN_PAD;
     let mut y = card.y + 1.0 + WARN_PAD;
     p.text(Face::Semibold, 17.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
@@ -1124,8 +1124,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     hairline(p, pal, area.x, bar.bottom() - 1.0, area.w);
     // the card: 12 px under the header, 16 at the sides (kit: margin 12 16, line, popup shadow)
     let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
-    // elevation::mid: Shade::POPUP at MID, the mock's --shadow-popup
-    crate::ui::elevation::mid(p, card, 8.0, pal.dark);
+    // elevation::card: the old .4 strength, as the mock's --shadow-popup
+    crate::ui::elevation::card(p, card, 8.0, pal.dark);
     p.frame(card, 8.0, pal.page, pal.line);
     let clip = p.clip(card.inset(1.0));
     let r = draw_form(p, cols, m, card.inset(1.0), c, look);
