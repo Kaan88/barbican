@@ -153,13 +153,21 @@ fn removal_gaps(old: &[String], new: &[String], old_heads: &[Option<String>], ne
 /// The gaps still open (`open`, as heights now) and the ones just made, as one list over the rows
 /// `ids` have: a gap under a row that is gone moves to the next row of `old` that is still there
 /// (none left: the list ended, the gap with it), two under one row add up.
-fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, old: &[String], ids: &[String]) -> Vec<(String, f32)> {
+fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, old: &[String], old_heads: &[Option<String>], ids: &[String], new_heads: &[Option<String>]) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::new();
     let open = open.into_iter().filter_map(|(key, px)| {
         let (pre, id) = match key.strip_prefix(HEAD) { Some(id) => (HEAD, id), None => ("", key.as_str()) };
         if ids.iter().any(|i| i == id) { return Some((key, px)); }
         let at = old.iter().position(|i| i == id)?;
-        old[at + 1..].iter().find(|i| ids.contains(i)).map(|n| (format!("{pre}{n}"), px))
+        let n = old[at + 1..].iter().find(|i| ids.contains(i))?;
+        // a plain gap moving into another group, or to the first row under a heading, goes above
+        // that heading, so the heading does not jump
+        let pre = if pre.is_empty() {
+            let pos = ids.iter().position(|i| i == n)?;
+            let first = pos == 0 || new_heads.get(pos - 1) != new_heads.get(pos);
+            if first || old_heads.get(at) != new_heads.get(pos) { HEAD } else { "" }
+        } else { pre };
+        Some((format!("{pre}{n}"), px))
     });
     for (key, px) in open.chain(fresh) {
         let id = key.strip_prefix(HEAD).unwrap_or(&key);
@@ -297,7 +305,7 @@ impl Shell {
                 if anim.animates() {
                     let frac = if self.fx.gaps.is_empty() { 0.0 } else { anim.value("row-gap", 0.0, mdshared_ui::anim::fluent::MOVE) };
                     let open = self.fx.gaps.drain(..).map(|(i, px)| (i, px * frac)).collect();
-                    self.fx.gaps = merge_gaps(open, fresh, &self.fx.ids, &ids);
+                    self.fx.gaps = merge_gaps(open, fresh, &self.fx.ids, &self.fx.heads, &ids, &heads);
                     if !self.fx.gaps.is_empty() { anim.set("row-gap", 1.0f32); }
                 }
             }
@@ -477,11 +485,17 @@ mod tests {
     fn a_second_removal_keeps_the_open_gap_carries_a_dropped_one_on_and_adds_to_one_under_the_same_row() {
         let now = ids("a c d");
         let old = ids("a b c d");
-        let g = merge_gaps(vec![("c".into(), 20.0), ("b".into(), 9.0)], vec![("c".into(), 60.0), ("d".into(), 60.0)], &old, &now);
+        let g = merge_gaps(vec![("c".into(), 20.0), ("b".into(), 9.0)], vec![("c".into(), 60.0), ("d".into(), 60.0)], &old, &nh(4), &now, &nh(3));
         // b is gone: its 9 px go to c, the next row still there
         assert_eq!(g, vec![("c".to_string(), 89.0), ("d".to_string(), 60.0)]);
         // a gap under the last row, gone, has nowhere to go
-        assert!(merge_gaps(vec![("d".into(), 9.0)], vec![], &old, &ids("a b c")).is_empty());
+        assert!(merge_gaps(vec![("d".into(), 9.0)], vec![], &old, &nh(4), &ids("a b c"), &nh(3)).is_empty());
+        // c2 goes, then c3, with d under the next heading: the open gap follows into Z above its heading
+        let g = merge_gaps(vec![("c3".into(), 60.0)], vec![], &ids("c c3 d"), &hs("Y Y Z"), &ids("c d"), &hs("Y Z"));
+        assert_eq!(g, vec![(format!("{HEAD}d"), 60.0)]);
+        // inside the same group it stays a plain gap
+        let g = merge_gaps(vec![("c3".into(), 60.0)], vec![], &ids("c c3 c4"), &hs("Y Y Y"), &ids("c c4"), &hs("Y Y"));
+        assert_eq!(g, vec![("c4".to_string(), 60.0)]);
     }
 
     #[test]

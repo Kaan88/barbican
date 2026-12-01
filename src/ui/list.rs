@@ -397,7 +397,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
             None => {}
         }
     }
-    if let Some((e, r)) = list.sections.sticky(area) {
+    if let Some((e, r)) = list.sections.sticky(area).filter(|(e, _)| !list.gap_px.contains_key(e)) {
         if let Some(Entry::Heading(g)) = list.sections.entry(e) {
             let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
             draw_heading(p, &pal, m, r, &text);
