@@ -12,11 +12,13 @@ mod composing;
 mod files_view;
 mod list_head;
 mod reading;
+mod searching;
 mod settings_view;
 mod system;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
+use searching::SearchUi;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
@@ -104,6 +106,8 @@ enum Target {
     ListHead(HeadPart),
     /// The empty list's button ("Go to Archive").
     EmptyAction,
+    /// "Retry now" / "Try again" of the error pane.
+    RetryNow,
 }
 
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
@@ -160,6 +164,8 @@ pub struct Shell {
     saved: layout::Saved,
     search: FramedField,
     search_input: FieldInput,
+    /// The search's dropdown and Filters panel (`searching`).
+    sx: SearchUi,
     over_clear: bool,
     /// The text field the input method is pointed at.
     ime: Option<Fid>,
@@ -190,6 +196,8 @@ pub struct Shell {
     forced: states::Forced,
     /// The empty list's button, where it was drawn last.
     empty_btn: Option<Rect>,
+    /// The error pane's "Retry now" and "Try again" buttons, while it is drawn.
+    retry_btns: Vec<Rect>,
     /// The pane is off and a message took the list's place.
     reading: bool,
     toolbar: ToolbarAt,
@@ -311,6 +319,7 @@ impl Shell {
             saved,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: FieldInput::new(),
+            sx: SearchUi::new(),
             over_clear: false,
             ime: None,
             signing_out: false,
@@ -331,6 +340,7 @@ impl Shell {
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
             forced: states::Forced::Off,
             empty_btn: None,
+            retry_btns: Vec::new(),
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
@@ -385,7 +395,8 @@ impl Shell {
     fn list_body(&self, f: &Frame) -> Rect {
         // with the pane off a line at the foot says how a message opens
         let foot = if self.pane_off { HINT_H } else { 0.0 };
-        Rect::new(f.list.x, f.list.y + self.m.pane_head, f.list.w, (f.list.h - self.m.pane_head - foot).max(0.0))
+        let chips = self.chip_row_h();
+        Rect::new(f.list.x, f.list.y + self.m.pane_head + chips, f.list.w, (f.list.h - self.m.pane_head - chips - foot).max(0.0))
     }
 
     /// Whether the list pane is drawn (the mail view, signed in, no message over it).
@@ -831,6 +842,17 @@ impl Shell {
         }
     }
 
+    /// "Retry now" / "Try again": the folders, the list and the storage are asked for again (a
+    /// live session) and the forced picture goes; a demo session has nothing to ask.
+    fn retry_now(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.forced = states::Forced::Off;
+        self.retry_btns.clear();
+        self.reload_folders();
+        self.reload_list();
+        self.status = if matches!(self.session, Session::Live { .. }) { "Trying again\u{2026}".into() } else { "Reloaded.".into() };
+        cx.request_redraw_all();
+    }
+
     fn reload_list(&mut self) {
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
@@ -1147,6 +1169,7 @@ impl Shell {
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
         if self.undo_offered() && self.comp.undo_link.is_some_and(|r| r.contains(x, y)) { return Some(Target::Undo); }
+        if self.retry_btns.iter().any(|r| r.contains(x, y)) { return Some(Target::RetryNow); }
         if self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
@@ -1216,7 +1239,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::EmptyAction => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -1248,11 +1271,11 @@ impl Shell {
 
     /// The popups open now (`popup`): they own the pointer.
     fn popups(&self) -> Popups {
-        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.rect()),
+            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()),
         }
     }
 
@@ -1344,6 +1367,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => { if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); } }
             Target::ListHead(p) => self.head_part(cx, p),
             _ => {}
@@ -1687,12 +1711,13 @@ impl Shell {
         let outcome = self.search.on_event(cx, &mut self.search_input, r, focused, event);
         match outcome {
             FieldOutcome::Focus => {
+                self.sx.closed = false;
                 self.focus.focus(Fid::Search);
                 self.focus.pointer_used();
                 self.menu = None;
                 cx.request_redraw_all();
             }
-            FieldOutcome::Edited => { self.timers.arm(Timer::Search, cx.now()); }
+            FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}
         }
         outcome.taken()
@@ -1705,6 +1730,7 @@ impl Shell {
         // what is there)
         let has_search = self.frame(cx).search.is_some();
         self.declare_focus(has_search);
+        self.sx_after(cx);
         let popups = self.popups();
         if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
         for c in self.timers.take_changes() {
@@ -1868,6 +1894,13 @@ impl Shell {
                 None => "usage: scroll-list DY (px, positive scrolls down)".into(),
             },
             "back" => { self.back_to_list(cx); "ok".into() }
+            "filters" => {
+                match rest.trim() {
+                    "close" => self.close_filters(cx),
+                    _ => self.open_filters(cx),
+                }
+                "ok".into()
+            }
             "search" => {
                 self.search.field_mut().set_text(rest);
                 self.run_search(cx, false);
@@ -2321,11 +2354,13 @@ impl Shell {
         }
         if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
+        self.retry_btns.clear();
         if self.forced == states::Forced::Error {
             let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
-            states::offline_bar(p, &pal, &m, bar);
+            let retry = states::offline_bar(p, &pal, &m, bar);
             let host = match &self.session { Session::Live { client, .. } => client.base.split("://").last().unwrap_or("").split('/').next().unwrap_or("").to_string(), _ => "mail.example.com".to_string() };
-            states::error_pane(p, &pal, &m, Rect::new(f.content.x, bar.bottom(), f.content.w, f.content.bottom() - bar.bottom()), &host);
+            let again = states::error_pane(p, &pal, &m, Rect::new(f.content.x, bar.bottom(), f.content.w, f.content.bottom() - bar.bottom()), &host);
+            self.retry_btns = vec![retry, again];
             return;
         }
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
@@ -2380,6 +2415,7 @@ impl Shell {
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
+        if !self.selection_bar() { self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0)); }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
@@ -2503,6 +2539,11 @@ impl App for Shell {
             return;
         }
         if self.menu_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        // the search's dropdown and Filters panel
+        if self.menu.is_none() && !self.modal_open() && self.sx_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2671,6 +2712,7 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if self.panel_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
             if self.search.on_timer(cx, &mut self.search_input, r, name).taken() { return self.after(cx); }
         }
@@ -2793,6 +2835,7 @@ impl App for Shell {
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }

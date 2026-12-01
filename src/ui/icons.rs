@@ -106,3 +106,10 @@ pub const PALETTE: &str = "M8 1.8a6.2 6.2 0 0 0 0 12.4c1 0 1.3-.7 1-1.5-.4-1 .2-
 
 /// invented: a small ring (the tag menu paints its colour dot over it)
 pub const DOT: &str = "M5.5 8a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0z";
+
+/// Mockups' `ic-recent` (a recent search).
+pub const RECENT: &str = "M4.1 4.1A5.5 5.5 0 1 1 2.5 8M3.5 1.5v3h3M8 5v3.3l2.2 1.3";
+/// Mockups' `ic-sliders` (Advanced search).
+pub const SLIDERS: &str = "M2.5 4.5h2M8 4.5h5.5M2.5 11.5h5.5M11.5 11.5h2M4.75 4.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM8.25 11.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
+/// Mockups' `ic-filter` (the results' Filters button).
+pub const FILTER: &str = "M2.5 3h11L9.5 8v5l-3-1.5V8z";

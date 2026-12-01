@@ -196,8 +196,8 @@ pub fn offline_bar(p: &mut Painter, pal: &Palette, m: &Metrics, bar: Rect) -> Re
 }
 
 /// The error pane (kit: `.empty` with the error tint, "Try again" and a Details box), centred in
-/// `area`. Purely a picture: the shell's real errors keep their own lines.
-pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host: &str) {
+/// `area`. Returns the "Try again" button; the window wires it (and "Retry now") to the reload.
+pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host: &str) -> Rect {
     let ink = if pal.dark { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
     let text = "Unable to reach the server. Check your internet connection and try again. Barbican tries again in 30 seconds.";
     let lines = wrap(p, m.text, 320.0, text);
@@ -226,4 +226,5 @@ pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host:
     for (i, l) in details.iter().enumerate() {
         p.text(Face::Mono, 12.0, bx.x + 12.0 + 1.0, bx.y + 48.0 + 8.4 + i as f32 * 16.8, &l.replace("{host}", host), pal.muted, bx.w - 24.0);
     }
+    r
 }

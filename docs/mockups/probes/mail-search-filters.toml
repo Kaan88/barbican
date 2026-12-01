@@ -4,7 +4,7 @@
 mock = "mail-search-filters"
 theme = "dark"
 demo = "mockups"
-steps = ["search contract", "sleep 1"]
+steps = ["search contract from:hana has:attachment after:2020-01-01", "sleep 1", "filters", "sleep 0.5"]
 
 [[probe]]
 id = "B8.title-h"

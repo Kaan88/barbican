@@ -489,6 +489,8 @@ pub fn long_message(bytes: usize, now: i64) -> Value {
 pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
     let needle = text.trim().to_lowercase();
     if needle.is_empty() { return Vec::new(); }
+    let parsed = crate::gsearch::parse(text);
+    if parsed.has_operators { return search_terms(account, &parsed, now); }
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
     for (key, ..) in tree_of(account) {
         let id = mailbox_id(account, key);
@@ -496,6 +498,36 @@ pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
             let m = message(account, &id, k, now);
             let hay = [&m["subject"], &m["preview"], &m["from"][0]["name"], &m["from"][0]["email"]];
             if hay.iter().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&needle))) {
+                let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
+                hits.push((at, id.clone(), k));
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
+/// The messages the query syntax finds (`from:`, `subject:`, `has:attachment`, `is:unread`,
+/// `is:starred`, `after:`, `before:`; the other words must each be in the subject, the preview or
+/// the sender), newest first: the server's filter, for the demo.
+fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64) -> Vec<(String, usize)> {
+    let mut hits: Vec<(i64, String, usize)> = Vec::new();
+    let has = |v: &Value, s: &str| v.as_str().is_some_and(|x| x.to_lowercase().contains(&s.to_lowercase()));
+    for (key, ..) in tree_of(account) {
+        let id = mailbox_id(account, key);
+        for k in 0..total(account, &id) {
+            let m = message(account, &id, k, now);
+            let f = &m["from"][0];
+            let day = m["receivedAt"].as_str().unwrap_or("").get(..10).unwrap_or("").to_string();
+            let ok = p.terms.iter().all(|t| [&m["subject"], &m["preview"], &f["name"], &f["email"]].iter().any(|v| has(v, t)))
+                && p.mail.from.as_ref().is_none_or(|s| has(&f["name"], s) || has(&f["email"], s))
+                && p.mail.subject.as_ref().is_none_or(|s| has(&m["subject"], s))
+                && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
+                && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
+                && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)
+                && p.mail.after.as_ref().is_none_or(|a| day.as_str() >= a.as_str())
+                && p.mail.before.as_ref().is_none_or(|b| day.as_str() <= b.as_str());
+            if ok {
                 let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
                 hits.push((at, id.clone(), k));
             }
