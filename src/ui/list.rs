@@ -41,6 +41,9 @@ pub enum Hit {
     Heading(usize),
 }
 
+/// The key of a gap above the heading of a row's group (`HEAD` + the row's id).
+pub const HEAD: &str = "\u{0}head:";
+
 pub struct MessageList {
     pub rows: Vec<Mail>,
     sections: Sections,
@@ -90,13 +93,33 @@ impl MessageList {
     }
 
     fn apply_gaps(&mut self) {
-        for &e in self.gap_px.keys() { if e < self.sections.len() { self.sections.set_height(e, self.row_h); } }
+        for e in self.gap_px.keys().copied().collect::<Vec<_>>() { if e < self.sections.len() { let base = self.base_h(e); self.sections.set_height(e, base); } }
         self.gap_px.clear();
-        for (id, px) in &self.gaps {
-            let Some(&e) = self.rows.iter().position(|r| &r.id == id).and_then(|r| self.entry_of_row.get(r)) else { continue };
-            if *px > 0.0 { self.gap_px.insert(e, *px); self.sections.set_height(e, self.row_h + *px); }
+        for (key, px) in &self.gaps {
+            let (id, head) = match key.strip_prefix(HEAD) { Some(id) => (id, true), None => (key.as_str(), false) };
+            let Some(r) = self.rows.iter().position(|r| r.id == id) else { continue };
+            let mut e = self.entry_of_row[r];
+            // above the heading of the row's group, when the row is the first under it
+            if head && e > 0 && matches!(self.sections.entry(e - 1), Some(Entry::Heading(_))) { e -= 1; }
+            if *px > 0.0 {
+                let base = self.base_h(e);
+                let total = { let g = self.gap_px.entry(e).or_insert(0.0); *g += *px; *g };
+                self.sections.set_height(e, base + total);
+            }
         }
     }
+
+    /// An entry's height without a gap: a heading's, or a row's.
+    fn base_h(&self, e: usize) -> f32 {
+        if matches!(self.sections.entry(e), Some(Entry::Heading(_))) { self.head_h } else { self.row_h }
+    }
+
+    /// The date heading each row sits under.
+    pub fn row_heads(&self) -> Vec<Option<String>> {
+        self.groups.iter().flat_map(|g| std::iter::repeat_n(g.heading.clone(), g.len)).collect()
+    }
+
+    pub fn head_h(&self) -> f32 { self.head_h }
 
     /// Whether a gap is open.
     pub fn has_gaps(&self) -> bool { !self.gaps.is_empty() }

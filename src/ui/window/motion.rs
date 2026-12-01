@@ -62,6 +62,8 @@ pub(super) struct Fx {
     skel_t0: Option<Instant>,
     /// The ids of the list rows as of the last change, and the one at the top of the view.
     ids: Vec<String>,
+    /// The date heading of each of those rows.
+    heads: Vec<Option<String>>,
     top: Option<String>,
     /// The gaps closing under removed rows (the row below, the gap's height when it began).
     gaps: Vec<(String, f32)>,
@@ -92,6 +94,7 @@ impl Fx {
             shapes: HashMap::new(),
             skel_t0: None,
             ids: Vec::new(),
+            heads: Vec::new(),
             top: None,
             gaps: Vec::new(),
             scroll_px: 0.0,
@@ -105,18 +108,38 @@ fn shape_key_of(list: &str, grouped: bool, unread_first: bool, day: chrono::Naiv
     format!("{list}|{grouped}|{unread_first}|{day}")
 }
 
+use crate::ui::list::HEAD;
+
 /// Whether `new` is `old` with rows taken out (and nothing else changed), and the gaps that
 /// leaves: each run of removed rows becomes a gap of `row_h` per row above the row that follows
-/// it. Runs above the top of the view and runs at the end of the list leave none. None: the rows
-/// changed otherwise (added, moved, replaced).
-fn removal_gaps(old: &[String], new: &[String], top: Option<&str>, row_h: f32) -> Option<Vec<(String, f32)>> {
+/// it. Where the run ends a group (a heading sat between it and that row), the rows of the
+/// earlier groups, and the headings of the groups that went with them (`head_h`), make a gap
+/// above that row's heading (key `HEAD` + id), so the heading does not jump. Runs above the top
+/// of the view and runs at the end of the list leave none. `old_heads` are the headings of the
+/// old rows, `new_heads` those of the new. None: the rows changed otherwise (added, moved,
+/// replaced).
+fn removal_gaps(old: &[String], new: &[String], old_heads: &[Option<String>], new_heads: &[Option<String>], top: Option<&str>, row_h: f32, head_h: f32) -> Option<Vec<(String, f32)>> {
     if new.len() >= old.len() { return None; }
     let first = top.and_then(|t| old.iter().position(|i| i == t)).unwrap_or(0);
     let mut out: Vec<(String, f32)> = Vec::new();
-    let (mut j, mut run, mut from) = (0, 0usize, 0usize);
+    let (mut j, mut from, mut run) = (0, 0usize, 0usize);
     for (i, id) in old.iter().enumerate() {
         if new.get(j) == Some(id) {
-            if run > 0 && from >= first { out.push((id.clone(), run as f32 * row_h)); }
+            if run > 0 && from >= first {
+                let own = old_heads.get(i);
+                let (mut own_n, mut early_n) = (0usize, 0usize);
+                let mut gone: Vec<&String> = Vec::new();
+                for k in from..i {
+                    let h = old_heads.get(k);
+                    if h == own { own_n += 1; } else {
+                        early_n += 1;
+                        if let Some(Some(h)) = h { if !new_heads.iter().any(|n| n.as_ref() == Some(h)) && !gone.contains(&h) { gone.push(h); } }
+                    }
+                }
+                let early = early_n as f32 * row_h + gone.len() as f32 * head_h;
+                if early > 0.0 { out.push((format!("{HEAD}{id}"), early)); }
+                if own_n > 0 { out.push((id.clone(), own_n as f32 * row_h)); }
+            }
             run = 0;
             j += 1;
         } else {
@@ -132,14 +155,16 @@ fn removal_gaps(old: &[String], new: &[String], top: Option<&str>, row_h: f32) -
 /// (none left: the list ended, the gap with it), two under one row add up.
 fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, old: &[String], ids: &[String]) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::new();
-    let open = open.into_iter().filter_map(|(id, px)| {
-        if ids.contains(&id) { return Some((id, px)); }
-        let at = old.iter().position(|i| *i == id)?;
-        old[at + 1..].iter().find(|i| ids.contains(i)).map(|n| (n.clone(), px))
+    let open = open.into_iter().filter_map(|(key, px)| {
+        let (pre, id) = match key.strip_prefix(HEAD) { Some(id) => (HEAD, id), None => ("", key.as_str()) };
+        if ids.iter().any(|i| i == id) { return Some((key, px)); }
+        let at = old.iter().position(|i| i == id)?;
+        old[at + 1..].iter().find(|i| ids.contains(i)).map(|n| (format!("{pre}{n}"), px))
     });
-    for (id, px) in open.chain(fresh) {
-        if px <= 0.0 || !ids.contains(&id) { continue; }
-        match out.iter_mut().find(|(i, _)| *i == id) { Some(g) => g.1 += px, None => out.push((id, px)) }
+    for (key, px) in open.chain(fresh) {
+        let id = key.strip_prefix(HEAD).unwrap_or(&key);
+        if px <= 0.0 || !ids.iter().any(|i| i == id) { continue; }
+        match out.iter_mut().find(|(i, _)| *i == key) { Some(g) => g.1 += px, None => out.push((key, px)) }
     }
     out
 }
@@ -262,8 +287,9 @@ impl Shell {
         let replaced = self.mlist.take_replaced();
         if self.fx.last.as_ref().is_none_or(|l| l.ids != keys.ids) {
             let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+            let heads = self.mlist.row_heads();
             let was_rows = self.fx.last.as_ref().is_some_and(|l| l.list == 2) && keys.list == 2;
-            let fresh = if was_rows && !replaced && self.list_shown() { removal_gaps(&self.fx.ids, &ids, self.fx.top.as_deref(), self.mlist.row_h()) } else { None };
+            let fresh = if was_rows && !replaced && self.list_shown() { removal_gaps(&self.fx.ids, &ids, &self.fx.heads, &heads, self.fx.top.as_deref(), self.mlist.row_h(), self.mlist.head_h()) } else { None };
             let fresh_none = fresh.is_none();
             if let Some(fresh) = fresh {
                 removal = true;
@@ -285,6 +311,7 @@ impl Shell {
                 self.mlist.set_gaps(Vec::new());
             }
             self.fx.ids = ids;
+            self.fx.heads = heads;
         }
         self.fx.scroll_px = self.mlist.scroll();
         // the gaps close; once they have, they are gone
@@ -405,30 +432,45 @@ mod tests {
     use super::*;
 
     fn ids(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect() }
+    fn nh(n: usize) -> Vec<Option<String>> { vec![None; n] }
+    fn hs(s: &str) -> Vec<Option<String>> { s.split_whitespace().map(|h| Some(h.to_string())).collect() }
+
+    #[test]
+    fn the_last_row_of_a_group_leaves_its_gap_above_the_next_heading() {
+        // Today: a b, Yesterday: c d. b goes: the Yesterday heading must not jump up
+        let g = removal_gaps(&ids("a b c d"), &ids("a c d"), &hs("T T Y Y"), &hs("T Y Y"), None, 60.0, 28.0).unwrap();
+        assert_eq!(g, vec![(format!("{HEAD}c"), 60.0)]);
+        // a group that goes with its rows takes its heading's height along
+        let g = removal_gaps(&ids("a b c d"), &ids("a d"), &hs("T Y Y Z"), &hs("T Z"), None, 60.0, 28.0).unwrap();
+        assert_eq!(g, vec![(format!("{HEAD}d"), 148.0)]);
+        // rows of the earlier group and of the survivor's own group
+        let g = removal_gaps(&ids("a b c d"), &ids("a d"), &hs("T T Y Y"), &hs("T Y"), None, 60.0, 28.0).unwrap();
+        assert_eq!(g, vec![(format!("{HEAD}d"), 60.0), ("d".to_string(), 60.0)]);
+    }
 
     #[test]
     fn a_removed_row_leaves_a_gap_above_the_row_below() {
-        let g = removal_gaps(&ids("a b c d"), &ids("a c d"), None, 60.0).unwrap();
+        let g = removal_gaps(&ids("a b c d"), &ids("a c d"), &nh(4), &nh(3), None, 60.0, 28.0).unwrap();
         assert_eq!(g, vec![("c".to_string(), 60.0)]);
     }
 
     #[test]
     fn a_run_and_separate_removals_make_gaps_in_their_places() {
-        let g = removal_gaps(&ids("a b c d e f"), &ids("a d f"), None, 50.0).unwrap();
+        let g = removal_gaps(&ids("a b c d e f"), &ids("a d f"), &nh(6), &nh(3), None, 50.0, 28.0).unwrap();
         assert_eq!(g, vec![("d".to_string(), 100.0), ("f".to_string(), 50.0)]);
     }
 
     #[test]
     fn rows_above_the_view_and_at_the_end_leave_no_gap() {
-        assert_eq!(removal_gaps(&ids("a b c d"), &ids("b c d"), Some("c"), 50.0).unwrap(), vec![]);
-        assert_eq!(removal_gaps(&ids("a b c d"), &ids("a b c"), None, 50.0).unwrap(), vec![]);
+        assert_eq!(removal_gaps(&ids("a b c d"), &ids("b c d"), &nh(4), &nh(3), Some("c"), 50.0, 28.0).unwrap(), vec![]);
+        assert_eq!(removal_gaps(&ids("a b c d"), &ids("a b c"), &nh(4), &nh(3), None, 50.0, 28.0).unwrap(), vec![]);
     }
 
     #[test]
     fn other_changes_are_not_removals() {
-        assert!(removal_gaps(&ids("a b"), &ids("a b c"), None, 50.0).is_none());
-        assert!(removal_gaps(&ids("a b c"), &ids("a x"), None, 50.0).is_none());
-        assert!(removal_gaps(&ids("a b c"), &ids("c a"), None, 50.0).is_none());
+        assert!(removal_gaps(&ids("a b"), &ids("a b c"), &nh(2), &nh(3), None, 50.0, 28.0).is_none());
+        assert!(removal_gaps(&ids("a b c"), &ids("a x"), &nh(3), &nh(2), None, 50.0, 28.0).is_none());
+        assert!(removal_gaps(&ids("a b c"), &ids("c a"), &nh(3), &nh(2), None, 50.0, 28.0).is_none());
     }
 
     #[test]

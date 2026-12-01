@@ -163,18 +163,24 @@ impl Shell {
     /// Reads the calendars and events (once, or `again`), then shows them.
     fn cal_load(&mut self, again: bool) {
         match &self.session {
-            Session::Demo { account } => {
-                if !self.cal.loaded {
-                    match demo_cal::data(*account, self.cal_today().0) {
-                        Some(d) => {
-                            self.cal.subs = d.cals.iter().filter(|c| c["_sub"] == true).filter_map(|c| c["id"].as_str().map(String::from)).collect();
-                            self.cal.cals = d.cals;
-                            self.cal.events = d.events;
-                            self.cal.loaded = true;
-                        }
-                        None => self.cal.no_calendar = true,
-                    }
+            // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the calendar comes after it, as a server's would
+            Session::Demo { account } if !self.cal.loaded && !super::preload::demo_latency().is_zero() => {
+                if !self.cal.loading {
+                    self.cal.loading = true;
+                    let (account, lat, today) = (*account, super::preload::demo_latency(), self.cal_today().0);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(lat);
+                        post::hop(move |sh, cx| {
+                            sh.cal.loading = false;
+                            sh.cal_install_demo(account, today);
+                            sh.cal_sync();
+                            cx.request_redraw_all();
+                        });
+                    });
                 }
+            }
+            Session::Demo { account } => {
+                if !self.cal.loaded { let (account, today) = (*account, self.cal_today().0); self.cal_install_demo(account, today); }
             }
             Session::Live { client, .. } => {
                 if !client.has(calendar::CAL) { self.cal.no_calendar = true; }
@@ -202,6 +208,19 @@ impl Shell {
             _ => {}
         }
         self.cal_sync();
+    }
+
+    /// Puts the demo account's calendars and events in.
+    fn cal_install_demo(&mut self, account: usize, today: NaiveDate) {
+        match demo_cal::data(account, today) {
+            Some(d) => {
+                self.cal.subs = d.cals.iter().filter(|c| c["_sub"] == true).filter_map(|c| c["id"].as_str().map(String::from)).collect();
+                self.cal.cals = d.cals;
+                self.cal.events = d.events;
+                self.cal.loaded = true;
+            }
+            None => self.cal.no_calendar = true,
+        }
     }
 
     /// The page takes the held calendars and events: the sidebar's list and the occurrences.
