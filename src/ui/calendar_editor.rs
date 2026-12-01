@@ -222,7 +222,6 @@ pub struct Editor {
     pending: Option<Out>,
     today: NaiveDate,
     act: EdAct,
-    prev_start: Option<NaiveDateTime>,
 }
 
 fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() as u8).unwrap_or_else(|| Date::from_days(0)) }
@@ -250,7 +249,7 @@ impl Editor {
             tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
             me, first_weekday: 0, focus: Foc::Title, drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
             area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, pending: None,
-            today: NaiveDate::default(), act: EdAct::None, prev_start: None,
+            today: NaiveDate::default(), act: EdAct::None,
         }
     }
 
@@ -870,7 +869,7 @@ impl Editor {
         if *name == KeyName::Tab { self.tab(mods.shift); return Act::Redraw; }
         match self.focus {
             Foc::StartDate => { let b = self.start.date(); let o = self.start.key(name, mods, self.start_r, self.area, td, &labels); if o == Outcome::Changed { self.after_start(b); } }
-            Foc::StartTime => { let b = self.start.date(); let _ = b; let o = self.start.time_key(name, mods); if o == Outcome::Changed { self.after_start_time(); } }
+            Foc::StartTime => { let before = self.start_dt(); let o = self.start.time_key(name, mods); if o == Outcome::Changed { self.after_start_time(before); } }
             Foc::EndDate => { self.end.key(name, mods, self.end_r, self.area, td, &labels); }
             Foc::EndTime => { self.end.time_key(name, mods); }
             Foc::Title => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Title, name, mods, typed); } }
@@ -881,9 +880,9 @@ impl Editor {
         Act::Redraw
     }
 
-    fn after_start_time(&mut self) {
-        // moving the start time moves the end with it
-        if let Some(prev) = self.prev_start { if let Some(e) = ce::shifted_end(prev, self.end_dt(), self.start_dt()) { self.end.set_date(Some(date_of(e.date()))); self.end.set_time(Some(time_of(e))); } }
+    fn after_start_time(&mut self, before: NaiveDateTime) {
+        // moving the start time moves the end with it, by the step just made
+        if let Some(e) = ce::shifted_end(before, self.end_dt(), self.start_dt()) { self.end.set_date(Some(date_of(e.date()))); self.end.set_time(Some(time_of(e))); }
     }
 
     fn text_key(&mut self, f: Foc, name: &KeyName, mods: Mods, typed: Option<&str>) {
@@ -905,7 +904,6 @@ impl Editor {
         if self.focus == Foc::Guests && !self.guest_tf.text().trim().is_empty() { self.add_guest(); }
         let s = self.stops();
         let at = s.iter().position(|f| *f == self.focus).unwrap_or(0);
-        self.prev_start = Some(self.start_dt());
         self.focus = s[if back { (at + s.len() - 1) % s.len() } else { (at + 1) % s.len() }];
         self.guest_tf.focus_text();
         self.refresh_suggestions();
@@ -1328,5 +1326,17 @@ mod tests {
         e.guest_tf.field_mut().set_text("a@example.org, b@example.org");
         assert!(e.save_out().is_some());
         assert_eq!(e.guests.len(), 2);
+    }
+
+    #[test]
+    fn stepping_the_start_time_keeps_the_length() {
+        let mut e = Editor::new_event(dt("2026-11-27T09:00:00"), dt("2026-11-27T10:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        let today = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        e.focus = Foc::StartTime;
+        for _ in 0..2 {
+            e.key(&KeyName::Up, Mods::default(), None, today);
+            assert_eq!(e.end_dt() - e.start_dt(), chrono::Duration::hours(1));
+        }
+        assert!(e.start_dt() > dt("2026-11-27T09:00:00"));
     }
 }

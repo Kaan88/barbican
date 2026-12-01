@@ -373,12 +373,17 @@ impl Page {
         let Some(id) = self.task_sel.clone() else { self.task_panel = None; return };
         let Some(item) = self.tasks.iter().find(|t| t.id == id).cloned() else { self.task_panel = None; self.task_sel = None; return };
         let flagged = self.cals.iter().any(|c| c.tasks);
-        let lists: Vec<(String, String, Rgb)> = self.cals.iter().filter(|c| c.group == Group::Mine && c.writable && c.id != crate::calendar::BIRTHDAY_CAL && (!flagged || c.tasks)).map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
+        // only the task's own account takes it: a calendar id means nothing in another one
+        let acc = crate::calendar::split_ns(&item.form.list).0;
+        let lists: Vec<(String, String, Rgb)> = self.cals.iter().filter(|c| c.id == item.form.list || (c.writable && c.id != crate::calendar::BIRTHDAY_CAL && (!flagged || c.tasks) && crate::calendar::split_ns(&c.id).0 == acc))
+            .map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
+        let locked = !self.cals.iter().find(|c| c.id == item.form.list).is_none_or(|c| c.writable);
         let stale = self.task_panel.as_ref().is_some_and(|tp| tp.id == id && !tp.captures() && tp.is_clean() && tp.written() != &item.form);
         if self.task_panel.as_ref().is_none_or(|tp| tp.id != id) || stale {
             let scroll = self.task_panel.as_ref().map(|tp| tp.scroll_pos());
             let mut tp = TaskPanel::new(&item, lists, self.today, self.first_dow);
             if let Some(s) = scroll { tp.set_scroll(s); }
+            tp.set_locked(locked);
             self.task_panel = Some(tp);
         }
     }
@@ -479,7 +484,9 @@ impl Page {
         let col = cols.iter().find(|(_, r)| x >= r.x && x < r.right())?;
         match view {
             View::Month => Some(col.0.and_time(d.start.time())),
-            _ if d.all_day || y < body.y => Some(col.0.and_hms_opt(0, 0, 0)?),
+            _ if d.all_day => Some(col.0.and_hms_opt(0, 0, 0)?),
+            // a timed event dropped on the all-day strip keeps its time
+            _ if y < body.y => Some(col.0.and_time(d.start.time())),
             _ => {
                 let mins = (((y - d.grab_dy - body.y + scroll) / HOUR * 60.0).round() as i64).clamp(0, 24 * 60 - SNAP_MIN);
                 let mins = (mins / SNAP_MIN) * SNAP_MIN;
@@ -1489,5 +1496,32 @@ mod tests {
         assert_eq!(t.date(), day);
         assert_eq!(t.minute() % 15, 0);
         assert!(Page::drop_at(&View::Week, &cols, body, 0.0, &d, 20.0, y).is_none(), "off the columns");
+    }
+
+    #[test]
+    fn a_timed_drop_on_the_all_day_strip_keeps_its_time() {
+        let body = Rect::new(0.0, 100.0, 800.0, 500.0);
+        let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let cols = vec![(day, Rect::new(56.0, 100.0, 100.0, 500.0))];
+        let d = Drag { id: "e".into(), start: day.and_hms_opt(9, 30, 0).unwrap(), dur: Duration::hours(1), all_day: false, grab_dy: 0.0, from: (0.0, 0.0), moved: true, to: None };
+        let t = Page::drop_at(&View::Week, &cols, body, 0.0, &d, 80.0, 90.0).unwrap();
+        assert_eq!(t, day.and_hms_opt(9, 30, 0).unwrap());
+    }
+
+    #[test]
+    fn a_shared_account_task_is_offered_only_its_own_accounts_calendars() {
+        let mut p = page();
+        let cal = |id: &str, g: Group| CalInfo { id: id.into(), name: id.into(), color: [1, 2, 3], shown: true, writable: true, group: g, tasks: false };
+        p.cals = vec![cal("c1", Group::Mine), cal("B~c5", Group::Shared), cal("B~c6", Group::Shared)];
+        let mut item = TaskItem { id: "B~t1".into(), ..Default::default() };
+        item.form.list = "B~c5".into();
+        p.tasks = vec![item];
+        p.task_sel = Some("B~t1".into());
+        p.sync_panel();
+        let tp = p.task_panel.as_mut().unwrap();
+        tp.set_list("c1");
+        assert_eq!(tp.summary()["list"], "B~c5", "a primary calendar is not offered");
+        tp.set_list("B~c6");
+        assert_eq!(tp.summary()["list"], "B~c6");
     }
 }

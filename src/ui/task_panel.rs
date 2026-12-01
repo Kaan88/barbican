@@ -56,6 +56,8 @@ pub struct TaskPanel {
     due: DatePicker,
     priority: i32,
     lists: Vec<(String, String, Rgb)>,
+    /// The task's own calendar is read-only: nothing is written.
+    locked: bool,
     list: String,
     repeat: i32,
     repeat_text: String,
@@ -101,7 +103,7 @@ impl TaskPanel {
         let mut step_field = FramedField::new().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
         TaskPanel {
-            id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, list: f.list.clone(), repeat: f.repeat,
+            id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
             repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, notes, notes_rect: Rect::default(), alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
@@ -112,6 +114,7 @@ impl TaskPanel {
     pub fn is_clean(&self) -> bool { self.form() == self.base }
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
+    pub fn set_locked(&mut self, on: bool) { self.locked = on; }
     pub fn scroll_pos(&self) -> f32 { self.scroll }
     pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
     /// The panel has the keyboard or a popup open: keys are its.
@@ -145,7 +148,7 @@ impl TaskPanel {
             title: self.title.text().to_string(), notes: self.notes.text().to_string(),
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
-            priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 || self.progress == 3 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
+            priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
             steps: self.steps.clone(), list: self.list.clone(),
         }
     }
@@ -174,6 +177,7 @@ impl TaskPanel {
 
     /// The changes since the last write, as a write; the panel then counts them written.
     pub fn flush(&mut self) -> TAct {
+        if self.locked { return TAct::None; }
         let cur = self.form();
         let patch = cal_extra::task_patch(&self.base, &cur, &crate::agent::local_tz());
         if patch.is_empty() { return TAct::None; }
@@ -523,6 +527,23 @@ mod tests {
         let mut p = panel();
         assert_eq!(p.flush(), TAct::None);
         assert_eq!(p.form(), item().form);
+    }
+
+    #[test]
+    fn a_cancelled_task_stays_cancelled_untouched() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Old", "progress": "cancelled", "calendarIds": {"c1": true}});
+        let it = TaskItem { id: "t1".into(), title: "Old".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        assert_eq!(p.flush(), TAct::None);
+        assert!(p.is_clean());
+    }
+
+    #[test]
+    fn a_locked_panel_writes_nothing() {
+        let mut p = panel();
+        p.set_locked(true);
+        p.set_priority(1);
+        assert_eq!(p.flush(), TAct::None);
     }
 
     #[test]
