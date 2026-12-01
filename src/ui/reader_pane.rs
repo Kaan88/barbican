@@ -287,6 +287,8 @@ pub enum Part {
     CardReply,
     CardMore,
     QuickReply,
+    /// The "•••" pill under a text body: shows or folds the quoted history.
+    Quote,
 }
 
 /// What the pane shows.
@@ -369,6 +371,11 @@ pub struct Reader {
     pub atts: Vec<AttRow>,
     pub from_html: bool,
     pub body: SelectableText,
+    /// A text body's folded history: the whole text, where the quote starts in it, and whether
+    /// it shows (the body then is the whole text, else only what comes before the quote).
+    quote_full: String,
+    quote_at: Option<usize>,
+    pub quote_open: bool,
     pub scroll: ScrollArea,
     geo: Geo,
     /// The body text was set and has not been laid out yet.
@@ -414,6 +421,9 @@ impl Reader {
             atts: Vec::new(),
             from_html: false,
             body: SelectableText::new(),
+            quote_full: String::new(),
+            quote_at: None,
+            quote_open: false,
             scroll: ScrollArea::new(),
             geo: Geo::default(),
             fresh: false,
@@ -451,6 +461,9 @@ impl Reader {
     }
 
     fn reset_extras(&mut self) {
+        self.quote_at = None;
+        self.quote_open = false;
+        self.quote_full.clear();
         self.html = false;
         self.banners.clear();
         self.thread.clear();
@@ -487,7 +500,7 @@ impl Reader {
                 self.atts = atts_of(m, hide_inline);
                 let (text, html) = body_of(m);
                 self.from_html = html;
-                self.body.set_text(&text);
+                self.set_body_text(&text);
                 self.geo.lines_for = None;
                 self.fresh = true;
                 self.shown = Shown::Ready;
@@ -498,6 +511,31 @@ impl Reader {
                 self.body.set_text("");
             }
         }
+        true
+    }
+
+    /// Sets the text body: the quoted history of a received message (`fold_text`) is left out
+    /// until the pill opens it.
+    fn set_body_text(&mut self, text: &str) {
+        self.quote_open = false;
+        match fold_text(text) {
+            Some(at) => {
+                self.quote_full = text.to_string();
+                self.quote_at = Some(at);
+                self.body.set_text(text[..at].trim_end());
+            }
+            None => { self.quote_full.clear(); self.quote_at = None; self.body.set_text(text); }
+        }
+    }
+
+    /// Shows or folds the quoted history of a text body. False: this body has none.
+    pub fn toggle_quote(&mut self) -> bool {
+        let Some(at) = self.quote_at else { return false };
+        self.quote_open = !self.quote_open;
+        let text = if self.quote_open { self.quote_full.clone() } else { self.quote_full[..at].trim_end().to_string() };
+        self.body.set_text(&text);
+        self.geo.lines_for = None;
+        self.fresh = true;
         true
     }
 
@@ -743,6 +781,136 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
 /// A card's fill (the mockups' `--card-fill`: the field on light, the bar on dark).
 fn card_fill(pal: &mdshared_ui::theme::Palette) -> Rgb { if pal.dark { pal.bar } else { pal.field } }
 
+/// Where the quoted history of a received text message starts, as a byte offset: a reply's
+/// "On ... wrote:" line (or the first "> " line), Outlook's "-----Original Message-----" and its
+/// "From: ... Sent: ..." block. None: there is none, or nothing comes before it (a message that
+/// is only a quote or a forward shows all of it).
+pub fn fold_text(text: &str) -> Option<usize> {
+    let lines: Vec<(usize, &str)> = {
+        let mut pos = 0;
+        text.split_inclusive('\n').map(|l| { let at = pos; pos += l.len(); (at, l) }).collect()
+    };
+    let blank = |j: usize| lines[j].1.trim().is_empty();
+    for (i, &(at, line)) in lines.iter().enumerate() {
+        let t = line.trim();
+        let start = if line.starts_with('>') {
+            // the attribution above, on one line or wrapped over two
+            match (0..i).rev().find(|&j| !blank(j)) {
+                Some(j) if crate::rte::html::is_attribution(lines[j].1) => Some(lines[j].0),
+                Some(j) if lines[j].1.trim_end().ends_with("wrote:") => match (0..j).rev().find(|&k| !blank(k)) {
+                    Some(k) if lines[k].1.trim_start().starts_with("On ") => Some(lines[k].0),
+                    _ => Some(lines[j].0),
+                },
+                _ => Some(at),
+            }
+        } else if t.starts_with("-----Original Message-----") || t.starts_with("----- Original Message -----") {
+            Some(at)
+        } else if t.starts_with("From:")
+            && lines[i + 1..].iter().take(4).any(|(_, l)| l.starts_with("Sent:") || l.starts_with("Date:"))
+            && lines[i + 1..].iter().take(6).any(|(_, l)| l.starts_with("Subject:") || l.starts_with("To:")) {
+            // Outlook's rule of underscores above the header block
+            match (0..i).rev().find(|&j| !blank(j)) {
+                Some(j) if lines[j].1.trim().len() >= 10 && lines[j].1.trim().chars().all(|c| c == '_') => Some(lines[j].0),
+                _ => Some(at),
+            }
+        } else { None };
+        if let Some(s) = start {
+            return (!text[..s].trim().is_empty()).then_some(s);
+        }
+    }
+    None
+}
+
+/// Folds the quoted history of a received HTML message behind a "\u{2022}\u{2022}\u{2022}" toggle (a `details`
+/// element, so it needs no script): Gmail's `gmail_quote`, a `blockquote type="cite"` (Apple,
+/// Thunderbird, with its attribution above it) and Outlook's `divRplyFwdMsg` block with what
+/// follows it. A forward is left as it is, and so is a message with nothing before its quote.
+/// `html` is the sanitised body.
+pub fn fold_html(html: &str) -> String {
+    match fold_range(html) {
+        Some((a, b)) => format!(
+            "{}<details style=\"margin:10px 0\"><summary aria-label=\"Show quoted text\" title=\"Show quoted text\" style=\"display:inline-block;cursor:pointer;padding:0 10px;line-height:18px;border-radius:10px;opacity:.7;font-size:12px;user-select:none\">\u{2022}\u{2022}\u{2022}  Show quoted text</summary>{}</details>{}",
+            &html[..a], &html[a..b], &html[b..]),
+        None => html.to_string(),
+    }
+}
+
+/// The byte range `fold_html` folds.
+fn fold_range(html: &str) -> Option<(usize, usize)> {
+    let lower = html.to_ascii_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    let mut consider = |s: usize, e: usize| { if best.is_none_or(|(a, _)| s < a) { best = Some((s, e)); } };
+    // Gmail's wrapper div, with its attribution
+    if let Some(a) = lower.find("<div class=\"gmail_quote") {
+        if let Some(e) = element_end(&lower, a, "div") { consider(a, e); }
+    }
+    // a cite blockquote, with the attribution block above it
+    for pat in ["<blockquote type=\"cite\"", "<blockquote class=\"gmail_quote"] {
+        if let Some(a) = lower.find(pat) {
+            if let Some(e) = element_end(&lower, a, "blockquote") {
+                let mut s = a;
+                let before = lower[..a].trim_end();
+                if before.ends_with("</div>") {
+                    if let Some(d) = before.rfind("<div") {
+                        let seg = &before[d..];
+                        if (seg.contains("wrote") || seg.contains("cite-prefix") || seg.contains("gmail_attr")) && !seg.contains("<blockquote") { s = d; }
+                    }
+                }
+                consider(s, e);
+            }
+        }
+    }
+    // Outlook: the header block and everything after it (the rule above it goes too)
+    if let Some(a) = lower.find("<div id=\"divrplyfwdmsg\"") {
+        let mut s = a;
+        let before = lower[..a].trim_end();
+        if let Some(h) = before.rfind("<hr") { if before.len() - h < 240 && !before[h..].contains("</") { s = h; } }
+        let e = lower[a..].find("</body").map_or(html.len(), |x| a + x);
+        consider(s, e);
+    }
+    // Outlook without the id: a "From: ... Sent: ..." block in bold, and the rest after it
+    if let Some(f) = ["<b>from:</b>", "<b>from: </b>", "<strong>from:</strong>", "<b>from:"].iter().filter_map(|k| lower.find(k)).min() {
+        let near = &lower[f..(f + 900).min(lower.len())];
+        if near.contains("sent:") && (near.contains("subject:") || near.contains("to:")) {
+            let s = lower[..f].rfind("<p").into_iter().chain(lower[..f].rfind("<div")).max().filter(|&o| f - o < 300).unwrap_or(f);
+            let s = lower[..s].trim_end().strip_suffix("<hr").map_or(s, |x| x.len());
+            consider(s, lower[f..].find("</body").map_or(html.len(), |x| f + x));
+        }
+    }
+    let (a, b) = best?;
+    // a forward is not folded, and neither is a message with nothing before the quote
+    let mut cut = (a + 600).min(b);
+    while !lower.is_char_boundary(cut) { cut -= 1; }
+    let head = &lower[a..cut];
+    if head.contains("forwarded message") || head.contains("begin forwarded") { return None; }
+    let mut visible = false;
+    let mut in_tag = false;
+    for c in lower[..a].chars() {
+        match c { '<' => in_tag = true, '>' => in_tag = false, c if !in_tag && !c.is_whitespace() => { visible = true; break; } _ => {} }
+    }
+    (visible || lower[..a].contains("<img")).then_some((a, b))
+}
+
+/// The end of the element that opens at `start` (a `tag`), after its matching close tag.
+fn element_end(lower: &str, start: usize, tag: &str) -> Option<usize> {
+    let (open, close) = (format!("<{tag}"), format!("</{tag}"));
+    let mut depth = 1usize;
+    let mut at = lower[start..].find('>')? + start + 1;
+    loop {
+        let o = lower[at..].find(&open).map(|x| x + at).filter(|&x| lower[x + open.len()..].starts_with(['>', ' ', '\t', '\n', '\r', '/']));
+        let c = lower[at..].find(&close).map(|x| x + at)?;
+        match o {
+            Some(o) if o < c => { depth += 1; at = o + open.len(); }
+            _ => {
+                depth -= 1;
+                let end = lower[c..].find('>')? + c + 1;
+                if depth == 0 { return Some(end); }
+                at = end;
+            }
+        }
+    }
+}
+
 /// Where the quoted reply starts in a plain text body: its first line starting with ">" (with the
 /// "On ... wrote:" line above it), as a byte offset.
 fn quote_start(text: &str) -> Option<usize> {
@@ -882,7 +1050,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             _ => 22.0,
         }
     };
-    y += body_h + if conv { if att_h > 0.0 { 10.0 } else { 0.0 } } else { 20.0 };
+    // the pill that shows the quoted history of a text body (HTML pages fold theirs themselves)
+    let pill_y = body_y + body_h + 8.0;
+    let pill_h = if rd.quote_at.is_some() && !web { 8.0 + 20.0 } else { 0.0 };
+    y += body_h + pill_h + if conv { if att_h > 0.0 { 10.0 } else { 0.0 } } else { 20.0 };
     let att_y = y;
     y += att_h;
     // the open message's card ends 14 + 1 under its content, the quick reply bar (62 high) follows
@@ -1084,7 +1255,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                     rd.geo.lines_for = Some(key);
                 }
                 // the quoted reply, as the mock has it: a bar and small muted text (drawn over the plain lines)
-                if let Some(q) = quote_start(rd.body.text()) {
+                let shown_quote = if rd.quote_at.is_some() { if rd.quote_open { rd.quote_at } else { None } } else { quote_start(rd.body.text()) };
+                if let Some(q) = shown_quote {
                     let text = rd.body.text().to_string();
                     let mut top: Option<(f32, f32)> = None;
                     for l in rd.geo.lines.iter().filter(|l| l.range.start >= q) {
@@ -1102,6 +1274,15 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         Shown::Loading => super::states::body_skeleton(p, &pal, m, body_x, body_y + 4.0, body_w),
         Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
         _ => {}
+    }
+    // the quoted history's pill (a text body that has one)
+    if pill_h > 0.0 && rd.shown == Shown::Ready {
+        let label = if rd.quote_open { "\u{2022}\u{2022}\u{2022}  Hide quoted text" } else { "\u{2022}\u{2022}\u{2022}  Show quoted text" };
+        let r = Rect::new(body_x, pill_y, p.measure(Face::Ui, m.text_small, label) + 20.0, 20.0);
+        let hot = rd.hover_part == Some(Part::Quote);
+        if hot { p.rbox(r, 10.0, pal.hover); }
+        p.text_center(Face::Ui, m.text_small, r, label, pal.muted);
+        rd.geo.parts.push((Part::Quote, to_screen(r)));
     }
     // the attachment cards: a click opens one, its arrow saves it
     if !rd.atts.is_empty() {
@@ -1161,6 +1342,61 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_reply_folds_behind_its_attribution() {
+        let t = "Sounds good.\n\nOn Mon, 3 Nov 2025, Ada <a@x.test> wrote:\n> Shall we?\n> Yes.\n";
+        let at = fold_text(t).unwrap();
+        assert_eq!(&t[..at], "Sounds good.\n\n");
+        let w = "Hi\nOn Mon, 3 Nov 2025 at 10:00, Ada Fernwood\n<a@x.test> wrote:\n> q\n";
+        assert!(w[fold_text(w).unwrap()..].starts_with("On Mon"));
+        assert_eq!(fold_text("> only\n> quote\n"), None);
+        assert_eq!(fold_text("no quote here\n"), None);
+    }
+
+    #[test]
+    fn outlook_history_folds() {
+        let t = "Thanks!\n\n________________________________\nFrom: Ada <a@x.test>\nSent: Monday\nTo: me\nSubject: Re: x\n\nbody\n";
+        let at = fold_text(t).unwrap();
+        assert!(t[at..].starts_with("____"));
+        let o = "ok\n-----Original Message-----\nFrom: a\n";
+        assert_eq!(&o[fold_text(o).unwrap()..], "-----Original Message-----\nFrom: a\n");
+    }
+
+    #[test]
+    fn html_history_folds_and_forwards_do_not() {
+        let g = "<div>Thanks</div><div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Ada wrote:</div><blockquote class=\"gmail_quote\" type=\"cite\"><div>old</div><blockquote>older</blockquote></blockquote></div><p>sig</p>";
+        let f = fold_html(g);
+        assert!(f.starts_with("<div>Thanks</div><details"), "{f}");
+        assert!(f.contains("</div></details><p>sig</p>"), "{f}");
+        let a = "<p>Yes</p><div>On Mon, Ada wrote:</div><blockquote type=\"cite\"><p>q</p></blockquote>";
+        assert!(fold_html(a).contains("</summary><div>On Mon"));
+        let o = "<p>Thanks</p><hr style=\"display:inline-block\"><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><div>old text</div>";
+        let f = fold_html(o);
+        assert!(f.starts_with("<p>Thanks</p><details") && f.contains("</summary><hr") && f.ends_with("</details>"), "{f}");
+        let ol = "<p>Thanks</p><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me<br><b>Subject:</b> x</p><p>old</p>";
+        let f = fold_html(ol);
+        assert!(f.starts_with("<p>Thanks</p><details") && f.contains("</summary><p><b>From:"), "{f}");
+        let fwd = "<p>FYI</p><div class=\"gmail_quote\">---------- Forwarded message ---------<br>x</div>";
+        assert_eq!(fold_html(fwd), fwd);
+        let only = "<div class=\"gmail_quote\"><blockquote type=\"cite\">q</blockquote></div>";
+        assert_eq!(fold_html(only), only);
+        assert_eq!(fold_html("<p>plain</p>"), "<p>plain</p>");
+    }
+
+    #[test]
+    fn the_pill_shows_and_folds_a_text_body_history() {
+        let mut rd = Reader::new();
+        let m = json!({"id": "1", "subject": "Re: x", "from": [{"name": "Ada", "email": "ada@example.com"}], "textBody": [{"partId": "a", "type": "text/plain"}],
+            "bodyValues": {"a": {"value": "Yes.\n\nOn Mon, Ada wrote:\n> Shall we?\n"}}});
+        let s = rd.opening("1", Some(&m), &[]);
+        assert!(rd.landed(s, "1", Ok(&m), &[], false));
+        assert_eq!(rd.body.text(), "Yes.");
+        assert!(rd.toggle_quote());
+        assert!(rd.body.text().contains("Shall we?"));
+        assert!(rd.toggle_quote());
+        assert_eq!(rd.body.text(), "Yes.");
+    }
 
     #[test]
     fn the_quick_reply_names_everyone_it_answers() {

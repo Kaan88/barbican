@@ -148,6 +148,17 @@ pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
             "If anything is missing, add it to the file before Wednesday evening. The budget sheet is attached; the numbers in column F are still estimates.\n\n",
             "Thanks,\nAda\n\n",
             "On Tue 24 Nov, Robin Ashgrove wrote:\n> Could you send the agenda a day or two early this time?").to_string()
+    } else if k == 8 {
+        // the thread mockup's open message: two paragraphs, its quote folded behind the pill
+        concat!(
+            "Done with steps 1 to 6. Mail is flowing through the new server and the old one only relays.
+
+",
+            "DNS is the last one. I'll switch it tonight after ten, when nobody is sending. The TTL is already down to five minutes, so it should settle by midnight.
+
+",
+            "On Fri 27 Nov, Corin Vale wrote:
+> Backups are verified, restore took 14 minutes on the test box.").to_string()
     } else {
         format!("Hi Robin,\n\n{}\n\nThanks,\n{first}", ROWS[k].preview)
     };
@@ -196,7 +207,13 @@ fn banners(m: &mut Value, text: &str) {
     files.push(json!({"name": "invite.ics", "type": "text/calendar", "size": 1_200, "disposition": "attachment", "blobId": "demo-ics-1"}));
     m["attachments"] = json!(files);
     let mut html = String::from("<html><body style=\"font-family:Segoe UI,sans-serif\">");
-    for para in text.split("\n\n") { html.push_str(&format!("<p>{}</p>", para.replace('\n', "<br>"))); }
+    // the reply's history is a Gmail quote block, folded by the reader behind its pill
+    let (body, quoted) = text.split_once("\n\nOn ").map_or((text, None), |(b, q)| (b, Some(q)));
+    for para in body.split("\n\n") { html.push_str(&format!("<p>{}</p>", para.replace('\n', "<br>"))); }
+    if let Some(q) = quoted {
+        let (attr, quote) = q.split_once("\n> ").unwrap_or((q, ""));
+        html.push_str(&format!("<div class=\"gmail_quote\"><div class=\"gmail_attr\">On {attr}</div><blockquote class=\"gmail_quote\" type=\"cite\"><p>{quote}</p></blockquote></div>"));
+    }
     html.push_str("<img src=\"http://127.0.0.1:9/pixel.png\" width=\"1\" height=\"1\"></body></html>");
     m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
     m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
