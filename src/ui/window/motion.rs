@@ -244,10 +244,12 @@ impl Shell {
         // rows taken out of a list that showed rows (archive, delete): the gap they leave closes
         // as a layout animation, the rows below sliding up, not a cross-fade of the old pixels
         let mut removal = false;
+        let replaced = self.mlist.take_replaced();
         if self.fx.last.as_ref().is_none_or(|l| l.ids != keys.ids) {
             let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
             let was_rows = self.fx.last.as_ref().is_some_and(|l| l.list == 2) && keys.list == 2;
-            let fresh = if was_rows && self.list_shown() { removal_gaps(&self.fx.ids, &ids, self.fx.top.as_deref(), self.mlist.row_h()) } else { None };
+            let fresh = if was_rows && !replaced && self.list_shown() { removal_gaps(&self.fx.ids, &ids, self.fx.top.as_deref(), self.mlist.row_h()) } else { None };
+            let fresh_none = fresh.is_none();
             if let Some(fresh) = fresh {
                 removal = true;
                 let anim = cx.anim();
@@ -258,6 +260,7 @@ impl Shell {
                     if !self.fx.gaps.is_empty() { anim.set("row-gap", 1.0f32); }
                 }
             }
+            if fresh_none && !self.fx.gaps.is_empty() { self.fx.gaps.clear(); self.mlist.set_gaps(Vec::new()); }
             self.fx.ids = ids;
         }
         // the gaps close; once they have, they are gone

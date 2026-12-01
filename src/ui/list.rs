@@ -57,6 +57,8 @@ pub struct MessageList {
     /// Gaps left by rows that were just removed (archive, delete), as the row below the gap and
     /// the gap's height now; they close as the list animates (`set_gaps`).
     gaps: Vec<(String, f32)>,
+    /// Set by `replace` (another list was put in); the motion code takes it (`take_replaced`).
+    replaced: bool,
     /// `gaps` resolved to entries.
     gap_px: HashMap<usize, f32>,
 }
@@ -74,6 +76,7 @@ impl MessageList {
             row_h,
             head_h,
             gaps: Vec::new(),
+            replaced: false,
             gap_px: HashMap::new(),
         }
     }
@@ -98,6 +101,9 @@ impl MessageList {
     /// Whether a gap is open.
     pub fn has_gaps(&self) -> bool { !self.gaps.is_empty() }
 
+    /// Whether `replace` ran since the last call (another list, not rows taken out of this one).
+    pub fn take_replaced(&mut self) -> bool { std::mem::take(&mut self.replaced) }
+
     /// Entry `e`'s box in `area`: its slot without the gap above it.
     fn row_box(&self, area: Rect, e: usize) -> Rect {
         let r = self.sections.rect(area, e);
@@ -109,6 +115,7 @@ impl MessageList {
     /// The list's rows are another list's now (a folder, a search): at the top, nothing
     /// selected.
     pub fn replace(&mut self, rows: Vec<Mail>) {
+        self.replaced = true;
         self.sel.reset();
         self.sections.scroll = 0.0;
         self.layout(rows);
@@ -217,7 +224,7 @@ impl MessageList {
                 // the gap above a row belongs to nothing
                 if !self.row_box(area, e).contains(x, y) { return None; }
                 // on a shown tick: the click that follows toggles the row (see `click`)
-                if self.selected_count() > 1 && { let t = tick_rect(self.sections.rect(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
+                if self.selected_count() > 1 && { let t = tick_rect(self.row_box(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
             }
         }
@@ -533,6 +540,17 @@ mod tests {
         l.set_view(view);
         l.replace(rows(spec));
         l
+    }
+
+    #[test]
+    fn replace_is_told_apart_from_a_rebuild() {
+        let mut l = list(&[("", 3)], 600.0);
+        assert!(l.take_replaced());
+        assert!(!l.take_replaced());
+        l.rebuild(rows(&[("", 2)]));
+        assert!(!l.take_replaced());
+        l.replace(rows(&[("", 2)]));
+        assert!(l.take_replaced());
     }
 
     #[test]
