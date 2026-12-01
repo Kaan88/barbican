@@ -715,8 +715,7 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     fill_uids(&url, &mut feed);
     let ids = c.query_all("CalendarEvent/query", &acc, json!({"filter": {"inCalendar": raw}}))
         .or_else(|_| c.query_all("CalendarEvent/query", &acc, json!({})))?;
-    let props = json!(["id", "uid", "calendarIds", "title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "recurrenceOverrides", "status"]);
-    let have: Vec<Value> = c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))?.into_iter().filter(|e| e["calendarIds"].get(&raw).is_some()).collect();
+    let have: Vec<Value> = c.get_all("CalendarEvent/get", &acc, &ids, None)?.into_iter().filter(|e| e["calendarIds"].get(&raw).is_some()).collect();
     let feed_uids: std::collections::HashSet<String> = feed.iter().filter_map(|e| e["uid"].as_str().map(String::from)).collect();
     // gone from the feed: removed here (or unlinked when the user also keeps it elsewhere)
     let mut destroy = vec![];

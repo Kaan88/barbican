@@ -394,7 +394,7 @@ impl Page {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
             TAct::Close => { self.task_panel = None; self.task_sel = None; Act::Redraw }
-            TAct::Delete(id) => { self.ask = Some(Ask::Delete(id)); Act::Redraw }
+            TAct::Delete(id) => { if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); } self.ask = Some(Ask::Delete(id)); Act::Redraw }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
         }
     }
@@ -436,6 +436,9 @@ impl Page {
     }
 
     fn occ(&self, id: &str) -> Option<&Occ> { self.occs.iter().find(|o| o.id == id) }
+
+    /// Whether the list of task `id` takes changes.
+    fn task_writable(&self, id: &str) -> bool { self.tasks.iter().find(|t| t.id == id).is_none_or(|t| self.writable(&t.form.list)) }
 
     pub fn writable(&self, cal: &str) -> bool { self.cals.iter().find(|c| c.id == cal).is_none_or(|c| c.writable) }
 
@@ -613,6 +616,7 @@ impl Page {
             Hit::DayHead(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
             Hit::More1(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
             Hit::TaskBox(id) => {
+                if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
                 let done = self.tasks.iter().find(|t| t.id == id).is_some_and(|t| t.done);
                 Act::TaskDone(id, !done)
             }

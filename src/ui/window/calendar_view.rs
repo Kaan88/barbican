@@ -300,7 +300,9 @@ impl Shell {
         if !self.cal.page.as_ref().is_some_and(|p| p.writable(&cal)) { return Err("This calendar is read-only.".into()); }
         if calendar::is_task(&master) { return Err("Tasks are edited in the Tasks view.".into()); }
         let merged = Self::cal_merged(&master, occ.as_ref().map(|o| o.0.as_str()));
-        let mut ed = Editor::edit(merged, id.to_string(), occ, &self.cal.cals, self.cal_me());
+        // no webcal subscription to move the event into (a refresh would delete it), except its own
+        let own: Vec<Value> = self.cal.cals.iter().filter(|c| c["id"] == cal.as_str() || !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
+        let mut ed = Editor::edit(merged, id.to_string(), occ, &own, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }

@@ -273,6 +273,9 @@ impl Editor {
     pub fn edit(event: Value, occ_id: String, occ: Option<(String, NaiveDateTime, NaiveDateTime)>, cals: &[Value], me: Vec<String>) -> Editor {
         let mut e = Editor::base(cals, me);
         let cal_id = crate::calendar::first_calendar(&event);
+        // an event stays in its own account (ids are per account; another account's id would land in the wrong calendar)
+        let acct = crate::calendar::split_ns(&cal_id).0;
+        e.cals.retain(|c| c.0 == cal_id || crate::calendar::split_ns(&c.0).0 == acct);
         e.cal = match e.cals.iter().position(|c| c.0 == cal_id) {
             Some(i) => i,
             None => { // a calendar the user cannot add to still names the event's place
@@ -1214,6 +1217,17 @@ mod tests {
         assert!(e.out().series);
         assert_eq!(e.repeat, 2);
         assert_eq!(e.start_dt(), dt("2026-11-09T09:00:00"));
+    }
+
+    #[test]
+    fn an_edited_event_offers_only_calendars_of_its_own_account() {
+        let mut cs = cals();
+        cs.push(json!({"id": "acc2~c9", "name": "Other", "myRights": {"mayWriteAll": true}}));
+        cs.push(json!({"id": "c1", "name": "Dup", "myRights": {"mayWriteAll": true}}));
+        let ev = json!({"id": "e1", "title": "Lunch", "start": "2026-11-09T09:00:00", "duration": "PT30M", "calendarIds": {"c1": true}});
+        let mut e = Editor::edit(ev, "e1".into(), None, &cs, vec![]);
+        assert!(!e.set_calendar_named("acc2~c9"));
+        assert!(!e.set_calendar_named("Other"));
     }
 
     #[test]
