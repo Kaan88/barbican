@@ -2424,16 +2424,20 @@ impl Shell {
     }
 
     /// The content's border (the kit's `.content`): a 1 px line along its top and, with the split
-    /// line at its left, a corner of radius 8 (`--radius-card`) where they meet.
+    /// line at its left, a corner of radius 8 (`--radius-card`) where they meet. The kit clips the
+    /// content to that corner (`overflow: hidden`): what the content drew in the corner's outside
+    /// (a head's fill, a hover, the selection bar) is covered with the title colour here, and the
+    /// inside is left as the content drew it.
     fn draw_content_edge(&self, p: &mut Painter, f: &Frame) {
+        use mdshared_ui::gfx::Path;
         let pal = self.col.pal;
         let (x, y) = (f.content.x - layout::SPLIT, f.content.y - layout::CONTENT_TOP);
         let r = 8.0;
         p.fill(Rect::new(x + r, y, (f.content.right() - x - r).max(0.0), 1.0), pal.line);
-        let corner = Rect::new(x, y, r + 1.0, r + 1.0);
-        let clip = p.clip(corner);
-        p.fill(corner, pal.title);
-        p.frame(Rect::new(x, y, 4.0 * r, 4.0 * r), r, pal.page, pal.line);
+        let clip = p.clip(Rect::new(x, y, r + 1.0, r + 1.0));
+        p.fill_path(&Path::svg(&format!("M{x} {y}H{}A{r} {r} 0 0 0 {x} {}Z", x + r, y + r)), pal.title, 1.0);
+        let m = r - 0.5;
+        p.stroke_path(&Path::svg(&format!("M{} {}A{m} {m} 0 0 0 {} {}", x + r, y + 0.5, x + 0.5, y + r)), 1.0, pal.line, 1.0);
         p.restore(clip);
     }
 

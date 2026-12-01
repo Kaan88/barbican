@@ -24,3 +24,21 @@ token = "--line"
 ctol = 3
 expect = 76
 tol = 3
+
+# the content's rounded top-left corner: (285, 41) is outside the arc, so neither the head's fill nor the line colour
+[[probe]]
+id = "B.corner-sel0"
+pkg = "B"
+kind = "not-color"
+at = [285, 41]
+token = "--on"
+tol = 3
+
+# the content's rounded top-left corner: (285, 41) is outside the arc, so neither the head's fill nor the line colour
+[[probe]]
+id = "B.corner-sel1"
+pkg = "B"
+kind = "not-color"
+at = [285, 41]
+token = "--line"
+tol = 2

@@ -36,3 +36,12 @@ token = "--field"
 ctol = 6
 expect = 518
 tol = 4
+
+# the content's rounded top-left corner: (285, 41) is outside the arc, so neither the head's fill nor the line colour
+[[probe]]
+id = "B.corner-results0"
+pkg = "B"
+kind = "not-color"
+at = [285, 41]
+token = "--page"
+tol = 3
