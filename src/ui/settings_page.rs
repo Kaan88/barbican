@@ -28,7 +28,9 @@ const NAV_ROW: f32 = 34.0;
 const NAV_HEAD: f32 = 30.0;
 /// The page's title row, its side margin and the rows' column width at most.
 const TITLE_H: f32 = 64.0;
-const PAGE_PAD: f32 = 32.0;
+const PAGE_PAD: f32 = 30.0;
+/// The inline column's width as the mockups draw it (their 820 px box less its edge).
+const COLUMN_W: f32 = 820.0;
 /// The page title's size (tokens.css --text-display).
 const TITLE_PX: f32 = 28.0;
 
@@ -319,6 +321,12 @@ impl Page {
             None => {}
         }
         self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
+        // the mockup's "Theme" heading over the theme cards
+        if id == "appearance" {
+            if let Some(i) = self.rows.iter().position(|r| r.kind == "select" && r.key == "theme") {
+                self.rows.insert(i, SettingRow { kind: "section".into(), label: "Theme".into(), ..Default::default() });
+            }
+        }
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         let mut style = Style::CLASSIC;
         style.backdrop = 0.0;
@@ -328,7 +336,7 @@ impl Page {
         style.on_pill = true;
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
-            self.form = Form::new("", rows).inline(INLINE_COLUMN_W).style(style);
+            self.form = Form::new("", rows).inline(COLUMN_W).style(style);
         } else {
             self.form.set_rows(rows);
         }
@@ -700,7 +708,7 @@ impl Page {
     /// The search field and the page list in `area` (the side pane, as in
     /// `docs/mockups/settings-shell.html`).
     pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool) {
-        let fr = Rect::new(area.x + 8.0, area.y + 8.0, (area.w - 16.0).max(0.0), self.find.height());
+        let fr = Rect::new(area.x + 6.0, area.y + 6.0, (area.w - 16.0).max(0.0), 28.0);
         self.find_rect = fr;
         let look = field::Look { focused: self.find_focus, ..field::Look::default() };
         field::draw(p, pal, fr, &mut self.find, look, caret_on && self.find_focus);
@@ -724,7 +732,7 @@ impl Page {
         if let Some(i) = pinned {
             let line = nav.bottom() + 6.0;
             p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
-            let r = Rect::new(nav.x + 6.0, line + 6.0, nav.w - 12.0, NAV_ROW);
+            let r = Rect::new(nav.x + 4.0, line + 6.0, nav.w - 12.0, NAV_ROW);
             self.draw_nav_row(p, pal, i, r, text, radius);
             self.nav.push((i, r));
         }
@@ -740,7 +748,7 @@ impl Page {
                 p.fill(Rect::new(nav.x + 12.0, y + 6.0, nav.w - 24.0, 1.0), pal.line);
             }
             y += self.nav_gap(i, filtered);
-            let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW);
+            let r = Rect::new(nav.x + 4.0, y, nav.w - 12.0, NAV_ROW);
             y += NAV_ROW;
             if r.bottom() < nav.y || r.y > nav.bottom() { continue; }
             self.draw_nav_row(p, pal, i, r, text, radius);
@@ -761,11 +769,11 @@ impl Page {
     /// One page in the list: its icon and name, the selection with its accent bar.
     fn draw_nav_row(&self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, text: f32, radius: f32) {
         let t = &self.tabs[i];
-        if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 2.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
+        if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 4.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        p.icon(tab_icon(&t.id), 14.0, r.x + 18.0 + indent, r.cy(), ink);
-        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, ink, r.w - 40.0 - indent);
+        p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
+        p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
     }
 
     /// The page inline, as the mockups: its title at the top left and the toolkit's inline form
@@ -775,13 +783,13 @@ impl Page {
         p.fill(page, pal.page);
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
-        p.text(Face::Semibold, TITLE_PX, page.x + pad, page.y + 38.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        p.text(Face::Semibold, TITLE_PX, page.x + pad - 1.0, page.y + 36.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
-        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad, page.y + 66.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
-        let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 22.0 };
+        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 1.0, page.y + 65.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
+        let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
         // the form's own scrollbar sits at this rectangle's right edge
-        let body = Rect::new(page.x + pad, body_top, (page.right() - 8.0 - page.x - pad).max(0.0), (page.bottom() - body_top).max(0.0));
+        let body = Rect::new(page.x + pad - 1.0, body_top - 1.0, (page.right() - 8.0 - page.x - pad + 1.0).max(0.0), (page.bottom() - body_top + 1.0).max(0.0));
         self.form.draw(p, pal, body, caret_on);
     }
 }
