@@ -713,4 +713,63 @@ mod tests {
         demo_set(vec![], vec![("demo-g-family".into(), patch)], vec![]);
         assert!(contacts::groups().into_iter().find(|g| g["id"] == "demo-g-family").unwrap()["members"].get("demo-uid-1").is_none());
     }
+
+    /// The live check on the local throwaway Stalwart (alice): create, edit, group, export and delete a
+    /// contact, then everything is as it was. `cargo test live_contact -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_contact_round_trip() {
+        use contacts_x::{Field, PhotoEdit};
+        let c = jmap::Client::connect("http://localhost:18090", "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in");
+        let load = |c: &jmap::Client| { let f = contacts::fetch(c).expect("contacts offered").expect("loaded"); let n = f.cards.len(); contacts::install(f.books, f.cards); n };
+        let before = load(&c);
+        eprintln!("alice has {before} cards");
+        // create
+        let (mut form, mut fields) = contacts_x::editor_of(None);
+        form.given = "Zed".into();
+        form.surname = "Probe".into();
+        form.org = "Example Probe Co".into();
+        fields[0].a = "zed.probe@example.org".into();
+        fields[1].a = "+1 555 0000".into();
+        fields.push(Field { section: "date".into(), a: "1990-05-06".into(), ..Default::default() });
+        let id = contacts_x::save_contact(&c, None, &form, &fields, &PhotoEdit::Unchanged, None).expect("created");
+        assert_eq!(load(&c), before + 1);
+        let card = contacts::card(&id).expect("the new card is there");
+        assert_eq!(contacts::display_name(&card), "Zed Probe");
+        let lines = contacts_x::detail_lines(&card, chrono::Local::now().date_naive());
+        assert!(lines.iter().any(|l| l.act == "mail" && l.value == "zed.probe@example.org"));
+        // edit
+        let (mut form, mut fields) = contacts_x::editor_of(Some(&card));
+        form.surname = "Edited".into();
+        fields.push(Field { section: "email".into(), a: "zed.two@example.org".into(), ..Default::default() });
+        contacts_x::save_contact(&c, Some(&card), &form, &fields, &PhotoEdit::Unchanged, None).expect("edited");
+        load(&c);
+        let card = contacts::card(&id).unwrap();
+        assert_eq!(contacts::display_name(&card), "Zed Edited");
+        assert_eq!(contacts_x::detail_lines(&card, chrono::Local::now().date_naive()).iter().filter(|l| l.act == "mail").count(), 2);
+        // a group, a member in and out
+        contacts::create_group(&c, contacts::default_book().as_deref(), "Probe group", None).expect("group made");
+        load(&c);
+        let g = contacts::groups().into_iter().find(|g| contacts::display_name(g) == "Probe group").expect("the group is listed");
+        let uid = contacts::uid_of(&id).unwrap();
+        contacts::set_member(&c, &g, &uid, true).expect("added");
+        load(&c);
+        assert!(contacts::groups_for(&id).iter().any(|x| x.1 == "Probe group" && x.2));
+        let g = contacts::groups().into_iter().find(|g| contacts::display_name(g) == "Probe group").unwrap();
+        contacts::set_member(&c, &g, &uid, false).expect("removed");
+        load(&c);
+        assert!(!contacts::groups_for(&id).iter().any(|x| x.2));
+        // export, then parse it back
+        let path = std::env::temp_dir().join("mdmail-live-contact.vcf");
+        assert_eq!(contacts_x::write_vcards(Some(&c), vec![contacts::card(&id).unwrap()], &path).unwrap(), 1);
+        let back = crate::vcard::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(back.len(), 1);
+        let _ = std::fs::remove_file(&path);
+        // restore: the card and the group go
+        let gid = g["id"].as_str().unwrap().to_string();
+        contacts::delete_card(&c, &id).expect("deleted");
+        contacts::delete_card(&c, &gid).expect("group deleted");
+        assert_eq!(load(&c), before, "alice has the cards she had");
+        assert!(contacts::groups().iter().all(|g| contacts::display_name(g) != "Probe group"));
+    }
 }

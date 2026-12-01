@@ -1044,3 +1044,15 @@ Checked by reading only: the invitation banner is built (reader.rs `Invite`, rea
 - @mentions (G-075): logic in compose.rs (port of recipient-mentions.ts), list over the body. Body is plain text, so the sent text has "@Name" but no mailto link or chip. Not done: mentions of the directory.
 - G-079 (link to a file from Files) skipped: no share-link API in the code, and the owner decided public links wait for the plugin system.
 - Probe compose-inline passes (665 vs 666). Shots: barbican-wt/review/img/v27-compose. Not verified by eye: light theme, hover and the @ list in the running app.
+
+## v27-contacts: Contacts screen, Files sidebar keys
+
+- Built: `src/ui/contacts_page.rs` (+ `contacts_page/editor.rs`) and `src/ui/window/contacts_view.rs`. Sidebar (books,
+  groups, categories, Duplicates, Import vCard), list with letters and search, detail, group page (add with suggestions,
+  remove, Email the group, rename, delete), duplicates and merge, vCard import (summary bar) and export, editor
+  (names, company, typed email/phone/address/date/website/related rows, notes, photo, book, groups), delete with confirm,
+  "Email" through `compose_new`. Demo data for the demo and `MDMAIL_DEMO=mockups`. Automation: `contacts open|state|side|rows|openside N|select N|edit|new|set N TEXT|add S|save|cancel|delete|confirm|search T|merge|write|export`.
+- window.rs touches: `mod`, `Fid::{FilesSide,Contacts,ContactsSide}`, field + init, reset, rail dispatch, draw, side draw, event, focus groups (3 lines), automation line. reading.rs: `Pick::Contact(u32)`.
+- Not done: Favourites (no such concept in the data layer), photo display in the detail (photo can be set), Recent mail card, Schedule button, directory view (not wired), A-Z index (not mocked). Type pickers are menus, not dropdown widgets.
+- Checked: full `cargo test` passes; `live_contact_round_trip` (ignored; local Stalwart, alice) created, edited, grouped, exported and deleted a contact and left alice at 3 cards; mockshot contacts-list-detail 3/3 on the debug exe. Editor and group probes were written but not run.
+- Files sidebar: a stop `Fid::FilesSide` (Tab/F6), arrows, Home/End, Enter/Space, Right/Left fold the tree; ring drawn by the page.

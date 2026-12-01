@@ -1,0 +1,25 @@
+# Contacts, a group (light): the sidebar's selected group row 28 high, the group's page on the page colour.
+# steps unverified: written without running the app (no GUI in the lane that built the screen).
+mock = "contacts-groups"
+theme = "light"
+demo = "mockups"
+steps = ["contacts open", "contacts openside 5", "sleep 1"]
+
+[[probe]]
+id = "C6.side-sel-h"
+pkg = "C6"
+kind = "span"
+axis = "y"
+at = [250, 336]
+token = "--on"
+ctol = 4
+expect = 28
+tol = 1
+
+[[probe]]
+id = "C6.group-page"
+pkg = "C6"
+kind = "color"
+at = [1250, 700]
+token = "--page"
+tol = 3
