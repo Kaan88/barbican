@@ -1301,6 +1301,7 @@ impl Shell {
             // `composer pref externalRecipientConfirm on`
             "pref" => {
                 let (key, on) = arg.split_once(' ').unwrap_or((arg, "on"));
+                if !self.demo { return "error pref: demo only".into(); }
                 if key.is_empty() { return "usage: composer pref KEY on|off".into(); }
                 crate::settings::set_pref(key, serde_json::Value::Bool(on == "on"));
                 "ok".into()

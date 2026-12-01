@@ -826,12 +826,16 @@ thread_local! {
     /// again for the same draft AND the same action acknowledges that stage; any change to either makes the
     /// check run again, so a hold from a scheduling attempt never authorises a plain Send (or another time).
     static HELD: std::cell::Cell<Option<(u64, Intent, Stage)>> = const { std::cell::Cell::new(None) };
+    /// The draft (fingerprint) "Send this message now?" was asked for: the next Send of it goes on,
+    /// whatever the status line says by then (an autosave rewrites it).
+    static CONFIRM_ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Forget every confirmed send warning (a new or reset composer, and "Back to editing" in the
 /// send warnings dialog: the next Send asks again).
 pub fn clear_acks() {
     HELD.with(|h| h.set(None));
+    CONFIRM_ASKED.with(|c| c.set(None));
 }
 
 fn draft_fingerprint(o: &Outgoing) -> u64 {
@@ -878,7 +882,7 @@ pub enum SendCheck {
 /// send now; `status`: the status line shown now (a second press after "Press Send again to send."
 /// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
 /// show its fields again).
-pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, status: &str) -> SendCheck {
+pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, _status: &str) -> SendCheck {
     let intent = at.map_or(Intent::Send, Intent::Schedule);
     if crate::autosave::in_flight() {
         // the draft is being saved: send once it is, so the send replaces that draft
@@ -902,7 +906,8 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
     let fp = draft_fingerprint(&o);
     let warned = acknowledged(fp, intent);
     // picking a time is the confirmation for a scheduled send
-    if at.is_none() && prefs.bool("sendConfirmation", false) && !warned && !status.ends_with("to send.") {
+    if at.is_none() && prefs.bool("sendConfirmation", false) && !warned && CONFIRM_ASKED.with(|c| c.get()) != Some(fp) {
+        CONFIRM_ASKED.with(|c| c.set(Some(fp)));
         return SendCheck::Stop("Press Send again to send.".into());
     }
     o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
@@ -1309,6 +1314,18 @@ mod gate_tests {
         // a scheduled send is held until its time, not for undo
         f.subject = "Hi again".into();
         if let SendCheck::Go(o, _) = check_send(&mut f, &prefs, Some(4_000_000_000_000), "") { assert_eq!(o.hold_seconds, 0); assert!(o.send_at.is_some()); }
+    }
+
+    #[test]
+    fn the_send_confirmation_survives_a_status_line_an_autosave_rewrote() {
+        let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
+        let mut p = serde_json::Map::new();
+        p.insert("sendConfirmation".into(), serde_json::json!(true));
+        let prefs = crate::settings::Settings::with_prefs(p);
+        clear_acks();
+        assert!(matches!(check_send(&mut f, &prefs, None, ""), SendCheck::Stop(_)), "the first Send asks");
+        // the note says "Draft saved" by now: the second Send still goes on
+        assert!(matches!(check_send(&mut f, &prefs, None, "Draft saved 10:44"), SendCheck::Go(..)));
     }
 
     #[test]

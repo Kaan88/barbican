@@ -652,7 +652,7 @@ impl Composer {
     /// Every event while the send warnings dialog is up: it is modal, wherever the keyboard was
     /// (the list, the rail, the title row) and wherever the pointer is. Every key is the
     /// dialog's: Tab and the arrows move in it, Enter and Space press its focused button (Back to
-    /// editing at first: only a Tab or a click reaches Send anyway), Escape is Back to editing, and nothing else acts (Delete, `e`, the `g`
+    /// editing at first: only a Tab or a click reaches Send anyway; the arrows only return to Back to editing), Escape is Back to editing, and nothing else acts (Delete, `e`, the `g`
     /// chords, Ctrl+Enter). Every press and wheel turn is the dialog's; only a click on one of
     /// its own parts does anything.
     pub fn warn_event(&mut self, event: &mdshared_ui::host::Event) -> WarnDo {
@@ -674,8 +674,10 @@ impl Composer {
                 w.hover = None;
                 WarnDo::Window
             }
-            Event::Press { button: Button::Left, .. } => {
-                w.pressed = hit;
+            // a second press of a double click is nothing: the next warning's Send anyway can lie
+            // where this one's did, and two quick clicks must not send past it
+            Event::Press { button: Button::Left, clicks, .. } => {
+                w.pressed = if clicks >= 2 { None } else { hit };
                 WarnDo::Take(false)
             }
             Event::Release { button: Button::Left, .. } => match (w.pressed.take(), hit) {
@@ -692,8 +694,8 @@ impl Composer {
                 if kp.mods.ctrl || kp.mods.alt { return WarnDo::Take(false); }
                 match name {
                     KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
-                    KeyName::Left | KeyName::Up => { w.step(false); WarnDo::Take(true) }
-                    KeyName::Right | KeyName::Down => { w.step(true); WarnDo::Take(true) }
+                    // the arrows only come back to Back to editing: Send anyway takes a Tab or a click
+                    KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down => { w.focus = Part::WarnBack; w.kbd = true; WarnDo::Take(true) }
                     KeyName::Escape if !kp.repeat => WarnDo::Act(Part::WarnBack),
                     // a held key repeats: only the press itself acts (a repeat would send)
                     KeyName::Enter | KeyName::Space if !kp.repeat => {
@@ -759,6 +761,8 @@ const WARN_PAD: f32 = 24.0;
 fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
     use mdshared_ui::infobar::{self, InfoBar, Severity};
     use mdshared_ui::overlay;
+    // this frame's parts only (nothing else clears them while another view is up)
+    c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
     let Some(w) = c.warn.clone() else { return };
     // the card has a 1 px border; the body and the footer pad from inside it (kit `.dialog`)
     let inner_w = WARN_W - 2.0 * WARN_PAD - 2.0;
@@ -1637,5 +1641,27 @@ mod tests {
         // with the dialog gone nothing is the dialog's
         c.warn = None;
         assert_eq!(c.warn_event(&Event::Press { x: 150.0, y: 300.0, button: Button::Left, clicks: 1 }), WarnDo::Window);
+    }
+
+    #[test]
+    fn a_double_click_does_not_send_past_a_second_warning() {
+        use mdshared_ui::host::{Button, Event};
+        let mut c = warned();
+        // the second press of a double click on Send anyway starts nothing, so its release acts on nothing
+        c.warn_event(&Event::Press { x: 670.0, y: 480.0, button: Button::Left, clicks: 2 });
+        assert_eq!(c.warn_event(&Event::Release { x: 670.0, y: 480.0, button: Button::Left }), WarnDo::Take(false));
+        c.warn_event(&Event::Press { x: 670.0, y: 480.0, button: Button::Left, clicks: 1 });
+        assert_eq!(c.warn_event(&Event::Release { x: 670.0, y: 480.0, button: Button::Left }), WarnDo::Act(Part::WarnSend));
+    }
+
+    #[test]
+    fn the_arrows_never_reach_send_anyway() {
+        use mdshared_ui::keys::KeyName;
+        for name in [KeyName::Right, KeyName::Down, KeyName::Left, KeyName::Up] {
+            let mut c = warned();
+            assert_eq!(c.warn_event(&key(name, false)), WarnDo::Take(true));
+            assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnBack);
+            assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnBack));
+        }
     }
 }
