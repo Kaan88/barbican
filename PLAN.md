@@ -827,3 +827,17 @@ Left, with reasons:
 - mail-thread: A4.card-h 40 vs 48 still fails (1/2).
 - Save to Files: backend `reader::save_to_files` exists, no UI flow.
 - Sidebar 1 px narrow and rail gaps: v24-b.
+
+### v24-a lane D part 2 (2026-12-01)
+
+Done: mail-thread (cards 50 px with 8 gap, "N more messages" between hairlines, the open message a card with reply and more, quick reply bar, count after the chip; the mockups demo has the six-message "Server move checklist" on row 8 via `demo_mock::thread_extra`); tag flyout from toolkit rows (`new_marked`, `multi_check` keeping the menu open through `Menu::activate` / `menu_keep`, colour dots painted over a ring icon by `paint_tag_dots`, Create / Manage tags open Settings > organize); empty / loading / error panes (`ui/states.rs`; list skeleton, reader skeleton, empty tile + keycaps, "Go to Archive", the offline bar and error pane); automation `state off|empty|loading|error` (automation only) and `ctx at X Y`; context menu in the mock's order with Delete in the error ink and "Find emails from"; probe files mail-context-menu, -focus, -search-filters, -search-suggestions, light variants of banners, attachments, tag, move, shell-error and -loading.
+
+Left, with reasons:
+- Tag flyout: no filter field (the toolkit menu has no field row; ask: a `Menu` header slot for a text field), ticks are check marks not tick boxes, the dot and label columns are the toolkit's fixed 18 / 20 / 18 (mock 21 / 40 / 52).
+- Move picker is the app's own panel (not a toolkit menu): no filter field, "New folder", chevrons or accent bar yet.
+- Context menu: no Pin, Rules or the Move / Tag cascades with "Recent" (Move to and Tag open their dialog / flyout); hints show the real keys (Shift+R) where the mock shows letters.
+- mail-search-suggestions: the dropdown (chip row, People, Recent, Advanced search) is not drawn at all (`search_ui::suggestions` has the data); B9.popup-w fails until it is. mail-search-filters: no Filters button, chip row or Filters panel (Bulwark advanced search); the results head says "Results for ..." with tabs.
+- mail-command-palette and mail-shortcuts: Barbican has neither; not built.
+- Thread: collapsed dates read "25 Nov 03:03" (mock "Thu"), avatar tile colours are hashed (mock teal), the open card has no "Show quoted text" fold, toolbar shows labels (mock thread is icon only). The list is 1 px wide of the mock in the focus layout (rows 2 px narrower), row height 76 / 78 (toolkit).
+- The error pane is a picture (Try again / Retry now do nothing); the app has no real "not connected" pane yet.
+- Sidebar 1 px narrow: v24-b.
