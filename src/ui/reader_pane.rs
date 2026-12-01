@@ -574,21 +574,21 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool) -> Vec<(Tool, Re
     let mut out = Vec::new();
     let btn = 32.0;
     let y = bar.cy() - btn / 2.0;
-    let mut x = bar.x + 12.0;
+    // the kit's `.cmdbar`: 8 px padding, 2 px between buttons, a 13 px gap with a rule between the groups;
+    // a button with a label is 1 + 10 + icon 16 + 6 + the label + 10 + 1 (a menu one has a 12 px chevron and a 6 px gap more)
+    let mut x = bar.x + 8.0;
     let width = |p: &mut Painter, t: Tool| match t.shown_label() {
-        Some(l) => 34.0 + p.measure(Face::Ui, m.text, l),
-        // a split button: the action and its menu half
-        None if t == Tool::ReplyAll => btn + menu_button::CHEVRON_W * 0.6,
+        Some(l) => 44.0 + p.measure(Face::Ui, m.text, l) + if t == Tool::Move { 18.0 } else { 0.0 },
         None => btn,
     };
     let tools: Vec<Tool> = back.then_some(Tool::Back).into_iter().chain(TOOLS.iter().copied().take(10)).collect();
     for t in tools {
         let w = width(p, t);
-        if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && x > bar.x + 12.0 { x += 9.0; }
+        if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && x > bar.x + 8.0 { x += 11.0; }
         out.push((t, Rect::new(x, y, w, btn)));
         x += w + 2.0;
     }
-    let mut rx = bar.right() - 12.0;
+    let mut rx = bar.right() - 8.0;
     for t in [Tool::More, Tool::Older, Tool::Newer] {
         rx -= btn;
         out.push((t, Rect::new(rx, y, btn, btn)));
@@ -601,7 +601,8 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool) -> Vec<(Tool, Re
 
 /// Reply all's two halves (the action, the menu of reply kinds).
 fn reply_halves(r: Rect) -> (Rect, Rect) {
-    let cw = menu_button::CHEVRON_W * 0.6;
+    // the mock's reply-all is one plain icon button: no menu half in the toolbar
+    let cw = 0.0 * menu_button::CHEVRON_W;
     (Rect::new(r.x, r.y, r.w - cw, r.h), Rect::new(r.right() - cw, r.y, cw, r.h))
 }
 
@@ -614,14 +615,18 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
             if hover == Some(*t) { p.rbox(main, m.radius, pal.hover); }
             if menu_hover { p.rbox(chev, m.radius, pal.hover); }
             p.icon(t.icon(), m.icon, main.cx(), main.cy(), ink);
-            p.icon(icons::DOWN, 10.0, chev.cx(), chev.cy(), pal.muted);
             continue;
         }
         if t.works() && hover == Some(*t) { p.rbox(*r, m.radius, pal.hover); }
+        // a rule between the groups: before Archive and before Move
+        if matches!(t, Tool::Archive | Tool::Move) && tools.iter().any(|(o, q)| *o != *t && q.right() < r.x && q.right() + 20.0 > r.x) {
+            p.fill(Rect::new(r.x - 7.0, r.cy() - 14.0, 1.0, 28.0), pal.line);
+        }
         match t.shown_label() {
             Some(l) => {
-                p.icon(t.icon(), m.icon, r.x + 16.0, r.cy(), ink);
-                p.text(Face::Ui, m.text, r.x + 28.0, r.cy(), l, ink, r.w - 30.0);
+                p.icon(t.icon(), m.icon, r.x + 19.0, r.cy(), ink);
+                p.text(Face::Ui, m.text, r.x + 33.0, r.cy(), l, ink, r.w - 35.0);
+                if *t == Tool::Move { p.icon(icons::DOWN, 12.0, r.right() - 17.0, r.cy(), pal.muted); }
             }
             None => p.icon(t.icon(), m.icon, r.cx(), r.cy(), ink),
         }

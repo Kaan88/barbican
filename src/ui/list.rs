@@ -371,7 +371,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
-    let right = b.right() - 12.0;
+    let right = b.right() - 10.0;
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
         let y = b.cy();

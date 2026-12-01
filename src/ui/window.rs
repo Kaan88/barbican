@@ -2282,6 +2282,7 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.content, pal.page);
+        p.fill(Rect::new(f.content.x, f.content.y - layout::CONTENT_TOP, f.content.w, layout::CONTENT_TOP), pal.line);
         let centre = |p: &mut Painter, r: Rect, lines: &[(&str, Face, Rgb)]| {
             let mut y = r.cy() - (lines.len() as f32 - 1.0) * 11.0;
             for (t, face, c) in lines {

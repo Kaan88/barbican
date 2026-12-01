@@ -182,3 +182,25 @@ rect = [1094, 108, 1160, 128]
 token = "--hover"
 ctol = 3
 min = 100
+
+# D: the content's 1 px top border (kit .content) and the toolbar's right group (More at x 1251).
+[[probe]]
+id = "D.content-top-line"
+pkg = "D"
+kind = "color"
+at = [900, 40]
+token = "--line"
+tol = 3
+
+[[probe]]
+id = "D.toolbar-more-x"
+pkg = "D"
+kind = "edge"
+axis = "x"
+line = 63
+from = 1235
+to = 1279
+bg = "--page"
+delta = 40
+expect = 1251
+tol = 2

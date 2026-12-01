@@ -84,6 +84,9 @@ pub struct Frame {
     pub reader: Rect,
 }
 
+/// The border above the content, in px (the line is drawn by the window).
+pub const CONTENT_TOP: f32 = 1.0;
+
 /// The area right of the rail and under the title row: what the sidebar splitter cuts.
 pub fn body(w: f32, h: f32, m: &Metrics) -> Rect {
     Rect::new(m.rail_w, m.title_h, (w - m.rail_w).max(0.0), (h - m.title_h).max(0.0))
@@ -92,6 +95,8 @@ pub fn body(w: f32, h: f32, m: &Metrics) -> Rect {
 pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> Frame {
     let body = body(w, h, m);
     let (side_r, side_grip, content) = side.rects(body, Axis::Horizontal);
+    // the content has a 1 px border on top (kit `.content`): its panes start under it
+    let content = Rect::new(content.x, content.y + CONTENT_TOP, content.w, (content.h - CONTENT_TOP).max(0.0));
     let (list_r, list_grip, reader) = list.rects(content, Axis::Horizontal);
     Frame {
         title: Rect::new(0.0, 0.0, w, m.title_h),
