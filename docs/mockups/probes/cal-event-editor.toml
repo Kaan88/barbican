@@ -1,0 +1,13 @@
+# Calendar event editor (cal-event-editor)
+mock = "cal-event-editor"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view week", "cal new 2026-11-27T14:00 2026-11-27T15:00 Review", "sleep 1"]
+
+[[probe]]
+id = "CAL.editor-page"
+pkg = "CAL"
+kind = "color"
+at = [20, 790]
+token = "--page"
+tol = 40

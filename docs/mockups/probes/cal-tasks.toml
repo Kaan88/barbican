@@ -1,0 +1,13 @@
+# Calendar tasks view (cal-tasks)
+mock = "cal-tasks"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view tasks", "sleep 1"]
+
+[[probe]]
+id = "CAL.tasks-page"
+pkg = "CAL"
+kind = "color"
+at = [900, 790]
+token = "--page"
+tol = 6

@@ -1028,3 +1028,16 @@ Not done / left:
 - The idle list banner is gone. A quiet muted "Unsubscribe" link sits after the sender address in the reader header (accent on hover, tooltip names the method). Click: the confirm banner (unchanged), then a toast "Unsubscribed from <sender>." (no Undo: an unsubscribe cannot be taken back). Dismiss is gone; Failed keeps its banner with Dismiss.
 - New mock `mail-reader-list` with probes (dark, light); `MDMAIL_DEMO=mockups` row 2 (The Example Digest) now carries List-Unsubscribe, and the demo invitation no longer attaches to that row in the mockup set.
 - Open: every toolkit Info bar draws its border in the palette accent (terracotta, red-ish) on a fixed blue fill (`severity_colors_in` in mdshared-ui infobar.rs): the read receipt and invitation banners still look like the old red-on-blue. A toolkit fix (accent-derived or blue Info ink), not an mdmail one-liner. Not verified: the hover colour and tooltip by eye (pointer cannot be driven in the background).
+
+## v27-cal: the Calendar screen on the toolkit (2026-12-01)
+
+Built: `src/ui/calendar_page.rs` (page: sidebar with mini month and calendar list, head, day/week time grid, month, agenda, tasks, details panel, scope and delete dialogs, drag to move), `src/ui/calendar_editor.rs` (event editor dialog on `cal_editor::Form`; toolkit `datepicker`, toggle, FramedField), `src/ui/window/calendar_view.rs` (glue: load via `calendar::fetch_all`, expand via `calendar::expand`, writes through `writeq` and `cal_editor::{create,update,save_scoped,delete_scoped}`, the `cal ...` automation command), `src/ui/demo_cal.rs` (demo data on the mockups' November 2026; frozen clock in `MDMAIL_DEMO=mockups`). window.rs has only the dispatch hooks (rail, Fid::Calendar, draw, event, `cal` command, reset). Probes: `docs/mockups/probes/cal-{month,week,day,agenda,tasks,event-editor}.toml` are one colour probe each (a gate that the screen draws); geometry probes still to add.
+
+Checked: `cargo test` all green; mockshot composites of week, month, editor compared by eye (close to the mockups). Live on the local Stalwart (alice): create, edit (title), move, delete of a plain event via the `cal` commands, all landed on the server and the calendar was left empty as before.
+
+Not verified / left:
+- Series live (this/following/all) is only unit-tested (the demo path mirrors `save_scoped` steps); not run against Stalwart. Drag-move in the real GUI and the editor by mouse were not exercised live.
+- Day panel, tasks view and dark mode were not compared against the mockups; the editor's notes is one line (multi-line field missing in the toolkit), no custom repeat editor, no time zone picker, no guest suggestions from contacts, no "Add video call". Title row search still says "Search mail" on this screen.
+- Toolkit asks: a multi-line text field in dialogs; caret positioning on press in `FramedField`; Tab order/a11y for dropdown buttons.
+- mockshot only picks the mockups data set for `mail-*`; the cal probes say `demo = "mockups"` themselves.
+- The first live attempt used profile `v27-cal-live` (server 127.0.0.1, which Stalwart's `localhost` apiUrl refuses); `v27-cal-live2` is the working one. Both are throwaway profiles with a credential entry each.

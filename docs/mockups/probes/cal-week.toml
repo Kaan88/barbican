@@ -1,0 +1,13 @@
+# Calendar week view (cal-week)
+mock = "cal-week"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view week", "sleep 1"]
+
+[[probe]]
+id = "CAL.week-page"
+pkg = "CAL"
+kind = "color"
+at = [900, 790]
+token = "--page"
+tol = 6

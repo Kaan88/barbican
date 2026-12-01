@@ -1,0 +1,13 @@
+# Calendar day view (cal-day)
+mock = "cal-day"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view day", "sleep 1"]
+
+[[probe]]
+id = "CAL.day-page"
+pkg = "CAL"
+kind = "color"
+at = [900, 790]
+token = "--page"
+tol = 6

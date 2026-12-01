@@ -1,0 +1,13 @@
+# Calendar agenda view (cal-agenda)
+mock = "cal-agenda"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view agenda", "sleep 1"]
+
+[[probe]]
+id = "CAL.agenda-page"
+pkg = "CAL"
+kind = "color"
+at = [900, 790]
+token = "--page"
+tol = 6

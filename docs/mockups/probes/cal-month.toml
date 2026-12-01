@@ -1,0 +1,13 @@
+# Calendar month view (cal-month)
+mock = "cal-month"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view month", "sleep 1"]
+
+[[probe]]
+id = "CAL.month-page"
+pkg = "CAL"
+kind = "color"
+at = [900, 790]
+token = "--page"
+tol = 6

@@ -527,6 +527,7 @@ impl Page {
     fn answer_scope(&mut self, n: i32) -> Act {
         match self.ask.take() {
             Some(Ask::Scope(ScopeFor::Delete(id))) => Act::Delete(id, n),
+            Some(Ask::Delete(id)) => Act::Delete(id, 2),
             Some(Ask::Scope(ScopeFor::Move(id, to, all_day))) => Act::Move(id, to, all_day, n),
             Some(Ask::SaveScope) => match self.editor.as_mut().and_then(|e| e.take_pending().map(|o| (e, o))) {
                 Some((ed, out)) => { ed.busy = true; ed.error = None; Act::Save(Box::new(SaveReq { out, scope: n })) }

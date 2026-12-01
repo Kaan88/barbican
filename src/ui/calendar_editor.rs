@@ -336,6 +336,7 @@ impl Editor {
     fn labels(&self) -> Labels {
         let mut l = Labels::english();
         l.first_weekday = self.first_weekday;
+        for m in l.months.iter_mut() { *m = m.chars().take(3).collect(); }
         l
     }
 
@@ -612,7 +613,7 @@ impl Editor {
         // when
         self.icon_row(p, pal, x0, y, icons::CLOCK);
         let mut x = x0 + 32.0;
-        let pick_w = if self.all_day.on() { 170.0 } else { 170.0 + datepicker::TIME_GAP + datepicker::TIME_W };
+        let pick_w = if self.all_day.on() { 150.0 } else { 150.0 + datepicker::TIME_GAP + datepicker::TIME_W };
         self.start_r = Rect::new(x, y, pick_w, ROW);
         datepicker::draw(p, pal, self.start_r, &mut self.start, &labels, datepicker::Look { date_focused: self.focus == Foc::StartDate && focused, time_focused: self.focus == Foc::StartTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::Start, self.start_r));
