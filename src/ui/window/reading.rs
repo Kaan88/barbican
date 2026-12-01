@@ -688,7 +688,12 @@ impl Shell {
     // ---------------- menus ----------------
 
     pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
-        let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(220.0);
+        self.mail_menu_w(cx, at, ids, items, 220.0);
+    }
+
+    /// The same with a least width (the tag flyout is 260 wide in the mock).
+    pub(super) fn mail_menu_w(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, width: f32) {
+        let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
         self.menu = Some(m);
@@ -762,7 +767,7 @@ impl Shell {
             it
         }).collect();
         if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
-        self.mail_menu(cx, at, ids, items);
+        self.mail_menu_w(cx, at, ids, items, 260.0);
     }
 
     /// A mail command chosen from a menu.
@@ -818,14 +823,20 @@ impl Shell {
     fn picker_geo(&self, cx: &Cx<'_, Msg>) -> Option<PickerGeo> {
         let p = self.rx.picker.as_ref()?;
         let f = self.frame(cx);
-        let w = 380.0f32.min(f.content.w - 24.0);
-        let h = 460.0f32.min(f.content.h - 24.0);
-        let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h);
-        let list = Rect::new(panel.x + 12.0, panel.y + 52.0, panel.w - 24.0, panel.h - 52.0 - 56.0);
+        // a flyout under the toolbar's Move button (the mock: 300 wide, 12 px padding, a small heading,
+        // the folders up to 260 px high, a rule and Cancel / Move); without the button it is centred
+        let w = 300.0f32.min(f.content.w - 24.0);
+        let rows_h = (p.outline.visible().len() as f32 * PICK_ROW).min(260.0);
+        let h = (12.0 + 16.0 + 8.0 + rows_h + 8.0 + 1.0 + 8.0 + 30.0 + 12.0).min(f.content.h - 24.0);
+        let panel = match self.reader.tool_rect(Tool::Move) {
+            Some(b) => Rect::new((b.x - 62.0).clamp(f.content.x + 8.0, (f.content.right() - w - 8.0).max(f.content.x + 8.0)), b.bottom() + 5.0, w, h),
+            None => Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h),
+        };
+        let list = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0, panel.w - 24.0, rows_h);
         let rows = p.outline.visible().iter().enumerate().map(|(i, _)| (i, Rect::new(list.x, list.y + i as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
             .filter(|(_, r)| r.bottom() > list.y && r.y < list.bottom()).collect();
-        let ok = Rect::new(panel.right() - 12.0 - 96.0, panel.bottom() - 44.0, 96.0, 32.0);
-        let cancel = Rect::new(ok.x - 8.0 - 96.0, ok.y, 96.0, 32.0);
+        let ok = Rect::new(panel.right() - 12.0 - 64.0, panel.bottom() - 12.0 - 30.0, 64.0, 30.0);
+        let cancel = Rect::new(ok.x - 8.0 - 76.0, ok.y, 76.0, 30.0);
         Some(PickerGeo { panel, list, rows, cancel, ok })
     }
 
@@ -835,17 +846,18 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
-        p.shadow(g.panel, 10.0, pal.dark);
-        p.frame(g.panel, 10.0, pal.popup, pal.line);
+        let _ = (w, h);
+        p.shadow(g.panel, 8.0, pal.dark);
+        p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
         let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
-        p.text(Face::Semibold, m.text_title, g.panel.x + 16.0, g.panel.y + 26.0, &title, pal.text, g.panel.w - 32.0);
+        p.text(Face::Ui, m.text_small, g.panel.x + 12.0, g.panel.y + 12.0 + 8.0, &title, pal.muted, g.panel.w - 24.0);
+        p.fill(Rect::new(g.panel.x + 12.0, g.list.bottom() + 8.0, g.panel.w - 24.0, 1.0), pal.line);
         let clip = p.clip(g.list);
         let sel = pk.outline.selected_index();
         for (i, r) in &g.rows {
             let row = &pk.outline.visible()[*i];
-            if sel == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.selection); }
+            if sel == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.on); }
             else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
             let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
             let x = r.x + 10.0 + row.depth as f32 * m.indent;

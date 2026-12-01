@@ -815,3 +815,15 @@ live updates while the view is open, a confirm before delete for good.
   Files", the cards' more button; the paragraph gaps (plain text vs HTML in the mock). mail-tag: the
   menu opens (`shell` says so) but the capture does not show it, so B5.flyout-w cannot pass.
   mail-thread A4.card-h (40 vs 48) was already failing.
+
+### v24-a lane D (2026-12-01)
+
+Done: reader tag chip, star tile, quote bar, attachment more button, banners in the body column (toolkit inline actions, invitation last), card fill, 1 px content top border, toolbar groups and widths from the kit, Move picker as a flyout under the Move button (300 wide), tag menu 260 wide. Probes: mail-3pane 18, -light 6, -a1 5, multiselect 2, densities 1 each, attachments 1, banners 2, tag 1, move 2.
+
+Left, with reasons:
+- Row height 76 (no chip row) vs 78 (chip row): the toolkit list has one fixed row height. Toolkit ask: in `list::rows` / `sections` an opt-in per-row height callback (`row_h(i) -> f32`, default the fixed height) so a row with a chip line can be 2 px taller; today every row is 78 or every row 76.
+- Tag and Move flyouts: toolkit at 201a373 has no menu `heading`, `two_line`, `lead` colour dot, `multi_check` or `keeps_open`; the tag flyout's header, filter field and "Manage tags" need them. The Move picker has no filter field or "New folder" yet (no action behind them).
+- Not started (no probe files, not built): mail-context-menu, mail-search-filters, mail-search-suggestions, mail-command-palette (Barbican has no command palette), mail-shortcuts (no `?` sheet), mail-focus (the focus layout exists: mailLayout=focus; needs a probe and pass).
+- mail-thread: A4.card-h 40 vs 48 still fails (1/2).
+- Save to Files: backend `reader::save_to_files` exists, no UI flow.
+- Sidebar 1 px narrow and rail gaps: v24-b.
