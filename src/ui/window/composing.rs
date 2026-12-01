@@ -19,6 +19,30 @@ const QUIT_AGAIN: Duration = Duration::from_secs(60);
 /// The status line while a sent message can be taken back (the Undo link follows it).
 const SENT_LINE: &str = "Message sent.";
 
+/// What an inline reply says when the list, a folder or the search is used under it.
+pub(super) const INLINE_FIRST: &str = "Send or close the reply first.";
+
+/// Whether the guard is up: an inline reply in the Mail view, and no overlay of the composer
+/// (the Files picker is centred over the whole content area, the list's part of it included).
+pub(super) fn inline_guard_on(mail: bool, inline: bool, picker: bool) -> bool { mail && inline && !picker }
+
+/// The focus stops an inline reply takes out of the order: the list and its head, the folder
+/// tree and the title row's search.
+pub(super) fn inline_skips(id: Fid) -> bool { matches!(id, Fid::List | Fid::ListHead(_) | Fid::Tree | Fid::Search) }
+
+/// Whether a press at `at` is on the list (not its grip), the sidebar or the search field.
+pub(super) fn inline_blocks_press(at: (f32, f32), list: Rect, grip: Rect, side: Rect, search: Option<Rect>) -> bool {
+    (list.contains(at.0, at.1) && !grip.contains(at.0, at.1)) || side.contains(at.0, at.1) || search.is_some_and(|r| r.contains(at.0, at.1))
+}
+
+/// Whether a key is for the list, the folders or the search: it is typed with the keyboard
+/// there, or it is "/" outside the reply's text fields (it would take the keyboard to the search).
+pub(super) fn inline_blocks_key(focus: Option<Fid>, name: &KeyName) -> bool {
+    focus.is_some_and(inline_skips)
+        || (matches!(name, KeyName::Char('/'))
+            && !matches!(focus, Some(Fid::Comp(CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr))))
+}
+
 /// A message just sent and held by the server: Undo takes it back until `until`.
 pub struct Sent {
     pub submission: String,
@@ -115,8 +139,53 @@ impl Shell {
         let o = compose::start(kind.compose(), Some(m), &me, &self.me());
         let of = m["id"].as_str().unwrap_or("").to_string();
         self.rx.last = format!("compose {} to={} cc={} subject={}", kind.label(), o.to, o.cc, o.subject);
+        // Bulwark replyUnderMessage: under the message in the reading pane (not with the pane
+        // off, or the message opened over the list, which leave no room beside the list)
+        let inline = compose::should_dock(settings::bool_pref("replyUnderMessage", true), false, true, m["keywords"]["$draft"].as_bool() == Some(true))
+            && self.view == RailItem::Mail && self.has_folders() && !self.pane_off && !self.reading;
+        let head = composer::InlineHead {
+            name: crate::mail::sender(m),
+            preview: m["preview"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
+            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
+        };
         self.open_composer(cx, kind.label(), &of, o, true);
+        if let Some(k) = self.composer.as_mut() {
+            if inline { k.inline = Some(head); }
+            // the people being answered are not flagged as outside on their chips
+            if kind != actions::Kind::Forward { k.quiet = [Fld::To, Fld::Cc].iter().flat_map(|f| k.chips(*f)).map(|c| crate::recipients::split_mailbox(&c.full).1).collect(); }
+        }
     }
+
+    /// Where the open composer is drawn: the whole content area, or (an inline reply) the
+    /// reading pane's place.
+    pub(super) fn comp_area(&self, f: &Frame) -> Rect {
+        if self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { f.reader } else { f.content }
+    }
+
+    /// While an inline reply is open the list, the folders and the search beside it stay out of
+    /// reach (a press or a key there says so): a message opened or a folder switched under a
+    /// reply would leave it beside an unrelated list. True when the event was refused.
+    pub(super) fn inline_guard(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !inline_guard_on(self.view == RailItem::Mail, self.composer.as_ref().is_some_and(|k| k.inline.is_some()), self.files.picker.is_some()) { return false; }
+        let f = self.frame(cx);
+        let focus = self.focus.focused();
+        let hit = match event {
+            Event::Press { x, y, .. } => inline_blocks_press((*x, *y), f.list, f.list_grip, f.side, f.search),
+            Event::Key(kp) => kp.name.as_ref().is_some_and(|n| inline_blocks_key(focus, n)),
+            _ => false,
+        };
+        if hit {
+            // the keyboard was left where the reply cannot use it: back to the reply's text
+            if focus.is_some_and(inline_skips) { self.focus.focus(Fid::Comp(CPart::Body)); }
+            self.status = INLINE_FIRST.into();
+            cx.request_redraw_all();
+        }
+        hit
+    }
+
+    /// A composer that takes the list's place too (everything but an inline reply).
+    pub(super) fn comp_full(&self) -> bool { self.composer.as_ref().is_some_and(|k| k.inline.is_none()) }
+
 
     /// A saved draft opened from Drafts goes into the composer (Bulwark opens drafts there), with
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
@@ -345,7 +414,8 @@ impl Shell {
     /// the composer's.
     pub(super) fn composer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.composer.is_none() { return false; }
-        let content = self.frame(cx).content;
+        let fr = self.frame(cx);
+        let content = self.comp_area(&fr);
         {
             let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
             let k = self.composer.as_mut().unwrap();
@@ -422,7 +492,12 @@ impl Shell {
             };
             if !on_pill { match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
-                AreaOutcome::Edited => { k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None; return true; }
+                AreaOutcome::Edited => {
+                    k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
+                    let contacts = if settings::str_pref("mentionAddsRecipientTo", "to") == "off" { vec![] } else { src.as_deref().map(|s| s.contacts.iter().chain(s.recent.iter()).cloned().collect()).unwrap_or_default() };
+                    k.mention_refresh(settings::bool_pref("recipientMentionsEnabled", true), &contacts);
+                    return true;
+                }
                 AreaOutcome::Find => {
                     k.open_find();
                     self.focus.focus(Fid::Comp(CPart::Find));
@@ -449,7 +524,7 @@ impl Shell {
                 // where it is (moving it would commit what is typed before the pick)
                 let to = match part {
                     Some(CPart::Chip(f, _) | CPart::ChipX(f, _)) => Some(CPart::Field(f)),
-                    Some(CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext) => None,
+                    Some(CPart::Sugg(_) | CPart::Mention(_) | CPart::FindPrev | CPart::FindNext) => None,
                     p => p,
                 };
                 if let Some(p) = to { self.focus.focus(Fid::Comp(p)); self.focus.pointer_used(); }
@@ -526,7 +601,21 @@ impl Shell {
         if kp.mods.ctrl || kp.mods.alt { return false; }
         let src = self.comp.rcpt.clone();
         let Some(k) = self.composer.as_mut() else { return false };
+        if k.mention.is_some() && !k.mention_current() { k.mention = None; }
         let done = match (focused, name) {
+            (Some(CPart::Body), name) if k.mention.is_some() => match name {
+                KeyName::Down => { k.mention_step(true); true }
+                KeyName::Up => { k.mention_step(false); true }
+                KeyName::Escape => { k.mention = None; true }
+                // Enter after just "@" and a letter is a new line; Tab or a click picks
+                KeyName::Enter if !k.mention_enter_picks() => false,
+                KeyName::Enter | KeyName::Tab if !kp.mods.shift => {
+                    let i = k.mention.as_ref().map_or(0, |m| m.hl);
+                    k.mention_take(i, settings::str_pref("mentionAddsRecipientTo", "to") == "cc");
+                    true
+                }
+                _ => false,
+            },
             (Some(CPart::Find), KeyName::Enter) => { k.find_step(!kp.mods.shift); true }
             (Some(CPart::OverName | CPart::OverAddr), KeyName::Enter) => {
                 let ok = k.commit_override();
@@ -614,6 +703,16 @@ impl Shell {
             }
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
+            CPart::PopOut => {
+                if let Some(k) = self.composer.as_mut() { k.pop_out(); }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
+            CPart::Mention(i) => {
+                let cc = settings::str_pref("mentionAddsRecipientTo", "to") == "cc";
+                if let Some(k) = self.composer.as_mut() { k.mention_take(i as usize, cc); }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
             CPart::FromFiles => self.open_file_picker(cx),
             CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
             CPart::CcBcc | CPart::BccLink => {
@@ -1366,5 +1465,48 @@ impl Shell {
             "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),
             _ => "usage: composer new [TO] | state | set to|cc|bcc|subject|body TEXT | type to|cc|bcc TEXT | pick [N] | backspace FIELD | blur | find TEXT|next|prev|close | schedule [N] | send | save | close | discard | attach | quote | outgoing | undo | outbox".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inline_reply_refuses_presses_on_the_list_the_folders_and_the_search() {
+        let (list, grip, side, search) = (Rect::new(285.0, 40.0, 380.0, 760.0), Rect::new(663.0, 40.0, 6.0, 760.0), Rect::new(50.0, 40.0, 235.0, 760.0), Some(Rect::new(294.0, 5.0, 520.0, 30.0)));
+        for at in [(400.0, 300.0), (100.0, 300.0), (500.0, 20.0)] {
+            assert!(inline_blocks_press(at, list, grip, side, search), "{at:?}");
+        }
+        assert!(!inline_blocks_press((664.0, 300.0), list, grip, side, search), "the splitter still drags");
+        assert!(!inline_blocks_press((900.0, 300.0), list, grip, side, search), "the reply itself");
+    }
+
+    #[test]
+    fn an_inline_reply_refuses_list_keys_and_the_slash_outside_its_text() {
+        let k = KeyName::Char('j');
+        for f in [Fid::List, Fid::Tree, Fid::Search, Fid::ListHead(HeadPart::Refresh)] {
+            assert!(inline_blocks_key(Some(f), &k), "{f:?}");
+            assert!(inline_blocks_key(Some(f), &KeyName::Enter));
+            assert!(inline_blocks_key(Some(f), &KeyName::Delete));
+        }
+        assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Body)), &k));
+        assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Send)), &KeyName::Enter));
+        assert!(inline_blocks_key(Some(Fid::Comp(CPart::Send)), &KeyName::Char('/')), "/ would take the keyboard to the search");
+        assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Body)), &KeyName::Char('/')), "typed in the reply");
+    }
+
+    #[test]
+    fn the_guard_stands_down_while_the_files_picker_is_open() {
+        assert!(inline_guard_on(true, true, false));
+        assert!(!inline_guard_on(true, true, true), "the picker covers the list");
+        assert!(!inline_guard_on(true, false, false) && !inline_guard_on(false, true, false));
+    }
+
+    #[test]
+    fn the_focus_order_of_an_inline_reply_leaves_out_the_list_the_folders_and_the_search() {
+        for id in [Fid::List, Fid::Tree, Fid::Search, Fid::ListHead(HeadPart::Refresh)] { assert!(inline_skips(id), "{id:?}"); }
+        for id in [Fid::Reader, Fid::Compose, Fid::Comp(CPart::Body), Fid::Comp(CPart::PopOut), Fid::Fold] { assert!(!inline_skips(id), "{id:?}"); }
+        assert_eq!(INLINE_FIRST, "Send or close the reply first.");
     }
 }

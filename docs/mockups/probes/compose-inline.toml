@@ -16,3 +16,13 @@ token = "--line"
 ctol = 3
 expect = 665
 tol = 2
+
+# the To chip is the plain contact chip, no accent or warning outline around the avatar and name
+[[probe]]
+id = "C5.chip-no-accent"
+pkg = "C5"
+kind = "absent"
+rect = [758, 192, 930, 218]
+token = "--accent"
+ctol = 6
+max = 0

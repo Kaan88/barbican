@@ -1235,6 +1235,7 @@ impl Shell {
                 }
             }
             Part::ThreadMore => self.reader.thread_all = true,
+            Part::Quote => { self.reader.toggle_quote(); }
             Part::ReplyMenu => self.reply_menu(cx),
             // the selection summary's buttons do what the selection bar's do
             Part::Sel(i) => if let Some(a) = super::list_head::SelAct::ALL.get(i as usize) {
@@ -1564,6 +1565,7 @@ impl Shell {
                 "more" => { self.reader_part(cx, Part::ThreadMore); "ok".into() }
                 n => match n.parse::<u16>() { Ok(i) => { self.reader_part(cx, Part::Thread(i)); format!("ok {:?}", self.reader.guard.current()) } Err(_) => "usage: thread N|more".into() },
             },
+            "quote" => { let on = self.reader.toggle_quote(); cx.request_redraw_all(); format!("ok {on} open={}", self.reader.quote_open) }
             "link" => { self.follow_link(cx, rest.trim()); format!("ok {}", self.rx.links.last().cloned().unwrap_or_default()) }
             "web-key" => match mdshared_ui::keys::parse(rest) {
                 Some(chord) => { self.web_event(cx, WebEvent::Key(chord.key, chord.mods)); "ok".into() }

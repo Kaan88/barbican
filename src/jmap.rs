@@ -1593,6 +1593,8 @@ pub struct Outgoing {
     /// Scheduled send: release time (Unix ms). The hold is worked out right before the request.
     pub send_at: Option<i64>,
     pub read_receipt: bool,
+    /// Importance (G-077): 1 high, -1 low, 0 normal (no header at all, as Bulwark).
+    pub priority: i8,
     /// Extra keywords (tags) to set on the message.
     pub keywords: Vec<String>,
     /// Bulwark's From override ("Edit sender…", or the catch-all reply rewrite): the header
@@ -1622,6 +1624,8 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if !o.in_reply_to.is_empty() { email["inReplyTo"] = json!(o.in_reply_to); }
     if !o.references.is_empty() { email["references"] = json!(o.references); }
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
+    // both headers, as Bulwark: Outlook reads Importance (RFC 4021), most others X-Priority
+    match o.priority { 1.. => { email["header:X-Priority:asText"] = json!("1 (Highest)"); email["header:Importance:asText"] = json!("high"); } ..=-1 => { email["header:X-Priority:asText"] = json!("5 (Lowest)"); email["header:Importance:asText"] = json!("low"); } 0 => {} }
     let mut values = json!({"t": {"value": o.text}});
     let text_part = json!({"partId": "t", "type": "text/plain"});
     let body = if let Some(html) = &o.html {

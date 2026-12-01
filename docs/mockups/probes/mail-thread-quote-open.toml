@@ -1,0 +1,15 @@
+# v27-reader: the open message's quoted history is folded behind a "•••  Show quoted text" pill
+# (mock: the muted "Show quoted text" under the last paragraph of the open card); the -open file presses it.
+mock = "mail-thread"
+demo = "mockups"
+theme = "dark"
+steps = ["open 8", "sleep 1.5", "quote", "sleep 0.5"]
+
+[[probe]]
+id = "R.quote-bar"
+pkg = "R"
+kind = "present"
+rect = [738, 440, 750, 520]
+token = "--line"
+ctol = 6
+min = 20
