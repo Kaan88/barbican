@@ -54,6 +54,11 @@ pub struct MessageList {
     untick: Option<usize>,
     row_h: f32,
     head_h: f32,
+    /// Gaps left by rows that were just removed (archive, delete), as the row below the gap and
+    /// the gap's height now; they close as the list animates (`set_gaps`).
+    gaps: Vec<(String, f32)>,
+    /// `gaps` resolved to entries.
+    gap_px: HashMap<usize, f32>,
 }
 
 impl MessageList {
@@ -68,7 +73,35 @@ impl MessageList {
             untick: None,
             row_h,
             head_h,
+            gaps: Vec::new(),
+            gap_px: HashMap::new(),
         }
+    }
+
+    /// Lays out the gaps under the rows they sit above: each gap is extra height on its row's
+    /// entry, kept at the top of it (`row_box`), so the rows below sit lower by the gap and
+    /// drawing and hit-testing move together.
+    pub fn set_gaps(&mut self, gaps: Vec<(String, f32)>) {
+        self.gaps = gaps;
+        self.apply_gaps();
+    }
+
+    fn apply_gaps(&mut self) {
+        for &e in self.gap_px.keys() { if e < self.sections.len() { self.sections.set_height(e, self.row_h); } }
+        self.gap_px.clear();
+        for (id, px) in &self.gaps {
+            let Some(&e) = self.rows.iter().position(|r| &r.id == id).and_then(|r| self.entry_of_row.get(r)) else { continue };
+            if *px > 0.0 { self.gap_px.insert(e, *px); self.sections.set_height(e, self.row_h + *px); }
+        }
+    }
+
+    /// Whether a gap is open.
+    pub fn has_gaps(&self) -> bool { !self.gaps.is_empty() }
+
+    /// Entry `e`'s box in `area`: its slot without the gap above it.
+    fn row_box(&self, area: Rect, e: usize) -> Rect {
+        let r = self.sections.rect(area, e);
+        match self.gap_px.get(&e) { Some(&g) => Rect::new(r.x, r.y + g, r.w, (r.h - g).max(0.0)), None => r }
     }
 
     pub fn row_h(&self) -> f32 { self.row_h }
@@ -138,6 +171,8 @@ impl MessageList {
         // every row is one height (the density's): measured as such, so nothing moves later
         for &e in &self.entry_of_row { self.sections.set_height(e, self.row_h); }
         self.rows = rows;
+        self.gap_px.clear();
+        self.apply_gaps();
         self.sections.scroll = self.sections.clamp_scroll(scroll);
     }
 
@@ -179,6 +214,8 @@ impl MessageList {
             Entry::Heading(g) => Some(Hit::Heading(g)),
             Entry::Row { .. } => {
                 let r = self.row_of_entry(e)?;
+                // the gap above a row belongs to nothing
+                if !self.row_box(area, e).contains(x, y) { return None; }
                 // on a shown tick: the click that follows toggles the row (see `click`)
                 if self.selected_count() > 1 && { let t = tick_rect(self.sections.rect(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
@@ -188,7 +225,7 @@ impl MessageList {
 
     /// Where row `r` is drawn in `area` (on screen or not).
     pub fn row_rect(&self, area: Rect, r: usize) -> Option<Rect> {
-        self.entry_of_row.get(r).map(|&e| self.sections.rect(area, e))
+        self.entry_of_row.get(r).map(|&e| self.row_box(area, e))
     }
 
     /// The rows the view shows, first to last.
@@ -261,12 +298,12 @@ impl MessageList {
         true
     }
 
-    /// The headings as laid out (for the automation channel): text and number of rows.
     /// The groups as laid out: the heading (none without date groups) and the rows under it.
     pub fn shape(&self) -> Vec<(Option<String>, usize)> {
         self.groups.iter().map(|g| (g.heading.clone(), g.len)).collect()
     }
 
+    /// The headings as laid out (for the automation channel): text and number of rows.
     pub fn headings(&self) -> Vec<(String, usize)> {
         self.groups.iter().filter_map(|g| g.heading.clone().map(|h| (h, g.len))).collect()
     }
@@ -316,7 +353,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     // the rows show their ticks while more than one is selected
     let multi = list.selected_count() > 1;
     for e in list.sections.visible() {
-        let r = list.sections.rect(area, e);
+        let r = list.row_box(area, e);
         match list.sections.entry(e) {
             Some(Entry::Heading(g)) => draw_heading(p, &pal, m, r, list.groups.get(g).and_then(|g| g.heading.as_deref()).unwrap_or("")),
             Some(Entry::Row { .. }) => {
@@ -496,6 +533,24 @@ mod tests {
         l.set_view(view);
         l.replace(rows(spec));
         l
+    }
+
+    #[test]
+    fn a_gap_moves_the_rows_below_and_belongs_to_no_row() {
+        let area = Rect::new(0.0, 0.0, 300.0, 600.0);
+        let mut l = list(&[("", 5)], 600.0);
+        l.set_gaps(vec![("-2".into(), 30.0)]);
+        // ids are "-k": row 2 is "-2"; the rows above stay, the ones from it down sit 30 lower
+        assert_eq!(l.row_rect(area, 1).map(|r| r.y), Some(80.0));
+        assert_eq!(l.row_rect(area, 2).map(|r| (r.y, r.h)), Some((190.0, 80.0)));
+        assert_eq!(l.row_rect(area, 3).map(|r| r.y), Some(270.0));
+        assert_eq!(l.hit(area, 10.0, 170.0), None);
+        assert_eq!(l.hit(area, 10.0, 191.0), Some(Hit::Row(2)));
+        assert_eq!(l.hit(area, 10.0, 159.0), Some(Hit::Row(1)));
+        // closed: as before
+        l.set_gaps(Vec::new());
+        assert_eq!(l.row_rect(area, 2).map(|r| (r.y, r.h)), Some((160.0, 80.0)));
+        assert!(!l.has_gaps());
     }
 
     #[test]

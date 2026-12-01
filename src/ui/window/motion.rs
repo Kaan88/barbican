@@ -58,6 +58,11 @@ pub(super) struct Fx {
     shapes: HashMap<String, Vec<(Option<String>, usize)>>,
     /// When the skeletons' pulse began (it ticks at `skeleton::PULSE_MS`, not every frame).
     skel_t0: Option<Instant>,
+    /// The ids of the list rows as of the last change, and the one at the top of the view.
+    ids: Vec<String>,
+    top: Option<String>,
+    /// The gaps closing under removed rows (the row below, the gap's height when it began).
+    gaps: Vec<(String, f32)>,
 }
 
 impl Fx {
@@ -82,8 +87,50 @@ impl Fx {
             list_shape: Vec::new(),
             shapes: HashMap::new(),
             skel_t0: None,
+            ids: Vec::new(),
+            top: None,
+            gaps: Vec::new(),
         }
     }
+}
+
+/// The key a list's remembered shape is kept under: the list (folder and tab), whatever changes
+/// its grouping (the date groups, unread first) and the day (headings are relative to it).
+fn shape_key_of(list: &str, grouped: bool, unread_first: bool, day: chrono::NaiveDate) -> String {
+    format!("{list}|{grouped}|{unread_first}|{day}")
+}
+
+/// Whether `new` is `old` with rows taken out (and nothing else changed), and the gaps that
+/// leaves: each run of removed rows becomes a gap of `row_h` per row above the row that follows
+/// it. Runs above the top of the view and runs at the end of the list leave none. None: the rows
+/// changed otherwise (added, moved, replaced).
+fn removal_gaps(old: &[String], new: &[String], top: Option<&str>, row_h: f32) -> Option<Vec<(String, f32)>> {
+    if new.len() >= old.len() { return None; }
+    let first = top.and_then(|t| old.iter().position(|i| i == t)).unwrap_or(0);
+    let mut out: Vec<(String, f32)> = Vec::new();
+    let (mut j, mut run, mut from) = (0, 0usize, 0usize);
+    for (i, id) in old.iter().enumerate() {
+        if new.get(j) == Some(id) {
+            if run > 0 && from >= first { out.push((id.clone(), run as f32 * row_h)); }
+            run = 0;
+            j += 1;
+        } else {
+            if run == 0 { from = i; }
+            run += 1;
+        }
+    }
+    (j == new.len()).then_some(out)
+}
+
+/// The gaps still open (`open`, as heights now) and the ones just made, as one list over the rows
+/// `ids` have: a gap under a row that is gone is dropped, two under one row add up.
+fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, ids: &[String]) -> Vec<(String, f32)> {
+    let mut out: Vec<(String, f32)> = Vec::new();
+    for (id, px) in open.into_iter().chain(fresh) {
+        if px <= 0.0 || !ids.contains(&id) { continue; }
+        match out.iter_mut().find(|(i, _)| *i == id) { Some(g) => g.1 += px, None => out.push((id, px)) }
+    }
+    out
 }
 
 /// Whether two rectangles share any area.
@@ -124,7 +171,10 @@ impl Shell {
     }
 
     /// Which list a skeleton stands for: the folder and the tab (a search has none of its own).
-    fn shape_key(&self) -> String { format!("{:?}|{:?}", self.tree.selected_folder(), self.tab) }
+    fn shape_key(&self) -> String {
+        let grouped = crate::settings::Settings::load().bool("groupListByDate", true);
+        shape_key_of(&format!("{:?}|{:?}", self.tree.selected_folder(), self.tab), grouped, mail::list_unread_first().is_some(), chrono::Local::now().date_naive())
+    }
 
     /// The start of a frame, before anything is drawn: the skeletons' gate and pulse, and the
     /// regions that changed since the last frame are saved to blend from.
@@ -191,6 +241,33 @@ impl Shell {
             let (k, s) = (self.shape_key(), self.mlist.shape());
             self.fx.shapes.insert(k, s);
         }
+        // rows taken out of a list that showed rows (archive, delete): the gap they leave closes
+        // as a layout animation, the rows below sliding up, not a cross-fade of the old pixels
+        let mut removal = false;
+        if self.fx.last.as_ref().is_none_or(|l| l.ids != keys.ids) {
+            let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+            let was_rows = self.fx.last.as_ref().is_some_and(|l| l.list == 2) && keys.list == 2;
+            let fresh = if was_rows && self.list_shown() { removal_gaps(&self.fx.ids, &ids, self.fx.top.as_deref(), self.mlist.row_h()) } else { None };
+            if let Some(fresh) = fresh {
+                removal = true;
+                let anim = cx.anim();
+                if anim.animates() {
+                    let frac = if self.fx.gaps.is_empty() { 0.0 } else { anim.value("row-gap", 0.0, mdshared_ui::anim::fluent::MOVE) };
+                    let open = self.fx.gaps.drain(..).map(|(i, px)| (i, px * frac)).collect();
+                    self.fx.gaps = merge_gaps(open, fresh, &ids);
+                    if !self.fx.gaps.is_empty() { anim.set("row-gap", 1.0f32); }
+                }
+            }
+            self.fx.ids = ids;
+        }
+        // the gaps close; once they have, they are gone
+        if !self.fx.gaps.is_empty() {
+            let anim = cx.anim();
+            let frac = anim.value("row-gap", 0.0f32, mdshared_ui::anim::fluent::MOVE);
+            if anim.settled("row-gap") || !anim.animates() { self.fx.gaps.clear(); self.mlist.set_gaps(Vec::new()); }
+            else { self.mlist.set_gaps(self.fx.gaps.iter().map(|(i, px)| (i.clone(), px * frac)).collect()); }
+        } else if self.mlist.has_gaps() { self.mlist.set_gaps(Vec::new()); }
+        self.fx.top = self.mlist.visible_rows().first().and_then(|&r| self.mlist.rows.get(r)).map(|r| r.id.clone());
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
         let menu_now = self.popups().menu;
         let menu_before = std::mem::replace(&mut self.fx.last_menu, menu_now);
@@ -232,7 +309,7 @@ impl Shell {
             self.fx.reader.cancel(cx.anim());
         }
         let mut other = false;
-        if list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled)) {
+        if list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled && !removal)) {
             self.fx.list.begin(cx.anim(), p, list_r);
             other = true;
         }
@@ -285,7 +362,7 @@ impl Shell {
     /// breathing.
     pub(super) fn motion_end(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if let Some(r) = self.fx.popup.finish(cx.anim(), p) { cx.animating(r); }
-        if self.fx.list_skel.is_some() { cx.animating(self.list_body(f)); }
+        if self.fx.list_skel.is_some() || !self.fx.gaps.is_empty() { cx.animating(self.list_body(f)); }
         if self.fx.reader_skel.is_some() { cx.animating(f.reader); }
         if self.fx.page_skel.is_some() {
             // the picker's dialog can sit outside the content area: the whole window then
@@ -299,6 +376,50 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect() }
+
+    #[test]
+    fn a_removed_row_leaves_a_gap_above_the_row_below() {
+        let g = removal_gaps(&ids("a b c d"), &ids("a c d"), None, 60.0).unwrap();
+        assert_eq!(g, vec![("c".to_string(), 60.0)]);
+    }
+
+    #[test]
+    fn a_run_and_separate_removals_make_gaps_in_their_places() {
+        let g = removal_gaps(&ids("a b c d e f"), &ids("a d f"), None, 50.0).unwrap();
+        assert_eq!(g, vec![("d".to_string(), 100.0), ("f".to_string(), 50.0)]);
+    }
+
+    #[test]
+    fn rows_above_the_view_and_at_the_end_leave_no_gap() {
+        assert_eq!(removal_gaps(&ids("a b c d"), &ids("b c d"), Some("c"), 50.0).unwrap(), vec![]);
+        assert_eq!(removal_gaps(&ids("a b c d"), &ids("a b c"), None, 50.0).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn other_changes_are_not_removals() {
+        assert!(removal_gaps(&ids("a b"), &ids("a b c"), None, 50.0).is_none());
+        assert!(removal_gaps(&ids("a b c"), &ids("a x"), None, 50.0).is_none());
+        assert!(removal_gaps(&ids("a b c"), &ids("c a"), None, 50.0).is_none());
+    }
+
+    #[test]
+    fn a_second_removal_keeps_the_open_gap_and_adds_to_one_under_the_same_row() {
+        let now = ids("a c d");
+        let g = merge_gaps(vec![("c".into(), 20.0), ("gone".into(), 9.0)], vec![("c".into(), 60.0), ("d".into(), 60.0)], &now);
+        assert_eq!(g, vec![("c".to_string(), 80.0), ("d".to_string(), 60.0)]);
+    }
+
+    #[test]
+    fn the_shape_key_follows_the_grouping_and_the_day() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let k = shape_key_of("inbox", true, false, d);
+        assert_ne!(k, shape_key_of("inbox", false, false, d));
+        assert_ne!(k, shape_key_of("inbox", true, true, d));
+        assert_ne!(k, shape_key_of("inbox", true, false, d.succ_opt().unwrap()));
+        assert_eq!(k, shape_key_of("inbox", true, false, d));
+    }
 
     #[test]
     fn a_popup_meets_the_page_only_where_they_overlap() {
