@@ -787,13 +787,13 @@ impl Page {
         p.fill(page, pal.page);
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
-        p.text(Face::Semibold, TITLE_PX, page.x + pad - 1.0, page.y + 36.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        p.text(Face::Semibold, TITLE_PX, page.x + pad - 3.0, page.y + 35.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
-        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 1.0, page.y + 65.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
+        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 3.0, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
         let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
         // the form's own scrollbar sits at this rectangle's right edge
-        let body = Rect::new(page.x + pad - 1.0, body_top - 1.0, (page.right() - 8.0 - page.x - pad + 1.0).max(0.0), (page.bottom() - body_top + 1.0).max(0.0));
+        let body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
         self.form.draw(p, pal, body, caret_on);
     }
 }

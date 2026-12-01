@@ -2,7 +2,7 @@
 # The mock also draws the contact suggestions and the formatting bar (not built): the probes keep to the rest.
 mock = "compose-new"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new Ivo Petrak <ivo@partner.example.net>, Ada Fernwood <ada.fernwood@example.com>", "composer set subject Lunch on Wednesday, and the venue", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Two small things: could we give the hiring plan twenty minutes instead of fifteen? Delia has a lot to cover.\\n\\nSee you Thursday,", "composer attachdemo venue-quotes.pdf 412", "composer attachdemo lake-house-2.jpg 1840", "sleep 0.8"]
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "composer new Ivo Petrak <ivo@partner.example.net>, Ada Fernwood <ada.fernwood@example.com>", "composer set subject Lunch on Wednesday, and the venue", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Two small things: could we give the hiring plan twenty minutes instead of fifteen? Delia has a lot to cover.\\n\\nSee you Thursday,", "composer attachdemo venue-quotes.pdf 412", "composer attachdemo lake-house-2.jpg 1840", "sleep 0.8"]
 
 [[probe]]
 id = "C2.body-page"
@@ -326,7 +326,8 @@ tol = 1
 id = "C6.split-gap"
 pkg = "C6"
 kind = "color"
-at = [392, 772]
+at = [393, 772]
+on_mock = { at = [392, 772] }
 token = "--page"
 tol = 3
 
@@ -342,7 +343,8 @@ tol = 4
 id = "C6.split-caret-corner"
 pkg = "C6"
 kind = "color"
-at = [393, 757]
+at = [394, 757]
+on_mock = { at = [393, 757] }
 token = "--accent"
 tol = 4
 

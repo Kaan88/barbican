@@ -137,15 +137,14 @@ at = [700, 600]
 token = "--page"
 tol = 3
 
-# the content's top-left corner is rounded (radius 8): no line colour where a square corner would draw it
+# the content's top-left corner is rounded (radius 8): (285, 41) is outside the arc, so not the page colour
 [[probe]]
 id = "B.corner-round"
 pkg = "B"
-kind = "absent"
-rect = [284, 40, 288, 42]
-token = "--line"
-max = 0
-ctol = 12
+kind = "not-color"
+at = [285, 41]
+token = "--page"
+tol = 3
 
 [[probe]]
 id = "B.corner-top-line"

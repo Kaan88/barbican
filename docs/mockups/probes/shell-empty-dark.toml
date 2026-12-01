@@ -1,8 +1,8 @@
 # A5 empty state (A/shell-empty): 64 px icon tile, 18 px heading.
-# steps unverified: an empty folder of the demo (search for nothing).
 mock = "shell-empty"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "search zzzzzz-nothing", "sleep 0.8"]
+demo = "mockups"
+steps = ["state empty", "sleep 0.5"]
 
 # the 64 px tile: the straight part of its top edge (64 - 2 x radius 16 ~ 34) in --line, within ±8 of the mock
 [[probe]]
@@ -17,42 +17,56 @@ ctol = 3
 expect = 34
 tol = 3
 
-# the list pane's tile (B7): 64 px, its top 355 and 34 px of straight edge, centred on the pane's 380
 [[probe]]
-id = "B7.list-tile-top"
-pkg = "B7"
+id = "A5.reader-tile-top"
+pkg = "A5"
+kind = "edge"
+axis = "y"
+line = 973
+from = 320
+to = 360
+token = "--line"
+ctol = 3
+expect = 339
+tol = 1
+
+[[probe]]
+id = "A5.list-tile-top"
+pkg = "A5"
 kind = "edge"
 axis = "y"
 line = 475
 from = 330
-to = 400
+to = 380
 token = "--line"
 ctol = 3
 expect = 355
 tol = 1
 
 [[probe]]
-id = "B7.list-tile-left"
-pkg = "B7"
-kind = "edge"
-axis = "x"
-line = 387
-from = 400
-to = 500
-token = "--line"
-ctol = 3
-expect = 443
+id = "A5.reader-heading"
+pkg = "A5"
+kind = "ink-height"
+rect = [880, 420, 1070, 447]
+expect = 17
 tol = 1
 
-# the heading (18 semibold) and the sentence stand 86 and 118 under the tile's top
 [[probe]]
-id = "B7.list-heading-top"
-pkg = "B7"
+id = "A5.list-heading"
+pkg = "A5"
+kind = "ink-height"
+rect = [420, 432, 530, 462]
+expect = 13
+tol = 1
+
+[[probe]]
+id = "A5.list-button"
+pkg = "A5"
 kind = "edge"
 axis = "y"
-from = 425
-to = 465
-band = [440, 510]
-delta = 60
-expect = 441
+line = 475
+from = 488
+to = 540
+delta = 6
+expect = 498
 tol = 2
