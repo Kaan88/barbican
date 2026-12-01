@@ -9,6 +9,7 @@
 //! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod composing;
+mod contacts_view;
 mod files_view;
 mod list_head;
 mod reading;
@@ -69,6 +70,8 @@ pub enum Fid {
     Comp(super::composer::Part),
     /// The Files view, or the composer's Files picker over it.
     Files,
+    /// The Files view's sidebar, the Contacts view and its sidebar.
+    FilesSide, Contacts, ContactsSide,
     /// The settings page (U8).
     Settings,
     /// A part of the list's head or selection bar.
@@ -237,6 +240,8 @@ pub struct Shell {
     settings_page: Option<super::settings_page::Page>,
     /// The Files view and the composer's Files picker (v21).
     files: files_view::FilesUi,
+    /// The Contacts view (v27).
+    contacts: contacts_view::ContactsUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
     /// from the rail's avatar, as the mockups' mail-3pane).
     show_head: bool,
@@ -368,6 +373,7 @@ impl Shell {
             composer: None,
             settings_page: None,
             files: Default::default(),
+            contacts: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
             storage_at: None,
@@ -492,6 +498,7 @@ impl Shell {
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         self.files_reset();
+        self.contacts_reset();
         crate::compose::clear_identities();
         self.undo = None;
         self.comp.rcpt = None;
@@ -1442,6 +1449,7 @@ impl Shell {
             }
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
+            Target::Rail(RailItem::Contacts) => self.open_contacts(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
@@ -1517,6 +1525,7 @@ impl Shell {
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
             Pick::File(t) => return self.files_tool(cx, t),
+            Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
@@ -1886,6 +1895,7 @@ impl Shell {
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
+        if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -2155,6 +2165,8 @@ impl Shell {
         let head_stops = if list { self.head_stops() } else { Vec::new() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
         let files_side = self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() && !folded;
+        let contacts_on = self.contacts_owns_side();
+        let files_side = files_side || (contacts_on && !folded);
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -2180,6 +2192,9 @@ impl Shell {
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
         if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
+        if files_side && !contacts_on { f.add_in_group(Fid::GSide, Fid::FilesSide); }
+        if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
+        if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         f.end_frame();
     }
 
@@ -2325,6 +2340,7 @@ impl Shell {
         cx.frost(p, f.side);
         if !self.has_folders() { return; }
         if self.settings_side() { return self.draw_settings_list(p, f); }
+        if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
         if self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() {
             if !self.folded() { return; }
@@ -2531,6 +2547,7 @@ impl Shell {
         }
         if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
         if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
+        if self.view == RailItem::Contacts && self.contacts.page.is_some() { return self.draw_contacts(p, f, focused); }
         if self.view != RailItem::Mail {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
@@ -2735,6 +2752,10 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.contacts_event(cx, &event) {
             self.after(cx);
             return;
         }
