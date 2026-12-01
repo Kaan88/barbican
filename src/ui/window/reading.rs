@@ -1210,6 +1210,8 @@ impl Shell {
                 self.refresh_banners();
                 cx.request_redraw_all();
             }
+            // Settings > Reading > Attachment click action: a click saves it, or opens it
+            Part::Att(i) if settings::str_pref("mailAttachmentAction", "preview") == "download" => self.save_att(cx, i as usize),
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),

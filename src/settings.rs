@@ -407,6 +407,31 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
     })
 }
 
+/// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
+/// nothing is worse than none). Each has the reason. A test keeps every other row with a key
+/// read by some code (`every_shown_row_is_read_somewhere`).
+pub const NOT_APPLICABLE: [(&str, &str); 16] = [
+    ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
+    ("proInterface", "an experimental Bulwark layout"),
+    ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
+    ("debugMode", "no log viewer; crashes are written by the crash guard"),
+    ("rtlEditingSupport", "the composer has no paragraph direction button yet"),
+    ("showOnboardingOnNewDevices", "no introductory tour in the desktop app"),
+    ("uiStyle", "Bulwark's web styles (Bento, Nordic); the look is the Theme and Accent rows"),
+    ("keepAppsLoaded", "the web app's tabs; the apps here are views of one window"),
+    ("swipeRightAction", "touch screens only"),
+    ("swipeLeftAction", "touch screens only"),
+    ("listColumns", "the message list has no table mode yet (needs the toolkit table in the list)"),
+    ("messageListOrderScope", "the list order presets are not offered, so there is no scope to choose"),
+    ("sidebarAccountSwitcher", "the same switch as 'Show account header in sidebar' (sidebarAccountHead)"),
+    ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
+    ("showSharedMailAccounts", "shared mailboxes are not listed in the sidebar yet"),
+    ("compactSharedMailboxes", "shared mailboxes are not listed in the sidebar yet"),
+];
+
+/// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
+pub fn not_applicable(key: &str) -> bool { NOT_APPLICABLE.iter().any(|(k, _)| *k == key) }
+
 /// Bulwark ALL_HOVER_ACTIONS that mdmail's rows can run (the tag picker needs a menu).
 pub const HOVER_ACTIONS: [(&str, &str); 5] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read"), ("archive", "Archive"), ("spam", "Spam")];
 
@@ -650,7 +675,7 @@ impl Settings {
     /// Numeric pref; tolerates numbers stored as strings.
     pub fn int(&self, key: &str, default: i64) -> i64 { get_int(&self.prefs, key, default) }
 
-    fn tab_list(&self) -> Vec<(String, String, String, String, i32)> {
+    pub(crate) fn tab_list(&self) -> Vec<(String, String, String, String, i32)> {
         // id, label, group, icon, indent
         let mut out = vec![];
         for t in self.schema["tabs"].as_array().unwrap() {
@@ -705,6 +730,7 @@ impl Settings {
             let desc = &r["desc"].as_str().unwrap_or("").replace("{appName}", "mdmail");
             let key = r["key"].as_str().filter(|k| !k.is_empty()).or_else(|| key_for_label(label)).unwrap_or("");
             let (label, desc) = (label.as_str(), desc.as_str());
+            if not_applicable(key) { continue; }
             match kind {
                 "section" => out.push(row("section", "", label, desc)),
                 // Settings > Files: one synced object (Bulwark filesSettings, src/files_view.rs)
@@ -833,18 +859,6 @@ impl Settings {
                 };
                 if tab == "appearance" {
                     out.insert(1.min(out.len()), sel_pref("fontSize", "Text size", "Size of text across the app."));
-                }
-                if tab == "message_list" {
-                    // Bulwark hoverActions / hoverActionsMode / hoverActionsCorner
-                    out.push(row("section", "", "Hover actions", "The buttons that appear on a message when the pointer is over it."));
-                    let on = self.hover_actions();
-                    for (id, name) in HOVER_ACTIONS {
-                        out.push(toggle(&format!("hoverAction:{id}"), name, "", on.iter().any(|a| a == id)));
-                    }
-                    out.push(sel_pref("hoverActionsMode", "Show them", "In the row replaces the time; floating shows them over a corner of the row."));
-                    if self.str("hoverActionsMode", "inline") == "floating" {
-                        out.push(sel_pref("hoverActionsCorner", "Corner", ""));
-                    }
                 }
                 if tab == "composing" {
                     out.push(row("section", "", "Sending", ""));
@@ -1276,6 +1290,41 @@ mod tests {
 /// hot paths (admin tables, dashboard tooltips).
 pub fn h12() -> bool {
     current().get("timeFormat").and_then(|v| v.as_str()) == Some("12h")
+}
+
+/// Bulwark's "Date format region" (dateLocale): "auto" and "en-GB" write the day first, "en-US"
+/// the month first, "iso" year-month-day. Anything else is "auto".
+pub fn date_locale() -> String {
+    let l = str_pref("dateLocale", "auto");
+    if ["iso", "en-GB", "en-US"].contains(&l.as_str()) { l } else { "auto".into() }
+}
+
+/// chrono pattern of a calendar date in the chosen region; `year` adds the year, `weekday` the
+/// abbreviated weekday in front ("Tue 18 Nov 2026", "Tue Nov 18, 2026", "2026-11-18").
+pub fn date_pattern(locale: &str, year: bool, weekday: bool) -> String {
+    let day = match (locale, year) {
+        ("iso", true) => "%Y-%m-%d",
+        ("iso", false) => "%m-%d",
+        ("en-US", true) => "%b %-d, %Y",
+        ("en-US", false) => "%b %-d",
+        (_, true) => "%d %b %Y",
+        (_, false) => "%d %b",
+    };
+    if weekday { format!("%a {day}") } else { day.to_string() }
+}
+
+/// The all-numeric date of "Always full date" in the chosen region.
+pub fn numeric_date_pattern(locale: &str) -> &'static str {
+    match locale { "iso" => "%Y-%m-%d", "en-US" => "%m/%d/%Y", _ => "%d/%m/%Y" }
+}
+
+/// The time of day as the timeFormat setting writes it.
+pub fn clock_pattern(h12: bool) -> &'static str { if h12 { "%-I:%M %p" } else { "%H:%M" } }
+
+/// A message's date and time as the reader and the thread show it, following the date region and
+/// the time format: "Tue 18 Nov 2026, 14:03".
+pub fn long_stamp(t: &chrono::DateTime<chrono::Local>) -> String {
+    t.format(&format!("{}, {}", date_pattern(&date_locale(), true, true), clock_pattern(h12()))).to_string()
 }
 
 /// The running program's settings (the one object every settings change goes through), so a change

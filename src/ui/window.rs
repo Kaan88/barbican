@@ -731,10 +731,21 @@ impl Shell {
     /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
-        if self.open.as_deref() != Some(id) { self.tab = Tab::All; }
+        let changed = self.open.as_deref() != Some(id);
+        if changed { self.tab = Tab::All; }
+        // Settings > Message list > Clear search when switching folders: off keeps the search and
+        // runs it again in the folder opened (the same folder, or an emptied search, still clears)
+        let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
+            && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
+        if keep_search {
+            let text = self.searching.clone().unwrap_or_default();
+            let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
+            let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+            return self.load_list(cx, filter, hits);
+        }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
             self.search.field_mut().set_text("");
             self.timers.cancel(Timer::Search);
@@ -2576,6 +2587,8 @@ impl Shell {
                 focused: self.focus.is_focused(Fid::Reader) && focused,
                 pointer_in: f.reader.contains(px, py),
                 high_contrast: hc,
+                labels: settings::bool_pref("showToolbarLabels", true),
+                quick_reply: settings::bool_pref("quickReplyEnabled", true),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };

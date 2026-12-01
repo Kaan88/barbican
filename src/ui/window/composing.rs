@@ -146,7 +146,7 @@ impl Shell {
         let head = composer::InlineHead {
             name: crate::mail::sender(m),
             preview: m["preview"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
-            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
+            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", crate::settings::date_pattern(&crate::settings::date_locale(), false, false), crate::settings::clock_pattern(crate::settings::h12()))).to_string()).unwrap_or_default(),
         };
         self.open_composer(cx, kind.label(), &of, o, true);
         if let Some(k) = self.composer.as_mut() {

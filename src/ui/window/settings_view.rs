@@ -263,6 +263,28 @@ impl Shell {
                 });
                 crate::trustbook::apply_pending(done, c);
             }
+            // Contacts > Import / Export: the vCard file flows of the Contacts view
+            "contacts.import" => { self.open_contacts(); self.contacts_import_pick(); }
+            "contacts.export" => { self.open_contacts(); self.contacts_export(cx, None); }
+            // Composing > Default mail app
+            "mailapp.register" | "mailapp.unregister" => {
+                let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
+                crate::mailto::refresh_default();
+                self.status = r.unwrap_or_else(|e| e);
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+            }
+            // About > Updates (the default profile only)
+            "desktop.update.check" => {
+                if crate::updater::enabled() { crate::updater::check(true); self.status = "Checking for updates\u{2026}".into(); } else { self.status = crate::updater::NOT_THIS_PROFILE.into(); }
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+            }
+            "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
+            "desktop.update.restart" => {
+                self.status = match crate::updater::approve_next_start() {
+                    Ok(()) => "The update installs the next time mdmail starts: quit it and start it again.".into(),
+                    Err(e) => e,
+                };
+            }
             k if k.starts_with("server.") && self.settings_page.as_ref().is_some_and(|p| p.waits_for_server()) => {
                 self.status = sp::SERVER_WAIT.into();
             }

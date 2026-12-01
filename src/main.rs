@@ -71,6 +71,8 @@ mod security;
 mod server_settings;
 mod settings;
 mod settings_sync;
+#[cfg(test)]
+mod settings_wiring_tests;
 mod sieve;
 mod templates;
 mod tplflow;
@@ -650,7 +652,7 @@ pub(crate) fn thread_lines(c: &jmap::Client, id: &str) -> Option<(Option<String>
     let rows = list.iter().map(|m| ThreadLine {
         id: unified::same_source(id, m["id"].as_str().unwrap_or("")),
         sender: mail::sender(m),
-        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
+        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", settings::date_pattern(&settings::date_locale(), false, false), settings::clock_pattern(settings::h12()))).to_string()).unwrap_or_default(),
         preview: mail::clean_preview(m["preview"].as_str().unwrap_or("")),
         current: m["id"] == unified::real_id(id),
         unread: m["keywords"]["$seen"].as_bool() != Some(true),
@@ -803,12 +805,46 @@ fn body_html(m: &Value) -> String {
 pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
         (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
-        (_, Some(t)) => gsearch::mailbox_search_filter(&t, None, mail::role_id),
+        (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
         (Some(m), None) if m == unified::FOLDER_ID => json!({"unified": true}),
         (Some(m), None) => json!({"inMailbox": m}),
         _ => json!({}),
+    }
+}
+
+/// The filter of a typed search (Settings > Message list > Search in): "folder" looks in the open
+/// folder (all of them when none is open), anything else in every folder except Spam and Trash;
+/// an `in:` operator in the query always names its folder.
+fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
+    if scope == "folder" {
+        return match folder {
+            Some(f) if f != "__scheduled" => mail::folder_filter(f, Some(text)),
+            _ => gsearch::mailbox_search_filter(text, None, mail::role_id),
+        };
+    }
+    let p = gsearch::parse(text);
+    if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
+    gsearch::global_mail_filter(&p, mail::role_id)
+}
+
+#[cfg(test)]
+mod search_scope_tests {
+    use super::*;
+
+    fn roles(r: &str) -> Option<String> { Some(format!("mb-{r}")) }
+
+    #[test]
+    fn a_search_looks_in_the_open_folder_or_everywhere_but_junk_and_trash() {
+        let in_folder = mail::folder_filter("inbox1", Some("cats"));
+        assert_eq!(search_filter(Some("inbox1"), "cats", "folder"), in_folder);
+        assert!(in_folder.to_string().contains("inbox1"));
+        // "all": no folder condition, Spam and Trash left out (the roles are the mailbox ids here)
+        let all = gsearch::global_mail_filter(&gsearch::parse("cats"), roles);
+        assert!(all.to_string().contains("inMailboxOtherThan") && !all.to_string().contains("inbox1"));
+        // no folder open: the folder scope falls back to every folder
+        assert!(!search_filter(None, "cats", "folder").to_string().contains("inbox1"));
     }
 }
 
