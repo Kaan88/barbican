@@ -31,6 +31,11 @@ impl Shell {
             crate::server_settings::claim(&self.srv, &client.state_key(), &client.username, &client.base);
             page.srv = Some(self.srv.clone());
             page.load();
+        } else if demo::mockups() {
+            // the mockups' addresses (Account > Your addresses), read from no server
+            page.srv = Some(crate::server_settings::demo_identities());
+            page.server_ready = true;
+            page.load();
         }
         self.settings_page = Some(page);
         self.settings_server_tab = String::new();
@@ -124,11 +129,33 @@ impl Shell {
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
             Act::Say(s) => self.status = s,
             Act::Button(key) => self.settings_button(cx, &key),
+            Act::IdentMenu { key, anchor, flags } => self.open_ident_menu(cx, &key, anchor, &flags),
         }
         // what the page did meanwhile (text typed on a row left by this change)
         let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
         for a in more { self.settings_act(cx, a); }
         self.settings_server_load();
+        cx.request_redraw_all();
+    }
+
+    /// An address's overflow menu (Account > Your addresses): Set as primary (not on the primary,
+    /// which has no menu) and Delete, which the server may refuse for an address it keeps.
+    fn open_ident_menu(&mut self, cx: &mut Cx<'_, Msg>, key: &str, anchor: Rect, flags: &[String]) {
+        use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+        let Some(id) = key.strip_prefix("server.ident.edit:") else { return };
+        let has = |f: &str| flags.iter().any(|x| x == f);
+        let mut items: Vec<MarkedItem<Pick>> = vec![];
+        if has(IDENT_SET_PRIMARY) {
+            items.push(Item::new(Pick::Ident(format!("server.ident.primary:{id}"), false), "Set as primary").icon(icons::STAR).into());
+        }
+        let armed = has(IDENT_ARMED);
+        let delete = Item::new(Pick::Ident(format!("server.ident.delete:{id}"), !armed), if armed { "Click again to delete" } else { "Delete" })
+            .icon(icons::DELETE).enabled(has(IDENT_DELETE));
+        items.push(delete.danger());
+        let mut m = Menu::new_marked(items, anchor.right(), anchor.bottom(), true).min_width(190.0);
+        if anchor.w > 0.0 { m = m.around(anchor); }
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(m);
         cx.request_redraw_all();
     }
 
@@ -167,7 +194,7 @@ impl Shell {
     }
 
     /// A row's button.
-    fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+    pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
             "signout" => { self.leave_settings(); self.sign_out(cx); }
             "a11y.reset" => {
@@ -419,6 +446,12 @@ impl Shell {
             // presses the row's control where it is drawn (after a frame)
             "press" => {
                 let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings press N".into() };
+                // an address row: its Edit button
+                if let Some(r) = page.rows.get(i).filter(|r| r.kind == "identity") {
+                    let a = Act::Button(r.key.clone());
+                    self.settings_act(cx, a);
+                    return format!("ok {}", self.status);
+                }
                 let fi = page.rows.iter().take(i).filter(|r| crate::ui::settings_page::form_row(0, r).is_some()).count();
                 let r = page.form.control_rect(fi);
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
@@ -426,6 +459,14 @@ impl Shell {
                 self.settings_act(cx, a);
                 self.settings_act(cx, b);
                 format!("ok {}", self.status)
+            }
+            // more N: the overflow menu of address row N
+            "more" => {
+                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings more N".into() };
+                let a = page.open_identity_menu(i);
+                if a == Act::None { return "error no overflow menu on that row".into(); }
+                self.settings_act(cx, a);
+                "ok".into()
             }
             "nav" => {
                 // a row out of view is scrolled to first: only a whole, drawn row is pressed

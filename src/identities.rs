@@ -324,22 +324,13 @@ pub fn update_patch(old: &Value, f: &Form, plain_only: bool) -> Value {
     p
 }
 
-/// The one-line summary of an identity in the list (the manager's additional info).
-pub fn summary(i: &Value, primary: bool) -> String {
-    let mut parts: Vec<String> = vec![];
-    let email = i["email"].as_str().unwrap_or("");
-    if i["name"].as_str().is_some_and(|n| !n.trim().is_empty()) { parts.push(email.to_string()); }
-    if primary { parts.push("Primary".into()); }
+/// The second line of an address on the Account page: the address, then a short hint of what is set
+/// on it (a Reply-To, a signature).
+pub fn hint(i: &Value) -> String {
+    let mut parts: Vec<String> = vec![i["email"].as_str().unwrap_or("").to_string()];
     let rt = list_text(&i["replyTo"]);
     if !rt.is_empty() { parts.push(format!("Reply-to {rt}")); }
-    let bcc = list_text(&i["bcc"]);
-    if !bcc.is_empty() { parts.push(format!("Bcc {bcc}")); }
-    let sig = plain_signature(i);
-    if !sig.is_empty() {
-        let line: String = sig.lines().next().unwrap_or("").chars().take(60).collect();
-        parts.push(format!("Signature: {line}{}", if sig.lines().count() > 1 || sig.chars().count() > 60 { "…" } else { "" }));
-    }
-    if !may_delete(i) { parts.push("This identity cannot be deleted".into()); }
+    if !plain_signature(i).is_empty() { parts.push("Signature".into()); }
     parts.join(" · ")
 }
 
@@ -658,7 +649,6 @@ mod tests {
         // it sorts with the ones that cannot be deleted, ahead of the aliases
         let v: Vec<String> = sort_identities(&[b.clone(), a.clone(), c.clone()], "ann@example.test").iter().map(|i| i["id"].as_str().unwrap().to_string()).collect();
         assert_eq!(v, ["a", "c", "b"]);
-        assert!(summary(&a, false).contains("cannot be deleted"));
     }
 
     #[test]
@@ -736,9 +726,10 @@ mod tests {
     }
 
     #[test]
-    fn the_list_summary() {
-        let i = json!({"name": "Ann", "email": "a@example.test", "bcc": [{"email": "b@example.test"}], "textSignature": "Ann\nSales", "mayDelete": false});
-        let s = summary(&i, true);
-        assert_eq!(s, "a@example.test · Primary · Bcc b@example.test · Signature: Ann… · This identity cannot be deleted");
+    fn the_list_hint() {
+        let i = json!({"name": "Ann", "email": "a@example.test", "replyTo": [{"email": "r@example.test"}], "textSignature": "Ann
+Sales", "mayDelete": false});
+        assert_eq!(hint(&i), "a@example.test · Reply-to r@example.test · Signature");
+        assert_eq!(hint(&json!({"email": "b@example.test"})), "b@example.test");
     }
 }
