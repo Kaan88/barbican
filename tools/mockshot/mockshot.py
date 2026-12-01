@@ -195,7 +195,7 @@ class App:
     every moment the foreground window belongs to the app, with the command being run then.
     """
 
-    def __init__(self, exe, out, port, profile):
+    def __init__(self, exe, out, port, profile, demo="1"):
         self.exe, self.out, self.port = exe, out, port
         self.cmd = "(start)"
         self.foreground = []  # (seconds since start, command running)
@@ -206,7 +206,7 @@ class App:
         root.mkdir(parents=True, exist_ok=True)
         if not port_free(port):
             raise SystemExit(f"mockshot: port {port} is taken: another app would be driven")
-        env = dict(os.environ, BARBICAN_AUTOMATION="1", BARBICAN_DEMO="1", BARBICAN_PROFILE=profile,
+        env = dict(os.environ, BARBICAN_AUTOMATION="1", BARBICAN_DEMO=demo, BARBICAN_PROFILE=profile,
                    BARBICAN_AUTOMATION_PORT=str(port), BARBICAN_SHOTS_DIR=str(out),
                    APPDATA=str(root), LOCALAPPDATA=str(root), TEMP=str(root), TMP=str(root),
                    WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"))
@@ -278,7 +278,10 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     """Returns (notes, came to the front, failed): any failed note fails the screen."""
     shot = out / f"{screen}-app.png"
     shot.unlink(missing_ok=True)  # never check a stale capture
-    app = App(exe, out, port, "mockshot")
+    # the mail screens run on the mockup data set (the mockups' own senders, folders and tags), the
+    # rest on the old demo; a probe file may say `demo = "1"` or `demo = "mockups"`
+    demo = cfg.get("demo") or ("mockups" if str(cfg.get("mock", screen)).startswith("mail-") else "1")
+    app = App(exe, out, port, "mockshot", demo)
     notes, failed = [], False
     try:
         app.send("sleep 1.5")

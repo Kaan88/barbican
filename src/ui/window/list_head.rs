@@ -28,7 +28,7 @@ impl Tab {
 pub enum SelAct { Archive, Delete, Read, Move, Tag, Spam }
 
 impl SelAct {
-    const ALL: [SelAct; 6] = [SelAct::Archive, SelAct::Delete, SelAct::Read, SelAct::Move, SelAct::Tag, SelAct::Spam];
+    pub(super) const ALL: [SelAct; 6] = [SelAct::Archive, SelAct::Delete, SelAct::Read, SelAct::Move, SelAct::Tag, SelAct::Spam];
     fn icon(self) -> &'static str {
         match self {
             SelAct::Archive => icons::ARCHIVE, SelAct::Delete => icons::DELETE, SelAct::Read => icons::UNREAD,

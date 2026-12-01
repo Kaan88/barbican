@@ -1,0 +1,201 @@
+//! The mockup data set of the demo (`BARBICAN_DEMO=mockups`): the messages, folders and tags the
+//! mockups in `docs/mockups/` show (mail-3pane, mail-densities, mail-multiselect, mail-tag), so a
+//! screen can be put next to its mockup. The old demo (`BARBICAN_DEMO=1`) is untouched. Everything
+//! is made up (example.com / example.org / example.net) and built in: no picture or file comes
+//! from the network.
+use serde_json::{json, Value};
+
+/// One file: (name, type, size).
+type File = (&'static str, &'static str, u64);
+
+/// One list row of the mockup.
+pub struct Row {
+    pub name: &'static str,
+    pub email: &'static str,
+    pub subject: &'static str,
+    pub preview: &'static str,
+    /// Local time of day.
+    pub at: (u32, u32),
+    /// Days before today.
+    pub days: i64,
+    pub unread: bool,
+    pub star: bool,
+    pub files: &'static [File],
+    /// The conversation's size (the count pill).
+    pub thread: usize,
+    pub tags: &'static [&'static str],
+}
+
+const PDF: &str = "application/pdf";
+const XLS: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const JPG: &str = "image/jpeg";
+
+const fn row(name: &'static str, email: &'static str, subject: &'static str, preview: &'static str, at: (u32, u32), days: i64,
+    unread: bool, star: bool, files: &'static [File], thread: usize, tags: &'static [&'static str]) -> Row {
+    Row { name, email, subject, preview, at, days, unread, star, files, thread, tags }
+}
+
+pub const ROWS: [Row; 12] = [
+    row("Ada Fernwood", "ada.fernwood@example.com", "Q3 planning: draft agenda for Thursday",
+        "Here is the draft agenda. I moved the budget review to the start so we can finish by 11.", (10, 42), 0, true, true,
+        &[("Q3-agenda-draft.pdf", PDF, 182_000), ("Budget-2026.xlsx", XLS, 64_000), ("lake-house.jpg", JPG, 1_160_000)], 4, &["work"]),
+    row("Delia Marsh", "delia.marsh@example.org", "Re: Venue for the team offsite",
+        "The lake house has room for twelve and a kitchen. They hold the date until Friday.", (9, 15), 0, true, false, &[], 3, &[]),
+    row("The Example Digest", "digest@news.example.net", "This week: twelve small tools worth a look",
+        "A calendar that fits in a terminal, a font viewer and a tiny image tool.", (8, 1), 0, false, false, &[], 1, &["news"]),
+    row("Example Billing", "billing@example.net", "Your invoice for November is ready",
+        "Invoice INV-20481 for 14.00 EUR is attached. No action is needed.", (7, 30), 0, false, false,
+        &[("INV-20481.pdf", PDF, 41_000)], 1, &["receipts"]),
+    row("Elio Brandt", "elio.brandt@example.com", "Photos from Saturday",
+        "Uploaded the good ones. The one by the bridge came out better than I thought.", (18, 20), 1, false, true,
+        &[("bridge.jpg", JPG, 1_160_000)], 1, &[]),
+    row("Hana Ito", "hana.ito@example.org", "Contract review: two questions",
+        "Clause 4.2 still says thirty days. Was that on purpose, or did the edit get lost?", (15, 5), 1, true, false, &[], 2, &["work", "urgent"]),
+    row("Example Rail", "tickets@rail.example.net", "Your tickets: Wed 2 Dec, 07:48",
+        "Coach 5, seat 41. Show this code at the gate. Changes are free until 06:00.", (12, 10), 2, false, false,
+        &[("tickets.pdf", PDF, 88_000)], 1, &["travel"]),
+    row("Gus Halloran", "gus.halloran@example.com", "Book club, December pick",
+        "Three votes for the lighthouse one. If nobody objects by Sunday that's it.", (9, 40), 2, false, false, &[], 1, &[]),
+    row("Lena Sorrel", "lena.sorrel@example.org", "Re: Server move checklist",
+        "Done with steps 1 to 6. DNS is the last one, I'll do it tonight after ten.", (21, 3), 3, false, false, &[], 6, &[]),
+    row("Ivo Petrak", "ivo.petrak@example.net", "Lunch on Wednesday?",
+        "There's a new place by the station. They do soup and bread and not much else.", (11, 50), 4, false, false, &[], 1, &[]),
+    row("Juno Ashby", "juno.ashby@example.com", "Slides for the workshop",
+        "v3 attached. I cut the history part and kept the demo short.", (16, 25), 5, false, false,
+        &[("workshop-v3.pdf", PDF, 920_000)], 1, &[]),
+    row("Kit Morrow", "kit.morrow@example.net", "Your parcel is on its way",
+        "Expected Thursday between 9 and 13. Track it with the link below.", (10, 5), 5, false, false, &[], 1, &[]),
+];
+
+/// The tags of the mockups' sidebar and picker: (id, label, colour).
+pub const TAGS: [(&str, &str, &str); 6] = [
+    ("work", "Work", "blue"), ("urgent", "Urgent", "red"), ("receipts", "Receipts", "green"),
+    ("travel", "Travel", "purple"), ("news", "News", "teal"), ("family", "Family", "orange"),
+];
+
+/// The folders the mockups' sidebar shows: (key, name, parent, role, messages, unread).
+pub const TREE: [(&str, &str, &str, &str, usize, usize); 11] = [
+    ("inbox", "Inbox", "", "inbox", 12, 12),
+    ("drafts", "Drafts", "", "drafts", 2, 2),
+    ("sent", "Sent", "", "sent", 8, 0),
+    ("archive", "Archive", "", "archive", 40, 0),
+    ("junk", "Spam", "", "junk", 3, 3),
+    ("trash", "Trash", "", "trash", 5, 0),
+    ("projects", "Projects", "", "", 4, 4),
+    ("q3", "Q3 report", "projects", "", 6, 0),
+    ("offsite", "Offsite", "projects", "", 3, 1),
+    ("receipts", "Receipts", "", "", 9, 0),
+    ("travel", "Travel", "", "", 5, 0),
+];
+
+/// The received time of row `k`: its local time of day, `days` days before the local day of `now`
+/// (never later than a minute before `now`, so a morning run still lists it as received).
+fn received(now: i64, k: usize) -> chrono::DateTime<chrono::Utc> {
+    use chrono::{Duration, Local, TimeZone};
+    let r = &ROWS[k];
+    let today = Local.timestamp_opt(now, 0).single().unwrap_or_else(Local::now).date_naive();
+    let day = today - Duration::days(r.days);
+    let at = day.and_hms_opt(r.at.0, r.at.1, 0).and_then(|t| Local.from_local_datetime(&t).earliest()).map(|t| t.timestamp()).unwrap_or(now - 3600);
+    let at = at.min(now - 60 - k as i64 * 60);
+    chrono::DateTime::from_timestamp(at, 0).unwrap_or_default()
+}
+
+fn stamp(t: chrono::DateTime<chrono::Utc>) -> String { t.format("%Y-%m-%dT%H:%M:%SZ").to_string() }
+
+/// Inbox message `k` as Email/get returns it.
+pub fn message(k: usize, mailbox: &str, now: i64) -> Value {
+    let r = &ROWS[k];
+    let at = stamp(received(now, k));
+    let mut keywords = serde_json::Map::new();
+    if !r.unread { keywords.insert("$seen".into(), json!(true)); }
+    if r.star { keywords.insert("$flagged".into(), json!(true)); }
+    for t in r.tags { keywords.insert(format!("$label:{t}"), json!(true)); }
+    let files: Vec<Value> = r.files.iter().enumerate().map(|(i, (n, ty, size))| {
+        let blob = if *ty == JPG { crate::ui::demo::DEMO_IMAGE_BLOB.to_string() } else { format!("demo-blob-{k}-{i}") };
+        json!({"name": n, "type": ty, "size": size, "disposition": "attachment", "blobId": blob})
+    }).collect();
+    json!({
+        "id": format!("{mailbox}-m{k}"),
+        "threadId": format!("{mailbox}-t{k}"),
+        "mailboxIds": {mailbox: true},
+        "keywords": keywords,
+        "from": [{"name": r.name, "email": r.email}],
+        "to": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
+        "subject": r.subject, "preview": r.preview,
+        "receivedAt": at, "sentAt": at,
+        "size": 4_000 + files.iter().filter_map(|f| f["size"].as_u64()).sum::<u64>(),
+        "hasAttachment": !files.is_empty(),
+        "attachments": files,
+    })
+}
+
+/// Each conversation's size in the list (the mockup's count pills).
+pub fn thread_sizes(mailbox: &str) -> std::collections::HashMap<String, usize> {
+    ROWS.iter().enumerate().map(|(k, r)| (format!("{mailbox}-t{k}"), r.thread)).collect()
+}
+
+/// The open message: the list row's values with its body. The first is the mockup's message with
+/// its quote; the rest are short.
+pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
+    let mut m = message(k, mailbox, now);
+    let first = ROWS[k].name.split(' ').next().unwrap_or("").to_string();
+    let text = if k == 0 {
+        m["to"] = json!([{"name": "Robin Ashgrove", "email": "robin@example.com"}, {"name": "Basil Quarry", "email": "basil.quarry@example.com"}, {"name": "Delia Marsh", "email": "delia.marsh@example.org"}]);
+        concat!(
+            "Hi Robin,\n\n",
+            "Here is the draft agenda for Thursday. I moved the budget review to the start so we can finish by 11, and left twenty minutes at the end for the offsite plans.\n\n",
+            "1. Budget review (Basil)\n2. Hiring plan for Q1 (Delia)\n3. Server move: what is left (Lena)\n4. Offsite: venue and dates\n\n",
+            "If anything is missing, add it to the file before Wednesday evening. The budget sheet is attached; the numbers in column F are still estimates.\n\n",
+            "Thanks,\nAda\n\n",
+            "On Tue 24 Nov, Robin Ashgrove wrote:\n> Could you send the agenda a day or two early this time?").to_string()
+    } else {
+        format!("Hi Robin,\n\n{}\n\nThanks,\n{first}", ROWS[k].preview)
+    };
+    m["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+    m["htmlBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+    m["bodyValues"] = json!({"1": {"value": text}});
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_796_000_000;
+
+    #[test]
+    fn the_rows_are_the_mockups_in_order_newest_first() {
+        let times: Vec<String> = (0..ROWS.len()).map(|k| message(k, "a0-inbox", NOW)["receivedAt"].as_str().unwrap().to_string()).collect();
+        assert!(times.windows(2).all(|w| w[0] > w[1]), "{times:?}");
+        let m = message(0, "a0-inbox", NOW);
+        assert_eq!(m["from"][0]["name"], "Ada Fernwood");
+        assert_eq!(m["keywords"]["$flagged"], true);
+        assert_eq!(m["keywords"]["$label:work"], true);
+        assert!(m["keywords"]["$seen"].is_null());
+        assert_eq!(m["attachments"].as_array().unwrap().len(), 3);
+        assert_eq!(thread_sizes("a0-inbox")["a0-inbox-t11"], 1);
+        assert_eq!(thread_sizes("a0-inbox")["a0-inbox-t8"], 6);
+    }
+
+    #[test]
+    fn the_open_message_has_its_quote_and_no_remote_content() {
+        let m = body(0, "a0-inbox", NOW);
+        let text = m["bodyValues"]["1"]["value"].as_str().unwrap();
+        assert!(text.contains("Budget review (Basil)") && text.contains("\n> Could you send"));
+        assert!(!text.contains("http") && m["headers"].is_null());
+        assert_eq!(m["to"].as_array().unwrap().len(), 3);
+        for k in 0..ROWS.len() {
+            let m = body(k, "a0-inbox", NOW);
+            let e = m["from"][0]["email"].as_str().unwrap();
+            assert!(e.ends_with("example.com") || e.ends_with("example.org") || e.ends_with("example.net"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_tree_and_the_tags_are_the_sidebars() {
+        assert_eq!(TREE[0].5, 12);
+        assert!(TREE.iter().all(|t| t.5 <= t.4));
+        assert_eq!(TAGS.iter().map(|t| t.1).collect::<Vec<_>>(), ["Work", "Urgent", "Receipts", "Travel", "News", "Family"]);
+        for r in &ROWS { for t in r.tags { assert!(TAGS.iter().any(|x| x.0 == *t), "{t}"); } }
+    }
+}

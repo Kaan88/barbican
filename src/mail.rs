@@ -504,7 +504,8 @@ fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
             _ => t.format("%d %b").to_string(),
         },
         "full" => format!("{} {hm}", t.format("%d/%m/%Y")),
-        _ => match days { 0 => hm, 1..=6 => format!("{} {hm}", t.format("%a")), _ => t.format("%d %b").to_string() },
+        // the mockups' list: the time today, "Yesterday", then the weekday, then the date
+        _ => match days { 0 => hm, 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => t.format("%d %b").to_string() },
     }
 }
 

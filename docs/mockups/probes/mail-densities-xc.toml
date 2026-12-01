@@ -1,0 +1,16 @@
+# A3 densities: the xc density of the app, next to the four columns of F/mail-densities (measured by tools/mockshot/densities.py).
+# Density choices (settings-schema.json): 0 Extra compact, 1 Compact, 2 Regular, 3 Comfortable; the rows step checks it.
+mock = "mail-densities"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set 5 0", "settings rows ?? 5 select density Extra compact Density", "settings close", "sleep 0.5"]
+
+# no avatar tile at compact: no coloured pixels where the regular avatar column is (column x + 20..52)
+[[probe]]
+id = "A3.compact-no-avatar"
+pkg = "A3"
+kind = "absent"
+rect = [310, 90, 332, 780]
+on_mock = { rect = [385, 90, 407, 780] }
+saturated = 60
+min_run = 12
+max = 0

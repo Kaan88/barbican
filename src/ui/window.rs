@@ -906,6 +906,7 @@ impl Shell {
     /// mark are dropped.
     fn close_reader(&mut self, _cx: &mut Cx<'_, Msg>) {
         self.reader.clear(self.mlist.selected_count());
+        self.reader.many_from = self.selected_from();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
@@ -913,6 +914,20 @@ impl Shell {
 
     /// The list's selection changed: one message opens (with the pane on), several show their
     /// count, none empties the reader.
+    /// Who the selected messages are from: "A, B and C" (the first three kinds, "and N more" after).
+    fn selected_from(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for i in self.mlist.sel.iter() {
+            if let Some(r) = self.mlist.rows.get(i) { if !names.contains(&r.sender.as_str()) { names.push(&r.sender); } }
+        }
+        match names.len() {
+            0 => String::new(),
+            1 => format!("From {}", names[0]),
+            2 | 3 => format!("From {} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+            n => format!("From {}, {} and {} more", names[0], names[1], n - 2),
+        }
+    }
+
     fn selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.pane_off { return; }
         match self.mlist.single().map(|m| m.id.clone()) {

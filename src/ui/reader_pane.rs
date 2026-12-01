@@ -246,6 +246,8 @@ pub enum Part {
     ThreadMore,
     /// Reply all's menu half.
     ReplyMenu,
+    /// The selection summary's button `n` (the order of `list_head::SelAct::ALL`).
+    Sel(u8),
 }
 
 /// What the pane shows.
@@ -336,6 +338,8 @@ pub struct Reader {
     pub draw_ms: Option<f64>,
     pub hover: Option<Tool>,
     pub hover_part: Option<Part>,
+    /// "Ada Fernwood, Hana Ito and Elio Brandt": who the selected messages are from.
+    pub many_from: String,
     pub selecting: bool,
     /// The body shows in the HTML view (else as text).
     pub html: bool,
@@ -371,6 +375,7 @@ impl Reader {
             draw_ms: None,
             hover: None,
             hover_part: None,
+            many_from: String::new(),
             selecting: false,
             html: false,
             banners: Vec::new(),
@@ -605,6 +610,73 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
     }
 }
 
+/// The selection summary (mockup mail-multiselect): three stacked cards, "N emails selected", who
+/// they are from, the actions as buttons and the selection keys.
+fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, n: usize) {
+    let pal = cols.pal;
+    let gap = 14.0;
+    // the buttons: (icon, label, a chevron after it); wrapped at 420 px with 8 px between
+    let acts: [(&str, &str, bool); 5] = [(icons::ARCHIVE, "Archive", false), (icons::DELETE, "Delete", false),
+        (icons::UNREAD, "Mark as read", false), (icons::MOVE_TO, "Move to", true), (icons::TAG, "Tag", true)];
+    let (bh, bgap, maxw) = (32.0, 8.0, 420.0);
+    let widths: Vec<f32> = acts.iter().map(|(_, l, chev)| 41.0 + 16.0 + 8.0 + p.measure(Face::Ui, m.text, l) + if *chev { 21.0 } else { 0.0 }).collect();
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut x = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        if x > 0.0 && x + bgap + w > maxw { rows.push(Vec::new()); x = 0.0; }
+        x += if x > 0.0 { bgap } else { 0.0 } + w;
+        rows.last_mut().unwrap().push(i);
+    }
+    let btn_h = rows.len() as f32 * bh + (rows.len() as f32 - 1.0) * bgap;
+    let total = 96.0 + gap + 24.0 + gap + 20.0 + gap + btn_h + gap + 20.0;
+    let mut y = (area.cy() - total / 2.0).max(area.y + 8.0);
+    // the stack of three cards, 90 x 60 each, 12 px apart both ways, in a 120 x 96 box
+    let bx = area.cx() - 60.0;
+    for i in 0..3 {
+        let card = Rect::new(bx + 10.0 + 12.0 * i as f32, y + 12.0 * i as f32, 90.0, 60.0);
+        p.frame(card, m.radius + 3.0, pal.pane, pal.line);
+    }
+    y += 96.0 + gap;
+    let head = format!("{n} emails selected");
+    p.text_center(Face::Semibold, 18.0, Rect::new(area.x, y, area.w, 24.0), &head, pal.text);
+    y += 24.0 + gap;
+    p.text_center(Face::Ui, m.text, Rect::new(area.x + 12.0, y, (area.w - 24.0).max(0.0), 20.0), &rd.many_from, pal.muted);
+    y += 20.0 + gap;
+    for row in &rows {
+        let w: f32 = row.iter().map(|i| widths[*i]).sum::<f32>() + (row.len() as f32 - 1.0) * bgap;
+        let mut x = area.cx() - w / 2.0;
+        for &i in row {
+            let r = Rect::new(x, y, widths[i], bh);
+            let hot = rd.hover_part == Some(Part::Sel(i as u8));
+            p.frame(r, m.radius, if hot { pal.hover } else { pal.pane }, pal.line);
+            let (icon, label, chev) = acts[i];
+            p.icon(icon, 16.0, r.x + 20.5 + 8.0, r.cy(), pal.text);
+            p.text(Face::Ui, m.text, r.x + 20.5 + 24.0, r.cy(), label, pal.text, r.w);
+            if chev { p.icon(icons::DOWN, 10.0, r.right() - 20.5 - 4.0, r.cy(), pal.muted); }
+            rd.geo.parts.push((Part::Sel(i as u8), r));
+            x += widths[i] + bgap;
+        }
+        y += bh + bgap;
+    }
+    y += gap - bgap;
+    // the keys: "Shift + click selects a range, Ctrl + click adds one, Ctrl A selects all"
+    let size = m.text_small;
+    let key = |p: &mut Painter, x: f32, label: &str| -> f32 {
+        let w = (p.measure(Face::Ui, size, label) + 14.0).max(24.0);
+        let k = Rect::new(x, y, w, 20.0);
+        p.frame(k, 4.0, pal.hover, pal.line);
+        p.text_center(Face::Ui, size, k, label, pal.text);
+        w
+    };
+    let parts: [(bool, &str); 8] = [(true, "Shift"), (false, " + click selects a range, "), (true, "Ctrl"), (false, " + click adds one, "),
+        (true, "Ctrl"), (true, "A"), (false, " selects all"), (false, "")];
+    let width: f32 = parts.iter().map(|(k, t)| if *k { (p.measure(Face::Ui, size, t) + 14.0).max(24.0) + 3.0 } else { p.measure(Face::Ui, size, t) }).sum();
+    let mut x = area.cx() - width / 2.0;
+    for (is_key, t) in parts {
+        if is_key { x += key(p, x, t) + 3.0; } else { x += p.text(Face::Ui, size, x, y + 10.0, t, pal.muted, area.w); }
+    }
+}
+
 /// Draws the pane in `area`.
 pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look) {
     let t0 = Instant::now();
@@ -636,8 +708,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         }
         Shown::Many(n) => {
             rd.geo = Geo::default();
-            let t = format!("{n} messages selected");
-            centre(p, &[(&t, Face::Semibold, pal.text), ("Archive, delete, move or tag them with the keys or the list's context menu.", Face::Ui, pal.muted)]);
+            rd.geo.view = area;
+            draw_many(p, cols, m, area, rd, n);
             p.restore(clip);
             return;
         }
@@ -661,9 +733,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let w = view.w;
     let pad = 24.0;
     let web = rd.html && rd.shown == Shown::Ready;
-    let mut y = 16.0;
+    // the subject sits 18 px under the toolbar (kit .rhead padding), as the mock measures
+    let mut y = 18.0;
     let subject_y = y;
-    y += 34.0;
+    y += 32.0;
     let bar_y = y;
     if !top { y += m.toolbar_h + 4.0; }
     // the conversation, collapsed: all of it when short or opened, else the first, "N more" and

@@ -16,6 +16,10 @@ const PREFIX: &str = "$label:";
 
 /// The seven colour tags a new account starts with (Bulwark DEFAULT_KEYWORDS).
 pub fn defaults() -> Vec<TagDef> {
+    // the mockup demo (`BARBICAN_DEMO=mockups`): the tags the mockups show
+    if crate::ui::demo::mockups() {
+        return crate::ui::demo_mock::TAGS.iter().map(|(id, l, c)| TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect();
+    }
     [("red", "Red"), ("orange", "Orange"), ("yellow", "Yellow"), ("green", "Green"), ("blue", "Blue"), ("purple", "Purple"), ("pink", "Pink")]
         .iter().map(|(id, l)| TagDef { id: (*id).into(), label: (*l).into(), color: (*id).into() }).collect()
 }

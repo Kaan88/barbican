@@ -788,3 +788,30 @@ live updates while the view is open, a confirm before delete for good.
 * The picker closes only on a press beside it; the streamed upload fails when the file cannot be
   read again; the download's part file is a `PartGuard`; a vanished move target is no move; a
   reload asked while one runs follows it; the Move list has the keys while open; no F2 in the trash.
+
+## v24-a mail and densities (2026-12-01)
+
+* `BARBICAN_DEMO=mockups` (automation, throwaway profile only; `1` is unchanged): `ui/demo_mock.rs`
+  has the 12 inbox rows of the mail mockups (senders, subjects, previews, times, tags, unread, stars,
+  clips, thread counts), the folder tree and counts (Inbox 12, Drafts 2, Spam 3, Projects 4,
+  Offsite 1), the tags (Work, Urgent, Receipts, Travel, News, Family) and Ada Fernwood's open
+  message (quote, 3 attachment cards, picture built in, no banner). Account 0 only. mockshot runs
+  `mail-*` mocks on it (a probe file may say `demo = "1"`: mail-thread does).
+* Densities: probe files `mail-densities-{xc,regular,comfortable}` beside `mail-densities`
+  (compact). One-line rows: the sender column is 160 px always (the subjects line up; the old code
+  shrank it per row), marks 25 px apart and 12 from the time (kit `.mrow.dense` gap 12).
+* List date label "Yesterday" / weekday (mock) instead of "Mon 18:20" in the default format.
+* List pane 381 wide (splitter 665 with the sidebar's own 1 px), date heading 3 px up, reader
+  subject 2 px down. `tools/mockshot/measure.py OUT SCREEN NAME x0 y0 x1 y1 [@ ay0 ay1]..` prints ink
+  runs of a band in the mock and the app.
+* A5.icon-tile: the app lacked the element (it drew two lines of text). The reader now draws the
+  mockup's summary: stacked cards, "N emails selected", "From ...", Archive / Delete / Mark as read /
+  Move to / Tag buttons (they do what the selection bar does) and the key hints.
+* Probes fixed: A2.subject-size (the mock's own subject, 393), A1 on the mockup message, the tag
+  probe opens the menu with `tool tag`.
+* Left: the mock's rows are 76 or 78 high (a chip row is taller), the toolkit list has one row
+  height; panes have a 1 px top border in the mock (y 40) the app lacks; the list/sidebar edge is
+  1 px left (sidebar, v24-b); reader: no tag chip after the subject, no quote bar, star tile, "Save to
+  Files", the cards' more button; the paragraph gaps (plain text vs HTML in the mock). mail-tag: the
+  menu opens (`shell` says so) but the capture does not show it, so B5.flyout-w cannot pass.
+  mail-thread A4.card-h (40 vs 48) was already failing.

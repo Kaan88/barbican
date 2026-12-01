@@ -339,7 +339,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
 
 fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
     p.fill(r, pal.page);
-    p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() + 2.0, text, pal.muted, r.w - 32.0);
+    p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() - 1.0, text, pal.muted, r.w - 32.0);
 }
 
 /// How a row is drawn: selected, under the pointer (pressed), the keyboard's, and whether the
@@ -377,16 +377,18 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let y = b.cy();
         let x = if st.ticks { draw_tick(p, &pal, tick_rect(r), st.selected); tick_rect(r).right() + 10.0 } else { b.x + 14.0 };
         let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
-        let mx = marks(p, &pal, row, right - tw - 6.0, y);
-        // the sender column gives way first so the subject keeps some room; the preview goes before either
-        let col_w = if mx - x >= 300.0 { 160.0 } else { 160.0_f32.min(((mx - x) * 0.4).max(60.0)).min((mx - x - 12.0).max(0.0)) };
+        // the kit's `.mrow.dense` is a flex row with a 12 px gap: the clip, the star and the time sit 12 apart
+        let mx = marks(p, &pal, row, right - tw - 12.0, y, 25.0);
+        // the sender column is 160 px (`.mrow.dense .from`) whatever the marks and the time take, so the
+        // subjects line up; the subject is what gives way (the kit's flex shrink)
+        let col_w = 160.0_f32.min((mx - x - 12.0).max(0.0));
         p.text(strong, size, x, y, &sender, sender_c, col_w);
         let sx = x + col_w + 12.0;
-        let room = (mx - sx - 4.0).max(0.0);
+        let room = (mx - sx).max(0.0);
         if room > 0.0 {
             let sw = p.text(strong, size, sx, y, &row.subject, pal.text, room.min(((b.w - 26.0) * 0.48).max(80.0)));
             let px = sx + sw + 12.0;
-            if mx - px > 40.0 { p.text(Face::Ui, size, px, y, &row.preview, pal.muted, mx - px - 6.0); }
+            if mx - px > 40.0 { p.text(Face::Ui, size, px, y, &row.preview, pal.muted, mx - px); }
         }
         return;
     }
@@ -410,7 +412,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     };
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
-    let mx = marks(p, &pal, row, right - tw - 6.0, y1);
+    let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
     p.text(strong, m.text, x, y1, &sender, sender_c, mx - x - 4.0);
     // line 2: subject and the conversation's size
     let mut sx = right;
@@ -464,14 +466,14 @@ fn draw_tick(p: &mut Painter, pal: &Palette, t: Rect, on: bool) {
 }
 
 /// The star and the clip, right to left from `mx`; answers where they end.
-fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32) -> f32 {
+fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: f32) -> f32 {
     if row.flagged {
         p.icon(icons::STAR, 13.0, mx - 6.0, y, [0xc2, 0x8a, 0x00]);
-        mx -= 19.0;
+        mx -= step;
     }
     if row.attach {
         p.icon(icons::CLIP, 13.0, mx - 6.0, y, pal.muted);
-        mx -= 19.0;
+        mx -= step;
     }
     mx
 }

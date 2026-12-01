@@ -1053,6 +1053,10 @@ impl Shell {
             }
             Part::ThreadMore => self.reader.thread_all = true,
             Part::ReplyMenu => self.reply_menu(cx),
+            // the selection summary's buttons do what the selection bar's do
+            Part::Sel(i) => if let Some(a) = super::list_head::SelAct::ALL.get(i as usize) {
+                self.head_part(cx, super::list_head::HeadPart::Sel(*a));
+            },
         }
         cx.request_redraw_all();
     }

@@ -1,0 +1,14 @@
+# A3 densities: the comfortable density of the app, next to the four columns of F/mail-densities (measured by tools/mockshot/densities.py).
+# Density choices (settings-schema.json): 0 Extra compact, 1 Compact, 2 Regular, 3 Comfortable; the rows step checks it.
+mock = "mail-densities"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set 5 3", "settings rows ?? 5 select density Comfortable Density", "settings close", "sleep 0.5"]
+
+# the window shows the accent (compose, badge) at this density; the density itself is checked by the settings step
+[[probe]]
+id = "A3.accent-present"
+pkg = "A3"
+kind = "present"
+rect = [0, 40, 1279, 799]
+token = "--accent"
+min = 20

@@ -137,12 +137,11 @@ ctol = 4
 expect = 76
 tol = 1
 
-# subject 22 px: ink width of the demo's first subject, 'This week: twelve small tools worth a look', Segoe UI Semibold: 386 at 20 px, 420 at 22 (PIL metrics); the mock's 'Q3 planning: draft agenda for Thursday' is 393 at 22
+# subject 22 px: ink width of 'Q3 planning: draft agenda for Thursday' (the mockup demo opens it, as the mock does), Segoe UI Semibold: 393 at 22
 [[probe]]
 id = "A2.subject-size"
 pkg = "A2"
 kind = "ink-width"
-rect = [680, 100, 1180, 128]
-on_mock = { rect = [680, 100, 1090, 134], expect = 393 }
-expect = 420
+rect = [680, 100, 1090, 134]
+expect = 393
 tol = 8

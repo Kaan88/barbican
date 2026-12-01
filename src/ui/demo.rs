@@ -20,9 +20,18 @@ pub fn allowed(asked: bool, automation: bool, profile: &str) -> bool {
 
 /// This process runs on the demo source.
 pub fn enabled() -> bool {
-    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1");
+    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1" || v == "mockups");
     allowed(asked, crate::automation::enabled(), crate::profile::current())
 }
+
+/// The mockup data set runs (`BARBICAN_DEMO=mockups`, `demo_mock`): the first account's Inbox,
+/// folders and tags are what `docs/mockups/` shows.
+pub fn mockups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups") && enabled())
+}
+
+fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 
 /// A made-up account.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +88,7 @@ const TREE: [Spec; 20] = [
 /// The second and third accounts get smaller trees: the first few folders, fewer messages.
 fn tree_of(account: usize) -> Vec<Spec> {
     match account {
+        0 if mockups() => super::demo_mock::TREE.iter().map(|&(k, n, p, r, c, _)| (k, n, p, r, c)).collect(),
         0 => TREE.to_vec(),
         _ => TREE.iter().filter(|s| s.3 != "" || ["projects", "receipts", "q3"].contains(&s.0))
             .map(|&(k, n, p, r, c)| (k, n, p, r, c / (account * 3))).collect(),
@@ -91,7 +101,9 @@ fn mailbox_id(account: usize, key: &str) -> String { format!("a{account}-{key}")
 pub fn mailboxes(account: usize) -> Vec<Value> {
     tree_of(account).iter().enumerate().map(|(i, &(key, name, parent, role, n))| {
         let id = mailbox_id(account, key);
-        let unread = (0..n).filter(|&k| !seen(account, &id, k, role)).count();
+        let mut unread = (0..n).filter(|&k| !seen(account, &id, k, role)).count();
+        // the mockups' counts (12 in the Inbox, 2 drafts, 3 in Spam)
+        if mockups() && account == 0 { unread = super::demo_mock::TREE.iter().find(|t| t.0 == key).map(|t| t.5).unwrap_or(unread); }
         json!({
             "id": id,
             "name": name,
@@ -183,6 +195,7 @@ fn gap_secs(n: usize) -> i64 { (2 * 365 * 24 * 3600 / n.max(1) as i64).clamp(600
 /// Message `k` (0 is the newest) of a folder, as Email/get returns it, received relative to
 /// `now` (seconds since the epoch).
 pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
+    if account == 0 && is_mock_inbox(mailbox) && k < super::demo_mock::ROWS.len() { return super::demo_mock::message(k, mailbox, now); }
     let role = role_of(account, mailbox);
     let n = total(account, mailbox);
     let gap = gap_secs(n);
@@ -288,6 +301,7 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
     let k: usize = k.parse().ok()?;
     let account: usize = mailbox.strip_prefix('a')?.split('-').next()?.parse().ok()?;
     if k >= total(account, mailbox) { return None; }
+    if account == 0 && is_mock_inbox(mailbox) { return Some(super::demo_mock::body(k, mailbox, now)); }
     let mut m = message(account, mailbox, k, now);
     let r = seed(account, mailbox, k, 3);
     let from = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
@@ -507,6 +521,7 @@ pub fn page(account: usize, mailbox: &str, pos: usize, n: usize, now: i64) -> Li
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
+    if account == 0 && is_mock_inbox(mailbox) { threads = super::demo_mock::thread_sizes(mailbox); }
     ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
 }
 

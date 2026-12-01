@@ -101,7 +101,7 @@ impl Metrics {
         sidebar_w: 232.0,
         sidebar_min: 180.0,
         strip_w: 52.0,
-        list_w: 380.0,
+        list_w: 381.0,
         list_min: 280.0,
         reader_min: 320.0,
         head_h: 48.0,
