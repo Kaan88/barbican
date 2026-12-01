@@ -464,7 +464,7 @@ fn run(c: &Client, steps: &[Step], props: impl Fn(&str) -> Option<Value>) -> Out
 /// The properties a view loads per type (`None`: all).
 pub fn view_props(view: View, ty: &str) -> Option<Value> {
     match view {
-        View::Calendar => Some(if ty == "Calendar" { json!(crate::calendar::CAL_PROPS.to_vec()) } else { Value::Null }),
+        View::Calendar => (ty == "Calendar").then(|| json!(crate::calendar::CAL_PROPS.to_vec())),
         View::Files => Some(json!(crate::files::PROPS.to_vec())),
         View::Contacts | View::Identities => None,
     }

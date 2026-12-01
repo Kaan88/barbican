@@ -760,8 +760,7 @@ impl Shell {
                 let val = val.to_string();
                 let r = page.panel_do(|tp| match what {
                     "title" => tp.set_title(&val),
-                    "notes" => tp.set_notes(&val.replace("\n", "
-")),
+                    "notes" => tp.set_notes(&val.replace("\\n", "\n")),
                     "prio" => tp.set_priority(val.parse().unwrap_or(0)),
                     "done" => tp.set_done(val != "off"),
                     "repeat" => tp.set_repeat(val.parse().unwrap_or(0)),

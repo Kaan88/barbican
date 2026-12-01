@@ -9,7 +9,7 @@
 //! (chips inside the field's frame) with suggestions from the contacts and the people written to
 //! (`recipients::suggest`).
 //!
-//! Not here: the time zone picker (the mockup cuts it: times are in the Windows zone) and "Add
+//! Not here: the time zone picker (the mockup cuts it: a new event is in the local zone; an event in another zone keeps it and the editor says so, with "Your time") and "Add
 //! video call" (the mockup draws it, but nothing in the app or the server says what link it
 //! would add, so it would do nothing).
 
@@ -975,6 +975,8 @@ impl Editor {
         toggle::draw_toggle(p, pal, tg, &self.all_day, toggle::Look { hovered: self.hover == Some(EHit::AllDay), ..Default::default() });
         p.text(Face::Ui, 13.0, tg.right() + 8.0, y + ROW / 2.0, "All day", pal.text, 60.0);
         self.hits.push((EHit::AllDay, Rect::new(tg.x, y, tg.w + 70.0, ROW)));
+        let hint = if self.all_day.on() { String::new() } else { match &self.tz { Some(z) if z.as_str() != crate::agent::local_tz() => format!("{z} · {}", ce::your_time(self.start_dt(), self.end_dt(), false, z)), _ => String::new() } };
+        if !hint.is_empty() { p.text(Face::Ui, 12.0, x0 + 32.0, y + ROW + 8.0, &hint, pal.muted, 520.0); }
         y += ROW + GAP;
         // repeat and reminders
         self.icon_row(p, pal, x0, y, icons::RELOAD);
@@ -1130,6 +1132,55 @@ mod tests {
     }
 
     fn dt(s: &str) -> NaiveDateTime { crate::recurrence::parse_local(s).unwrap() }
+
+    #[test]
+    fn an_event_in_another_zone_says_so_and_shows_your_time() {
+        let ev = json!({"@type": "Event", "title": "NY", "start": "2026-06-10T09:00:00", "duration": "PT1H", "timeZone": "America/New_York", "calendarIds": {"c1": true}});
+        let e = Editor::edit(ev, String::new(), None, &cals(), vec![]);
+        assert_eq!(e.tz.as_deref(), Some("America/New_York"));
+        let hint = ce::your_time(e.start_dt(), e.end_dt(), false, "America/New_York");
+        if crate::agent::local_tz() == "America/New_York" { assert!(hint.is_empty()); } else { assert!(hint.starts_with("Your time: "), "{hint}"); }
+    }
+
+    /// Against the local Stalwart (alice): an event in another zone opens on its own clock with
+    /// the zone and "Your time"; an edited task (steps, priority, repeat) persists. Cleans up.
+    /// `cargo test live_cal_editor -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_cal_editor() {
+        use crate::cal_extra as cx;
+        let c = crate::jmap::Client::connect("http://localhost:18090", "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in");
+        let acc = c.account_for("urn:ietf:params:jmap:calendars");
+        let l = crate::calendar::fetch_all(&c).expect("loaded");
+        let sid = l.cals.iter().find(|c| c["isDefault"] == true).or(l.cals.first()).and_then(|c| c["id"].as_str()).expect("a calendar").to_string();
+        let local = crate::agent::local_tz();
+        let zone = if local == "America/New_York" { "Asia/Tokyo" } else { "America/New_York" };
+        let id = ce::create(&c, &acc, json!({"@type": "Event", "title": "Zone probe", "start": "2030-06-10T09:00:00", "duration": "PT1H", "timeZone": zone, "calendarIds": {sid.clone(): true}}), false).expect("event created");
+        let tid = ce::create(&c, &acc, json!({"@type": "Task", "title": "Task probe", "calendarIds": {sid.clone(): true}}), false).expect("task created");
+        let l = crate::calendar::fetch_all(&c).unwrap();
+        let ev = l.events.iter().find(|e| e["title"] == "Zone probe").cloned().expect("event read back");
+        let e = Editor::edit(ev, String::new(), None, &l.cals, vec![]);
+        let hint = ce::your_time(e.start_dt(), e.end_dt(), false, e.tz.as_deref().unwrap());
+        eprintln!("zone {zone}, local {local}: editor shows {} with hint {hint:?}", e.start_dt());
+        assert_eq!(e.tz.as_deref(), Some(zone));
+        assert_eq!(e.start_dt().time().hour(), 9);
+        assert!(hint.starts_with("Your time: "));
+        let task = l.events.iter().find(|e| e["title"] == "Task probe").cloned().expect("task read back");
+        let old = cx::task_form(Some(&task));
+        let mut new = old.clone();
+        new.priority = 1; new.repeat = 2; new.steps = vec![("one".into(), true), ("two".into(), false)];
+        let patch = cx::task_patch(&old, &new, &local);
+        ce::update(&c, task["id"].as_str().unwrap(), patch, false).expect("task updated");
+        let l = crate::calendar::fetch_all(&c).unwrap();
+        let task = l.events.iter().find(|e| e["title"] == "Task probe").cloned().unwrap();
+        let back = cx::task_form(Some(&task));
+        eprintln!("task read back: priority {} repeat {} steps {:?}", back.priority, back.repeat, back.steps);
+        let ok = back.priority == 1 && back.repeat == 2 && back.steps == new.steps;
+        for i in [id, tid] { let _ = ce::destroy(&c, &i, false); }
+        let l = crate::calendar::fetch_all(&c).unwrap();
+        eprintln!("left over: {}", l.events.iter().filter(|e| e["title"] == "Zone probe" || e["title"] == "Task probe").count());
+        assert!(ok);
+    }
 
     #[test]
     fn a_new_event_is_built_from_the_fields() {
