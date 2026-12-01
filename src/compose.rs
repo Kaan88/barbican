@@ -184,6 +184,7 @@ fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
     }).collect()).unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 
 fn text_of(m: &Value) -> String {

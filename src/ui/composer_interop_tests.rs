@@ -401,3 +401,20 @@ fn the_sanitizer_keeps_clients_markup_and_drops_what_runs() {
         assert!(!c.contains(gone), "{gone} gone: {c}");
     }
 }
+
+#[test]
+fn plain_text_only_sends_replies_and_forwards_as_text_with_the_quote_lines() {
+    let _scope = crate::settings::CacheScope::new();
+    crate::settings::set_pref("plainTextMode", json!(true));
+    for kind in [ComposeKind::Reply, ComposeKind::Forward] {
+        let mut m = fixture("gmail-chain3");
+        m["attachments"] = json!([{"cid": "<logo@example.org>", "blobId": "BLOGO", "type": "image/png", "name": "logo.png", "size": 3, "disposition": "inline"}]);
+        let out = reply_kind(kind, &m, if kind == ComposeKind::Reply { "Mine." } else { "" }, How::Fold);
+        assert!(out.html.is_none(), "{kind:?}: text only");
+        assert!(out.inline.is_empty(), "{kind:?}: no cid images");
+        assert!(out.text.contains("level three"), "{kind:?}: the quote is in the text\n{}", out.text);
+        if kind == ComposeKind::Reply { assert!(out.text.contains("> > > > level three") || out.text.contains("> level"), "{}", out.text); }
+    }
+    crate::settings::set_pref("plainTextMode", json!(false));
+    assert!(reply_to(&fixture("gmail"), "x", How::Fold).html.is_some());
+}

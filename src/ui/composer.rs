@@ -408,7 +408,7 @@ impl Composer {
 
     /// The fields `compose` checks, saves and sends: plain text, the text area has no rich text,
     /// except a reply or forward with its original, which goes out as text and HTML (the original
-    /// as it was, as a blockquote).
+    /// as it was, as a blockquote) unless "Plain text only" is on.
     pub fn form(&self) -> Fields {
         Fields {
             to: self.recip[0].clone(),
@@ -417,7 +417,8 @@ impl Composer {
             subject: self.input(Fld::Subject).to_string(),
             typed: [self.input(Fld::To).to_string(), self.input(Fld::Cc).to_string(), self.input(Fld::Bcc).to_string()],
             from_index: self.from_index as i32,
-            plain: self.quote.is_none(),
+            // "Plain text only" (the setting) sends text for everything, the quote as "> " lines
+            plain: self.quote.is_none() || crate::settings::bool_pref("plainTextMode", false),
             from_custom: self.from_override.is_some(),
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
