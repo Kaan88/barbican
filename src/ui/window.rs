@@ -8,10 +8,12 @@
 //! inbox" still only say so. U5: the reader's HTML view, banners, actions, menus, picker,
 //! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
 //! notifications, reminders and server notices are in `system` (window/system.rs).
+mod centre;
 mod composing;
 mod contacts_view;
 mod files_view;
 mod list_head;
+mod overlays;
 mod reading;
 mod searching;
 mod settings_view;
@@ -158,6 +160,10 @@ pub struct Shell {
     background: bool,
     session: Session,
     accounts: Vec<Account>,
+    /// A switch to another live account is running on its worker (a second one waits), and the
+    /// message to open once it lands.
+    switching: bool,
+    switch_then: Option<crate::notify::MailRef>,
     active: usize,
     shared: crate::Shared,
     tree: FolderTree,
@@ -265,6 +271,8 @@ pub struct Shell {
     desk: super::desk::Desk,
     /// The live session's reminder runner.
     reminders: Option<crate::reminders::Runner>,
+    /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
+    ov: overlays::Overlays,
 }
 
 /// The line under the list with the reading pane off.
@@ -320,6 +328,8 @@ impl Shell {
             background: background::wanted(),
             session: Session::Restoring,
             accounts: Vec::new(),
+            switching: false,
+            switch_then: None,
             active: 0,
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
@@ -385,6 +395,7 @@ impl Shell {
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
             reminders: None,
+            ov: Default::default(),
         }
     }
 
@@ -440,6 +451,7 @@ impl Shell {
 
     fn start_demo(&mut self, cx: &mut Cx<'_, Msg>) {
         self.demo_now = chrono::Utc::now().timestamp();
+        if demo::mockups() { self.seed_centre(); }
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account { name: a.name, email: a.email, unread: demo::inbox_unread(i) }).collect();
         self.switch_demo(cx, 0);
@@ -474,6 +486,52 @@ impl Shell {
             };
             restore_worker(&st, v, Some(source));
         });
+    }
+
+    /// Another remembered account (the switcher's row `i`): its saved sign-in connects on a
+    /// worker while this session stays up (a failure keeps it), then the folders and the list
+    /// are the new account's.
+    fn switch_live(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
+        let Some(name) = self.accounts.get(i).map(|a| a.name.clone()) else { return };
+        let Some(v) = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(name.as_str())) else {
+            self.status = format!("{name} is not signed in here any more; add it again.");
+            return;
+        };
+        app::before_switch(&self.srv);
+        self.switching = true;
+        self.switch_then = then;
+        self.status = format!("Switching to {name}\u{2026}");
+        let st = self.shared.clone();
+        std::thread::spawn(move || switch_worker(&st, v));
+        cx.request_redraw_all();
+    }
+
+    /// "Add account": this session is put aside (its account stays signed in) and the form comes
+    /// up; Escape goes back to the account that was shown.
+    fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
+        app::add_account(&self.shared, &self.srv);
+        self.sign_in_needed(cx, String::new());
+        self.ov.adding = true;
+        self.signin.error = false;
+        self.signin.status = "Sign in to another account. Your other accounts stay signed in. Esc goes back.".into();
+        cx.request_redraw_all();
+    }
+
+    /// Escape on the form after "Add account": the remembered account again.
+    fn add_account_back(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ov.adding = false;
+        if self.demo { return self.start_demo(cx); }
+        self.signin = SignIn::default();
+        self.start_real();
+        cx.request_redraw_all();
     }
 
     /// "Try again" on the form after a restore that could not reach the server: the saved
@@ -534,6 +592,21 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// What the account that was shown leaves behind when another takes over.
+    fn account_left(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.drop_composer();
+        mail::forget_list();
+        self.timers.cancel(Timer::Push);
+        self.push_types.clear();
+        self.tree.clear();
+        self.open = None;
+        self.tree_scroll = 0.0;
+        self.view = RailItem::Mail;
+        self.clear_mail_view();
+        self.ov = Default::default();
+        cx.request_redraw_all();
+    }
+
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         self.mlist.replace(Vec::new());
@@ -564,6 +637,10 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
         // whatever ends the session ends its composer (nothing of it may go out through another)
         self.drop_composer();
         match &self.session {
@@ -1414,9 +1491,9 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.ov.modal(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()),
+            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
     }
 
@@ -1494,6 +1571,7 @@ impl Shell {
                 let r = layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
+            Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
             Target::Rail(RailItem::Contacts) => self.open_contacts(),
@@ -1573,6 +1651,7 @@ impl Shell {
             Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
+            Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
@@ -1589,9 +1668,15 @@ impl Shell {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
                 Session::Demo { .. } => self.switch_demo(cx, i),
-                _ => self.status = "Switching to another saved account comes with account management (not built yet).".into(),
+                Session::Live { .. } => self.switch_live(cx, i, None),
+                _ => {}
             },
-            Acct::Add | Acct::Manage => self.status = "Accounts are managed on the sign-in screen and in Settings (not built yet).".into(),
+            Acct::Add => self.add_account(cx),
+            Acct::Manage => {
+                self.go_view(cx, RailItem::Settings);
+                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
+                self.settings_server_load();
+            }
             Acct::Unified => self.status = "The unified inbox is turned on in Settings (not built yet).".into(),
             Acct::SignOut => self.sign_out(cx),
         }
@@ -1630,6 +1715,7 @@ impl Shell {
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         let Some(name) = k.name.clone() else { return };
+        if self.late_key(cx, &k) { return; }
         let focused = self.focus.focused();
         let plain = k.mods == Mods::default();
         match name {
@@ -1646,6 +1732,8 @@ impl Shell {
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
             KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
+            // Escape on the form that "Add account" opened: back to the account that was shown
+            KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
             // Bulwark's "c": a new message (a single key: off with singleKeyShortcuts)
             KeyName::Char('c') if plain && !k.repeat && settings::bool_pref("singleKeyShortcuts", true) && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
@@ -1752,7 +1840,15 @@ impl Shell {
                 self.mlist.select_all();
                 return self.selection_changed(cx);
             }
+            // Bulwark's j and k move the cursor, o opens (single keys: off with singleKeyShortcuts)
+            KeyName::Char('j') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Down,
+            KeyName::Char('k') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Up,
+            KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.pane_off => return self.open_full(cx),
             KeyName::Enter | KeyName::Space if self.pane_off => return self.open_full(cx),
+            KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => {
+                if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
+                return;
+            }
             KeyName::Enter => {
                 if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
                 return;
@@ -2014,6 +2110,10 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // palette, sheet, centre: open (or close) the overlays, for the shots
+            "palette" => { self.palette_toggle(cx); "ok".into() }
+            "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
+            "centre" => { self.centre_toggle(cx); "ok".into() }
             // state off|empty|loading|error: the mockups' pane states, for the shots (automation only)
             "state" => match states::Forced::parse(rest.trim()) {
                 Some(f) if crate::automation::enabled() => { self.forced = f; cx.request_redraw_all(); "ok".into() }
@@ -2154,6 +2254,8 @@ impl Shell {
             "search": self.search.text(),
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
             "menu": self.menu.is_some(),
+            "overlay": if self.ov.pal.is_some() { "palette" } else if self.ov.sheet.is_some() { "sheet" } else if self.ov.centre.is_some() { "centre" } else { "" },
+            "bell_unread": self.bell_unread(),
             "timers": super::timers::Timer::ALL.iter().filter(|t| self.timers.is_armed(**t)).map(|t| t.name()).collect::<Vec<_>>(),
         });
         // the list and the reader (U4b): a second object, the macro's recursion has a limit
@@ -2388,6 +2490,12 @@ impl Shell {
             // muted, the selected one in the text colour (the kit's .rail-btn, .rail-btn.on)
             p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), if on { pal.text } else { pal.muted });
             if it == RailItem::Mail { self.small_badge(p, r, inbox_unread, true, false); }
+            // the kit's .rail-btn .dot: 7 px in the accent, ringed with the title colour, 9 in from the corner
+            if it == RailItem::Notifications && self.bell_unread() > 0 {
+                let c = (r.right() - 9.0 - 3.5, r.y + 9.0 + 3.5);
+                p.rbox(Rect::new(c.0 - 5.5, c.1 - 5.5, 11.0, 11.0), 5.5, pal.title);
+                p.rbox(Rect::new(c.0 - 3.5, c.1 - 3.5, 7.0, 7.0), 3.5, pal.accent);
+            }
         }
     }
 
@@ -2734,6 +2842,38 @@ fn folder_icon(code: &str) -> &'static str {
     }
 }
 
+/// Switches to another remembered account (blocking: a worker thread): as a restore, but a
+/// failure only says so and the session in use stays.
+fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
+    let gen = app::session_gen();
+    let ended = || post::hop(|sh, cx| { sh.switching = false; sh.switch_then = None; cx.request_redraw_all(); });
+    let Some((res, v)) = app::restore_connect(v, true, None, gen) else { ended(); return };
+    let c = match res {
+        Ok(c) => c,
+        Err((msg, _)) => { post::hop(move |sh, cx| { sh.switching = false; sh.switch_then = None; sh.status = msg; cx.request_redraw_all(); }); return; }
+    };
+    let server = v["server"].as_str().unwrap_or("").to_string();
+    let user = v["user"].as_str().unwrap_or("").to_string();
+    let (remember, origin) = app::restored_remember(&v);
+    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { ended(); return };
+    let load = mail::fetch_mailboxes(&session.client, None);
+    let names = app::account_names();
+    post::hop(move |sh, cx| {
+        let held = sh.shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|x| Arc::ptr_eq(x, &session.client));
+        if !app::is_current(gen) || !held {
+            sh.drop_orphan(&session.client);
+            sh.switching = false;
+            sh.switch_then = None;
+            cx.request_redraw_all();
+            return;
+        }
+        sh.switching = false;
+        sh.account_left(cx);
+        sh.session_up(cx, session, load, names);
+        if let Some(r) = sh.switch_then.take() { sh.open_here(cx, r, true); }
+    });
+}
+
 /// Restores a remembered session (blocking: a worker thread) and brings it up, or shows the form
 /// with why not, and "Try again" when the server was only not reached.
 fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate::secrets::Source>) {
@@ -2781,6 +2921,18 @@ impl App for Shell {
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
+        // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
+        if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
+        // the palette and the shortcuts sheet are modal: every event is theirs
+        if self.palette_event(cx, &event) || self.sheet_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        // the notification centre, a popover: its card has the pointer, Escape closes it
+        if self.menu.is_none() && self.centre_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         if self.modal_event(cx, &event) {
             self.after(cx);
             return;
@@ -3108,6 +3260,8 @@ impl App for Shell {
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
+        self.draw_centre(cx, p);
+        self.draw_overlays(cx, p);
         if let Some(m) = self.menu.as_mut() {
             m.set_look(Self::menu_look());
             m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));

@@ -1068,3 +1068,13 @@ Checked by reading only: the invitation banner is built (reader.rs `Invite`, rea
 - No dashboard page: no mockup has one, and settings-shell says language, time zone, Sharing and Add-ons are cut. The other Bulwark sections (security, vacation audience and forward, files, contacts import) already exist.
 - Probes: skin-warm, skin-cool (page and pane colours of the theme against the mockups' skin tokens), settings-appearance light, dark and settings-shell still pass. Screenshots: `../review/img/v27-settings/`.
 - Left: the accent swatches, corner radius and shadow as the mockup's swatch and slider rows (the toolkit's form has choice rows only: ask for a swatch row and a slider row); menus joined to their control and the motion speed (Settings > Accessibility > Reduce motion has the on/off); the shadow strength applies to menus only (cards and dialogs draw the toolkit's fixed shadow); list columns, hover buttons in rows, Compose on the rail or floating, rail account list; the sidebar's Shared mailboxes.
+## v27-shell: palette, shortcuts sheet, account switcher, notification centre
+
+- Command palette (Ctrl+K): hosts the toolkit's `mdshared_ui::palette::Palette` (old pointer route); entries come from `palette::commands`, `mail::folder_rows` and `contacts::cards`; `window/overlays.rs`.
+- Shortcuts sheet (?): `shortcuts::help_rows` is trimmed to real bindings and a unit test (`every_help_key_is_a_real_binding`) ties each row to `resolve` or a named allowlist, so the sheet and the key handler cannot drift. j/k, o, c, Ctrl+1..4 and Ctrl+N (Mail only) added.
+- Account switcher: switch (`switch_worker` over `restore_connect(switching)`; a failure keeps the session), Add account (`app::add_account`, Esc returns), Manage accounts (Settings Account tab). Live switching is not exercised against the local Stalwart yet.
+- Notification centre (`window/centre.rs`): `notices::Center` gained kind and target; new mail, reminders and missed reminders are recorded; bell dot; Do not disturb. Demo seeds the mockup's entries in memory only.
+- Probes: mail-command-palette, mail-shortcuts, shell-notification-centre (dark pass; light has mock-side bad probes on pixel counts).
+- Toolkit asks: the palette's pointer route is deprecated and lacks the query box's edit menu; no neutral segment style (the centre's All/Mail/Calendar/System).
+- Not done: confirm dialog for permanent delete, empty/error/loading states beyond the existing ones.
+

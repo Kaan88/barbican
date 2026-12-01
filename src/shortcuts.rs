@@ -60,6 +60,8 @@ pub enum Action {
     Swallow,
     Palette,
     Help,
+    /// Ctrl+1..4: the app at that place of the rail (Mail, Calendar, Contacts, Files).
+    GoApp(usize),
     A11y,
     Refresh,
     Compose,
@@ -120,6 +122,9 @@ pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bo
     if alt && shift && !ctrl && l == "a" { return A11y; }
     if !ctrl && !alt && (t == F5 || t == F9) { return Refresh; }
     if ctrl && shift && !alt && l == "m" { return Compose; }
+    // Ctrl+N composes in Mail (Contacts' own Ctrl+N is a new contact)
+    if ctrl && !shift && !alt && l == "n" && place == Place::Mail { return Compose; }
+    if ctrl && !shift && !alt { if let Some(n) = l.chars().next().and_then(|c| c.to_digit(10)).filter(|n| (1..=4).contains(n) && l.len() == 1) { return GoApp(n as usize - 1); } }
     let single = is_single_key(t) && !ctrl && !alt;
     if single && !ctx.single_keys { return Pass; }
     if single && t == "?" && !(place == Place::Calendar && ctx.editor_open) { return Help; }
@@ -143,7 +148,10 @@ fn mail(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> Actio
             ("f", true) => if ctx.has_mail { Mail("forward") } else { Swallow },
             ("e", false) => FocusSearch,
             // Windows desktop key for Mark as read
-            ("q", false) => Mail("read!"),
+            ("q", false) => if ctx.has_mail { Mail("read!") } else { Pass },
+            ("u", false) => if ctx.has_mail { Mail("unread!") } else { Pass },
+            ("r", false) => if ctx.has_mail { Mail("reply") } else { Pass },
+            ("r", true) => if ctx.has_mail { Mail("reply-all") } else { Pass },
             ("z", false) => Undo,
             _ => Pass,
         };
@@ -159,6 +167,9 @@ fn mail(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> Actio
         _ if is_enter(t) || t == "o" => Open,
         "g" => ArmGo,
         "x" => if ctx.has_mail { ToggleSelect } else { Pass },
+        "c" => Compose,
+        "j" => Move(1),
+        "k" => Move(-1),
         // Bulwark's unadvertised alias of Shift+R
         "a" => if ctx.has_mail { Mail("reply-all") } else { Pass },
         _ => Pass,
@@ -253,15 +264,20 @@ pub struct Section(pub &'static str, pub &'static [Entry]);
 
 /// The keys mdmail handles, per app, in Bulwark's sections and words. The Windows desktop
 /// key comes first, then the page key (lib/keyboard-shortcuts shortcutKeyFor, host "windows").
-/// Rows mdmail has no feature for (schedule send, agenda, task list, proofreading) are left out.
+/// Only keys the window really acts on are listed (`tests::every_help_key_is_a_real_binding`
+/// holds the single keys and chords to `resolve`); rows mdmail has no feature for (schedule
+/// send, agenda, task list, proofreading, next unread) are left out.
 pub const MAIL_HELP: &[Section] = &[
     Section("Navigation", &[
-        Entry("j / ↓", "Next email"),
-        Entry("k / ↑", "Previous email"),
+        Entry("j / \u{2193}", "Next email"),
+        Entry("k / \u{2191}", "Previous email"),
         Entry("Enter / o", "Open email"),
         Entry("Esc", "Close / Deselect"),
-        Entry("n", "Next unread email"),
-        Entry("g → i / s / t / d / a", "Go to folder"),
+        Entry("g \u{2192} i", "Go to Inbox"),
+        Entry("g \u{2192} s", "Go to Starred"),
+        Entry("g \u{2192} t", "Go to Sent"),
+        Entry("g \u{2192} d", "Go to Drafts"),
+        Entry("g \u{2192} a", "Go to Archive"),
     ]),
     Section("Email Actions", &[
         Entry("Ctrl + R / r", "Reply"),
@@ -269,86 +285,66 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("Ctrl + F / Ctrl + Shift + F / f", "Forward"),
         Entry("s", "Toggle star"),
         Entry("e", "Archive"),
-        Entry("Del", "Delete"),
+        Entry("Del / #", "Delete"),
         Entry("Ctrl + U / u", "Mark as unread"),
         Entry("Ctrl + Q / Shift + I", "Mark as read"),
         Entry("!", "Report spam / Not spam"),
-        Entry("Ctrl + Z / z", "Undo the last action"),
+        Entry("v", "Move to"),
+        Entry("l", "Tag"),
+        Entry("Ctrl + Z", "Undo send"),
     ]),
     Section("Global", &[
         Entry("Ctrl + N / Ctrl + Shift + M / c", "Compose new email"),
         Entry("Ctrl + E / /", "Focus search"),
-        Entry("F9 / F5 / Shift + G", "Refresh emails"),
+        Entry("F9 / F5", "Refresh emails"),
         Entry("Ctrl + 1 / Ctrl + 2 / Ctrl + 3 / Ctrl + 4", "Go to Mail, Calendar, Contacts or Files"),
         Entry("Ctrl + A", "Select all"),
-        Entry("Shift + ↓ / Shift + ↑", "Extend selection down / up"),
-    ]),
-    Section("Threads", &[
-        Entry("x", "Select the conversation"),
+        Entry("Shift + \u{2193} / Shift + \u{2191}", "Extend selection down / up"),
     ]),
     Section("Composer", &[
         Entry("Ctrl + Enter", "Send email"),
-        Entry("Ctrl + S", "Save draft"),
-        Entry("Ctrl + K", "Insert link"),
-        Entry("Ctrl + Shift + C", "Show Cc"),
-        Entry("Ctrl + Shift + B", "Show Bcc"),
+        Entry("Ctrl + F", "Find in the message"),
+        Entry("Esc", "Close the composer"),
     ]),
 ];
 
+/// The calendar has no keys yet (the view is not built): the tab says so rather than list keys
+/// nothing handles. Fill it in, and add the tab to `every_help_key_is_a_real_binding`, with the view.
 pub const CALENDAR_HELP: &[Section] = &[
-    Section("Navigation", &[
-        Entry("←", "Previous day, week or month"),
-        Entry("→", "Next day, week or month"),
-        Entry("t", "Go to today"),
-    ]),
-    Section("Views", &[
-        Entry("d", "Day view"),
-        Entry("w", "Week view"),
-        Entry("m", "Month view"),
-    ]),
-    Section("Actions", &[
-        Entry("/", "Search events"),
-        Entry("n / c", "New event"),
-        Entry("e", "Edit event"),
-        Entry("Ctrl + Enter", "Save"),
-        Entry("Esc", "Close"),
-    ]),
-    Section("Global", &[
-        Entry("F5 / Ctrl + R", "Refresh"),
+    Section("Calendar", &[
+        Entry("", "The calendar is not available yet."),
     ]),
 ];
 
 pub const CONTACTS_HELP: &[Section] = &[
     Section("List", &[
-        Entry("↓ / ↑", "Next or previous contact"),
+        Entry("\u{2193} / \u{2191}", "Next or previous contact"),
         Entry("Home / End", "First or last"),
-        Entry("Enter", "Open the contact"),
-        Entry("Esc", "Clear the selection or search"),
+        Entry("Enter", "Edit the contact"),
+        Entry("Esc", "Clear the search"),
     ]),
     Section("Actions", &[
-        Entry("Del / Backspace", "Delete"),
-        Entry("Shift + F10", "Open the contact's menu"),
+        Entry("Ctrl + N", "New contact"),
+        Entry("Del", "Delete"),
+        Entry("F5", "Refresh"),
     ]),
     Section("Global", &[
-        Entry("/", "Search"),
+        Entry("Ctrl + F / /", "Search"),
     ]),
 ];
 
 pub const FILES_HELP: &[Section] = &[
     Section("List", &[
-        Entry("↓ / ↑", "Next or previous item"),
+        Entry("\u{2193} / \u{2191}", "Next or previous item"),
+        Entry("\u{2190} / \u{2192}", "Previous or next item (grid)"),
         Entry("Home / End", "First or last"),
         Entry("Enter", "Open"),
-        Entry("Esc", "Clear the selection or search"),
-        Entry("Alt + ↑", "Up a folder"),
+        Entry("Alt + \u{2191} / Backspace", "Up a folder"),
     ]),
     Section("Actions", &[
         Entry("F2", "Rename"),
-        Entry("Del / Backspace", "Delete"),
-        Entry("Ctrl + C", "Copy"),
-        Entry("Ctrl + X", "Cut"),
-        Entry("Ctrl + V", "Paste"),
-        Entry("Shift + F10", "Open the item's menu"),
+        Entry("Del", "Delete"),
+        Entry("F5", "Refresh"),
     ]),
 ];
 
@@ -558,6 +554,72 @@ mod tests {
         assert!(files.iter().any(|r| r.1 == "Open the command palette"));
         // general keys are listed once per tab
         assert_eq!(help_rows(1).iter().filter(|r| r.1 == "Show shortcuts").count(), 1);
+    }
+
+    /// A help row's key as `resolve` takes it: (text, shift, ctrl, alt).
+    fn parse_key(alt: &str) -> Option<(String, bool, bool, bool)> {
+        let (mut shift, mut ctrl, mut al) = (false, false, false);
+        let mut key = String::new();
+        for part in alt.split(" + ") {
+            match part.trim() {
+                "Ctrl" => ctrl = true,
+                "Shift" => shift = true,
+                "Alt" => al = true,
+                k => key = k.to_string(),
+            }
+        }
+        let text = match key.as_str() {
+            "Enter" => "\n".to_string(), "Esc" => ESC.into(), "Del" => DEL.into(), "Backspace" => BACKSPACE.into(),
+            "\u{2193}" => DOWN.into(), "\u{2191}" => UP.into(), "\u{2190}" => LEFT.into(), "\u{2192}" => RIGHT.into(),
+            "Home" => HOME.into(), "End" => END.into(), "F2" => F2.into(), "F5" => F5.into(), "F9" => F9.into(),
+            k if k.chars().count() == 1 => {
+                let c = k.chars().next()?;
+                // Shift + letter is the capital the key types
+                if shift && c.is_ascii_lowercase() { shift = false; c.to_ascii_uppercase().to_string() } else { k.to_string() }
+            }
+            _ => return None,
+        };
+        Some((text, shift, ctrl, al))
+    }
+
+    /// The help sheet lists real bindings: every key it shows for Mail is one `resolve` or the mail
+    /// keys answer, or one the window handles with the key itself (named below).
+    #[test]
+    fn every_help_key_is_a_real_binding() {
+        // handled by the list, the reader or the composer with the key itself, not by `resolve`
+        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2"];
+        let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
+        for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
+            for (head, _label, alts) in help_rows(tab) {
+                if !head.is_empty() { continue; }
+                for alt in alts {
+                    if alt.contains('\u{2192}') && alt.starts_with("g ") {
+                        // the go-to keys: `g`, then the letter
+                        let letter = alt.rsplit(' ').next().unwrap_or("");
+                        let armed = Ctx { g_pending: true, ..c };
+                        assert!(matches!(resolve(place, armed, letter, false, false, false), Action::GoTo(_)), "{alt}");
+                        continue;
+                    }
+                    if elsewhere.contains(&alt.as_str()) { continue; }
+                    let Some((text, shift, ctrl, al)) = parse_key(&alt) else { panic!("{alt}: not a key") };
+                    let got = resolve(place, c, &text, shift, ctrl, al);
+                    let real = got != Action::Pass || mail_key_action(&text).is_some();
+                    assert!(real, "{tab} {alt}: resolve says {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_digits_and_n_go_where_they_say() {
+        assert_eq!(resolve(Place::Mail, ctx(), "1", false, true, false), Action::GoApp(0));
+        assert_eq!(resolve(Place::Files, ctx(), "4", false, true, false), Action::GoApp(3));
+        assert_eq!(resolve(Place::Mail, ctx(), "5", false, true, false), Action::Pass);
+        assert_eq!(resolve(Place::Mail, ctx(), "n", false, true, false), Action::Compose);
+        // in Contacts Ctrl+N is the page's new contact
+        assert_eq!(resolve(Place::Contacts, ctx(), "n", false, true, false), Action::Pass);
+        assert_eq!(resolve(Place::Mail, ctx(), "R", true, true, false), Action::Mail("reply-all"));
+        assert_eq!(resolve(Place::Mail, ctx(), "j", false, false, false), Action::Move(1));
     }
 
     #[test]

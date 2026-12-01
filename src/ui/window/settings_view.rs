@@ -81,7 +81,7 @@ impl Shell {
 
     /// A server-backed page shown for the first time since it opened: its data is read on a
     /// worker, and the page is built again when it lands (for the same page only).
-    fn settings_server_load(&mut self) {
+    pub(super) fn settings_server_load(&mut self) {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
@@ -167,7 +167,7 @@ impl Shell {
     }
 
     /// What the window read at start follows a saved change at once.
-    fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+    pub(super) fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
             // the colours and the shape follow at once, in every view (they all draw with `col` and `m`)
             "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" => {
