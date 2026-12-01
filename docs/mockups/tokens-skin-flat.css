@@ -49,11 +49,12 @@
   --dialog-footer-fill: color-mix(in srgb, var(--bar) 70%, var(--popup));
   /* backdrop behind a dialog: overlay.rs draw_backdrop, black at 0.28 on light */
   --backdrop: rgba(0, 0, 0, .28);
-  /* soft dialog shadow strength: elevation.rs DIALOG (.25) x gfx/soft.rs LIGHT_SHADOW (.45) on light */
-  --shadow-k: .11;
-  /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
-     A CSS approximation of that stepped shadow; not pixel-exact.
-     Strengths are src/ui/elevation.rs (mid .45, dark x.8), roughly half the old full shadow. */
+  /* soft shadow strengths on light: elevation.rs DIALOG (.15) and MENU/MID (.15), each x gfx/soft.rs LIGHT_SHADOW (.45) */
+  --shadow-k: .07;       /* dialogs */
+  --shadow-popup-k: .07; /* menus, popovers, suggestion lists, the sign-in card */
+  /* toasts and tips: toolkit-drawn at full strength (Painter::shadow_with, 1.0); no strength to set yet */
+  --shadow-toast: 0 3px 3px rgba(0,0,0,.035), 0 3px 9px rgba(0,0,0,.045), 0 4px 16px rgba(0,0,0,.04);
+  /* elevation.rs steps are Painter::soft_shadow (Shade::POPUP) times LIGHT_SHADOW; --shadow-popup is that at MID/MENU */
   --shadow-popup: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
   --shadow-dialog: 0 0 0 1px var(--popup-line); /* skin: invented: Look::FLAT's square corners carried to the rest */
   /* gfx/soft.rs Shade::POPUP: 0 8px 24px 55%, 0 2px 6px 35%, times LIGHT_SHADOW (opt-in) */
@@ -266,8 +267,10 @@
 
   --dialog-footer-fill: color-mix(in srgb, #000 22%, var(--popup)); /* overlay.rs, dark */
   --backdrop: rgba(0, 0, 0, .45);
-  --shadow-k: .25; /* dark: elevation.rs DIALOG, no light factor */
-  /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
+  --shadow-k: .15; /* dark: elevation.rs DIALOG, no light factor */
+  --shadow-popup-k: .15; /* dark: elevation.rs MID / MENU */
+  /* toasts and tips: toolkit-drawn at full strength; shadow_with on dark is 2.4 times light */
+  --shadow-toast: 0 3px 3px rgba(0,0,0,.09), 0 3px 9px rgba(0,0,0,.11), 0 4px 16px rgba(0,0,0,.10);
   --shadow-popup: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
   --shadow-dialog: 0 0 0 1px var(--popup-line); /* skin: invented: Look::FLAT's square corners carried to the rest */
   --card-fill: var(--bar);      /* purge_mockup.rs card(): bar on dark */

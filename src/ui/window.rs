@@ -3052,7 +3052,7 @@ impl App for Shell {
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu (ui::elevation::MENU), whichever code opened it
             let mut look = m.look();
-            if look.shadow_strength != super::elevation::MENU { look.shadow_strength = super::elevation::MENU; m.set_look(look); }
+            if look.shadow_strength != super::elevation::MENU || !look.soft_shadow { look.shadow_strength = super::elevation::MENU; look.soft_shadow = true; m.set_look(look); }
             m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
         }
         self.paint_tag_dots(p);
