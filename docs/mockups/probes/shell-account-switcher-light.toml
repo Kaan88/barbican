@@ -1,0 +1,42 @@
+# B5 account switcher, 330 wide (F/shell-account-switcher).
+mock = "shell-account-switcher"
+theme = "light"
+steps = ["menu rail", "sleep 0.5"]
+
+[[probe]]
+id = "B5.flyout-w"
+pkg = "B5"
+kind = "span"
+axis = "x"
+at = [225, 640]
+scan = [560, 700]
+token = "--popup"
+ctol = 2
+expect = 330
+tol = 4
+
+[[probe]]
+id = "B5.flyout-x"
+pkg = "B5"
+kind = "edge"
+axis = "x"
+line = 700
+from = 40
+to = 90
+token = "--popup-line"
+ctol = 2
+expect = 60
+tol = 4
+
+[[probe]]
+id = "B5.flyout-bottom"
+pkg = "B5"
+kind = "edge"
+axis = "y"
+line = 200
+from = 760
+to = 800
+token = "--popup-line"
+ctol = 2
+expect = 786
+tol = 3

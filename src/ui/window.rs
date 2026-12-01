@@ -1307,13 +1307,13 @@ impl Shell {
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
                 let r = layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
-                if let Some(r) = r { self.open_menu(r, cx.high_contrast()); }
+                if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
-            Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.high_contrast()); }
+            Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
             Target::Fold => self.toggle_fold(cx),
             Target::Strip(i) => {
@@ -1348,19 +1348,29 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn open_menu(&mut self, anchor: Rect, high_contrast: bool) {
-        let mut items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, a)| {
-            let label = if a.email != a.name { format!("{}  ({})", a.name, a.email) } else { a.name.clone() };
+    fn open_menu(&mut self, anchor: Rect, window_h: f32, high_contrast: bool) {
+        // the mockup's popup: an "Accounts" heading, then a two-line row per account (a tile with
+        // the initials, the name over the address, the unread count at the right)
+        let mut items: Vec<MarkedItem<Pick>> = vec![Item::new(Pick::Acct(Acct::Manage), "Accounts").heading()];
+        items.extend(self.accounts.iter().enumerate().map(|(i, a)| {
             let hint = if a.unread > 0 { a.unread.to_string() } else { String::new() };
-            Item::new(Pick::Acct(Acct::Switch(i)), menu::escape_access(&label)).hint(hint).radio(i == self.active)
-        }).collect();
+            Item::new(Pick::Acct(Acct::Switch(i)), menu::escape_access(&a.name)).hint(hint).radio(i == self.active)
+                .detail(a.email.clone())
+                .lead(menu::Lead::Tile { text: initials(&a.name), fill: self.col.tile(&a.name) })
+        }));
         items.push(Item::new(Pick::Acct(Acct::Add), "Add account").icon(icons::PLUS).sep().into());
         items.push(Item::new(Pick::Acct(Acct::Manage), "Manage accounts").icon(icons::GEAR).into());
         items.push(Item::new(Pick::Acct(Acct::Unified), "Unified inbox").checked(crate::unified::enabled()).into());
         if let Some(a) = self.accounts.get(self.active) {
             items.push(Item::new(Pick::Acct(Acct::SignOut), menu::escape_access(&format!("Sign out of {}", a.email))).icon(icons::SIGN_OUT).sep().into());
         }
-        let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(330.0);
+        // from the rail's avatar the popup stands beside the rail, 14 over the window's foot (the
+        // mockup's flyout); from the head it opens under it
+        let mut m = if anchor.cx() < self.m.rail_w {
+            Menu::new_marked(items, anchor.cx() + 26.0 + 8.0, window_h - 14.0, false).above().min_width(330.0)
+        } else {
+            Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(330.0)
+        };
         m.set_high_contrast(high_contrast);
         self.menu = Some(m);
     }
@@ -1804,12 +1814,12 @@ impl Shell {
                 _ => "usage: account N".into(),
             },
             "menu" => {
-                let r = if self.folded() || !self.show_head {
+                let r = if self.folded() || !self.show_head || rest == "rail" {
                     layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
                 } else {
                     self.side_parts(self.frame(cx).side).head
                 };
-                self.open_menu(r, cx.high_contrast());
+                self.open_menu(r, cx.size().1, cx.high_contrast());
                 cx.request_redraw_all();
                 "ok".into()
             }
