@@ -357,7 +357,9 @@ pub(crate) fn set_cwd(folder: &str) { ST.with(|s| s.borrow_mut().cwd = folder.to
 
 /// The demo (and the tests): `nodes` of account `primary` as a listing, in the draft-18 shape.
 pub(crate) fn install(nodes: Vec<Value>, primary: &str) {
-    store(Listing { nodes: nodes.into_iter().map(|n| prepare(n, primary, false)).collect(), draft18: true, primary: primary.into(), ..Default::default() });
+    // the demo marks a node of another account with `sharedFrom` (its account)
+    let nodes = nodes.into_iter().map(|n| match n["sharedFrom"].as_str().map(String::from) { Some(a) => prepare(n, &a, true), None => prepare(n, primary, false) }).collect();
+    store(Listing { nodes, draft18: true, primary: primary.into(), ..Default::default() });
 }
 
 /// The demo: changes the nodes held in memory in place (what the server would do).

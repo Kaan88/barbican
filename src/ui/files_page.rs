@@ -313,7 +313,7 @@ impl Page {
             (Tool::NewFolder, _) if !self.in_trash() && !self.in_list() => { self.start_edit(None, ""); Act::Redraw }
             (Tool::Open, Some((k, _, true))) if !self.in_trash() => { self.open(&k); Act::Redraw }
             (Tool::Open, Some((k, _, false))) if !self.in_trash() => Act::Open(k),
-            (Tool::Star, Some((k, _, _))) => { files::toggle_star(&k); self.refresh(); Act::Redraw }
+            (Tool::Star, Some((k, _, _))) if !self.in_trash() => { files::toggle_star(&k); self.refresh(); Act::Redraw }
             (Tool::More, Some(_)) => match self.more_rect { Some(r) => Act::Menu(r, self.row_menu()), None => Act::None },
             (Tool::Sort, _) => match self.sort_rect { Some(r) => Act::Menu(r, self.sort_menu()), None => Act::None },
             (Tool::SortName, _) => { self.set_sort(SortKey::Name); Act::Redraw }
@@ -508,7 +508,11 @@ impl Page {
     pub fn context(&mut self, x: f32, y: f32) -> Act {
         if self.pick || self.moving.is_some() || self.edit.is_some() { return Act::None; }
         match self.hit(x, y) {
-            Some(Hit::Row(i) | Hit::Check(i)) => { self.sel = Some(i); self.confirm = None; Act::Menu(Rect::new(x, y, 0.0, 0.0), self.row_menu()) }
+            Some(Hit::Row(i) | Hit::Check(i)) => {
+                // the row already armed for a delete for good keeps its question
+                if self.rows.get(i).map(|r| r.id.as_str()) != self.confirm.as_deref() { self.confirm = None; }
+                self.sel = Some(i);
+                Act::Menu(Rect::new(x, y, 0.0, 0.0), self.row_menu()) }
             _ => Act::None,
         }
     }
@@ -1379,6 +1383,42 @@ mod tests {
         assert_eq!(type_label("a.pdf", false, true), "PDF document");
         assert_eq!(type_label("x", true, false), "Folder");
         assert_eq!(type_label("a.rs", false, false), "RS file");
+    }
+
+    #[test]
+    fn a_right_click_keeps_the_armed_delete_and_the_trash_has_no_star() {
+        let nodes = vec![
+            json!({"id": "t", "parentId": null, "name": files::TRASH_NAME, "@type": "Directory"}),
+            json!({"id": "x", "parentId": "t", "name": "a.txt", "@type": "File", "blobId": "b", "size": 1}),
+            json!({"id": "z", "parentId": "t", "name": "b.txt", "@type": "File", "blobId": "c", "size": 1}),
+        ];
+        files::install(nodes, "A");
+        let mut p = Page::new(false);
+        p.open(files::TRASH_LOC);
+        p.hits = vec![(Hit::Row(0), Rect::new(0.0, 0.0, 100.0, 20.0)), (Hit::Row(1), Rect::new(0.0, 20.0, 100.0, 20.0))];
+        p.sel = Some(0);
+        assert!(matches!(p.tool(Tool::Delete), Act::Say(_)), "asked first");
+        assert!(matches!(p.context(5.0, 5.0), Act::Menu(..)));
+        assert_eq!(p.tool(Tool::Delete), Act::Delete("x".into()), "the question survived the right click");
+        p.sel = Some(0);
+        assert!(matches!(p.tool(Tool::Delete), Act::Say(_)));
+        p.context(5.0, 25.0);
+        assert!(p.confirm.is_none(), "another row clears it");
+        p.sel = Some(0);
+        assert_eq!(p.tool(Tool::Star), Act::None);
+        assert!(!files::is_starred("x"), "nothing is starred in the trash");
+    }
+
+    #[test]
+    fn the_demo_has_something_shared_with_me() {
+        files::install(crate::ui::demo::files(0).unwrap(), "demo0");
+        assert_eq!(files::shared_count(), 1);
+        let mut p = Page::new(false);
+        p.open(files::SHARED_LOC);
+        assert_eq!(p.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Team handbook"]);
+        p.open(&p.rows[0].id.clone());
+        assert_eq!(p.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Onboarding.pdf"]);
+        assert_eq!(p.crumbs[0].1, "Shared with me");
     }
 
     #[test]

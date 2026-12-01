@@ -1989,6 +1989,7 @@ impl Shell {
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
+        let files_side = self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() && !folded;
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -1997,8 +1998,10 @@ impl Shell {
         if sign.is_empty() {
             for it in RailItem::TOP.iter().chain(RailItem::FOOT.iter()) { f.add_in_group(Fid::GRail, Fid::Rail(*it)); }
         }
-        // the settings view's page list takes the side pane: the head, Compose and the tree are not there
-        if has_folders && !(settings_on && !folded) {
+        // the settings view's page list and the Files view's own sidebar (drawn and handled by
+        // the page, one stop for the whole page) take the side pane: the head, Compose and the
+        // tree are not there
+        if has_folders && !(settings_on && !folded) && !files_side {
             if !folded && self.show_head { f.add_in_group(Fid::GSide, Fid::Head); }
             f.add_in_group(Fid::GSide, Fid::Compose);
             f.add_in_group(Fid::GSide, Fid::Tree);

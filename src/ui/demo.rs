@@ -531,6 +531,7 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
     });
     // two people on a node: the details panel says "Shared with 2 people"
     let shared = |mut n: Value| { n["shareWith"] = json!({"p1": {"mayRead": true, "mayWrite": true}, "p2": {"mayRead": true}}); n };
+    let from_other = |mut n: Value| { n["sharedFrom"] = json!("demo-team"); n };
     Some(vec![
         dir("fd-projects", None, "Projects"),
         dir("fd-photos", None, "Photos"),
@@ -559,6 +560,9 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
         file("fo-7", Some("fd-offsite"), "map-route.png", 640_000, 22),
         file("fo-8", Some("fd-offsite"), "signatures.zip", 3_100_000, 12),
         file("fo-9", Some("fd-offsite"), "notes.txt", 2_000, 10),
+        // what another account shares with this one (the sidebar's "Shared with me")
+        from_other(dir("fs-1", None, "Team handbook")),
+        from_other(file("fs-2", Some("fs-1"), "Onboarding.pdf", 220_000, 15)),
     ])
 }
 
