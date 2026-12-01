@@ -88,6 +88,7 @@ mod mdn;
 mod quick_rules;
 mod reader;
 mod zip;
+mod writeq;
 mod shortcuts;
 mod gsearch;
 mod palette;

@@ -192,16 +192,10 @@ impl Shell {
         self.rx.last = format!("{} {} ok", p.plan.action, r.id);
         self.after_local(cx, &p.plan, &open);
         if let Session::Live { client, .. } = &self.session {
-            let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-            std::thread::spawn(move || {
-                let mut plan = plan;
-                // archiving by year or month: a message the list had not loaded has no date yet
-                for (id, at) in plan.received.iter_mut().filter(|(_, at)| at.is_empty()) {
-                    if let Ok(r) = c.call(json!([["Email/get", {"accountId": c.account, "ids": [id], "properties": ["receivedAt"]}, "r"]])) {
-                        if let Some(s) = r[0][1]["list"][0]["receivedAt"].as_str() { *at = s.into(); }
-                    }
-                }
-                let res = mail::apply_remote(&c, &plan);
+            // the account's write lane (`writeq`), as the reader's and the list's actions: in
+            // order with them; archiving by year or month reads the dates the list had not loaded
+            let (c, deltas) = (client.clone(), p.deltas);
+            crate::writeq::mail(crate::writeq::global(), client, p.plan, true, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     if let Err(e) = res {

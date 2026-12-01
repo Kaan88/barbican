@@ -81,5 +81,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .background(background::wanted());
     let res = mdshared_ui::host::run(config, shell);
     post::close();
+    // mail writes still on their way get a short time to reach the server; what could not is
+    // not done (the next start shows the server's state) and the user is told (`writeq`)
+    let left = crate::writeq::global().drain(std::time::Duration::from_secs(3));
+    if left > 0 { crate::writeq::tell_not_sent(left); }
     res.map_err(std::io::Error::other)
 }

@@ -87,21 +87,6 @@ struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Re
 
 const PICK_ROW: f32 = 30.0;
 
-/// Runs a server write after the ones before it: quick toggles (two tags in a row, a star then a
-/// move) reach the server in the order they were made.
-fn remote_queue(job: Box<dyn FnOnce() + Send>) {
-    use std::sync::{mpsc, Mutex, OnceLock};
-    static Q: OnceLock<Mutex<mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
-    let q = Q.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        std::thread::spawn(move || {
-            for j in rx { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); }
-        });
-        Mutex::new(tx)
-    });
-    if let Ok(tx) = q.lock() { let _ = tx.send(job); }
-}
-
 impl Shell {
     // ---------------- the HTML view ----------------
 
@@ -586,9 +571,10 @@ impl Shell {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan, open);
         if let Session::Live { client, .. } = &self.session {
-            let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-            remote_queue(Box::new(move || {
-                let res = mail::apply_remote(&c, &plan);
+            // in order after the account's earlier writes (`writeq`): quick toggles reach the
+            // server as they were made
+            let (c, deltas) = (client.clone(), p.deltas);
+            crate::writeq::mail(crate::writeq::global(), client, p.plan, false, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
@@ -604,7 +590,7 @@ impl Shell {
                     }
                     cx.request_redraw_all();
                 });
-            }));
+            });
         }
         cx.request_redraw_all();
     }

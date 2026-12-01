@@ -292,6 +292,8 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     *RESTORE_PENDING.lock().unwrap() = None;
     let (mut owner, mut server, mut revoke) = (None, String::new(), None);
     if let Some(c) = taken {
+        // its mail writes still waiting are not sent (the account's data goes below)
+        crate::writeq::global().forget(&crate::writeq::key(&c));
         server = c.base.clone();
         owner = Some(reminders::owner_key(&c.base, &c.username));
         revoke = c.tokens().map(|t| (c.base.clone(), t));
