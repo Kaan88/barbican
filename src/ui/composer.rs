@@ -113,6 +113,8 @@ pub struct MentionList {
     pub start: usize,
     pub list: Vec<compose::Mention>,
     pub hl: usize,
+    /// The arrows moved the highlight.
+    pub moved: bool,
 }
 
 /// The composer's state on screen.
@@ -700,7 +702,7 @@ impl Composer {
             .flat_map(|f| crate::recipients::expand(&crate::recipients::parse_list(f)).into_iter().map(|r| r.email))
             .collect();
         let list = compose::mention_suggestions(&recips, contacts, &on, &q);
-        if !list.is_empty() { self.mention = Some(MentionList { start, list, hl: 0 }); }
+        if !list.is_empty() { self.mention = Some(MentionList { start, list, hl: 0, moved: false }); }
     }
 
     /// Whether the "@" list still belongs to what is at the caret (the caret may have moved).
@@ -709,11 +711,20 @@ impl Composer {
         matches!(compose::mention_query(self.body.text(), self.body.caret().0), Some((s, _)) if s == mn.start)
     }
 
+    /// Whether Enter picks from the "@" list: with just "@" and one letter typed it is a new
+    /// line (Tab or a click picks), with two or more letters, or once the arrows moved the
+    /// highlight, it picks.
+    pub fn mention_enter_picks(&self) -> bool {
+        let Some(mn) = self.mention.as_ref() else { return false };
+        mn.moved || self.body.caret().0.saturating_sub(mn.start + 1) >= 2
+    }
+
     /// Moves the "@" list's highlight.
     pub fn mention_step(&mut self, down: bool) {
         if let Some(m) = self.mention.as_mut() {
             let n = m.list.len();
             m.hl = if down { (m.hl + 1) % n } else { (m.hl + n - 1) % n };
+            m.moved = true;
         }
     }
 
@@ -2044,6 +2055,26 @@ mod tests {
         c.cycle_priority();
         assert_ne!(before, compose::content_key(&c.form()));
         assert_ne!(compose::cheap_key(&c.form()), { c.cycle_priority(); compose::cheap_key(&c.form()) });
+    }
+
+    #[test]
+    fn enter_in_the_at_list_is_a_new_line_until_two_letters_or_an_arrow() {
+        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>, Adam West <adam@example.org>", "", "Hi"));
+        c.body.set_text("@");
+        c.body.set_caret(1);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention.is_some() && !c.mention_enter_picks(), "just the at");
+        c.body.set_text("@a");
+        c.body.set_caret(2);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention.is_some() && !c.mention_enter_picks(), "one letter: Enter is a new line");
+        c.mention_step(true);
+        assert!(c.mention_enter_picks(), "the arrows moved the highlight");
+        c.body.set_text("@ad");
+        c.body.set_caret(3);
+        c.mention_refresh(true, &[]);
+        assert!(c.mention_enter_picks(), "two letters");
+        assert!(c.mention_take(0, false), "Tab or a click picks at any length");
     }
 
     #[test]
