@@ -145,3 +145,40 @@ kind = "ink-width"
 rect = [680, 100, 1090, 134]
 expect = 393
 tol = 8
+
+# D: the quoted reply has a 2 px bar at the body's left (x 743), the star is a tile at the right of
+# the sender row, the subject carries its tag chip.
+[[probe]]
+id = "D.quote-bar-x"
+pkg = "D"
+kind = "edge"
+axis = "x"
+line = 535
+from = 700
+to = 800
+bg = "--page"
+delta = 10
+expect = 743
+tol = 3
+
+[[probe]]
+id = "D.star-tile-left"
+pkg = "D"
+kind = "edge"
+axis = "x"
+line = 164
+from = 1216
+to = 1270
+bg = "--page"
+delta = 6
+expect = 1224
+tol = 3
+
+[[probe]]
+id = "D.subject-chip"
+pkg = "D"
+kind = "present"
+rect = [1094, 108, 1160, 128]
+token = "--hover"
+ctol = 3
+min = 100

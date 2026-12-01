@@ -1044,6 +1044,17 @@ impl Shell {
             }
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
+            Part::Star => self.reader_tool(cx, Tool::Star),
+            Part::AttMore(i) => {
+                let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
+                let i = i as usize;
+                let items = vec![
+                    Item::new(Pick::Do(Cmd::OpenAtt(i)), "&Open").icon(icons::MORE),
+                    Item::new(Pick::Do(Cmd::SaveAtt(i)), "&Save as...").icon(mdshared_ui::glyph::DOWNLOAD),
+                ];
+                let ids = self.targets(false);
+                self.mail_menu(cx, (r.x, r.bottom()), ids, items);
+            }
             Part::DownloadAll => self.download_all(cx),
             Part::Thread(i) => {
                 if let Some(id) = self.reader.thread.get(i as usize).map(|t| t.id.clone()) {

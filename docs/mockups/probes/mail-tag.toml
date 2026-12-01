@@ -1,7 +1,7 @@
 # B5 Tag flyout 260 wide (F/mail-tag).
 mock = "mail-tag"
 theme = "dark"
-steps = ["open 0", "tool tag", "sleep 0.5", "shell ?? \"menu\":true"]
+steps = ["open 0", "sleep 1.5", "tool tag", "sleep 0.5"]
 
 [[probe]]
 id = "B5.flyout-w"
