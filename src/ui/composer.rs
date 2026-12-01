@@ -481,7 +481,12 @@ impl Composer {
         let Some(q) = self.quote.as_mut() else { return };
         let (text, caret) = (self.body.text().to_string(), self.body.caret().0);
         let (new, caret) = if q.open { q.fold(&text, caret) } else { q.unfold(&text, caret) };
-        if new != text { self.body.set_text(&new); }
+        if new != text {
+            // one undo step over the changed part: what the user typed before stays undoable
+            let (p, oe, ne) = crate::rte::quote::edit_region(&text, &new);
+            self.body.replace_range(p..oe, &new[p..ne]);
+            if self.body.text() != new { self.body.set_text(&new); }
+        }
         self.body.set_caret(caret);
         self.body_dirty = true;
         self.note.clear();
@@ -1271,8 +1276,12 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         // Bulwark's pill: a rounded chip of the ink at 10% (20% under the pointer) with three dots
         // under the text when it is short (its lines counted, wrapped by their width), else in the strip
         let line_h = m.text_body * BODY_LINE;
+        // text below a folded quote is shown below the pill (as it is sent): the pill goes on the
+        // blank line after the text above it
+        let shown = c.body.text();
+        let shown = c.quote.as_ref().and_then(|q| q.gap_at(shown)).map_or(shown, |at| &shown[..at]);
         let rows: f32 = if c.body.text().len() > 20_000 { 1e4 } else {
-            c.body.text().split('\n').map(|l| (p.measure(Face::Ui, m.text_body, l) / inner.w).ceil().max(1.0)).sum()
+            shown.split('\n').map(|l| (p.measure(Face::Ui, m.text_body, l) / inner.w).ceil().max(1.0)).sum()
         };
         let low = tray_top - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
         let under = inner.y + rows * line_h + 4.0;

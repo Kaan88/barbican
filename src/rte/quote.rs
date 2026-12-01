@@ -34,9 +34,54 @@ pub struct QuoteView {
     hidden: String,
     /// The text area's text when the offsets were last made right.
     last: String,
+    /// The last fold or unfold, before and after: an undo or redo of it brings the text back to
+    /// one of the two, and the quote's state goes with it.
+    toggled: Option<Box<(Snap, Snap)>>,
+}
+
+/// The quote's state at a text, for following undo and redo of a fold.
+#[derive(Clone, Debug)]
+struct Snap {
+    text: String,
+    open: bool,
+    at: usize,
+    end: usize,
+    hidden: String,
 }
 
 use super::html::is_attribution;
+
+/// Text as the text area keeps it (toolkit `clean`): every line break (`\r\n`, `\r`, U+2028,
+/// U+2029, U+0085) becomes `\n`, a tab stays, other control characters go. The quote's text is
+/// made so before it is compared with what the text area gives back.
+pub fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => { chars.next_if_eq(&'\n'); out.push('\n'); }
+            '\n' | '\u{2028}' | '\u{2029}' | '\u{85}' => out.push('\n'),
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A folded quote with text below it: the pill goes on a blank line between the two, so the text
+/// below is shown below the pill, as it is sent.
+fn with_gap(mut text: String, at: usize) -> String {
+    let at = floor(&text, at);
+    if !text[at..].trim().is_empty() && !text[at..].starts_with("\n\n") { text.insert(at, '\n'); }
+    text
+}
+
+/// The end of the line `i` is on.
+fn line_end(t: &str, i: usize) -> usize {
+    let i = floor(t, i);
+    t[i..].find('\n').map_or(t.len(), |k| i + k)
+}
 
 /// Text of `blocks` as `to_text` writes it, without losing the empty lines at the end.
 fn blocks_text(blocks: &[Block]) -> String {
@@ -93,7 +138,7 @@ pub fn quote_html(lines: &[String]) -> String {
 }
 
 /// The part of `old` that changed: where it starts and where it ends in `old` and in `new`.
-fn edit_region(old: &str, new: &str) -> (usize, usize, usize) {
+pub fn edit_region(old: &str, new: &str) -> (usize, usize, usize) {
     let p = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum::<usize>();
     let (o, n) = (&old[p..], &new[p..]);
     let s = o.chars().rev().zip(n.chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum::<usize>();
@@ -132,7 +177,7 @@ impl QuoteView {
             ls = qi - 1;
             if qi > 1 && para(qi - 2) && blocks[qi - 2].text().starts_with("----------") { ls = qi - 2; }
         }
-        let origin = Origin { lead: blocks[ls..qi].iter().map(|b| b.text()).collect(), html: qhtml, text: qtext, cite };
+        let origin = Origin { lead: blocks[ls..qi].iter().map(|b| clean(&b.text())).collect(), html: qhtml, text: clean(&qtext), cite };
         let a = blocks_text(&blocks[..ls]);
         let mut tail = &blocks[qi + 1..];
         while tail.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) { tail = &tail[..tail.len() - 1]; }
@@ -142,9 +187,9 @@ impl QuoteView {
         let (text, end, hidden) = if open {
             (format!("{a}{section}{tail_text}"), a.len() + section.len(), String::new())
         } else {
-            (format!("{a}{tail_text}"), a.len(), section)
+            (with_gap(format!("{a}{tail_text}"), a.len()), a.len(), section)
         };
-        let q = QuoteView { origin, open, at: a.len(), end, hidden, last: text.clone() };
+        let q = QuoteView { origin, open, at: a.len(), end, hidden, last: text.clone(), toggled: None };
         (text, Some(q))
     }
 
@@ -154,10 +199,37 @@ impl QuoteView {
     /// Brings the offsets up to date with `text`, the text area's text now.
     pub fn track(&mut self, text: &str) {
         if text == self.last { return; }
+        // an undo or redo of the last fold or unfold: the state of that text comes back with it
+        if let Some(t) = self.toggled.take() {
+            let hit = [&t.0, &t.1].into_iter().find(|s| s.text == text).cloned();
+            if let Some(s) = hit {
+                (self.open, self.at, self.end, self.hidden) = (s.open, s.at, s.end, s.hidden);
+                self.last = text.to_string();
+                self.toggled = Some(t);
+                return;
+            }
+        }
         let r = edit_region(&self.last, text);
-        self.at = floor(text, shift(self.at, r, true));
+        // an edit that starts above the open quote and ends inside it: all the changed text is
+        // the user's, whole lines of it, and the quote starts after them
+        let crossed = self.open && r.0 < self.at && self.at < r.1;
+        // the quote starts at a line's end, never inside a line of the user's text
+        let at = floor(text, shift(self.at, r, true));
+        self.at = if crossed { line_end(text, r.2) } else { line_end(text, at) };
         self.end = if self.open { floor(text, shift(self.end, r, false)).max(self.at) } else { self.at };
         self.last = text.to_string();
+    }
+
+    /// Where the folded quote sits when text follows it: the pill belongs there, on the blank line
+    /// after the text before it.
+    pub fn gap_at(&self, text: &str) -> Option<usize> {
+        if self.open || !self.origin.cite { return None; }
+        let at = floor(text, self.at);
+        (!text[at..].trim().is_empty()).then_some(at)
+    }
+
+    fn snap(&self, text: &str) -> Snap {
+        Snap { text: text.to_string(), open: self.open, at: self.at, end: self.end, hidden: self.hidden.clone() }
     }
 
     /// The text before the section, the section, the text after it.
@@ -184,14 +256,17 @@ impl QuoteView {
     pub fn fold(&mut self, text: &str, caret: usize) -> (String, usize) {
         self.track(text);
         if !self.open || !self.origin.cite { return (text.to_string(), caret); }
+        let before = self.snap(text);
         let (a, s, b) = self.parts(text);
-        let new = format!("{a}{b}");
-        let (at, caret) = (a.len(), caret.min(a.len()));
+        let at = a.len();
+        let new = with_gap(format!("{a}{b}"), at);
+        let caret = caret.min(at);
         self.hidden = s.to_string();
         self.at = at;
         self.end = at;
         self.open = false;
         self.last = new.clone();
+        self.toggled = Some(Box::new((before, self.snap(&new))));
         (new, caret)
     }
 
@@ -199,13 +274,18 @@ impl QuoteView {
     pub fn unfold(&mut self, text: &str, caret: usize) -> (String, usize) {
         self.track(text);
         if self.open || !self.origin.cite { return (text.to_string(), caret); }
+        let before = self.snap(text);
         let at = floor(text, self.at);
-        let new = format!("{}{}{}", &text[..at], self.hidden, &text[at..]);
+        // the blank line the pill stood on goes with it
+        let rest = &text[at..];
+        let rest = if !rest.trim().is_empty() && rest.starts_with("\n\n") { &rest[1..] } else { rest };
+        let new = format!("{}{}{}", &text[..at], self.hidden, rest);
         self.end = at + self.hidden.len();
         self.hidden.clear();
         self.at = at;
         self.open = true;
         self.last = new.clone();
+        self.toggled = Some(Box::new((before, self.snap(&new))));
         (new, caret)
     }
 
@@ -361,5 +441,83 @@ mod tests {
         let out = q.doc(&edited);
         assert!(!out.blocks.iter().any(|b| matches!(b.kind, Kind::Quoted { .. })));
         assert!(html::to_text(&out).contains("orig y"));
+    }
+
+    const ATTR: &str = "On Mon 2 Mar 2026, 09:00, Ada <ada@example.org> wrote:";
+
+    #[test]
+    fn a_paste_over_a_selection_spanning_the_quotes_start_keeps_the_users_line_whole() {
+        let (t, q) = QuoteView::lift(&reply_doc(true));
+        let mut q = q.unwrap();
+        let t = format!("Hi{t}");
+        q.track(&t);
+        // "i", the line break and "On" replaced by "ey"
+        let t = t.replacen("i\nOn", "ey", 1);
+        q.track(&t);
+        let out = html::to_text(&q.doc(&t));
+        assert!(out.starts_with("Hey Mon 2 Mar 2026, 09:00, Ada <ada@example.org> wrote:\n> Lunch at one?"), "{out}");
+        assert!(!out.lines().any(|l| l == "H" || l.starts_with("ey ")), "{out}");
+    }
+
+    #[test]
+    fn an_edit_from_above_into_the_quote_leaves_every_user_character_visible() {
+        let (t, q) = QuoteView::lift(&reply_doc(true));
+        let mut q = q.unwrap();
+        let t = format!("Hello world{t}");
+        q.track(&t);
+        // one diff: from the middle of the user's line to the middle of the quote's first line
+        let a = t.find("ello").unwrap();
+        let b = t.find("at one").unwrap();
+        let t = format!("{}ullo {}", &t[..a], &t[b..]);
+        q.track(&t);
+        let (folded, _) = q.fold(&t, 0);
+        assert!(folded.starts_with("Hullo at one?"), "{folded}");
+        let out = html::to_text(&q.doc(&folded));
+        assert_eq!(out.matches("at one?").count(), 1, "{out}");
+        assert!(out.contains("> > older"), "{out}");
+    }
+
+    #[test]
+    fn a_folded_quote_with_text_below_has_its_pill_on_a_blank_line_between() {
+        let mut d = reply_doc(false);
+        d.blocks.insert(d.blocks.len() - 1, Block::para(""));
+        d.blocks.insert(d.blocks.len() - 1, Block::para("-- "));
+        d.blocks.insert(d.blocks.len() - 1, Block::para("Robin"));
+        let (t, q) = QuoteView::lift(&d);
+        let mut q = q.unwrap();
+        assert_eq!(q.gap_at(&t), Some(0));
+        // text typed below the open quote: folded, it stays below the pill's blank line
+        let (open, _) = q.unfold(&t, 0);
+        let typed = format!("{open}\nbelow");
+        q.track(&typed);
+        let (folded, _) = q.fold(&typed, 0);
+        let at = q.gap_at(&folded).expect("the pill has a line of its own");
+        assert!(folded[at..].starts_with("\n\n"), "{folded:?}");
+        assert!(folded[at..].ends_with("below"), "{folded:?}");
+        let out = html::to_text(&q.doc(&folded));
+        assert!(out.find(ATTR).unwrap() < out.find("below").unwrap(), "{out}");
+        // opening it again takes the blank line back
+        let (open2, _) = q.unfold(&folded, 0);
+        assert!(!open2.contains("\n\n\n"), "{open2:?}");
+    }
+
+    #[test]
+    fn undoing_or_redoing_a_fold_brings_the_quote_state_back() {
+        let (t, q) = QuoteView::lift(&reply_doc(false));
+        let mut q = q.unwrap();
+        let (open, _) = q.unfold(&t, 0);
+        let (folded, _) = q.fold(&open, 0);
+        assert!(!q.open);
+        // undo: the open text is back
+        q.track(&open);
+        assert!(q.open && html::to_text(&q.doc(&open)).matches("Lunch at one?").count() == 1);
+        // redo: folded again
+        q.track(&folded);
+        assert!(!q.open && html::to_text(&q.doc(&folded)).matches("Lunch at one?").count() == 1);
+    }
+
+    #[test]
+    fn the_quotes_text_is_the_text_areas() {
+        assert_eq!(clean("a\r\nb\rc\u{2028}d\u{85}e\x0cf\tg"), "a\nb\nc\nd\nef\tg");
     }
 }

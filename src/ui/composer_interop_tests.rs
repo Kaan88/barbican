@@ -486,3 +486,47 @@ fn a_saved_and_reopened_draft_sends_the_same_text_and_html() {
         assert_eq!(strip(&compose::outgoing(&c2.form())).0, at, "{name}: a second reopen sends what the first did");
     }
 }
+
+#[test]
+fn opening_the_pill_keeps_the_original_html_whatever_control_characters_it_had() {
+    let html = "<p>Form\u{c}feed, a\u{2028}separator, a\u{85}next line, and a lone\rreturn</p>\r\n<p>CRLF line</p>";
+    let mut m = fixture("gmail-plain");
+    m["htmlBody"] = json!([{"partId": "h", "type": "text/html"}]);
+    m["textBody"] = json!([{"partId": "h", "type": "text/html"}]);
+    m["bodyValues"] = json!({"h": {"value": html}});
+    let o = compose::start(ComposeKind::Reply, Some(&m), "robin@example.com", &[]);
+    let mut c = Composer::new("Reply", "m1", &o);
+    c.toggle_quote();
+    assert!(c.quote.as_ref().unwrap().open);
+    c.body_dirty = true;
+    c.track_quote();
+    c.sync_body();
+    let out = compose::outgoing(&c.form());
+    assert!(out.html.unwrap().contains(&crate::rte::html::clean_quoted_html(html)), "opened, not edited: the original goes out as it was");
+}
+
+#[test]
+fn toggling_the_pill_keeps_the_undo_history_and_undo_follows_the_fold() {
+    let m = fixture("gmail");
+    let o = compose::start(ComposeKind::Reply, Some(&m), "robin@example.com", &[]);
+    let mut c = Composer::new("Reply", "m1", &o);
+    assert!(c.body.commit_ime("Typed first."));
+    c.track_quote();
+    let steps = c.body.undo_steps();
+    c.toggle_quote();
+    assert!(c.body.undo_steps() > steps, "the toggle is a step on top of what was typed");
+    assert!(c.body.text().starts_with("Typed first.") && c.quote.as_ref().unwrap().open);
+    // undo the opening: folded again, the typed text still there, nothing doubled
+    assert!(c.body.undo());
+    c.track_quote();
+    assert_eq!(c.body.text(), "Typed first.");
+    assert!(!c.quote.as_ref().unwrap().open);
+    c.body_dirty = true;
+    c.sync_body();
+    let out = compose::outgoing(&c.form());
+    assert_eq!(out.text.matches("wrote:").count(), 1, "the quote once: {}", out.text);
+    assert!(out.text.starts_with("Typed first."));
+    // and the typed text is itself undoable after that
+    assert!(c.body.undo());
+    assert_eq!(c.body.text(), "");
+}
