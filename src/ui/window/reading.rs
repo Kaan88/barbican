@@ -17,7 +17,7 @@ use mdshared_ui::infobar::Severity;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Pick { Acct(Acct), Do(Cmd), From(usize), Schedule(i64) }
+pub enum Pick { Acct(Acct), Do(Cmd), From(usize), Schedule(i64), File(crate::ui::files_page::Tool) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {

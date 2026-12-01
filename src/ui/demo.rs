@@ -524,25 +524,45 @@ pub fn inbox_unread(account: usize) -> i64 {
 pub fn files(account: usize) -> Option<Vec<Value>> {
     if account == 2 { return None; }
     if account == 1 { return Some(vec![]); }
-    let dir = |id: &str, parent: Option<&str>, name: &str| json!({"id": id, "parentId": parent, "name": name, "@type": "Directory", "modified": "2026-11-20T09:30:00Z"});
+    let dir = |id: &str, parent: Option<&str>, name: &str| json!({"id": id, "parentId": parent, "name": name, "@type": "Directory", "created": "2026-11-02T08:00:00Z", "modified": "2026-11-20T09:30:00Z"});
     let file = |id: &str, parent: Option<&str>, name: &str, size: u64, day: u32| json!({
         "id": id, "parentId": parent, "name": name, "@type": "File", "blobId": format!("demo-{id}"), "size": size,
-        "mediaType": crate::compose::mime_for(name), "modified": format!("2026-11-{day:02}T14:05:00Z"),
+        "mediaType": crate::compose::mime_for(name), "created": "2026-11-09T10:00:00Z", "modified": format!("2026-11-{day:02}T14:05:00Z"),
     });
+    // two people on a node: the details panel says "Shared with 2 people"
+    let shared = |mut n: Value| { n["shareWith"] = json!({"p1": {"mayRead": true, "mayWrite": true}, "p2": {"mayRead": true}}); n };
+    let from_other = |mut n: Value| { n["sharedFrom"] = json!("demo-team"); n };
     Some(vec![
-        dir("fd-docs", None, "Documents"),
+        dir("fd-projects", None, "Projects"),
         dir("fd-photos", None, "Photos"),
-        dir("fd-projects", Some("fd-docs"), "Projects"),
+        dir("fd-receipts", None, "Receipts"),
+        dir("fd-offsite", Some("fd-projects"), "Offsite"),
+        dir("fd-q3", Some("fd-projects"), "Q3 report"),
+        dir("fd-venue", Some("fd-offsite"), "Venue options"),
+        dir("fd-travel", Some("fd-offsite"), "Travel"),
+        dir("fd-drafts", Some("fd-offsite"), "Old drafts"),
         dir("fd-trash", None, crate::files::TRASH_NAME),
         file("ff-1", None, "Quarterly report.pdf", 1_482_113, 18),
         file("ff-2", None, "Budget 2027.xlsx", 48_902, 21),
         file("ff-3", None, "notes.txt", 2_311, 27),
-        file("ff-4", Some("fd-docs"), "Contract draft.docx", 88_410, 12),
-        file("ff-5", Some("fd-docs"), "Meeting minutes.txt", 5_120, 25),
+        file("ff-4", Some("fd-projects"), "Contract draft.docx", 88_410, 12),
+        file("ff-5", Some("fd-projects"), "Meeting minutes.txt", 5_120, 25),
         file("ff-6", Some("fd-projects"), "Roadmap.pdf", 402_557, 9),
         file("ff-7", Some("fd-photos"), "Harbour.jpg", 3_204_998, 3),
         file("ff-8", Some("fd-photos"), "Team lunch.png", 1_877_002, 14),
         file("ff-9", Some("fd-trash"), "old draft.txt", 912, 2),
+        file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30),
+        file("fo-2", Some("fd-offsite"), "lake-house-2.jpg", 1_900_000, 30),
+        shared(file("fo-3", Some("fd-offsite"), "venue-quotes.pdf", 412_000, 29)),
+        file("fo-4", Some("fd-offsite"), "budget-offsite.xlsx", 64_000, 23),
+        file("fo-5", Some("fd-offsite"), "agenda.docx", 38_000, 23),
+        file("fo-6", Some("fd-offsite"), "forest-walk.mp4", 88_000_000, 22),
+        file("fo-7", Some("fd-offsite"), "map-route.png", 640_000, 22),
+        file("fo-8", Some("fd-offsite"), "signatures.zip", 3_100_000, 12),
+        file("fo-9", Some("fd-offsite"), "notes.txt", 2_000, 10),
+        // what another account shares with this one (the sidebar's "Shared with me")
+        from_other(dir("fs-1", None, "Team handbook")),
+        from_other(file("fs-2", Some("fs-1"), "Onboarding.pdf", 220_000, 15)),
     ])
 }
 
@@ -551,7 +571,7 @@ pub fn mail_quota(_account: usize) -> (u64, u64) { (2_100_000_000, 10_000_000_00
 
 /// The demo drive's quota: (used, total).
 pub fn files_quota(account: usize) -> Option<(u64, u64)> {
-    files(account).map(|f| (f.iter().filter_map(|n| n["size"].as_u64()).sum(), 2_000_000_000))
+    files(account).map(|_| (2_100_000_000, 10_000_000_000))
 }
 
 #[cfg(test)]

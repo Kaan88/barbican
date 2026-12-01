@@ -1,8 +1,8 @@
 # B4 toasts 36 tall (F/shell-toasts); A1 page colour on a short mail.
-# steps unverified: archiving with `e` to raise the toast.
+# the app has no archive toast: `toast TEXT` puts a line on the status line, which is drawn as a toast
 mock = "shell-toasts"
 theme = "dark"
-steps = ["open 0", "key e", "sleep 0.3"]
+steps = ["open 0", "toast Moved to Archive", "sleep 0.4", "toast Could not reach mx.example.org", "sleep 0.4", "toast Event saved to Work", "sleep 1.2"]
 
 [[probe]]
 id = "A1.page"

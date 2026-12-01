@@ -817,3 +817,57 @@ live updates while the view is open, a confirm before delete for good.
 - Open: no accent swatches, slider rows or child rows yet (the schema has no accent/radius/shadow rows; the mockup's Warm/Cool themes do not exist); Reading-pane-at-bottom preview reuses the focused-list columns; the notifications page has no volume or quiet-hours rows (not in the schema).
 - Tightening pass (measured from the -mock/-app PNG pairs): title and subtitle, heading, card left/top/right edge, toggle x, nav row (x, y, width, label x, icon) now within 1 px of the mock; probes `S.*` in settings-notifications-dark/light keep them there. A "Theme" heading is inserted over the theme cards (Page::load). Left: row heights are the toolkit's (a row with help is 52 px, the mock's 54; a plain row 46, the mock's 39), the search field is the toolkit's (drawn 28 high now, its border is lighter: 108 vs the mock's 66), the nav/page divider is the window frame's (283 vs 284).
 - Measured pass 2 (appearance, shell, accounts, security, both themes): theme card (154x120, 2 px accent / 1 px line border, 12 gap), layout preview (58 px box), dropdown (28 high, dark colours) and card/title geometry match the mock; the theme pictures use the mock's side-column shade (243 / 38). Toolkit asks, for the coordinator: (1) help rows 52 vs 54 (55 with a dropdown); (2) plain rows 46 vs 39: no-help rows use 9 px pad, the mock 5.5; (3) search field border 108 vs 66 (dark); (4) group heading text 1-2 px right of the mock; (5) segmented track: dark fill 51 / border 63 vs mock 44 / 66, light fill 243 / border 230 vs mock 252 / 213 (opt-in Style::segment_track: Option<(Rgb fill, Rgb border)>); (6) dropdown, light: fill 255 / border 220 vs mock 252 / 213 (dark matches); (7) dropdown width 134-154 (sized to the longest option, min 130) vs the mock's 200: opt-in Form::dropdown_width(id, w) or Style::dropdown_min_w; (8) segmented only when <= 4 options and total <= 330 px, so the mock's 4-option Density (362 px) is a dropdown: opt-in Form::show_as_segments(id); (9) layout preview label area 33 vs 34 px. For lane v24-b: the settings nav/page divider is at x=283, the mock's at 284 (the window frame's side pane).
+
+## v24-b shell against its mockups (2026-12-01)
+
+Measured on the mockshot pairs (`../v24-b-shots/`), light for the sidebar, dark for the rest.
+
+- Frame: the panes are 1 px apart as in the mockups (`layout::SPLIT`): the sidebar's rect is 233
+  (232 + the split line at x 284), the list's 381, the strip 53; the content starts 1 px under the
+  title row (`CONTENT_TOP`, the kit's `.content` border) with a 1 px line and an 8 px top-left
+  corner (`draw_content_edge`). Everything in the list, reader, settings and files views moves
+  down 1 px and the reader 2 px right against v24-base: the mockups have them there (pane head
+  title 54 in the mock, 53 before). Lanes A and S: re-measure after merging.
+- Rail: buttons start at title + 2 (were + 6), the selected mark is inside the button (x 6, inset
+  12), icons muted (selected: text), badge 18 high / 11 px / top 2 right 1.
+- Sidebar: rows at x 56 (were 60), icon centre +18 (system) / +40 (under a section), text +36 / +58,
+  counts 10 from the row's end, first row at 138 (rows sit at the top of their 30 px pitch),
+  names regular, Compose at x 58 and 109 wide, meter 66..266 with the mock's track colour.
+- Folded strip: 40 x 36 buttons at x 55, Compose 46..82, rows from 90, 13 px group breaks
+  (system / folders / tags) with a line, quiet count pills, unfold 30 px square at the foot.
+- Toasts: the status line is drawn by the toolkit's `toast_stack` (`window/toasts.rs`): glyph,
+  Undo link and countdown for a sent message held for undo (the only undo Barbican has), close on
+  errors, up to three piled, 6 s (errors 12 s). `status` stays the model (Escape clears it, the
+  automation reads it). New automation command `toast TEXT`.
+- Empty state (`ui/empty.rs`): 64 px tile, 18 px heading, one sentence, in the list pane. The
+  action ("Go to Archive") is not built; its room is kept.
+
+Not built / not reachable (needs a feature, not shell geometry): notification centre and the rail
+bell's unread dot (no notification model), permanent-delete confirm dialog (the only modal is the
+risky-attachment one in `reading.rs`), error pane and loading skeletons (list/reader panes), the
+rich account switcher (a toolkit menu stands in: 353 wide, no avatars), sign-in details (Server
+field vs the mock's resolved line, SSO icon, access-token link, card 9 px higher in the app), the
+reader's empty state (reader_pane.rs). Left on purpose: the search field's resting edge is the
+toolkit's 3:1 one (a11y), the mock's Mica gradient is flat `title`.
+
+Not verified: dark sidebar shots, the Undo toast with a real send (no demo path), reduced motion.
+
+### v24-b round 2 (2026-12-01)
+
+- Dark: sidebar (expanded, folded), empty state and toasts shot dark (`*-dark.toml`); geometry matches (all pass). Left as is: the mock's faint sidebar tint over `--page` (Mica gradient), the avatar hue (hash of the name, mock blue), the empty state's "Go to Archive" button (not built).
+- Hover/press matched to kit.css: rail hover only (no press), Compose accent-hover 10% / press 20% of `--popup`, section heads `.exp-head:hover`, fold chevron to text colour on hover.
+- Reduce motion: the "reduceMotion" setting sets the toolkit animator's policy each frame (on: Never, off: Always, system: System); toasts, chevrons and the spinner then move nothing.
+- Sign-in: card 530 high (+46 with the Server field, +62 with the code); mock spacing and 28 px fields; after discovery the Server field becomes the mock's "Server: HOST, found from your email domain" line (the host edits it back into the field); the SSO button.
+- Not built: the access-token link (no token sign-in); the account popup as a custom 330 popup (the toolkit at 201a373 has no heading or two-line rows; today's menu is 330 wide).
+- Account popup (corrected): built on the toolkit menu rows (heading, two-line with a Tile lead, detail = address, unread as the hint), 330 wide, opened from the rail avatar at x=60, 14 over the foot. Toolkit asks: a 2 px gap between two-line rows (mock pitch 54, toolkit 52), a lit fill with the accent mark for the current row, a quiet pill for the unread count, a chip for "Sign in again". The 4th mock account is demo data (lane A). reduceMotion labels are System / On / Off; Off animates even when Windows asks for less, as motion::reduce_for always did (the setting wins over the system).
+
+## v24-f Files screens against their mockups (2026-12-01)
+
+Measured on the mockshot pairs (`../v24-f-shots/`), light and dark. Probes: files-list 13/13 (light and dark), files-grid 7/7 (light and dark); before, files-list was 0/2.
+
+- Layout (`ui/files_page.rs`, `Page::draw`): the page now draws the Files sidebar too (Upload, My files / Recent / Starred / Shared with me / Trash, the Folders tree, the storage meter; `side_parts` like the mail one), the 52 px head (breadcrumb, New, Upload, line, Sort, grid / list switch, Details), the toolkit `Table` header (30 px, check column 44) over 28 px rows on a 30 pitch with the toolkit check boxes, and the 300 px Details panel (preview 150, name, Open / Download / More, facts, "Shared with N people"). Grid: 148 px tiles, 168 high, 10 gap. The picker keeps its own drawing (`draw_pick`).
+- Matches the mocks to 1 px: head buttons, column and row positions, row and tile fills, sidebar rows and Upload width (106), preview box, Details x (980). Rows' non-name columns sit 4 px left of the header's, as in the mock (its rows are inset 4).
+- New: Recent / Starred / Shared with me as lists (`files::virtual_keys`, locations `@recent` ...), sort by head click or the Sort menu, a More menu and a right click menu on rows (`Act::Menu`, `Pick::File`), Star, `files view grid|list`, `files details on|off` automation. Demo drive restructured to the mock's (Projects > Offsite ...; 2.1 of 10 GB).
+- Not built: upload conflict dialog (the app has no conflict prompt: a taken name gets a number; owner has not decided), file preview / lightbox (files-preview), thumbnails for pictures (tiles show the type icon), the people avatars in the Shared column and the people rows in Details (needs Principal names; the column shows a people icon), a Share button (public links wait for plugins), multi-select (check boxes mirror the single selection; the actions are single-item), a New menu (New = new folder).
+- Left over: the title search says "Search mail" in Files; the Folders order is alphabetical (mock: Projects first); sizes use the app's binary units ("2 GB of 9.3 GB").
+- Toolkit asks: table header (a) hairline between columns full height as the mock's `border-right`, now inset 7; (b) sort mark: the mock draws `ic-up` 12 px, the toolkit draws its SORT glyph; opt-in `SortMark::Chevron`. `table::draw_row_fill` squares: the mock's rows have radius 5 (pane::draw_row_fill used instead); opt-in `Selection::Rounded(5)`. propgrid: mock `.kv` has a fixed 96 px label column, 12 gap and 24 pitch, toolkit takes the widest label, gap 16: opt-in `PropGrid::with_columns(label_w, gap)`; the kv is drawn by hand. Subtle buttons: icon ink is muted in the mock, the label's in the toolkit.

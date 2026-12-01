@@ -15,3 +15,57 @@ token = "--field"
 ctol = 2
 expect = 294
 tol = 2
+
+# v24-b: the strip is 52 + its split line; Compose 40 x 36 at 55, the rows 36 high from 90
+
+[[probe]]
+id = "B1.strip-compose-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+line = 60
+from = 40
+to = 120
+token = "--accent"
+ctol = 3
+expect = 55
+tol = 1
+
+[[probe]]
+id = "B1.strip-row-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 75
+from = 84
+to = 120
+token = "--on"
+ctol = 3
+expect = 90
+tol = 1
+
+[[probe]]
+id = "B1.strip-split-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+line = 300
+from = 90
+to = 120
+token = "--line"
+ctol = 3
+expect = 104
+tol = 1
+
+[[probe]]
+id = "B1.strip-group-line"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 75
+from = 380
+to = 440
+token = "--line"
+ctol = 3
+expect = 400
+tol = 1

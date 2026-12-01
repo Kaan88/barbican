@@ -1,0 +1,74 @@
+# C4 Files workspace (A/files-grid), dark: the head 52, table header 30, rows 28 on a 30 pitch,
+# the selected row and its tick, the sidebar's selected row and Upload, the Details panel.
+mock = "files-grid"
+theme = "dark"
+steps = ["files open", "files cd fd-offsite", "files view grid", "files details off", "files select 3", "sleep 1"]
+
+[[probe]]
+id = "C4.tile-sel-w"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [850, 108]
+token = "--on"
+ctol = 4
+expect = 146
+tol = 1
+
+[[probe]]
+id = "C4.tile-sel-h"
+pkg = "C4"
+kind = "span"
+axis = "y"
+at = [793, 200]
+token = "--on"
+ctol = 4
+expect = 164
+tol = 1
+
+[[probe]]
+id = "C4.tick-on"
+pkg = "C4"
+kind = "color"
+at = [806, 130]
+token = "--accent"
+tol = 3
+
+[[probe]]
+id = "C4.no-details"
+pkg = "C4"
+kind = "color"
+at = [1100, 300]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "C4.side-sel-h"
+pkg = "C4"
+kind = "span"
+axis = "y"
+at = [250, 336]
+token = "--on"
+ctol = 4
+expect = 28
+tol = 1
+on_mock = { at = [250, 306] }
+
+[[probe]]
+id = "C4.upload-w"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [62, 50]
+token = "--accent"
+ctol = 4
+expect = 106
+tol = 1
+
+[[probe]]
+id = "C4.page-left"
+pkg = "C4"
+kind = "color"
+at = [700, 600]
+token = "--page"
+tol = 3

@@ -6,8 +6,8 @@
 //! transport (`app::sign_in_form` / `app::sign_in_sso`), or the demo's made-up one, and hands
 //! the answer back with `landed`. Nothing here talks to a server, so tests run it with a fake.
 //!
-//! Not built: "Sign in with an access token" (the old app had no token sign-in; the mockup's
-//! link waits for one).
+//! Not built: "Sign in with an access token" (Barbican has no token sign-in; the mockup's link
+//! waits for one). Single sign-on is built, so its building icon is drawn.
 use super::icons;
 use super::metrics::Metrics;
 use mdshared_ui::controls::checkbox::{self, State};
@@ -27,7 +27,7 @@ impl Field {
 
 /// The other things on the form that take a press or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry }
+pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry, ServerEdit }
 
 /// What a press of Sign in (or single sign-on) asks the transport for.
 #[derive(Clone, PartialEq, Eq)]
@@ -74,6 +74,9 @@ pub struct SignIn {
     pub sso_busy: bool,
     /// The host the email's domain was probed to (no credentials sent), shown in the server line.
     pub resolved: Option<String>,
+    /// The found server's address is being edited: its field is shown (the mockup shows the
+    /// found host as a line, and the field only when it is asked for).
+    pub edit_server: bool,
     /// The saved sign-in could not be tried for lack of a network: "Try again" is offered.
     pub retry: bool,
     /// The line under the title: what went wrong, or "Continue in your browser…".
@@ -104,7 +107,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, retry: false, status: String::new(), error: false, parts: Vec::new() }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, edit_server: false, retry: false, status: String::new(), error: false, parts: Vec::new() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -113,7 +116,13 @@ impl SignIn {
 
     /// The fields shown (the code only after "I have a code from my authenticator app").
     pub fn shown(&self) -> Vec<Field> {
-        Field::ALL.into_iter().filter(|f| *f != Field::Code || self.show_code).collect()
+        Field::ALL.into_iter().filter(|f| (*f != Field::Code || self.show_code) && (*f != Field::Server || self.server_field())).collect()
+    }
+
+    /// Whether the Server field is on the form: unless the email's domain answered and the
+    /// answer is as it was left, when a line says where the sign-in goes (the mockup).
+    pub fn server_field(&self) -> bool {
+        self.edit_server || self.resolved.as_deref() != Some(self.text(Field::Server).trim())
     }
 
     pub fn toggle_password(&mut self) {
@@ -204,11 +213,13 @@ impl SignIn {
     /// the sign-in goes there.
     pub fn resolved(&mut self, host: &str) {
         self.resolved = Some(host.to_string());
+        self.edit_server = false;
         self.set_text(Field::Server, host);
     }
 
     /// The email changed: a server filled in by the probe is not the new address's.
     pub fn email_edited(&mut self) {
+        self.edit_server = false;
         if let Some(h) = self.resolved.take() {
             if self.text(Field::Server) == h { self.set_text(Field::Server, ""); }
         }
@@ -234,8 +245,9 @@ impl SignIn {
 }
 
 /// The card's size, and where it goes in `area`.
-pub fn card(area: Rect, shown_code: bool) -> Rect {
-    let h = if shown_code { 610.0 } else { 548.0 };
+pub fn card(area: Rect, shown_code: bool, server_field: bool) -> Rect {
+    // the mockup's 530 with the server as a line; its field and the code's add theirs
+    let h = 530.0 + if server_field { 46.0 } else { 0.0 } + if shown_code { 62.0 } else { 0.0 };
     let w = 400.0f32.min(area.w - 32.0).max(260.0);
     Rect::new((area.cx() - w / 2.0).round(), (area.cy() - h / 2.0).round().max(area.y + 12.0), w, h)
 }
@@ -255,46 +267,46 @@ pub struct Look<'a> {
 pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>, anim: &mut mdshared_ui::anim::Animator, blink: Option<std::time::Duration>) {
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
-    let c = card(area, f.show_code);
+    let c = card(area, f.show_code, f.server_field());
     p.shadow(c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
     let x = c.x + 32.0;
     let w = c.w - 64.0;
-    let mut y = c.y + 30.0;
+    let t = c.y;
     f.parts.clear();
-    p.icon(icons::MAIL, 20.0, x + 10.0, y + 12.0, pal.accent);
-    p.text(Face::Semibold, 15.0, x + 30.0, y + 12.0, "Barbican", pal.text, w - 30.0);
-    y += 40.0;
-    p.text(Face::Semibold, 22.0, x, y + 12.0, "Sign in", pal.text, w);
-    y += 30.0;
+    // every y below is the mockup's, from the card's top (measured on shell-sign-in)
+    p.icon(icons::MAIL, 20.0, x + 10.0, t + 43.0, pal.accent);
+    p.text(Face::Semibold, 15.0, x + 30.0, t + 43.0, "Barbican", pal.text, w - 30.0);
+    p.text(Face::Semibold, 22.0, x, t + 87.0, "Sign in", pal.text, w);
+    let mut y = t + 108.0;
     let (line, ink) = if f.status.is_empty() {
         ("Use your mail account. Barbican talks to it over JMAP.".to_string(), pal.muted)
     } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
     let used = p.paragraph(Face::Ui, m.text, x, y, w, &line, ink);
-    y += used.max(18.0);
+    y += used.max(18.0) - 18.0 + 32.0;
     if f.retry && !f.busy {
         let lw = p.measure(Face::Ui, m.text_small, "Try again");
-        let lr = Rect::new(x - 2.0, y + 2.0, lw + 8.0, 20.0);
+        let lr = Rect::new(x - 2.0, y - 8.0, lw + 8.0, 20.0);
         p.text(Face::Ui, m.text_small, lr.x + 4.0, lr.cy(), "Try again", if look.hover == Some(Part::Retry) { pal.text } else { pal.accent }, lr.w);
         if look.focus == Some(Part::Retry) && look.ring { mdshared_ui::focus::draw_ring(p, pal, lr, 4.0); }
         f.parts.push((Part::Retry, lr));
         y += 24.0;
     }
-    y += 14.0;
-    let fh = 32.0;
+    let fh = 28.0;
     let focused = |part: Part| look.focus == Some(part);
     let labels = [(Field::Email, "Email"), (Field::Server, "Server"), (Field::Password, "Password"), (Field::Code, "Code from your authenticator app")];
+    let shown = f.shown();
     for (fld, label) in labels {
-        if fld == Field::Code && !f.show_code { continue; }
+        if !shown.contains(&fld) { continue; }
         p.text(Face::Ui, m.text_small, x, y + 7.0, label, pal.muted, w);
-        y += 18.0;
+        y += 20.0;
         let r = Rect::new(x, y, w, fh);
         let lk = field::Look { focused: focused(Part::Field(fld)), high_contrast: look.high_contrast, disabled: f.busy, ..field::Look::default() };
         let caret = f.fields[fld as usize].0.field_mut().blink_caret(anim, ("signin", fld as usize), blink, look.caret_on && lk.focused);
         super::fieldstyle::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, look.ring, caret);
         f.parts.push((Part::Field(fld), r));
         if fld == Field::Password {
-            let eye = Rect::new(r.right() - 30.0, r.y + 4.0, 24.0, r.h - 8.0);
+            let eye = Rect::new(r.right() - 30.0, r.y + 2.0, 24.0, r.h - 4.0);
             if look.hover == Some(Part::ShowPassword) { p.rbox(eye, 4.0, pal.hover); }
             p.icon(if f.show_password { icons::EYE_OFF } else { icons::EYE }, 14.0, eye.cx(), eye.cy(), pal.muted);
             if focused(Part::ShowPassword) && look.ring { mdshared_ui::focus::draw_ring(p, pal, eye, 4.0); }
@@ -302,22 +314,42 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         }
         y += fh;
         if fld == Field::Email {
-            // where the sign-in will go
-            let (hint, known) = f.server_hint();
-            p.icon(icons::CHECK, 12.0, x + 6.0, y + 13.0, if known && f.resolved.is_some() { pal.accent } else { pal.faint });
-            p.text(Face::Ui, m.text_small, x + 18.0, y + 13.0, &hint, pal.muted, w - 18.0);
-            y += 24.0;
+            if !f.server_field() {
+                // the found host as a line, its address a link that brings the field back
+                let host = f.resolved.clone().unwrap_or_default();
+                let cy = y + 15.0;
+                p.icon(icons::CHECK_CIRCLE, 14.0, x + 7.0, cy, pal.muted);
+                let mut tx = x + 22.0;
+                let lead = "Server: ";
+                p.text(Face::Ui, m.text_small, tx, cy, lead, pal.muted, w - 22.0);
+                tx += p.measure(Face::Ui, m.text_small, lead);
+                let hw = p.measure(Face::Ui, m.text_small, &host);
+                let hr = Rect::new(tx - 2.0, cy - 10.0, hw + 4.0, 20.0);
+                p.text(Face::Ui, m.text_small, tx, cy, &host, pal.accent, hw + 2.0);
+                if look.hover == Some(Part::ServerEdit) { p.fill(Rect::new(tx, cy + 8.0, hw, 1.0), pal.accent); }
+                if focused(Part::ServerEdit) && look.ring { mdshared_ui::focus::draw_ring(p, pal, hr, 4.0); }
+                f.parts.push((Part::ServerEdit, hr));
+                p.text(Face::Ui, m.text_small, tx + hw, cy, ", found from your email domain", pal.muted, (w - (tx + hw - x)).max(0.0));
+                y += 38.5;
+            } else {
+                // where the sign-in will go
+                let (hint, known) = f.server_hint();
+                p.icon(icons::CHECK, 12.0, x + 6.0, y + 13.0, if known && f.resolved.is_some() { pal.accent } else { pal.faint });
+                p.text(Face::Ui, m.text_small, x + 18.0, y + 13.0, &hint, pal.muted, w - 18.0);
+                y += 24.0;
+            }
         } else {
             y += 12.0;
         }
     }
     // remember me
+    y += 2.0;
     let rr = Rect::new(x - 4.0, y, w + 4.0, 28.0);
     let rr = checkbox::rect(p, rr, "Remember me");
     let cl = ChoiceLook { hovered: look.hover == Some(Part::Remember), pressed: look.pressed == Some(Part::Remember), focused: focused(Part::Remember) && look.ring, disabled: f.busy, high_contrast: look.high_contrast };
     checkbox::draw(p, pal, rr, "Remember me", if f.remember { State::Checked } else { State::Unchecked }, cl);
     f.parts.push((Part::Remember, rr));
-    y += 40.0;
+    y += 43.0;
     // Sign in
     let b = Rect::new(x, y, w, 36.0);
     let bl = |part: Part| button::Look {
@@ -326,20 +358,26 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     };
     button::draw(p, pal, b, if f.busy { "Signing in\u{2026}" } else { "Sign in" }, button::Kind::Primary, button::Look { default: true, ..bl(Part::SignIn) });
     f.parts.push((Part::SignIn, b));
-    y += 50.0;
+    y += 54.0;
     // or
     let mid = y + 6.0;
     p.fill(Rect::new(x, mid, w / 2.0 - 18.0, 1.0), pal.line);
     p.fill(Rect::new(x + w / 2.0 + 18.0, mid, w / 2.0 - 18.0, 1.0), pal.line);
     p.text_center(Face::Ui, m.text_small, Rect::new(x, mid - 9.0, w, 18.0), "or", pal.muted);
-    y += 22.0;
+    y += 27.0;
     let s = Rect::new(x, y, w, 32.0);
     if f.sso_busy {
         // the browser has the sign-in: Cancel gives the form back
         button::draw(p, pal, s, "Cancel", button::Kind::Secondary, button::Look { disabled: false, ..bl(Part::Cancel) });
         f.parts.push((Part::Cancel, s));
     } else {
-        button::draw(p, pal, s, "Sign in with single sign-on", button::Kind::Secondary, bl(Part::Sso));
+        // the building icon before the label, the pair centred (the mockup's .btn with an icon)
+        let label = "Sign in with single sign-on";
+        button::draw(p, pal, s, "", button::Kind::Secondary, bl(Part::Sso));
+        let tw = p.measure(Face::Ui, m.text, label);
+        let left = s.cx() - (16.0 + 8.0 + tw) / 2.0;
+        p.icon(icons::BUILDING, 16.0, left + 8.0, s.cy(), if f.busy { pal.faint } else { pal.muted });
+        p.text(Face::Ui, m.text, left + 24.0, s.cy(), label, if f.busy { pal.faint } else { pal.text }, tw + 2.0);
         f.parts.push((Part::Sso, s));
     }
     y += 46.0;
@@ -403,6 +441,18 @@ mod tests {
         assert!(!f.error && f.status.is_empty());
         assert_eq!(f.text(Field::Code), "");
         assert_eq!(f.text(Field::Password), "", "a password is not kept after it worked");
+    }
+
+    #[test]
+    fn a_found_server_is_a_line_until_it_is_edited() {
+        let mut f = SignIn::new("", "robin@example.com");
+        assert!(f.server_field(), "before the probe the field is on the form");
+        f.resolved("example.com");
+        assert!(!f.server_field() && !f.shown().contains(&Field::Server));
+        f.edit_server = true;
+        assert!(f.shown().contains(&Field::Server));
+        f.email_edited();
+        assert!(f.server_field() && !f.edit_server);
     }
 
     #[test]

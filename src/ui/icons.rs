@@ -52,6 +52,8 @@ pub const PEOPLE: &str = "M3.5 5.5a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0zM1.5 
 pub const USER: &str = "M5.5 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM3 14c.4-2.7 2.4-4.2 5-4.2s4.6 1.5 5 4.2";
 /// invented
 pub const SIGN_OUT: &str = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3M10.5 5l3 3-3 3M13.5 8H6";
+/// the mockups' ic-check-circle
+pub const CHECK_CIRCLE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM5.3 8.2l1.8 1.8 3.6-3.6";
 /// toolkit glyph.rs
 pub const CHECK: &str = "M3 8.5l3.2 3.2L13 5";
 /// toolkit glyph.rs
@@ -103,3 +105,23 @@ pub const INFO: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 7.3v3.9M7.825 4.9a
 pub const CROSS: &str = "M4 4l8 8M12 4l-8 8";
 /// Settings > Appearance (mockups' `ic-palette`).
 pub const PALETTE: &str = "M8 1.8a6.2 6.2 0 0 0 0 12.4c1 0 1.3-.7 1-1.5-.4-1 .2-1.9 1.3-1.9H12a2.3 2.3 0 0 0 2.2-2.4A6.2 6.2 0 0 0 8 1.8zM4.2 7.3a.4 .4 0 1 0 .8 0a.4 .4 0 1 0-.8 0zM6.6 4.6a.4 .4 0 1 0 .8 0a.4 .4 0 1 0-.8 0zM9.8 4.9a.4 .4 0 1 0 .8 0a.4 .4 0 1 0-.8 0z";
+/// invented
+pub const UPLOAD: &str = "M8 10.5V2M4.5 5.5L8 2l3.5 3.5M2.5 13.5h11";
+/// invented
+pub const SHARE: &str = "M3 8a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0zM9.6 3.8a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0zM9.6 12.2a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0zM6.3 7.1l3.5-2.2M6.3 8.9l3.5 2.2";
+/// invented
+pub const GRID: &str = "M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM9.5 9.5h4v4h-4z";
+/// invented
+pub const LIST: &str = "M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.5M2.5 8h.5M2.5 12h.5";
+/// invented
+pub const VIDEO: &str = "M2.5 4h8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM11.5 7l3-2v6l-3-2";
+/// toolkit glyph.rs
+pub const FOLDER_OPEN: &str = "M1.5 11.5V4a1 1 0 0 1 1-1h3.2l1.5 1.5h5.3a1 1 0 0 1 1 1V7M3.6 7h11.2l-1.9 5.4a.9 .9 0 0 1-.85 .6H2.4a.9 .9 0 0 1-.85-1.2z";
+/// toolkit glyph.rs
+pub const SORT: &str = "M4 3v10M2 11l2 2 2-2M8.5 4h3M8.5 8h4.5M8.5 12h6";
+/// toolkit glyph.rs
+pub const SORT_DESC: &str = "M4 13V3M2 5l2-2 2 2M8.5 4h6M8.5 8h4.5M8.5 12h3";
+/// toolkit glyph.rs
+pub const DOWNLOAD: &str = "M8 2v8.5M4.5 7L8 10.5 11.5 7M2.5 13.5h11";
+/// toolkit glyph.rs
+pub const RECENT: &str = "M4.1 4.1A5.5 5.5 0 1 1 2.5 8M3.5 1.5v3h3M8 5v3.3l2.2 1.3";

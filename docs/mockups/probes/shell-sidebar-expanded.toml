@@ -52,3 +52,103 @@ chroma = 40
 ctol = 40
 expect = 29
 tol = 3
+
+# v24-b: the rail, the rows, the split and the content edge, measured on the mock (light)
+
+[[probe]]
+id = "B1.rail-pill-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 12
+from = 30
+to = 100
+token = "--on"
+ctol = 3
+expect = 42
+tol = 1
+
+[[probe]]
+id = "B1.rail-mark-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+line = 60
+from = 0
+to = 40
+token = "--accent"
+ctol = 3
+expect = 6
+tol = 1
+
+[[probe]]
+id = "B1.first-row-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 200
+from = 120
+to = 170
+token = "--on"
+ctol = 3
+expect = 138
+tol = 1
+
+[[probe]]
+id = "B1.row-text-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+band = [146, 158]
+from = 84
+to = 130
+delta = 60
+expect = 93
+tol = 1
+
+[[probe]]
+id = "B1.split-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+line = 300
+from = 270
+to = 300
+token = "--line"
+ctol = 3
+expect = 284
+tol = 1
+
+[[probe]]
+id = "B1.content-top"
+pkg = "B1"
+kind = "edge"
+axis = "y"
+line = 600
+from = 36
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "B1.meter-track"
+pkg = "B1"
+kind = "color"
+at = [200, 787]
+hex = "#b9b9b9"
+tol = 8
+
+[[probe]]
+id = "B1.reader-x"
+pkg = "B1"
+kind = "edge"
+axis = "x"
+line = 300
+from = 600
+to = 700
+token = "--line"
+ctol = 3
+expect = 665
+tol = 1

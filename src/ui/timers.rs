@@ -43,6 +43,8 @@ pub enum Timer {
     /// The tray and taskbar badge drawn again after the window came back (its taskbar button
     /// is new then).
     Badge,
+    /// A toast's time is up (`window/toasts.rs`).
+    Toast,
     /// Undo send: the status line and the held message go when the delay is over.
     Undo,
     /// A send that has had no answer for a minute gives the composer back.
@@ -55,7 +57,7 @@ pub enum Timer {
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 15] = [Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 16] = [Timer::Toast, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -74,6 +76,7 @@ impl Timer {
             Timer::Risky => "barbican.risky",
             Timer::Badge => "barbican.badge",
             Timer::Undo => "barbican.undo",
+            Timer::Toast => "barbican.toast",
             Timer::SendWait => "barbican.send-wait",
             Timer::QuitWait => "barbican.quit-wait",
         }
@@ -97,6 +100,8 @@ impl Timer {
             Timer::Risky => crate::ui::actions::RISKY_TTL,
             Timer::Badge => Duration::from_millis(1500),
             Timer::Undo => Duration::from_millis(500),
+            // the caller names the delay (the toast stack's next deadline)
+            Timer::Toast => Duration::from_secs(6),
             Timer::SendWait => Duration::from_secs(60),
             Timer::QuitWait => Duration::from_secs(15),
         }
@@ -107,7 +112,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast => Policy::Once,
         }
     }
 }

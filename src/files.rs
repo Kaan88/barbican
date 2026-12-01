@@ -224,6 +224,34 @@ fn clock() -> &'static str {
     if crate::settings::str_pref("timeFormat", "24h") == "12h" { "%-I:%M %p" } else { "%H:%M" }
 }
 
+/// The sidebar's lists of nodes from anywhere in the drive, used as a folder on screen (`cwd`).
+pub const RECENT_LOC: &str = "@recent";
+pub const STARRED_LOC: &str = "@starred";
+pub const SHARED_LOC: &str = "@shared";
+
+/// The name of a list that is no folder (Recent, Starred, Shared with me), for the breadcrumb.
+pub fn virtual_label(loc: &str) -> Option<&'static str> {
+    match loc { RECENT_LOC => Some("Recent"), STARRED_LOC => Some("Starred"), SHARED_LOC => Some("Shared with me"), _ => None }
+}
+
+/// The keys listed by a list that is no folder (the shared ones: the roots of what others share).
+fn virtual_keys(s: &State, loc: &str) -> Option<Vec<String>> {
+    match loc {
+        RECENT_LOC => Some(prefs_list("filesRecent")),
+        STARRED_LOC => Some(prefs_list("filesFavorites")),
+        SHARED_LOC => {
+            let keys: HashSet<String> = s.nodes.iter().filter(|n| shared(n)).map(key).collect();
+            let mut roots: Vec<&Value> = s.nodes.iter().filter(|n| shared(n) && !keys.contains(&parent_key(n))).collect();
+            roots.sort_by_key(|n| n["name"].as_str().unwrap_or("").to_lowercase());
+            Some(roots.into_iter().map(key).collect())
+        }
+        _ => None,
+    }
+}
+
+/// How many nodes others share with the user (the sidebar's count).
+pub fn shared_count() -> usize { ST.with(|s| { let s = s.borrow(); virtual_keys(&s, SHARED_LOC).map_or(0, |v| v.len()) }) }
+
 pub fn is_starred(k: &str) -> bool { prefs_list("filesFavorites").iter().any(|x| x == k) }
 
 /// Star / unstar a folder (Bulwark keeps favourites on the device, `files-favorites`).
@@ -329,7 +357,9 @@ pub(crate) fn set_cwd(folder: &str) { ST.with(|s| s.borrow_mut().cwd = folder.to
 
 /// The demo (and the tests): `nodes` of account `primary` as a listing, in the draft-18 shape.
 pub(crate) fn install(nodes: Vec<Value>, primary: &str) {
-    store(Listing { nodes: nodes.into_iter().map(|n| prepare(n, primary, false)).collect(), draft18: true, primary: primary.into(), ..Default::default() });
+    // the demo marks a node of another account with `sharedFrom` (its account)
+    let nodes = nodes.into_iter().map(|n| match n["sharedFrom"].as_str().map(String::from) { Some(a) => prepare(n, &a, true), None => prepare(n, primary, false) }).collect();
+    store(Listing { nodes, draft18: true, primary: primary.into(), ..Default::default() });
 }
 
 /// The demo: changes the nodes held in memory in place (what the server would do).
@@ -411,7 +441,9 @@ pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::
         let hidden = trash_subtree(&s);
         let in_trash = s.cwd == TRASH_LOC;
         let trashed = if in_trash { trashed_items(&s) } else { vec![] };
-        let all: Vec<&Value> = if in_trash { trashed.iter().map(|t| &t.0).collect() } else {
+        let all: Vec<&Value> = if in_trash { trashed.iter().map(|t| &t.0).collect() } else if let Some(keys) = virtual_keys(&s, &s.cwd) {
+            keys.iter().filter_map(|k| s.nodes.iter().find(|n| key(n) == *k && !hidden.contains(k))).collect()
+        } else {
             s.nodes.iter().filter(|n| parent_key(n) == s.cwd && (!s.cwd.is_empty() || !shared(n)) && !hidden.contains(&key(n))).collect()
         };
         // in the trash the date is when an item was deleted (Bulwark displayResources)
@@ -444,6 +476,7 @@ pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::
 pub fn crumbs() -> Vec<(String, String)> {
     ST.with(|s| {
         let s = s.borrow();
+        if let Some(label) = virtual_label(&s.cwd) { return vec![(s.cwd.clone(), label.to_string())]; }
         let ix = index(&s.nodes);
         let mut crumbs: Vec<(String, String)> = vec![];
         let mut cur = s.cwd.clone();
@@ -504,6 +537,56 @@ pub fn sidebar() -> Vec<NavRow> {
         v.push(t);
         v
     })
+}
+
+/// The sidebar's tree of folders as it stands (the open ones expanded).
+pub fn tree() -> Vec<TreeNode> {
+    ST.with(|s| { let s = s.borrow(); let ix = index(&s.nodes); dir_tree(&s.nodes, &ix, &s.expanded) })
+}
+
+/// Opens the tree down to folder `k` (so the folder on screen shows in the sidebar).
+pub fn expand_to(k: &str) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let ix = index(&s.nodes);
+        let mut cur = ix.by_key.get(k).map(|&i| parent_key(&s.nodes[i])).unwrap_or_default();
+        let mut guard = 0;
+        while !cur.is_empty() && guard < 64 {
+            guard += 1;
+            s.expanded.insert(cur.clone());
+            cur = ix.by_key.get(&cur).map(|&i| parent_key(&s.nodes[i])).unwrap_or_default();
+        }
+    });
+}
+
+/// Where a node is, as the details panel says it: the names of its folders, "Projects / Offsite"
+/// (My files for one in the top level).
+pub fn location(k: &str) -> String {
+    ST.with(|s| {
+        let s = s.borrow();
+        let ix = index(&s.nodes);
+        let mut names: Vec<String> = vec![];
+        let mut cur = ix.by_key.get(k).map(|&i| parent_key(&s.nodes[i])).unwrap_or_default();
+        let mut guard = 0;
+        while !cur.is_empty() && guard < 64 {
+            guard += 1;
+            let Some(&i) = ix.by_key.get(&cur) else { break };
+            names.push(s.nodes[i]["name"].as_str().unwrap_or("").to_string());
+            cur = parent_key(&s.nodes[i]);
+        }
+        if names.is_empty() { return "My files".into(); }
+        names.reverse();
+        names.join(" / ")
+    })
+}
+
+/// A node's created time as the details panel writes it ("23 Nov 2026"), and how many it is shared with.
+pub fn created_of(k: &str) -> String {
+    node(k).and_then(|n| n["created"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format("%d %b %Y").to_string())).unwrap_or_default()
+}
+
+pub fn shared_with(k: &str) -> usize {
+    node(k).and_then(|n| n["shareWith"].as_object().map(|m| m.len())).unwrap_or(0)
 }
 
 /// Sidebar folder chevron: open or close a folder of the tree.
