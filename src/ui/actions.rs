@@ -72,6 +72,8 @@ pub fn key_do(text: &str) -> Option<Do> {
 pub struct Planned {
     pub plan: mail::ApplyPlan,
     pub deltas: Vec<(String, i64, i64)>,
+    /// What a failure of the server write puts back in the list (`mail::settle`).
+    pub revert: mail::Revert,
 }
 
 /// Runs `action` on `ids` locally (UI thread): asks first where the settings want it (Err: the
@@ -102,8 +104,9 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let read_after = action == "delete" && delete_how == "trash-and-read";
     let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
     mail::adjust_counts(&deltas);
+    let revert = mail::revert_for(ids, &action);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
-    Planned { plan, deltas }
+    Planned { plan, deltas, revert }
 }
 
 /// A selection split by folder role (`mail::role_groups`) as the actions each group gets:

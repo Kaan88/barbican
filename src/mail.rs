@@ -1141,6 +1141,7 @@ pub fn forget_list() {
         let generation = l.generation + 1;
         *l = ListState { generation, ..Default::default() };
     });
+    UNCONFIRMED.with(|u| u.borrow_mut().clear());
     // the cleaned previews are the previous account's mail
     prune_previews(std::iter::empty::<&str>());
 }
@@ -1638,6 +1639,103 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
         }
     }
     ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, received, archive_mode, removed, close_reader, open_next }
+}
+
+/// The keyword (and the value it is set to) a mark or tag action changes.
+pub fn action_keyword(action: &str) -> Option<(String, bool)> {
+    Some(match action {
+        "star" => ("$flagged".into(), true),
+        "unstar" => ("$flagged".into(), false),
+        "read" => ("$seen".into(), true),
+        "unread" => ("$seen".into(), false),
+        a if a.starts_with("tag:") => (format!("$label:{}", &a[4..]), true),
+        a if a.starts_with("untag:") => (format!("$label:{}", &a[6..]), false),
+        _ => return None,
+    })
+}
+
+fn removes_rows(action: &str) -> bool {
+    ["delete", "archive", "spam", "notspam"].contains(&action) || action.starts_with("move:") || action.starts_with("moveto:")
+}
+
+thread_local! {
+    /// Keyword changes the server has not confirmed yet, per (list id, keyword): the value the
+    /// server last had (before the first unconfirmed write; then what each confirmed write set)
+    /// and how many writes on it are still on their way. A failed write puts the row back to
+    /// that value once no later write on the same keyword is waiting (the last one decides).
+    static UNCONFIRMED: RefCell<HashMap<(String, String), (bool, usize)>> = RefCell::new(HashMap::new());
+}
+
+/// How to put the list back when an action's server write fails ([`revert_for`], [`settle`]).
+#[derive(Clone, Debug, Default)]
+pub struct Revert {
+    /// (list id, keyword, value the action set).
+    keys: Vec<(String, String, bool)>,
+    /// Rows a move or delete took out: (index, message), for the list of `generation`.
+    rows: Vec<(usize, Value)>,
+    generation: u64,
+}
+
+/// Before `action` changes `ids` locally (UI thread): what a failure of its write undoes. A mark
+/// or tag is registered as unconfirmed until [`settle`].
+pub fn revert_for(ids: &[String], action: &str) -> Revert {
+    let mut r = Revert { generation: LIST.with(|l| l.borrow().generation), ..Default::default() };
+    if let Some((kw, on)) = action_keyword(action) {
+        UNCONFIRMED.with(|u| {
+            let mut u = u.borrow_mut();
+            for id in ids {
+                let Some(m) = email(id) else { continue };
+                let now = m["keywords"][kw.as_str()] == true;
+                u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
+                r.keys.push((id.clone(), kw.clone(), on));
+            }
+        });
+    } else if removes_rows(action) {
+        r.rows = LIST.with(|l| l.borrow().emails.iter().enumerate()
+            .filter(|(_, m)| ids.iter().any(|i| m["id"] == i.as_str())).map(|(i, m)| (i, m.clone())).collect());
+    }
+    r
+}
+
+/// The server answered `r`'s write (UI thread, in the order the writes were made). After a
+/// failure the rows go back: a mark or tag to the value the server has (unless a later write on
+/// it still waits), a moved or deleted row into the list where it was. True: the list changed.
+pub fn settle(r: &Revert, ok: bool) -> bool {
+    let mut changed = false;
+    for (id, kw, on) in &r.keys {
+        let back = UNCONFIRMED.with(|u| {
+            let mut u = u.borrow_mut();
+            let k = (id.clone(), kw.clone());
+            let e = u.get_mut(&k)?;
+            e.1 = e.1.saturating_sub(1);
+            if ok { e.0 = *on; }
+            if e.1 > 0 { return None; }
+            let base = e.0;
+            u.remove(&k);
+            (!ok).then_some(base)
+        });
+        if let Some(base) = back {
+            patch_local(std::slice::from_ref(id), |m| {
+                if base { m["keywords"][kw.as_str()] = json!(true); } else if let Some(o) = m["keywords"].as_object_mut() { o.remove(kw.as_str()); }
+            });
+            changed = true;
+        }
+    }
+    if !ok && !r.rows.is_empty() {
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.generation != r.generation { return; }
+            for (i, m) in &r.rows {
+                if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
+                let at = (*i).min(l.emails.len());
+                if at < l.section { l.section += 1; }
+                l.emails.insert(at, m.clone());
+                l.total += 1;
+                changed = true;
+            }
+        });
+    }
+    changed
 }
 
 /// Send an applied action to the server (blocking: a worker thread). After a failure the

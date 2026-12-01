@@ -7,11 +7,14 @@
 //!   reach the server as they were made); writes of different accounts run side by side. Keying
 //!   finer (by message) was not done: a move and a tag on overlapping selections would need the
 //!   sets intersected, and per account is already ordered for every message.
-//! - Fail fast: a write that fails because the server could not be reached (a connection error
-//!   or the client's timeout, [`unreachable`]) fails every write already waiting in that lane at
-//!   once with the same error, each through its own `done` (its own rollback and message, as a
-//!   failed write always had), instead of each one waiting out the 30 s timeout. A write made
-//!   after that tries the server again. Nothing is retried by itself.
+//! - Fail fast: a write that could not connect at all (refused, DNS, TLS, the 10 s connect
+//!   timeout: [`connect_failed`]) fails every write already waiting in that lane at once with
+//!   the same error, each through its own `done` (its own rollback and message, as a failed
+//!   write always had), instead of each one waiting for its own timeout. A write that was sent
+//!   but got no answer in time (the 30 s read timeout; a big move may still be done on the
+//!   server) does not: the next write is tried, and only when that one is not answered either
+//!   (no connection or another timeout) does the rest fail. A write made after that tries the
+//!   server again. Nothing is retried by itself.
 //! - Quit ([`Queues::drain`]): no new write is taken, the lanes get a bounded time to finish
 //!   (`ui::run` gives them 3 s after the window is gone), then what still waits is not sent.
 //!   The app keeps no offline action store: the list is held in memory and the next start reads
@@ -45,12 +48,12 @@ impl Write {
     }
 }
 
-/// Whether `e` says the server was not reached (and the next write would likely wait or fail
-/// the same way): the client's timeout, or a transport error from reqwest (refused, reset, DNS,
-/// TLS). A server's answer (4xx, 5xx, a method error) is not one.
-pub fn unreachable(e: &str) -> bool {
-    e == "The request timed out." || e.starts_with("error sending request") || e.contains("operation timed out")
-}
+/// Whether `e` says the connection could not be made at all (`redirect::NO_CONNECTION`).
+pub fn connect_failed(e: &str) -> bool { e.starts_with(crate::redirect::NO_CONNECTION) }
+
+/// Whether `e` says the server gave no answer: no connection, or the request timed out. A
+/// server's answer (4xx, 5xx, a method error) is not one.
+pub fn unreachable(e: &str) -> bool { connect_failed(e) || e == "The request timed out." }
 
 /// Pending writes over every lane, for the quit drain.
 #[derive(Default)]
@@ -96,11 +99,19 @@ fn finish(done: Box<dyn FnOnce(Res) + Send>, res: Res, count: &Count) {
 }
 
 fn work(rx: mpsc::Receiver<Write>, cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, count: Arc<Count>) {
+    // the last write timed out without an answer
+    let mut unanswered = false;
     while let Ok(w) = rx.recv() {
         if stop.load(Ordering::SeqCst) { finish(w.done, Err(NOT_SENT_QUIT.into()), &count); continue; }
         if cancel.load(Ordering::SeqCst) { finish(w.done, Err(NOT_SENT_SIGNED_OUT.into()), &count); continue; }
         let res = catch_unwind(AssertUnwindSafe(w.run)).unwrap_or_else(|_| Err("The change failed (an internal error).".into()));
-        let down = match &res { Err(e) if unreachable(e) => Some(e.clone()), _ => None };
+        // no connection: the server is not there. A timeout: this write may still be done there;
+        // the next one is tried, and a second write without an answer means it is gone.
+        let down = match &res {
+            Err(e) if connect_failed(e) || (unanswered && unreachable(e)) => Some(e.clone()),
+            _ => None,
+        };
+        unanswered = matches!(&res, Err(e) if unreachable(e)) && down.is_none();
         finish(w.done, res, &count);
         if let Some(e) = down {
             // the server is not there: what already waits fails now, each on its own
@@ -198,6 +209,56 @@ pub fn mail(q: &Queues, c: &Arc<crate::jmap::Client>, plan: crate::mail::ApplyPl
     }));
 }
 
+/// Marking message `id` read on opening it, in `key(c)`'s lane (after the account's earlier
+/// writes, before later ones: open then Mark unread ends unread on the server).
+pub fn seen(q: &Queues, c: &Arc<crate::jmap::Client>, id: &str, done: impl FnOnce(Res) + Send + 'static) {
+    let (c2, id) = (c.clone(), id.to_string());
+    q.push(&key(c), Write::new(move || crate::msgload::mark_seen(&c2, &id), done));
+}
+
+/// Any other write of the account (Mark all as read) in `key(c)`'s lane.
+pub fn other<T: Send + 'static>(q: &Queues, c: &Arc<crate::jmap::Client>, run: impl FnOnce(&crate::jmap::Client) -> Result<T, String> + Send + 'static,
+                                done: impl FnOnce(Result<T, String>) + Send + 'static) {
+    let c2 = c.clone();
+    let out: Arc<Mutex<Option<Result<T, String>>>> = Default::default();
+    let (o_run, o_done) = (out.clone(), out);
+    q.push(&key(c), Write::new(move || {
+        let r = run(&c2);
+        let res = r.as_ref().map(|_| ()).map_err(|e| e.clone());
+        *o_run.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        res
+    }, move |res| {
+        let r = o_done.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // not run (failed fast, quit, signed out): the lane's reason
+        done(r.unwrap_or_else(|| Err(res.err().unwrap_or_else(|| "The change was not made.".into()))));
+    }));
+}
+
+/// Whether the list and the folders may be wrong after failed writes (UI thread). A failed write
+/// puts its rows back at once, but the server may have changed meanwhile: the list and folders
+/// are reloaded once, on the next request that is answered (a write that goes through, a push,
+/// a folder load), not once per failed write and not against a server that does not answer.
+#[derive(Debug, Default)]
+pub struct Stale { stale: bool, loading: bool }
+
+impl Stale {
+    /// A write failed.
+    pub fn failed(&mut self) { self.stale = true; }
+    /// A request was answered: true when the reload is to start now (it then runs until
+    /// [`Stale::landed`]; no second one meanwhile).
+    pub fn begin(&mut self) -> bool {
+        if !self.stale || self.loading { return false; }
+        self.loading = true;
+        true
+    }
+    /// The reload landed: on success the list is current again.
+    pub fn landed(&mut self, ok: bool) {
+        self.loading = false;
+        if ok { self.stale = false; }
+    }
+    pub fn is_stale(&self) -> bool { self.stale }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,7 +314,7 @@ mod tests {
         let (go_tx, go_rx) = channel::<()>();
         let r1 = ran.clone();
         // the first write holds until the rest are queued, then finds the server gone
-        q.push("a", Write::new(move || { go_rx.recv().unwrap(); r1.lock().unwrap().push("w0".into()); Err("error sending request for url (http://127.0.0.1:9/jmap/)".into()) }, noted(&tx, "w0")));
+        q.push("a", Write::new(move || { go_rx.recv().unwrap(); r1.lock().unwrap().push("w0".into()); Err("Could not connect to the server (error sending request for url (http://127.0.0.1:9/jmap/)).".into()) }, noted(&tx, "w0")));
         for i in 1..5 {
             let r = ran.clone();
             q.push("a", Write::new(move || { r.lock().unwrap().push(format!("w{i}")); std::thread::sleep(Duration::from_secs(30)); Ok(()) }, noted(&tx, &format!("w{i}"))));
@@ -268,7 +329,7 @@ mod tests {
         assert_eq!(done[0], ("b".to_string(), Ok(())));
         for (i, (name, r)) in done[1..].iter().enumerate() {
             assert_eq!(name, &format!("w{i}"));
-            assert_eq!(r.as_ref().unwrap_err(), "error sending request for url (http://127.0.0.1:9/jmap/)", "each hears the error");
+            assert_eq!(r.as_ref().unwrap_err(), "Could not connect to the server (error sending request for url (http://127.0.0.1:9/jmap/)).", "each hears the error");
         }
         assert_eq!(*ran.lock().unwrap(), vec!["w0".to_string()], "the waiting ones were not run");
         // a write made after that tries the server again
@@ -391,5 +452,157 @@ mod tests {
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 2);
         assert!(log[0].contains("$label:red") && log[1].contains("$seen"), "{log:?}");
+    }
+
+    #[test]
+    fn a_timeout_tries_the_next_write_and_a_second_fails_the_rest() {
+        const TIMEOUT: &str = "The request timed out.";
+        // one write timed out (a big move the server may still do): the next ones still run
+        let q = Queues::default();
+        let (tx, rx) = channel();
+        let ran: Log = Default::default();
+        let (go_tx, go_rx) = channel::<()>();
+        let r = ran.clone();
+        q.push("a", Write::new(move || { go_rx.recv().unwrap(); r.lock().unwrap().push("w0".into()); Err(TIMEOUT.into()) }, noted(&tx, "w0")));
+        for i in 1..3 { let r = ran.clone(); q.push("a", Write::new(move || { r.lock().unwrap().push(format!("w{i}")); Ok(()) }, noted(&tx, &format!("w{i}")))); }
+        go_tx.send(()).unwrap();
+        let done = wait(&rx, 3);
+        assert_eq!(done[0].1, Err(TIMEOUT.into()));
+        assert!(done[1].1.is_ok() && done[2].1.is_ok());
+        assert_eq!(ran.lock().unwrap().len(), 3);
+
+        // two in a row without an answer: the server is gone, the rest fail at once unrun
+        let q = Queues::default();
+        let (tx, rx) = channel();
+        let ran: Log = Default::default();
+        let (go_tx, go_rx) = channel::<()>();
+        let r = ran.clone();
+        q.push("a", Write::new(move || { go_rx.recv().unwrap(); r.lock().unwrap().push("w0".into()); Err(TIMEOUT.into()) }, noted(&tx, "w0")));
+        let r = ran.clone();
+        q.push("a", Write::new(move || { r.lock().unwrap().push("w1".into()); Err(TIMEOUT.into()) }, noted(&tx, "w1")));
+        for i in 2..5 { let r = ran.clone(); q.push("a", Write::new(move || { r.lock().unwrap().push(format!("w{i}")); Ok(()) }, noted(&tx, &format!("w{i}")))); }
+        go_tx.send(()).unwrap();
+        let done = wait(&rx, 5);
+        assert!(done.iter().all(|d| d.1 == Err(TIMEOUT.into())), "{done:?}");
+        assert_eq!(*ran.lock().unwrap(), vec!["w0".to_string(), "w1".to_string()]);
+
+        // a timeout, then an answered write: the count starts over
+        let q = Queues::default();
+        let (tx, rx) = channel();
+        q.push("a", Write::new(|| Err(TIMEOUT.into()), noted(&tx, "w0")));
+        q.push("a", Write::new(|| Err("m1: forbidden".into()), noted(&tx, "w1")));
+        q.push("a", Write::new(|| Err(TIMEOUT.into()), noted(&tx, "w2")));
+        q.push("a", Write::new(|| Ok(()), noted(&tx, "w3")));
+        let done = wait(&rx, 4);
+        assert_eq!(done[3], ("w3".to_string(), Ok(())));
+        // only a failed connection or a timeout count as no answer
+        assert!(connect_failed("Could not connect to the server (error sending request for url (http://x/))."));
+        assert!(!unreachable("error decoding response body") && !unreachable("Server returned 503"));
+    }
+
+    #[test]
+    fn the_stale_list_is_read_again_once_on_the_next_answer() {
+        let mut s = Stale::default();
+        assert!(!s.begin(), "nothing failed: no reload");
+        s.failed(); s.failed(); s.failed();
+        assert!(s.begin(), "the next answered request reloads");
+        assert!(!s.begin(), "one reload at a time, not one per failed write");
+        s.failed();
+        s.landed(false);
+        assert!(s.is_stale(), "a reload that failed leaves it stale");
+        assert!(s.begin());
+        s.landed(true);
+        assert!(!s.is_stale() && !s.begin());
+    }
+
+    fn seed(ids: &[&str]) {
+        let lo = crate::mail::start_list(json!({"inMailbox": "trash"}));
+        let emails: Vec<Value> = ids.iter().map(|i| json!({"id": i, "keywords": {"$seen": true}, "mailboxIds": {"trash": true}})).collect();
+        let total = emails.len();
+        crate::mail::list_landed_local(lo.generation, crate::jmap::ListPage { emails, total, ..Default::default() });
+    }
+
+    fn kw(id: &str) -> Value { crate::mail::email(id).map(|m| m["keywords"].clone()).unwrap_or(Value::Null) }
+
+    fn local(ids: &[String], action: &str) -> crate::mail::Revert {
+        let r = crate::mail::revert_for(ids, action);
+        let (k, on) = crate::mail::action_keyword(action).unwrap();
+        crate::mail::patch_local(ids, |m| if on { m["keywords"][k.as_str()] = json!(true) } else if let Some(o) = m["keywords"].as_object_mut() { o.remove(&k); });
+        r
+    }
+
+    #[test]
+    fn a_failed_batch_puts_the_rows_back() {
+        // the review's case: in Trash, 3 selected, Mark unread, Tag Red, Mark unread, all failed
+        seed(&["m1", "m2", "m3"]);
+        let ids: Vec<String> = ["m1", "m2", "m3"].iter().map(|s| s.to_string()).collect();
+        let r0 = local(&ids, "unread");
+        let r1 = local(&ids, "tag:red");
+        let r2 = local(&ids, "unread");
+        assert_eq!(kw("m2"), json!({"$label:red": true}));
+        crate::mail::settle(&r0, false);
+        crate::mail::settle(&r1, false);
+        assert!(crate::mail::settle(&r2, false));
+        for id in &ids { assert_eq!(kw(id), json!({"$seen": true}), "{id} is read again, without the label"); }
+
+        // unread went through, then read and unread failed: the server has it unread
+        let one = vec!["m1".to_string()];
+        let r0 = local(&one, "unread");
+        let r1 = local(&one, "read");
+        let r2 = local(&one, "unread");
+        crate::mail::settle(&r0, true);
+        crate::mail::settle(&r1, false);
+        crate::mail::settle(&r2, false);
+        assert_eq!(kw("m1"), json!({}));
+
+        // a move that failed: the row is back where it was
+        let r = crate::mail::revert_for(&["m2".to_string()], "archive");
+        crate::mail::remove_local(&["m2".to_string()]);
+        assert!(crate::mail::email("m2").is_none());
+        assert!(crate::mail::settle(&r, false));
+        assert_eq!(crate::mail::list_counts(), (3, 3));
+        assert_eq!(crate::mail::list_rows().iter().map(|m| m.id.clone()).collect::<Vec<_>>(), vec!["m1", "m2", "m3"]);
+    }
+
+    #[test]
+    fn open_then_mark_unread_ends_unread() {
+        // the server: the mark-read on opening is slow; Mark unread pressed right after
+        let q = Queues::default();
+        let log: Log = Default::default();
+        let c = server(log.clone(), "m1");
+        let (tx, rx) = channel();
+        let t1 = tx.clone();
+        seen(&q, &c, "m1", move |r| { let _ = t1.send(("seen".to_string(), r)); });
+        mail(&q, &c, plan("unread", &["m1"]), false, move |p, r| { let _ = tx.send((p.action, r)); });
+        let done = wait(&rx, 2);
+        assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), vec!["seen", "unread"]);
+        {
+            let log = log.lock().unwrap();
+            assert!(log[0].contains(r#""keywords/$seen":true"#) && log[1].contains(r#""keywords/$seen":null"#), "{log:?}");
+        }
+        // the list: both confirmed, it stays unread
+        seed(&["m1"]);
+        crate::mail::patch_local(&["m1".to_string()], |m| { m["keywords"].as_object_mut().unwrap().remove("$seen"); });
+        let one = vec!["m1".to_string()];
+        let r0 = local(&one, "read");
+        let r1 = local(&one, "unread");
+        crate::mail::settle(&r0, true);
+        crate::mail::settle(&r1, true);
+        assert_eq!(kw("m1"), json!({}));
+    }
+
+    #[test]
+    fn mark_all_read_goes_through_the_lane() {
+        let q = Queues::default();
+        let (tx, rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        q.push("https://mail.example.test|A", Write::new(move || { go_rx.recv().unwrap(); Ok(()) }, noted(&tx, "first")));
+        let c = server(Default::default(), "");
+        let t2 = tx.clone();
+        other(&q, &c, |_| Ok::<usize, String>(7), move |r| { let _ = t2.send((format!("all {r:?}"), Ok(()))); });
+        go_tx.send(()).unwrap();
+        let done = wait(&rx, 2);
+        assert_eq!(done[0].0, "first");
+        assert_eq!(done[1].0, "all Ok(7)");
     }
 }

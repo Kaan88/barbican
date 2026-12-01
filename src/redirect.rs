@@ -60,13 +60,22 @@ pub fn next_url(from: &Url, status: u16, location: Option<&str>, hops: usize, id
     Ok(to)
 }
 
+/// How a request that got no answer is told. The server was not reached at all (refused, DNS,
+/// TLS, the connect timeout): [`NO_CONNECTION`] first. Sent, but no answer in time: "The request
+/// timed out." (the server may still have done it).
+pub const NO_CONNECTION: &str = "Could not connect to the server";
+
+fn send_error(e: reqwest::Error) -> String {
+    if e.is_connect() { format!("{NO_CONNECTION} ({e}).") } else if e.is_timeout() { "The request timed out.".to_string() } else { e.to_string() }
+}
+
 /// Send the request `build(url)` makes, following redirects as `next_url` allows. The client
 /// that `build` uses must not follow redirects itself. `idempotent`: no request body.
 pub fn send(first: &str, idempotent: bool, mut build: impl FnMut(&str) -> RequestBuilder) -> Result<Response, String> {
     let mut url = Url::parse(first).map_err(|e| e.to_string())?;
     let mut hops = 0;
     loop {
-        let resp = build(url.as_str()).send().map_err(|e| if e.is_timeout() { "The request timed out.".to_string() } else { e.to_string() })?;
+        let resp = build(url.as_str()).send().map_err(send_error)?;
         let status = resp.status().as_u16();
         if !is_redirect(status) { return Ok(resp); }
         let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from);

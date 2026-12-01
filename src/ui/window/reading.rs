@@ -573,24 +573,24 @@ impl Shell {
         if let Session::Live { client, .. } = &self.session {
             // in order after the account's earlier writes (`writeq`): quick toggles reach the
             // server as they were made
-            let (c, deltas) = (client.clone(), p.deltas);
+            let (c, deltas, revert) = (client.clone(), p.deltas, p.revert);
             crate::writeq::mail(crate::writeq::global(), client, p.plan, false, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
-                        Ok(()) => { sh.reload_folders(); sh.sync_list(); }
+                        Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
                         Err(e) => {
-                            actions::undo_counts(&deltas);
+                            sh.write_failed(cx, &deltas, &revert, &e);
                             sh.status = format!("Could not {}: {e}", plan.action);
                             sh.rx.last = format!("{} failed: {e}", plan.action);
-                            sh.folders_changed(cx);
-                            sh.reload_list();
-                            sh.reload_folders();
                         }
                     }
                     cx.request_redraw_all();
                 });
             });
+        } else {
+            // nothing goes to a server: the change is final
+            mail::settle(&p.revert, true);
         }
         cx.request_redraw_all();
     }

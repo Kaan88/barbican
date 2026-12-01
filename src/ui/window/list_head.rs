@@ -128,8 +128,8 @@ impl Shell {
             Session::Live { client, .. } if !virtual_list => {
                 let c = client.clone();
                 self.status = "Marking as read\u{2026}".into();
-                std::thread::spawn(move || {
-                    let res = crate::ctxmenu::mark_read_by_query(&c, filter);
+                // in the account's write lane, in order with the marks made before and after it
+                crate::writeq::other(crate::writeq::global(), client, move |c| crate::ctxmenu::mark_read_by_query(c, filter), move |res| {
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         sh.status = match res {

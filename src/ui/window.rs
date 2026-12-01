@@ -174,6 +174,8 @@ pub struct Shell {
     ime: Option<Fid>,
     /// A sign-out is running on its worker.
     signing_out: bool,
+    /// Failed mail writes left the list and folders possibly wrong (`writeq::Stale`).
+    writes_stale: crate::writeq::Stale,
     focus: Focus<Fid>,
     hover: Option<Target>,
     pressed: Option<Target>,
@@ -328,6 +330,7 @@ impl Shell {
             over_clear: false,
             ime: None,
             signing_out: false,
+            writes_stale: Default::default(),
             focus: Focus::new(),
             hover: None,
             pressed: None,
@@ -873,6 +876,47 @@ impl Shell {
         });
     }
 
+    /// A request was answered: when failed writes left the list stale, the list and folders
+    /// are read again, once (`writeq::Stale`).
+    fn writes_ok(&mut self) {
+        if !self.writes_stale.begin() { return; }
+        let Session::Live { client, .. } = &self.session else { return self.writes_stale.landed(true) };
+        let c = client.clone();
+        let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
+        self.reload_folders();
+        std::thread::spawn(move || {
+            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.writes_stale.landed(res.is_ok());
+                mail::reload_landed(&c, &job, res);
+                sh.list_changed(cx);
+            });
+        });
+    }
+
+    /// A mail write failed: its counts and rows go back at once (not by a reload against a
+    /// server that may not answer), the list is marked stale and read again on the next
+    /// answered request; at once when the server did answer (it refused the change).
+    fn write_failed(&mut self, cx: &mut Cx<'_, Msg>, deltas: &[(String, i64, i64)], revert: &mail::Revert, e: &str) {
+        crate::ui::actions::undo_counts(deltas);
+        if mail::settle(revert, false) { self.rows_put_back(); }
+        self.writes_stale.failed();
+        self.folders_changed(cx);
+        if !crate::writeq::unreachable(e) { self.writes_ok(); }
+    }
+
+    /// The list's rows (and the reader's star and tags) after a failed write put them back.
+    fn rows_put_back(&mut self) {
+        self.mlist.rebuild(mail::list_rows());
+        if let Some(m) = self.reader.guard.current().and_then(mail::email) {
+            if let Some(h) = self.reader.head.as_mut() {
+                h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
+                h.tags = rp::tag_chips(&m);
+            }
+        }
+    }
+
     /// Asks the server for the mail storage (live session), at most once per `STORAGE_EVERY`:
     /// at sign-in and with the folder reloads a push brings (new mail, deletes, moves).
     fn refresh_storage(&mut self) {
@@ -903,7 +947,10 @@ impl Shell {
         std::thread::spawn(move || {
             let Ok(load) = mail::fetch_mailboxes(&c, since) else { return };
             post::hop(move |sh, cx| {
-                if sh.is_live(&c) && mail::mailboxes_loaded(&c, load).is_some() { sh.folders_changed(cx); }
+                if !sh.is_live(&c) { return; }
+                if mail::mailboxes_loaded(&c, load).is_some() { sh.folders_changed(cx); }
+                // the server answers again: a list left wrong by failed writes is read again
+                sh.writes_ok();
             });
         });
     }
@@ -1050,22 +1097,26 @@ impl Shell {
             .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
         mail::adjust_counts(&deltas);
         if !deltas.is_empty() { self.folders_changed(cx); }
+        let revert = mail::revert_for(&[id.to_string()], "read");
         mail::mark_read_local(&mut self.mlist.rows, id);
         if let Session::Live { client, .. } = &self.session {
+            // in the account's write lane: a Mark unread pressed right after goes after it
             let c = client.clone();
-            let id = id.to_string();
-            std::thread::spawn(move || {
-                if let Err(e) = crate::msgload::mark_seen(&c, &id) {
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        crate::ui::actions::undo_counts(&deltas);
-                        sh.folders_changed(cx);
-                        mail::mark_unread_local(&mut sh.mlist.rows, &id);
-                        sh.status = format!("Could not mark the message read: {e}");
-                        cx.request_redraw_all();
-                    });
-                }
+            crate::writeq::seen(crate::writeq::global(), client, id, move |res| {
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    match res {
+                        Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); }
+                        Err(e) => {
+                            sh.write_failed(cx, &deltas, &revert, &e);
+                            sh.status = format!("Could not mark the message read: {e}");
+                        }
+                    }
+                    cx.request_redraw_all();
+                });
             });
+        } else {
+            mail::settle(&revert, true);
         }
     }
 
@@ -2871,6 +2922,7 @@ impl App for Shell {
             }
             Msg::Run(f) => f(self, cx),
             Msg::Push(types) => {
+                self.writes_ok();
                 self.push_types.extend(types);
                 self.timers.arm(Timer::Push, cx.now());
             }
