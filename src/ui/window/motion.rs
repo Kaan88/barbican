@@ -67,6 +67,8 @@ pub(super) struct Fx {
     top: Option<String>,
     /// The gaps closing under removed rows (the row below, the gap's height when it began).
     gaps: Vec<(String, f32)>,
+    /// The heading text of a group that went with its rows, by the gap key it left.
+    ghosts: Vec<(String, String)>,
     /// The list's scroll as of the last frame (a removal that moved it is not a gap).
     scroll_px: f64,
 }
@@ -97,6 +99,7 @@ impl Fx {
             heads: Vec::new(),
             top: None,
             gaps: Vec::new(),
+            ghosts: Vec::new(),
             scroll_px: 0.0,
         }
     }
@@ -119,9 +122,17 @@ use crate::ui::list::HEAD;
 /// old rows, `new_heads` those of the new. None: the rows changed otherwise (added, moved,
 /// replaced).
 fn removal_gaps(old: &[String], new: &[String], old_heads: &[Option<String>], new_heads: &[Option<String>], top: Option<&str>, row_h: f32, head_h: f32) -> Option<Vec<(String, f32)>> {
+    removal_plan(old, new, old_heads, new_heads, top, row_h, head_h).map(|(gaps, _)| gaps)
+}
+
+/// `removal_gaps` and, for each gap above a heading, the text of the first heading that went with
+/// the rows (the one the list showed at the top of the view), kept as the sticky heading while the
+/// gap closes.
+fn removal_plan(old: &[String], new: &[String], old_heads: &[Option<String>], new_heads: &[Option<String>], top: Option<&str>, row_h: f32, head_h: f32) -> Option<(Vec<(String, f32)>, Vec<(String, String)>)> {
     if new.len() >= old.len() { return None; }
     let first = top.and_then(|t| old.iter().position(|i| i == t)).unwrap_or(0);
     let mut out: Vec<(String, f32)> = Vec::new();
+    let mut ghosts: Vec<(String, String)> = Vec::new();
     let (mut j, mut from, mut run) = (0, 0usize, 0usize);
     for (i, id) in old.iter().enumerate() {
         if new.get(j) == Some(id) {
@@ -137,7 +148,10 @@ fn removal_gaps(old: &[String], new: &[String], old_heads: &[Option<String>], ne
                     }
                 }
                 let early = early_n as f32 * row_h + gone.len() as f32 * head_h;
-                if early > 0.0 { out.push((format!("{HEAD}{id}"), early)); }
+                if early > 0.0 {
+                    out.push((format!("{HEAD}{id}"), early));
+                    if let Some(h) = gone.first() { ghosts.push((format!("{HEAD}{id}"), (*h).clone())); }
+                }
                 if own_n > 0 { out.push((id.clone(), own_n as f32 * row_h)); }
             }
             run = 0;
@@ -147,7 +161,7 @@ fn removal_gaps(old: &[String], new: &[String], old_heads: &[Option<String>], ne
             run += 1;
         }
     }
-    (j == new.len()).then_some(out)
+    (j == new.len()).then_some((out, ghosts))
 }
 
 /// The gaps still open (`open`, as heights now) and the ones just made, as one list over the rows
@@ -296,7 +310,8 @@ impl Shell {
             let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
             let heads = self.mlist.row_heads();
             let was_rows = self.fx.last.as_ref().is_some_and(|l| l.list == 2) && keys.list == 2;
-            let fresh = if was_rows && !replaced && self.list_shown() { removal_gaps(&self.fx.ids, &ids, &self.fx.heads, &heads, self.fx.top.as_deref(), self.mlist.row_h(), self.mlist.head_h()) } else { None };
+            let plan = if was_rows && !replaced && self.list_shown() { removal_plan(&self.fx.ids, &ids, &self.fx.heads, &heads, self.fx.top.as_deref(), self.mlist.row_h(), self.mlist.head_h()) } else { None };
+            let (fresh, fresh_ghosts) = match plan { Some((g, h)) => (Some(g), h), None => (None, Vec::new()) };
             let fresh_none = fresh.is_none();
             if let Some(fresh) = fresh {
                 removal = true;
@@ -305,6 +320,7 @@ impl Shell {
                     let frac = if self.fx.gaps.is_empty() { 0.0 } else { anim.value("row-gap", 0.0, mdshared_ui::anim::fluent::MOVE) };
                     let open = self.fx.gaps.drain(..).map(|(i, px)| (i, px * frac)).collect();
                     self.fx.gaps = merge_gaps(open, fresh, &self.fx.ids, &self.fx.heads, &ids, &heads);
+                    self.fx.ghosts = fresh_ghosts;
                     if !self.fx.gaps.is_empty() { anim.set("row-gap", 1.0f32); }
                 }
             }
@@ -325,9 +341,12 @@ impl Shell {
         if !self.fx.gaps.is_empty() {
             let anim = cx.anim();
             let frac = anim.value("row-gap", 0.0f32, mdshared_ui::anim::fluent::MOVE);
-            if anim.settled("row-gap") || !anim.animates() { self.fx.gaps.clear(); self.mlist.set_gaps(Vec::new()); }
-            else { self.mlist.set_gaps(self.fx.gaps.iter().map(|(i, px)| (i.clone(), px * frac)).collect()); }
-        } else if self.mlist.has_gaps() { self.mlist.set_gaps(Vec::new()); }
+            if anim.settled("row-gap") || !anim.animates() { self.fx.gaps.clear(); self.fx.ghosts.clear(); self.mlist.set_gaps(Vec::new()); self.mlist.set_ghosts(Vec::new()); }
+            else {
+                self.mlist.set_gaps(self.fx.gaps.iter().map(|(i, px)| (i.clone(), px * frac)).collect());
+                self.mlist.set_ghosts(self.fx.ghosts.iter().filter(|(k, _)| self.fx.gaps.iter().any(|(g, _)| g == k)).cloned().collect());
+            }
+        } else if self.mlist.has_gaps() { self.mlist.set_gaps(Vec::new()); self.mlist.set_ghosts(Vec::new()); }
         self.fx.top = self.mlist.visible_rows().first().and_then(|&r| self.mlist.rows.get(r)).map(|r| r.id.clone());
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
         let menu_now = self.popups().menu;
@@ -453,6 +472,16 @@ mod tests {
         // rows of the earlier group and of the survivor's own group
         let g = removal_gaps(&ids("a b c d"), &ids("a d"), &hs("T T Y Y"), &hs("T Y"), None, 60.0, 28.0).unwrap();
         assert_eq!(g, vec![(format!("{HEAD}d"), 60.0), ("d".to_string(), 60.0)]);
+    }
+
+    #[test]
+    fn a_group_that_goes_with_its_rows_names_its_heading_for_the_sticky() {
+        let (g, h) = removal_plan(&ids("a b c d"), &ids("a d"), &hs("T Y Y Z"), &hs("T Z"), None, 60.0, 28.0).unwrap();
+        assert_eq!(g, vec![(format!("{HEAD}d"), 148.0)]);
+        assert_eq!(h, vec![(format!("{HEAD}d"), "Y".to_string())]);
+        // a row of the same group: no heading went
+        let (_, h) = removal_plan(&ids("a b c d"), &ids("a c d"), &hs("T T Y Y"), &hs("T Y Y"), None, 60.0, 28.0).unwrap();
+        assert!(h.is_empty());
     }
 
     #[test]

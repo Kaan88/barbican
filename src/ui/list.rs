@@ -64,6 +64,9 @@ pub struct MessageList {
     replaced: bool,
     /// `gaps` resolved to entries.
     gap_px: HashMap<usize, f32>,
+    /// The heading text of a group that went with its rows, by the `HEAD` gap key it left: drawn as
+    /// the sticky heading until that gap has closed (`set_ghosts`).
+    ghosts: Vec<(String, String)>,
 }
 
 impl MessageList {
@@ -81,6 +84,7 @@ impl MessageList {
             gaps: Vec::new(),
             replaced: false,
             gap_px: HashMap::new(),
+            ghosts: Vec::new(),
         }
     }
 
@@ -91,6 +95,10 @@ impl MessageList {
         self.gaps = gaps;
         self.apply_gaps();
     }
+
+    /// The headings of groups that went with their rows, by the `HEAD` gap key each left; one is
+    /// drawn as the sticky heading while the view's top is inside that gap.
+    pub fn set_ghosts(&mut self, ghosts: Vec<(String, String)>) { self.ghosts = ghosts; }
 
     fn apply_gaps(&mut self) {
         for e in self.gap_px.keys().copied().collect::<Vec<_>>() { if e < self.sections.len() { let base = self.base_h(e); self.sections.set_height(e, base); } }
@@ -236,8 +244,8 @@ impl MessageList {
         (a.entry..self.sections.len()).find_map(|e| self.row_of_entry(e))
     }
 
-    /// The sticky heading in `area`: its group and box (`sticky_at`). None when sticking is off.
-    fn sticky(&self, area: Rect) -> Option<(usize, Rect)> {
+    /// The sticky heading in `area`: what it shows and its box (`sticky_at`). None when sticking is off.
+    fn sticky(&self, area: Rect) -> Option<(Stuck, Rect)> {
         if !self.sections.sticky_headings { return None; }
         let flows: Vec<(usize, f64)> = (0..self.groups.len())
             .filter_map(|g| {
@@ -245,7 +253,13 @@ impl MessageList {
                 Some((g, self.sections.top(e) + f64::from(self.gap_px.get(&e).copied().unwrap_or(0.0))))
             })
             .collect();
-        sticky_at(area, self.sections.clamp_scroll(self.sections.scroll), self.head_h, &flows)
+        // the open gaps of removed headings: from the gap's top to where the heading below it is drawn
+        let ghosts: Vec<(f64, f64)> = self.ghosts.iter().map(|(key, _)| {
+            let id = key.strip_prefix(HEAD).unwrap_or(key);
+            let e = self.rows.iter().position(|r| r.id == id).map(|r| self.entry_of_row[r]).map(|e| if e > 0 && matches!(self.sections.entry(e - 1), Some(Entry::Heading(_))) { e - 1 } else { e });
+            match e { Some(e) => { let top = self.sections.top(e); (top, top + f64::from(self.gap_px.get(&e).copied().unwrap_or(0.0))) } None => (0.0, 0.0) }
+        }).collect();
+        sticky_at(area, self.sections.clamp_scroll(self.sections.scroll), self.head_h, &flows, &ghosts)
     }
 
     /// What is under `(x, y)` in the list's `area`.
@@ -254,7 +268,7 @@ impl MessageList {
         if !area.contains(x, y) { return None; }
         // what is drawn: the sticky heading, else the entry whose box (without its gap) holds the point
         if let Some((g, r)) = self.sticky(area) {
-            if r.contains(x, y) { return Some(Hit::Heading(g)); }
+            if r.contains(x, y) { return match g { Stuck::Group(g) => Some(Hit::Heading(g)), Stuck::Ghost(_) => None }; }
         }
         let e = self.sections.visible().into_iter().find(|&e| self.row_box(area, e).contains(x, y))?;
         match self.sections.entry(e)? {
@@ -413,7 +427,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
         }
     }
     if let Some((g, r)) = list.sticky(area) {
-        let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
+        let text = match g { Stuck::Group(g) => list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default(), Stuck::Ghost(k) => list.ghosts[k].1.clone() };
         draw_heading(p, &pal, m, r, &text);
     }
     p.restore(clip);
@@ -427,11 +441,21 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
 /// order. The group is the last whose heading is above the top; a gap above a heading belongs to the
 /// group that lost the row, so while `s` is inside it that group's heading stays. The next heading
 /// pushes it up from where that heading is drawn, not from its slot's top.
-fn sticky_at(area: Rect, s: f64, head_h: f32, flows: &[(usize, f64)]) -> Option<(usize, Rect)> {
+fn sticky_at(area: Rect, s: f64, head_h: f32, flows: &[(usize, f64)], ghosts: &[(f64, f64)]) -> Option<(Stuck, Rect)> {
+    // inside the gap of a heading that went with its rows: that removed heading stays until the gap
+    // has closed, pushed up like any heading by the one now drawn below it
+    if let Some(k) = ghosts.iter().position(|&(top, flow)| top < s && s < flow) {
+        let push = ((ghosts[k].1 - s) as f32 - head_h).min(0.0);
+        return Some((Stuck::Ghost(k), Rect::new(area.x, area.y + push, area.w, head_h)));
+    }
     let i = flows.iter().rposition(|&(_, top)| top < s)?;
     let push = match flows.get(i + 1) { Some(&(_, next)) => ((next - s) as f32 - head_h).min(0.0), None => 0.0 };
-    Some((flows[i].0, Rect::new(area.x, area.y + push, area.w, head_h)))
+    Some((Stuck::Group(flows[i].0), Rect::new(area.x, area.y + push, area.w, head_h)))
 }
+
+/// What the sticky heading shows: a group's heading, or a removed one (`MessageList::ghosts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stuck { Group(usize), Ghost(usize) }
 
 pub(super) fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
     p.fill(r, pal.page);
@@ -624,18 +648,33 @@ mod tests {
         // headings 0 and 1 in flow at 0 and 400; the second carries a 30 gap, so its slot starts at 370
         let flows = [(0, 0.0), (1, 400.0)];
         // at the top nothing sticks
-        assert_eq!(sticky_at(area, 0.0, 28.0, &flows), None);
+        assert_eq!(sticky_at(area, 0.0, 28.0, &flows, &[]), None);
         // under the first heading: it sticks at the top at its own height
-        let (g, r) = sticky_at(area, 50.0, 28.0, &flows).unwrap();
-        assert_eq!((g, r.y, r.h), (0, 100.0, 28.0));
+        let (g, r) = sticky_at(area, 50.0, 28.0, &flows, &[]).unwrap();
+        assert_eq!((g, r.y, r.h), (Stuck::Group(0), 100.0, 28.0));
         // inside the gap above heading 1 (slot 370..400, heading 28 under the top) the group that lost the row keeps it
-        let (g, r) = sticky_at(area, 372.0, 28.0, &flows).unwrap();
-        assert_eq!((g, r.y), (0, 100.0));
+        let (g, r) = sticky_at(area, 372.0, 28.0, &flows, &[]).unwrap();
+        assert_eq!((g, r.y), (Stuck::Group(0), 100.0));
         // the next heading 20 under the top: pushed up 8, from the heading's drawn top not its slot's
-        let (g, r) = sticky_at(area, 380.0, 28.0, &flows).unwrap();
-        assert_eq!((g, r.y), (0, 92.0));
+        let (g, r) = sticky_at(area, 380.0, 28.0, &flows, &[]).unwrap();
+        assert_eq!((g, r.y), (Stuck::Group(0), 92.0));
         // once heading 1 is above the top it takes over
-        assert_eq!(sticky_at(area, 401.0, 28.0, &flows).map(|(g, r)| (g, r.y)), Some((1, 100.0)));
+        assert_eq!(sticky_at(area, 401.0, 28.0, &flows, &[]).map(|(g, r)| (g, r.y)), Some((Stuck::Group(1), 100.0)));
+    }
+
+    #[test]
+    fn a_removed_heading_stays_sticky_through_its_gap() {
+        let area = Rect::new(0.0, 100.0, 300.0, 500.0);
+        // Today (flow 0), then a heading whose slot starts at 200 with a 108 gap (a 28 heading and an 80 row gone)
+        let flows = [(0, 0.0), (1, 308.0)];
+        let ghosts = [(200.0, 308.0)];
+        assert_eq!(sticky_at(area, 150.0, 28.0, &flows, &ghosts).map(|(g, _)| g), Some(Stuck::Group(0)));
+        // in the gap the removed heading stays, not Today
+        assert_eq!(sticky_at(area, 230.0, 28.0, &flows, &ghosts).map(|(g, r)| (g, r.y)), Some((Stuck::Ghost(0), 100.0)));
+        // the heading below nears: it pushes the ghost up
+        assert_eq!(sticky_at(area, 290.0, 28.0, &flows, &ghosts).map(|(g, r)| (g, r.y)), Some((Stuck::Ghost(0), 90.0)));
+        // gap closed: the heading below takes over
+        assert_eq!(sticky_at(area, 310.0, 28.0, &flows, &[(200.0, 200.0)]).map(|(g, _)| g), Some(Stuck::Group(1)));
     }
 
     #[test]
