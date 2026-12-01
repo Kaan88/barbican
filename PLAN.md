@@ -841,3 +841,13 @@ Left, with reasons:
 - Thread: collapsed dates read "25 Nov 03:03" (mock "Thu"), avatar tile colours are hashed (mock teal), the open card has no "Show quoted text" fold, toolbar shows labels (mock thread is icon only). The list is 1 px wide of the mock in the focus layout (rows 2 px narrower), row height 76 / 78 (toolkit).
 - The error pane is a picture (Try again / Retry now do nothing); the app has no real "not connected" pane yet.
 - Sidebar 1 px narrow: v24-b.
+
+### v24-a lane D part 3 (2026-12-01)
+
+Done: the error pane's "Try again" and the offline bar's "Retry now" are real (`Shell::retry_now`: the forced picture goes, folders, list and storage are asked for again; the demo says "Reloaded."). The search dropdown (`window/searching.rs`): operator chips, People, Recent searches (cross removes), Advanced search; Up/Down/Enter/Escape, a click picks; Ctrl+Shift+F opens Advanced search. Filters (results head: "Results", "N found in All folders", Filters button, removable chips, Clear all; the Filters panel writes only existing `gsearch` terms: `from:`, words, `after:` (Date steps Any time / Past week / month / year), `is:unread|read|starred`, `has:attachment`, keeps `to:`/`subject:`/`before:`/`in:`). `demo::search` honours the operators. Move picker: filter field, chevrons, accent bar, 28 px buttons. Thread: collapsed dates (time / Yesterday / weekday / day month), icon-only toolbar in a conversation.
+Left, with reasons:
+- Dropdown: the mock's "to" and "in:Archive" chips/rows are not built (`in:` takes trash/junk only; no "search mail to" in `search_history`); no row is lit at rest (the mock lights the first; Enter would hijack the typed search).
+- Filters panel: no "Search in" and no "Size" (gsearch has neither term; no new semantics), Date is a stepping control not a dropdown (the app has no `Dropdown` use yet; toolkit ask: none, wire `dropdown::Dropdown` + `draw_dropdown_menu`), From is a text field not a contact token; results head dropped the tabs and Refresh/More as the mock does (Read in the panel replaces the Unread tab). The chip row does not wrap.
+- Move picker: no "New folder" (folder creation is its own job); no match highlight in names.
+- Thread: no "Show quoted text" fold (the reader styles the quote, it has no fold); avatar colours still hashed.
+- Tag flyout / context menu / toolkit asks of part 2 unchanged.

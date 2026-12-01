@@ -172,7 +172,7 @@ pub fn thread_rows(id: &str, list: &[Value]) -> Vec<ThreadMsg> {
     list.iter().map(|m| ThreadMsg {
         id: unified::same_source(id, m["id"].as_str().unwrap_or("")),
         sender: mail::sender(m),
-        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
+        date: mail::thread_when(&m["receivedAt"]),
         preview: mail::clean_preview(m["preview"].as_str().unwrap_or("")),
         current: m["id"] == unified::real_id(id),
         unread: m["keywords"]["$seen"].as_bool() != Some(true),

@@ -493,6 +493,18 @@ fn group_label(t: &DateTime<Local>) -> String {
     }
 }
 
+/// A collapsed conversation row's date as the mockup has it: the time today, "Yesterday", the
+/// weekday within the week, else the day and month.
+pub fn thread_when(received_at: &Value) -> String {
+    let Some(t) = parse_time(received_at) else { return String::new() };
+    match (Local::now().date_naive() - t.date_naive()).num_days() {
+        d if d <= 0 => t.format("%H:%M").to_string(),
+        1 => "Yesterday".into(),
+        2..=6 => t.format("%a").to_string(),
+        _ => t.format("%d %b").to_string(),
+    }
+}
+
 fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
     let hm = if lp.h12 { t.format("%-I:%M %p").to_string() } else { t.format("%H:%M").to_string() };
     let days = (Local::now().date_naive() - t.date_naive()).num_days();

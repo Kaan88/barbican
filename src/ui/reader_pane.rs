@@ -311,8 +311,9 @@ impl Tool {
     pub fn works(self) -> bool { true }
 
     /// The label drawn beside the icon (the mockups label Reply and Move).
-    fn shown_label(self) -> Option<&'static str> {
-        match self { Tool::Back => Some("Back"), Tool::Reply => Some("Reply"), Tool::Move => Some("Move"), _ => None }
+    /// Without `labels` (a conversation: the mockup's thread toolbar) only Back keeps its word.
+    fn shown_label(self, labels: bool) -> Option<&'static str> {
+        match self { Tool::Back => Some("Back"), Tool::Reply if labels => Some("Reply"), Tool::Move if labels => Some("Move"), _ => None }
     }
 }
 
@@ -577,15 +578,16 @@ const WEB_MARGIN: f32 = 16.0;
 const TOOLS: [Tool; 13] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star, Tool::Newer, Tool::Older, Tool::More];
 
 /// Lays the toolbar out in `bar`: the buttons from the left, Newer, Older and More at the right.
-fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool) -> Vec<(Tool, Rect)> {
+fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> Vec<(Tool, Rect)> {
     let mut out = Vec::new();
     let btn = 32.0;
     let y = bar.cy() - btn / 2.0;
     // the kit's `.cmdbar`: 8 px padding, 2 px between buttons, a 13 px gap with a rule between the groups;
     // a button with a label is 1 + 10 + icon 16 + 6 + the label + 10 + 1 (a menu one has a 12 px chevron and a 6 px gap more)
     let mut x = bar.x + 8.0;
-    let width = |p: &mut Painter, t: Tool| match t.shown_label() {
+    let width = |p: &mut Painter, t: Tool| match t.shown_label(labels) {
         Some(l) => 44.0 + p.measure(Face::Ui, m.text, l) + if t == Tool::Move { 18.0 } else { 0.0 },
+        None if t == Tool::Move => btn + 12.0,
         None => btn,
     };
     let tools: Vec<Tool> = back.then_some(Tool::Back).into_iter().chain(TOOLS.iter().copied().take(10)).collect();
@@ -613,7 +615,7 @@ fn reply_halves(r: Rect) -> (Rect, Rect) {
     (Rect::new(r.x, r.y, r.w - cw, r.h), Rect::new(r.right() - cw, r.y, cw, r.h))
 }
 
-fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool) {
+fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labels: bool) {
     let pal = cols.pal;
     for (t, r) in tools {
         let ink = if t.works() { pal.text } else { pal.faint };
@@ -629,11 +631,15 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
         if matches!(t, Tool::Archive | Tool::Move) && tools.iter().any(|(o, q)| *o != *t && q.right() < r.x && q.right() + 20.0 > r.x) {
             p.fill(Rect::new(r.x - 7.0, r.cy() - 14.0, 1.0, 28.0), pal.line);
         }
-        match t.shown_label() {
+        match t.shown_label(labels) {
             Some(l) => {
                 p.icon(t.icon(), m.icon, r.x + 19.0, r.cy(), ink);
                 p.text(Face::Ui, m.text, r.x + 33.0, r.cy(), l, ink, r.w - 35.0);
                 if *t == Tool::Move { p.icon(icons::DOWN, 12.0, r.right() - 17.0, r.cy(), pal.muted); }
+            }
+            None if *t == Tool::Move => {
+                p.icon(t.icon(), m.icon, r.x + 16.0, r.cy(), ink);
+                p.icon(icons::DOWN, 12.0, r.right() - 14.0, r.cy(), pal.muted);
             }
             None => p.icon(t.icon(), m.icon, r.cx(), r.cy(), ink),
         }
@@ -761,8 +767,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let mut view = area;
     if top {
         let bar = Rect::new(area.x, area.y, area.w, m.toolbar_h);
-        rd.geo.tools = toolbar(p, m, bar, look.back);
-        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu));
+        let labels = rd.thread.is_empty();
+        rd.geo.tools = toolbar(p, m, bar, look.back, labels);
+        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), labels);
         p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
         view = Rect::new(area.x, bar.bottom(), area.w, (area.h - m.toolbar_h).max(0.0));
     }
@@ -888,8 +895,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let tools = toolbar(p, m, bar, look.back);
-        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu));
+        let labels = rd.thread.is_empty();
+        let tools = toolbar(p, m, bar, look.back, labels);
+        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), labels);
         // on screen for the hits
         rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
     }
