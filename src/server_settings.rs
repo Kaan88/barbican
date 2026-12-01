@@ -152,6 +152,34 @@ pub struct IdForm {
     pub error: String,
 }
 
+/// What an "identity" row's `options` say (the page draws the row; `ui::settings_page`).
+pub const IDENT_PRIMARY: &str = "~primary";
+pub const IDENT_MORE: &str = "~more";
+pub const IDENT_SET_PRIMARY: &str = "~setprimary";
+pub const IDENT_DELETE: &str = "~delete";
+pub const IDENT_ARMED: &str = "~armed";
+
+/// The addresses of the mockup demo (`MDMAIL_DEMO=mockups`): a primary one, two that share an
+/// address under different names, one with no name, and one the server keeps.
+pub fn demo_identities() -> Shared {
+    let c = Shared::default();
+    {
+        let mut k = c.lock().unwrap_or_else(|e| e.into_inner());
+        (k.owner, k.owner_user, k.owner_key, k.ids_loaded) = ("demo".into(), "robin@example.com".into(), "robin@example.com@demo".into(), true);
+        k.identities = vec![
+            json!({"id": "i1", "email": "robin@example.com", "name": "Robin Ashgrove", "mayDelete": false,
+                "textSignature": "Robin Ashgrove
+Example Studio"}),
+            json!({"id": "i2", "email": "robin@example.com", "name": "Robin (work)", "mayDelete": true,
+                "replyTo": [{"email": "desk@example.com"}]}),
+            json!({"id": "i3", "email": "robin@example.com", "name": "Robin A.", "mayDelete": true}),
+            json!({"id": "i4", "email": "billing@example.com", "name": "", "mayDelete": true}),
+            json!({"id": "i5", "email": "support@example.org", "name": "Support desk", "mayDelete": false}),
+        ];
+    }
+    c
+}
+
 const ACCOUNT_CHANGED: &str = "The account changed; nothing was saved.";
 
 fn plain_only() -> bool { crate::settings::bool_pref("plainTextMode", false) }
@@ -806,16 +834,21 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 if list.is_empty() { out.push(row("value", "", "No addresses yet", "", "", false)); }
                 for (n, i) in list.iter().enumerate() {
                     let id = i["id"].as_str().unwrap_or("");
-                    let email = i["email"].as_str().unwrap_or("");
-                    let title = i["name"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or(email);
-                    out.push(row("button", &format!("server.ident.edit:{id}"), title, &crate::identities::summary(i, n == 0), edit_label(id), false));
-                    if n > 0 && list.len() > 1 && !k.id_busy {
-                        out.push(row("button", &format!("server.ident.primary:{id}"), "", "", "Set as primary", false));
+                    let title = i["name"].as_str().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("(no name)");
+                    // one row per address: the page draws Edit and the overflow menu in it (the
+                    // flags say what the menu offers; the primary has no menu, mail goes out from it)
+                    let mut flags: Vec<String> = vec![];
+                    if n == 0 { flags.push(IDENT_PRIMARY.into()); }
+                    else if !k.id_busy {
+                        flags.push(IDENT_MORE.into());
+                        flags.push(IDENT_SET_PRIMARY.into());
+                        // not one the server keeps
+                        if crate::identities::may_delete(i) { flags.push(IDENT_DELETE.into()); }
+                        if k.confirm_delete == format!("ident:{id}") { flags.push(IDENT_ARMED.into()); }
                     }
-                    // not the primary address (mail goes out from it), nor one the server keeps
-                    if n > 0 && crate::identities::may_delete(i) && !k.id_busy {
-                        out.push(row("button", &format!("server.ident.delete:{id}"), "", "", if k.confirm_delete == format!("ident:{id}") { "Click again to delete" } else { "Delete" }, false));
-                    }
+                    let mut r = row("identity", &format!("server.ident.edit:{id}"), title, &crate::identities::hint(i), edit_label(id), false);
+                    r.options = flags;
+                    out.push(r);
                 }
                 if k.id_busy && k.id_form.is_none() { out.push(row("value", "", "Deleting…", "", "", false)); }
                 if k.id_form.is_none() && !k.id_busy { out.push(row("button", "server.ident.new", "", "", "Add address", false)); }
@@ -1844,22 +1877,29 @@ mod tests {
     #[test]
     fn the_identity_list_puts_the_login_first_and_guards_the_primary() {
         let r = rows("account", &identities_page(), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
-        let b = keys(&r);
-        // the login's own address is the primary: no Set as primary, no Delete
-        assert_eq!(b[0], "server.ident.edit:ann=Edit");
-        assert!(r.iter().any(|x| x.key.as_str() == "server.ident.edit:ann" && x.desc.as_str().contains("Primary")));
-        assert!(!b.iter().any(|x| x.starts_with("server.ident.primary:ann") || x.starts_with("server.ident.delete:ann")));
+        let ids: Vec<&SettingRow> = r.iter().filter(|x| x.kind.as_str() == "identity").collect();
+        // one row per address, the login's own first
+        assert_eq!(ids.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), ["server.ident.edit:ann", "server.ident.edit:team", "server.ident.edit:alias"]);
+        let flags = |k: &str| ids.iter().find(|x| x.key.as_str() == k).unwrap().options.clone();
+        // the login's own address is the primary: no overflow menu (no Set as primary, no Delete)
+        assert_eq!(flags("server.ident.edit:ann"), [IDENT_PRIMARY]);
         // the group address may be made primary but the server keeps it
-        assert!(b.contains(&"server.ident.primary:team=Set as primary".to_string()));
-        assert!(!b.iter().any(|x| x.starts_with("server.ident.delete:team")));
-        assert!(b.contains(&"server.ident.delete:alias=Delete".to_string()));
-        assert!(r.iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.label.as_str() == "sales@example.test" && x.desc.as_str().contains("Bcc copy@example.test")));
-        assert_eq!(b.last().unwrap(), "server.ident.new=Add address");
+        assert_eq!(flags("server.ident.edit:team"), [IDENT_MORE, IDENT_SET_PRIMARY]);
+        assert_eq!(flags("server.ident.edit:alias"), [IDENT_MORE, IDENT_SET_PRIMARY, IDENT_DELETE]);
+        // the name over the address; no name says so
+        let alias = ids.iter().find(|x| x.key.as_str() == "server.ident.edit:alias").unwrap();
+        assert_eq!((alias.label.as_str(), alias.desc.as_str()), ("(no name)", "sales@example.test"));
+        assert_eq!(ids[0].label.as_str(), "Ann");
+        assert_eq!(ids[0].text.as_str(), "Edit");
+        // nothing else is a button of its own but Add address
+        assert_eq!(keys(&r), ["server.ident.new=Add address"]);
+        assert_eq!(r.last().unwrap().key.as_str(), "server.ident.new");
         // deleting the primary is refused before anything is sent; another asks first
         let c = identities_page();
         assert!(button("server.ident.delete:alias", &c).is_some());
         assert_eq!(c.lock().unwrap_or_else(|e| e.into_inner()).confirm_delete, "ident:alias");
-        assert!(keys(&rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()).contains(&"server.ident.delete:alias=Click again to delete".to_string()));
+        let again = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        assert!(again.iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.options.iter().any(|f| f == IDENT_ARMED)));
     }
 
     #[test]
@@ -1879,7 +1919,7 @@ mod tests {
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().error.is_empty());
         button("server.ident.edit:alias", &c);
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().id.is_empty(), "the first click only asks");
-        assert!(keys(&rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()).contains(&"server.ident.edit:alias=Click again to discard what you typed".to_string()));
+        assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.text.as_str() == "Click again to discard what you typed"));
         button("server.ident.edit:alias", &c);
         let k = c.lock().unwrap_or_else(|e| e.into_inner());
         let x = k.id_form.as_ref().unwrap();
@@ -1932,9 +1972,9 @@ mod tests {
     fn a_delete_waits_too_and_a_missing_may_delete_is_kept() {
         let c = identities_page();
         c.lock().unwrap_or_else(|e| e.into_inner()).identities.push(json!({"id": "nokey", "email": "old@example.test", "name": ""}));
-        let b = keys(&rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap());
-        assert!(!b.iter().any(|x| x.starts_with("server.ident.delete:nokey")), "{b:?}");
-        assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.key.as_str() == "server.ident.edit:nokey" && x.desc.as_str().contains("cannot be deleted")));
+        let r = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        // no mayDelete is no: its menu has no Delete
+        assert!(r.iter().any(|x| x.key.as_str() == "server.ident.edit:nokey" && !x.options.iter().any(|f| f == IDENT_DELETE)));
         // refused before anything is sent
         c.lock().unwrap_or_else(|e| e.into_inner()).confirm_delete = "ident:nokey".into();
         assert!(button("server.ident.delete:nokey", &c).is_some());

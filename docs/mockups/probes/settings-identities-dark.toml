@@ -1,0 +1,24 @@
+# Account > Your addresses: one row per address (name over address, Primary mark, Edit, overflow).
+mock = "settings-identities"
+theme = "dark"
+demo = "mockups"
+steps = ["settings open", "settings tab account", "settings search example.", "sleep 0.8"]
+
+[[probe]]
+id = "I.page-fill"
+pkg = "I"
+kind = "color"
+at = [1180, 780]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "I.title-x"
+pkg = "I"
+kind = "edge"
+axis = "x"
+line = 77
+from = 290
+to = 500
+expect = 315
+tol = 1

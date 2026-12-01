@@ -17,7 +17,17 @@ use mdshared_ui::infobar::Severity;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Pick { Acct(Acct), Do(Cmd), From(usize), Schedule(i64), File(crate::ui::files_page::Tool) }
+pub enum Pick {
+    Acct(Acct),
+    Do(Cmd),
+    From(usize),
+    Schedule(i64),
+    File(crate::ui::files_page::Tool),
+    /// An address's overflow menu on the Account page: the settings button it presses
+    /// (`server.ident.primary:ID`, `server.ident.delete:ID`), and whether it is a first press of
+    /// Delete (which only asks to be chosen again).
+    Ident(String, bool),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {

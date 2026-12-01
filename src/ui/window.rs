@@ -1517,6 +1517,11 @@ impl Shell {
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
             Pick::File(t) => return self.files_tool(cx, t),
+            Pick::Ident(key, asks) => {
+                self.settings_button(cx, &key);
+                if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
+                return cx.request_redraw_all();
+            }
         };
         // a message being written belongs to this account: it is finished or closed first
         let leaves = matches!(a, Acct::Switch(i) if i != self.active) || a == Acct::SignOut;
