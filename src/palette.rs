@@ -113,8 +113,8 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             }
             1 => {
                 let g = "Calendar";
-                v.push(cmd("cal:new", g, I_ADD, "New event", &k("n")));
-                v.push(cmd("cal:search", g, I_SEARCH, "Search events", &k("/")));
+                v.push(cmd("cal:new", g, I_ADD, "New event", &k("c")));
+                v.push(cmd("cal:search", g, I_SEARCH, "Search events", ""));
                 v.push(cmd("cal:today", g, I_TODAY, "Go to today", &k("t")));
                 for (i, (key, label)) in [("d", "Day view"), ("w", "Week view"), ("m", "Month view")].iter().enumerate() {
                     if x.cal_view != i as i32 { v.push(cmd(&format!("cal:view{i}"), g, I_CAL, label, &k(key))); }

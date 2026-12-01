@@ -200,13 +200,15 @@ fn calendar(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> A
     match t {
         _ if t == LEFT => Cal("prev"),
         _ if t == RIGHT => Cal("next"),
+        // the page's own keys (calendar_page.rs Page::key): j / n next, k / p previous
+        "j" | "n" => Cal("next"),
+        "k" | "p" => Cal("prev"),
         "t" => Cal("today"),
         "d" => CalView(0),
         "w" => CalView(1),
         "m" => CalView(2),
-        "n" | "c" => NewEvent,
-        "e" => EditEvent,
-        "/" => FocusSearch,
+        "a" => CalView(3),
+        "c" => NewEvent,
         _ => { let _ = shift; Pass }
     }
 }
@@ -308,11 +310,20 @@ pub const MAIL_HELP: &[Section] = &[
     ]),
 ];
 
-/// The calendar has no keys yet (the view is not built): the tab says so rather than list keys
-/// nothing handles. Fill it in, and add the tab to `every_help_key_is_a_real_binding`, with the view.
+/// The keys `ui::calendar_page::Page::key` handles (`calendar` below resolves the same single keys).
 pub const CALENDAR_HELP: &[Section] = &[
-    Section("Calendar", &[
-        Entry("", "The calendar is not available yet."),
+    Section("Navigation", &[
+        Entry("t", "Go to today"),
+        Entry("j / n / \u{2192} / PageDown", "Next period"),
+        Entry("k / p / \u{2190} / PageUp", "Previous period"),
+        Entry("d / w / m / a", "Day, week, month or agenda view"),
+        Entry("Esc", "Deselect"),
+    ]),
+    Section("Events", &[
+        Entry("c", "New event"),
+        Entry("Enter", "Edit the selected event"),
+        Entry("Del", "Delete the selected event"),
+        Entry("F5", "Refresh"),
     ]),
 ];
 
@@ -500,9 +511,11 @@ mod tests {
         assert_eq!(resolve(Place::Calendar, c, RIGHT, false, false, false), Action::Cal("next"));
         assert_eq!(resolve(Place::Calendar, c, "t", false, false, false), Action::Cal("today"));
         assert_eq!(resolve(Place::Calendar, c, "w", false, false, false), Action::CalView(1));
-        assert_eq!(resolve(Place::Calendar, c, "n", false, false, false), Action::NewEvent);
+        assert_eq!(resolve(Place::Calendar, c, "n", false, false, false), Action::Cal("next"));
+        assert_eq!(resolve(Place::Calendar, c, "p", false, false, false), Action::Cal("prev"));
+        assert_eq!(resolve(Place::Calendar, c, "a", false, false, false), Action::CalView(3));
         assert_eq!(resolve(Place::Calendar, c, "c", false, false, false), Action::NewEvent);
-        assert_eq!(resolve(Place::Calendar, c, "/", false, false, false), Action::FocusSearch);
+        assert_eq!(resolve(Place::Calendar, c, "/", false, false, false), Action::Pass);
         assert_eq!(resolve(Place::Calendar, c, "r", false, true, false), Action::Refresh);
         let open = Ctx { editor_open: true, ..c };
         assert_eq!(resolve(Place::Calendar, open, "\n", false, true, false), Action::SaveEvent);
@@ -587,7 +600,7 @@ mod tests {
     #[test]
     fn every_help_key_is_a_real_binding() {
         // handled by the list, the reader or the composer with the key itself, not by `resolve`
-        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2"];
+        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp"];
         let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
         for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
             for (head, _label, alts) in help_rows(tab) {

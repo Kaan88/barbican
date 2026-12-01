@@ -95,7 +95,7 @@ impl Shell {
             mail_unread: unread,
             mail_flagged: flagged,
             in_junk: role == "junk",
-            cal_view: 0,
+            cal_view: self.cal.page.as_ref().map_or(0, |p| p.view as i32),
             in_trash: false,
             calendars: live_has("urn:ietf:params:jmap:calendars"),
             contacts: live_has("urn:ietf:params:jmap:contacts"),
@@ -120,8 +120,7 @@ impl Shell {
             }
         };
         for c in cmds::commands(&self.palette_ctx()) {
-            // the calendar's own commands come with its view (not in this shell yet)
-            if c.id.starts_with("cal:") || c.id == "search-everything" { continue; }
+            if c.id == "search-everything" { continue; }
             let g = group_of(&c.group, &mut groups);
             entries.push(PEntry::new(entries.len() as u32, c.label.clone()).icon(path_of(c.icon)).hint(c.shortcut.clone()).group(g));
             acts.push(PAct::Cmd(c.id));
@@ -272,6 +271,13 @@ impl Shell {
             "fl:new-folder" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
             "fl:trash" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
             "fl:refresh" => self.files_tool(cx, crate::ui::files_page::Tool::Refresh),
+            "cal:new" => self.cal_key(cx, KeyName::Char('c')),
+            "cal:today" => self.cal_key(cx, KeyName::Char('t')),
+            "cal:view0" => self.cal_key(cx, KeyName::Char('d')),
+            "cal:view1" => self.cal_key(cx, KeyName::Char('w')),
+            "cal:view2" => self.cal_key(cx, KeyName::Char('m')),
+            "cal:refresh" => self.cal_key(cx, KeyName::F(5)),
+            "cal:search" => { if self.cal_on() { self.focus.focus(Fid::Search); self.focus.key_used(); } }
             "go:mail" => self.go_view(cx, RailItem::Mail),
             "go:calendar" => self.go_view(cx, RailItem::Calendar),
             "go:contacts" => self.go_view(cx, RailItem::Contacts),
@@ -293,6 +299,13 @@ impl Shell {
             "sign-out" => self.menu_chose(cx, Pick::Acct(Acct::SignOut)),
             _ => {}
         }
+    }
+
+    /// A palette command of the Calendar screen: the page's own key, as if typed on it.
+    fn cal_key(&mut self, cx: &mut Cx<'_, Msg>, name: KeyName) {
+        if !self.cal_on() { return; }
+        let act = match self.cal.page.as_mut() { Some(p) => p.key(&name, Mods::default(), None), None => return };
+        self.cal_act(cx, act);
     }
 
     // ---------------- the keys every app shares ----------------
