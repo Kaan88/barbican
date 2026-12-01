@@ -50,7 +50,15 @@ pub fn draw_bare(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, 
     let mut quiet = *pal;
     quiet.accent = pal.field;
     field::draw(p, &quiet, r, ff, look, caret_on);
-    if ff.error().is_none() { p.outline(r, field::RADIUS, pal.field); }
+    if ff.error().is_none() {
+        // the edge's antialiased corners would stay as grey marks: the outer ring and the
+        // corner squares go to the fill too (the box around it is that fill)
+        p.outline(r, 0.0, pal.field);
+        let c = field::RADIUS + 1.0;
+        for (x, y) in [(r.x, r.y), (r.right() - c, r.y), (r.x, r.bottom() - c), (r.right() - c, r.bottom() - c)] {
+            p.fill(Rect::new(x, y, c, c), pal.field);
+        }
+    }
 }
 
 /// A framed field: the toolkit's field with one edge, and while focused the accent with the

@@ -10,10 +10,12 @@
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod composing;
 mod files_view;
+mod list_head;
 mod reading;
 mod settings_view;
 mod system;
 
+use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
@@ -66,6 +68,8 @@ pub enum Fid {
     Files,
     /// The settings page (U8).
     Settings,
+    /// A part of the list's head or selection bar.
+    ListHead(HeadPart),
 }
 
 /// What the pointer is over.
@@ -96,6 +100,8 @@ enum Target {
     Comp(super::composer::Part),
     /// The status line's Undo link (undo send).
     Undo,
+    /// A part of the list's head or selection bar.
+    ListHead(HeadPart),
 }
 
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
@@ -182,6 +188,14 @@ pub struct Shell {
     toolbar: ToolbarAt,
     /// The search the list shows (None: the folder's own list).
     searching: Option<String>,
+    /// The list's tab (All / Unread / Starred).
+    tab: Tab,
+    /// The list head's parts as last drawn (their widths follow the text).
+    head_geo: Vec<(HeadPart, Rect)>,
+    /// The head button whose menu is open (drawn pressed).
+    head_menu: Option<HeadPart>,
+    /// The selection bar's actions that did not fit (its "..." menu).
+    sel_hidden: Vec<SelAct>,
     /// The demo's clock (fixed at its start, so the dates and pages agree) and its list.
     demo_now: i64,
     demo_list: Option<DemoList>,
@@ -311,6 +325,10 @@ impl Shell {
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
+            tab: Tab::All,
+            head_geo: Vec::new(),
+            head_menu: None,
+            sel_hidden: Vec::new(),
             demo_now: 0,
             demo_list: None,
             signin: SignIn::default(),
@@ -676,6 +694,8 @@ impl Shell {
     /// Opens a folder: selects it in the tree and loads its first page into the list state. A
     /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        // another folder starts on All
+        if self.open.as_deref() != Some(id) { self.tab = Tab::All; }
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
@@ -683,7 +703,8 @@ impl Shell {
             self.search.field_mut().set_text("");
             self.timers.cancel(Timer::Search);
         }
-        self.load_list(cx, crate::folder_filter_for(Some(id.to_string()), None), Some(DemoList::Folder(id.to_string())));
+        let demo = self.demo_tabbed(DemoList::Folder(id.to_string()));
+        self.load_list(cx, self.folder_list_filter(id), Some(demo));
     }
 
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
@@ -733,6 +754,7 @@ impl Shell {
 
     /// The same list changed (a page, a sync, a mark): the rows again, the place kept.
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
         self.mlist.rebuild(mail::list_rows());
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
@@ -865,8 +887,8 @@ impl Shell {
                 // the history is the profile's: not written by the demo
                 if record && !self.demo { crate::search_ui::searched(&text); }
                 self.searching = Some(text.clone());
-                let filter = crate::folder_filter_for(self.open.clone(), Some(text.clone()));
-                let hits = match self.session { Session::Demo { account } => Some(DemoList::Search(demo::search(account, &text, self.demo_now))), _ => None };
+                let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
+                let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
                 self.load_list(cx, filter, hits);
             }
         }
@@ -903,6 +925,8 @@ impl Shell {
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
     /// message from the demo or a worker, and the mark as read by the setting.
     fn open_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
+        if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
         let me = self.me();
         let seq = self.reader.opening(id, listed.as_ref(), &me);
@@ -1061,7 +1085,19 @@ impl Shell {
         let dark = dark_from(&self.theme, self.system_dark);
         if dark != self.col.pal.dark {
             self.col = Colours::new(dark);
-            crate::set_dark(dark);
+            if crate::set_dark(dark) {
+                // the page carries the theme's colours (main.rs page): the open message is shown
+                // again in the new ones where it was scrolled to, an empty view takes the new page colour
+                match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
+                    Some((html, script, bg)) => if let Some(w) = self.web.as_mut() {
+                        self.rx.seq = w.reshow(&html, script, bg);
+                        self.reader.web_waiting = true;
+                        // a still parked under a popup was the old theme: the page shows again
+                        if !self.rx.covered { self.reader.show_still = false; }
+                    },
+                    None => if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); },
+                }
+            }
             cx.set_dark(dark);
             cx.set_backdrop(Backdrop::Mica, &self.col.pal);
             cx.request_redraw_all();
@@ -1097,6 +1133,7 @@ impl Shell {
             if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
         }
         if self.list_shown() {
+            if let Some(p) = self.head_at(x, y) { return Some(Target::ListHead(p)); }
             let body = self.list_body(&f);
             if body.contains(x, y) && x < body.right() - 8.0 {
                 if let Some(Hit::Row(r)) = self.mlist.hit(body, x, y) { return Some(Target::ListRow(r)); }
@@ -1151,6 +1188,9 @@ impl Shell {
             Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
             Target::Comp(p) => self.composer.as_ref()?.rect(p)?.inset(-4.0),
+            // the name's tooltip reaches outside the head
+            // their tooltips reach outside the head
+            Target::ListHead(_) => return None,
             Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo => return None,
         })
     }
@@ -1277,6 +1317,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::ListHead(p) => self.head_part(cx, p),
             _ => {}
         }
         cx.request_redraw_all();
@@ -1397,6 +1438,11 @@ impl Shell {
                 if self.search.text().is_empty() && self.searching.is_none() { self.focus.focus(Fid::List); } else { self.clear_search(cx); }
             }
             KeyName::Escape if self.reading => self.back_to_list(cx),
+            // Escape leaves a selection of several (the selection bar's Clear)
+            KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.selected_count() > 1 => {
+                self.mlist.sel.clear();
+                self.selection_changed(cx);
+            }
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
             KeyName::Escape if focused == Some(Fid::List) && self.searching.is_some() => self.clear_search(cx),
             KeyName::Escape => {}
@@ -1419,6 +1465,7 @@ impl Shell {
                 Some(Fid::Head) if matches!(name, KeyName::Enter | KeyName::Space | KeyName::Down) => self.activate(cx, Target::Head),
                 Some(Fid::Compose) if matches!(name, KeyName::Enter | KeyName::Space) => self.activate(cx, Target::Compose),
                 Some(Fid::Fold) if matches!(name, KeyName::Enter | KeyName::Space) => self.toggle_fold(cx),
+                Some(Fid::ListHead(p)) if matches!(name, KeyName::Enter | KeyName::Space) => self.activate(cx, Target::ListHead(p)),
                 _ => {}
             },
         }
@@ -1597,6 +1644,14 @@ impl Shell {
     }
 
     /// The search field's first refusal of an event; true when it took it.
+    /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
+    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() }
+
+    /// The composer's send warnings dialog is up: it takes every key and press first
+    /// (`warn_event`), and the title row's search, the menus, the list, the reader, the sidebar
+    /// and the rail get none.
+    fn composer_modal(&self) -> bool { self.composer.as_ref().is_some_and(super::composer::modal_open) }
+
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
         let focused = self.focus.is_focused(Fid::Search);
@@ -1904,6 +1959,7 @@ impl Shell {
         } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
+        let head_stops = if list { self.head_stops() } else { Vec::new() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
         let f = &mut self.focus;
         f.begin_frame();
@@ -1921,6 +1977,7 @@ impl Shell {
             f.add_in_group(Fid::GSide, Fid::Fold);
         }
         // the list and the reader only where they are drawn
+        for p in head_stops { f.add_in_group(Fid::GList, Fid::ListHead(p)); }
         if list { f.add_in_group(Fid::GList, Fid::List); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
@@ -1956,6 +2013,7 @@ impl Shell {
             Fid::List if self.mlist.sel.cursor().is_some() => None,
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
+            Fid::ListHead(p) => self.head_rect(p),
             // the form's fields and buttons draw their own focus
             _ => None,
         }
@@ -2275,28 +2333,19 @@ impl Shell {
         let m = self.m;
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
-        let name = match &self.searching {
-            Some(t) => format!("Results for \u{201c}{t}\u{201d}"),
-            None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
-        };
-        let (total, loaded) = mail::list_counts();
-        let counts = if mail::list_loading() && loaded == 0 { "Loading\u{2026}".to_string() }
-            else if self.mlist.selected_count() > 1 { format!("{} selected", self.mlist.selected_count()) }
-            else { format!("{} messages", fmt_count(total)) };
-        let cw = p.text_right(Face::Ui, m.text_small, head.right() - 14.0, head.cy(), &counts, pal.muted);
-        p.text(Face::Semibold, m.text_title, head.x + 14.0, head.cy(), &name, pal.text, head.w - 28.0 - cw - 8.0);
-        p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
+        self.draw_list_head(p, head);
         let body = self.list_body(f);
-        if self.mlist.rows.is_empty() {
-            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
-            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
-            if self.pane_off && self.searching.is_none() { return; }
-        }
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
         let (px, py) = self.content_pointer();
         let pointer_in = body.contains(px, py);
         mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
+        // over the list's own fill, until the list draws its own empty state (A5)
+        if self.mlist.rows.is_empty() {
+            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
+            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
+            if self.pane_off && self.searching.is_none() { return; }
+        }
         if self.pane_off {
             // the focus layout's hint, as the mockup has it
             let r = Rect::new(body.x, body.bottom(), body.w, HINT_H);
@@ -2393,27 +2442,36 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if self.menu_event(cx, &event) {
+        // the composer's send warnings dialog is modal: every key and press is its, wherever the
+        // keyboard was and whatever view is shown; what it leaves (a resize, the theme, closing
+        // the window) goes past every other handler to the window's own below
+        let composer_modal = self.composer_modal();
+        if composer_modal && self.warn_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && self.search_event(cx, &event) {
+        if !composer_modal && self.menu_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.files_event(cx, &event) {
+        // a dialog up (the window's or the composer's) has the keyboard: the title row's search does not
+        if self.menu.is_none() && !self.modal_open() && self.search_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.settings_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.view == RailItem::Mail && self.composer_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.settings_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && self.signed_out() && self.signin_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.view == RailItem::Mail && self.composer_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && self.signed_out() && self.signin_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2491,6 +2549,7 @@ impl App for Shell {
             Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
                     Some(Target::ListRow(r)) => {
+                        self.mlist.forget_tick();
                         if !self.mlist.sel.contains(r) { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
                         self.focus.focus(Fid::List);
                         self.context_menu(cx, (x, y), true);
@@ -2513,6 +2572,8 @@ impl App for Shell {
                     cx.request_redraw_all();
                 }
                 if self.reader.release() { cx.request_redraw(f.reader); }
+                // a ticked row's tick released where it was pressed: the row leaves the selection
+                if self.mlist.release_tick(self.list_body(&f), x, y) { self.selection_changed(cx); cx.request_redraw_all(); }
                 if let Some(t) = self.pressed.take() {
                     if self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
                     cx.request_redraw_all();
@@ -2675,6 +2736,7 @@ impl App for Shell {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }
+        if self.list_shown() { self.draw_head_tip(p, w, h); }
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));

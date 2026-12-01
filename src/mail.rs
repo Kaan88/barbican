@@ -27,6 +27,12 @@ struct ListState {
     section: usize,
     /// Unread-first section size for this list, when the Inbox shows unread first.
     unread_first: Option<usize>,
+    /// Messages that stay listed although the filter no longer finds them (opened on an
+    /// Unread / Starred tab), until another list starts.
+    kept: HashSet<String>,
+    /// Of those, the ones listed now that the server's query did not return: paging and
+    /// "more to load" leave them out.
+    extra: HashSet<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -84,6 +90,20 @@ pub fn page_size() -> usize { list_prefs().per_page }
 
 fn rgb(c: u32) -> Color {
     Color::from_argb_encoded(0xff000000 | c)
+}
+
+/// A tag's name: its label, else the last part of its id.
+fn tag_name(defs: &[crate::tags::TagDef], id: &str) -> String {
+    defs.iter().find(|t| t.id == id).map(|t| t.label.clone()).filter(|l| !l.is_empty())
+        .unwrap_or_else(|| id.rsplit(crate::tags::SEPARATOR).next().unwrap_or(id).to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn a_tag_is_named_by_its_label_else_its_last_part() {
+    let defs = vec![crate::tags::TagDef { id: "work".into(), label: "Work".into(), color: "blue".into() }];
+    assert_eq!(tag_name(&defs, "work"), "Work");
+    assert_eq!(tag_name(&defs, "projects/offsite"), "offsite");
 }
 
 /// A tag's colour (the user's tags, src/tags.rs; an unknown keyword is grey).
@@ -616,6 +636,8 @@ pub struct Mail {
     pub draft: bool,
     pub checked: bool,
     pub tags: Vec<Color>,
+    /// The tags' names, in the order of `tags` (the list's chips).
+    pub tag_names: Vec<String>,
     pub account: String,
     pub account_color: Color,
     pub id: String,
@@ -687,7 +709,9 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let avatar = row_avatar(m, &ctx.ap, ctx.junk);
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
-    let tags: Vec<Color> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).map(|k| tag_color(&ctx.tdefs, k)).collect()).unwrap_or_default();
+    let tag_ids: Vec<&str> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).collect()).unwrap_or_default();
+    let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(&ctx.tdefs, k)).collect();
+    let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(&ctx.tdefs, k)).collect();
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
     let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
     let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tags.first().map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
@@ -722,6 +746,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         draft: kw["$draft"].as_bool() == Some(true),
         checked,
         tags,
+        tag_names,
         account: if ctx.mark == "dot" { acct.into() } else { "".into() },
         account_color: acct_color.unwrap_or(rgb(0)),
         id,
@@ -854,7 +879,8 @@ pub fn attachment_names(m: &Value, hide_inline: bool) -> Vec<String> {
 /// Bulwark density: extra-compact / compact / regular / comfortable, as a row height.
 pub fn row_height(p: &crate::settings::Settings) -> f32 {
     match p.str("density", "regular").as_str() {
-        "extra-compact" => 60.0, "compact" => 74.0, "comfortable" => 92.0, _ => 82.0,
+        // the kit's .mrow.dense/.xdense (one line, no gap), .mrow (76 + 2 gap), .relaxed (40 px avatar)
+        "extra-compact" => 26.0, "compact" => 32.0, "comfortable" => 86.0, _ => 78.0,
     }
 }
 
@@ -871,7 +897,42 @@ pub fn list_rows() -> Vec<Mail> {
 }
 
 /// More messages than are loaded.
-pub fn has_more() -> bool { LIST.with(|l| { let l = l.borrow(); l.emails.len() < l.total }) }
+pub fn has_more() -> bool { LIST.with(|l| { let l = l.borrow(); server_len(&l) < l.total }) }
+
+/// The loaded rows the server's query returned (the kept extras left out).
+fn server_len(st: &ListState) -> usize { st.emails.len().saturating_sub(st.extra.len()) }
+
+/// Keep message `id` listed in this list even once its filter no longer finds it (a message
+/// opened on the Unread or Starred tab, read since). Ends with the list.
+pub fn keep_listed(id: &str) { LIST.with(|l| { l.borrow_mut().kept.insert(id.to_string()); }) }
+
+/// A sync's delta applied with the kept extras stepped out (its indexes are the query's), then
+/// put back where they were.
+fn apply_delta_keeping(st: &mut ListState, d: &crate::jmap::ListDelta) {
+    let before = st.emails.clone();
+    if !st.extra.is_empty() {
+        let extra = std::mem::take(&mut st.extra);
+        st.emails.retain(|m| !m["id"].as_str().is_some_and(|i| extra.contains(i)));
+    }
+    crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, d);
+    let fresh: Vec<Value> = d.emails.values().cloned().collect();
+    restore_kept(st, before, &fresh);
+}
+
+/// After the rows were replaced (`before`: the rows until then): kept messages the new rows
+/// lack go back where they were, as `fresh` has them if it does (their new keywords).
+fn restore_kept(st: &mut ListState, before: Vec<Value>, fresh: &[Value]) {
+    if st.kept.is_empty() { return; }
+    st.extra.clear();
+    for (i, m) in before.into_iter().enumerate() {
+        let Some(id) = m["id"].as_str().map(String::from) else { continue };
+        if !st.kept.contains(&id) || st.emails.iter().any(|e| e["id"] == id.as_str()) { continue; }
+        let m = fresh.iter().find(|e| e["id"] == id.as_str()).cloned().unwrap_or(m);
+        let at = i.min(st.emails.len());
+        st.emails.insert(at, m);
+        st.extra.insert(id);
+    }
+}
 
 /// How many messages are checked.
 pub fn checked_count() -> usize { LIST.with(|l| l.borrow().checked.len()) }
@@ -1088,6 +1149,8 @@ pub fn start_list(filter: Value) -> ListLoad {
         l.generation += 1;
         l.filter = filter.clone();
         l.checked.clear();
+        l.kept.clear();
+        l.extra.clear();
         // the rows and states still belong to the previous list: a sync before the first page
         // arrives must not run the new filter against them
         l.sync = None;
@@ -1162,15 +1225,16 @@ impl MoreLoad {
 pub fn start_more() -> Option<MoreLoad> {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.loading || l.emails.len() >= l.total { return None; }
+        if l.loading || server_len(&l) >= l.total { return None; }
         l.loading = true;
         let unified = (l.filter["unified"] == true).then(|| crate::unified::positions(&l.emails));
         // unread-first: the next page continues the read list after the unread section
         let (filter, pos, anchor) = if l.unread_first.is_some() {
             (and(&l.filter, json!({"hasKeyword": "$seen"})), l.emails.len().saturating_sub(l.section), None)
         } else {
-            let anchor = l.emails.last().and_then(|m| m["id"].as_str()).map(String::from);
-            (l.filter.clone(), l.emails.len(), anchor)
+            // the anchor is the last row the query returned (a kept extra is not in it)
+            let anchor = l.emails.iter().rev().filter_map(|m| m["id"].as_str()).find(|i| !l.extra.contains(*i)).map(String::from);
+            (l.filter.clone(), server_len(&l), anchor)
         };
         Some(MoreLoad { generation: l.generation, filter, pos, anchor, unified })
     })
@@ -1271,7 +1335,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
         match res {
             Ok(Some(d)) => {
                 let st = &mut *l;
-                crate::jmap::apply_list_delta(&mut st.emails, &mut st.total, &mut st.threads, &d);
+                apply_delta_keeping(st, &d);
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
                 crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
                 let ids: HashSet<String> = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
@@ -1308,7 +1372,11 @@ pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPa
             let ids: HashSet<String> = p.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
             l.checked.retain(|i| ids.contains(i));
             l.sync = states_of(c, &p);
-            l.emails = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
+            let fresh = p.emails.clone();
+            let before = std::mem::replace(&mut l.emails, p.emails);
+            l.total = p.total; l.threads = p.threads; l.section = section;
+            let st = &mut *l;
+            restore_kept(st, before, &fresh);
         }
     });
 }
@@ -1386,7 +1454,12 @@ pub fn remove_local(ids: &[String]) {
         let in_section = l.emails.iter().take(l.section).filter(|m| ids.iter().any(|i| m["id"] == i.as_str())).count();
         l.section -= in_section;
         l.emails.retain(|m| !ids.iter().any(|i| m["id"] == i.as_str()));
-        let removed = before - l.emails.len();
+        let mut removed = before - l.emails.len();
+        for i in ids {
+            l.kept.remove(i);
+            // a kept extra was never in the total
+            if l.extra.remove(i) { removed -= 1; }
+        }
         l.total = l.total.saturating_sub(removed);
         for i in ids { l.checked.remove(i); }
     });
@@ -1978,6 +2051,89 @@ mod tests {
         assert_rows(&model, &build_rows(&st, &p));
     }
 
+    /// A message kept on a tab (read since, so the server's query no longer returns it) stays
+    /// where it was after a reload, under the same date heading as its neighbours, and paging
+    /// continues after the rows the query did return.
+    #[test]
+    fn a_kept_row_survives_a_reload_and_paging() {
+        let p = prefs();
+        let day = |id: &str, from: &str| msg(id, from, "2024-06-16T12:00:00Z");
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            *l = ListState::default();
+            l.filter = json!({"inMailbox": "mb1"});
+            l.emails = vec![day("a", "Alice"), day("b", "Bob"), day("c", "Carol")];
+            l.total = 5;
+            l.kept.insert("b".into());
+            // the reload answers without b (it was read)
+            let before = std::mem::replace(&mut l.emails, vec![day("a", "Alice"), day("c", "Carol")]);
+            l.total = 4;
+            let st = &mut *l;
+            restore_kept(st, before, &[]);
+            assert_eq!(st.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b", "c"]);
+            // one date heading for the three, not one for the kept row
+            let rows = build_rows(st, &p);
+            assert_eq!(rows.iter().filter(|r| !r.header.is_empty()).count(), 1);
+        });
+        assert_eq!(email("b").and_then(|m| m["id"].as_str().map(String::from)).as_deref(), Some("b"));
+        assert!(has_more());
+        let m = start_more().expect("a next page");
+        assert_eq!((m.pos(), m.anchor.as_deref()), (2, Some("c")));
+        // the page lands after all three rows; the rows built so far take it
+        let mut rows = list_rows();
+        let (landed, _) = more_loaded(&m, Ok(crate::jmap::ListPage { emails: vec![day("d", "Dan"), day("e", "Eve")], total: 4, ..Default::default() }));
+        assert_eq!(landed, MoreLanded::Append(3));
+        assert!(append_rows(&mut rows, 3));
+        assert_eq!(rows.len(), 5);
+        assert!(!has_more());
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
+    }
+
+    /// A message a push adds lands at the query's index, not shifted by a kept row above it.
+    #[test]
+    fn a_pushed_row_lands_at_its_query_index_past_a_kept_row() {
+        let day = |id: &str| msg(id, "Ann", "2024-06-16T12:00:00Z");
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            *l = ListState::default();
+            // the query returns a, c; b is kept above c
+            l.emails = vec![day("a"), day("b"), day("c")];
+            l.total = 2;
+            l.kept.insert("b".into());
+            l.extra.insert("b".into());
+            let d = crate::jmap::ListDelta { added: vec![("n".into(), 1)], emails: [("n".to_string(), day("n"))].into_iter().collect(), ..Default::default() };
+            apply_delta_keeping(&mut l, &d);
+            let st = &*l;
+            // n is second in the query (after a), b back at its place
+            assert_eq!(st.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b", "n", "c"]);
+            *l = ListState::default();
+        });
+    }
+
+    /// An action on a kept row (moved or deleted) drops it without taking it off the total,
+    /// which never counted it; another list forgets what was kept.
+    #[test]
+    fn an_action_on_a_kept_row_leaves_the_total() {
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            *l = ListState::default();
+            l.emails = three();
+            l.total = 2;
+            l.kept.insert("b".into());
+            l.extra.insert("b".into());
+        });
+        remove_local(&["b".to_string()]);
+        LIST.with(|l| {
+            let l = l.borrow();
+            assert_eq!(l.emails.len(), 2);
+            assert_eq!(l.total, 2);
+            assert!(l.kept.is_empty() && l.extra.is_empty());
+        });
+        keep_listed("a");
+        start_list(json!({"inMailbox": "mb2"}));
+        LIST.with(|l| { assert!(l.borrow().kept.is_empty()); *l.borrow_mut() = ListState::default(); });
+    }
+
     /// Sign-out forgets the list's own state and bumps the generation, so a load-more, a sync or a
     /// reload started before it is dropped when it lands (as `clear_list` does).
     #[test]
@@ -2068,6 +2224,7 @@ mod tests {
         vary!("hl-subject", hl_subject, styled());
         vary!("hl-preview", hl_preview, styled());
         vary!("tags", tags, vec![Color::from_argb_u8(255, 1, 1, 1)]);
+        vary!("tag-names", tag_names, vec!["Work".to_string()]);
         vary!("files", files, vec!["x.pdf".to_string()]);
         vary!("avatar-kind", avatar_kind, 1);
         vary!("avatar", avatar, one_pixel());
@@ -2267,6 +2424,7 @@ mod tests {
         assert_eq!(a.account.as_str(), "");
         assert_eq!(a.account_color, no_colour);
         assert_eq!(a.tags.iter().copied().collect::<Vec<_>>(), vec![Color::from_argb_u8(255, 0xef, 0x44, 0x44)]);
+        assert_eq!(a.tag_names, vec!["Red".to_string()], "the chip carries the tag's label");
         // the row tint is the tag's own red at 12% opacity (Bulwark tintListRowsByTag)
         assert_eq!(a.row_tint, Color::from_argb_u8(31, 0xef, 0x44, 0x44));
         assert_eq!(a.avatar_kind, 0);

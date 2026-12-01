@@ -1,7 +1,8 @@
-# C2 composer chrome (F/compose-new): hairlines 124/164, body --page, footer 744, Send x 297.
+# C2/C6 composer chrome (F/compose-new): hairlines, From row, chips, attachment tray, split Send, footer.
+# The mock also draws the contact suggestions and the formatting bar (not built): the probes keep to the rest.
 mock = "compose-new"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new", "sleep 0.8"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new Ivo Petrak <ivo@partner.example.net>, Ada Fernwood <ada.fernwood@example.com>", "composer set subject Lunch on Wednesday, and the venue", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Two small things: could we give the hiring plan twenty minutes instead of fifteen? Delia has a lot to cover.\\n\\nSee you Thursday,", "composer attachdemo venue-quotes.pdf 412", "composer attachdemo lake-house-2.jpg 1840", "sleep 0.8"]
 
 [[probe]]
 id = "C2.body-page"
@@ -28,10 +29,10 @@ axis = "y"
 line = 1200
 from = 70
 to = 95
+expect = 84
+tol = 1
 token = "--line"
 ctol = 3
-expect = 84
-tol = 2
 
 [[probe]]
 id = "C2.hairline-124"
@@ -41,10 +42,10 @@ axis = "y"
 line = 1200
 from = 110
 to = 135
+expect = 124
+tol = 1
 token = "--line"
 ctol = 3
-expect = 124
-tol = 2
 
 [[probe]]
 id = "C2.hairline-164"
@@ -52,25 +53,224 @@ pkg = "C2"
 kind = "edge"
 axis = "y"
 line = 1200
-from = 150
+from = 155
 to = 175
-token = "--line"
-ctol = 3
 expect = 164
 tol = 2
+delta = 16
 
 [[probe]]
-id = "C2.send-x"
-pkg = "C2"
+id = "C6.hairline-204"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 1200
+from = 190
+to = 215
+expect = 204
+tol = 1
+token = "--line"
+ctol = 3
+
+[[probe]]
+id = "C6.from-label-x"
+pkg = "C6"
 kind = "edge"
 axis = "x"
-line = 772
-from = 285
+band = [100, 110]
+from = 290
+to = 330
+expect = 298
+tol = 1
+delta = 60
+
+[[probe]]
+id = "C6.from-avatar-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [101, 108]
+from = 340
+to = 380
+expect = 362
+tol = 1
+delta = 40
+
+[[probe]]
+id = "C6.from-text-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [100, 112]
+from = 382
 to = 420
-token = "--accent"
+expect = 390
+tol = 1
+delta = 60
+
+[[probe]]
+id = "C6.override-right"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [100, 108]
+from = 1276
+to = 1190
+expect = 1267
+tol = 1
+delta = 60
+
+[[probe]]
+id = "C6.head-title-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [56, 70]
+from = 322
+to = 345
+expect = 325
+tol = 1
+delta = 60
+
+[[probe]]
+id = "C6.chip-left"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+line = 144
+from = 340
+to = 380
+expect = 361
+tol = 1
+token = "--warning-line"
+ctol = 12
+
+[[probe]]
+id = "C6.chip-right"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+line = 144
+from = 470
+to = 430
+expect = 447
+tol = 1
+token = "--warning-line"
+ctol = 12
+
+[[probe]]
+id = "C6.chip-h"
+pkg = "C6"
+kind = "span"
+axis = "y"
+at = [383, 145]
+token = "--warning-fill"
 ctol = 3
+expect = 22
+tol = 1
+
+[[probe]]
+id = "C6.chip-avatar-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [140, 148]
+from = 364
+to = 395
+expect = 365
+tol = 1
+delta = 40
+bg = "--warning-fill"
+
+[[probe]]
+id = "C6.chip-top"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 383
+from = 125
+to = 150
+expect = 133
+tol = 1
+token = "--warning-line"
+ctol = 12
+
+[[probe]]
+id = "C6.att-tray-top"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 1200
+from = 681
+to = 706
+expect = 695
+tol = 1
+token = "--line"
+ctol = 3
+
+[[probe]]
+id = "C6.att-card-left"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+line = 720
+from = 290
+to = 310
 expect = 297
-tol = 4
+tol = 1
+token = "--line"
+ctol = 6
+
+[[probe]]
+id = "C6.att-card-top"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 400
+from = 697
+to = 715
+expect = 704
+tol = 1
+token = "--line"
+ctol = 6
+
+[[probe]]
+id = "C6.att-card-bottom"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 400
+from = 741
+to = 722
+expect = 735
+tol = 1
+token = "--line"
+ctol = 6
+
+[[probe]]
+id = "C6.att-card-right"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+line = 720
+from = 520
+to = 505
+expect = 516
+tol = 1
+token = "--line"
+ctol = 6
+
+[[probe]]
+id = "C6.att-close-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [718, 726]
+from = 485
+to = 520
+expect = 495
+tol = 1
+delta = 40
 
 [[probe]]
 id = "C2.footer-top"
@@ -80,7 +280,113 @@ axis = "y"
 line = 1200
 from = 720
 to = 760
+expect = 744
+tol = 1
 token = "--line"
 ctol = 3
-expect = 744
+
+[[probe]]
+id = "C2.send-x"
+pkg = "C2"
+kind = "edge"
+axis = "x"
+line = 772
+from = 285
+to = 420
+expect = 297
+tol = 1
+token = "--accent"
+ctol = 3
+
+[[probe]]
+id = "C6.send-top"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 310
+from = 746
+to = 780
+expect = 757
+tol = 1
+token = "--accent"
+ctol = 3
+
+[[probe]]
+id = "C6.send-h"
+pkg = "C6"
+kind = "span"
+axis = "y"
+at = [310, 772]
+token = "--accent"
+ctol = 3
+expect = 32
+tol = 1
+
+[[probe]]
+id = "C6.split-gap"
+pkg = "C6"
+kind = "color"
+at = [392, 772]
+token = "--page"
 tol = 3
+
+[[probe]]
+id = "C6.split-main-corner"
+pkg = "C6"
+kind = "color"
+at = [391, 757]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "C6.split-caret-corner"
+pkg = "C6"
+kind = "color"
+at = [393, 757]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "C6.split-main-corner-bottom"
+pkg = "C6"
+kind = "color"
+at = [391, 788]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "C6.split-right"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+line = 772
+from = 440
+to = 405
+expect = 423
+tol = 2
+token = "--accent"
+ctol = 8
+
+[[probe]]
+id = "C6.attach-icon-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [764, 781]
+from = 435
+to = 475
+expect = 451
+tol = 1
+delta = 40
+
+[[probe]]
+id = "C6.bin-x"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+band = [764, 781]
+from = 1236
+to = 1275
+expect = 1246
+tol = 1
+delta = 40

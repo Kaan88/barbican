@@ -1,8 +1,11 @@
-# Mail, three panes, light: the A1 accept lines for the light theme (F/mail-3pane-light),
-# after a runtime switch from dark (A1: re-render on theme switch).
+# The A1 accept lines of mail-3pane-light on a demo mail with attachments and no remote-content banner
+# (row 3, Hana Ito: HTML, a read-receipt bar above the body, two attachment cards), not the Digest
+# of row 0 whose banners sit where the mock has its body. The app's body and attachments are lower
+# than the mock's (thread rows and the bar above them), so the y bands are the app's, with the
+# mock's own in on_mock; the x numbers are the plan's.
 mock = "mail-3pane"
 theme = "light"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "theme dark", "open 0", "sleep 1.5", "theme light", "sleep 1.5"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "theme dark", "open 3", "sleep 1.5", "theme light", "sleep 1.5"]
 
 [[probe]]
 id = "A1.page-left"
@@ -25,7 +28,8 @@ id = "A1.body-glyph-x"
 pkg = "A1"
 kind = "edge"
 axis = "x"
-band = [210, 400]
+band = [430, 540]
+on_mock = { band = [210, 400] }
 from = 680
 to = 900
 bg = "--page"
@@ -37,7 +41,8 @@ id = "A1.attachment-x"
 pkg = "A1"
 kind = "edge"
 axis = "x"
-line = 646
+line = 628
+on_mock = { line = 646 }
 from = 680
 to = 900
 bg = "--page"
@@ -45,12 +50,12 @@ delta = 6
 expect = 742
 tol = 2
 
-# plan: no pixel darker than #e0e0e0 below the header; on the page margins left and right of the text column
 [[probe]]
 id = "A1.no-dark-left"
 pkg = "A1"
 kind = "absent"
-rect = [668, 200, 738, 590]
+rect = [668, 416, 738, 590]
+on_mock = { rect = [668, 200, 738, 590] }
 darker_than = "#e0e0e0"
 max = 0
 
@@ -58,6 +63,7 @@ max = 0
 id = "A1.no-dark-right"
 pkg = "A1"
 kind = "absent"
-rect = [1230, 260, 1268, 590]
+rect = [1230, 416, 1268, 570]
+on_mock = { rect = [1230, 260, 1268, 590] }
 darker_than = "#e0e0e0"
 max = 0

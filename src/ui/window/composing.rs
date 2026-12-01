@@ -57,6 +57,13 @@ pub struct CompState {
     pub undo_link: Option<Rect>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
+    /// Why the sending identities could not be read (the From row says it).
+    pub ids_error: Option<String>,
+    /// The account's masked addresses (description, address) for the From menu, read when a
+    /// composer opens.
+    pub masked: Vec<(String, String)>,
+    /// A masked address is being made (New masked address waits for it).
+    pub masked_making: bool,
 }
 
 impl Shell {
@@ -144,6 +151,7 @@ impl Shell {
             self.load_identities(reply);
         }
         self.load_recipients();
+        self.load_masked(None);
         self.compose_baseline();
         self.focus.focus(Fid::Comp(first));
         self.timers.arm(Timer::Autosave, cx.now());
@@ -157,6 +165,79 @@ impl Shell {
         c.sync_body();
         let f = c.saved_form();
         crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), false);
+    }
+
+    /// Reads the masked addresses for the From menu (live sessions only; a server without them
+    /// leaves the list empty). `use_id`: a masked address just made, to send from once read.
+    fn load_masked(&mut self, use_id: Option<String>) {
+        // the demo has one made-up masked address (nothing is made or read on a server)
+        if matches!(self.session, Session::Demo { .. }) {
+            self.comp.masked = vec![("Masked: shop sign-ups".into(), "k7q2.p9@example.com".into())];
+            return;
+        }
+        let Session::Live { client, .. } = &self.session else { self.comp.masked.clear(); return };
+        let c = client.clone();
+        // the composer it is for, and its From now: a new one goes in only if neither changed
+        let gen = crate::autosave::gen();
+        let from_then = self.composer.as_ref().map(|k| (k.gen, k.from_index, k.from_override.clone()));
+        std::thread::spawn(move || {
+            let r = crate::masked::list(&c);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match r {
+                    Ok(list) => {
+                        let found = use_id.as_ref().and_then(|id| list.iter().find(|m| &m.id == id)).map(|m| m.email.clone());
+                        sh.comp.masked = list.into_iter().filter(|m| m.enabled)
+                            .map(|m| (m.description.clone().filter(|d| !d.trim().is_empty()).or(m.for_domain.clone()).unwrap_or_else(|| "Masked address".into()), m.email))
+                            .collect();
+                        let same = crate::autosave::gen() == gen
+                            && sh.composer.as_ref().map(|k| (k.gen, k.from_index, k.from_override.clone())) == from_then;
+                        if let (Some(e), Some(k), true) = (found, sh.composer.as_mut(), same) {
+                            k.from_override = Some((String::new(), e));
+                            k.from_chosen = true;
+                            k.note.clear();
+                        }
+                    }
+                    Err(e) => if use_id.is_some() && crate::autosave::gen() == gen {
+                        if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read the masked addresses: {}", e.desc); k.note_error = true; }
+                    },
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    /// "New masked address…" in the From menu: one is made on the server and sent from.
+    fn new_masked(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Session::Live { client, .. } = &self.session else {
+            if let Some(k) = self.composer.as_mut() { k.note = "Masked addresses need a server that offers them.".into(); k.note_error = true; }
+            return cx.request_redraw_all();
+        };
+        // one at a time: a second press while one is being made does nothing
+        if self.comp.masked_making { return; }
+        self.comp.masked_making = true;
+        let c = client.clone();
+        let gen = crate::autosave::gen();
+        if let Some(k) = self.composer.as_mut() { k.note = "Making a masked address\u{2026}".into(); k.note_error = false; }
+        std::thread::spawn(move || {
+            let r = crate::masked::create(&c, "", "");
+            post::hop(move |sh, cx| {
+                sh.comp.masked_making = false;
+                if !sh.is_live(&c) { return; }
+                // made for a composer that is gone: the list is read again, nothing is chosen
+                let ours = crate::autosave::gen() == gen && sh.composer.is_some();
+                match r {
+                    Ok(id) => sh.load_masked(ours.then_some(id)),
+                    Err(_) if !ours => {}
+                    Err(e) => if let Some(k) = sh.composer.as_mut() {
+                        k.note = if e.unavailable() { "This server does not offer masked addresses.".into() } else { format!("Could not make a masked address: {}", e.desc) };
+                        k.note_error = true;
+                    },
+                }
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
     }
 
     /// The suggestions' sources: the address book and the people written to (Bulwark reads them
@@ -184,6 +265,7 @@ impl Shell {
                 let c = client.clone();
                 let gen = crate::autosave::gen();
                 self.comp.ids_pending = Some(reply.clone());
+                self.comp.ids_error = None;
                 std::thread::spawn(move || {
                     let ids = c.identities();
                     post::hop(move |sh, cx| {
@@ -195,7 +277,12 @@ impl Shell {
                                 if let Some(k) = sh.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; }
                             }
                             Ok(ids) => { sh.comp.ids_pending = None; sh.identities_loaded(cx, &login, &base, &ids, &reply) }
-                            Err(e) => if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; },
+                            Err(e) => {
+                                // not loading any more: the From row says why there is no sender
+                                sh.comp.ids_pending = None;
+                                sh.comp.ids_error = Some(e.to_string());
+                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; }
+                            }
                         }
                         cx.request_redraw_all();
                     });
@@ -207,6 +294,8 @@ impl Shell {
                 let ids: Vec<serde_json::Value> = demo::accounts().iter().map(|a| serde_json::json!({
                     "id": a.id, "name": a.name, "email": a.email, "textSignature": "", "htmlSignature": "",
                 })).collect();
+                // the demo's own addresses (the external-recipient check reads them)
+                crate::set_own_addresses(ids.iter().filter_map(|i| i["email"].as_str().map(String::from)).collect());
                 // no hop needed: the composer is open now
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
@@ -258,15 +347,32 @@ impl Shell {
     pub(super) fn composer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.composer.is_none() { return false; }
         let content = self.frame(cx).content;
+        {
+            let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
+            let k = self.composer.as_mut().unwrap();
+            let on_bin = match *event {
+                Event::Press { x, y, .. } | Event::Release { x, y, .. } => k.part_at(x, y) == Some(CPart::Discard),
+                Event::Key(ref kp) => focused == Some(CPart::Discard) && matches!(kp.name, Some(KeyName::Enter | KeyName::Space)),
+                _ => true,
+            };
+            if !on_bin && k.disarm() { cx.request_redraw_all(); }
+        }
         let scale = cx.scale();
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
+        if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
         // the recipient fields' and the find bar's own keys, before the fields edit with them
         if let Event::Key(kp) = event {
             if !busy && self.composer_field_key(cx, focused, kp) { return true; }
         }
+        // a pointer over the open suggestion list is the list's, not the field or body under it
+        let over_sugg = match *event {
+            Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } =>
+                matches!(self.composer.as_ref().and_then(|k| k.part_at(x, y)), Some(CPart::Sugg(_))),
+            _ => false,
+        };
         // the fields and the body first: their own presses, keys, menus and timers
-        if !busy {
+        if !busy && !over_sugg {
             let src = self.comp.rcpt.clone();
             let k = self.composer.as_mut().unwrap();
             for fld in k.shown_fields() {
@@ -278,11 +384,25 @@ impl Shell {
                     FieldOutcome::Edited => {
                         k.recip_edited(fld, src.as_deref());
                         k.note.clear();
+                        k.discard_armed = None;
                         cx.request_redraw_all();
                         return true;
                     }
                     o if o.taken() => return true,
                     _ => {}
+                }
+            }
+            let over_rects = [k.parts_rect(CPart::OverName), k.parts_rect(CPart::OverAddr)];
+            if let Some(ov) = k.over.as_mut() {
+                for (i, part) in [CPart::OverName, CPart::OverAddr].into_iter().enumerate() {
+                    let r = over_rects[i];
+                    let (ff, input) = &mut ov[i];
+                    match ff.on_event(cx, input, r, focused == Some(part), event) {
+                        FieldOutcome::Focus => { self.focus.focus(Fid::Comp(part)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
+                        FieldOutcome::Edited => { k.over_error = None; cx.request_redraw_all(); return true; }
+                        o if o.taken() => return true,
+                        _ => {}
+                    }
                 }
             }
             if k.find.is_some() {
@@ -298,7 +418,7 @@ impl Shell {
             let area = k.body_area(&self.m, scale);
             match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
-                AreaOutcome::Edited => { k.body_dirty = true; k.note.clear(); return true; }
+                AreaOutcome::Edited => { k.body_dirty = true; k.note.clear(); k.discard_armed = None; return true; }
                 AreaOutcome::Find => {
                     k.open_find();
                     self.focus.focus(Fid::Comp(CPart::Find));
@@ -345,9 +465,53 @@ impl Shell {
             }
             // other buttons and the wheel over the composer go no further
             Event::Press { x, y, .. } if content.contains(x, y) => true,
-            Event::Wheel { .. } if content.contains(self.pointer.0, self.pointer.1) => true,
+            Event::Wheel { dy, .. } if content.contains(self.pointer.0, self.pointer.1) => {
+                if let Some(k) = self.composer.as_mut() {
+                    if k.head_max > 0.0 && k.head_view.contains(self.pointer.0, self.pointer.1) {
+                        k.head_scroll = (k.head_scroll - dy).clamp(0.0, k.head_max);
+                        cx.request_redraw(content);
+                    }
+                }
+                true
+            }
             Event::Key(ref k) => self.composer_key(cx, k),
             _ => false,
+        }
+    }
+
+    /// Every event while the send warnings dialog is open, before anything else of the window's
+    /// (the menus, the search, the list, the reader, the sidebar, the rail, the title row): it is
+    /// modal (`Composer::warn_event`). False only for what is the window's own (a resize, the
+    /// theme, closing the window).
+    pub(super) fn warn_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        // a menu open when the dialog came (or a pending `g`) does not outlive it
+        if self.menu.take().is_some() { cx.request_redraw_all(); }
+        self.go_armed = None;
+        let Some(k) = self.composer.as_mut() else { return false };
+        let out = k.warn_event(event);
+        if let Event::Key(_) = event {
+            // the keyboard is the dialog's: wherever it was (the list, the rail), it comes into
+            // the composer, so Back to editing leaves it there
+            if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+            self.focus.key_used();
+        }
+        if let Event::PointerMove { .. } = event {
+            // what the pointer was over behind the dialog is not lit any more
+            if self.hover.take().is_some() { cx.request_redraw_all(); }
+            cx.set_cursor(Cursor::Default);
+        }
+        if matches!(event, Event::Press { .. }) { self.pressed = None; }
+        match out {
+            composer::WarnDo::Window => false,
+            composer::WarnDo::Take(redraw) => {
+                if redraw { cx.request_redraw_all(); }
+                true
+            }
+            composer::WarnDo::Act(p) => {
+                self.composer_act(cx, p);
+                cx.request_redraw_all();
+                true
+            }
         }
     }
 
@@ -360,6 +524,16 @@ impl Shell {
         let Some(k) = self.composer.as_mut() else { return false };
         let done = match (focused, name) {
             (Some(CPart::Find), KeyName::Enter) => { k.find_step(!kp.mods.shift); true }
+            (Some(CPart::OverName | CPart::OverAddr), KeyName::Enter) => {
+                let ok = k.commit_override();
+                self.focus.focus(Fid::Comp(if ok { CPart::From } else { CPart::OverAddr }));
+                true
+            }
+            (Some(CPart::OverName | CPart::OverAddr), KeyName::Escape) if !kp.repeat => {
+                k.cancel_override();
+                self.focus.focus(Fid::Comp(CPart::From));
+                true
+            }
             (Some(CPart::Find), KeyName::Escape) if !kp.repeat => {
                 k.close_find();
                 self.focus.focus(Fid::Comp(CPart::Body));
@@ -421,26 +595,55 @@ impl Shell {
         // while a send or a discard runs nothing else may; Close waits only for a save
         let busy = self.composer.as_ref().and_then(|c| c.busy);
         if busy.is_some() && !(part == CPart::Close && busy == Some("Saving\u{2026}")) { return; }
+        // while the send warnings dialog is up only its own parts act (automation, a timer or a
+        // menu reaching for Send, Close or the bin behind it do nothing)
+        if self.composer.as_ref().is_some_and(composer::modal_open) && !matches!(part, CPart::WarnDont | CPart::WarnBack | CPart::WarnSend) { return; }
         let src = self.comp.rcpt.clone();
+        // any other action: the bin's first press is forgotten
+        if part != CPart::Discard { if let Some(k) = self.composer.as_mut() { k.disarm(); } }
         match part {
             CPart::Send => self.compose_send(cx, None),
             CPart::Close => self.compose_close(cx),
-            CPart::Discard => self.compose_discard(cx),
+            CPart::Discard => {
+                let now = std::time::Instant::now();
+                if self.composer.as_mut().is_some_and(|k| k.arm_discard(now)) { self.compose_discard(cx); }
+            }
             CPart::Attach => self.compose_attach(cx),
             CPart::FromFiles => self.open_file_picker(cx),
-            CPart::CcBcc => {
+            CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
+            CPart::CcBcc | CPart::BccLink => {
                 if let Some(k) = self.composer.as_mut() { k.show_cc = true; }
-                self.focus.focus(Fid::Comp(CPart::Field(Fld::Cc)));
+                self.focus.focus(Fid::Comp(CPart::Field(if part == CPart::BccLink { Fld::Bcc } else { Fld::Cc })));
             }
             CPart::From => {
-                let list = compose::from_list();
-                let cur = self.composer.as_ref().map(|k| k.from_index).unwrap_or(0);
-                let items: Vec<MarkedItem<Pick>> = list.iter().enumerate()
-                    .map(|(i, l)| Item::new(Pick::From(i), menu::escape_access(l)).radio(i == cur).into()).collect();
+                let items = self.from_menu_items();
                 if let Some(r) = self.composer.as_ref().and_then(|k| k.rect(CPart::From)) {
-                    let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(r.w.min(420.0));
+                    // the menu's left edge is 8 px in from the hover box (mockup: left 364, the box 356; top 128, the box ends at 119)
+                    let r = Rect::new(r.x + 8.0, r.y, r.w, r.h + 9.0);
+                    let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).max_width(composer::FROM_MENU_W).min_width(composer::FROM_MENU_W);
                     m.set_high_contrast(cx.high_contrast());
                     self.menu = Some(m);
+                }
+            }
+            CPart::Override => {
+                if let Some(k) = self.composer.as_mut() { k.open_override(); }
+                self.focus.focus(Fid::Comp(CPart::OverAddr));
+            }
+            CPart::OverDone => {
+                if self.composer.as_mut().is_some_and(|k| k.commit_override()) { self.focus.focus(Fid::Comp(CPart::From)); }
+                else { self.focus.focus(Fid::Comp(CPart::OverAddr)); }
+            }
+            CPart::OverCancel => {
+                if let Some(k) = self.composer.as_mut() { k.cancel_override(); }
+                self.focus.focus(Fid::Comp(CPart::From));
+            }
+            CPart::WarnDont => if let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) { w.dont = !w.dont; w.focus = CPart::WarnDont; },
+            CPart::WarnBack => if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); compose::clear_acks(); },
+            CPart::WarnSend => {
+                let w = self.composer.as_mut().and_then(|k| k.warn.take());
+                if let Some(w) = w {
+                    if w.dont { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
+                    return self.compose_send(cx, w.at);
                 }
             }
             CPart::Schedule => {
@@ -471,14 +674,55 @@ impl Shell {
                 if let Some(k) = self.composer.as_mut() { k.close_find(); }
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
-            CPart::Field(_) | CPart::Body | CPart::Find => {}
+            CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr => {}
         }
         cx.request_redraw_all();
     }
 
+    /// The From menu (mockup compose-identities): the identities with their addresses, the
+    /// masked addresses, then a new masked address, another sender and the identities' settings.
+    fn from_menu_items(&self) -> Vec<MarkedItem<Pick>> {
+        let k = self.composer.as_ref();
+        let cur = k.filter(|k| k.from_override.is_none()).map(|k| k.from_index);
+        let over = k.and_then(|k| k.from_override.as_ref()).map(|o| o.1.to_lowercase());
+        let mut items: Vec<MarkedItem<Pick>> = compose::from_list().iter().enumerate().map(|(i, l)| {
+            let (name, email) = crate::recipients::split_mailbox(l);
+            let label = if name.trim().is_empty() { email.clone() } else { name };
+            Item::new(Pick::From(i), menu::escape_access(&label)).hint(email).icon(icons::USER).radio(cur == Some(i))
+        }).collect();
+        let masked = &self.comp.masked;
+        if !masked.is_empty() || matches!(self.session, Session::Live { .. }) {
+            items.push(Item::new(Pick::From(composer::FROM_NONE), "Masked addresses").sep().heading());
+            for (i, (desc, email)) in masked.iter().enumerate() {
+                let on = over.as_deref() == Some(email.to_lowercase().as_str());
+                items.push(Item::new(Pick::From(composer::from_masked(i)), menu::escape_access(desc)).hint(email.clone()).icon(icons::SHIELD).radio(on));
+            }
+            items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
+        }
+        items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
+        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit identities and signatures").icon(icons::GEAR).into());
+        items
+    }
+
     /// The From menu chose identity `i`.
+    /// The From menu's rows past the identities come as the indexes `composer::FROM_*`.
     pub(super) fn compose_from(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; }
+        match i {
+            composer::FROM_NONE => {}
+            composer::FROM_OVERRIDE => return self.composer_act(cx, CPart::Override),
+            composer::FROM_NEW_MASKED => return self.new_masked(cx),
+            composer::FROM_EDIT_IDS => {
+                // the composer stays (its draft is kept); the Account page lists the identities
+                self.open_settings();
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id("account"); }
+            }
+            _ => if let Some(m) = composer::masked_of(i) {
+                if let (Some((_, e)), Some(k)) = (self.comp.masked.get(m).cloned(), self.composer.as_mut()) {
+                    k.from_override = Some((String::new(), e));
+                    k.from_chosen = true;
+                }
+            } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; },
+        }
         cx.request_redraw_all();
     }
 
@@ -486,6 +730,11 @@ impl Shell {
 
     /// Send now (`at` None) or at `at` (Unix ms, schedule send).
     pub(super) fn compose_send(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>) {
+        // nothing sends past the send warnings dialog but its own Send anyway (which closes it first)
+        if self.composer.as_ref().is_some_and(composer::modal_open) {
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
         if self.compose_offline() { return cx.request_redraw_all(); }
         // no identities yet: the server would pick the sender; ask for them again instead
         if matches!(self.session, Session::Live { .. }) && compose::from_list().is_empty() {
@@ -494,7 +743,13 @@ impl Shell {
                     if let Some(k) = self.composer.as_mut() { k.note = "Your sending addresses are not loaded yet. Try again in a moment.".into(); k.note_error = true; }
                     self.load_identities(reply);
                 }
-                None => if let Some(k) = self.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; },
+                None => {
+                    let why = match &self.comp.ids_error {
+                        Some(e) => format!("Could not read your sending addresses: {e}"),
+                        None => "The server has no sending identity for this account: set one up before sending.".into(),
+                    };
+                    if let Some(k) = self.composer.as_mut() { k.note = why; k.note_error = true; }
+                }
             }
             return cx.request_redraw_all();
         }
@@ -507,9 +762,19 @@ impl Shell {
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
             SendCheck::Stop(why) => {
-                k.busy = None; k.note = why; k.note_error = true;
+                k.busy = None;
+                let ext: Vec<String> = crate::trust::external_recipients(&f.to, &f.cc, &f.bcc, &k.own_domains).into_iter().map(|r| r.address).collect();
+                k.warn = composer::SendWarn::classify(&why, at, &ext);
+                let modal = k.warn.is_some();
+                k.note = why; k.note_error = true;
                 // a quit waiting on this send (queued behind a save) is not going to happen
                 if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+                // the dialog is modal: the keyboard comes into it from wherever it was (Ctrl+Enter
+                // sends from the list too), and a menu open behind it closes
+                if modal {
+                    self.menu = None;
+                    if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+                }
             }
             SendCheck::Go(o, delay) => {
                 k.busy = Some("Sending\u{2026}");
@@ -702,6 +967,8 @@ impl Shell {
     /// The autosave tick: a draft is saved two seconds after the last change.
     pub(super) fn autosave_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(k) = self.composer.as_mut() else { return };
+        // the bin's first press waits only so long
+        if k.discard_armed.is_some_and(|(t, _)| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
@@ -893,7 +1160,7 @@ impl Shell {
     // ---------------- drawing and automation ----------------
 
     pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
-        let pal = self.col.pal;
+        let cols = self.col;
         let m = self.m;
         let now = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         let look = composer::Look {
@@ -904,13 +1171,22 @@ impl Shell {
             caret_on: focused,
             high_contrast: hc,
         };
+        let live = matches!(self.session, Session::Live { .. });
+        let pending = self.comp.ids_pending.is_some();
+        let failed = self.comp.ids_error.clone();
         let k = self.composer.as_mut()?;
+        k.ids_note = match () {
+            _ if pending || !live => "Loading\u{2026}".into(),
+            _ if failed.is_some() => format!("Could not read your sending addresses: {}", failed.unwrap_or_default()),
+            _ => "No sending address is set up for this account (Settings, Account).".into(),
+        };
+        k.check_armed();
         // the keyboard left a recipient field: what is typed there becomes a chip
         if k.last_focus != now {
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
             k.last_focus = now;
         }
-        composer::draw(p, &pal, &m, area, k, &look)
+        composer::draw(p, &cols, &m, area, k, &look)
     }
 
     /// The automation channel's `composer ...` commands.
@@ -1009,9 +1285,52 @@ impl Shell {
                 "ok".into()
             }
             "send" => { self.composer_act(cx, CPart::Send); "ok".into() }
+            // the send warnings dialog: its state, or back|send|dont
+            "warn" => {
+                let Some(k) = self.composer.as_ref() else { return "no composer".into() };
+                let Some(w) = k.warn.as_ref() else { return "no warning".into() };
+                match arg {
+                    "" | "state" => serde_json::json!({"kind": format!("{:?}", w.kind), "title": w.title, "msg": w.msg, "dont": w.dont}).to_string(),
+                    "back" => { self.composer_act(cx, CPart::WarnBack); "ok".into() }
+                    "send" => { self.composer_act(cx, CPart::WarnSend); "ok".into() }
+                    "dont" => { self.composer_act(cx, CPart::WarnDont); "ok".into() }
+                    _ => format!("error warn {arg}"),
+                }
+            }
+            // a setting the checks before sending read (the demo's settings page does not save):
+            // `composer pref externalRecipientConfirm on`
+            "pref" => {
+                let (key, on) = arg.split_once(' ').unwrap_or((arg, "on"));
+                if !self.demo { return "error pref: demo only".into(); }
+                if key.is_empty() { return "usage: composer pref KEY on|off".into(); }
+                crate::settings::set_pref(key, serde_json::Value::Bool(on == "on"));
+                "ok".into()
+            }
+            "from" => { self.composer_act(cx, CPart::From); "ok".into() }
+            "override" => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                if arg.is_empty() { k.open_override(); cx.request_redraw_all(); return "ok".into(); }
+                let (name, addr) = arg.rsplit_once(' ').unwrap_or(("", arg));
+                k.open_override();
+                if let Some(ov) = k.over.as_mut() { ov[0].0.field_mut().set_text(name); ov[1].0.field_mut().set_text(addr); }
+                let ok = k.commit_override();
+                cx.request_redraw_all();
+                if ok { "ok".into() } else { k.over_error.clone().unwrap_or_default() }
+            }
             "close" => { self.composer_act(cx, CPart::Close); "ok".into() }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
             "attach" => { self.composer_act(cx, CPart::Attach); "ok".into() }
+            // a demo attachment by name and size in KB (the demo only: nothing is read or uploaded)
+            "attachdemo" => {
+                if !self.demo { return "no demo session".into(); }
+                let (name, kb) = arg.rsplit_once(' ').unwrap_or((arg, "1"));
+                compose::add_attachments(vec![crate::jmap::Attachment {
+                    blob_id: "demo".into(), name: name.into(), mime: compose::mime_for(name).into(),
+                    size: kb.parse::<usize>().unwrap_or(1) * 1000,
+                }]);
+                cx.request_redraw_all();
+                "ok".into()
+            }
             "fromfiles" => { self.composer_act(cx, CPart::FromFiles); "ok".into() }
             "save" => { self.compose_save(cx, false); "ok".into() }
             "undo" => if self.undo_send(cx) { "ok".into() } else { "nothing to undo".into() },

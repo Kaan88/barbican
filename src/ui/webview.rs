@@ -17,8 +17,41 @@
 //!
 //! Everything the view says goes to the window through `post::hop` as a [`WebEvent`]; nothing
 //! here opens a browser or touches the reader's state itself.
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::keys::{KeyName, Mods};
+
+/// The open page's document height (CSS px) as the shell measured it, and the show it belongs to:
+/// the reader sizes the body's slot to it, so a short mail ends where its text ends.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+static HEIGHT_OF: AtomicU64 = AtomicU64::new(0);
+static HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// The show that turned out wider than its view (kept for the show: a wide slot must not narrow
+/// again when the page then fits it).
+static WIDE_OF: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the page on screen is wider than the body column (it gets the reader's full width).
+pub fn page_wide() -> bool { let w = WIDE_OF.load(Ordering::Relaxed); w != 0 && w == SHOWN.load(Ordering::Relaxed) }
+
+/// The page height of the show on screen, once the shell measured it.
+pub fn page_height() -> Option<f32> {
+    let h = HEIGHT.load(Ordering::Relaxed);
+    (h > 0 && HEIGHT_OF.load(Ordering::Relaxed) == SHOWN.load(Ordering::Relaxed)).then_some(h as f32)
+}
+
+fn shown(seq: u64) { SHOWN.store(seq, Ordering::Relaxed); }
+
+/// "s:h:w" from the shell: show `s` measures `h` px, and is wider than its view when `w` is 1.
+/// Answers the show.
+fn measured(spec: &str) -> Option<u64> {
+    let mut it = spec.split(':');
+    let (s, h) = (it.next()?.parse::<u64>().ok()?, it.next()?.parse::<f32>().ok()?);
+    if it.next() == Some("1") { WIDE_OF.store(s, Ordering::Relaxed); }
+    if !h.is_finite() || h < 0.0 { return None; }
+    HEIGHT.store(h.min(1.0e7) as u32, Ordering::Relaxed);
+    HEIGHT_OF.store(s, Ordering::Relaxed);
+    Some(s)
+}
 
 /// What the view tells the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,6 +269,9 @@ mod imp {
                     let ev = if b == "shell" { Some(WebEvent::Shell) }
                         else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
                         else if let Some(n) = b.strip_prefix("revealed:") { n.parse().ok().map(WebEvent::Revealed) }
+                        // the first height comes before `revealed`; a later one (images, a resize) redraws
+                        else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
+                        else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
                         else if let Some(k) = b.strip_prefix("key:") { super::page_key(k).map(|(k, m)| WebEvent::Key(k, m)) }
                         else { None };
                     if let Some(ev) = ev { send(ev); }
@@ -300,6 +336,17 @@ mod imp {
             let js = format!("window.__bb.show({},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)));
             self.run(js);
+            super::shown(self.seq);
+            self.seq
+        }
+
+        /// Shows the open message again (new colours), at the scroll position it had.
+        pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+            self.seq += 1;
+            let js = format!("window.__bb.show({},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+                serde_json::Value::from(crate::mailview::mail_sandbox(script)));
+            self.run(js);
+            super::shown(self.seq);
             self.seq
         }
 
@@ -311,6 +358,7 @@ mod imp {
         /// The view shows nothing.
         pub fn blank(&mut self, bg: &str) {
             self.seq += 1;
+            super::shown(self.seq);
             self.run(format!("window.__bb.blank({})", serde_json::Value::from(bg)));
         }
 
@@ -387,6 +435,7 @@ impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
+    pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reveal(&mut self, _n: u64) {}
     pub fn blank(&mut self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}

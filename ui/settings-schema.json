@@ -1497,8 +1497,8 @@
     },
     {
      "kind": "toggle",
-     "label": "Confirm before deleting several messages",
-     "desc": "Ask before moving several selected messages to Trash. Permanent deletion always asks.",
+     "label": "Confirm before deleting several messages or deleting permanently",
+     "desc": "Ask before moving several selected messages to Trash, and before deleting any message permanently.",
      "key": "confirmBulkDelete",
      "default": true
     },

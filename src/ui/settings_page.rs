@@ -22,13 +22,16 @@ use serde_json::{json, Value};
 
 /// The page list's width and its rows' height.
 pub const NAV_W: f32 = 200.0;
-const NAV_ROW: f32 = 30.0;
-const NAV_HEAD: f32 = 26.0;
+const NAV_ROW: f32 = 34.0;
+/// A group label's block (kit `.pane-label`: padding 12 above and 4 below an 11 px line of 14).
+const NAV_HEAD: f32 = 30.0;
 /// The page's title row, its side margin and the rows' column width at most.
 const TITLE_H: f32 = 64.0;
 const PAGE_PAD: f32 = 32.0;
 /// (The toolkit's single-page form is 600 px wide at most: the mockups' 820 is a toolkit ask.)
 const COLUMN_W: f32 = 600.0;
+/// The page title's size (tokens.css --text-display).
+const TITLE_PX: f32 = 28.0;
 
 /// What a change or a press asks of the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -224,6 +227,8 @@ pub struct Page {
     nav_scroll: f32,
     nav_area: Rect,
     nav_content: f32,
+    /// The chosen page's row is scrolled into view at the next draw.
+    nav_reveal: bool,
     /// The page's title, drawn at the top left.
     pub title: String,
     /// "Search settings" above the list, and whether the keyboard is in it.
@@ -251,7 +256,7 @@ impl Page {
     pub fn new(store: bool, account: settings::Account) -> Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
             find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
@@ -286,6 +291,9 @@ impl Page {
         if self.tab != was { self.server_ready = false; }
         self.form = Form::new("", vec![]);
         self.load();
+        // the list changed (or the page did): its page is scrolled into view at the next draw,
+        // as `open` asks, so clearing a search never leaves the page's row out of view
+        self.nav_reveal = true;
     }
 
     /// The pages the list shows (all, or those the search matched).
@@ -316,6 +324,8 @@ impl Page {
         let mut style = Style::CLASSIC;
         style.backdrop = 0.0;
         style.caps_headings = false;
+        // the mockups' grey pill (kit `.seg.neutral`), not the accent
+        style.neutral_segments = true;
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
             self.form = Form::new("", rows).single_page().style(style);
@@ -333,6 +343,8 @@ impl Page {
         self.tab = i;
         self.form = Form::new("", vec![]);
         self.load();
+        // the list scrolls to it at the next draw, when its height is known
+        self.nav_reveal = true;
         true
     }
 
@@ -583,6 +595,33 @@ impl Page {
         self.nav.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i)
     }
 
+    /// The space above page `i`'s row in the list: a group label or a separator.
+    fn nav_gap(&self, i: usize, filtered: bool) -> f32 {
+        let h = &self.tabs[i].header;
+        if filtered || h.is_empty() { 0.0 } else if h == "-" { 13.0 } else { NAV_HEAD }
+    }
+
+    /// Scrolls the list so page `i`'s row is whole in view (after a draw has sized the list).
+    /// The request stays until it can be applied (a drawn list, no search).
+    pub fn reveal_nav(&mut self, i: usize) {
+        if self.nav_area.h <= 0.0 || !self.query.is_empty() { self.nav_reveal = true; return; }
+        self.nav_reveal = false;
+        if self.tabs.get(i).is_some_and(|t| t.id == "backup") { return; }
+        let mut y = 10.0;
+        for &j in &self.shown {
+            if self.tabs[j].id == "backup" { continue; }
+            y += self.nav_gap(j, false);
+            if j == i { break; }
+            y += NAV_ROW;
+        }
+        let view = self.nav_area.h;
+        // the group label stays with its first row
+        let top = y - self.nav_gap(i, false);
+        if top < self.nav_scroll { self.nav_scroll = top.max(0.0); }
+        else if y + NAV_ROW > self.nav_scroll + view { self.nav_scroll = (y + NAV_ROW + 6.0 - view).max(0.0); }
+        self.nav_scroll = self.nav_scroll.round();
+    }
+
     /// Where page `i` is in the list (after a draw).
     pub fn nav_rect(&self, i: usize) -> Option<Rect> { self.nav.iter().find(|(j, _)| *j == i).map(|(_, r)| *r) }
 
@@ -673,10 +712,11 @@ impl Page {
             None => nav,
         };
         self.nav_area = nav;
+        if self.nav_reveal { self.reveal_nav(self.tab); }
         if let Some(i) = pinned {
             let line = nav.bottom() + 6.0;
             p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
-            let r = Rect::new(nav.x + 6.0, line + 6.0, nav.w - 12.0, NAV_ROW - 2.0);
+            let r = Rect::new(nav.x + 6.0, line + 6.0, nav.w - 12.0, NAV_ROW);
             self.draw_nav_row(p, pal, i, r, text, radius);
             self.nav.push((i, r));
         }
@@ -687,21 +727,27 @@ impl Page {
             if Some(i) == pinned { continue; }
             let t = &self.tabs[i];
             if !filtered && !t.header.is_empty() && t.header != "-" {
-                y += 6.0;
-                p.text(Face::Semibold, text - 2.0, nav.x + 16.0, y + NAV_HEAD / 2.0, &t.header.to_uppercase(), pal.muted, nav.w - 24.0);
-                y += NAV_HEAD;
+                p.text(Face::Semibold, text - 2.0, nav.x + 16.0, y + 19.0, &t.header, pal.muted, nav.w - 24.0);
             } else if !filtered && t.header == "-" {
                 p.fill(Rect::new(nav.x + 12.0, y + 6.0, nav.w - 24.0, 1.0), pal.line);
-                y += 13.0;
             }
-            let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW - 2.0);
+            y += self.nav_gap(i, filtered);
+            let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW);
             y += NAV_ROW;
             if r.bottom() < nav.y || r.y > nav.bottom() { continue; }
             self.draw_nav_row(p, pal, i, r, text, radius);
-            self.nav.push((i, r));
+            // only a whole row takes a press (the automation's `settings nav` too)
+            if r.y >= nav.y && r.bottom() <= nav.bottom() { self.nav.push((i, r)); }
         }
         self.nav_content = y + self.nav_scroll - nav.y + 10.0;
         p.restore(clip);
+        // the list's scrollbar (kit `.sbar`): a thin thumb at the right while it overflows
+        if self.nav_content > nav.h && nav.h > 0.0 {
+            let h = (nav.h * nav.h / self.nav_content).max(24.0);
+            let max = self.nav_content - nav.h;
+            let y = nav.y + (nav.h - h) * (self.nav_scroll / max).clamp(0.0, 1.0);
+            p.rbox(Rect::new(nav.right() - 6.0, y, 3.0, h), 1.5, pal.muted);
+        }
     }
 
     /// One page in the list: its icon and name, the selection with its accent bar.
@@ -711,7 +757,7 @@ impl Page {
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
         p.icon(tab_icon(&t.id), 14.0, r.x + 18.0 + indent, r.cy(), ink);
-        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, pal.text, r.w - 40.0 - indent);
+        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, ink, r.w - 40.0 - indent);
     }
 
     /// The page inline, as Bulwark's: its title at the top left, the rows below in a column of
@@ -722,11 +768,19 @@ impl Page {
     /// is the column, the panel is the card's own colour, and everything outside the body (the
     /// card's title, frame, shadow and footer) is clipped away.
     pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, text: f32, caret_on: bool) {
-        p.fill(page, pal.popup);
+        // the page colour around the column; the form (rows on its popup fill) is drawn with the
+        // card fill, so its body reads as the mockups' cards (tokens.css --card-fill)
+        p.fill(page, pal.page);
+        let mut card = *pal;
+        // (an open dropdown's menu draws in the card fill too, until the toolkit's card-fill
+        // style field, asked with K-a)
+        card.popup = crate::ui::metrics::Colours::new(pal.dark).card_fill();
+        let pal = &card;
         let pad = PAGE_PAD.min(page.w * 0.06).round();
-        p.text(Face::Semibold, text + 13.0, page.x + pad, page.y + 38.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
+        p.text(Face::Semibold, TITLE_PX, page.x + pad, page.y + 38.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
-        if !sub.is_empty() { p.text(Face::Ui, text, page.x + pad, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
+        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad, page.y + 66.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
         let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 22.0 };
         let body_h = (page.bottom() - body_top).max(0.0);
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }

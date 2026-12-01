@@ -42,6 +42,41 @@ function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 addL.call(d,'keydown',kd,true);addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'barbican-dark-pending')}catch(e){return false}}
+// the page's height, for the reader to size the body's slot to (webview.rs page_height): the
+// bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
+// margin stays above it instead of collapsing through the body), plus the body's own bottom edge
+// and anything positioned that reaches lower. Everything is read through the saved prototypes and
+// the shell's own getComputedStyle. Posted once before `revealed`, then whenever the body changes
+// size or its view does (and once more half a second after the last change); a height that comes back within 400 ms (a scrollbar that comes and
+// goes, or a cycle of them) settles on the largest of them.
+var gCS=window.getComputedStyle,mkEl=DP.createElement,addC=Node.prototype.appendChild,gBCR=EP.getBoundingClientRect,
+gST=Object.getOwnPropertyDescriptor(EP,'scrollTop').get,sST=Object.getOwnPropertyDescriptor(EP,'scrollTop').set,
+gSW=Object.getOwnPropertyDescriptor(EP,'scrollWidth').get,gCW=Object.getOwnPropertyDescriptor(EP,'clientWidth').get,
+gCH=Object.getOwnPropertyDescriptor(EP,'clientHeight').get,gSH=Object.getOwnPropertyDescriptor(EP,'scrollHeight').get;
+function height(f,asked,content){try{var d=f.contentDocument,b=gBody.call(d),top=gST.call(gDE.call(d))||0;
+if(!f._sent){var x=mkEl.call(d,'div');x.style.cssText='clear:both;display:block;height:1px;margin:0;padding:0;border:0;visibility:hidden';addC.call(b,x);f._sent=x}
+var cs=gCS(b),h=gBCR.call(f._sent).bottom+top+(parseFloat(cs.paddingBottom)||0)+(parseFloat(cs.borderBottomWidth)||0)+(parseFloat(cs.marginBottom)||0);
+var pos=qsa.call(d,'body *');for(var i=0;i<pos.length&&i<4000;i++){var p=gCS(pos[i]).position;if(p==='absolute'||p==='fixed'){var r=gBCR.call(pos[i]);if(r.height>0)h=Math.max(h,r.bottom+top)}}
+// a page wider than its view also carries the horizontal scrollbar under it
+var de=gDE.call(d);if(gSW.call(de)>gCW.call(de)+1)h+=Math.max(0,gCH.call(f)-gCH.call(de));
+// and whatever still overflows the view it has now is room it needs, over the height asked for
+// (the slot is placed on whole device pixels and can come out a pixel short of it)
+var over=content?0:gSH.call(de)-gCH.call(de);if(over>0)h=Math.max(h,Math.max(asked,gCH.call(f))+over);
+return Math.ceil(h)}catch(e){return 0}}
+// wider than the view (a fixed-width newsletter): the reader gives it its full width
+function wide(f){try{var e=gDE.call(f.contentDocument);return gSW.call(e)>gCW.call(e)+1?1:0}catch(e){return 0}}
+function watch(f,s){var last=-1,hist=[],timer=0,bad={};
+// half a second after the last change the page is measured once more by its content alone: a
+// smaller height the clamp kept out is taken then, unless that same height already overflowed
+function settle(){timer=0;if(seq!==s||cur!==f)return;var h=height(f,0,true);if(h>0&&h<last&&!bad[h]){var was=last;last=h;
+hist=[{h:h,t:Date.now(),from:was}];post('resize:'+s+':'+h+':'+wide(f))}}
+function m(first){if(seq!==s||cur!==f)return;var h=height(f,last),now=Date.now(),rep=false,top=h;for(var i=0;i<hist.length;i++){if(now-hist[i].t<400){if(hist[i].h===h&&hist[i].h!==last)rep=true;top=Math.max(top,hist[i].h)}}if(rep)h=top;if(timer)clearTimeout(timer);timer=setTimeout(settle,500);if(h===last)return;
+// a settled height that grew again overflowed: not tried again
+if(hist.length===1&&hist[0].from&&h>last)bad[last]=1;
+hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
+m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}
+// the view itself resized (the slot took the new height or width): what overflows it now counts
+try{addL.call(gView.call(f.contentDocument),'resize',function(){requestAnimationFrame(function(){m(false)})})}catch(e){}}
 window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
@@ -53,7 +88,9 @@ addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.s
 if(d&&laidOut(d)){fix(d);requestAnimationFrame(ready);return}
 requestAnimationFrame(poll)})();},
 reveal:function(s){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
-f.style.visibility='visible';if(cur)cur.remove();cur=f;requestAnimationFrame(function(){post('revealed:'+s)})},
+if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
+f.style.visibility='visible';if(cur)cur.remove();cur=f;watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
+keep:function(){if(nxt)nxt._keep=1},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
 // the Files preview: Left / Right go back to the app (previous / next file), scroll keys sent from it
@@ -70,9 +107,13 @@ if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.d
 requestAnimationFrame(function(){post('revealed:'+s)})}
 };post('shell')})();"#;
 
-/// The reader's background in the current theme (Theme.reader, the tile colour).
+/// The light page colour (tokens.css --page, light): under a mail shown light.
+pub const LIGHT_PAGE: &str = "#fbfbfb";
+
+/// The reader's background in the current theme: the page colour (`pal.page`, tokens.css --page),
+/// so a mail's body sits on the same colour as the reader's header around it.
 pub fn reader_bg() -> &'static str {
-    if crate::DARK.with(|d| d.get()) { "#141414" } else { "#ffffff" }
+    if crate::DARK.with(|d| d.get()) { "#202020" } else { LIGHT_PAGE }
 }
 
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page
@@ -342,6 +383,31 @@ fn sanitize_pass(s: &str, links_off: bool) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod tests {
     use super::{nav_decision, parse_key, sanitize_mail_html as san, Nav};
+
+    /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a
+    /// ReferenceError its try/catch would swallow, and the feature behind it silently never runs.
+    #[test]
+    fn the_shell_defines_every_prototype_it_calls() {
+        let js = super::SHELL_JS;
+        let b = js.as_bytes();
+        let mut missing = Vec::new();
+        let mut i = 0;
+        while let Some(p) = js[i..].find(".call(") {
+            let end = i + p;
+            let mut start = end;
+            while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') { start -= 1; }
+            let name = &js[start..end];
+            // a member (`x.y.call`) is not a saved name
+            let member = start > 0 && b[start - 1] == b'.';
+            if !name.is_empty() && !member {
+                let defined = [format!("var {name}="), format!(",{name}="), format!("\n{name}="), format!("function {name}(")].iter().any(|d| js.contains(d.as_str()));
+                if !defined { missing.push(name.to_string()); }
+            }
+            i = end + 6;
+        }
+        missing.dedup();
+        assert!(missing.is_empty(), "the shell calls undefined names: {missing:?}");
+    }
     use crate::ui_types::input::{Key, Modifier};
 
     #[test]

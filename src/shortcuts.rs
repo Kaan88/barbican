@@ -170,6 +170,8 @@ pub fn mail_key_action(t: &str) -> Option<&'static str> {
     Some(match t {
         "r" => "reply", "R" | "a" => "reply-all", "f" => "forward", "s" => "star", "e" => "archive",
         "#" | "\u{7f}" => "delete", "u" => "unread!", "I" => "read!", "!" => "spam",
+        // the mockups' shortcut sheet: l tags, v moves (menus, not mail actions)
+        "l" => "tag-menu", "v" => "move-menu",
         _ => return None,
     })
 }
@@ -424,6 +426,8 @@ mod tests {
         assert_eq!(resolve(Place::Mail, ctx(), BACKSPACE, false, false, false), Action::Pass);
         assert_eq!(mail_key_action("I"), Some("read!"));
         assert_eq!(mail_key_action("u"), Some("unread!"));
+        // the shortcut sheet's l (tag) and v (move) open their menus
+        assert_eq!((mail_key_action("l"), mail_key_action("v")), (Some("tag-menu"), Some("move-menu")));
         // every single-key hint the palette shows for mail resolves to that command
         for (k, a) in [("r", "reply"), ("a", "reply-all"), ("f", "forward"), ("e", "archive"), ("#", "delete"), ("s", "star"), ("!", "spam")] {
             let via_table = match resolve(Place::Mail, ctx(), k, false, false, false) { Action::Mail(x) => Some(x), _ => mail_key_action(k) };

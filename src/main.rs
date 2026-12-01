@@ -154,6 +154,36 @@ mod csp_tests {
 mod reader_page_tests {
     use super::*;
 
+    #[test]
+    fn the_body_sits_on_the_page_colour() {
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        set_dark(true);
+        // dark: recoloured mail on #202020, told to the script, with a dark scrollbar
+        let (h, _, bg) = page("<style>p{color:#333}</style><p>x</p>", false, true, &prefs, &a);
+        assert_eq!(bg, "#202020");
+        assert!(h.contains("data-canvas=\"#202020\"") && h.contains("color-scheme:dark"), "{h}");
+        // dark: plain text on the page colour
+        assert_eq!(page("<pre>x</pre>", false, true, &prefs, &a).2, "#202020");
+        set_dark(false);
+        // light: the page colour, white only under a mail that paints its own background
+        assert_eq!(page("<p style=\"color:red\">x</p>", false, true, &prefs, &a).2, "#fbfbfb");
+        assert_eq!(page("<body bgcolor=\"#fff\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
+        set_dark(true);
+    }
+
+    #[test]
+    fn a_light_mail_in_the_dark_app_sits_on_the_light_page() {
+        // dark app, "Always show emails in light mode", a mail with no background: dark text on
+        // the light page colour, never on the dark one
+        let prefs: settings::Snapshot = std::sync::Arc::new(serde_json::from_str(r#"{"emailAlwaysLightMode":true}"#).unwrap());
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        set_dark(true);
+        let (h, _, bg) = page("<p style=\"color:#333\">x</p>", false, true, &prefs, &a);
+        assert_eq!(bg, "#fbfbfb");
+        assert!(h.contains("color:#111;background:#fbfbfb") && !h.contains("#202020"), "{h}");
+    }
+
     fn html_msg(html: &str) -> Value {
         json!({
             "htmlBody": [{"partId": "1", "type": "text/html"}],
@@ -459,6 +489,12 @@ pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, 
     })
 }
 
+/// Whether a mail paints a background of its own (then it keeps the white it was made on).
+fn html_sets_background(h: &str) -> bool {
+    let l = h.to_ascii_lowercase();
+    l.contains("background") || l.contains("bgcolor")
+}
+
 /// HTML without colours, backgrounds or a stylesheet: simple prose (most personal mail).
 fn html_uncolored(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
@@ -515,8 +551,10 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // form, or a script read from a CRLF checkout (include_str!) is blocked
     let script = script.map(|s| s.replace("\r\n", "\n").replace('\r', "\n"));
     let has_script = script.is_some();
-    // the accessibility override paints its own page colour (a11y.rs)
-    let bg = if dark && a.override_active() { "#0a0a0a" } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND } else { "#ffffff" };
+    // the accessibility override paints its own page colour (a11y.rs); otherwise the page colour
+    // of the theme the mail is shown in (a light mail in the dark app, "Always show emails in light
+    // mode", takes the light one), white only under a light mail that brings its own background
+    let bg = if dark && a.override_active() { "#0a0a0a" } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND } else if plain || !html_sets_background(body) { mailview::LIGHT_PAGE } else { "#ffffff" };
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
@@ -533,15 +571,15 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     };
     if themed {
         // plain text, and HTML that sets no colours of its own, take the dark reader's colours
-        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>html,body{{background:#141414;color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg);
+        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg);
     }
     if recolor {
         // the mail's own dark styles follow the app's theme, not the OS (resolveColorSchemeMedia)
-        let scheme = dark_mail::color_scheme(true, dark_mail::has_native_dark(body));
+        // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
         let body = dark_mail::resolve_color_scheme_media(body, true);
-        return (format!("<!doctype html><html class=\"{}\" style=\"color-scheme:{scheme}\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, dark_mail::css()), has_script, bg);
+        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, dark_mail::BACKGROUND, dark_mail::css()), has_script, bg);
     }
-    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:#fff;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg)
+    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg)
 }
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;
@@ -668,6 +706,9 @@ pub(crate) fn split_move(ids: Vec<String>) -> (Vec<String>, Vec<String>) {
 }
 
 thread_local! { static MY_ADDRS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// The own addresses of a session that has no server identities (the demo: its accounts).
+pub fn set_own_addresses(addrs: Vec<String>) { MY_ADDRS.with(|a| *a.borrow_mut() = addrs); }
 
 /// The login's identities, read at sign-in and kept current by push (livesync): the own
 /// addresses and the name on the mail screen.

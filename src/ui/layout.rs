@@ -172,7 +172,7 @@ pub fn rail_items(rail: Rect, m: &Metrics) -> Vec<(RailItem, Rect)> {
         .map(|(i, &it)| (it, Rect::new(x, rail.y + 6.0 + i as f32 * m.rail_pitch, m.rail_btn, m.rail_btn))).collect();
     let n = RailItem::FOOT.len() as f32;
     out.extend(RailItem::FOOT.iter().enumerate()
-        .map(|(i, &it)| (it, Rect::new(x, rail.bottom() - 6.0 - (n - i as f32) * m.rail_pitch + (m.rail_pitch - m.rail_btn), m.rail_btn, m.rail_btn))));
+        .map(|(i, &it)| (it, Rect::new(x, rail.bottom() - 10.0 - (n - i as f32) * m.rail_pitch + (m.rail_pitch - m.rail_btn), m.rail_btn, m.rail_btn))));
     out
 }
 
@@ -304,7 +304,8 @@ mod tests {
         assert_eq!(items.len(), 7);
         assert_eq!(items[0].0, RailItem::Mail);
         let account = items.iter().find(|i| i.0 == RailItem::Account).unwrap().1;
-        assert!(account.bottom() <= rail.bottom() && account.bottom() > rail.bottom() - 10.0);
+        // 10 above the foot, as the mockups' rail (padding-bottom 10)
+        assert_eq!(account.bottom(), rail.bottom() - 10.0);
         for w in items.windows(2) { assert!(w[1].1.y > w[0].1.y, "no two overlap"); }
         assert!(RailItem::Calendar.is_view() && !RailItem::Settings.is_view());
     }

@@ -402,7 +402,9 @@ impl Shell {
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
                 let (n, v) = arg.split_once(' ').unwrap_or((arg, ""));
-                let Some(r) = n.parse::<usize>().ok().and_then(|i| page.rows.get(i)).cloned() else { return "error no such row".into() };
+                // a row by its number on the page, or by its setting's key (steady across schema edits)
+                let idx = n.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == n));
+                let Some(r) = idx.and_then(|i| page.rows.get(i)).cloned() else { return "error no such row".into() };
                 let value = match (r.kind.as_str(), v) {
                     ("toggle", "on") => mdshared_ui::settings::Value::Bool(true),
                     ("toggle", "off") => mdshared_ui::settings::Value::Bool(false),
@@ -410,7 +412,7 @@ impl Shell {
                     ("text" | "password", t) => mdshared_ui::settings::Value::Text(t.to_string()),
                     _ => return "error not a settable row".into(),
                 };
-                let a = page.apply(n.parse().unwrap_or(0), value);
+                let a = page.apply(idx.unwrap_or(0) as u32, value);
                 self.settings_act(cx, a);
                 format!("ok {}", self.status)
             }
@@ -426,7 +428,13 @@ impl Shell {
                 format!("ok {}", self.status)
             }
             "nav" => {
-                let Some(r) = arg.parse::<usize>().ok().and_then(|i| page.nav_rect(i)) else { return "error no such page (draw first)".into() };
+                // a row out of view is scrolled to first: only a whole, drawn row is pressed
+                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings nav N".into() };
+                let Some(r) = page.nav_rect(i) else {
+                    page.reveal_nav(i);
+                    cx.request_redraw_all();
+                    return "error not in view: scrolled to it, try again after a frame".into();
+                };
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
                 self.settings_act(cx, a);
                 format!("tab {}", self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default())

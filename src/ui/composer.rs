@@ -13,12 +13,12 @@
 //! area is plain text only; PLAN.md U6b has the ask), so every composer is plain text.
 
 use super::icons;
-use super::metrics::Metrics;
+use super::metrics::{Colours, Metrics};
 use crate::compose::{self, Fields};
 use crate::recipients::{Sources, Suggestion};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::textarea::{Area, AreaColors, FindOptions, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
@@ -41,6 +41,21 @@ pub enum Part {
     Body,
     From,
     CcBcc,
+    /// The "Bcc" link beside "Cc": the two rows, the keyboard in Bcc.
+    BccLink,
+    /// "+N more" (or "Show fewer") at the end of the attachment tray.
+    AttMore,
+    /// "Override" at the right of From: a name and an address of its own.
+    Override,
+    /// The override editor: its name and address fields, Done, Cancel.
+    OverName,
+    OverAddr,
+    OverDone,
+    OverCancel,
+    /// The send warnings dialog: "Don't warn me" check, Back to editing, Send anyway.
+    WarnDont,
+    WarnBack,
+    WarnSend,
     Send,
     Attach,
     /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
@@ -113,18 +128,71 @@ pub struct Composer {
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
     pub own_domains: Vec<String>,
+    /// The bin was pressed once on a draft with something in it: a second press within
+    /// [`DISCARD_ARM`] discards (the note asks for it).
+    pub discard_armed: Option<(std::time::Instant, u64)>,
+    /// The attachment tray shows every card ("+N more" pressed).
+    pub atts_open: bool,
+    /// How far the header rows are scrolled (a short window keeps the body's least height).
+    pub head_scroll: f32,
+    /// The header rows' viewport and how far they can scroll, from the last frame.
+    pub head_view: Rect,
+    pub head_max: f32,
+    /// The focus the rows were last scrolled for, and every header part's place in the rows
+    /// (unscrolled) in the last frame.
+    head_focus: Option<Part>,
+    head_rects: Vec<(Part, Rect)>,
+    /// What the From row says when there is no identity to show (loading, none, failed).
+    pub ids_note: String,
+    /// The sender override being edited: name, address.
+    pub over: Option<[(FramedField, FieldInput); 2]>,
+    /// What is wrong with the override's address.
+    pub over_error: Option<String>,
+    /// The send warnings dialog, while open.
+    pub warn: Option<SendWarn>,
+    /// High contrast in the last frame (for what `draw_menus` draws).
+    high_contrast: bool,
     parts: Vec<(Part, Rect)>,
     body_rect: Rect,
 }
+
+/// A modal of the composer is open (the send warnings dialog): the window gives it every key and
+/// press (`Composer::warn_event`) and keeps its other handlers out while it is (window.rs
+/// `composer_modal`).
+pub fn modal_open(c: &Composer) -> bool { c.warn.is_some() }
+
+/// The From menu's width (mockup compose-identities).
+pub const FROM_MENU_W: f32 = 440.0;
+/// The From menu's rows past the identities, as the index `Pick::From` carries (the identities
+/// are 0..n): edit the identities, another sender, a new masked address, a group heading, and
+/// masked address `i` at `from_masked(i)`.
+pub const FROM_EDIT_IDS: usize = usize::MAX;
+pub const FROM_OVERRIDE: usize = usize::MAX - 1;
+pub const FROM_NEW_MASKED: usize = usize::MAX - 2;
+pub const FROM_NONE: usize = usize::MAX - 3;
+const FROM_MASKED0: usize = usize::MAX - 16;
+const MASKED_MAX: usize = 1 << 20;
+pub fn from_masked(i: usize) -> usize { FROM_MASKED0 - i.min(MASKED_MAX - 1) }
+pub fn masked_of(pick: usize) -> Option<usize> {
+    (pick <= FROM_MASKED0 && pick > FROM_MASKED0 - MASKED_MAX).then(|| FROM_MASKED0 - pick)
+}
+
+/// How long the bin's first press waits for the second.
+pub const DISCARD_ARM: std::time::Duration = std::time::Duration::from_secs(4);
+/// A second press sooner than this after arming is the same click (a double click).
+pub const DISCARD_SEPARATE: std::time::Duration = std::time::Duration::from_millis(300);
+/// The note while the bin waits for its second press.
+pub const DISCARD_NOTE: &str = "Press again to discard";
 
 impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        let mk = |ph: &str| (FramedField::new().with_placeholder(ph), FieldInput::new());
-        let mut fields = [mk(""), mk(""), mk(""), mk("Subject")];
+        let mk = |face: Face| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), FieldInput::new());
+        // the subject is semibold (kit `.cfield` with font-weight 600)
+        let mut fields = [mk(Face::Ui), mk(Face::Ui), mk(Face::Ui), mk(Face::Semibold)];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
-        let mut body = TextArea::with_text(&crate::rte::to_text()).tab_key(TabKey::MoveFocus).placeholder("Write your message");
+        let mut body = TextArea::with_text(&crate::rte::to_text()).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE);
         body.set_caret(0);
         Composer {
             title: title.to_string(),
@@ -147,6 +215,18 @@ impl Composer {
             sending: None,
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::own_addresses()),
+            discard_armed: None,
+            atts_open: false,
+            head_scroll: 0.0,
+            head_view: Rect::default(),
+            head_max: 0.0,
+            head_focus: None,
+            head_rects: Vec::new(),
+            ids_note: "Loading\u{2026}".into(),
+            over: None,
+            over_error: None,
+            warn: None,
+            high_contrast: false,
             parts: Vec::new(),
             body_rect: Rect::default(),
         }
@@ -369,22 +449,37 @@ impl Composer {
 
     /// The focus stops, in tab order.
     pub fn stops(&self) -> Vec<Part> {
-        let mut v = Vec::new();
-        if compose::from_list().len() > 1 { v.push(Part::From); }
-        v.extend(self.shown_fields().into_iter().map(Part::Field));
-        if !self.show_cc { v.push(Part::CcBcc); }
+        let mut v = vec![Part::Close];
+        if self.over.is_some() { v.extend([Part::OverName, Part::OverAddr, Part::OverDone, Part::OverCancel]); }
+        else { v.extend([Part::From, Part::Override]); }
+        v.push(Part::Field(Fld::To));
+        if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
+        v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard, Part::Close]);
+        // the attachments drawn (a hidden card is reached through "+N more")
+        v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard]);
         v
     }
 
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
-        self.parts.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+        // the send warnings dialog is modal: only its own parts answer
+        let modal = self.warn.is_some();
+        self.parts.iter().rev()
+            .filter(|(p, _)| !modal || matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend))
+            .find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
+
+    /// A part's rect from the last frame, or an empty one.
+    pub fn parts_rect(&self, part: Part) -> Rect { self.rect(part).unwrap_or_default() }
 
     pub fn rect(&self, part: Part) -> Option<Rect> {
         if part == Part::Body { return Some(self.body_rect); }
+        // the dialog's parts are pushed last (`draw_menus`): they come before the form's
+        if matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend) {
+            return self.parts.iter().rev().find(|(p, _)| *p == part).map(|(_, r)| *r);
+        }
         self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
     }
 
@@ -395,13 +490,341 @@ impl Composer {
 
     pub fn any_menu_open(&self) -> bool {
         self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
+            || self.over.as_ref().is_some_and(|o| o.iter().any(|(_, i)| i.menu_open()))
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
+    }
+
+    /// The bin pressed: true when it should discard now (blank, or the second press in time);
+    /// otherwise it waits for the second press and the note says so.
+    pub fn arm_discard(&mut self, now: std::time::Instant) -> bool {
+        if self.is_blank() { self.disarm(); return true; }
+        let key = self.draft_hash();
+        if let Some((t, k)) = self.discard_armed {
+            let since = now.saturating_duration_since(t);
+            // the second click of a double click is not a second press
+            if since < DISCARD_SEPARATE { return false; }
+            if since < DISCARD_ARM && k == key { self.disarm(); return true; }
+        }
+        self.discard_armed = Some((now, key));
+        self.note = DISCARD_NOTE.into();
+        self.note_error = false;
+        false
+    }
+
+    /// What the draft holds now (fields, chips, typed text, body, attachments, sender): an armed
+    /// bin forgets its press when this changes.
+    pub fn draft_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for f in Fld::ALL { self.text(f).hash(&mut h); }
+        self.body.text().hash(&mut h);
+        compose::attachment_rows().hash(&mut h);
+        (self.from_index, &self.from_override).hash(&mut h);
+        h.finish()
+    }
+
+    /// The bin's press is forgotten when the draft changed since (call it each frame).
+    pub fn check_armed(&mut self) -> bool {
+        match self.discard_armed {
+            Some((_, k)) if k != self.draft_hash() => self.disarm(),
+            _ => false,
+        }
+    }
+
+    /// Opens the sender override editor, seeded with the sender shown now.
+    pub fn open_override(&mut self) {
+        let (n, e) = match &self.from_override {
+            Some(o) => o.clone(),
+            None => crate::recipients::split_mailbox(compose::from_list().get(self.from_index).map(String::as_str).unwrap_or("")),
+        };
+        let mk = |ph: &str, t: &str| {
+            let mut f = FramedField::new().with_placeholder(ph);
+            f.field_mut().set_text(t);
+            (f, FieldInput::new())
+        };
+        self.over = Some([mk("Name", &n), mk("Address", &e)]);
+        self.over_error = None;
+    }
+
+    /// Done in the override editor: the name and address become From (true), or the address is
+    /// not one and the editor stays with the reason.
+    pub fn commit_override(&mut self) -> bool {
+        let Some(ov) = &self.over else { return false };
+        let typed_name = ov[0].0.text().trim().to_string();
+        let addr = ov[1].0.text().trim().to_string();
+        let list = crate::recipients::parse_list(&addr);
+        let one = list.len() == 1 && list[0].group.is_none() && !addr.ends_with([',', ';']) && !addr.contains([',', ';'])
+            && crate::recipients::invalid_addresses(&list).is_empty() && list[0].email.contains('@');
+        if !one {
+            self.over_error = Some("Enter one address, like name@example.com.".into());
+            return false;
+        }
+        // the address as parsed ("Robin <r@x>" gives r@x); its name when Name is empty
+        let entry = &list[0];
+        let name = if typed_name.is_empty() { entry.name.trim().to_string() } else { typed_name };
+        self.from_override = Some((name, entry.email.trim().to_string()));
+        self.from_chosen = true;
+        self.over = None;
+        self.over_error = None;
+        true
+    }
+
+    /// Cancel in the override editor.
+    pub fn cancel_override(&mut self) {
+        self.over = None;
+        self.over_error = None;
+    }
+
+    /// Anything else happened (or the wait ran out): the bin starts over. True when it was armed.
+    pub fn disarm(&mut self) -> bool {
+        let was = self.discard_armed.take().is_some();
+        if self.note == DISCARD_NOTE { self.note.clear(); }
+        was
     }
 
     /// Whether anything is typed (closing an untouched composer keeps nothing).
     pub fn is_blank(&self) -> bool {
         Fld::ALL.iter().all(|f| self.text(*f).trim().is_empty()) && self.body.text().trim().is_empty()
             && compose::attachment_rows().is_empty()
+    }
+}
+
+/// What a send warning is about: the setting its "Don't warn me" check turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm }
+
+impl WarnKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            WarnKind::Subject => "emptySubjectWarningEnabled",
+            WarnKind::Placeholder => "placeholderWarningEnabled",
+            WarnKind::Attachment => "attachmentReminderEnabled",
+            WarnKind::External => crate::trust::RECIPIENT_CONFIRM_KEY,
+            WarnKind::Confirm => "sendConfirmation",
+        }
+    }
+    pub fn check_label(self) -> &'static str {
+        match self {
+            WarnKind::Subject => "Don't warn me about an empty subject again",
+            WarnKind::Placeholder => "Don't warn me about placeholders again",
+            WarnKind::Attachment => "Don't warn me about attachments again",
+            WarnKind::External => "Don't warn me about recipients outside my organisation again",
+            WarnKind::Confirm => "Don't ask before sending again",
+        }
+    }
+}
+
+/// The send warnings dialog (mockup compose-send-warnings): the warning `compose::check_send`
+/// stopped on, as a row, with "Back to editing" and "Send anyway". `compose` raises one warning at
+/// a time (its stages), so the dialog holds one row; the next stage's opens the dialog again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendWarn {
+    pub kind: WarnKind,
+    pub title: String,
+    pub msg: String,
+    /// The schedule time it was raised for (None: send now): Send anyway repeats it.
+    pub at: Option<i64>,
+    /// "Don't warn me … again" is ticked.
+    pub dont: bool,
+    /// The keyboard's place: the check, Back, Send anyway. Back to editing at first (the
+    /// default button): an Enter meant for something else never sends.
+    pub focus: Part,
+    /// The keyboard moved in it: the focus ring shows.
+    pub kbd: bool,
+    pub hover: Option<Part>,
+    /// The dialog part the left button went down on (a click is a press and a release on it).
+    pub pressed: Option<Part>,
+}
+
+/// What the window does with an event while the send warnings dialog is up (`Composer::warn_event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarnDo {
+    /// The window's own, nothing the dialog covers: resizing, the theme, the window's focus,
+    /// closing, a press lost, the pointer leaving.
+    Window,
+    /// The dialog took it (whatever it was aimed at); `true`: it changed and is drawn again.
+    Take(bool),
+    /// The dialog took it: press this part of it (the check, Back to editing, Send anyway).
+    Act(Part),
+}
+
+impl Composer {
+    /// Every event while the send warnings dialog is up: it is modal, wherever the keyboard was
+    /// (the list, the rail, the title row) and wherever the pointer is. Every key is the
+    /// dialog's: Tab and the arrows move in it, Enter and Space press its focused button (Back to
+    /// editing at first: only a Tab or a click reaches Send anyway; the arrows only return to Back to editing), Escape is Back to editing, and nothing else acts (Delete, `e`, the `g`
+    /// chords, Ctrl+Enter). Every press and wheel turn is the dialog's; only a click on one of
+    /// its own parts does anything.
+    pub fn warn_event(&mut self, event: &mdshared_ui::host::Event) -> WarnDo {
+        use mdshared_ui::host::{Button, Event};
+        use mdshared_ui::keys::KeyName;
+        let hit = match *event {
+            Event::PointerMove { x, y } | Event::Press { x, y, .. } | Event::Release { x, y, .. } =>
+                self.part_at(x, y).filter(|p| matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend)),
+            _ => None,
+        };
+        let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
+        match *event {
+            Event::PointerMove { .. } => {
+                let changed = w.hover != hit;
+                w.hover = hit;
+                WarnDo::Take(changed)
+            }
+            Event::PointerLeave => {
+                w.hover = None;
+                WarnDo::Window
+            }
+            // a second press of a double click is nothing: the next warning's Send anyway can lie
+            // where this one's did, and two quick clicks must not send past it
+            Event::Press { button: Button::Left, clicks, .. } => {
+                w.pressed = if clicks >= 2 { None } else { hit };
+                WarnDo::Take(false)
+            }
+            Event::Release { button: Button::Left, .. } => match (w.pressed.take(), hit) {
+                (Some(p), Some(q)) if p == q => WarnDo::Act(p),
+                _ => WarnDo::Take(false),
+            },
+            Event::PressLost { .. } => {
+                w.pressed = None;
+                WarnDo::Window
+            }
+            Event::Key(ref kp) => {
+                let Some(name) = kp.name.clone() else { return WarnDo::Take(false) };
+                // Ctrl+Enter (the composer's send) and every other shortcut are nothing here
+                if kp.mods.ctrl || kp.mods.alt { return WarnDo::Take(false); }
+                match name {
+                    KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
+                    // the arrows only come back to Back to editing: Send anyway takes a Tab or a click
+                    KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down => { w.focus = Part::WarnBack; w.kbd = true; WarnDo::Take(true) }
+                    KeyName::Escape if !kp.repeat => WarnDo::Act(Part::WarnBack),
+                    // a held key repeats: only the press itself acts (a repeat would send)
+                    KeyName::Enter | KeyName::Space if !kp.repeat => {
+                        w.kbd = true;
+                        WarnDo::Act(w.focus)
+                    }
+                    _ => WarnDo::Take(false),
+                }
+            }
+            // typed text, the wheel, the other buttons, a native child (the reader's page) asking
+            // for the keyboard: nothing behind the dialog gets them
+            Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_) | Event::Preedit(_) | Event::ChildFocus(_) => WarnDo::Take(false),
+            _ => WarnDo::Window,
+        }
+    }
+}
+
+impl SendWarn {
+    /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
+    /// `ext`: the recipients outside the organisation, from the parsed recipient lists.
+    pub fn classify(text: &str, at: Option<i64>, ext: &[String]) -> Option<SendWarn> {
+        const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
+        let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
+        let body = text[..text.len() - adv.len()].trim().to_string();
+        let (kind, title, msg) = if *adv == ADVICE[2] && body.is_empty() {
+            (WarnKind::Confirm, "Send this message now?".to_string(), String::new())
+        } else if body.starts_with("The subject is empty") {
+            (WarnKind::Subject, "The subject is empty.".into(), String::new())
+        } else if body.starts_with("Still to fill in") {
+            (WarnKind::Placeholder, body.clone(), String::new())
+        } else if body.starts_with("You mention an attachment") {
+            (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
+        } else if body.starts_with("This message goes outside your organisation") {
+            let list = ext.join(", ");
+            let n = ext.len().max(1);
+            let title = if n == 1 { "1 recipient is outside your organisation.".to_string() } else { format!("{n} recipients are outside your organisation.") };
+            (WarnKind::External, title, list)
+        } else {
+            return None;
+        };
+        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None })
+    }
+
+    /// The dialog's title.
+    pub fn heading(&self) -> &'static str {
+        if self.kind == WarnKind::Confirm { "Send this message?" } else { "Send this message anyway?" }
+    }
+
+    /// Tab (or Shift+Tab) in the dialog.
+    pub fn step(&mut self, forward: bool) {
+        let order = [Part::WarnDont, Part::WarnBack, Part::WarnSend];
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(1) as i32;
+        self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(3) as usize];
+        self.kbd = true;
+    }
+}
+
+/// The dialog's width (the mockup's 500) and its room inside.
+const WARN_W: f32 = 500.0;
+const WARN_PAD: f32 = 24.0;
+
+/// Draws the send warnings dialog over the window and lays out its parts.
+fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
+    use mdshared_ui::infobar::{self, InfoBar, Severity};
+    use mdshared_ui::overlay;
+    // this frame's parts only (nothing else clears them while another view is up)
+    c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
+    let Some(w) = c.warn.clone() else { return };
+    // the card has a 1 px border; the body and the footer pad from inside it (kit `.dialog`)
+    let inner_w = WARN_W - 2.0 * WARN_PAD - 2.0;
+    let sev = if w.kind == WarnKind::External { Severity::Info } else { Severity::Warning };
+    // the row's own icon, as the mockup has them (the attachment's clip, the outside recipients' globe)
+    let bar = (w.kind != WarnKind::Confirm).then(|| {
+        let b = InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false);
+        match w.kind {
+            WarnKind::Attachment => b.icon(icons::CLIP),
+            WarnKind::External => b.icon(mdshared_ui::glyph::GLOBE),
+            _ => b,
+        }
+    });
+    let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
+    // kit `.dlg-body`: the title (17 px, a 25 px line), 14 px between its rows, the check row 30 px
+    let title_h = 25.0;
+    let check_h = 30.0;
+    let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
+    let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
+    overlay::draw_backdrop(p, pal, window.w, window.h);
+    let foot = overlay::draw_dialog_card(p, pal, card);
+    let x = card.x + 1.0 + WARN_PAD;
+    let mut y = card.y + 1.0 + WARN_PAD;
+    p.text(Face::Semibold, 17.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
+    y += title_h + 14.0;
+    if let Some(b) = &bar {
+        let r = Rect::new(x, y, inner_w, bar_h);
+        infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
+        y += bar_h + 14.0;
+    }
+    // the check: "Don't warn me ... again"
+    let label = w.kind.check_label();
+    let cr = Rect::new(x - 4.0, y, p.measure(Face::Ui, 13.0, label) + 34.0, check_h);
+    if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
+    let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
+    if w.dont {
+        p.rbox(bx, 4.0, pal.accent);
+        p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
+    } else {
+        p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+    }
+    p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
+    c.parts.push((Part::WarnDont, cr));
+    // the footer: Back to editing, Send anyway
+    let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+    let sw = overlay::dialog_button_w(p, "Send anyway") + 20.0;
+    let bw = overlay::dialog_button_w(p, "Back to editing");
+    let sr = Rect::new(card.right() - 1.0 - WARN_PAD - sw, by, sw, 32.0);
+    let br = Rect::new(sr.x - 8.0 - bw, by, bw, 32.0);
+    overlay::draw_dialog_button(p, pal, br, "Back to editing", false, w.hover == Some(Part::WarnBack), false);
+    overlay::draw_dialog_button(p, pal, sr, "", true, w.hover == Some(Part::WarnSend), false);
+    let tw = p.measure(Face::Semibold, 13.0, "Send anyway");
+    let gx = sr.cx() - (16.0 + 6.0 + tw) / 2.0;
+    p.icon(icons::SEND, 16.0, gx + 8.0, sr.cy(), pal.on_accent);
+    p.text(Face::Semibold, 13.0, gx + 22.0, sr.cy(), "Send anyway", pal.on_accent, tw + 1.0);
+    c.parts.push((Part::WarnBack, br));
+    c.parts.push((Part::WarnSend, sr));
+    // the keyboard's place shows once the keyboard moved in the dialog (the mockup draws none at
+    // first: Back to editing is the default, and Enter and Escape say so)
+    if w.kbd || high_contrast {
+        let r = match w.focus { Part::WarnDont => cr, Part::WarnSend => sr, _ => br };
+        mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
     }
 }
 
@@ -415,20 +838,94 @@ pub struct Look {
     pub high_contrast: bool,
 }
 
-const LABEL_W: f32 = 64.0;
-const CHIP_H: f32 = 26.0;
+/// The label column of a form row (kit `.cfield > .k`).
+const LABEL_W: f32 = 56.0;
+/// A recipient chip (kit `.token`).
+const CHIP_H: f32 = 24.0;
 /// The narrowest the typing field gets beside the chips before it goes to a line of its own.
 const INPUT_MIN: f32 = 140.0;
+/// The head bar, a form row's least height, the footer (kit `.compose-foot`).
+const HEAD_H: f32 = 45.0;
+const ROW_H: f32 = 40.0;
+/// The middle of a form row's content (the row is 40 px with its hairline in the last).
+const MID: f32 = 19.5;
+const FOOT_H: f32 = 56.0;
+/// The room at the sides of a form row and the footer (kit `.cfield`, `.compose-foot`).
+const ROW_PAD: f32 = 12.0;
+/// A line of chips in a form row (four above and below it make the row's 40).
+const LINE_H: f32 = 32.0;
+/// An icon button of the head and the footer.
+const ICON_BTN: f32 = 32.0;
+/// The body's room (kit `.editor`: 16 above, 20 at the sides).
+const BODY_PAD_Y: f32 = 16.0;
+const BODY_PAD_X: f32 = 20.0;
+/// The body's line height as a multiple of its size (kit `.editor`: 1.6).
+const BODY_LINE: f32 = 1.6;
+/// Send and its schedule caret (kit `.splitbtn`).
+const SEND_W: f32 = 96.0;
+const CARET_W: f32 = 32.0;
+/// How far past a half's edge its box is drawn (and clipped away) so the inner corners are square.
+const SPLIT_BLEED: f32 = 12.0;
 
-/// Draws the composer in `area` and lays out its parts. Returns the body's caret (for the
-/// input method) when the body has the keyboard.
-pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+/// The warning fill and edge of an external recipient's chip (tokens.css `--warning-fill`, and
+/// `--warning-line`: the warning ink at 45% over the fill).
+fn warning(pal: &Palette, hc: bool) -> (Rgb, Rgb) {
+    if hc { return (pal.warn_bg, pal.warn); }
+    let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
+    (fill, mix(fill, pal.warn, 0.45))
+}
+
+/// A 1 px `--line` hairline.
+fn hairline(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32) {
+    p.fill(Rect::new(x, y, w, 1.0), pal.line);
+}
+
+/// A round avatar tile with the name's first letter (kit `.av` in a `.token`).
+/// High contrast: the palette's accent and its ink instead of the tile colours.
+fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str, hc: bool) {
+    let (fill, ink) = if hc { (cols.pal.accent, cols.pal.on_accent) } else { (cols.tile(name), [255, 255, 255]) };
+    p.rbox(r, r.w / 2.0, fill);
+    let letter: String = name.trim().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    p.text_center(Face::Semibold, (r.w * 0.56).round(), r, &letter, ink);
+}
+
+/// The body's least height: the header rows scroll before it shrinks further.
+const BODY_MIN: f32 = 60.0;
+
+/// `name` in `w` px: the middle gives way, so the end (the extension) stays.
+fn mid_ellipsis(p: &mut Painter, size: f32, name: &str, w: f32) -> String {
+    if p.measure(Face::Ui, size, name) <= w { return name.to_string(); }
+    let ch: Vec<char> = name.chars().collect();
+    let tail_n = name.rsplit_once('.').map(|(_, e)| e.chars().count() + 4).unwrap_or(6).min(ch.len());
+    let tail: String = ch[ch.len() - tail_n..].iter().collect();
+    let mut head = ch.len() - tail_n;
+    while head > 0 {
+        let t = format!("{}\u{2026}{tail}", ch[..head].iter().collect::<String>());
+        if p.measure(Face::Ui, size, &t) <= w { return t; }
+        head -= 1;
+    }
+    format!("\u{2026}{tail}")
+}
+
+/// The file tile colour of an attachment (kit `.bg-pdf` and the rest) and its glyph.
+fn file_tile(badge: &str) -> (Rgb, &'static str) {
+    match badge {
+        "PDF" => ([0xc4, 0x31, 0x4b], icons::PDF),
+        "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "SVG" | "HEIC" => ([0x87, 0x64, 0xb8], icons::IMAGE),
+        "XLS" | "XLSX" | "CSV" | "ODS" => ([0x49, 0x82, 0x05], icons::SHEET),
+        "ZIP" | "7Z" | "RAR" | "GZ" | "TAR" => ([0x98, 0x6f, 0x0b], icons::ZIP),
+        _ => ([0x0f, 0x6c, 0xbd], icons::DOC),
+    }
+}
+
+/// Draws the composer in `area` and lays out its parts (`docs/mockups/compose-new.html`: a head
+/// bar, borderless form rows on hairlines, the body on the page, the attachment tray and the
+/// footer). Returns the body's caret (for the input method) when the body has the keyboard.
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+    let pal = &cols.pal;
     p.fill(area, pal.page);
     c.parts.clear();
-    let pad = 20.0;
-    let x = area.x + pad;
-    let w = (area.w - 2.0 * pad).max(120.0);
-    let mut y = area.y + 14.0;
+    c.high_contrast = look.high_contrast;
     let hot = |part: Part| look.hover == Some(part);
     let lk = |part: Part| button::Look {
         hovered: hot(part),
@@ -436,104 +933,223 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
         disabled: c.busy.is_some() && !matches!(part, Part::Close),
         ..Default::default()
     };
-    // the head: what it is, and the way out
-    p.text(Face::Semibold, 16.0, x, y + 16.0, &c.title, pal.text, w - 220.0);
-    let mut bx = x + w;
-    for (part, label) in [(Part::Close, "Close"), (Part::Discard, "Discard")] {
-        let bw = button::width(p, label, button::Kind::Subtle);
-        bx -= bw;
-        let r = Rect::new(bx, y, bw, button::HEIGHT);
-        button::draw(p, pal, r, label, button::Kind::Subtle, lk(part));
-        c.parts.push((part, r));
-        bx -= 6.0;
-    }
-    y += button::HEIGHT + 10.0;
-    // From, when there is a choice
-    let from = compose::from_list();
-    if from.len() > 1 {
-        let r = Rect::new(x, y, w, 30.0);
-        p.text(Face::Ui, m.text_small, x, r.cy(), "From", pal.muted, LABEL_W);
-        let fr = Rect::new(x + LABEL_W, y, w - LABEL_W, 30.0);
-        if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
-        let label = from.get(c.from_index).cloned().unwrap_or_default();
-        let tw = p.text(Face::Ui, m.text, fr.x + 8.0, fr.cy(), &label, pal.text, fr.w - 30.0);
-        p.icon(icons::DOWN, 12.0, (fr.x + 8.0 + tw + 12.0).min(fr.right() - 12.0), fr.cy(), pal.muted);
-        c.parts.push((Part::From, fr));
-        y += 36.0;
-    }
-    // the form: chips, then the field for what is typed
-    let mut sugg_anchor: Option<Rect> = None;
-    for fld in c.shown_fields() {
-        p.text(Face::Ui, m.text_small, x, y + 16.0, fld.label(), pal.muted, LABEL_W);
-        let mut fw = w - LABEL_W;
-        if fld == Fld::To && !c.show_cc {
-            let lw = p.measure(Face::Ui, m.text_small, "Cc Bcc") + 16.0;
-            let lr = Rect::new(x + w - lw, y + 2.0, lw, 28.0);
-            if hot(Part::CcBcc) { p.rbox(lr, m.radius, pal.hover); }
-            p.text_center(Face::Ui, m.text_small, lr, "Cc Bcc", pal.accent);
-            c.parts.push((Part::CcBcc, lr));
-            fw -= lw + 6.0;
+    // the fields sit on the page with no box of their own (the toolkit field's fill is the page)
+    let mut bare = *pal;
+    bare.field = pal.page;
+    bare.line = pal.page;
+    let (x, w) = (area.x, area.w.max(200.0));
+    // ---- the head: the pencil, what it is, and the way out (the draft is kept)
+    let mut y = area.y;
+    p.icon(icons::EDIT, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
+    p.text(Face::Semibold, m.text_body, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
+    let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
+    button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
+    p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
+    c.parts.push((Part::Close, cr));
+    y += HEAD_H;
+    hairline(p, pal, x, y - 1.0, w);
+    let label_x = x + ROW_PAD;
+    let x0 = label_x + LABEL_W + 8.0;
+    let right = x + w - ROW_PAD;
+    // ---- the attachment tray's layout first (the rows and the body share what is left)
+    let foot_top = area.bottom() - FOOT_H;
+    let atts = compose::attachment_rows();
+    let room_lines = (((foot_top - y - BODY_MIN - ROW_H) / 38.0).floor() as i32).max(1);
+    let max_lines = if c.atts_open { room_lines } else { room_lines.min(3) };
+    let more_w = p.measure(Face::Ui, m.text_small, "Show fewer") + 16.0;
+    let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
+    let mut hidden = 0usize;
+    {
+        let (mut ax, mut line) = (x + ROW_PAD, 0i32);
+        for (i, (name, size, _)) in atts.iter().enumerate() {
+            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
+            let sw = p.measure(Face::Ui, m.text_small, size);
+            let cw = (85.0 + nw + sw).min(right - x - ROW_PAD - more_w - 6.0);
+            if ax + cw > right && ax > x + ROW_PAD { line += 1; ax = x + ROW_PAD; }
+            let last = line == max_lines - 1;
+            let rest = i + 1 < atts.len();
+            if line >= max_lines || (last && rest && ax + cw + 6.0 + more_w > right && ax > x + ROW_PAD) {
+                hidden = atts.len() - i;
+                break;
+            }
+            cards.push((i, ax, line as f32, cw, nw));
+            ax += cw + 6.0;
         }
-        // one box holds the chips and the field for what is typed: its edge, the accent and the
-        // halo while the keyboard is in it (see fieldstyle), and nothing of the inner field's own
-        let x0 = x + LABEL_W;
+    }
+    // nothing hidden: the tray needs no button (unless it was opened and can close again)
+    if hidden == 0 && c.atts_open && cards.iter().all(|c| c.2 < 3.0) { c.atts_open = false; }
+    let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
+    let tray_h = if atts.is_empty() { 0.0 } else { 1.0 + 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
+    let tray_top = foot_top - tray_h;
+    // ---- the header rows: scrolled (wheel, or the keyboard's place) when the window is too
+    // short for them and the body's least height
+    let rows_top = y;
+    let rows_limit = (tray_top - BODY_MIN).max(rows_top + ROW_H);
+    // the keyboard came to a row scrolled out of view: it scrolls in (once per move, so the
+    // wheel can still scroll away from it); the rows' places are the last frame's
+    if look.focus != c.head_focus {
+        c.head_focus = look.focus;
+        if let Some(r) = look.focus.and_then(|f| c.head_rects.iter().find(|(p, _)| *p == f).map(|(_, r)| *r)) {
+            let (top, bottom) = (r.y - 4.0 - c.head_scroll, r.bottom() + 4.0 - c.head_scroll);
+            let view = c.head_view;
+            if top < view.y { c.head_scroll -= view.y - top; }
+            else if bottom > view.bottom() && view.h > 0.0 { c.head_scroll += bottom - view.bottom(); }
+        }
+    }
+    c.head_scroll = c.head_scroll.clamp(0.0, c.head_max);
+    y -= c.head_scroll.round();
+    let parts_before = c.parts.len();
+    let rows_clip = p.clip(Rect::new(x, rows_top, w, rows_limit - rows_top));
+    // ---- From: the identity, the From menu (identities, masked addresses, another sender) and
+    // "Override"; or, while overriding, a name and an address of its own
+    if c.over.is_some() {
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
+        let dw = button::width(p, "Done", button::Kind::Primary);
+        let cw = button::width(p, "Cancel", button::Kind::Subtle);
+        let br = right - dw - 6.0 - cw;
+        let nw = ((br - 12.0 - x0) * 0.4).clamp(80.0, 220.0);
+        let nr = Rect::new(x0 - 8.0, y + 4.0, nw, ROW_H - 8.0);
+        let ar = Rect::new(nr.right() + 8.0, y + 4.0, (br - 12.0 - nr.right() - 8.0).max(80.0), ROW_H - 8.0);
+        let over_err = c.over_error.clone();
+        if let Some(ov) = c.over.as_mut() {
+            for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
+                let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
+                let caret = look.caret_on && fl.focused;
+                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, caret);
+                c.parts.push((part, r));
+            }
+        }
+        let dr = Rect::new(right - dw - 6.0 - cw, y + (ROW_H - button::HEIGHT) / 2.0, dw, button::HEIGHT);
+        button::draw(p, pal, dr, "Done", button::Kind::Primary, lk(Part::OverDone));
+        c.parts.push((Part::OverDone, dr));
+        let xr = Rect::new(dr.right() + 6.0, dr.y, cw, button::HEIGHT);
+        button::draw(p, pal, xr, "Cancel", button::Kind::Subtle, lk(Part::OverCancel));
+        c.parts.push((Part::OverCancel, xr));
+        y += ROW_H;
+        if let Some(e) = over_err {
+            // what is wrong with the address, under the row
+            p.text(Face::Ui, m.text_small, x0, y + 8.0, &e, pal.danger, right - x0);
+            y += 18.0;
+        }
+        hairline(p, pal, x, y - 1.0, w);
+    } else {
+        let from = compose::from_list();
+        // a sender of its own (a catch-all reply, a draft's From, a masked address) wins
+        let label = match &c.from_override {
+            Some((n, e)) if n.trim().is_empty() => e.clone(),
+            Some((n, e)) => format!("{n} <{e}>"),
+            None => from.get(c.from_index).cloned().unwrap_or_default(),
+        };
+        p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, LABEL_W);
+        let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
+        let orr = Rect::new(right - ow + 6.0, y + 6.0, ow, ROW_H - 12.0);
+        if hot(Part::Override) { p.rbox(orr, m.radius, pal.hover); }
+        p.text_center(Face::Ui, m.text_small, orr, "Override", pal.accent);
+        c.parts.push((Part::Override, orr));
+        let tw = p.measure(Face::Ui, m.text, &label).min((orr.x - 8.0 - x0 - 60.0).max(0.0));
+        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 29.0 + 32.0).min(orr.x - 8.0 - x0), ROW_H - 12.0);
+        if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
+        if label.is_empty() {
+            // the identities are still being read
+            p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, &c.ids_note, pal.muted, right - x0);
+        } else {
+            // kit: a 1 px (transparent) border, the 16 px avatar, 12 px to the text
+            avatar(p, cols, Rect::new(x0 + 1.0, y + MID - 8.0, 16.0, 16.0), &label, look.high_contrast);
+            p.text(Face::Ui, m.text, x0 + 1.0 + 16.0 + 12.0, y + MID, &label, pal.text, tw);
+            p.icon(icons::DOWN, 12.0, x0 + 1.0 + 16.0 + 12.0 + tw + 14.0, y + MID, pal.muted);
+        }
+        c.parts.push((Part::From, fr));
+        y += ROW_H;
+        hairline(p, pal, x, y - 1.0, w);
+    }
+    // ---- the form: chips, then the field for what is typed
+    let mut sugg_anchor: Option<Rect> = None;
+    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
+    let (wfill, wline) = warning(pal, look.high_contrast);
+    for fld in c.shown_fields() {
         let top = y;
-        let (cl, cr) = (x0 + 4.0, x0 + fw - 4.0);
+        p.text(Face::Ui, m.text, label_x, top + MID, fld.label(), pal.muted, LABEL_W);
+        let mut fr_right = right;
+        if fld == Fld::To && !c.show_cc {
+            // "Cc" and "Bcc": each opens the two rows, the keyboard going to its own
+            let mut lx = right;
+            for (part, label) in [(Part::BccLink, "Bcc"), (Part::CcBcc, "Cc")] {
+                let lw = p.measure(Face::Ui, m.text_small, label) + 12.0;
+                lx -= lw;
+                let lr = Rect::new(lx + 6.0, top + 6.0, lw, ROW_H - 12.0);
+                if hot(part) { p.rbox(lr, m.radius, pal.hover); }
+                p.text_center(Face::Ui, m.text_small, lr, label, pal.accent);
+                c.parts.push((part, lr));
+                lx -= 2.0;
+            }
+            fr_right = lx - 8.0;
+        }
+        let (cl, cr) = (x0, fr_right);
+        let mut ly = top + 4.0;
         let mut cx = cl;
         let mut placed = Vec::new();
         if fld != Fld::Subject {
             for (i, chip) in c.chips(fld).iter().enumerate() {
                 let tw = p.measure(Face::Ui, m.text_small, &chip.label).min(220.0);
-                let cw = tw + 40.0;
-                if cx + cw > cr && cx > cl { cx = cl; y += CHIP_H + 6.0; }
-                placed.push((i, Rect::new(cx, y + 3.0, cw.min(cr - cl), CHIP_H)));
-                cx += cw.min(cr - cl) + 6.0;
+                // kit `.token`: 1 px edge, 3 px, the avatar, 6 px, the name, 8 px, 1 px edge; the remove
+                // button takes 18 px more while the pointer is on the chip or it is selected
+                let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
+                let cw = (1.0 + 3.0 + 16.0 + 6.0 + tw + 8.0 + 1.0 + if open { 18.0 } else { 0.0 }).min(cr - cl);
+                if cx + cw > cr && cx > cl { cx = cl; ly += LINE_H; }
+                placed.push((i, Rect::new(cx, ly + (LINE_H - CHIP_H) / 2.0, cw, CHIP_H), open));
+                cx += cw + 4.0;
             }
-            if cx + INPUT_MIN > cr && cx > cl { cx = cl; y += CHIP_H + 6.0; }
+            if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += LINE_H; }
         }
-        // no chip on its line: the field starts at the box's edge, as a plain field's text does
-        let fx = if cx == cl { x0 + 1.0 } else { cx };
-        let r = Rect::new(fx, y + 1.0, (x0 + fw - 1.0 - fx).max(INPUT_MIN.min(fw)), 30.0);
+        // no chip on its line: the field's text lines up with the From line's
+        let fx = if cx == cl { x0 - 8.0 } else { cx };
+        let r = Rect::new(fx, ly + 1.0, (cr - fx).max(INPUT_MIN.min(cr - cl)), LINE_H - 2.0);
+        let row_h = (ly + LINE_H + 4.0 - top).max(ROW_H);
         let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
-        let boxr = Rect::new(x0, top, fw, r.bottom() + 1.0 - top);
-        let on = fl.focused && !fl.disabled;
-        let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
-        if on { super::fieldstyle::before(p, pal, boxr, field::RADIUS, strong); }
-        p.frame(boxr, field::RADIUS, pal.field, super::fieldstyle::rest_edge(pal, look.high_contrast));
-        // the input's rect first (what `rect` finds), then the box: a press on its padding or
-        // between the chips is the input's (`part_at` takes the last that holds the point)
+        let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
+        // the input's rect first (what `rect` finds), then the row: a press between the chips
+        // or beside them is the input's (`part_at` takes the last that holds the point)
         c.parts.push((Part::Field(fld), r));
-        c.parts.push((Part::Field(fld), boxr));
-        for (i, r) in placed {
+        c.parts.push((Part::Field(fld), rowr));
+        for (i, r, open) in placed {
             let chip = &c.chips(fld)[i];
             let ext = c.external(chip);
             let (bg, edge) = match () {
-                _ if chip.selected => (pal.selection, pal.accent),
-                _ if chip.kind == 2 => (pal.pane, pal.danger),
-                _ if ext => (pal.warn_bg, pal.warn),
-                _ if chip.kind == 1 => (pal.pane, pal.accent),
-                _ => (if hot(Part::Chip(fld, i as u16)) { pal.hover } else { pal.pane }, pal.line),
+                _ if chip.selected => (pal.on, pal.accent),
+                _ if chip.kind == 2 => (pal.hover, pal.danger),
+                _ if ext => (wfill, wline),
+                _ if chip.kind == 1 => (pal.hover, pal.accent),
+                _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
             };
             p.frame(r, CHIP_H / 2.0, bg, edge);
+            avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-            p.text(Face::Ui, m.text_small, r.x + 10.0, r.cy(), &chip.label, ink, r.w - 34.0);
-            let xr = Rect::new(r.right() - 22.0, r.y + 4.0, 18.0, 18.0);
-            if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.hover); }
-            p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
+            p.text(Face::Ui, m.text_small, r.x + 4.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 35.0 - if open { 18.0 } else { 0.0 }).max(0.0));
             c.parts.push((Part::Chip(fld, i as u16), r));
-            c.parts.push((Part::ChipX(fld, i as u16), xr));
+            if open {
+                let xr = Rect::new(r.right() - 25.0, r.y + 3.0, 18.0, 18.0);
+                if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.press); }
+                p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
+                c.parts.push((Part::ChipX(fld, i as u16), xr));
+            }
         }
         let caret = look.caret_on && fl.focused;
-        super::fieldstyle::draw_bare(p, pal, r, &mut c.fields[fld as usize].0, fl, caret);
-        // the edge last: the inner field's fill would cover the strong edge's inner pixel
-        if on { super::fieldstyle::edge(p, pal, boxr, field::RADIUS, strong); }
-        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, r.y - 1.0, fw, 32.0)); }
-        y += 38.0;
+        // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
+        // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
+        // underline are invisible (the rows have no box)
+        let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
+        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, caret);
+        if !fl.focused || fl.disabled {
+            p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
+        }
+        y = top + row_h;
+        hairline(p, pal, x, y - 1.0, w);
+        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, top, cr - x0, row_h)); }
     }
-    y += 4.0;
-    // the find bar (Ctrl+F)
+    // ---- the find bar (Ctrl+F), a row of its own
     if c.find.is_some() {
-        let fr = Rect::new(x, y, 260.0f32.min(w - 160.0).max(120.0), 32.0);
+        let fr = Rect::new(x0 - 8.0, y + 4.0, 260.0f32.min(w - 240.0).max(120.0), 32.0);
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, LABEL_W);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
         if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, caret); }
@@ -548,68 +1164,131 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
             c.parts.push((part, br));
             bx += 32.0;
         }
-        y += 38.0;
+        y += ROW_H;
+        hairline(p, pal, x, y - 1.0, w);
     }
-    // the foot: Send, Attach, the note; the attachments over it
-    let atts = compose::attachment_rows();
-    let foot_h = button::HEIGHT + 24.0;
-    let att_h = if atts.is_empty() { 0.0 } else { 34.0 };
-    let body_bottom = area.bottom() - foot_h - att_h - 8.0;
-    let body_r = Rect::new(x, y, w, (body_bottom - y).max(60.0));
-    let body_on = look.focus == Some(Part::Body);
-    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
-    if body_on { super::fieldstyle::before(p, pal, body_r, m.radius, strong); }
-    p.frame(body_r, m.radius, pal.pane, pal.line);
-    if body_on { super::fieldstyle::edge(p, pal, body_r, m.radius, strong); }
-    let inner = Rect::new(body_r.x + 10.0, body_r.y + 6.0, (body_r.w - 14.0).max(1.0), (body_r.h - 8.0).max(1.0));
+    // the format bar's row (kit `.fmtbar`) stays out until the toolkit's rich text editor (K-f)
+    p.restore(rows_clip);
+    let rows_end = y + c.head_scroll.round();
+    c.head_max = (rows_end - rows_limit).max(0.0);
+    c.head_view = Rect::new(x, rows_top, w, rows_limit - rows_top);
+    // a part scrolled out of the viewport takes no press
+    let view = c.head_view;
+    // every header part where it is in the rows, scrolled out or not (the next frame's
+    // scroll-into-view reads them)
+    let sc = c.head_scroll.round();
+    c.head_rects = c.parts[parts_before..].iter().map(|(p, r)| (*p, Rect::new(r.x, r.y + sc, r.w, r.h))).collect();
+    let mut i = parts_before;
+    while i < c.parts.len() {
+        let r = c.parts[i].1;
+        // the keyboard's part stays (its keys still need it), scrolled out or not
+        let out = r.bottom() <= view.y + 1.0 || r.y >= view.bottom() - 1.0;
+        if out && look.focus != Some(c.parts[i].0) { c.parts.remove(i); } else { i += 1; }
+    }
+    if c.head_max > 0.0 {
+        // a thin thumb at the right edge says the rows scroll
+        let th = (view.h * view.h / (view.h + c.head_max)).max(16.0);
+        let ty = view.y + (view.h - th) * (c.head_scroll / c.head_max);
+        p.rbox(Rect::new(view.right() - 4.0, ty, 2.0, th), 1.0, pal.faint);
+    }
+    let y = y.min(rows_limit).max(rows_top);
+    // ---- the body: on the page, no frame and no ring; it never reaches into the tray
+    let body_h = (tray_top - y).max(0.0);
+    let inner = Rect::new(x + BODY_PAD_X, y + BODY_PAD_Y.min(body_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - BODY_PAD_Y - 4.0).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
+    let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
-    let mut ay = body_r.bottom() + 8.0;
+    p.restore(clip);
+    // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
+    // edge, unlike a form row's underline
+    if focused && strong { p.fill(Rect::new(x, y + 4.0, 3.0, (body_h - 8.0).max(0.0)), pal.accent); }
     if !atts.is_empty() {
-        let mut ax = x;
-        for (i, (name, size, _)) in atts.iter().enumerate() {
-            let label = format!("{name}  {size}");
-            let cw = (p.measure(Face::Ui, m.text_small, &label) + 52.0).min(260.0);
-            if ax + cw > x + w && ax > x { break; }
-            let r = Rect::new(ax, ay, cw, 28.0);
-            p.frame(r, m.radius, pal.pane, pal.line);
-            p.icon(icons::CLIP, 12.0, r.x + 12.0, r.cy(), pal.muted);
-            p.text(Face::Ui, m.text_small, r.x + 24.0, r.cy(), &label, pal.text, cw - 50.0);
-            let xr = Rect::new(r.right() - 24.0, r.y + 4.0, 20.0, 20.0);
+        hairline(p, pal, x, tray_top, w);
+        let card = cols.card_fill();
+        for &(i, ax, line, cw, nw) in &cards {
+            let (name, size, badge) = &atts[i];
+            let r = Rect::new(ax, tray_top + 1.0 + 8.0 + line * 38.0, cw, 32.0);
+            p.frame(r, 6.0, card, pal.line);
+            let (tile, glyph) = file_tile(badge);
+            let tr = Rect::new(r.x + 5.0, r.y + 4.0, 24.0, 24.0);
+            let (tile, gink) = if look.high_contrast { (pal.accent, pal.on_accent) } else { (tile, [255, 255, 255]) };
+            p.rbox(tr, 4.0, tile);
+            p.icon(glyph, 14.0, tr.cx(), tr.cy(), gink);
+            let nw = nw.min((r.w - 85.0).max(0.0));
+            let shown = mid_ellipsis(p, m.text, name, nw);
+            p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), &shown, pal.text, nw + 1.0);
+            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 39.0 - (tr.right() + 16.0 + nw)).max(0.0));
+            let xr = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, 20.0);
             if hot(Part::AttRemove(i as u16)) { p.rbox(xr, 4.0, pal.hover); }
-            p.icon(icons::DELETE, 11.0, xr.cx(), xr.cy(), pal.muted);
+            p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
-            ax += cw + 8.0;
         }
-        ay += att_h;
+        if hidden > 0 || c.atts_open {
+            let label = if hidden > 0 { format!("+{hidden} more") } else { "Show fewer".to_string() };
+            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 6.0, tray_top + 9.0 + c.2 * 38.0)).unwrap_or((x + ROW_PAD, tray_top + 9.0));
+            let mr = Rect::new(lx, ly, p.measure(Face::Ui, m.text_small, &label) + 16.0, 32.0);
+            if hot(Part::AttMore) { p.rbox(mr, m.radius, pal.hover); }
+            p.text_center(Face::Ui, m.text_small, mr, &label, pal.accent);
+            c.parts.push((Part::AttMore, mr));
+        }
     }
+    hairline(p, pal, x, foot_top, w);
+    // the footer is the hairline and 55 px: its controls are centred in those
+    let by = (foot_top + 1.0 + (FOOT_H - 1.0 - button::HEIGHT) / 2.0).round();
+    // Send, joined to the schedule caret (Bulwark's split Send button)
     let send_label = c.busy.unwrap_or("Send");
-    let sw = button::width(p, send_label, button::Kind::Primary).max(88.0);
-    let sr = Rect::new(x, ay, sw, button::HEIGHT);
-    button::draw(p, pal, sr, send_label, button::Kind::Primary, lk(Part::Send));
-    c.parts.push((Part::Send, sr));
-    // the schedule arrow joined to Send (Bulwark's split Send button)
-    let dr = Rect::new(sr.right() + 1.0, ay, 28.0, button::HEIGHT);
-    button::draw(p, pal, dr, "", button::Kind::Primary, lk(Part::Schedule));
-    p.icon(icons::CLOCK, 13.0, dr.cx(), dr.cy(), pal.on_accent);
-    c.parts.push((Part::Schedule, dr));
-    let aw = button::width(p, "Attach", button::Kind::Secondary);
-    let ar = Rect::new(dr.right() + 8.0, ay, aw, button::HEIGHT);
-    button::draw(p, pal, ar, "Attach", button::Kind::Secondary, lk(Part::Attach));
-    c.parts.push((Part::Attach, ar));
-    let fw = button::width(p, "From Files", button::Kind::Secondary);
-    let ar = Rect::new(ar.right() + 8.0, ay, fw, button::HEIGHT);
-    button::draw(p, pal, ar, "From Files", button::Kind::Secondary, lk(Part::FromFiles));
-    c.parts.push((Part::FromFiles, ar));
-    if !c.note.is_empty() {
-        let ink = if c.note_error { pal.danger } else { pal.muted };
-        p.text(Face::Ui, m.text_small, ar.right() + 14.0, ar.cy(), &c.note, ink, (x + w - ar.right() - 14.0).max(0.0));
+    let tw = p.measure(Face::Semibold, m.text, send_label);
+    let sr = Rect::new(x + ROW_PAD, by, SEND_W, button::HEIGHT);
+    // the two halves are one split button: rounded on the outer corners only (each half's box
+    // is drawn wider and clipped to the half, so its inner corners are square), a 1 px gap
+    // between them (kit `.splitbtn`)
+    let clip = p.clip(sr);
+    button::draw(p, pal, Rect::new(sr.x, sr.y, sr.w + SPLIT_BLEED, sr.h), "", button::Kind::Primary, lk(Part::Send));
+    p.restore(clip);
+    let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
+    if c.busy.is_none() {
+        let group = button::LEADING_ICON + button::LEADING_GAP + tw;
+        let gx = sr.cx() - group / 2.0;
+        p.icon(icons::SEND, button::LEADING_ICON, gx + button::LEADING_ICON / 2.0, sr.cy(), ink);
+        p.text(Face::Semibold, m.text, gx + button::LEADING_ICON + button::LEADING_GAP, sr.cy(), send_label, ink, tw + 1.0);
+    } else {
+        // the busy label in Send's own 96 px (the footer does not shift)
+        let room = sr.w - 12.0;
+        p.text(Face::Semibold, m.text, sr.cx() - tw.min(room) / 2.0, sr.cy(), send_label, ink, room);
     }
-    // the suggestions, over the body
+    c.parts.push((Part::Send, sr));
+    let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
+    let clip = p.clip(dr);
+    button::draw(p, pal, Rect::new(dr.x - SPLIT_BLEED, dr.y, dr.w + SPLIT_BLEED, dr.h), "", button::Kind::Primary, lk(Part::Schedule));
+    p.restore(clip);
+    p.icon(icons::DOWN, 12.0, dr.cx(), dr.cy(), ink);
+    c.parts.push((Part::Schedule, dr));
+    // Attach, Attach from Files: subtle icon buttons
+    let tool_ink = if c.busy.is_some() { pal.faint } else { pal.text };
+    let mut bx = dr.right() + 8.0 + 8.0;
+    for (part, glyph) in [(Part::Attach, icons::CLIP), (Part::FromFiles, icons::FOLDER)] {
+        let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
+        button::draw(p, pal, r, "", button::Kind::Subtle, lk(part));
+        p.icon(glyph, 16.0, r.cx(), r.cy(), tool_ink);
+        c.parts.push((part, r));
+        bx += ICON_BTN + 4.0;
+    }
+    // the bin (Discard) at the right, the note ("Draft saved 10:44", a warning) before it
+    let dbr = Rect::new(right - ICON_BTN, by, ICON_BTN, ICON_BTN);
+    button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
+    p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
+    c.parts.push((Part::Discard, dbr));
+    if !c.note.is_empty() && c.warn.is_none() {
+        let ink = if c.note_error { pal.danger } else { pal.muted };
+        let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
+        let nw = p.measure(Face::Ui, m.text_small, &c.note).min(room);
+        p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), &c.note, ink, room);
+    }
+    // ---- the suggestions, over the body
     if let (Some(anchor), Some(s)) = (sugg_anchor, c.sugg.clone()) {
         let hl = c.highlight();
         let row_h = 40.0;
@@ -644,7 +1323,11 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, c: &mut Com
 pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer) {
     for (_, i) in c.fields.iter_mut() { i.draw_menu(p, pal, window); }
     if let Some((_, i)) = c.find.as_mut() { i.draw_menu(p, pal, window); }
+    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { i.draw_menu(p, pal, window); } }
     c.body.draw_menu(p, pal, window);
+    // the send warnings dialog over everything (B3's dialog helper can take this over)
+    let hc = c.high_contrast;
+    draw_warn(p, pal, window, c, hc);
 }
 
 #[cfg(test)]
@@ -778,6 +1461,79 @@ mod tests {
     }
 
     #[test]
+    fn the_bin_asks_twice_for_a_draft_with_something_in_it() {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let t0 = std::time::Instant::now();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        assert!(c.arm_discard(t0), "blank: at once");
+        c.set_text(Fld::Subject, "Hello");
+        assert!(!c.arm_discard(t0));
+        assert_eq!(c.note, DISCARD_NOTE);
+        // a double click's second click is not the second press
+        assert!(!c.arm_discard(t0 + std::time::Duration::from_millis(100)));
+        assert!(c.arm_discard(t0 + std::time::Duration::from_secs(1)));
+        assert!(c.note.is_empty());
+        // the wait ran out: it asks again
+        assert!(!c.arm_discard(t0));
+        assert!(!c.arm_discard(t0 + DISCARD_ARM + std::time::Duration::from_millis(1)));
+        // another action in between: it starts over
+        assert!(c.disarm());
+        assert!(c.note.is_empty());
+        // the draft changed after the first press: the bin forgets it
+        assert!(!c.arm_discard(t0));
+        c.set_text(Fld::Subject, "Hello again");
+        assert!(c.check_armed());
+        assert!(c.discard_armed.is_none());
+    }
+
+    #[test]
+    fn send_warnings_are_told_from_errors() {
+        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None, &[]).unwrap();
+        assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
+        // a display name with a comma does not count twice: the parsed list decides
+        let ext = vec!["ivo@example.com".to_string()];
+        let w = SendWarn::classify("This message goes outside your organisation to Petrak, Ivo <ivo@example.com> (To). Press Send again to send anyway.", Some(5), &ext).unwrap();
+        assert_eq!((w.kind, w.title.as_str(), w.msg.as_str(), w.at), (WarnKind::External, "1 recipient is outside your organisation.", "ivo@example.com", Some(5)));
+        let w = SendWarn::classify("Press Send again to send.", None, &[]).unwrap();
+        assert_eq!(w.kind, WarnKind::Confirm);
+        assert!(SendWarn::classify("Add at least one recipient.", None, &[]).is_none());
+        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None, &[]).unwrap();
+        assert_eq!(w.focus, Part::WarnBack, "the default button is the safe one");
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnSend);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnDont);
+        w.step(false);
+        assert_eq!(w.focus, Part::WarnSend);
+    }
+
+    #[test]
+    fn the_override_takes_one_address() {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.open_override();
+        let ov = c.over.as_mut().unwrap();
+        ov[0].0.field_mut().set_text("Robin");
+        ov[1].0.field_mut().set_text("not an address");
+        assert!(!c.commit_override());
+        assert!(c.over_error.is_some());
+        for bad in ["a@example.org, b@example.org", "a@example.org,", "a@example.org;"] {
+            c.over.as_mut().unwrap()[1].0.field_mut().set_text(bad);
+            assert!(!c.commit_override(), "{bad}");
+        }
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("robin@example.org");
+        assert!(c.commit_override());
+        assert_eq!(c.from_override, Some(("Robin".into(), "robin@example.org".into())));
+        // the name from the address when Name is empty, and the address alone kept
+        c.open_override();
+        c.over.as_mut().unwrap()[0].0.field_mut().set_text("");
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("Robin Work <robin@work.example.org>");
+        assert!(c.commit_override());
+        assert_eq!(c.from_override, Some(("Robin Work".into(), "robin@work.example.org".into())));
+        assert!(c.over.is_none() && c.from_chosen);
+    }
+
+    #[test]
     fn find_counts_matches() {
         crate::rte::set_doc(crate::rte::model::Doc::from_text("one two one three one"));
         let mut c = Composer::new("New message", "", &opening("", "", ""));
@@ -793,5 +1549,119 @@ mod tests {
         assert_eq!(c.find_label(), "No results");
         c.close_find();
         assert!(c.find.is_none());
+    }
+
+    /// A composer whose Send raised the outside-recipient warning, laid out as a frame draws it:
+    /// the form's Send and Close under the dialog, the dialog's three parts over it.
+    fn warned() -> Composer {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let mut c = Composer::new("New message", "", &opening("ivo@example.com", "", "Plans"));
+        let ext = vec!["ivo@example.com".to_string()];
+        c.warn = SendWarn::classify("This message goes outside your organisation to ivo@example.com (To). Press Send again to send anyway.", None, &ext);
+        c.parts.push((Part::Close, Rect::new(900.0, 60.0, 32.0, 32.0)));
+        c.parts.push((Part::Send, Rect::new(300.0, 700.0, 96.0, 32.0)));
+        c.parts.push((Part::WarnDont, Rect::new(380.0, 400.0, 300.0, 32.0)));
+        c.parts.push((Part::WarnBack, Rect::new(520.0, 470.0, 130.0, 32.0)));
+        c.parts.push((Part::WarnSend, Rect::new(660.0, 470.0, 120.0, 32.0)));
+        assert!(modal_open(&c));
+        c
+    }
+
+    fn key(name: mdshared_ui::keys::KeyName, ctrl: bool) -> mdshared_ui::host::Event {
+        let mods = mdshared_ui::keys::Mods { ctrl, ..Default::default() };
+        mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods, text: None, repeat: false })
+    }
+
+    #[test]
+    fn the_send_warning_takes_every_key_wherever_the_keyboard_was() {
+        use mdshared_ui::keys::KeyName;
+        // the keyboard was in the list (or the rail, the title row) when the dialog came: the
+        // window hands every key to the dialog first, and the composer's focus plays no part
+        let mut c = warned();
+        // Delete and `e` (the list's delete and archive) are nothing: no part acts, none leaks
+        assert_eq!(c.warn_event(&key(KeyName::Delete, false)), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&key(KeyName::Char('e'), false)), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&key(KeyName::Char('g'), false)), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&key(KeyName::Char('i'), false)), WarnDo::Take(false));
+        // Ctrl+Enter (the composer's send, from anywhere) never sends past the dialog
+        assert_eq!(c.warn_event(&key(KeyName::Enter, true)), WarnDo::Take(false));
+        assert!(c.warn.is_some());
+        // Escape is Back to editing
+        assert_eq!(c.warn_event(&key(KeyName::Escape, false)), WarnDo::Act(Part::WarnBack));
+        // Enter presses the focused button: Back to editing at first (an Enter meant for the list
+        // does not send), Send anyway only where Tab took it
+        let mut c = warned();
+        assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnBack));
+        assert_eq!(c.warn_event(&key(KeyName::Space, false)), WarnDo::Act(Part::WarnBack));
+        assert_eq!(c.warn_event(&key(KeyName::Tab, false)), WarnDo::Take(true));
+        assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnSend);
+        assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnSend));
+        assert_eq!(c.warn_event(&key(KeyName::Tab, false)), WarnDo::Take(true));
+        assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnDont);
+        assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnDont));
+        assert_eq!(c.warn_event(&key(KeyName::Tab, false)), WarnDo::Take(true));
+        assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnBack, "Tab cycles the three");
+        // a held Enter repeating does not send
+        let held = mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Enter), mods: Default::default(), text: None, repeat: true });
+        assert_eq!(c.warn_event(&held), WarnDo::Take(false));
+        // typed text goes nowhere either
+        assert_eq!(c.warn_event(&mdshared_ui::host::Event::Text("e".into())), WarnDo::Take(false));
+    }
+
+    #[test]
+    fn the_send_warning_takes_every_press_and_only_its_own_parts_act() {
+        use mdshared_ui::host::{Button, Event};
+        let mut c = warned();
+        let click = |c: &mut Composer, x: f32, y: f32| {
+            let a = c.warn_event(&Event::Press { x, y, button: Button::Left, clicks: 1 });
+            let b = c.warn_event(&Event::Release { x, y, button: Button::Left });
+            (a, b)
+        };
+        // a click on the list (beside the composer), the sidebar, the rail, the title row's search
+        for (x, y) in [(150.0, 300.0), (40.0, 200.0), (10.0, 100.0), (500.0, 12.0)] {
+            assert_eq!(click(&mut c, x, y), (WarnDo::Take(false), WarnDo::Take(false)), "{x},{y}");
+        }
+        // the composer's own Send and Close under the dialog do nothing either
+        assert_eq!(click(&mut c, 310.0, 710.0), (WarnDo::Take(false), WarnDo::Take(false)));
+        assert_eq!(click(&mut c, 910.0, 70.0), (WarnDo::Take(false), WarnDo::Take(false)));
+        // a right press (the list's context menu) and the wheel are the dialog's too
+        assert_eq!(c.warn_event(&Event::Press { x: 150.0, y: 300.0, button: Button::Right, clicks: 1 }), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&Event::Wheel { dx: 0.0, dy: -48.0, precise: false }), WarnDo::Take(false));
+        // a press on Send anyway let go elsewhere is not a click
+        c.warn_event(&Event::Press { x: 670.0, y: 480.0, button: Button::Left, clicks: 1 });
+        assert_eq!(c.warn_event(&Event::Release { x: 150.0, y: 300.0, button: Button::Left }), WarnDo::Take(false));
+        assert!(c.warn.is_some());
+        // its own parts do act
+        assert_eq!(click(&mut c, 400.0, 410.0).1, WarnDo::Act(Part::WarnDont));
+        assert_eq!(click(&mut c, 530.0, 480.0).1, WarnDo::Act(Part::WarnBack));
+        assert_eq!(click(&mut c, 670.0, 480.0).1, WarnDo::Act(Part::WarnSend));
+        // what is the window's own still is
+        assert_eq!(c.warn_event(&Event::CloseRequested), WarnDo::Window);
+        assert_eq!(c.warn_event(&Event::Resize { w: 1200.0, h: 800.0 }), WarnDo::Window);
+        // with the dialog gone nothing is the dialog's
+        c.warn = None;
+        assert_eq!(c.warn_event(&Event::Press { x: 150.0, y: 300.0, button: Button::Left, clicks: 1 }), WarnDo::Window);
+    }
+
+    #[test]
+    fn a_double_click_does_not_send_past_a_second_warning() {
+        use mdshared_ui::host::{Button, Event};
+        let mut c = warned();
+        // the second press of a double click on Send anyway starts nothing, so its release acts on nothing
+        c.warn_event(&Event::Press { x: 670.0, y: 480.0, button: Button::Left, clicks: 2 });
+        assert_eq!(c.warn_event(&Event::Release { x: 670.0, y: 480.0, button: Button::Left }), WarnDo::Take(false));
+        c.warn_event(&Event::Press { x: 670.0, y: 480.0, button: Button::Left, clicks: 1 });
+        assert_eq!(c.warn_event(&Event::Release { x: 670.0, y: 480.0, button: Button::Left }), WarnDo::Act(Part::WarnSend));
+    }
+
+    #[test]
+    fn the_arrows_never_reach_send_anyway() {
+        use mdshared_ui::keys::KeyName;
+        for name in [KeyName::Right, KeyName::Down, KeyName::Left, KeyName::Up] {
+            let mut c = warned();
+            assert_eq!(c.warn_event(&key(name, false)), WarnDo::Take(true));
+            assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnBack);
+            assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnBack));
+        }
     }
 }

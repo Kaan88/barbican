@@ -29,6 +29,10 @@ pub enum Cmd {
     DownloadAll,
     OpenAtt(usize),
     SaveAtt(usize),
+    /// The list's Select all (the list head's menu).
+    SelectAll,
+    /// Mark all of the list read (on the server, past the loaded rows).
+    MarkAllRead,
 }
 
 /// Why the page's own picture was asked for.
@@ -510,7 +514,7 @@ impl Shell {
     // ---------------- actions ----------------
 
     /// The open message's id, or the list's selection.
-    fn targets(&self, from_list: bool) -> Vec<String> {
+    pub(super) fn targets(&self, from_list: bool) -> Vec<String> {
         if from_list {
             self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
         } else {
@@ -648,6 +652,15 @@ impl Shell {
                 _ => {}
             }
         }
+        match crate::shortcuts::mail_key_action(&text) {
+            Some("tag-menu") => {
+                let at = if from_list { self.pointer } else { self.reader.tool_rect(Tool::Tag).map(|r| (r.x, r.bottom())).unwrap_or(self.pointer) };
+                self.tag_menu(cx, from_list, at);
+                return true;
+            }
+            Some("move-menu") => { self.open_picker(cx, from_list); return true; }
+            _ => {}
+        }
         match actions::key_do(&text) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
@@ -672,7 +685,7 @@ impl Shell {
 
     // ---------------- menus ----------------
 
-    fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
+    pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
@@ -766,6 +779,8 @@ impl Shell {
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
+            Cmd::MarkAllRead => self.mark_all_read(cx),
+            Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
         }
         cx.request_redraw_all();
     }
