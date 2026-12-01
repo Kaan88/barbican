@@ -134,6 +134,20 @@ impl FolderTree {
         out
     }
 
+    /// How many group breaks the folded strip draws before button `i`: the system folders, the
+    /// user's folders and the tags are three groups with a line between them (the mockup's `.hr`).
+    pub fn strip_breaks(&self, i: usize) -> usize {
+        // the folders at the root are the system group; a section's children are a group each
+        let mut groups = Vec::new();
+        for (g, k) in self.outline.children(None).iter().enumerate() {
+            match k {
+                Key::Section(_) => groups.extend(self.outline.children(Some(k)).iter().map(|_| g + 1)),
+                _ => groups.push(0),
+            }
+        }
+        groups.get(..=i.min(groups.len().saturating_sub(1))).unwrap_or(&[]).windows(2).filter(|w| w[0] != w[1]).count()
+    }
+
     /// The unread count shown for a node (folders only; a folded parent adds its subtree's, as
     /// Bulwark's sidebar does for a collapsed folder).
     pub fn unread(&self, k: &Key) -> i64 {

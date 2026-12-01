@@ -50,8 +50,9 @@ pub struct Metrics {
     pub indent: f32,
     pub chevron: f32,
     pub icon: f32,
-    /// One button of the folded strip and the pitch between them.
+    /// One button of the folded strip (36 high, 40 wide) and the pitch between them.
     pub strip_btn: f32,
+    pub strip_btn_w: f32,
     pub strip_pitch: f32,
     /// A small count badge (rail and strip) and a dot.
     pub badge_h: f32,
@@ -115,8 +116,9 @@ impl Metrics {
         chevron: 12.0,
         icon: 16.0,
         strip_btn: 36.0,
+        strip_btn_w: 40.0,
         strip_pitch: 38.0,
-        badge_h: 16.0,
+        badge_h: 18.0,
         dot: 6.0,
         radius: 5.0,
         text: 13.0,

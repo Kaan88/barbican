@@ -25,6 +25,7 @@ pub mod composer;
 pub mod files_page;
 pub mod demo;
 pub mod desk;
+pub mod empty;
 pub mod fieldstyle;
 pub mod folder_tree;
 pub mod icons;

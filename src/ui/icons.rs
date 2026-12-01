@@ -52,6 +52,8 @@ pub const PEOPLE: &str = "M3.5 5.5a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0zM1.5 
 pub const USER: &str = "M5.5 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM3 14c.4-2.7 2.4-4.2 5-4.2s4.6 1.5 5 4.2";
 /// invented
 pub const SIGN_OUT: &str = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3M10.5 5l3 3-3 3M13.5 8H6";
+/// the mockups' ic-check-circle
+pub const CHECK_CIRCLE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM5.3 8.2l1.8 1.8 3.6-3.6";
 /// toolkit glyph.rs
 pub const CHECK: &str = "M3 8.5l3.2 3.2L13 5";
 /// toolkit glyph.rs

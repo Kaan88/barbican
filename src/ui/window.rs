@@ -14,6 +14,7 @@ mod list_head;
 mod reading;
 mod settings_view;
 mod system;
+mod toasts;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
@@ -100,6 +101,8 @@ enum Target {
     Comp(super::composer::Part),
     /// The status line's Undo link (undo send).
     Undo,
+    /// The close button of a toast (its key).
+    ToastClose(u64),
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
 }
@@ -178,6 +181,8 @@ pub struct Shell {
     blink: Option<Duration>,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
+    /// The status line's text as toasts (`window/toasts.rs`).
+    toasts: toasts::Toasts,
     /// The message list, the reader and how they are placed (Settings > Reading pane:
     /// right, or off, where an opened message takes the list's place until Back).
     mlist: MessageList,
@@ -319,6 +324,7 @@ impl Shell {
             blink: None,
             shots: Vec::new(),
             status: String::new(),
+            toasts: toasts::Toasts::new(),
             mlist: MessageList::new(mail::row_height(&settings::Settings::load()), m.list_head),
             reader: Reader::new(),
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
@@ -1122,7 +1128,7 @@ impl Shell {
         // the search field's hit comes before the title row's, which takes the rest of the row
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
-        if self.undo_offered() && self.comp.undo_link.is_some_and(|r| r.contains(x, y)) { return Some(Target::Undo); }
+        if let Some(t) = self.toast_at(x, y) { return Some(t); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
@@ -1147,7 +1153,7 @@ impl Shell {
                 let s = layout::strip_parts(f.side, &self.m);
                 if s.compose.contains(x, y) { return Some(Target::Compose); }
                 if s.unfold.contains(x, y) { return Some(Target::Fold); }
-                return (0..self.tree.strip().len()).map(|i| (i, layout::strip_item(s.items, &self.m, i)))
+                return (0..self.tree.strip().len()).map(|i| (i, self.strip_rect(s.items, i)))
                     .find(|(_, r)| r.contains(x, y) && r.bottom() <= s.items.bottom()).map(|(i, _)| Target::Strip(i));
             }
             let s = self.side_parts(f.side);
@@ -1191,7 +1197,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::ToastClose(_) => return None,
         })
     }
 
@@ -1317,6 +1323,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::ToastClose(k) => self.close_toast(k),
             Target::ListHead(p) => self.head_part(cx, p),
             _ => {}
         }
@@ -1327,7 +1334,7 @@ impl Shell {
     fn press_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize, x: f32, clicks: u32) {
         let Some(row) = self.tree.outline.visible().get(i).cloned() else { return };
         let area = self.side_parts(self.frame(cx).side).tree;
-        let chev = if top_system(&row) { tail_chevron(area, &self.m) } else { Rect::new(area.x + 4.0 + row.depth as f32 * self.m.indent, 0.0, 18.0, 1.0) };
+        let chev = if top_system(&row) { tail_chevron(area, &self.m) } else { Rect::new(area.x + 6.0 + (row.depth.max(1) - 1) as f32 * self.m.indent, 0.0, 20.0, 1.0) };
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         match &row.id {
             Key::Section(_) => { self.tree.outline.toggle(&row.id); }
@@ -1353,7 +1360,7 @@ impl Shell {
         if let Some(a) = self.accounts.get(self.active) {
             items.push(Item::new(Pick::Acct(Acct::SignOut), menu::escape_access(&format!("Sign out of {}", a.email))).icon(icons::SIGN_OUT).sep().into());
         }
-        let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(260.0);
+        let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(330.0);
         m.set_high_contrast(high_contrast);
         self.menu = Some(m);
     }
@@ -1735,6 +1742,9 @@ impl Shell {
             },
             "screenshot" => "usage: screenshot PATH".into(),
             "shell" => self.describe(cx).to_string(),
+            // says `rest` on the status line, so as a toast (the toasts' probes)
+            "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
+            "toast" => "usage: toast TEXT".into(),
             "fold" => {
                 let want = match rest { "on" => true, "off" => false, _ => !self.folded() };
                 if want != self.folded() { self.toggle_fold(cx); }
@@ -2000,7 +2010,7 @@ impl Shell {
             Fid::Tree if self.folded() => {
                 let s = layout::strip_parts(f.side, &self.m);
                 let i = self.tree.outline.selected().and_then(|k| self.tree.strip().iter().position(|x| x == k))?;
-                Some(layout::strip_item(s.items, &self.m, i))
+                Some(self.strip_rect(s.items, i))
             }
             Fid::Tree => {
                 let area = self.side_parts(f.side).tree;
@@ -2023,7 +2033,7 @@ impl Shell {
         let m = self.m;
         p.fill(f.title, pal.title);
         cx.frost(p, f.title);
-        p.icon(icons::MAIL, m.mark_icon, 24.0, f.title.cy(), pal.accent);
+        p.icon(icons::MAIL, m.mark_icon, 22.0, f.title.cy(), pal.accent);
         p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "Barbican", pal.text, m.mark_w - 44.0);
         if let Some(r) = f.search {
             let look = field::Look {
@@ -2064,18 +2074,28 @@ impl Shell {
     }
 
     /// A count pill at the top right of a square button.
-    fn small_badge(&self, p: &mut Painter, btn: Rect, n: i64, strong: bool) {
+    /// The kit's `.badge`: 18 high, 11 px semibold, 5 of padding, a pill in the accent (`strong`) or
+    /// the hover fill and muted text (`.quiet`); on the rail 2 under the button's top and 1 inside
+    /// its right edge, on the folded strip 1 under and 2 outside it.
+    fn small_badge(&self, p: &mut Painter, btn: Rect, n: i64, strong: bool, strip: bool) {
         if n <= 0 { return; }
         let text = if n > 999 { "999+".to_string() } else { n.to_string() };
-        let w = (p.measure(Face::Semibold, 10.0, &text) + 8.0).max(self.m.badge_h);
-        let r = Rect::new(btn.right() - w + 4.0, btn.y - 3.0, w, self.m.badge_h);
+        let w = (p.measure(Face::Semibold, 11.0, &text) + 10.0).max(self.m.badge_h);
+        let (dy, right) = if strip { (1.0, btn.right() + 2.0) } else { (2.0, btn.right() - 1.0) };
+        let r = Rect::new(right - w, btn.y + dy, w, self.m.badge_h);
         let pal = self.col.pal;
         if strong {
             p.rbox(r, r.h / 2.0, pal.accent);
-            p.text_center(Face::Semibold, 10.0, r, &text, pal.on_accent);
+            p.text_center(Face::Semibold, 11.0, r, &text, pal.on_accent);
         } else {
-            p.text_center(Face::Semibold, 10.0, r, &text, pal.muted);
+            p.rbox(r, r.h / 2.0, pal.hover);
+            p.text_center(Face::Semibold, 11.0, r, &text, pal.muted);
         }
+    }
+
+    /// Where the folded strip's button `i` is (its group breaks counted).
+    fn strip_rect(&self, items: Rect, i: usize) -> Rect {
+        layout::strip_item(items, &self.m, i, self.tree.strip_breaks(i))
     }
 
     fn avatar(&self, p: &mut Painter, r: Rect, name: &str) {
@@ -2101,10 +2121,12 @@ impl Shell {
             let on = it == self.view && (it.is_view() || it == RailItem::Settings);
             self.button_fill(p, r, t, on);
             if on {
-                p.rbox(Rect::new(f.rail.x + 3.0, r.y + m.mark_bar_inset, m.mark_bar_w, r.h - 2.0 * m.mark_bar_inset), 1.5, pal.accent);
+                // the kit's .rail-btn.on::before: inside the button's left edge, 12 from its ends
+                p.rbox(Rect::new(r.x, r.y + 12.0, m.mark_bar_w, r.h - 24.0), 1.5, pal.accent);
             }
-            p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), pal.text);
-            if it == RailItem::Mail { self.small_badge(p, r, inbox_unread, true); }
+            // muted, the selected one in the text colour (the kit's .rail-btn, .rail-btn.on)
+            p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), if on { pal.text } else { pal.muted });
+            if it == RailItem::Mail { self.small_badge(p, r, inbox_unread, true, false); }
         }
     }
 
@@ -2124,8 +2146,8 @@ impl Shell {
             self.avatar(p, av, &a.name);
             let tx = av.right() + 10.0;
             let tw = s.head.right() - 28.0 - tx;
-            p.text(Face::Semibold, m.text, tx, s.head.cy() - 8.0, &a.name, pal.text, tw);
-            p.text(Face::Ui, m.text_small, tx, s.head.cy() + 9.0, &a.email, pal.muted, tw);
+            p.text(Face::Semibold, m.text, tx, s.head.cy() - 9.0, &a.name, pal.text, tw);
+            p.text(Face::Ui, m.text_small, tx, s.head.cy() + 8.0, &a.email, pal.muted, tw);
             p.icon(glyph::DOWN, 12.0, s.head.right() - 14.0, s.head.cy(), pal.muted);
         }
         self.draw_compose(p, s.compose, false);
@@ -2143,41 +2165,46 @@ impl Shell {
             if !matches!(row.id, Key::Section(_)) {
                 pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
             }
-            let x = b.x + 4.0 + row.depth as f32 * m.indent;
+            let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as
             // the mockups: their icons line up, and one with subfolders has its chevron at the
             // row's end instead, left of the count
             let top = top_system(row);
             let tail = if top && row.has_children { m.chevron + 10.0 } else { 0.0 };
-            let chev_cx = if top { tail_chevron(b, &m).cx() } else { x + 8.0 };
+            // the kit's .row: 10 of padding, a 12 px chevron, 10 gap, the 16 px icon, 10 gap, the
+            // text; a row below a section (depth 1) has its chevron centre at 16 and its icon
+            // centre at 40, each level 18 further; a top system folder's icon centre is at 18
+            let chev_cx = if top { tail_chevron(b, &m).cx() } else { b.x + 16.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let id = format!("tree:{:?}", row.id);
             if row.has_children {
                 glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = if top { x + 9.0 } else { x + 26.0 };
-            let text_x = icon_cx + 14.0;
+            let icon_cx = if top || matches!(row.id, Key::Tag(_)) { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
+            let text_x = icon_cx + 18.0;
             match &row.id {
                 Key::Section(sec) => {
-                    p.text(Face::Semibold, m.text_small, x + 20.0, b.cy(), sec.label(), pal.muted, b.right() - x - 24.0);
+                    p.text(Face::Semibold, m.text_small, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
                 }
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
                     p.rbox(Rect::new(icon_cx - 4.0, b.cy() - 4.0, 8.0, 8.0), 4.0, c);
-                    p.text(Face::Ui, m.text, text_x, b.cy(), &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
+                    p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
                 Key::Folder(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
-                    p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else { pal.text });
+                    // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
+                    p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
                     let inbox = mail::mailbox_role(fid) == "inbox";
-                    let face = if unread > 0 { Face::Semibold } else { Face::Ui };
-                    p.text(face, m.text, text_x, b.cy(), &folder.name, if folder.muted { pal.muted } else { pal.text }, b.right() - tail - text_x - cw - 4.0);
+                    // the mockups' names are regular, only an unread Inbox's count is semibold
+                    let face = Face::Ui;
+                    p.text(face, m.text, text_x, b.cy() - 1.0, &folder.name, if folder.muted { pal.muted } else { pal.text }, b.right() - tail - text_x - cw - 6.0);
                     if !count.is_empty() {
                         // the mockups: the count is muted, but an unread Inbox's is the accent
                         let (face, c) = if unread > 0 && inbox { (Face::Semibold, pal.accent) } else { (Face::Ui, pal.muted) };
-                        p.text_right(face, m.text_small, b.right() - tail - 8.0, b.cy(), &count, c);
+                        p.text_right(face, m.text_small, b.right() - tail - 10.0, b.cy() - 1.0, &count, c);
                     }
                 }
             }
@@ -2193,11 +2220,11 @@ impl Shell {
         if let Some(meter) = s.meter {
             let (text, frac) = crate::glance::quota_meter(self.storage);
             let bar = layout::meter_bar(meter);
-            let ty = bar.y - 6.0 - 8.0;
+            let ty = bar.y - 6.0 - 9.0;
             p.text(Face::Ui, 12.0, meter.x, ty, "Storage", pal.muted, 60.0);
             p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
             if frac >= 0.0 {
-                p.rbox(bar, 2.0, pal.line);
+                p.rbox(bar, 2.0, mix(pal.line, pal.text, 0.18));
                 if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
             }
         }
@@ -2211,7 +2238,7 @@ impl Shell {
             p.icon(icons::EDIT, self.m.icon, r.cx(), r.cy(), pal.on_accent);
         } else {
             p.icon(icons::EDIT, self.m.icon, r.x + 20.0, r.cy(), pal.on_accent);
-            p.text(Face::Semibold, self.m.text, r.x + 36.0, r.cy(), "Compose", pal.on_accent, r.w - 40.0);
+            p.text(Face::Semibold, self.m.text, r.x + 36.0, r.cy() - 1.0, "Compose", pal.on_accent, r.w - 40.0);
         }
     }
 
@@ -2223,12 +2250,16 @@ impl Shell {
         let strip = self.tree.strip();
         let clip = p.clip(s.items);
         for (i, k) in strip.iter().enumerate() {
-            let r = layout::strip_item(s.items, &m, i);
+            let r = self.strip_rect(s.items, i);
             if r.y > s.items.bottom() { break; }
+            if i > 0 && self.tree.strip_breaks(i) > self.tree.strip_breaks(i - 1) {
+                // the group break: a 28 px line, 7 above the button (the kit's .hr, margin 6)
+                p.fill(Rect::new(s.items.cx() - 14.0, r.y - 7.0, 28.0, 1.0), pal.line);
+            }
             let selected = self.tree.outline.selected() == Some(k);
             self.button_fill(p, r, Target::Strip(i), selected);
             if selected {
-                p.rbox(Rect::new(f.side.x + 2.0, r.y + m.mark_bar_inset, m.mark_bar_w, r.h - 2.0 * m.mark_bar_inset), 1.5, pal.accent);
+                p.rbox(Rect::new(r.x, r.y + 7.0, m.mark_bar_w, r.h - 14.0), 1.5, pal.accent);
             }
             match k {
                 Key::Tag(t) => {
@@ -2237,9 +2268,9 @@ impl Shell {
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();
-                    p.icon(folder_icon(&folder.icon), m.icon, r.cx(), r.cy(), pal.text);
+                    p.icon(folder_icon(&folder.icon), m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
                     let inbox = mail::mailbox_role(id) == "inbox";
-                    self.small_badge(p, r, self.tree.unread(k), inbox);
+                    self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
                 Key::Section(_) => {}
             }
@@ -2254,13 +2285,27 @@ impl Shell {
         let Some(Target::Strip(i)) = self.hover else { return };
         let Some(k) = self.tree.strip().get(i).cloned() else { return };
         let s = layout::strip_parts(f.side, &self.m);
-        let r = layout::strip_item(s.items, &self.m, i);
+        let r = self.strip_rect(s.items, i);
         let n = self.tree.unread(&k);
         let text = if n > 0 { format!("{} \u{b7} {n}", self.tree.label(&k)) } else { self.tree.label(&k) };
         let mut tip = Bubble::tip(p, &text, r, w, h);
         tip.rect.x = r.right() + 6.0;
         tip.rect.y = (r.cy() - tip.rect.h / 2.0).round();
         tip.draw(p, &self.col.pal);
+    }
+
+    /// The content's border (the kit's `.content`): a 1 px line along its top and, with the split
+    /// line at its left, a corner of radius 8 (`--radius-card`) where they meet.
+    fn draw_content_edge(&self, p: &mut Painter, f: &Frame) {
+        let pal = self.col.pal;
+        let (x, y) = (f.content.x - layout::SPLIT, f.content.y - layout::CONTENT_TOP);
+        let r = 8.0;
+        p.fill(Rect::new(x + r, y, (f.content.right() - x - r).max(0.0), 1.0), pal.line);
+        let corner = Rect::new(x, y, r + 1.0, r + 1.0);
+        let clip = p.clip(corner);
+        p.fill(corner, pal.title);
+        p.frame(Rect::new(x, y, 4.0 * r, 4.0 * r), r, pal.page, pal.line);
+        p.restore(clip);
     }
 
     fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool) {
@@ -2303,27 +2348,6 @@ impl Shell {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
             splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
         }
-        // a line for what is not built yet (the reader's actions), over the foot of the content
-        self.comp.undo_link = None;
-        if !self.status.is_empty() {
-            // a sent message held for undo: an Undo link after the line (Bulwark's toast action)
-            let undo = self.undo_offered();
-            let link_w = if undo { p.measure(Face::Semibold, m.text_small, "Undo") + 20.0 } else { 0.0 };
-            let tw = p.measure(Face::Ui, m.text_small, &self.status);
-            let w = (tw + 28.0 + link_w).min(f.content.w - 24.0);
-            let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 44.0, w, 30.0);
-            p.shadow(r, 6.0, pal.dark);
-            p.frame(r, 6.0, pal.popup, pal.line);
-            if undo {
-                p.text(Face::Ui, m.text_small, r.x + 14.0, r.cy(), &self.status, pal.text, r.w - 28.0 - link_w);
-                let lr = Rect::new(r.right() - link_w - 6.0, r.y + 3.0, link_w, r.h - 6.0);
-                if self.hover == Some(Target::Undo) { p.rbox(lr, 4.0, pal.hover); }
-                p.text_center(Face::Semibold, m.text_small, lr, "Undo", pal.accent);
-                self.comp.undo_link = Some(lr);
-            } else {
-                p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
-            }
-        }
     }
 
     /// The list pane: its head (the folder's name or the search, the counts), the rows.
@@ -2341,8 +2365,15 @@ impl Shell {
         mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
         // over the list's own fill, until the list draws its own empty state (A5)
         if self.mlist.rows.is_empty() {
-            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
-            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
+            if mail::list_loading() {
+                p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), "Loading\u{2026}", pal.muted);
+            } else if self.searching.is_some() {
+                super::empty::draw(p, &pal, &m, body, icons::SEARCH, "Nothing found", "No message matches your search.");
+            } else {
+                let inbox = matches!(self.tree.outline.selected(), Some(Key::Folder(id)) if mail::mailbox_role(id) == "inbox");
+                let (head, text) = if inbox { ("All done", "Nothing left in the Inbox. New mail shows up here.") } else { ("No messages", "Nothing in this folder yet.") };
+                super::empty::draw(p, &pal, &m, body, if inbox { icons::CHECK_CIRCLE } else { icons::MAIL }, head, text);
+            }
             if self.pane_off && self.searching.is_none() { return; }
         }
         if self.pane_off {
@@ -2367,9 +2398,9 @@ fn top_system(row: &mdshared_ui::outline::Row<Key>) -> bool { row.depth == 0 && 
 /// The chevron of a top-level system folder with subfolders: at the row's end (x span of `r`).
 fn tail_chevron(r: Rect, m: &Metrics) -> Rect { Rect::new(r.right() - m.chevron - 10.0, r.y, m.chevron + 10.0, r.h) }
 
-/// The drawn row inside a row's pitch.
+/// The drawn row inside a row's pitch: at its top, the pitch's 2 px gap below (the kit's .row margin-bottom).
 fn row_box(r: Rect, m: &Metrics) -> Rect {
-    Rect::new(r.x, r.y + ((m.row_pitch - m.row_h) / 2.0).floor(), r.w, m.row_h)
+    Rect::new(r.x, r.y, r.w, m.row_h)
 }
 
 fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
@@ -2644,6 +2675,7 @@ impl App for Shell {
                     let _ = reply.send("error: no whole frame was drawn within 5 s".into());
                 }
             }
+            Some(Timer::Toast) => self.toast_tick(cx),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
@@ -2719,6 +2751,7 @@ impl App for Shell {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc);
             }
+            if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
         }
         // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
         // a second ring around it would double the edge)
@@ -2728,6 +2761,8 @@ impl App for Shell {
         }
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }
         if self.list_shown() { self.draw_head_tip(p, w, h); }
+        self.sync_toasts(cx);
+        self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));

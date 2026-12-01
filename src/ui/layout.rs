@@ -56,15 +56,21 @@ fn write_atomic(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, p).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
+/// The 1 px line between two panes (the mockups' `.split`): the last pixel of the left pane's rect.
+pub const SPLIT: f32 = 1.0;
+
+/// The content's top border: the panes under the title row start this far below it.
+pub const CONTENT_TOP: f32 = 1.0;
+
 /// The two splitters as made at first, before a saved line is applied: the sidebar holds its
 /// width, closes when dragged far into its least size and folds to the icon strip; the list
-/// holds its width.
+/// holds its width. Each held width includes the 1 px `SPLIT` line at its right.
 pub fn splitters(m: &Metrics) -> (Splitter, Splitter) {
-    let side = Splitter::new(Hold::A(m.sidebar_w))
+    let side = Splitter::new(Hold::A(m.sidebar_w + SPLIT))
         .min(m.sidebar_min, m.list_min)
         .snaps(Side::A)
-        .collapses_to(Side::A, m.strip_w);
-    let list = Splitter::new(Hold::A(m.list_w)).min(m.list_min, m.reader_min);
+        .collapses_to(Side::A, m.strip_w + SPLIT);
+    let list = Splitter::new(Hold::A(m.list_w + SPLIT)).min(m.list_min, m.reader_min);
     (side, list)
 }
 
@@ -92,6 +98,9 @@ pub fn body(w: f32, h: f32, m: &Metrics) -> Rect {
 pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> Frame {
     let body = body(w, h, m);
     let (side_r, side_grip, content) = side.rects(body, Axis::Horizontal);
+    // the mockups' .content has a 1 px border at its top (and its left, the split line): the
+    // panes start one row under the title row's foot
+    let content = Rect::new(content.x, content.y + CONTENT_TOP, content.w, (content.h - CONTENT_TOP).max(0.0));
     let (list_r, list_grip, reader) = list.rects(content, Axis::Horizontal);
     Frame {
         title: Rect::new(0.0, 0.0, w, m.title_h),
@@ -110,8 +119,10 @@ pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> F
 /// the default width or wider leaves the field where the default sidebar puts it (294: the
 /// mockups' shell-sidebar-folded). Folding a narrower one lets it follow the content.
 pub fn search_anchor(m: &Metrics, side: &Splitter, content_x: f32) -> f32 {
-    let open_w = match side.hold() { Hold::A(w) => w, _ => m.sidebar_w };
-    if side.collapsed().is_some() && open_w >= m.sidebar_w { m.rail_w + m.sidebar_w } else { content_x }
+    let open_w = match side.hold() { Hold::A(w) => w, _ => m.sidebar_w + SPLIT };
+    // the field starts where the title row's app mark ends, one left of the content: the 1 px
+    // split between the panes belongs to the sidebar's rect, not to the field's offset
+    (if side.collapsed().is_some() && open_w >= m.sidebar_w + SPLIT { m.rail_w + m.sidebar_w + SPLIT } else { content_x }) - SPLIT
 }
 
 /// The title row's search field: over the content (the mockups line it up with the list), after
@@ -169,7 +180,7 @@ impl RailItem {
 pub fn rail_items(rail: Rect, m: &Metrics) -> Vec<(RailItem, Rect)> {
     let x = rail.x + ((rail.w - m.rail_btn) / 2.0).round();
     let mut out: Vec<(RailItem, Rect)> = RailItem::TOP.iter().enumerate()
-        .map(|(i, &it)| (it, Rect::new(x, rail.y + 6.0 + i as f32 * m.rail_pitch, m.rail_btn, m.rail_btn))).collect();
+        .map(|(i, &it)| (it, Rect::new(x, rail.y + 2.0 + i as f32 * m.rail_pitch, m.rail_btn, m.rail_btn))).collect();
     let n = RailItem::FOOT.len() as f32;
     out.extend(RailItem::FOOT.iter().enumerate()
         .map(|(i, &it)| (it, Rect::new(x, rail.bottom() - 10.0 - (n - i as f32) * m.rail_pitch + (m.rail_pitch - m.rail_btn), m.rail_btn, m.rail_btn))));
@@ -199,18 +210,22 @@ pub const METER_H: f32 = 46.0;
 pub fn meter_bar(meter: Rect) -> Rect { Rect::new(meter.x, meter.bottom() - 14.0, meter.w, 4.0) }
 
 pub fn side_parts(side: Rect, m: &Metrics, head_on: bool, meter_on: bool) -> SideParts {
-    let pad = m.side_pad;
-    let inner_w = (side.w - 2.0 * pad).max(0.0);
-    let head = if head_on { Rect::new(side.x + pad, side.y + 2.0, inner_w, m.head_h) } else { Rect::new(side.x + pad, side.y, inner_w, 0.0) };
+    // the mockups' .sidebar: padding 2 / 8 / 10 / 4, inside the rect less its 1 px split line
+    let (pad_l, pad_r) = (4.0, m.side_pad);
+    let inner_w = (side.w - SPLIT - pad_l - pad_r).max(0.0);
+    let x = side.x + pad_l;
+    let head = if head_on { Rect::new(x, side.y + 2.0, inner_w, m.head_h) } else { Rect::new(x, side.y, inner_w, 0.0) };
     // the head 2 under the title row (its 32 px avatar at y 50); Compose 6 under the title row
-    // with the head off (y 46), 4 under the head with it on (y 94)
+    // with the head off (y 46), 4 under the head with it on (y 94); both 2 right of the rows
+    // (the mockups' hstack padding-left 2) and half the rows' width less that
     let compose_y = if head_on { head.bottom() + 4.0 } else { side.y + 6.0 };
-    let compose = Rect::new(side.x + pad, compose_y, (inner_w * 0.5).clamp(96.0, 140.0).min(inner_w), m.compose_h);
-    let tree_y = compose.bottom() + 10.0;
-    let meter = meter_on.then(|| Rect::new(side.x + 10.0, side.bottom() - METER_H, (side.w - 20.0).max(0.0), METER_H));
+    let compose = Rect::new(x + 2.0, compose_y, ((inner_w - 2.0) * 0.5).clamp(96.0, 140.0).min(inner_w), m.compose_h);
+    // the compose row's 6 under it and the scroll area's 6 margin: the first row at 138 (head on)
+    let tree_y = compose.bottom() + 12.0;
+    let meter = meter_on.then(|| Rect::new(x + 10.0, side.bottom() - METER_H, (inner_w - 20.0).max(0.0), METER_H));
     let foot_y = meter.map(|r| r.y).unwrap_or(side.bottom()) - m.foot_h;
-    let tree = Rect::new(side.x + pad, tree_y, inner_w, (foot_y - tree_y).max(0.0));
-    let fold = Rect::new(side.x + pad, foot_y + ((m.foot_h - m.strip_btn) / 2.0).round(), m.strip_btn, m.strip_btn);
+    let tree = Rect::new(x, tree_y, inner_w, (foot_y - tree_y).max(0.0));
+    let fold = Rect::new(x + 4.0, foot_y + ((m.foot_h - m.strip_btn) / 2.0).round(), m.strip_btn, m.strip_btn);
     SideParts { head, compose, tree, fold, meter }
 }
 
@@ -222,19 +237,27 @@ pub struct StripParts {
     pub unfold: Rect,
 }
 
+/// The mockups' folded `.sidebar`: padding 2 / 6 / 10 / 0, its buttons centred in what is left of
+/// the strip less its split line; Compose 40 x 36 (4 below the title row's padding, 8 above the
+/// rows); the unfold button a 30 px square at the foot.
 pub fn strip_parts(strip: Rect, m: &Metrics) -> StripParts {
-    let x = strip.x + ((strip.w - m.strip_btn) / 2.0).round();
-    let compose = Rect::new(x, strip.y + 6.0, m.strip_btn, m.strip_btn);
-    let unfold = Rect::new(x, strip.bottom() - m.foot_h + ((m.foot_h - m.strip_btn) / 2.0).round(), m.strip_btn, m.strip_btn);
-    let items_y = compose.bottom() + 10.0;
-    let items = Rect::new(strip.x, items_y, strip.w, (unfold.y - 6.0 - items_y).max(0.0));
+    let inner = Rect::new(strip.x, strip.y, (strip.w - SPLIT - 6.0).max(0.0), strip.h);
+    let x = inner.x + ((inner.w - m.strip_btn_w) / 2.0).round();
+    let compose = Rect::new(x, strip.y + 6.0, m.strip_btn_w, m.strip_btn);
+    let unfold = Rect::new(inner.x + ((inner.w - 30.0) / 2.0).round(), strip.bottom() - 10.0 - 30.0, 30.0, 30.0);
+    let items_y = compose.bottom() + 8.0;
+    let items = Rect::new(inner.x, items_y, inner.w, (unfold.y - 6.0 - items_y).max(0.0));
     StripParts { compose, items, unfold }
 }
 
-/// The strip's button number `i` (it may lie past the area's foot: then it is not shown).
-pub fn strip_item(items: Rect, m: &Metrics, i: usize) -> Rect {
-    let x = items.x + ((items.w - m.strip_btn) / 2.0).round();
-    Rect::new(x, items.y + i as f32 * m.strip_pitch, m.strip_btn, m.strip_btn)
+/// What a group break takes in the strip: a 1 px line with 6 above and below (the mockups' `.hr`).
+pub const STRIP_BREAK: f32 = 13.0;
+
+/// The strip's button number `i`, after `breaks` group breaks (it may lie past the area's foot:
+/// then it is not shown).
+pub fn strip_item(items: Rect, m: &Metrics, i: usize, breaks: usize) -> Rect {
+    let x = items.x + ((items.w - m.strip_btn_w) / 2.0).round();
+    Rect::new(x, items.y + i as f32 * m.strip_pitch + breaks as f32 * STRIP_BREAK, m.strip_btn_w, m.strip_btn)
 }
 
 #[cfg(test)]
@@ -249,12 +272,15 @@ mod tests {
         let f = frame(1280.0, 800.0, &M, &side, &list);
         assert_eq!(f.rail.w, M.rail_w);
         assert_eq!(f.side.x, M.rail_w);
-        assert_eq!(f.side.w, M.sidebar_w);
+        // each pane's rect ends with the 1 px split line (the mockups' .split)
+        assert_eq!(f.side.w, M.sidebar_w + SPLIT);
         assert_eq!(f.list.x, f.side.right());
-        assert_eq!(f.list.w, M.list_w);
+        assert_eq!(f.list.w, M.list_w + SPLIT);
         assert_eq!(f.reader.right(), 1280.0);
         assert_eq!(f.reader.bottom(), 800.0);
         assert_eq!(f.side.y, M.title_h);
+        // the content's 1 px top border (the line itself is drawn over the title row's foot)
+        assert_eq!((f.content.y, f.list.y, f.reader.y), (M.title_h + CONTENT_TOP, M.title_h + CONTENT_TOP, M.title_h + CONTENT_TOP));
     }
 
     #[test]
@@ -262,11 +288,11 @@ mod tests {
         let (mut side, list) = splitters(&M);
         side.toggle_collapse(Side::A);
         let f = frame(1280.0, 800.0, &M, &side, &list);
-        assert_eq!(f.side.w, M.strip_w);
-        assert_eq!(f.list.x, M.rail_w + M.strip_w);
+        assert_eq!(f.side.w, M.strip_w + SPLIT);
+        assert_eq!(f.list.x, M.rail_w + M.strip_w + SPLIT);
         // the saved line keeps the open width and the fold
         let line = side.to_setting();
-        assert_eq!(line, format!("a:{};a", M.sidebar_w as i64));
+        assert_eq!(line, format!("a:{};a", (M.sidebar_w + SPLIT) as i64));
         let (mut again, _) = splitters(&M);
         again.apply_setting(&line);
         assert_eq!(again.collapsed(), Some(Side::A));
@@ -288,13 +314,13 @@ mod tests {
         assert_eq!(search_rect(1280.0, &M, 284.0).map(|r| r.x), Some(294.0));
         // folding a sidebar of the first width keeps the field at 294; a narrower one lets it follow
         let (mut side, _) = splitters(&M);
-        assert_eq!(search_anchor(&M, &side, M.rail_w + M.sidebar_w), 284.0);
+        assert_eq!(search_anchor(&M, &side, M.rail_w + M.sidebar_w + SPLIT), 284.0);
         side.toggle_collapse(Side::A);
         assert_eq!(search_anchor(&M, &side, M.rail_w + M.strip_w), 284.0);
         let (mut narrow, _) = splitters(&M);
         narrow.set_position(180.0, 1228.0);
         narrow.toggle_collapse(Side::A);
-        assert_eq!(search_anchor(&M, &narrow, M.rail_w + M.strip_w), M.rail_w + M.strip_w);
+        assert_eq!(search_anchor(&M, &narrow, M.rail_w + M.strip_w), M.rail_w + M.strip_w - SPLIT);
     }
 
     #[test]
@@ -312,7 +338,7 @@ mod tests {
 
     #[test]
     fn sidebar_parts_stack_without_overlap() {
-        let side = Rect::new(52.0, 40.0, 232.0, 760.0);
+        let side = Rect::new(52.0, 40.0, 233.0, 760.0);
         for (head, meter) in [(false, false), (true, false), (false, true), (true, true)] {
             let p = side_parts(side, &M, head, meter);
             assert!(p.head.bottom() <= p.compose.y && p.compose.bottom() <= p.tree.y && p.tree.bottom() <= p.fold.y);
@@ -322,9 +348,13 @@ mod tests {
         assert_eq!(side_parts(side, &M, false, true).compose.y, 46.0);
         assert_eq!(side_parts(side, &M, true, true).compose.y, 94.0);
         assert_eq!(meter_bar(side_parts(side, &M, false, true).meter.unwrap()).y, 786.0);
-        let s = strip_parts(Rect::new(52.0, 40.0, 48.0, 760.0), &M);
+        let s = strip_parts(Rect::new(52.0, 40.0, 53.0, 760.0), &M);
         assert!(s.compose.bottom() < s.items.y && s.items.bottom() < s.unfold.y);
-        assert_eq!(strip_item(s.items, &M, 1).y - strip_item(s.items, &M, 0).y, M.strip_pitch);
+        assert_eq!(strip_item(s.items, &M, 1, 0).y - strip_item(s.items, &M, 0, 0).y, M.strip_pitch);
+        assert_eq!(strip_item(s.items, &M, 1, 1).y - strip_item(s.items, &M, 0, 0).y, M.strip_pitch + STRIP_BREAK);
+        // the mockups: Compose 46..82, the first row at 90, the rows centred at x 75
+        assert_eq!((s.compose.y, s.compose.bottom(), s.compose.x, s.compose.w), (46.0, 82.0, 55.0, 40.0));
+        assert_eq!(strip_item(s.items, &M, 0, 0).y, 90.0);
     }
 
     #[test]

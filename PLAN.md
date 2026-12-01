@@ -788,3 +788,37 @@ live updates while the view is open, a confirm before delete for good.
 * The picker closes only on a press beside it; the streamed upload fails when the file cannot be
   read again; the download's part file is a `PartGuard`; a vanished move target is no move; a
   reload asked while one runs follows it; the Move list has the keys while open; no F2 in the trash.
+
+## v24-b shell against its mockups (2026-12-01)
+
+Measured on the mockshot pairs (`../v24-b-shots/`), light for the sidebar, dark for the rest.
+
+- Frame: the panes are 1 px apart as in the mockups (`layout::SPLIT`): the sidebar's rect is 233
+  (232 + the split line at x 284), the list's 381, the strip 53; the content starts 1 px under the
+  title row (`CONTENT_TOP`, the kit's `.content` border) with a 1 px line and an 8 px top-left
+  corner (`draw_content_edge`). Everything in the list, reader, settings and files views moves
+  down 1 px and the reader 2 px right against v24-base: the mockups have them there (pane head
+  title 54 in the mock, 53 before). Lanes A and S: re-measure after merging.
+- Rail: buttons start at title + 2 (were + 6), the selected mark is inside the button (x 6, inset
+  12), icons muted (selected: text), badge 18 high / 11 px / top 2 right 1.
+- Sidebar: rows at x 56 (were 60), icon centre +18 (system) / +40 (under a section), text +36 / +58,
+  counts 10 from the row's end, first row at 138 (rows sit at the top of their 30 px pitch),
+  names regular, Compose at x 58 and 109 wide, meter 66..266 with the mock's track colour.
+- Folded strip: 40 x 36 buttons at x 55, Compose 46..82, rows from 90, 13 px group breaks
+  (system / folders / tags) with a line, quiet count pills, unfold 30 px square at the foot.
+- Toasts: the status line is drawn by the toolkit's `toast_stack` (`window/toasts.rs`): glyph,
+  Undo link and countdown for a sent message held for undo (the only undo Barbican has), close on
+  errors, up to three piled, 6 s (errors 12 s). `status` stays the model (Escape clears it, the
+  automation reads it). New automation command `toast TEXT`.
+- Empty state (`ui/empty.rs`): 64 px tile, 18 px heading, one sentence, in the list pane. The
+  action ("Go to Archive") is not built; its room is kept.
+
+Not built / not reachable (needs a feature, not shell geometry): notification centre and the rail
+bell's unread dot (no notification model), permanent-delete confirm dialog (the only modal is the
+risky-attachment one in `reading.rs`), error pane and loading skeletons (list/reader panes), the
+rich account switcher (a toolkit menu stands in: 353 wide, no avatars), sign-in details (Server
+field vs the mock's resolved line, SSO icon, access-token link, card 9 px higher in the app), the
+reader's empty state (reader_pane.rs). Left on purpose: the search field's resting edge is the
+toolkit's 3:1 one (a11y), the mock's Mica gradient is flat `title`.
+
+Not verified: dark sidebar shots, the Undo toast with a real send (no demo path), reduced motion.
