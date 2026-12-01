@@ -160,12 +160,11 @@ fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, old: &[String
         if ids.iter().any(|i| i == id) { return Some((key, px)); }
         let at = old.iter().position(|i| i == id)?;
         let n = old[at + 1..].iter().find(|i| ids.contains(i))?;
-        // a plain gap moving into another group, or to the first row under a heading, goes above
+        // a plain gap moving into another group goes above
         // that heading, so the heading does not jump
         let pre = if pre.is_empty() {
             let pos = ids.iter().position(|i| i == n)?;
-            let first = pos == 0 || new_heads.get(pos - 1) != new_heads.get(pos);
-            if first || old_heads.get(at) != new_heads.get(pos) { HEAD } else { "" }
+            if old_heads.get(at) != new_heads.get(pos) { HEAD } else { "" }
         } else { pre };
         Some((format!("{pre}{n}"), px))
     });
@@ -496,6 +495,12 @@ mod tests {
         // inside the same group it stays a plain gap
         let g = merge_gaps(vec![("c3".into(), 60.0)], vec![], &ids("c c3 c4"), &hs("Y Y Y"), &ids("c c4"), &hs("Y Y"));
         assert_eq!(g, vec![("c4".to_string(), 60.0)]);
+        // the first row under a heading is archived while its gap is open: the gap stays under the heading
+        let g = merge_gaps(vec![("b".into(), 60.0)], vec![("c".into(), 78.0)], &ids("b c d"), &hs("Y Y Y"), &ids("c d"), &hs("Y Y"));
+        assert_eq!(g, vec![("c".to_string(), 138.0)]);
+        // the old row was first under Y and the survivor is first under Z: above Z's heading
+        let g = merge_gaps(vec![("b".into(), 60.0)], vec![], &ids("b c"), &hs("Y Z"), &ids("c"), &hs("Z"));
+        assert_eq!(g, vec![(format!("{HEAD}c"), 60.0)]);
     }
 
     #[test]
