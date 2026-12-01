@@ -38,6 +38,7 @@ pub mod reader_pane;
 pub mod shot;
 pub mod settings_page;
 pub mod signin;
+pub mod states;
 pub mod timers;
 pub mod webview;
 pub mod window;

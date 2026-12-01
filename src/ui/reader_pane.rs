@@ -740,17 +740,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let pal = cols.pal;
     let clip = p.clip(area);
     p.fill(area, pal.page);
-    let centre = |p: &mut Painter, lines: &[(&str, Face, Rgb)]| {
-        let mut y = area.cy() - (lines.len() as f32 - 1.0) * 11.0;
-        for (t, face, c) in lines {
-            p.text_center(*face, m.text, Rect::new(area.x + 12.0, y - 10.0, (area.w - 24.0).max(0.0), 20.0), t, *c);
-            y += 22.0;
-        }
-    };
     match rd.shown.clone() {
         Shown::Empty => {
             rd.geo = Geo::default();
-            centre(p, &[("Nothing open", Face::Semibold, pal.muted), ("Select a message to read it.", Face::Ui, pal.faint)]);
+            super::states::empty(p, &pal, m, area, icons::MAIL, None, "No message selected", "Choose a message in the list to read it here.", super::states::Extra::Keys);
             p.restore(clip);
             return;
         }
@@ -1057,7 +1050,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 }
             }
         }
-        Shown::Loading => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, "Loading\u{2026}", pal.muted, body_w); }
+        Shown::Loading => super::states::body_skeleton(p, &pal, m, body_x, body_y + 4.0, body_w),
         Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
         _ => {}
     }

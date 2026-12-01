@@ -25,7 +25,7 @@ use super::metrics::{dark_from, Colours, Metrics};
 use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
 use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
-use super::{background, demo, icons, post, shot, Msg};
+use super::{background, demo, icons, post, shot, states, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::{self, WinButton};
@@ -102,6 +102,8 @@ enum Target {
     Undo,
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
+    /// The empty list's button ("Go to Archive").
+    EmptyAction,
 }
 
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
@@ -183,6 +185,11 @@ pub struct Shell {
     mlist: MessageList,
     reader: Reader,
     pane_off: bool,
+    /// A pane state the automation command `state` forces for the shots (the mockups' empty,
+    /// loading and error panes); `Off` always outside the automation mode.
+    forced: states::Forced,
+    /// The empty list's button, where it was drawn last.
+    empty_btn: Option<Rect>,
     /// The pane is off and a message took the list's place.
     reading: bool,
     toolbar: ToolbarAt,
@@ -322,6 +329,8 @@ impl Shell {
             mlist: MessageList::new(mail::row_height(&settings::Settings::load()), m.list_head),
             reader: Reader::new(),
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
+            forced: states::Forced::Off,
+            empty_btn: None,
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
@@ -1138,6 +1147,7 @@ impl Shell {
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
         if self.undo_offered() && self.comp.undo_link.is_some_and(|r| r.contains(x, y)) { return Some(Target::Undo); }
+        if self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
@@ -1206,7 +1216,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::EmptyAction => return None,
         })
     }
 
@@ -1334,6 +1344,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::EmptyAction => { if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); } }
             Target::ListHead(p) => self.head_part(cx, p),
             _ => {}
         }
@@ -1794,6 +1805,11 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // state off|empty|loading|error: the mockups' pane states, for the shots (automation only)
+            "state" => match states::Forced::parse(rest.trim()) {
+                Some(f) if crate::automation::enabled() => { self.forced = f; cx.request_redraw_all(); "ok".into() }
+                _ => "usage: state off|empty|loading|error".into(),
+            },
             "resize" => match (num(args.next()), num(args.next())) {
                 (Some(w), Some(h)) => {
                     // winit's resize of a maximized window restores it outside the host's guard
@@ -2305,8 +2321,18 @@ impl Shell {
         }
         if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
+        if self.forced == states::Forced::Error {
+            let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
+            states::offline_bar(p, &pal, &m, bar);
+            let host = match &self.session { Session::Live { client, .. } => client.base.split("://").last().unwrap_or("").split('/').next().unwrap_or("").to_string(), _ => "mail.example.com".to_string() };
+            states::error_pane(p, &pal, &m, Rect::new(f.content.x, bar.bottom(), f.content.w, f.content.bottom() - bar.bottom()), &host);
+            return;
+        }
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
-        if self.reader_shown() && meets(damage, f.reader) {
+        if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
+            p.fill(f.reader, pal.page);
+            states::reader_skeleton(p, &pal, &m, f.reader);
+        } else if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
                 toolbar: self.toolbar,
@@ -2317,6 +2343,7 @@ impl Shell {
             };
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
+            if self.forced == states::Forced::Empty { self.reader.clear(0); }
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
         if !self.pane_off && self.composer.is_none() {
@@ -2358,11 +2385,25 @@ impl Shell {
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
         let (px, py) = self.content_pointer();
         let pointer_in = body.contains(px, py);
-        mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
-        // over the list's own fill, until the list draws its own empty state (A5)
-        if self.mlist.rows.is_empty() {
-            let t = if mail::list_loading() { "Loading\u{2026}" } else if self.searching.is_some() { "Nothing found." } else { "No messages here." };
-            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), t, pal.muted);
+        self.empty_btn = None;
+        let empty = self.mlist.rows.is_empty() || self.forced == states::Forced::Empty;
+        let loading = self.forced == states::Forced::Loading || (self.mlist.rows.is_empty() && mail::list_loading());
+        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in); }
+        // the mockups' loading and empty states (A5)
+        if loading {
+            states::list_skeleton(p, &pal, body);
+        } else if empty {
+            let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
+            let (glyph, heading, text) = if self.searching.is_some() {
+                (icons::SEARCH, "No results".to_string(), "Nothing matches your search.".to_string())
+            } else if folder == "Inbox" {
+                (states::CHECK_CIRCLE, "All done".to_string(), "Nothing left in the Inbox. New mail shows up here.".to_string())
+            } else {
+                (icons::FOLDER, "Nothing here".to_string(), format!("{} has no messages.", if folder.is_empty() { "This folder".to_string() } else { folder.clone() }))
+            };
+            let go = folder == "Inbox" && self.searching.is_none() && self.tree.archive_id().is_some();
+            let extra = if go { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive" } } else { states::Extra::None };
+            self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, &heading, &text, extra);
             if self.pane_off && self.searching.is_none() { return; }
         }
         if self.pane_off {
