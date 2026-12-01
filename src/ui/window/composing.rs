@@ -27,7 +27,7 @@ pub struct Sent {
     pub title: String,
     pub of: String,
     pub fields: [String; 4],
-    pub body: String,
+    pub doc: crate::rte::model::Doc,
     pub from_index: usize,
     pub from_override: Option<(String, String)>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
@@ -323,8 +323,7 @@ impl Shell {
         }
         // the signature goes in while nothing is typed (it does not count as an edit)
         if unedited && compose::apply_signature(idx as i32) {
-            k.body.set_text(&crate::rte::to_text());
-            k.body.set_caret(0);
+            k.reload_body();
             let f = k.saved_form();
             crate::autosave::rebase(compose::content_key(&f));
         }
@@ -416,9 +415,14 @@ impl Shell {
                 }
             }
             let area = k.body_area(&self.m, scale);
-            match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
+            // the "•••" pill may lie over the body's empty part: it has the pointer there
+            let on_pill = match *event {
+                Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => k.quote_pill() && k.parts_rect(CPart::Quote).contains(x, y),
+                _ => false,
+            };
+            if !on_pill { match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
-                AreaOutcome::Edited => { k.body_dirty = true; k.note.clear(); k.discard_armed = None; return true; }
+                AreaOutcome::Edited => { k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None; return true; }
                 AreaOutcome::Find => {
                     k.open_find();
                     self.focus.focus(Fid::Comp(CPart::Find));
@@ -428,7 +432,7 @@ impl Shell {
                 }
                 o if o.taken() => return true,
                 _ => {}
-            }
+            } }
         }
         match *event {
             Event::PointerMove { x, y } if content.contains(x, y) => {
@@ -609,6 +613,7 @@ impl Shell {
                 if self.composer.as_mut().is_some_and(|k| k.arm_discard(now)) { self.compose_discard(cx); }
             }
             CPart::Attach => self.compose_attach(cx),
+            CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
             CPart::FromFiles => self.open_file_picker(cx),
             CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
             CPart::CcBcc | CPart::BccLink => {
@@ -785,7 +790,8 @@ impl Shell {
                     title: k.title.clone(),
                     of: k.of.clone(),
                     fields: Fld::ALL.map(|f| k.text(f)),
-                    body: k.body.text().to_string(),
+                    // the whole message: a folded quote is not in the text area
+                    doc: crate::rte::doc(),
                     from_index: k.from_index,
                     from_override: k.from_override.clone(),
                     state: compose::snapshot(),
@@ -943,7 +949,7 @@ impl Shell {
                 // identities and From; the draft is the one the server restored
                 compose::restore(u.state);
                 let _ = compose::take_draft_id();
-                crate::rte::set_doc(crate::rte::model::Doc::from_text(&u.body));
+                crate::rte::set_doc(u.doc);
                 self.open_composer(cx, &u.title, &u.of, o, false);
                 if let Some(k) = self.composer.as_mut() {
                     k.from_index = u.from_index;
@@ -1159,6 +1165,14 @@ impl Shell {
 
     // ---------------- drawing and automation ----------------
 
+    /// The "•••" pill's tooltip, under the pointer.
+    pub(super) fn draw_comp_tip(&self, p: &mut Painter, w: f32, h: f32) {
+        let Some(Target::Comp(CPart::Quote)) = self.hover else { return };
+        let Some(k) = self.composer.as_ref() else { return };
+        let Some(r) = k.rect(CPart::Quote) else { return };
+        Bubble::tip(p, k.quote_tip(), r, w, h).draw(p, &self.col.pal);
+    }
+
     pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
         let cols = self.col;
         let m = self.m;
@@ -1207,6 +1221,7 @@ impl Shell {
                     "find": k.find.as_ref().map(|f| f.0.text().to_string()), "found": k.find_label(),
                     "selection": k.body.selected_text(),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
+                    "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                     "draft_saved": crate::autosave::is_saved(compose::content_key(&k.saved_form())),
                     "focus": format!("{:?}", self.focus.focused()),
@@ -1317,7 +1332,21 @@ impl Shell {
                 cx.request_redraw_all();
                 if ok { "ok".into() } else { k.over_error.clone().unwrap_or_default() }
             }
-            "close" => { self.composer_act(cx, CPart::Close); "ok".into() }
+"close" => { self.composer_act(cx, CPart::Close); "ok".into() }
+            // the pill under a reply's body: shows or hides the trimmed quoted original
+            "quote" => {
+                if !self.composer.as_ref().is_some_and(|k| k.quote_pill()) { return "no quote".into(); }
+                self.composer_act(cx, CPart::Quote);
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            // what would be sent now: the text and the HTML part
+            "outgoing" => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                k.sync_body();
+                let o = compose::outgoing(&k.saved_form());
+                serde_json::json!({"text": o.text, "html": o.html, "inline": o.inline.len()}).to_string()
+            }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
             "attach" => { self.composer_act(cx, CPart::Attach); "ok".into() }
             // a demo attachment by name and size in KB (the demo only: nothing is read or uploaded)
@@ -1335,7 +1364,7 @@ impl Shell {
             "save" => { self.compose_save(cx, false); "ok".into() }
             "undo" => if self.undo_send(cx) { "ok".into() } else { "nothing to undo".into() },
             "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),
-            _ => "usage: composer new [TO] | state | set to|cc|bcc|subject|body TEXT | type to|cc|bcc TEXT | pick [N] | backspace FIELD | blur | find TEXT|next|prev|close | schedule [N] | send | save | close | discard | attach | undo | outbox".into(),
+            _ => "usage: composer new [TO] | state | set to|cc|bcc|subject|body TEXT | type to|cc|bcc TEXT | pick [N] | backspace FIELD | blur | find TEXT|next|prev|close | schedule [N] | send | save | close | discard | attach | quote | outgoing | undo | outbox".into(),
         }
     }
 }

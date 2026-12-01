@@ -3005,6 +3005,7 @@ impl App for Shell {
         }
         if self.folded() { self.draw_strip_tip(p, &f, w, h); }
         if self.list_shown() { self.draw_head_tip(p, w, h); }
+        if self.composer.is_some() { self.draw_comp_tip(p, w, h); }
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);

@@ -1,0 +1,25 @@
+Message-ID: <3F2A9C10-0000-4000-8000-000000000001@example.org>
+In-Reply-To: <CAG0001=apple@mail.example.org>
+References: <CAG0001=apple@mail.example.org>
+Date: Mon, 2 Mar 2026 17:00:00 +0100
+Subject: Re: Book club
+From: Leo Brandt <leo@example.org>
+To: Robin Ashgrove <robin@example.com>
+MIME-Version: 1.0 (Mac OS X Mail 16.0)
+Content-Type: multipart/alternative; boundary="Apple-Mail-1"
+
+--Apple-Mail-1
+Content-Type: text/plain; charset=us-ascii
+
+I vote for the lighthouse one.
+
+> On 2 Mar 2026, at 16:00, Robin Ashgrove <robin@example.com> wrote:
+> 
+> Which book next?
+
+--Apple-Mail-1
+Content-Type: text/html; charset=us-ascii
+
+<html><head><meta http-equiv="content-type" content="text/html; charset=us-ascii"></head><body style="overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;"><div>I vote for the lighthouse one.</div><div><br><blockquote type="cite"><div>On 2 Mar 2026, at 16:00, Robin Ashgrove &lt;robin@example.com&gt; wrote:</div><br class="Apple-interchange-newline"><div><div>Which book next?</div></div></blockquote></div><br></body></html>
+
+--Apple-Mail-1--

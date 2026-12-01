@@ -97,10 +97,11 @@ fn quoted_of(m: &Value) -> (String, String) {
     // an HTML-only message lists its HTML part as the text body too (RFC 8621 4.1.4): that
     // is markup, not text to quote
     let text = if text_is_html(m, &text) { String::new() } else { text };
-    let html = cid_html(m);
+    // JMAP lists a plain message's text/plain part as its htmlBody too: that is text, never markup
+    let html = if is_plain_draft(m) { String::new() } else { cid_html(m) };
     if !html.trim().is_empty() {
         let h = rte::html::clean_quoted_html(&html);
-        let t = if text.trim().is_empty() { rte::html::html_text(&h) } else { text };
+        let t = if text.trim().is_empty() { rte::html::html_text_nested(&h) } else { text };
         (h, t)
     } else {
         let h = text.lines().map(|l| format!("<div>{}</div>", if l.is_empty() { "<br>".into() } else { rte::html::esc(l) })).collect::<String>();
@@ -118,6 +119,50 @@ pub fn format_recipient(name: &str, email: &str) -> String {
     } else {
         format!("{n} <{email}>")
     }
+}
+
+/// The subject of a reply: one "Re:", however many the original has ("Re: Re: x", "RE:", "Re[2]:",
+/// "AW:", "SV:" ... all fold into one; Gmail and the others group a thread by the subject without them).
+pub fn reply_subject(subj: &str) -> String { format!("Re: {}", strip_prefixes(subj, &["re", "aw", "sv", "antw", "vs", "odp", "res", "rv"])) }
+
+/// The subject of a forward: one "Fwd:".
+pub fn forward_subject(subj: &str) -> String { format!("Fwd: {}", strip_prefixes(subj, &["fwd", "fw", "wg", "tr", "rv", "enc"])) }
+
+/// `subj` without leading "<word>:" / "<word>[n]:" prefixes of `words` (case-insensitive, any number).
+fn strip_prefixes(subj: &str, words: &[&str]) -> String {
+    let mut s = subj.trim();
+    loop {
+        let Some((head, rest)) = s.split_once(':') else { break };
+        let w = head.trim().to_lowercase();
+        let w = w.split('[').next().unwrap_or("");
+        let counted = head.trim().contains('[') == head.trim().ends_with(']');
+        if counted && words.contains(&w) { s = rest.trim_start(); } else { break; }
+    }
+    s.to_string()
+}
+
+/// How many ids a reply's References keeps: the thread's first and the newest ones (RFC 5322 3.6.4
+/// leaves the cut to the client; an unbounded header grows with every round and mail servers refuse
+/// long header lines).
+const MAX_REFERENCES: usize = 12;
+
+/// References of a reply: the parent's References (or, with none, its In-Reply-To: RFC 5322 3.6.4)
+/// then its own Message-ID, each id once, the oldest cut when there are too many (the root stays).
+pub fn thread_references(parent_refs: &[String], parent_in_reply_to: &[String], parent_id: Option<&str>) -> Vec<String> {
+    let base = if parent_refs.is_empty() { parent_in_reply_to } else { parent_refs };
+    let mut out: Vec<String> = vec![];
+    for id in base.iter().map(String::as_str).chain(parent_id) {
+        let id = id.trim().trim_matches(['<', '>']);
+        if id.is_empty() { continue; }
+        out.retain(|x| x != id);
+        out.push(id.to_string());
+    }
+    if out.len() > MAX_REFERENCES {
+        let root = out[0].clone();
+        out.drain(..out.len() - (MAX_REFERENCES - 1));
+        out.insert(0, root);
+    }
+    out
 }
 
 /// The HTML body with its original cid: image references (the reader swaps them for data: URIs).
@@ -139,6 +184,7 @@ fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
     }).collect()).unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 
 fn text_of(m: &Value) -> String {
@@ -427,8 +473,8 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
         let date = crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default();
         let (qhtml, qtext) = quoted_of(m);
         let msgid = m["messageId"][0].as_str().map(String::from);
-        let mut refs: Vec<String> = m["references"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        if let Some(id) = &msgid { refs.push(id.clone()); }
+        let strs = |k: &str| -> Vec<String> { m[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+        let refs = thread_references(&strs("references"), &strs("inReplyTo"), msgid.as_deref());
         let addr = |x: &Value| -> String {
             let (n, e) = (x["name"].as_str().unwrap_or(""), x["email"].as_str().unwrap_or(""));
             format_recipient(n, e)
@@ -436,7 +482,7 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
         match kind {
             ComposeKind::Forward => {
                 let inline = inline_parts(m, &qhtml);
-                o.subject = if subj.to_lowercase().starts_with("fwd:") { subj.clone() } else { format!("Fwd: {subj}") };
+                o.subject = forward_subject(&subj);
                 let blocks = vec![Block::para(""), Block::para("---------- Forwarded message ----------"),
                     Block::para(&format!("From: {who}\nDate: {date}\nSubject: {subj}")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: true, cite: false })];
@@ -466,7 +512,7 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                 }
                 o.to = to.join(", ");
                 o.cc = cc.join(", ");
-                o.subject = if subj.to_lowercase().starts_with("re:") { subj.clone() } else { format!("Re: {subj}") };
+                o.subject = reply_subject(&subj);
                 let inline = inline_parts(m, &qhtml);
                 let blocks = vec![Block::para(""), Block::para(&format!("On {date}, {who} wrote:")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: false, cite: true })];
@@ -513,6 +559,13 @@ struct DraftBody {
 pub fn is_plain_draft(m: &Value) -> bool {
     m["htmlBody"].as_array().is_none_or(|parts|
         parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
+}
+
+/// Whether the composer can open draft `m`: a plain one, or an HTML one the composer itself made
+/// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
+/// out of the text, and the text it shows is the rest).
+pub fn composer_draft(m: &Value) -> bool {
+    is_plain_draft(m) || rte::html::is_own_quote(&cid_html(m))
 }
 
 fn draft_body(m: &Value) -> DraftBody {
@@ -565,7 +618,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
         reply: ReplyFrom { draft_from, ..Default::default() },
     };
     let plan = draft_body(m);
-    let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_quoted_html(&plan.html)) };
+    let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
     let doc = Doc { blocks };
     // parts only the quoted original refers to are not editor images: keep them for the next save
     let quoted = quoted_inline_of(&doc, &plan.inline);
@@ -603,7 +656,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             subject: f.subject.clone(),
             text: rte::to_text(),
             html: (!f.plain).then(rte::to_html),
-            inline: if f.plain { vec![] } else { outgoing_inline(rte::inline_images(), &s.quoted_inline) },
+            // the quote's own images go with it only while the quote is in the message
+            inline: if f.plain { vec![] } else { outgoing_inline(rte::inline_images(), &quoted_inline_of(&rte::doc(), &s.quoted_inline)) },
             attachments: s.attachments.clone(),
             in_reply_to: s.in_reply_to.clone(),
             references: s.references.clone(),
@@ -911,6 +965,7 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
         return SendCheck::Stop("Press Send again to send.".into());
     }
     o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
+    if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
     let held = HELD.with(|h| h.get());
     let verdict = gate(held, fp, intent, || pre_send_warning(&o, prefs, intent), || external_warning(&o, prefs, intent, &crate::own_addresses()));
     if let Err((stage, w)) = verdict {
@@ -1080,7 +1135,7 @@ line two"), "{t:?}");
     /// item is what `start_draft` keeps as `quoted_inline`.
     fn reopen(m: &Value) -> (DraftBody, Doc, Vec<(String, Attachment)>) {
         let plan = draft_body(m);
-        let doc = Doc { blocks: rte::html::import_with_quotes(&rte::html::clean_quoted_html(&plan.html)) };
+        let doc = Doc { blocks: rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
         let quoted = quoted_inline_of(&doc, &plan.inline);
         rte::with(|e| e.load(doc.clone()));
         for (cid, a) in &plan.inline { rte::set_image_info(cid, &a.blob_id, &a.mime, &a.name); }

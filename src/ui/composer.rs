@@ -71,6 +71,8 @@ pub enum Part {
     Sugg(u16),
     /// The arrow beside Send: the schedule menu.
     Schedule,
+    /// The "•••" pill under the body: shows or hides the trimmed quoted original.
+    Quote,
     /// The find bar: its field, previous, next, close.
     Find,
     FindPrev,
@@ -98,6 +100,9 @@ pub struct Composer {
     pub fields: [(FramedField, FieldInput); 4],
     pub show_cc: bool,
     pub body: TextArea,
+    /// The reply's or forward's original, taken out of the body's text while it is folded (the
+    /// "•••" pill under the body opens it).
+    pub quote: Option<crate::rte::quote::QuoteView>,
     /// Where From is in `compose::from_list()`.
     pub from_index: usize,
     /// What runs now ("Sending…", "Saving…"): the buttons wait.
@@ -192,7 +197,8 @@ impl Composer {
         // the subject is semibold (kit `.cfield` with font-weight 600)
         let mut fields = [mk(Face::Ui), mk(Face::Ui), mk(Face::Ui), mk(Face::Semibold)];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
-        let mut body = TextArea::with_text(&crate::rte::to_text()).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE);
+        let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
+        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE);
         body.set_caret(0);
         Composer {
             title: title.to_string(),
@@ -200,6 +206,7 @@ impl Composer {
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
             fields,
             body,
+            quote,
             from_index: 0,
             busy: None,
             note: String::new(),
@@ -399,7 +406,9 @@ impl Composer {
         }
     }
 
-    /// The fields `compose` checks, saves and sends (plain text: the text area has no rich text).
+    /// The fields `compose` checks, saves and sends: plain text, the text area has no rich text,
+    /// except a reply or forward with its original, which goes out as text and HTML (the original
+    /// as it was, as a blockquote) unless "Plain text only" is on.
     pub fn form(&self) -> Fields {
         Fields {
             to: self.recip[0].clone(),
@@ -408,7 +417,8 @@ impl Composer {
             subject: self.input(Fld::Subject).to_string(),
             typed: [self.input(Fld::To).to_string(), self.input(Fld::Cc).to_string(), self.input(Fld::Bcc).to_string()],
             from_index: self.from_index as i32,
-            plain: true,
+            // "Plain text only" (the setting) sends text for everything, the quote as "> " lines
+            plain: self.quote.is_none() || crate::settings::bool_pref("plainTextMode", false),
             from_custom: self.from_override.is_some(),
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
@@ -438,8 +448,53 @@ impl Composer {
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
         if !self.body_dirty { return; }
-        crate::rte::set_doc(crate::rte::model::Doc::from_text(self.body.text()));
+        if self.quote.as_ref().is_some_and(|q| !q.alive(self.body.text())) { self.quote = None; }
+        let doc = match &self.quote {
+            Some(q) => q.doc(self.body.text()),
+            None => crate::rte::model::Doc::from_text(self.body.text()),
+        };
+        crate::rte::set_doc(doc);
+        if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
         self.body_dirty = false;
+    }
+
+    /// The body again from `compose`'s document (a signature went into it): the quote is taken
+    /// out of it again, folded or open as it was.
+    pub fn reload_body(&mut self) {
+        let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
+        self.body.set_text(&text);
+        self.body.set_caret(0);
+        self.quote = quote;
+        self.body_dirty = false;
+    }
+
+    /// Whether the "•••" pill shows: a reply has its original folded away or open.
+    pub fn quote_pill(&self) -> bool { self.quote.as_ref().is_some_and(|q| q.foldable()) }
+
+    /// Follows an edit of the body (one at a time, so the quote's place is known).
+    pub fn track_quote(&mut self) {
+        if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
+    }
+
+    /// The pill: folds the open quote away, or opens the folded one in the body's text.
+    pub fn toggle_quote(&mut self) {
+        let Some(q) = self.quote.as_mut() else { return };
+        let (text, caret) = (self.body.text().to_string(), self.body.caret().0);
+        let (new, caret) = if q.open { q.fold(&text, caret) } else { q.unfold(&text, caret) };
+        if new != text {
+            // one undo step over the changed part: what the user typed before stays undoable
+            let (p, oe, ne) = crate::rte::quote::edit_region(&text, &new);
+            self.body.replace_range(p..oe, &new[p..ne]);
+            if self.body.text() != new { self.body.set_text(&new); }
+        }
+        self.body.set_caret(caret);
+        self.body_dirty = true;
+        self.note.clear();
+    }
+
+    /// The pill's tooltip.
+    pub fn quote_tip(&self) -> &'static str {
+        if self.quote.as_ref().is_some_and(|q| q.open) { "Hide trimmed content" } else { "Show trimmed content" }
     }
 
     /// The fields shown, in tab order.
@@ -457,6 +512,7 @@ impl Composer {
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
+        if self.quote_pill() { v.push(Part::Quote); }
         // the attachments drawn (a hidden card is reached through "+N more")
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
         v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Discard]);
@@ -518,6 +574,7 @@ impl Composer {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for f in Fld::ALL { self.text(f).hash(&mut h); }
         self.body.text().hash(&mut h);
+        self.quote.as_ref().map(|q| q.open).hash(&mut h);
         compose::attachment_rows().hash(&mut h);
         (self.from_index, &self.from_override).hash(&mut h);
         h.finish()
@@ -859,6 +916,13 @@ const ICON_BTN: f32 = 32.0;
 /// The body's room (kit `.editor`: 16 above, 20 at the sides).
 const BODY_PAD_Y: f32 = 16.0;
 const BODY_PAD_X: f32 = 20.0;
+/// The "•••" pill (Gmail's, Bulwark's): 24 by 12 drawn, its strip under the body, and the part it
+/// answers to.
+const QUOTE_W: f32 = 24.0;
+const QUOTE_H: f32 = 12.0;
+const QUOTE_HIT_W: f32 = 32.0;
+const QUOTE_HIT_H: f32 = 20.0;
+const QUOTE_STRIP: f32 = 24.0;
 /// The body's line height as a multiple of its size (kit `.editor`: 1.6).
 const BODY_LINE: f32 = 1.6;
 /// Send and its schedule caret (kit `.splitbtn`).
@@ -1194,7 +1258,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let y = y.min(rows_limit).max(rows_top);
     // ---- the body: on the page, no frame and no ring; it never reaches into the tray
     let body_h = (tray_top - y).max(0.0);
-    let inner = Rect::new(x + BODY_PAD_X, y + BODY_PAD_Y.min(body_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - BODY_PAD_Y - 4.0).max(1.0));
+    // a reply's "•••" pill has a strip of its own under the text (the body never reaches into it)
+    let strip = if c.quote_pill() && body_h > BODY_PAD_Y + QUOTE_STRIP + 20.0 { QUOTE_STRIP } else { 0.0 };
+    let inner = Rect::new(x + BODY_PAD_X, y + BODY_PAD_Y.min(body_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - BODY_PAD_Y - 4.0 - strip).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
@@ -1206,6 +1272,31 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
     // edge, unlike a form row's underline
     if focused && strong { p.fill(Rect::new(x, y + 4.0, 3.0, (body_h - 8.0).max(0.0)), pal.accent); }
+    if strip > 0.0 {
+        // Bulwark's pill: a rounded chip of the ink at 10% (20% under the pointer) with three dots
+        // under the text when it is short (its lines counted, wrapped by their width), else in the strip
+        let line_h = m.text_body * BODY_LINE;
+        // text below a folded quote is shown below the pill (as it is sent): the pill goes on the
+        // blank line after the text above it
+        let shown = c.body.text();
+        let shown = c.quote.as_ref().and_then(|q| q.gap_at(shown)).map_or(shown, |at| &shown[..at]);
+        let rows: f32 = if c.body.text().len() > 20_000 { 1e4 } else {
+            shown.split('\n').map(|l| (p.measure(Face::Ui, m.text_body, l) / inner.w).ceil().max(1.0)).sum()
+        };
+        let low = tray_top - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
+        let under = inner.y + rows * line_h + 4.0;
+        let r = Rect::new(x + BODY_PAD_X - 2.0, under.min(low), QUOTE_HIT_W, QUOTE_HIT_H);
+        let lit = hot(Part::Quote) && c.busy.is_none();
+        let v = Rect::new(r.cx() - QUOTE_W / 2.0, r.cy() - QUOTE_H / 2.0, QUOTE_W, QUOTE_H);
+        let fill = mix(pal.page, pal.text, if lit { 0.20 } else { 0.10 });
+        if look.high_contrast { p.frame(v, QUOTE_H / 2.0, fill, pal.text); } else { p.rbox(v, QUOTE_H / 2.0, fill); }
+        let ink = if c.busy.is_some() { pal.faint } else if lit { pal.text } else { pal.muted };
+        for i in 0..3 {
+            let dx = v.cx() - 7.5 + i as f32 * 6.0;
+            p.rbox(Rect::new(dx, v.cy() - 1.5, 3.0, 3.0), 1.5, ink);
+        }
+        c.parts.push((Part::Quote, r));
+    }
     if !atts.is_empty() {
         hairline(p, pal, x, tray_top, w);
         let card = cols.card_fill();
@@ -1664,4 +1755,158 @@ mod tests {
             assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnBack));
         }
     }
+
+    // ---------------- the folded quote (v24-quote) ----------------
+
+    fn reply_msg() -> serde_json::Value {
+        serde_json::json!({"id": "m1", "subject": "Plans", "from": [{"name": "Ada", "email": "ada@example.org"}],
+            "to": [{"email": "me@example.com"}], "receivedAt": "2026-03-02T09:00:00Z", "messageId": ["a@x"],
+            "htmlBody": [{"partId": "1"}], "textBody": [{"partId": "2"}],
+            "bodyValues": {"1": {"value": "<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>"}, "2": {"value": "Lunch at one?\n> older"}}})
+    }
+
+    fn opened_reply(m: &serde_json::Value) -> Composer {
+        let o = compose::start(compose::ComposeKind::Reply, Some(m), "me@example.com", &["me@example.com".to_string()]);
+        Composer::new("Reply", "m1", &o)
+    }
+
+    fn type_body(c: &mut Composer, text: &str) {
+        c.body.set_text(text);
+        c.body_dirty = true;
+        c.track_quote();
+    }
+
+    fn sent(c: &mut Composer) -> crate::jmap::Outgoing {
+        c.sync_body();
+        compose::outgoing(&c.form())
+    }
+
+    #[test]
+    fn a_reply_starts_with_the_quote_folded_and_sends_all_of_it() {
+        let mut c = opened_reply(&reply_msg());
+        assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
+        // only the user's own text is in the text area
+        assert_eq!(c.body.text(), "");
+        type_body(&mut c, "Sounds good.");
+        let o = sent(&mut c);
+        let h = o.html.clone().expect("a reply with its original goes out as text and HTML");
+        // HTML: the user's text, the attribution, the original in a cite blockquote with its own nesting
+        assert!(h.find("Sounds good.").unwrap() < h.find("wrote:").unwrap(), "{h}");
+        assert!(h.contains("<blockquote class=\"gmail_quote\" type=\"cite\""), "{h}");
+        assert!(h.contains("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>"), "{h}");
+        // text: the attribution and "> " lines, the original's own quoted line "> > "
+        assert!(o.text.starts_with("Sounds good.\nOn "), "{}", o.text);
+        assert!(o.text.contains(", Ada <ada@example.org> wrote:\n> Lunch at one?\n> > older"), "{}", o.text);
+        // folded or not, the same message goes out
+        c.toggle_quote();
+        assert!(c.quote.as_ref().unwrap().open && c.body.text().contains("> Lunch at one?"));
+        let o2 = sent(&mut c);
+        assert_eq!((o2.html.as_deref().map(crate::rte::html::without_marks), &o2.text), (Some(crate::rte::html::without_marks(&h)), &o.text));
+        assert_ne!(o2.html.as_deref(), Some(h.as_str()), "a saved draft remembers that the quote is open");
+    }
+
+    #[test]
+    fn expand_edit_send_uses_the_edit_and_collapsing_keeps_it() {
+        let mut c = opened_reply(&reply_msg());
+        type_body(&mut c, "Hi");
+        c.toggle_quote();
+        // a line of the quote is replaced by a deeper one
+        let t = c.body.text().replace("> Lunch at one?\n", "> > > deep\n");
+        type_body(&mut c, &t);
+        let o = sent(&mut c);
+        let h = o.html.clone().unwrap();
+        assert!(!h.contains("Lunch at one?"), "the edited quote is sent, not the original: {h}");
+        assert_eq!(h.matches("<blockquote class=\"gmail_quote\" type=\"cite\"").count(), 3, "nesting kept: {h}");
+        assert!(o.text.contains("> > > deep"), "{}", o.text);
+        // collapse again: the edit is what stays folded
+        c.toggle_quote();
+        assert_eq!(c.body.text(), "Hi");
+        let o2 = sent(&mut c);
+        assert_eq!((&o2.text, o2.html.as_deref().map(crate::rte::html::without_marks)), (&o.text, Some(crate::rte::html::without_marks(&h))));
+        // and a change of the user's text lands above the quote
+        type_body(&mut c, "Hi there");
+        assert!(sent(&mut c).text.starts_with("Hi there\nOn "));
+    }
+
+    #[test]
+    fn a_draft_keeps_the_quote_and_whether_it_was_open() {
+        for open in [false, true] {
+            let mut c = opened_reply(&reply_msg());
+            type_body(&mut c, "Hi");
+            if open { c.toggle_quote(); }
+            let o = sent(&mut c);
+            // the server hands the saved HTML back as the draft's body
+            let m = serde_json::json!({"id": "D1", "subject": "Re: Plans", "htmlBody": [{"partId": "1", "type": "text/html"}],
+                "bodyValues": {"1": {"value": o.html.clone().unwrap()}}});
+            assert!(compose::composer_draft(&m), "the composer opens its own reply draft");
+            let (od, _) = compose::start_draft(&m);
+            let mut c2 = Composer::new("Draft", "", &od);
+            assert_eq!(c2.quote.as_ref().expect("the quote is lifted out of the draft").open, open);
+            assert_eq!(c2.body.text().contains("> Lunch at one?"), open);
+            let o2 = sent(&mut c2);
+            assert!(o2.html.unwrap().contains("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>"));
+            assert!(o2.text.contains("> > older") && o2.text.starts_with("Hi\nOn "), "{}", o2.text);
+        }
+    }
+
+    #[test]
+    fn a_forward_is_open_with_its_header_block_and_keeps_the_original_html() {
+        let m = reply_msg();
+        let o = compose::start(compose::ComposeKind::Forward, Some(&m), "me@example.com", &[]);
+        let mut c = Composer::new("Forward", "m1", &o);
+        assert!(!c.quote_pill(), "a forward is not folded");
+        assert!(c.body.text().contains("---------- Forwarded message ----------\nFrom: Ada <ada@example.org>"), "{}", c.body.text());
+        let out = sent(&mut c);
+        assert!(out.html.unwrap().contains("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>"));
+        assert!(out.text.contains("Forwarded message"));
+    }
+
+    #[test]
+    fn the_quotes_images_go_while_the_quote_stays_and_not_when_it_is_deleted() {
+        let mut m = reply_msg();
+        m["__cidBodyValues"] = serde_json::json!({"1": "<p>pic</p><img src=\"cid:q@example.test\">"});
+        m["attachments"] = serde_json::json!([{"cid": "<q@example.test>", "blobId": "BQ", "type": "image/png", "name": "q.png", "size": 3, "disposition": "inline"}]);
+        let mut c = opened_reply(&m);
+        assert_eq!(sent(&mut c).inline.len(), 1, "kept while folded");
+        c.toggle_quote();
+        assert_eq!(sent(&mut c).inline.len(), 1, "kept while open");
+        // every quote line deleted: the quote is gone, and its image with it
+        let t = c.body.text().lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join("\n");
+        type_body(&mut c, &t);
+        let o = sent(&mut c);
+        assert!(o.inline.is_empty());
+        assert!(o.html.is_none_or(|h| !h.contains("cid:q@example.test")));
+    }
+
+    #[test]
+    fn the_pill_is_in_the_tab_order_after_the_body_and_only_for_a_reply() {
+        let c = opened_reply(&reply_msg());
+        let order = c.stops();
+        let b = order.iter().position(|p| *p == Part::Body).unwrap();
+        assert_eq!(order[b + 1], Part::Quote);
+        assert_eq!(c.quote_tip(), "Show trimmed content");
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let plain = Composer::new("New message", "", &opening("", "", ""));
+        assert!(!plain.stops().contains(&Part::Quote));
+    }
+
+    #[test]
+    fn an_outside_recipient_in_a_reply_still_warns_with_the_quote_folded() {
+        let mut c = opened_reply(&reply_msg());
+        type_body(&mut c, "Thanks");
+        c.sync_body();
+        let mut f = c.form();
+        f.typed[0] = "ivo@elsewhere.test".into();
+        f.from_index = -1;
+        crate::set_own_addresses(vec!["me@example.com".into()]);
+        let prefs = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
+        match compose::check_send(&mut f, &prefs, None, "") {
+            compose::SendCheck::Stop(why) => assert!(why.contains("outside your organisation"), "{why}"),
+            _ => panic!("an outside recipient is warned about"),
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "composer_interop_tests.rs"]
+mod interop_tests;
