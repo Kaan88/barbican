@@ -326,7 +326,9 @@ impl Shell {
     pub(super) fn draw_settings_list(&mut self, p: &mut Painter, f: &Frame, anim: &mut mdshared_ui::anim::Animator) {
         let (pal, m) = (self.col.pal, self.m);
         let caret = true;
+        anim.group(super::motion_settings::SETTINGS_GROUP);
         if let Some(page) = self.settings_page.as_mut() { page.draw_list(p, &pal, f.side, m.text, m.radius, caret, anim); }
+        anim.ungroup();
     }
 
     /// The settings view's events; false for what is not its own (the rail, the title row).
@@ -437,11 +439,13 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let side = self.settings_side();
+        anim.group(super::motion_settings::SETTINGS_GROUP);
         if let Some(page) = self.settings_page.as_mut() {
             if side { page.draw_page(p, &pal, f.content, m.text, true, anim); } else { page.draw(p, &pal, f.content, m.text, m.radius, true, anim); }
         }
         // the status line, as over the mail
         self.draw_status_line(p, anim, f.content);
+        anim.ungroup();
     }
 
     /// `settings [open|tab ID|tabs|rows|set N VALUE|press N|close]` for the automation channel.

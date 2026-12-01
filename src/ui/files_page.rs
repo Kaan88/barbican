@@ -217,6 +217,9 @@ pub struct Page {
 }
 
 impl Page {
+    /// How far the folder is scrolled: a change of it is new pixels, not a motion.
+    pub fn scroll_key(&self) -> f32 { self.scroll }
+
     pub fn new(pick: bool) -> Page {
         let fs = crate::files_view::settings();
         let mut table = Table::new(vec![

@@ -9,6 +9,9 @@ use super::*;
 use crate::ui::fx::{self, Slot};
 use mdshared_ui::anim::{fluent, pop};
 
+/// The animator group of what Settings draws (the nav, the form, the status line).
+pub(super) const SETTINGS_GROUP: &str = "settings";
+
 pub(super) struct SettingsFx {
     /// The content pane, when another page is chosen.
     page: Slot,
@@ -19,6 +22,8 @@ pub(super) struct SettingsFx {
     /// A page's content, when what it shows changes (another contact, folder, date).
     content: Slot,
     content_key: Option<(RailItem, u64)>,
+    /// The view shown and how far its pages are scrolled, as of the last frame.
+    scroll: Option<(RailItem, bool, f32, f32)>,
     tab: Option<String>,
     menu_open: bool,
     colours: Option<[Rgb; 4]>,
@@ -34,6 +39,7 @@ impl SettingsFx {
             theme: Slot::new("fx-theme", fx::VIEW_MS),
             content: Slot::new("fx-page-content", fx::LIST_MS),
             content_key: None,
+            scroll: None,
             tab: None,
             menu_open: false,
             colours: None,
@@ -53,8 +59,19 @@ impl Shell {
         if was.is_some_and(|c| c != colours) {
             self.sfx.theme.begin(cx.anim(), p, Rect::new(0.0, 0.0, w, h));
         }
-        self.content_motion_begin(cx, p, f);
         let on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
+        if on {
+            let hc = cx.high_contrast();
+            if self.settings_page.as_mut().is_some_and(|page| page.set_high_contrast(hc)) { cx.request_redraw(f.content); }
+        }
+        // a view change or a scroll makes new pixels: a running blend would ghost the old ones over them
+        let now = (self.view, on, self.view_scroll());
+        let was = self.sfx.scroll.replace((now.0, now.1, now.2.0, now.2.1));
+        if was.is_some_and(|w| (w.0, w.1) != (now.0, now.1) || (w.2, w.3) != now.2) {
+            let anim = cx.anim();
+            for s in [&mut self.sfx.page, &mut self.sfx.menu, &mut self.sfx.content] { s.cancel(anim); }
+        }
+        self.content_motion_begin(cx, p, f);
         let (tab, open) = match self.settings_page.as_ref().filter(|_| on) {
             Some(page) => (Some(page.tab_id().to_string()), page.dropdown_open()),
             None => (None, false),
@@ -68,6 +85,16 @@ impl Shell {
         }
         if on && was_open != open && !self.sfx.page.running() {
             self.sfx.menu.begin(anim, p, f.content);
+        }
+    }
+
+    /// How far the page in view is scrolled (the lists, the grid, the settings page and its list).
+    fn view_scroll(&self) -> (f32, f32) {
+        match self.view {
+            RailItem::Settings => self.settings_page.as_ref().map_or((0.0, 0.0), |p| p.scroll_key()),
+            RailItem::Contacts => (self.contacts.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
+            RailItem::Files => (self.files.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
+            _ => (0.0, 0.0),
         }
     }
 
@@ -116,8 +143,11 @@ impl Shell {
     }
 
     /// Settings' own drawing wants frames while something of it moves: the content and the list.
+    /// Its values are in the animator's `settings` group (see `settings_group`), so a toast or
+    /// anything else moving in the window does not name these panes.
     pub(super) fn settings_animating(&self, cx: &mut Cx<'_, Msg>, f: &Frame) {
-        if cx.anim().animating() { cx.animating(fx::union(f.side, f.content)); }
+        let tag = mdshared_ui::anim::Id::new(SETTINGS_GROUP);
+        if cx.anim().group_deadlines().iter().any(|&(g, _)| g == tag) { cx.animating(fx::union(f.side, f.content)); }
     }
 
     /// The status line over the page, fading and rising in (the shared popup feel: `POPUP_MS`

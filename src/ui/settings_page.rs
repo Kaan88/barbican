@@ -259,6 +259,8 @@ pub struct Page {
     pub find_rect: Rect,
     /// The search as last applied: the pages shown in the list (indexes into `tabs`).
     query: String,
+    /// The system's contrast theme: the nav hover changes at once, and so does the form.
+    hc: bool,
     shown: Vec<usize>,
     /// The server-backed rows' cache (a live session only; None in the demo and tests).
     pub srv: Option<crate::server_settings::Shared>,
@@ -289,7 +291,7 @@ impl Page {
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![], menu_row: None };
+            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![], menu_row: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -357,6 +359,16 @@ impl Page {
     pub fn shown(&self) -> &[usize] { &self.shown }
 
     /// The page shown now.
+    /// Whether the system's contrast theme is on (the form and the nav hover then change at once).
+    /// Returns true when it changed, so the caller redraws.
+    pub fn set_high_contrast(&mut self, on: bool) -> bool {
+        self.hc = on;
+        self.form.set_high_contrast(on)
+    }
+
+    /// How far the nav list and the page are scrolled: a change of it is new pixels, not a motion.
+    pub fn scroll_key(&self) -> (f32, f32) { (self.nav_scroll, self.form.scroll()) }
+
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
 
     fn config(&self) -> crate::ai::Config {
@@ -977,7 +989,8 @@ impl Page {
         // the chosen row's fill is the gliding one drawn under the rows (the pinned row's own)
         if i == self.tab && self.pinned_tab() == Some(i) { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 4.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); }
         // the hover fill fades in and out (`document::HOVER`)
-        let h = anim.toggle(("settings-nav-hover", i), self.hover == Some(i) && i != self.tab, document::HOVER);
+        let want = self.hover == Some(i) && i != self.tab;
+        let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         if h > 0.0 { p.rbox_a(r, radius, pal.hover, h); }
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
@@ -1001,7 +1014,9 @@ impl Page {
         let body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)
-        self.form.draw_animated(p, pal, body, caret_on, anim, "settings-form");
+        // named by the page and the filter: another page's rows at the same index start at rest
+        let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
+        self.form.draw_animated(p, pal, body, caret_on, anim, id);
         self.draw_identities(p, pal, body);
     }
 }

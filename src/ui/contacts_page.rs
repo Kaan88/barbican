@@ -231,6 +231,9 @@ pub struct Page {
 }
 
 impl Page {
+    /// The three scroll offsets summed: a change of it is new pixels, not a motion.
+    pub fn scroll_key(&self) -> f32 { self.side_scroll + self.list_scroll + self.detail_scroll }
+
     pub fn new() -> Page {
         Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
