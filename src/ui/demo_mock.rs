@@ -158,6 +158,31 @@ pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
     m
 }
 
+/// The rest of the "Server move checklist" conversation (row 8, six messages): the mockup's
+/// thread shows the first, "3 more messages" and the one before the open message. They are not
+/// in the list, so they have no body (the demo opens none of them).
+pub fn thread_extra(thread_id: &str, now: i64) -> Vec<Value> {
+    let Some((mailbox, "t8")) = thread_id.rsplit_once('-') else { return Vec::new() };
+    let base = received(now, 8);
+    let rows: [(&str, &str, &str, i64); 5] = [
+        ("Lena Sorrel", "lena.sorrel@example.org", "Here is the list for the move. Steps 1 to 3 are on me, 4 and 5 need the old box.", 90),
+        ("Corin Vale", "corin.vale@example.net", "Which box do we start with?", 80),
+        ("Lena Sorrel", "lena.sorrel@example.org", "The old one, it has the mail spool.", 70),
+        ("Corin Vale", "corin.vale@example.net", "Steps 4 and 5 are done.", 60),
+        ("Corin Vale", "corin.vale@example.net", "Backups are verified, restore took 14 minutes on the test box.", 30),
+    ];
+    rows.iter().enumerate().map(|(i, (name, email, preview, hours))| {
+        let at = stamp(base - chrono::Duration::hours(*hours));
+        json!({
+            "id": format!("{mailbox}-m{}", 100 + i), "threadId": thread_id, "mailboxIds": {mailbox: true},
+            "keywords": {"$seen": true}, "from": [{"name": name, "email": email}],
+            "to": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
+            "subject": "Re: Server move checklist", "preview": preview, "receivedAt": at, "sentAt": at,
+            "size": 4_000, "hasAttachment": false, "attachments": [],
+        })
+    }).collect()
+}
+
 /// The banners mockup's message: marked as spam by the server, a picture to block (on the loopback
 /// discard port, so nothing leaves the machine), a read receipt asked for and an invitation.
 fn banners(m: &mut Value, text: &str) {

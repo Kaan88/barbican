@@ -266,6 +266,10 @@ pub enum Part {
     /// The star tile beside the sender, and the attachment card `n`'s "more" button.
     Star,
     AttMore(u16),
+    /// In a conversation, the open message's reply and more buttons, and the quick reply bar.
+    CardReply,
+    CardMore,
+    QuickReply,
 }
 
 /// What the pane shows.
@@ -484,6 +488,9 @@ impl Reader {
     pub fn on_reply_menu(&self, x: f32, y: f32) -> bool {
         self.tool_rect(Tool::ReplyAll).is_some_and(|r| reply_halves(r).1.contains(x, y))
     }
+
+    /// The pane's content area (below the toolbar) on screen.
+    pub fn view_rect(&self) -> Rect { self.geo.view }
 
     pub fn tool_rect(&self, t: Tool) -> Option<Rect> { self.geo.tools.iter().find(|(x, _)| *x == t).map(|(_, r)| *r) }
 
@@ -772,32 +779,36 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the content, in its own px: subject, (toolbar), the conversation's older messages, the
     // sender, the banners, (a note), the body, the attachments
     let w = view.w;
-    let pad = 24.0;
+    let conv = !rd.thread.is_empty();
+    let pad = if conv { 20.0 } else { 24.0 };
     let web = rd.html && rd.shown == Shown::Ready;
     // the subject sits 18 px under the toolbar (kit .rhead padding), as the mock measures
     let mut y = 18.0;
     let subject_y = y;
-    y += 32.0;
+    y += if conv { 41.0 } else { 32.0 };
     let bar_y = y;
     if !top { y += m.toolbar_h + 4.0; }
     // the conversation, collapsed: all of it when short or opened, else the first, "N more" and
     // the last two
-    let row_h = 48.0;
+    // (kit .tmsg.collapsed: 10 + 28 + 10 and the 1 px border = 50 high, 8 apart; .tmore 16 high)
+    let row_h = 50.0;
     let n_thread = rd.thread.len();
     let entries: Vec<Option<usize>> = if n_thread <= 3 || rd.thread_all { (0..n_thread).map(Some).collect() }
-        else { vec![Some(0), None, Some(n_thread - 2), Some(n_thread - 1)] };
+        else { vec![Some(0), None, Some(n_thread - 1)] };
     let thread_y = y;
-    for e in &entries { y += if e.is_some() { row_h } else { 30.0 }; }
-    if !entries.is_empty() { y += 8.0; }
-    let from_y = y;
+    for e in &entries { y += if e.is_some() { row_h + 8.0 } else { 16.0 + 8.0 }; }
+    let card_top = y;
+    // in a conversation the open message is a card too: its head 14 in, 32 avatar
+    let from_y = if conv { y + 15.0 } else { y };
     let head = rd.head.clone().unwrap_or_default();
     let mut lines_h: f32 = 20.0 + 18.0;
     if !head.cc.is_empty() { lines_h += 18.0; }
-    y += lines_h.max(m.reader_avatar) + 16.0;
+    let av_h = if conv { 32.0 } else { m.reader_avatar };
+    y += if conv { 15.0 + lines_h.max(av_h) + 6.0 + 4.0 } else { lines_h.max(av_h) + 16.0 };
     // the banners (toolkit infobar)
     // in the body's column, as the mock has them (x 742)
-    let bx = m.body_x.min((w / 4.0).max(pad));
-    let bw = (w - bx - pad).max(80.0);
+    let bx = if conv { pad + 59.0 } else { m.body_x.min((w / 4.0).max(pad)) };
+    let bw = (w - bx - if conv { pad + 15.0 } else { pad }).max(80.0);
     // a bar draws two buttons: one with more (the invitation's Accept, Maybe, Decline) gets a
     // row of its own buttons inside it (a toolkit ask)
     let row_of = |b: &BannerView| b.actions.len() > 2;
@@ -822,10 +833,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let note_y = y;
     let note = rd.from_html && !rd.html && rd.shown == Shown::Ready;
     if note { y += 40.0; }
-    let body_x = m.body_x.min((w / 4.0).max(pad));
-    let body_w = (w - body_x - pad).max(40.0);
+    let body_x = bx;
+    let body_w = if conv { bw } else { (w - body_x - pad).max(40.0) };
     let ax = body_x;
-    let cols_n = (((w - ax - pad) + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
+    let cols_n = (((w - ax - if conv { pad + 15.0 } else { pad }) + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
     let att_h = if rd.atts.is_empty() { 0.0 } else { 30.0 + rd.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0) };
     let body_y = y;
     let face = Face::Ui;
@@ -844,10 +855,13 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             _ => 22.0,
         }
     };
-    y += body_h + 20.0;
+    y += body_h + if conv { if att_h > 0.0 { 10.0 } else { 0.0 } } else { 20.0 };
     let att_y = y;
     y += att_h;
-    let content_h = y + 16.0;
+    // the open message's card ends 14 + 1 under its content, the quick reply bar (62 high) follows
+    let card_h = y + if conv { 15.0 } else { 0.0 } - card_top;
+    let reply_y = card_top + card_h + 8.0;
+    let content_h = if conv { reply_y + 62.0 + 20.0 } else { y + 16.0 };
     rd.scroll.set_view((f64::from(view.w), f64::from(view.h)));
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
@@ -867,9 +881,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let chips_w: f32 = chip_ws.iter().map(|w| w + 6.0).sum::<f32>() + if chip_ws.is_empty() { 0.0 } else { 4.0 };
     let count = if n_thread > 0 { format!("{} messages", n_thread + 1) } else { String::new() };
     let count_w = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 16.0 };
-    let sw = p.text(Face::Semibold, m.text_subject, pad, subject_y + 14.0, &head.subject, pal.text, w - 2.0 * pad - star_w - count_w - chips_w);
-    if !count.is_empty() { p.text_right(Face::Ui, m.text_small, w - pad - star_w, subject_y + 14.0, &count, pal.muted); }
-    let mut cx0 = pad + sw + 10.0;
+    let sw = p.text(Face::Semibold, m.text_subject, 24.0, subject_y + 14.0, &head.subject, pal.text, w - 48.0 - star_w - count_w - chips_w);
+    // (the kit puts the count right after the chip in a conversation, 13 px muted)
+    if !count.is_empty() && !conv { p.text_right(Face::Ui, m.text_small, w - pad - star_w, subject_y + 14.0, &count, pal.muted); }
+    let mut cx0 = 24.0 + sw + 10.0;
     for ((c, name), cw) in head.tags.iter().zip(&chip_ws) {
         let chip = Rect::new(cx0, subject_y + 14.0 - 10.0, *cw, 20.0);
         p.frame(chip, 10.0, pal.hover, pal.line);
@@ -877,6 +892,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         p.text(Face::Ui, 11.5, chip.x + 20.0, chip.cy(), name, pal.muted, cw - 28.0);
         cx0 += cw + 6.0;
     }
+    if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
         let tools = toolbar(p, m, bar, look.back);
@@ -890,40 +906,60 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         match e {
             Some(i) => {
                 let t = &rd.thread[*i];
-                let r = Rect::new(pad, ty, w - 2.0 * pad, row_h - 6.0);
+                let r = Rect::new(pad, ty, w - 2.0 * pad, row_h);
                 let hot = rd.hover_part == Some(Part::Thread(*i as u16));
                 p.frame(r, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
-                let av = Rect::new(r.x + 10.0, r.cy() - 14.0, 28.0, 28.0);
+                let av = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
                 draw_tile(p, cols, av, &t.sender, &t.initials);
                 let dw = p.measure(Face::Ui, m.text_small, &t.date);
-                let nf = if t.unread { Face::Semibold } else { Face::Ui };
-                let nw = p.text(nf, m.text, av.right() + 10.0, r.cy(), &t.sender, pal.text, 180.0);
-                let px = av.right() + 22.0 + nw;
-                p.text(Face::Ui, m.text_small, px, r.cy(), &t.preview, pal.muted, (r.right() - dw - 24.0 - px).max(0.0));
-                p.text_right(Face::Ui, m.text_small, r.right() - 10.0, r.cy(), &t.date, pal.muted);
+                let nf = Face::Semibold;
+                let nw = p.text(nf, m.text, av.right() + 12.0, r.cy(), &t.sender, pal.text, 180.0);
+                let px = av.right() + 12.0 + nw + 12.0;
+                p.text(Face::Ui, m.text, px, r.cy(), &t.preview, pal.muted, (r.right() - dw - 15.0 - 12.0 - px).max(0.0));
+                p.text_right(Face::Ui, m.text_small, r.right() - 15.0, r.cy(), &t.date, pal.muted);
                 rd.geo.parts.push((Part::Thread(*i as u16), to_screen(r)));
-                ty += row_h;
+                ty += row_h + 8.0;
             }
             None => {
-                let r = Rect::new(pad, ty, w - 2.0 * pad, 24.0);
+                // "N more messages" between two hairlines (kit .tmore)
+                let r = Rect::new(pad, ty, w - 2.0 * pad, 16.0);
                 let hot = rd.hover_part == Some(Part::ThreadMore);
-                if hot { p.rbox(r, m.radius, pal.hover); }
-                p.text_center(Face::Semibold, m.text_small, r, &format!("{} more messages", n_thread - 3), pal.accent);
+                let label = format!("{} more messages", n_thread - 2);
+                let lw = p.measure(Face::Ui, m.text_small, &label);
+                let tr = Rect::new(r.cx() - lw / 2.0 - 4.0, r.y, lw + 8.0, r.h);
+                if hot { p.rbox(tr, m.radius, pal.hover); }
+                p.text_center(Face::Ui, m.text_small, tr, &label, pal.muted);
+                p.fill(Rect::new(tr.x + 4.0 - 8.0 - 120.0, r.cy(), 120.0, 1.0), pal.line);
+                p.fill(Rect::new(tr.right() - 4.0 + 8.0, r.cy(), 120.0, 1.0), pal.line);
                 rd.geo.parts.push((Part::ThreadMore, to_screen(r)));
-                ty += 30.0;
+                ty += 16.0 + 8.0;
             }
         }
     }
+    // the open message's card in a conversation (kit .tmsg)
+    if conv { p.frame(Rect::new(pad, card_top, w - 2.0 * pad, card_h), m.radius + 2.0, card_fill(&pal), pal.line); }
     // the sender's row
-    let av = Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar);
+    let av = if conv { Rect::new(pad + 15.0, from_y, 32.0, 32.0) } else { Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar) };
     draw_tile(p, cols, av, &head.from, &head.initials);
     let tx = body_x;
-    // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars
-    let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
-    if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
-    p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted });
-    rd.geo.parts.push((Part::Star, to_screen(star)));
-    let date_right = star.x - 12.0;
+    // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
+    // in a conversation the card has reply and more there instead (the star stays on the toolbar)
+    let date_right = if conv {
+        let more = Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0);
+        let reply = Rect::new(more.x - 4.0 - 32.0, from_y, 32.0, 32.0);
+        for (r, part, glyph) in [(reply, Part::CardReply, icons::REPLY), (more, Part::CardMore, icons::MORE)] {
+            if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
+            p.icon(glyph, 14.0, r.cx(), r.cy(), pal.muted);
+            rd.geo.parts.push((part, to_screen(r)));
+        }
+        reply.x - 12.0
+    } else {
+        let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
+        if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
+        p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted });
+        rd.geo.parts.push((Part::Star, to_screen(star)));
+        star.x - 12.0
+    };
     let date_w = p.measure(Face::Ui, m.text_small, &head.date);
     let tw = (date_right - tx - date_w - 12.0).max(40.0);
     let nw = p.text(Face::Semibold, m.text, tx, from_y + 10.0, &head.from, pal.text, tw);
@@ -933,6 +969,22 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     p.text_right(Face::Ui, m.text_small, date_right, from_y + 10.0, &head.date, pal.muted);
     if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
     if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
+    // the quick reply bar under the open message (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
+    if conv {
+        let r = Rect::new(pad, reply_y, w - 2.0 * pad, 62.0);
+        p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
+        let me = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
+        draw_tile(p, cols, me, "Robin Ashgrove", "RA");
+        let btn = Rect::new(r.right() - 15.0 - 32.0, r.cy() - 16.0, 32.0, 32.0);
+        let field = Rect::new(me.right() + 10.0, r.cy() - 18.0, (btn.x - 10.0 - me.right() - 10.0).max(40.0), 36.0);
+        p.frame(field, m.radius, pal.field, pal.line);
+        let who = if head.from.is_empty() { String::new() } else { format!(" {}", head.from) };
+        p.text(Face::Ui, m.text, field.x + 12.0, field.cy(), &format!("Reply to{who}\u{2026}"), pal.faint, field.w - 24.0);
+        if rd.hover_part == Some(Part::QuickReply) { p.rbox(btn, m.radius, pal.hover); }
+        p.icon(icons::REPLY_ALL, 16.0, btn.cx(), btn.cy(), pal.muted);
+        rd.geo.parts.push((Part::QuickReply, to_screen(Rect::new(me.x, r.y, r.w - 30.0, r.h))));
+        rd.geo.parts.push((Part::QuickReply, to_screen(btn)));
+    }
     // the banners: the bar's two buttons, and a third beside them (the invitation's Decline)
     for (i, (bar, r)) in bars.iter().zip(&bar_rects).enumerate() {
         let hover = match rd.hover_part {

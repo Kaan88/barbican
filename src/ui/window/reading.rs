@@ -25,6 +25,8 @@ pub enum Cmd {
     Mail(String),
     Move,
     Tag,
+    /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
+    ManageTags,
     Phish,
     DownloadAll,
     OpenAtt(usize),
@@ -317,7 +319,10 @@ impl Shell {
     /// The conversation of `id` among the loaded rows (the demo; the server path fetches it).
     pub(super) fn listed_thread(&self, id: &str) -> Vec<Value> {
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
-        self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect()
+        let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect();
+        // the mockups' own six-message conversation (demo only)
+        if demo::mockups() { v.extend(crate::ui::demo_mock::thread_extra(&t, self.demo_now)); }
+        v
     }
 
     // ---------------- banners ----------------
@@ -755,19 +760,66 @@ impl Shell {
         self.mail_menu(cx, (r.x, r.bottom()), ids, items);
     }
 
-    /// The tags, checked where the first message has them (Bulwark's "Tag as…", numbered).
+    /// The tags as the mockup's flyout has them (kit mail-tag): a tick row per tag that keeps the
+    /// menu open (several tags in one visit), its colour dot (painted over a ring by
+    /// `paint_tag_dots`) and number key, then "Create tag" and "Manage tags". Checked where the
+    /// first message has the tag (Bulwark's "Tag as...", numbered).
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
         let ids = self.targets(from_list);
         let first = ids.first().and_then(|i| mail::email(i));
-        let items: Vec<Item<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
+        let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).checked(on).icon(icons::TAG);
+            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).icon(icons::DOT);
             if i < 9 { it = it.hint((i + 1).to_string()); }
-            it
+            it.multi_check(on)
         }).collect();
         if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
-        self.mail_menu_w(cx, at, ids, items, 260.0);
+        items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
+        items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
+        // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
+        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays.
+    /// The row's id says what to do the next time: the other way round.
+    pub(super) fn menu_keep(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
+        let ids = self.rx.menu_for.clone();
+        let now_on = self.menu.as_ref().and_then(|m| m.hover.and_then(|i| m.items.get(i))).is_some_and(|it| it.checked);
+        if let Pick::Do(Cmd::Mail(act)) = &a {
+            if let Some((_, tag)) = act.split_once(':') {
+                let act = format!("{}:{tag}", if now_on { "tag" } else { "untag" });
+                self.act(cx, ids.clone(), &act);
+                // the next press does the opposite
+                if let Some(m) = self.menu.as_mut() {
+                    if let Some(i) = m.hover { if let Some(it) = m.items.get_mut(i) {
+                        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if now_on { "untag" } else { "tag" })));
+                    } }
+                }
+            }
+        }
+        self.rx.menu_for = ids;
+        cx.request_redraw_all();
+    }
+
+    /// The tag flyout's colour dots, over the ring each tag row has as its icon.
+    pub(super) fn paint_tag_dots(&self, p: &mut Painter) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let defs = crate::tags::defs();
+        for (i, it) in m.items.iter().enumerate() {
+            let Pick::Do(Cmd::Mail(a)) = &it.id else { continue };
+            let Some(id) = a.strip_prefix("tag:").or_else(|| a.strip_prefix("untag:")) else { continue };
+            let Some(t) = defs.iter().find(|t| t.id == id) else { continue };
+            let c = crate::a11y::color(crate::tags::color_rgb(&t.color));
+            let r = m.row_rect(i);
+            // the icon column: 18 in for the mark, 20 more for the icon
+            p.rbox(Rect::new(r.x + 38.0 - 4.5, r.cy() - 4.5, 9.0, 9.0), 4.5, [(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+        }
     }
 
     /// A mail command chosen from a menu.
@@ -778,6 +830,10 @@ impl Shell {
             Cmd::Compose(k) => self.compose(cx, k, from_list),
             Cmd::Mail(a) => self.act(cx, ids, &a),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
+            Cmd::ManageTags => {
+                self.open_settings();
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
+            }
             Cmd::Tag => { let p = self.pointer; self.rx.menu_for = ids; let ids = std::mem::take(&mut self.rx.menu_for); self.tag_menu_for(cx, ids, p); }
             Cmd::Phish => match crate::reader::ask_phishing() {
                 Ok(()) => { self.refresh_banners(); }
@@ -1059,6 +1115,12 @@ impl Shell {
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),
+            Part::CardReply => self.reader_tool(cx, Tool::Reply),
+            Part::QuickReply => self.reader_tool(cx, Tool::ReplyAll),
+            Part::CardMore => {
+                let r = self.reader.part_rect(Part::CardMore).unwrap_or_default();
+                self.context_menu(cx, (r.x, r.bottom()), false);
+            }
             Part::AttMore(i) => {
                 let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
                 let i = i as usize;

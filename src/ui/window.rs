@@ -1295,7 +1295,9 @@ impl Shell {
             Event::Release { x, y, button: Button::Left } => {
                 if m.contains(x, y) {
                     m.pointer(x, y);
-                    if let Some(a) = m.chosen() { self.menu_chose(cx, a); }
+                    if let Some((a, keep)) = m.activate() {
+                        if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
+                    }
                 }
             }
             // over the menu only (the host's wheel event carries no point: the last move's)
@@ -1409,7 +1411,9 @@ impl Shell {
             Some(KeyName::Up) => m.step(false),
             Some(KeyName::Escape) | Some(KeyName::Tab) => self.menu = None,
             Some(KeyName::Enter) | Some(KeyName::Space) => {
-                if let Some(a) = m.chosen() { self.menu_chose(cx, a); }
+                if let Some((a, keep)) = m.activate() {
+                    if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
+                }
             }
             Some(KeyName::Char(c)) => {
                 if let Some(a) = m.access_key(*c) { self.menu_chose(cx, a); }
@@ -2746,6 +2750,7 @@ impl App for Shell {
         if self.list_shown() { self.draw_head_tip(p, w, h); }
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         if self.signed_out() {
