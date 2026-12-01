@@ -146,3 +146,22 @@ rect = [680, 100, 1180, 128]
 on_mock = { rect = [680, 100, 1090, 134], expect = 393 }
 expect = 420
 tol = 8
+
+# the content's top-left corner is rounded (radius 8): no line colour where a square corner would draw it
+[[probe]]
+id = "B.corner-round"
+pkg = "B"
+kind = "absent"
+rect = [284, 40, 288, 42]
+token = "--line"
+max = 0
+ctol = 12
+
+[[probe]]
+id = "B.corner-top-line"
+pkg = "B"
+kind = "present"
+rect = [300, 40, 320, 41]
+token = "--line"
+min = 10
+ctol = 12
