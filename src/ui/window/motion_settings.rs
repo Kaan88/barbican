@@ -16,7 +16,7 @@ pub(super) struct SettingsFx {
     page: Slot,
     /// The page body, while a dropdown's menu opens or goes.
     menu: Slot,
-    /// The whole window, when the theme's colours change.
+    /// The content region, when the theme's colours change (not the frosted title row, rail and side pane: their Mica key changes with the theme, so a snapshot of them would go black; they follow the backdrop's own switch).
     theme: Slot,
     /// A page's content, when what it shows changes (another contact, folder, date).
     content: Slot,
@@ -47,13 +47,12 @@ impl SettingsFx {
 impl Shell {
     /// At the start of a frame (after `motion_begin`): what Settings or the theme changed.
     pub(super) fn settings_motion_begin(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, f: &Frame) {
-        let (w, h) = cx.size();
         let pal = self.col.pal;
         let colours = [pal.page, pal.accent, pal.text, pal.title];
         let was = self.sfx.colours.replace(colours);
         // the whole window blends from the old colours to the new (a hard flip otherwise)
         if was.is_some_and(|c| c != colours) {
-            self.sfx.theme.begin(cx.anim(), p, Rect::new(0.0, 0.0, w, h));
+            self.sfx.theme.begin(cx.anim(), p, f.content);
         }
         let on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         if on {
@@ -86,8 +85,9 @@ impl Shell {
 
     /// How far the page in view is scrolled (the lists, the grid, the settings page and its list).
     fn view_scroll(&self) -> (f32, f32) {
+        let side = self.settings_side();
         match self.view {
-            RailItem::Settings => self.settings_page.as_ref().map_or((0.0, 0.0), |p| p.scroll_key()),
+            RailItem::Settings => self.settings_page.as_ref().map_or((0.0, 0.0), |p| p.scroll_key(side)),
             RailItem::Contacts => (self.contacts.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
             RailItem::Files => (self.files.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
             RailItem::Calendar => (self.cal.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),

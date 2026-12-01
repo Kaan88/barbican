@@ -346,8 +346,8 @@ impl Page {
         self.form.set_high_contrast(on)
     }
 
-    /// How far the nav list and the page are scrolled: a change of it is new pixels, not a motion.
-    pub fn scroll_key(&self) -> (f32, f32) { (self.nav_scroll, self.form.scroll()) }
+    /// How far the nav list and the page are scrolled: a change of it is new pixels, not a motion. In the side layout the list is not in the content region, so only the folded layout counts it (the list scrolls itself to reveal the page while it opens).
+    pub fn scroll_key(&self, side: bool) -> (f32, f32) { (if side { 0.0 } else { self.nav_scroll }, self.form.scroll()) }
 
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
 
@@ -926,7 +926,7 @@ impl Page {
             yy += NAV_ROW;
         }
         if let Some(c) = chosen {
-            let at = anim.value("settings-nav-y", c, fluent::MOVE);
+            let at = if self.hc { anim.set("settings-nav-y", c); c } else { anim.value("settings-nav-y", c, fluent::MOVE) };
             p.rbox(Rect::new(nav.x + 4.0, at - self.nav_scroll, nav.w - 12.0, NAV_ROW), radius, pal.on);
             p.rbox(Rect::new(nav.x + 8.0, at - self.nav_scroll + NAV_ROW / 2.0 - 8.0, 3.0, 16.0), 1.5, pal.accent);
         } else if let Some(r) = pinned.filter(|&i| i == self.tab).and_then(|_| self.nav.iter().find(|(j, _)| Some(*j) == pinned).map(|(_, r)| *r)) {
