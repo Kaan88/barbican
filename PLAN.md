@@ -954,3 +954,10 @@ Review fixes (lane D part 3): the Move picker's keys, scroll and Enter use only 
 - Mark read on opening (`writeq::seen`) and Mark all as read (`writeq::other`) go through the lane.
 - Timings, live (temporary test against a hanging listener and a closed port, removed): hanging server, 5 writes: first at 30.0 s, rest at 60.0 s; closed port: all 5 at 2.0 s (Windows' refused-connection retry). The request gate (maxConcurrentRequests, default 4) is taken before the timer: with other requests already holding every permit on a hanging server, a write can wait up to their 30 s before its own starts, so the worst case is about 30 s more.
 - Not verified: the GUI path (the Shell wiring of `writes_ok` / `write_failed`), a connect timeout to a host that drops packets.
+
+### v24-queue round 3 (recheck FIX FIRST)
+
+- Folder counts: `adjust_counts` keeps the unclamped sums on the folder (`_rawTotal`, `_rawUnread`) and clamps only what is shown, so deltas undone out of order add back up (Trash 2 unread: read -2, unread +3, undone -> 2, was 0). A raw value that no longer matches the shown count (the server's replaced it) is ignored.
+- The stale reload reads the folders in full (`reload_folders_from(true)`, Mailbox/get, no Mailbox/changes base): failed writes never changed the server, so a delta could not correct the counts. A failed full read keeps the list stale; `Stale` also stays stale when a write fails while its reload runs.
+- A row moved or deleted while its mark or tag was on its way: when the mark fails with the row out of the list, the server's value is kept (`ABSENT`) and applied when the failed move puts the row back.
+- Tests: `counts_undone_out_of_order_come_back`, `a_full_folder_read_replaces_drifted_counts`, `a_failed_move_after_a_failed_tag_brings_the_row_back_untagged`, the `Stale` test extended. Not verified: the GUI path.

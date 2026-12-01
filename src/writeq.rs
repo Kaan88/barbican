@@ -239,11 +239,13 @@ pub fn other<T: Send + 'static>(q: &Queues, c: &Arc<crate::jmap::Client>, run: i
 /// are reloaded once, on the next request that is answered (a write that goes through, a push,
 /// a folder load), not once per failed write and not against a server that does not answer.
 #[derive(Debug, Default)]
-pub struct Stale { stale: bool, loading: bool }
+pub struct Stale { stale: bool, loading: bool, again: bool }
 
 impl Stale {
     /// A write failed.
-    pub fn failed(&mut self) { self.stale = true; }
+    /// A write failed (or the reload's folder read did): during a reload, that reload no
+    /// longer makes the list current.
+    pub fn failed(&mut self) { self.stale = true; if self.loading { self.again = true; } }
     /// A request was answered: true when the reload is to start now (it then runs until
     /// [`Stale::landed`]; no second one meanwhile).
     pub fn begin(&mut self) -> bool {
@@ -254,7 +256,8 @@ impl Stale {
     /// The reload landed: on success the list is current again.
     pub fn landed(&mut self, ok: bool) {
         self.loading = false;
-        if ok { self.stale = false; }
+        if ok && !self.again { self.stale = false; }
+        self.again = false;
     }
     pub fn is_stale(&self) -> bool { self.stale }
 }
@@ -513,6 +516,12 @@ mod tests {
         assert!(s.begin());
         s.landed(true);
         assert!(!s.is_stale() && !s.begin());
+        // a failure while the reload runs (its folder read): the list is not current after it
+        s.failed();
+        assert!(s.begin());
+        s.failed();
+        s.landed(true);
+        assert!(s.is_stale() && s.begin());
     }
 
     fn seed(ids: &[&str]) {
@@ -604,5 +613,53 @@ mod tests {
         let done = wait(&rx, 2);
         assert_eq!(done[0].0, "first");
         assert_eq!(done[1].0, "all Ok(7)");
+    }
+
+    fn trash_unread() -> (i64, i64) {
+        let m = crate::mail::mailbox_list().into_iter().find(|m| m["id"] == "trash").unwrap();
+        (m["totalEmails"].as_i64().unwrap(), m["unreadEmails"].as_i64().unwrap())
+    }
+
+    #[test]
+    fn counts_undone_out_of_order_come_back() {
+        // the recheck's case: Trash 3 messages, 2 unread; Mark read (-2), Tag Red, Mark unread
+        // (+3), all failed and undone in the order they were made
+        crate::mail::install_mailboxes("A", "test", vec![json!({"id": "trash", "role": "trash", "name": "Trash", "totalEmails": 3, "unreadEmails": 2})]);
+        let read = vec![("trash".to_string(), 0, -2)];
+        let unread = vec![("trash".to_string(), 0, 3)];
+        crate::mail::adjust_counts(&read);
+        assert_eq!(trash_unread(), (3, 0));
+        crate::mail::adjust_counts(&unread);
+        assert_eq!(trash_unread(), (3, 3));
+        crate::ui::actions::undo_counts(&read);
+        assert_eq!(trash_unread(), (3, 3), "shown clamped");
+        crate::ui::actions::undo_counts(&unread);
+        assert_eq!(trash_unread(), (3, 2), "back where it started");
+    }
+
+    #[test]
+    fn a_full_folder_read_replaces_drifted_counts() {
+        crate::mail::install_mailboxes("A", "test", vec![json!({"id": "trash", "role": "trash", "name": "Trash", "totalEmails": 3, "unreadEmails": 2})]);
+        crate::mail::adjust_counts(&[("trash".to_string(), 0, -2)]);
+        assert_eq!(trash_unread(), (3, 0));
+        let c = crate::jmap::Client::fake("https://mail.example.test", "A", &[], |_| {
+            Ok(vec![json!(["Mailbox/get", {"state": "s9", "list": [{"id": "trash", "role": "trash", "name": "Trash", "totalEmails": 3, "unreadEmails": 2}]}, "0"])])
+        });
+        // the stale reload reads every folder (no Mailbox/changes base)
+        let load = crate::mail::fetch_mailboxes(&c, None).unwrap();
+        assert!(crate::mail::mailboxes_loaded(&c, load).is_some());
+        assert_eq!(trash_unread(), (3, 2));
+    }
+
+    #[test]
+    fn a_failed_move_after_a_failed_tag_brings_the_row_back_untagged() {
+        seed(&["m1", "m2"]);
+        let one = vec!["m1".to_string()];
+        let r0 = local(&one, "tag:red");
+        let r1 = crate::mail::revert_for(&one, "archive");
+        crate::mail::remove_local(&one);
+        crate::mail::settle(&r0, false);
+        assert!(crate::mail::settle(&r1, false));
+        assert_eq!(kw("m1"), json!({"$seen": true}), "back without the optimistic tag");
     }
 }

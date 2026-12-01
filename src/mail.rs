@@ -1142,6 +1142,7 @@ pub fn forget_list() {
         *l = ListState { generation, ..Default::default() };
     });
     UNCONFIRMED.with(|u| u.borrow_mut().clear());
+    ABSENT.with(|a| a.borrow_mut().clear());
     // the cleaned previews are the previous account's mail
     prune_previews(std::iter::empty::<&str>());
 }
@@ -1664,6 +1665,13 @@ thread_local! {
     /// and how many writes on it are still on their way. A failed write puts the row back to
     /// that value once no later write on the same keyword is waiting (the last one decides).
     static UNCONFIRMED: RefCell<HashMap<(String, String), (bool, usize)>> = RefCell::new(HashMap::new());
+    /// Keyword values to put back on a row that a move or delete took out of the list while its
+    /// mark or tag was on its way: when that move fails too, the row comes back with them.
+    static ABSENT: RefCell<HashMap<String, Vec<(String, bool)>>> = RefCell::new(HashMap::new());
+}
+
+fn set_keyword_value(m: &mut Value, kw: &str, on: bool) {
+    if on { m["keywords"][kw] = json!(true); } else if let Some(o) = m["keywords"].as_object_mut() { o.remove(kw); }
 }
 
 /// How to put the list back when an action's server write fails ([`revert_for`], [`settle`]).
@@ -1715,11 +1723,16 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
             (!ok).then_some(base)
         });
         if let Some(base) = back {
-            patch_local(std::slice::from_ref(id), |m| {
-                if base { m["keywords"][kw.as_str()] = json!(true); } else if let Some(o) = m["keywords"].as_object_mut() { o.remove(kw.as_str()); }
-            });
+            if email(id).is_none() {
+                ABSENT.with(|a| a.borrow_mut().entry(id.clone()).or_default().push((kw.clone(), base)));
+            }
+            patch_local(std::slice::from_ref(id), |m| set_keyword_value(m, kw, base));
             changed = true;
         }
+    }
+    if ok && !r.rows.is_empty() {
+        // moved for good: nothing of them comes back
+        ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in &r.rows { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
     }
     if !ok && !r.rows.is_empty() {
         LIST.with(|l| {
@@ -1729,7 +1742,12 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
                 if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
                 let at = (*i).min(l.emails.len());
                 if at < l.section { l.section += 1; }
-                l.emails.insert(at, m.clone());
+                let mut m = m.clone();
+                // marks or tags that failed while the row was out: the server's values
+                if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
+                    for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
+                }
+                l.emails.insert(at, m);
                 l.total += 1;
                 changed = true;
             }
@@ -1858,10 +1876,22 @@ pub fn adjust_counts(deltas: &[(String, i64, i64)]) {
         let mut b = b.borrow_mut();
         for (id, t, u) in deltas {
             if let Some(m) = b.list.iter_mut().find(|m| m["id"] == id.as_str()) {
-                let total = (m["totalEmails"].as_i64().unwrap_or(0) + t).max(0);
-                let unread = (m["unreadEmails"].as_i64().unwrap_or(0) + u).clamp(0, total.max(0));
+                // the sums are kept unclamped (`_rawTotal`, `_rawUnread`), so changes undone in
+                // another order than they were made add back up; the counts shown are clamped.
+                // A raw value that no longer matches the count shown (the server's replaced it)
+                // is not used.
+                let (shown_t, shown_u) = (m["totalEmails"].as_i64().unwrap_or(0), m["unreadEmails"].as_i64().unwrap_or(0));
+                let raw = (m["_rawTotal"].as_i64(), m["_rawUnread"].as_i64());
+                let (rt, ru) = match raw {
+                    (Some(rt), Some(ru)) if rt.max(0) == shown_t && ru.clamp(0, rt.max(0)) == shown_u => (rt, ru),
+                    _ => (shown_t, shown_u),
+                };
+                let (rt, ru) = (rt + t, ru + u);
+                let total = rt.max(0);
                 m["totalEmails"] = json!(total);
-                m["unreadEmails"] = json!(unread);
+                m["unreadEmails"] = json!(ru.clamp(0, total));
+                m["_rawTotal"] = json!(rt);
+                m["_rawUnread"] = json!(ru);
             }
         }
     });

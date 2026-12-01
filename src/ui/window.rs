@@ -882,8 +882,9 @@ impl Shell {
         if !self.writes_stale.begin() { return; }
         let Session::Live { client, .. } = &self.session else { return self.writes_stale.landed(true) };
         let c = client.clone();
+        // the folders in full: the counts failed writes moved are the server's again
+        self.reload_folders_from(true);
         let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
-        self.reload_folders();
         std::thread::spawn(move || {
             let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
             post::hop(move |sh, cx| {
@@ -939,13 +940,23 @@ impl Shell {
     }
 
     /// Reload the folders after a push (live session).
-    fn reload_folders(&mut self) {
+    fn reload_folders(&mut self) { self.reload_folders_from(false); }
+
+    /// [`Shell::reload_folders`]; `full`: every folder is read again (Mailbox/get), not only
+    /// what changed on the server: counts moved here by writes that then failed never changed
+    /// there, so a Mailbox/changes delta would leave them wrong.
+    fn reload_folders_from(&mut self, full: bool) {
         self.refresh_storage();
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        let since = mail::mailboxes_since(&c, false);
+        let since = if full { None } else { mail::mailboxes_since(&c, false) };
         std::thread::spawn(move || {
-            let Ok(load) = mail::fetch_mailboxes(&c, since) else { return };
+            let load = match mail::fetch_mailboxes(&c, since) {
+                Ok(l) => l,
+                // the full read after failed writes did not go: the counts stay stale
+                Err(_) if full => { post::hop(move |sh, _| { if sh.is_live(&c) { sh.writes_stale.failed(); } }); return; }
+                Err(_) => return,
+            };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if mail::mailboxes_loaded(&c, load).is_some() { sh.folders_changed(cx); }
