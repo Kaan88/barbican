@@ -397,16 +397,29 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
             None => {}
         }
     }
-    if let Some((e, r)) = list.sections.sticky(area).filter(|(e, _)| !list.gap_px.contains_key(e)) {
+    if let Some((e, r)) = list.sections.sticky(area) {
         if let Some(Entry::Heading(g)) = list.sections.entry(e) {
-            let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
-            draw_heading(p, &pal, m, r, &text);
+            if let Some(r) = sticky_box(area, r, list.row_box(area, e), list.head_h) {
+                let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
+                draw_heading(p, &pal, m, r, &text);
+            }
         }
     }
     p.restore(clip);
     if let Some((track, thumb)) = list.thumb(Rect::new(area.right() - 8.0, area.y, 8.0, area.h)) {
         mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, pointer_in);
     }
+}
+
+/// Where the sticky heading is drawn, at the heading's own height (`head_h`) though its slot may carry
+/// a gap on top. `slot` is the kit's sticky box (slot height, pushed up by the next group), `flow` the
+/// heading's box in the list. While the in-flow heading starts at or below the top it is still on
+/// screen, so nothing sticks; once it is above, the sticky takes over at the top (or pushed up).
+fn sticky_box(area: Rect, slot: Rect, flow: Rect, head_h: f32) -> Option<Rect> {
+    if flow.y >= area.y { return None; }
+    // the next group's heading sits `slot.h` under the slot's top; push by the heading height, not the slot's
+    let next = slot.y - area.y + slot.h;
+    Some(Rect::new(slot.x, area.y + (next - head_h).min(0.0), slot.w, head_h))
 }
 
 pub(super) fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
@@ -592,6 +605,21 @@ mod tests {
         l.set_gaps(Vec::new());
         assert_eq!(l.row_rect(area, 2).map(|r| (r.y, r.h)), Some((160.0, 80.0)));
         assert!(!l.has_gaps());
+    }
+
+    #[test]
+    fn the_sticky_heading_hands_over_at_its_own_height_despite_a_gap() {
+        let area = Rect::new(0.0, 100.0, 300.0, 500.0);
+        let slot = |y: f32, h: f32| Rect::new(0.0, y, 300.0, h);
+        // in-flow heading (gap 30 on top of a 28 slot) still at or under the top: nothing sticks
+        assert_eq!(sticky_box(area, slot(100.0, 58.0), slot(100.0, 28.0), 28.0), None);
+        assert_eq!(sticky_box(area, slot(100.0, 58.0), slot(110.0, 28.0), 28.0), None);
+        // its box went above the top: the sticky is at the top at the base height, not 58
+        let r = sticky_box(area, slot(100.0, 58.0), slot(99.0, 28.0), 28.0).unwrap();
+        assert_eq!((r.y, r.h), (100.0, 28.0));
+        // the next group's heading 20 under the top: the kit pushed the 58 slot up 38, the sticky 28 up by 8
+        let r = sticky_box(area, slot(62.0, 58.0), slot(60.0, 28.0), 28.0).unwrap();
+        assert_eq!((r.y, r.h), (92.0, 28.0));
     }
 
     #[test]
