@@ -843,7 +843,8 @@ pub fn html_text(h: &str) -> String {
 }
 
 /// The look of a quote's blockquote: Gmail's own, so Gmail folds it.
-pub const QUOTE_STYLE: &str = "margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex";
+// overflow:hidden keeps whatever the original paints inside the quote's box
+pub const QUOTE_STYLE: &str = "margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow:hidden";
 /// What earlier drafts wrote.
 const OLD_QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #d4d4d8;padding-left:1ex";
 /// The start of the blockquote of a reply's quote (`type="cite"` is what Thunderbird and Apple

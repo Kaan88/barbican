@@ -10,7 +10,7 @@
 //! readers of Bulwark do until the user allows remote content: nothing is fetched from a quote.
 
 const TAGS: &[&str] = &[
-    "a", "abbr", "address", "b", "bdi", "bdo", "big", "blockquote", "br", "caption", "center", "cite", "code", "col", "colgroup", "dd", "del",
+    "a", "abbr", "address", "b", "bdi", "bdo", "blockquote", "br", "caption", "center", "cite", "code", "col", "colgroup", "dd", "del",
     "div", "dl", "dt", "em", "font", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "ins", "kbd", "li", "mark", "ol", "p", "pre", "q",
     "s", "small", "span", "strike", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "tt", "u", "ul", "wbr",
 ];
@@ -82,7 +82,8 @@ fn property_ok(name: &str) -> bool {
         || name == format!("border-{s}-width") || name == format!("border-{s}-style") || name == format!("border-{s}-color"))
 }
 
-/// Border widths and spacing stay thin: no number over 10px (8pt, 0.7em) outside colour functions.
+/// Boxes stay small (borders, margins, padding, spacing): no component over 10px (8pt, 0.7em, 1.5ex,
+/// 10%) outside colour functions, so padding and a background cannot paint over the text around.
 fn border_thin(l: &str) -> bool {
     let mut plain = String::new();
     let mut depth = 0usize;
@@ -90,7 +91,7 @@ fn border_thin(l: &str) -> bool {
         match c { '(' => depth += 1, ')' => depth = depth.saturating_sub(1), c if depth == 0 => plain.push(c), _ => {} }
     }
     plain.split(|c: char| c.is_whitespace() || c == ',').filter(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '.')).all(|t| {
-        match number_unit(t) { Some((n, u)) => match u.as_str() { "" => n == 0.0, "px" => n <= 10.0, "pt" => n <= 8.0, "em" | "rem" => n <= 0.7, _ => false }, None => false }
+        match number_unit(t) { Some((n, u)) => match u.as_str() { "" => n == 0.0, "px" => n <= 10.0, "pt" => n <= 8.0, "em" | "rem" => n <= 0.7, "ex" => n <= 1.5, "%" => n <= 10.0, _ => false }, None => false }
     })
 }
 
@@ -194,7 +195,7 @@ fn style_value_ok(prop: &str, v: &str) -> bool {
         "font-size" => return font_size_ok(&l),
         "line-height" => return line_height_ok(&l),
         "text-decoration" | "text-decoration-line" => return decoration_ok(&l),
-        p if p.starts_with("border") => { if !border_thin(&l) { return false; } }
+        p if p.starts_with("border") || p.starts_with("margin") || p.starts_with("padding") => { if !border_thin(&l) { return false; } }
         // keywords only: a length lifts or drops the text over its neighbours
         "vertical-align" => return matches!(l.trim(), "baseline" | "sub" | "super" | "top" | "middle" | "bottom"),
         _ => {}
@@ -680,5 +681,30 @@ mod tests {
         // <font size> is 1 to 7
         assert!(quoted("<font size=\"3\">a</font>").contains("size=\"3\""));
         for bad in ["0", "8", "+7", "-2", "99", "200px", "1e9"] { assert!(!quoted(&format!("<font size=\"{bad}\">a</font>")).contains("size="), "{bad}"); }
+    }
+
+    #[test]
+    fn padding_and_margins_cannot_paint_a_background_over_the_text_around() {
+        let c = quoted("<span style=\"background-color:white;padding:80px 200px 0 0\">I APPROVE</span>");
+        assert!(!c.contains("padding") && c.contains("background-color:white"), "{c}");
+        for bad in ["padding:80px", "padding:0 0 11px", "padding-top:80px", "padding-bottom:2em", "padding:15%", "padding:9999px 0 0 0", "margin:50px", "margin-bottom:12px", "margin:0 auto 11px",
+            "margin:0 0 3ex", "padding:1rem", "padding:20pt", "border-top:20px solid white", "padding:0 0 0 11px"] {
+            let c = quoted(&format!("<div style=\"{bad}\">d</div>"));
+            assert!(!c.contains("style="), "{bad} -> {c}");
+        }
+        for ok in ["padding:10px", "padding:4px 8px 0 0", "margin:0 auto", "margin:4px 0", "padding-left:1ex", "margin:0px 0px 0px 0.8ex", "margin-top:8pt", "padding:0.5em"] {
+            assert!(quoted(&format!("<div style=\"{ok}\">d</div>")).contains(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn big_does_not_compound_and_our_wrapper_contains_its_quote() {
+        assert_eq!(quoted("<big><big><big>x</big></big></big>"), "x");
+        assert!(crate::rte::html::QUOTE_STYLE.contains("overflow:hidden"));
+        assert!(crate::rte::quote::quote_html(&["> a".to_string()]).contains("overflow:hidden"));
+        let d = crate::rte::model::Doc { blocks: vec![crate::rte::model::Block::new(crate::rte::model::Kind::Quoted { html: "<p>o</p>".into(), text: "o".into(), open: false, cite: true })] };
+        let h = crate::rte::html::export(&d);
+        assert!(h.contains("class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow:hidden\""), "{h}");
+        assert!(h.contains("class=\"gmail_quote gmail_quote_container\""));
     }
 }
