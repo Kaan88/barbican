@@ -618,7 +618,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
         reply: ReplyFrom { draft_from, ..Default::default() },
     };
     let plan = draft_body(m);
-    let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_quoted_html(&plan.html)) };
+    let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
     let doc = Doc { blocks };
     // parts only the quoted original refers to are not editor images: keep them for the next save
     let quoted = quoted_inline_of(&doc, &plan.inline);
@@ -1135,7 +1135,7 @@ line two"), "{t:?}");
     /// item is what `start_draft` keeps as `quoted_inline`.
     fn reopen(m: &Value) -> (DraftBody, Doc, Vec<(String, Attachment)>) {
         let plan = draft_body(m);
-        let doc = Doc { blocks: rte::html::import_with_quotes(&rte::html::clean_quoted_html(&plan.html)) };
+        let doc = Doc { blocks: rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
         let quoted = quoted_inline_of(&doc, &plan.inline);
         rte::with(|e| e.load(doc.clone()));
         for (cid, a) in &plan.inline { rte::set_image_info(cid, &a.blob_id, &a.mime, &a.name); }

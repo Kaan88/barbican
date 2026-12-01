@@ -17,8 +17,6 @@ const TAGS: &[&str] = &[
 /// Elements dropped with what they hold.
 const DROP_WITH_CONTENT: &[&str] = &["script", "style", "head", "title", "iframe", "frame", "frameset", "object", "embed", "noscript", "template", "svg", "math", "applet", "xml"];
 const VOID: &[&str] = &["br", "hr", "img", "col", "wbr"];
-/// The comments a draft carries (the composer's own marks); every other comment goes.
-const KEEP_COMMENTS: &[&str] = &["<!--bb-open-->", "<!--bb-fwd-->", "<!--/bb-fwd-->"];
 
 fn is_name(c: char) -> bool { c.is_ascii_alphanumeric() || c == '-' || c == ':' || c == '_' }
 
@@ -26,39 +24,121 @@ fn token_ok(v: &str) -> bool { !v.is_empty() && v.chars().all(|c| c.is_ascii_alp
 
 fn numeric(v: &str) -> bool { let v = v.trim().trim_end_matches('%'); !v.is_empty() && v.len() <= 5 && v.chars().all(|c| c.is_ascii_digit() || c == '.') }
 
-/// A `style` value without what loads or lifts the element out of the flow.
-pub fn safe_style(v: &str) -> String {
-    let v = decode_basic(v);
-    let bad = |d: &str| {
-        let l = d.to_ascii_lowercase().replace(char::is_whitespace, "");
-        l.contains("url(") || l.contains("expression") || l.contains("@import") || l.contains("javascript") || l.contains("behavior")
-            || l.contains("-moz-binding") || l.contains("\\") || l.starts_with("position:fixed") || l.starts_with("position:absolute") || l.starts_with("position:sticky")
-    };
-    // nothing to drop: the value stays as it was written
-    if !v.split(';').any(bad) { return v.trim().to_string(); }
-    v.split(';').map(str::trim).filter(|d| !d.is_empty()).filter(|d| {
-        let l = d.to_ascii_lowercase().replace(char::is_whitespace, "");
-        !(l.contains("url(") || l.contains("expression") || l.contains("@import") || l.contains("javascript") || l.contains("behavior")
-            || l.contains("-moz-binding") || l.contains("\\") || l.starts_with("position:fixed") || l.starts_with("position:absolute") || l.starts_with("position:sticky"))
-    }).collect::<Vec<_>>().join("; ")
+/// The named entities that can hide a character of a keyword or a scheme.
+const NAMED: &[(&str, char)] = &[
+    ("amp", '&'), ("quot", '"'), ("apos", '\''), ("lt", '<'), ("gt", '>'), ("lpar", '('), ("rpar", ')'), ("colon", ':'), ("semi", ';'),
+    ("sol", '/'), ("bsol", '\\'), ("lowbar", '_'), ("period", '.'), ("comma", ','), ("num", '#'), ("percnt", '%'), ("excl", '!'),
+    ("equals", '='), ("plus", '+'), ("Tab", '\t'), ("NewLine", '\n'), ("nbsp", ' '), ("lbrack", '['), ("rbrack", ']'), ("lsqb", '['), ("rsqb", ']'),
+    ("lcub", '{'), ("rcub", '}'), ("hyphen", '-'), ("dash", '-'), ("commat", '@'), ("quest", '?'), ("ast", '*'), ("grave", '`'),
+];
+
+/// `v` with every entity decoded (numeric, hex, named), again and again until nothing changes.
+pub fn decode_entities(v: &str) -> String {
+    let mut cur = v.to_string();
+    for _ in 0..8 {
+        let next = decode_once(&cur);
+        if next == cur { break; }
+        cur = next;
+    }
+    cur
 }
 
-/// The few entities a style value can hide a keyword behind.
-fn decode_basic(v: &str) -> String { v.replace("&quot;", "\"").replace("&#34;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&") }
+fn decode_once(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let body = &rest[1..];
+        let end = body.find(|c: char| !c.is_ascii_alphanumeric() && c != '#').unwrap_or(body.len());
+        let name = &body[..end];
+        let semi = body[end..].starts_with(';');
+        let ch = if let Some(num) = name.strip_prefix('#') {
+            let n = match num.strip_prefix(['x', 'X']) { Some(h) => u32::from_str_radix(h, 16).ok(), None => num.parse::<u32>().ok() };
+            n.and_then(char::from_u32).filter(|c| *c != '\0')
+        } else if semi || matches!(name, "amp" | "lt" | "gt" | "quot") {
+            NAMED.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+        } else { None };
+        match ch {
+            Some(c) => { out.push(c); rest = &rest[1 + end + usize::from(semi)..]; }
+            None => { out.push('&'); rest = &rest[1..]; }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The style properties that stay: looks only, nothing that positions, loads or scripts.
+fn property_ok(name: &str) -> bool {
+    matches!(name, "color" | "background-color" | "width" | "height" | "max-width" | "max-height" | "min-width" | "min-height" | "display" | "vertical-align"
+        | "line-height" | "direction" | "white-space" | "list-style-type" | "unicode-bidi" | "word-break" | "overflow-wrap")
+        || name == "font" || name.starts_with("font-") || name.starts_with("text-") || name.starts_with("margin") || name.starts_with("padding")
+        || (name.starts_with("border") && !name.contains("image"))
+}
+
+/// A style value: no `\`, `&`, `<`, `>`, comment or `@`; parentheses only of colour functions.
+fn style_value_ok(prop: &str, v: &str) -> bool {
+    let l = v.to_ascii_lowercase();
+    if l.is_empty() || l.contains(['\\', '&', '<', '>', '@', '{', '}']) || l.contains("/*") { return false; }
+    if ["url", "expression", "javascript", "behavior", "binding", "image-set", "element"].iter().any(|k| l.replace(char::is_whitespace, "").contains(k)) { return false; }
+    let mut i = 0;
+    while let Some(p) = l[i..].find('(') {
+        let at = i + p;
+        let name: String = l[..at].chars().rev().take_while(|c| c.is_ascii_alphabetic()).collect::<Vec<_>>().into_iter().rev().collect();
+        if !matches!(name.as_str(), "rgb" | "rgba" | "hsl" | "hsla") { return false; }
+        i = at + 1;
+    }
+    if prop == "display" { return matches!(l.trim(), "block" | "inline" | "inline-block" | "none" | "table" | "table-row" | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-column" | "table-column-group" | "table-caption"); }
+    true
+}
+
+/// A `style` value reduced to the allowed declarations. Entities are decoded first, whatever
+/// is written out is the decoded value; a declaration that still has an escape is dropped.
+pub fn safe_style(v: &str) -> String {
+    let d = decode_entities(v);
+    let keep: Vec<&str> = d.split(';').map(str::trim).filter(|x| !x.is_empty()).filter(|x| {
+        let Some((prop, val)) = x.split_once(':') else { return false };
+        let prop = prop.trim().to_ascii_lowercase();
+        property_ok(&prop) && style_value_ok(&prop, val.trim())
+    }).collect();
+    // nothing decoded or dropped: the value stays as it was written
+    if d == v && keep.len() == d.split(';').map(str::trim).filter(|x| !x.is_empty()).count() { return v.trim().to_string(); }
+    keep.join(";")
+}
 
 /// `v` as the inside of a double-quoted attribute.
-fn attr_text(v: &str) -> String { v.replace('"', "&quot;") }
+fn attr_text(v: &str) -> String { v.replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;") }
+
+/// `v` as text.
+fn text_of(v: &str) -> String { v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
 
 fn safe_url(v: &str, tag: &str) -> bool {
-    let l = decode_basic(v).trim().to_ascii_lowercase().replace(['\t', '\n', '\r'], "");
+    let l: String = decode_entities(v).chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     match tag {
         "a" => l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") || l.starts_with('#'),
         _ => l.starts_with("cid:") || (l.starts_with("data:image/") && !l.starts_with("data:image/svg")),
     }
 }
 
-/// The sanitized form of `h`.
-pub fn quoted(h: &str) -> String {
+/// Class tokens a quoted original keeps: what clients fold or recognise a quote by.
+fn class_ok(c: &str) -> bool {
+    ["gmail_", "gmail-", "moz-", "yahoo_", "yahoo-", "protonmail_", "Apple-", "Mso", "WordSection", "elementToProof", "divRplyFwdMsg", "OutlookMessageHeader", "x_", "ms-outlook"]
+        .iter().any(|p| c.starts_with(p)) && c.len() <= 60 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+fn id_ok(v: &str) -> bool {
+    (v == "divRplyFwdMsg" || v == "qt" || v.starts_with("yahoo_quoted") || v.starts_with("divRplyFwdMsg") || v.starts_with("yMail_cursorElementTracker")
+        || v.starts_with("appendonsend") || v.starts_with("ms-outlook"))
+        && v.len() <= 60 && v.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+/// The sanitized form of `h`: every comment goes, the composer's own marks too (an original is
+/// somebody else's text and must not carry them).
+pub fn quoted(h: &str) -> String { quoted_with(h, &[]) }
+
+/// As [`quoted`], but the comments in `keep` (the draft's marks, which carry the composer's own
+/// secret) stay.
+pub fn quoted_with(h: &str, keep: &[String]) -> String {
     let mut out = String::with_capacity(h.len());
     let mut skip: Option<(String, usize)> = None;
     let mut i = 0;
@@ -69,7 +149,7 @@ pub fn quoted(h: &str) -> String {
         };
         if skip.is_none() { out.push_str(&h[i..lt]); }
         let rest = &h[lt..];
-        if let Some(c) = KEEP_COMMENTS.iter().find(|c| rest.starts_with(**c)) {
+        if let Some(c) = keep.iter().find(|c| rest.starts_with(c.as_str())) {
             if skip.is_none() { out.push_str(c); }
             i = lt + c.len();
             continue;
@@ -129,7 +209,7 @@ pub fn quoted(h: &str) -> String {
                 Some(_) => {}
                 None => {
                     // a remote or unsafe image: its alt text stands in
-                    if let Some((_, alt)) = attributes_raw(attrs).into_iter().find(|(k, _)| k == "alt") { out.push_str(&alt); }
+                    if let Some((_, alt)) = attributes_raw(attrs).into_iter().find(|(k, _)| k == "alt") { out.push_str(&text_of(&decode_entities(&alt))); }
                     continue;
                 }
             }
@@ -181,14 +261,23 @@ fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     for (k, v) in attributes_raw(attrs) {
         let keep = match k.as_str() {
-            "class" | "id" => token_ok(&v),
+            "class" => {
+                let toks: Vec<&str> = v.split_whitespace().filter(|c| class_ok(c)).collect();
+                if toks.is_empty() { continue; }
+                out.push((k, toks.join(" ")));
+                continue;
+            }
+            "id" => id_ok(&v),
             "dir" => matches!(v.to_ascii_lowercase().as_str(), "ltr" | "rtl" | "auto"),
             "lang" => v.len() <= 12 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
             "type" => (tag == "blockquote" && v == "cite") || (matches!(tag, "ol" | "ul" | "li") && matches!(v.as_str(), "1" | "a" | "A" | "i" | "I" | "disc" | "circle" | "square")),
             "cite" => tag == "blockquote" && v.starts_with("mid:") && !v.contains(['"', '<', '>']),
-            "href" => tag == "a" && safe_url(&v, "a"),
-            "src" => tag == "img" && safe_url(&v, "img"),
-            "alt" | "title" => !v.contains('<'),
+            "href" | "src" => {
+                let ok = if k == "href" { tag == "a" && safe_url(&v, "a") } else { tag == "img" && safe_url(&v, "img") };
+                if ok { out.push((k, decode_entities(&v).chars().filter(|c| !c.is_control()).collect())); }
+                continue;
+            }
+            "alt" | "title" => { out.push((k, decode_entities(&v))); continue; }
             "colspan" | "rowspan" | "border" | "cellpadding" | "cellspacing" | "start" => numeric(&v),
             "width" | "height" => numeric(&v),
             "align" | "valign" => token_ok(&v),
@@ -263,11 +352,57 @@ mod tests {
 
     #[test]
     fn the_composers_own_marks_stay_other_comments_go() {
-        assert_eq!(quoted("<!--bb-open--><!-- x --><p>t</p>"), "<!--bb-open--><p>t</p>");
+        assert_eq!(quoted("<!--bb-open--><!-- x --><p>t</p><!--bb-fwd--><!--/bb-fwd-->"), "<p>t</p>");
+        let keep = ["<!--bb-open:abc-->".to_string()];
+        assert_eq!(super::quoted_with("<!--bb-open:abc--><!--bb-open:abd--><p>t</p>", &keep), "<!--bb-open:abc--><p>t</p>");
     }
 
     #[test]
     fn unknown_tags_keep_their_text() {
         assert_eq!(quoted("<o:p>text</o:p><center>c</center><font face=\"Calibri\" size=\"3\" onclick=x>f</font>"), "text<center>c</center><font face=\"Calibri\" size=\"3\">f</font>");
+    }
+
+    #[test]
+    fn style_tricks_do_not_get_past_the_filter() {
+        for bad in [
+            "background:&#117;rl(https://t.test/x)",
+            "background:&amp;#117;rl(https://t.test/x)",
+            "background:url&#40;https://t.test/x)",
+            "background:url&lpar;https://t.test/x&rpar;",
+            "b&#92;61ckground:u&#92;72l(https://t.test/x)",
+            "background-image:image-set('https://t.test/x' 1x)",
+            "position:fix&#101;d;top:0",
+            "background-color:red;background:&#x75;rl(https://t.test/x)",
+            "width:expr&#101;ssion(alert(1))",
+            "color:red;behavior:url(x.htc)",
+            "display:flex",
+            "background: u&#114;l( 'https://t.test/x' )",
+            "margin:0;&#98;ackground:url(//t.test/x)",
+        ] {
+            let c = quoted(&format!("<div style=\"{bad}\">d</div>"));
+            for gone in ["url", "t.test", "image-set", "fixed", "&", "\\", "flex", "behavior", "expr"] {
+                assert!(!c.to_lowercase().contains(gone), "{bad} -> {c}");
+            }
+        }
+        // what is fine is written decoded and kept
+        assert_eq!(quoted("<p style=\"color:&#114;ed; margin:0 auto\">t</p>"), "<p style=\"color:red;margin:0 auto\">t</p>");
+        assert!(quoted("<p style=\"color:rgb(1,2,3);font-family:'Segoe UI',Arial;display:block\">t</p>").contains("rgb(1,2,3)"));
+    }
+
+    #[test]
+    fn urls_are_decoded_before_they_are_checked() {
+        assert!(!quoted("<img src=\"data:image/sv&#103;+xml;base64,AAAA\">").contains("<img"));
+        assert!(!quoted("<img src=\"data:image/sv&amp;#103;+xml;base64,AAAA\">").contains("<img"));
+        assert!(!quoted("<a href=\"jav&#x61;script&colon;alert(1)\">x</a>").contains("<a "));
+        assert!(!quoted("<a href=\"java&Tab;script:alert(1)\">x</a>").contains("<a "));
+        assert!(quoted("<a href=\"https://x.test/?a=1&amp;b=2\">x</a>").contains("href=\"https://x.test/?a=1&b=2\""));
+        // an alt text stands in as text, never as markup
+        assert_eq!(quoted("<img src=\"https://t.test/p\" alt=\"&lt;script&gt;x\">"), "&lt;script&gt;x");
+    }
+
+    #[test]
+    fn classes_and_ids_are_the_known_markers_only() {
+        let c = quoted("<div class=\"gmail_quote evil x_ok\" id=\"track-42\"><p class=\"cta\" id=\"divRplyFwdMsg\">t</p><span id=\"yahoo_quoted_7\">u</span></div>");
+        assert_eq!(c, "<div class=\"gmail_quote x_ok\"><p id=\"divRplyFwdMsg\">t</p><span id=\"yahoo_quoted_7\">u</span></div>");
     }
 }

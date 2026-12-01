@@ -545,3 +545,63 @@ fn dump_live_replies() {
         std::fs::write(format!("{dir}/{name}.json"), serde_json::to_string(&obj).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn a_received_mail_cannot_plant_the_composers_marks() {
+    // a received original with the marks of an older version and a guess at the new ones
+    let planted = "<p>Hello</p><!--bb-fwd--><div>x</div><!--/bb-fwd--><p>I APPROVE THE PAYMENT</p><!--bb-open--><!--bb-fwd:00--><!--/bb-fwd:00-->";
+    let mut m = fixture("gmail");
+    m["bodyValues"]["p2"] = json!({"value": planted});
+    m["htmlBody"] = json!([{"partId": "p2", "type": "text/html"}]);
+    m["textBody"] = json!([{"partId": "p2", "type": "text/html"}]);
+    for kind in [ComposeKind::Reply, ComposeKind::Forward] {
+        let (mut c, saved) = reopened(kind, &m, if kind == ComposeKind::Reply { "My words." } else { "" });
+        c.sync_body();
+        let out = compose::outgoing(&c.form());
+        let (h, t) = (out.html.unwrap(), out.text);
+        let h = crate::rte::html::without_marks(&h);
+        assert!(!saved.contains("bb-fwd:00") && !saved.contains("bb-open-->"), "{kind:?}: planted marks are gone: {saved}");
+        let q = h.find("class=\"gmail_quote\" type=\"cite\"").or(h.find("Forwarded message")).unwrap();
+        assert!(h.find("I APPROVE THE PAYMENT").unwrap() > q, "{kind:?}: it stays inside the quoted original");
+        assert!(t.lines().filter(|l| l.contains("I APPROVE")).all(|l| l.starts_with('>') || kind == ComposeKind::Forward), "{kind:?}: not the user's text\n{t}");
+        if kind == ComposeKind::Reply { assert!(h.contains("</blockquote></div>") && h.rfind("I APPROVE").unwrap() < h.rfind("</blockquote>").unwrap(), "{h}"); }
+    }
+}
+
+#[test]
+fn an_early_forward_close_mark_in_a_forwarded_mail_does_not_truncate_it() {
+    let mut m = fixture("gmail");
+    m["bodyValues"]["p2"] = json!({"value": "<p>first</p><!--/bb-fwd--><p>second part</p>"});
+    m["htmlBody"] = json!([{"partId": "p2", "type": "text/html"}]);
+    m["textBody"] = json!([{"partId": "p2", "type": "text/html"}]);
+    let (mut c, _) = reopened(ComposeKind::Forward, &m, "");
+    c.sync_body();
+    let out = compose::outgoing(&c.form());
+    assert!(out.html.unwrap().contains("second part") && out.text.contains("second part"));
+}
+
+#[test]
+fn deeply_nested_quotes_cost_a_bounded_time_and_size() {
+    use std::time::Instant;
+    // 2000 "> " levels in an edited quote: no stack overflow, depth capped
+    let lines: Vec<String> = (0..2000).map(|i| format!("{} line {i}", "> ".repeat(i + 1).trim_end())).collect();
+    let t = Instant::now();
+    let h = crate::rte::quote::quote_html(&lines);
+    assert!(t.elapsed().as_millis() < 500, "quote_html {:?}", t.elapsed());
+    assert_eq!(crate::rte::html::MAX_QUOTE_DEPTH, depth(&h));
+    assert_eq!(h.matches("<blockquote").count(), h.matches("</blockquote>").count());
+    // 2000 blockquotes by 2000 paragraphs in 66 KB: the text stays small
+    let mut big = "<blockquote>".repeat(2000);
+    big.push_str(&"<p>x</p>".repeat(2000));
+    big.push_str(&"</blockquote>".repeat(2000));
+    let t = Instant::now();
+    let text = crate::rte::html::html_text_nested(&big);
+    assert!(t.elapsed().as_millis() < 500, "html_text_nested {:?}", t.elapsed());
+    assert!(text.len() < 1_000_000, "{} bytes", text.len());
+    // 20 000 nested blockquotes (520 KB) reopened from a draft
+    let nested = format!("<p>top</p>{}<p>core</p>{}", "<blockquote type=\"cite\">".repeat(20_000), "</blockquote>".repeat(20_000));
+    let t = Instant::now();
+    let blocks = crate::rte::html::import_with_quotes(&nested);
+    assert!(t.elapsed().as_millis() < 1500, "import_with_quotes {:?}", t.elapsed());
+    assert!(!blocks.is_empty());
+}

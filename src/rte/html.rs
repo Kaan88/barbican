@@ -703,7 +703,7 @@ pub fn export(doc: &Doc) -> String {
                     h.push_str(&quote_wrapper(None, html, *open));
                 } else {
                     // a forward's original: marked, so a saved draft opens as a forward again
-                    h.push_str(&format!("{FWD_OPEN}<div>{html}</div>{FWD_CLOSE}"));
+                    h.push_str(&format!("{}<div>{html}</div>{}", fwd_open(), fwd_close()));
                 }
                 i += 1;
             }
@@ -851,7 +851,7 @@ const OLD_QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #d4d4d8;p
 const QUOTE_OPEN: &str = "<blockquote class=\"gmail_quote\" type=\"cite\"";
 
 /// Whether `h` holds the quote the composer writes (the composer opens such a draft).
-pub fn is_own_quote(h: &str) -> bool { h.contains(QUOTE_OPEN) || h.contains(OLD_QUOTE_STYLE) || h.contains(FWD_OPEN) }
+pub fn is_own_quote(h: &str) -> bool { h.contains(QUOTE_OPEN) || h.contains(OLD_QUOTE_STYLE) || h.contains(&fwd_open()) }
 
 /// Whether `t` is a reply's attribution line: "On <date>, <who> wrote:".
 pub fn is_attribution(t: &str) -> bool {
@@ -865,12 +865,15 @@ pub fn is_attribution(t: &str) -> bool {
 /// before it, so a saved draft opens it again.
 fn quote_wrapper(attr: Option<&str>, inner: &str, open: bool) -> String {
     let mut s = String::new();
-    if open { s.push_str(OPEN_MARK); }
+    if open { s.push_str(&open_mark()); }
     s.push_str("<div class=\"gmail_quote gmail_quote_container\">");
     if let Some(a) = attr { s.push_str(&format!("<div dir=\"ltr\" class=\"gmail_attr\">{}<br></div>", esc(a.trim()))); }
     s.push_str(&format!("{QUOTE_OPEN} style=\"{QUOTE_STYLE}\">{inner}</blockquote></div>"));
     s
 }
+
+/// Deepest blockquote nesting that is followed (further levels flatten into it).
+pub const MAX_QUOTE_DEPTH: usize = 100;
 
 /// Text of an HTML fragment with the blockquote depth kept: a line inside two blockquotes gets
 /// "> > " in front, as a mail client writes it in text/plain.
@@ -879,34 +882,43 @@ pub fn html_text_nested(h: &str) -> String {
     const CLOSE: char = '\u{E001}';
     let lower = h.to_ascii_lowercase();
     let mut marked = String::with_capacity(h.len());
-    let mut i = 0;
+    let (mut i, mut real) = (0usize, 0usize);
+    // levels past the cap flatten into the deepest one (a mail of thousands of nested quotes
+    // must not grow the text by a prefix per line)
     while i < h.len() {
         let rest = &lower[i..];
+        let Some(lt) = rest.find('<') else { marked.push_str(&h[i..]); break };
+        marked.push_str(&h[i..i + lt]);
+        let rest = &rest[lt..];
+        let at = i + lt;
         if rest.starts_with("<blockquote") && rest[11..].starts_with(|c: char| c == '>' || c.is_whitespace()) {
-            let end = rest.find('>').map_or(h.len(), |e| i + e + 1);
-            marked.push_str(&format!("<p>{OPEN}</p>"));
+            let end = rest.find('>').map_or(h.len(), |e| at + e + 1);
+            real += 1;
+            if real <= MAX_QUOTE_DEPTH { marked.push_str(&format!("<p>{OPEN}</p>")); }
             i = end;
         } else if rest.starts_with("</blockquote") {
-            let end = rest.find('>').map_or(h.len(), |e| i + e + 1);
-            marked.push_str(&format!("<p>{CLOSE}</p>"));
+            let end = rest.find('>').map_or(h.len(), |e| at + e + 1);
+            if real > 0 {
+                if real <= MAX_QUOTE_DEPTH { marked.push_str(&format!("<p>{CLOSE}</p>")); }
+                real -= 1;
+            }
             i = end;
         } else {
-            let n = h[i..].chars().next().map_or(1, |c| c.len_utf8());
-            marked.push_str(&h[i..i + n]);
-            i += n;
+            marked.push('<');
+            i = at + 1;
         }
     }
     let mut depth = 0usize;
+    let mut marks = String::new();
     let mut out: Vec<String> = vec![];
     for b in import(&marked) {
         match b.text().trim() {
-            t if t == OPEN.to_string() => depth += 1,
-            t if t == CLOSE.to_string() => depth = depth.saturating_sub(1),
+            t if t == OPEN.to_string() => { depth += 1; marks.push_str("> "); }
+            t if t == CLOSE.to_string() => { if depth > 0 { depth -= 1; marks.truncate(depth * 2); } }
             _ => {
                 let t = to_text(&Doc { blocks: vec![b] });
                 for l in t.split('\n') {
                     // RFC 3676: one "> " per level, ">" alone for an empty line
-                    let marks = "> ".repeat(depth);
                     out.push(if depth == 0 { l.to_string() } else if l.is_empty() { marks.trim_end().to_string() } else { format!("{marks}{l}") });
                 }
             }
@@ -916,25 +928,80 @@ pub fn html_text_nested(h: &str) -> String {
     out.join("\n")
 }
 /// Before the blockquote of a quote that was open when the draft was saved.
-const OPEN_MARK: &str = "<!--bb-open-->";
-const FWD_OPEN: &str = "<!--bb-fwd-->";
-const FWD_CLOSE: &str = "<!--/bb-fwd-->";
+/// The secret of this installation's draft marks: a mail's author cannot know it, so a received
+/// message cannot plant a mark that a reopened draft would believe. Kept in the config folder.
+fn mark_token() -> &'static str {
+    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let fresh = || {
+            let mut b = [0u8; 16];
+            if getrandom::getrandom(&mut b).is_err() {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                b = t.to_le_bytes();
+            }
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        };
+        #[cfg(test)]
+        { fresh() }
+        #[cfg(not(test))]
+        {
+            let path = crate::config_dir().join("draft-mark.txt");
+            match std::fs::read_to_string(&path) {
+                Ok(t) if t.trim().len() == 32 && t.trim().chars().all(|c| c.is_ascii_hexdigit()) => t.trim().to_string(),
+                _ => {
+                    let t = fresh();
+                    let _ = std::fs::create_dir_all(crate::config_dir());
+                    let _ = std::fs::write(&path, &t);
+                    t
+                }
+            }
+        }
+    })
+}
 
-/// `h` without the marks only a draft carries (a sent message has no use for them).
-pub fn without_marks(h: &str) -> String { h.replace(OPEN_MARK, "").replace(FWD_OPEN, "").replace(FWD_CLOSE, "") }
+fn open_mark() -> String { format!("<!--bb-open:{}-->", mark_token()) }
+fn fwd_open() -> String { format!("<!--bb-fwd:{}-->", mark_token()) }
+fn fwd_close() -> String { format!("<!--/bb-fwd:{}-->", mark_token()) }
+
+/// A saved draft's HTML cleaned (as [`clean_quoted_html`]) with this installation's marks kept.
+pub fn clean_draft_html(h: &str) -> String {
+    super::sanitize::quoted_with(h, &[open_mark(), fwd_open(), fwd_close()]).trim().to_string()
+}
+
+/// `h` without the marks only a draft carries (a sent message has no use for them): every
+/// `<!--bb-...-->` comment, those of an older version and of other installations too.
+pub fn without_marks(h: &str) -> String {
+    let mut out = String::with_capacity(h.len());
+    let mut rest = h;
+    while let Some(i) = rest.find("<!--") {
+        let tail = &rest[i..];
+        let Some(e) = tail.find("-->") else { break };
+        if tail.starts_with("<!--bb-") || tail.starts_with("<!--/bb-") {
+            out.push_str(&rest[..i]);
+            rest = &tail[e + 3..];
+        } else {
+            out.push_str(&rest[..i + e + 3]);
+            rest = &tail[e + 3..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Import a whole message body (drafts): a top-level `<blockquote type="cite">`
 /// becomes the collapsible quoted block again.
 pub fn import_with_quotes(h: &str) -> Vec<Block> {
     // a forward's original comes first: it can hold blockquotes of its own
-    if let (Some(a), Some(b)) = (h.find(FWD_OPEN), h.find(FWD_CLOSE)) {
-        if a + FWD_OPEN.len() <= b {
-            let inner = h[a + FWD_OPEN.len()..b].trim();
+    // the marks carry this installation's secret: the first open and the last close are the composer's
+    let (fo, fc) = (fwd_open(), fwd_close());
+    if let (Some(a), Some(b)) = (h.find(&fo), h.rfind(&fc)) {
+        if a + fo.len() <= b {
+            let inner = h[a + fo.len()..b].trim();
             let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
             let mut blocks = import(&h[..a]);
             while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
             blocks.push(Block::new(Kind::Quoted { text: html_text_nested(&inner), html: inner, open: true, cite: false }));
-            let tail = import(&h[b + FWD_CLOSE.len()..]);
+            let tail = import(&h[b + fc.len()..]);
             if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
             return blocks;
         }
@@ -948,19 +1015,19 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     };
     let Some(gt) = lower[a..].find('>') else { return import(h) };
     let inner_start = a + gt + 1;
-    // matching close tag
-    let mut depth = 1;
-    let mut i = inner_start;
+    // matching close tag: one pass over the open and close tags after the start
+    let mut depth = 1usize;
     let mut end = None;
-    while i < lower.len() {
-        let rest = &lower[i..];
-        let o = rest.find("<blockquote");
-        let c = rest.find("</blockquote");
-        match (o, c) {
-            (Some(o), Some(c)) if o < c => { depth += 1; i += o + 11; }
-            (_, Some(c)) => { depth -= 1; if depth == 0 { end = Some(i + c); break; } i += c + 12; }
-            _ => break,
-        }
+    let (mut opens, mut closes) = (lower[inner_start..].match_indices("<blockquote").peekable(), lower[inner_start..].match_indices("</blockquote").peekable());
+    loop {
+        let take_open = match (opens.peek(), closes.peek()) {
+            (Some((o, _)), Some((c, _))) => o < c,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if take_open { opens.next(); depth += 1; }
+        else if let Some((c, _)) = closes.next() { depth -= 1; if depth == 0 { end = Some(inner_start + c); break; } }
+        else { break; }
     }
     let Some(end) = end else { return import(h) };
     let after = lower[end..].find('>').map(|e| end + e + 1).unwrap_or(lower.len());
@@ -970,8 +1037,9 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
         _ => (&h[..a], None),
     };
     let head = head.trim_end();
-    let open = head.ends_with(OPEN_MARK);
-    let mut blocks = import(head.strip_suffix(OPEN_MARK).unwrap_or(head));
+    let om = open_mark();
+    let open = head.ends_with(&om);
+    let mut blocks = import(head.strip_suffix(om.as_str()).unwrap_or(head));
     while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     if let Some(t) = attr.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { blocks.push(Block::para(&t)); }
     let inner = h[inner_start..end].to_string();

@@ -119,21 +119,19 @@ fn strip_level(l: &str) -> &str {
 /// HTML for quote lines whose own level is off: plain lines as divs, lines still marked `>` as a
 /// nested blockquote (so "> > x" keeps its nesting).
 pub fn quote_html(lines: &[String]) -> String {
+    let open = format!("<blockquote class=\"gmail_quote\" type=\"cite\" style=\"{}\">", html::QUOTE_STYLE);
     let mut out = String::new();
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].starts_with('>') {
-            let mut j = i;
-            while j < lines.len() && lines[j].starts_with('>') { j += 1; }
-            let inner: Vec<String> = lines[i..j].iter().map(|l| strip_level(l).to_string()).collect();
-            out.push_str(&format!("<blockquote class=\"gmail_quote\" type=\"cite\" style=\"{}\">{}</blockquote>", html::QUOTE_STYLE, quote_html(&inner)));
-            i = j;
-        } else {
-            let l = &lines[i];
-            out.push_str(&format!("<div>{}</div>", if l.is_empty() { "<br>".to_string() } else { html::esc(l) }));
-            i += 1;
-        }
+    let mut depth = 0usize;
+    for line in lines {
+        // the line's level: its leading `>` marks (levels past the cap flatten into the deepest)
+        let (mut l, mut level) = (line.as_str(), 0usize);
+        while l.starts_with('>') { l = strip_level(l); level += 1; }
+        let level = level.min(html::MAX_QUOTE_DEPTH);
+        while depth < level { out.push_str(&open); depth += 1; }
+        while depth > level { out.push_str("</blockquote>"); depth -= 1; }
+        out.push_str(&format!("<div>{}</div>", if l.is_empty() { "<br>".to_string() } else { html::esc(l) }));
     }
+    for _ in 0..depth { out.push_str("</blockquote>"); }
     out
 }
 
