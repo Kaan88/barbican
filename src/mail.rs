@@ -1141,6 +1141,8 @@ pub fn forget_list() {
         let generation = l.generation + 1;
         *l = ListState { generation, ..Default::default() };
     });
+    UNCONFIRMED.with(|u| u.borrow_mut().clear());
+    ABSENT.with(|a| a.borrow_mut().clear());
     // the cleaned previews are the previous account's mail
     prune_previews(std::iter::empty::<&str>());
 }
@@ -1640,6 +1642,120 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, received, archive_mode, removed, close_reader, open_next }
 }
 
+/// The keyword (and the value it is set to) a mark or tag action changes.
+pub fn action_keyword(action: &str) -> Option<(String, bool)> {
+    Some(match action {
+        "star" => ("$flagged".into(), true),
+        "unstar" => ("$flagged".into(), false),
+        "read" => ("$seen".into(), true),
+        "unread" => ("$seen".into(), false),
+        a if a.starts_with("tag:") => (format!("$label:{}", &a[4..]), true),
+        a if a.starts_with("untag:") => (format!("$label:{}", &a[6..]), false),
+        _ => return None,
+    })
+}
+
+fn removes_rows(action: &str) -> bool {
+    ["delete", "archive", "spam", "notspam"].contains(&action) || action.starts_with("move:") || action.starts_with("moveto:")
+}
+
+thread_local! {
+    /// Keyword changes the server has not confirmed yet, per (list id, keyword): the value the
+    /// server last had (before the first unconfirmed write; then what each confirmed write set)
+    /// and how many writes on it are still on their way. A failed write puts the row back to
+    /// that value once no later write on the same keyword is waiting (the last one decides).
+    static UNCONFIRMED: RefCell<HashMap<(String, String), (bool, usize)>> = RefCell::new(HashMap::new());
+    /// Keyword values to put back on a row that a move or delete took out of the list while its
+    /// mark or tag was on its way: when that move fails too, the row comes back with them.
+    static ABSENT: RefCell<HashMap<String, Vec<(String, bool)>>> = RefCell::new(HashMap::new());
+}
+
+fn set_keyword_value(m: &mut Value, kw: &str, on: bool) {
+    if on { m["keywords"][kw] = json!(true); } else if let Some(o) = m["keywords"].as_object_mut() { o.remove(kw); }
+}
+
+/// How to put the list back when an action's server write fails ([`revert_for`], [`settle`]).
+#[derive(Clone, Debug, Default)]
+pub struct Revert {
+    /// (list id, keyword, value the action set).
+    keys: Vec<(String, String, bool)>,
+    /// Rows a move or delete took out: (index, message), for the list of `generation`.
+    rows: Vec<(usize, Value)>,
+    generation: u64,
+}
+
+/// Before `action` changes `ids` locally (UI thread): what a failure of its write undoes. A mark
+/// or tag is registered as unconfirmed until [`settle`].
+pub fn revert_for(ids: &[String], action: &str) -> Revert {
+    let mut r = Revert { generation: LIST.with(|l| l.borrow().generation), ..Default::default() };
+    if let Some((kw, on)) = action_keyword(action) {
+        UNCONFIRMED.with(|u| {
+            let mut u = u.borrow_mut();
+            for id in ids {
+                let Some(m) = email(id) else { continue };
+                let now = m["keywords"][kw.as_str()] == true;
+                u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
+                r.keys.push((id.clone(), kw.clone(), on));
+            }
+        });
+    } else if removes_rows(action) {
+        r.rows = LIST.with(|l| l.borrow().emails.iter().enumerate()
+            .filter(|(_, m)| ids.iter().any(|i| m["id"] == i.as_str())).map(|(i, m)| (i, m.clone())).collect());
+    }
+    r
+}
+
+/// The server answered `r`'s write (UI thread, in the order the writes were made). After a
+/// failure the rows go back: a mark or tag to the value the server has (unless a later write on
+/// it still waits), a moved or deleted row into the list where it was. True: the list changed.
+pub fn settle(r: &Revert, ok: bool) -> bool {
+    let mut changed = false;
+    for (id, kw, on) in &r.keys {
+        let back = UNCONFIRMED.with(|u| {
+            let mut u = u.borrow_mut();
+            let k = (id.clone(), kw.clone());
+            let e = u.get_mut(&k)?;
+            e.1 = e.1.saturating_sub(1);
+            if ok { e.0 = *on; }
+            if e.1 > 0 { return None; }
+            let base = e.0;
+            u.remove(&k);
+            (!ok).then_some(base)
+        });
+        if let Some(base) = back {
+            if email(id).is_none() {
+                ABSENT.with(|a| a.borrow_mut().entry(id.clone()).or_default().push((kw.clone(), base)));
+            }
+            patch_local(std::slice::from_ref(id), |m| set_keyword_value(m, kw, base));
+            changed = true;
+        }
+    }
+    if ok && !r.rows.is_empty() {
+        // moved for good: nothing of them comes back
+        ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in &r.rows { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
+    }
+    if !ok && !r.rows.is_empty() {
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.generation != r.generation { return; }
+            for (i, m) in &r.rows {
+                if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
+                let at = (*i).min(l.emails.len());
+                if at < l.section { l.section += 1; }
+                let mut m = m.clone();
+                // marks or tags that failed while the row was out: the server's values
+                if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
+                    for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
+                }
+                l.emails.insert(at, m);
+                l.total += 1;
+                changed = true;
+            }
+        });
+    }
+    changed
+}
+
 /// Send an applied action to the server (blocking: a worker thread). After a failure the
 /// optimistic change is undone by reloading the list; after success a sync follows.
 pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
@@ -1760,10 +1876,22 @@ pub fn adjust_counts(deltas: &[(String, i64, i64)]) {
         let mut b = b.borrow_mut();
         for (id, t, u) in deltas {
             if let Some(m) = b.list.iter_mut().find(|m| m["id"] == id.as_str()) {
-                let total = (m["totalEmails"].as_i64().unwrap_or(0) + t).max(0);
-                let unread = (m["unreadEmails"].as_i64().unwrap_or(0) + u).clamp(0, total.max(0));
+                // the sums are kept unclamped (`_rawTotal`, `_rawUnread`), so changes undone in
+                // another order than they were made add back up; the counts shown are clamped.
+                // A raw value that no longer matches the count shown (the server's replaced it)
+                // is not used.
+                let (shown_t, shown_u) = (m["totalEmails"].as_i64().unwrap_or(0), m["unreadEmails"].as_i64().unwrap_or(0));
+                let raw = (m["_rawTotal"].as_i64(), m["_rawUnread"].as_i64());
+                let (rt, ru) = match raw {
+                    (Some(rt), Some(ru)) if rt.max(0) == shown_t && ru.clamp(0, rt.max(0)) == shown_u => (rt, ru),
+                    _ => (shown_t, shown_u),
+                };
+                let (rt, ru) = (rt + t, ru + u);
+                let total = rt.max(0);
                 m["totalEmails"] = json!(total);
-                m["unreadEmails"] = json!(unread);
+                m["unreadEmails"] = json!(ru.clamp(0, total));
+                m["_rawTotal"] = json!(rt);
+                m["_rawUnread"] = json!(ru);
             }
         }
     });

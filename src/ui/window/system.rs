@@ -192,35 +192,31 @@ impl Shell {
         self.rx.last = format!("{} {} ok", p.plan.action, r.id);
         self.after_local(cx, &p.plan, &open);
         if let Session::Live { client, .. } = &self.session {
-            let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-            std::thread::spawn(move || {
-                let mut plan = plan;
-                // archiving by year or month: a message the list had not loaded has no date yet
-                for (id, at) in plan.received.iter_mut().filter(|(_, at)| at.is_empty()) {
-                    if let Ok(r) = c.call(json!([["Email/get", {"accountId": c.account, "ids": [id], "properties": ["receivedAt"]}, "r"]])) {
-                        if let Some(s) = r[0][1]["list"][0]["receivedAt"].as_str() { *at = s.into(); }
-                    }
-                }
-                let res = mail::apply_remote(&c, &plan);
+            // the account's write lane (`writeq`), as the reader's and the list's actions: in
+            // order with them; archiving by year or month reads the dates the list had not loaded
+            let (c, deltas, revert) = (client.clone(), p.deltas, p.revert);
+            crate::writeq::mail(crate::writeq::global(), client, p.plan, true, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
-                    if let Err(e) = res {
-                        crate::ui::actions::undo_counts(&deltas);
-                        sh.status = format!("Could not {}: {e}", plan.action);
-                        // the window may be closed: the failure is told where the button was
-                        let how = crate::app::NewMailPrefs::of(&settings::Settings::load());
-                        if how.enabled && !how.dnd {
-                            notify::show(notify::Note { id: "action:failed".into(), group: "mail:failed".into(), title: "Barbican".into(), body: sh.status.clone(),
-                                context: String::new(), actions: vec![], sound: false, tone: Default::default() });
+                    match res {
+                        Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
+                        Err(e) => {
+                            sh.write_failed(cx, &deltas, &revert, &e);
+                            sh.status = format!("Could not {}: {e}", plan.action);
+                            // the window may be closed: the failure is told where the button was
+                            let how = crate::app::NewMailPrefs::of(&settings::Settings::load());
+                            if how.enabled && !how.dnd {
+                                notify::show(notify::Note { id: "action:failed".into(), group: "mail:failed".into(), title: "Barbican".into(), body: sh.status.clone(),
+                                    context: String::new(), actions: vec![], sound: false, tone: Default::default() });
+                            }
                         }
-                        sh.folders_changed(cx);
-                        sh.reload_list();
                     }
-                    sh.reload_folders();
-                    sh.sync_list();
                     cx.request_redraw_all();
                 });
             });
+        } else {
+            // nothing goes to a server: the change is final
+            mail::settle(&p.revert, true);
         }
     }
 

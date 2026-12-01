@@ -118,9 +118,14 @@ pub fn auth_rejected(e: &str) -> bool {
 
 /// The client every JMAP request uses. It never follows redirects itself: `redirect::send` does
 /// (same origin only, never https to http, capped), so credentials cannot be passed along.
+/// How long a connection may take to open (a request's whole timeout is longer).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn http_client(timeout: Option<std::time::Duration>) -> R<reqwest::blocking::Client> {
     let mut b = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none());
-    if let Some(t) = timeout { b = b.timeout(t); }
+    // a server that cannot be reached at all fails within the connect timeout, not the whole
+    // request's (its error then says so: `redirect::NO_CONNECTION`)
+    if let Some(t) = timeout { b = b.timeout(t).connect_timeout(t.min(CONNECT_TIMEOUT)); }
     b.build().map_err(e)
 }
 
