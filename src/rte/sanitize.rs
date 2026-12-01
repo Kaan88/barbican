@@ -68,15 +68,55 @@ fn decode_once(v: &str) -> String {
     out
 }
 
-/// The style properties that stay: looks only, nothing that positions, loads or scripts.
+/// The style properties that stay, by exact name: looks only, nothing that positions, loads,
+/// scripts, hides or draws over other text (no height, text-indent, text-shadow, text-decoration
+/// thickness/colour/offset, outline, unicode-bidi).
 fn property_ok(name: &str) -> bool {
-    // no height (text would run over what follows), no text-indent, text-shadow or unicode-bidi
-    // (text pushed away, blurred or reordered), no font shorthand (rewritten by `safe_style` into size and family)
-    matches!(name, "color" | "background-color" | "width" | "max-width" | "min-width" | "display" | "vertical-align"
-        | "line-height" | "direction" | "white-space" | "list-style-type" | "word-break" | "overflow-wrap")
-        || (name.starts_with("font-") && name != "font-size-adjust") || (name.starts_with("text-") && !matches!(name, "text-indent" | "text-shadow" | "text-overflow"))
-        || name.starts_with("margin") || name.starts_with("padding")
-        || (name.starts_with("border") && !name.contains("image"))
+    const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+    if matches!(name, "color" | "background-color" | "width" | "max-width" | "min-width" | "display" | "vertical-align" | "line-height" | "direction"
+        | "white-space" | "list-style-type" | "word-break" | "overflow-wrap"
+        | "font-family" | "font-size" | "font-style" | "font-weight" | "font-variant" | "font-stretch"
+        | "text-align" | "text-transform" | "text-decoration" | "text-decoration-line"
+        | "margin" | "padding" | "border" | "border-width" | "border-style" | "border-color" | "border-collapse" | "border-spacing") { return true; }
+    SIDES.iter().any(|s| name == format!("margin-{s}") || name == format!("padding-{s}") || name == format!("border-{s}")
+        || name == format!("border-{s}-width") || name == format!("border-{s}-style") || name == format!("border-{s}-color"))
+}
+
+/// Border widths and spacing stay thin: no number over 10px (8pt, 0.7em) outside colour functions.
+fn border_thin(l: &str) -> bool {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for c in l.chars() {
+        match c { '(' => depth += 1, ')' => depth = depth.saturating_sub(1), c if depth == 0 => plain.push(c), _ => {} }
+    }
+    plain.split(|c: char| c.is_whitespace() || c == ',').filter(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '.')).all(|t| {
+        match number_unit(t) { Some((n, u)) => match u.as_str() { "" => n == 0.0, "px" => n <= 10.0, "pt" => n <= 8.0, "em" | "rem" => n <= 0.7, _ => false }, None => false }
+    })
+}
+
+/// Line keywords only (`none underline overline line-through`, together).
+fn decoration_ok(l: &str) -> bool {
+    let mut any = false;
+    for t in l.split_whitespace() {
+        if !matches!(t, "none" | "underline" | "overline" | "line-through") { return false; }
+        any = true;
+    }
+    any
+}
+
+/// `d` split at the `;`s outside quotes.
+fn split_decls(d: &str) -> Vec<&str> {
+    let (mut out, mut start, mut q) = (vec![], 0, None::<char>);
+    for (i, c) in d.char_indices() {
+        match (q, c) {
+            (None, '"') | (None, '\'') => q = Some(c),
+            (Some(x), c) if c == x => q = None,
+            (None, ';') => { out.push(&d[start..i]); start = i + 1; }
+            _ => {}
+        }
+    }
+    out.push(&d[start..]);
+    out.into_iter().map(str::trim).filter(|x| !x.is_empty()).collect()
 }
 
 /// A number with an optional unit, plain notation only (no exponent): `(value, unit)`.
@@ -131,7 +171,8 @@ fn colours_ok(l: &str) -> bool {
 /// A style value: no `\`, `&`, `<`, `>`, comment or `@`; parentheses only of colour functions.
 fn style_value_ok(prop: &str, v: &str) -> bool {
     let l = v.to_ascii_lowercase();
-    if l.is_empty() || l.contains(['\\', '&', '<', '>', '@', '{', '}']) || l.contains("/*") { return false; }
+    if l.is_empty() || l.contains(['\\', '&', '<', '>', '@', '{', '}', ';']) || l.contains("/*") { return false; }
+    if l.matches('"').count() % 2 == 1 || l.matches('\'').count() % 2 == 1 { return false; }
     if ["url", "expression", "javascript", "behavior", "binding", "image-set", "element"].iter().any(|k| l.replace(char::is_whitespace, "").contains(k)) { return false; }
     let mut i = 0;
     while let Some(p) = l[i..].find('(') {
@@ -152,6 +193,8 @@ fn style_value_ok(prop: &str, v: &str) -> bool {
     match prop {
         "font-size" => return font_size_ok(&l),
         "line-height" => return line_height_ok(&l),
+        "text-decoration" | "text-decoration-line" => return decoration_ok(&l),
+        p if p.starts_with("border") => { if !border_thin(&l) { return false; } }
         // keywords only: a length lifts or drops the text over its neighbours
         "vertical-align" => { if l.chars().any(|c| c.is_ascii_digit()) { return false; } }
         _ => {}
@@ -204,7 +247,7 @@ fn font_shorthand(v: &str) -> Vec<String> {
 /// is written out is the decoded value; a declaration that still has an escape is dropped.
 pub fn safe_style(v: &str) -> String {
     let d = decode_entities(v);
-    let decls: Vec<&str> = d.split(';').map(str::trim).filter(|x| !x.is_empty()).collect();
+    let decls: Vec<&str> = split_decls(&d);
     let mut keep: Vec<String> = vec![];
     for x in &decls {
         let Some((prop, val)) = x.split_once(':') else { continue };
@@ -571,5 +614,39 @@ mod tests {
         assert_eq!(quoted("<p style=\"font:50% Arial\">t</p>"), "<p>t</p>");
         assert_eq!(quoted("<p style=\"font:12px/0 Arial\">t</p>"), "<p>t</p>");
         assert_eq!(quoted("<p style=\"font:12px url(x)\">t</p>"), "<p>t</p>");
+    }
+
+    #[test]
+    fn properties_are_allowed_by_exact_name_and_decorations_stay_thin() {
+        for bad in [
+            "text-decoration-thickness:60px", "text-underline-offset:300px",
+            "text-decoration:underline 60px white", "text-decoration:underline wavy", "text-decoration:underline red", "text-decoration-color:white", "text-decoration-style:double",
+            "text-decoration-skip-ink:none", "text-emphasis:filled red", "text-orientation:upright", "text-combine-upright:all", "text-justify:inter-word", "text-wrap:balance",
+            "font-feature-settings:'liga'", "font-size-adjust:0.01", "font-variation-settings:'wght' 1", "font-kerning:none", "font-synthesis:none",
+            "margin-inline-start:-5px", "margin-inline:9px", "padding-block:9px", "padding-inline-end:9px", "border-image:none", "border-inline-start:10px solid red",
+            "outline:20px solid white", "outline-width:30px", "outline-offset:20px", "outline-color:white", "border-radius:50px", "border-top-left-radius:50px",
+            "border:40px solid white", "border-width:30px", "border-top-width:11px", "border-bottom:20px solid #fff", "border-spacing:50px", "border-left:1em solid red",
+            "box-shadow:0 0 90px white", "float:left", "clear:both", "overflow:hidden", "content:'x'", "z-index:9", "transform:scale(0)", "filter:blur(9px)",
+        ] {
+            let c = quoted(&format!("<div style=\"{bad}\">d</div>"));
+            assert!(!c.contains("style="), "{bad} -> {c}");
+        }
+        // the reviewer's vector: the plain line stays, thickness and colour go
+        assert_eq!(quoted("<div style=\"text-decoration:overline;text-decoration-thickness:60px;text-decoration-color:white\">d</div>"), "<div style=\"text-decoration:overline\">d</div>");
+        for ok in ["text-align:center", "text-transform:uppercase", "text-decoration:underline", "text-decoration:underline line-through", "text-decoration-line:overline", "text-decoration:none",
+            "font-family:Arial, sans-serif", "font-weight:bold", "font-style:italic", "margin-left:8px", "padding:4px 8px", "border:1px solid rgb(204,204,204)", "border-left:2px solid #ccc",
+            "border-top-width:10px", "border-width:0", "border-collapse:collapse", "border-spacing:2px"] {
+            assert!(quoted(&format!("<div style=\"{ok}\">d</div>")).contains(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_family_with_a_semicolon_is_one_declaration() {
+        // dropped whole (the value would carry `;` and a hidden declaration), nothing half-written
+        assert_eq!(quoted("<p style=\"font:12px &quot;a;color:transparent&quot;\">t</p>"), "<p>t</p>");
+        assert_eq!(quoted("<p style=\"font-family:'a;color:transparent';color:red\">t</p>"), "<p style=\"color:red\">t</p>");
+        assert_eq!(quoted("<p style=\"font:12px 'Segoe UI', Arial\">t</p>"), "<p style=\"font-size:12px;font-family:'Segoe UI', Arial\">t</p>");
+        assert_eq!(quoted("<p style=\"font-family:'Segoe UI';color:red\">t</p>"), "<p style=\"font-family:'Segoe UI';color:red\">t</p>");
+        assert_eq!(quoted("<p style=\"font-family:'unterminated;color:red\">t</p>"), "<p>t</p>");
     }
 }
