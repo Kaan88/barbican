@@ -384,7 +384,11 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         // Bulwark UNREAD_SECTION_SIZES
         "mvUnreadSectionSize" => vec![(json!(5), "5 messages"), (json!(10), "10 messages"), (json!(15), "15 messages"), (json!(20), "20 messages"), (json!(25), "25 messages"), (json!(50), "50 messages")],
         "composePlacement" => vec![(json!("sidebar"), "In the sidebar"), (json!("rail"), "On the navigation rail"), (json!("floating"), "Floating button")],
-        "theme" => vec![(json!("light"), "Light"), (json!("dark"), "Dark"), (json!("system"), "System")],
+        "theme" => vec![(json!("system"), "System"), (json!("light"), "Light"), (json!("dark"), "Dark"), (json!("warm"), "Warm"), (json!("cool"), "Cool")],
+        // the accent: the brand's own, Windows', a swatch of the mockups, or a colour typed
+        ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
+        "cornerRadius" => RADII.iter().map(|(v, l)| (json!(v), *l)).collect(),
+        "menuShadow" => vec![(json!("none"), "None"), (json!("soft"), "Soft"), (json!("normal"), "Normal"), (json!("strong"), "Strong")],
         // Bulwark FONT_SIZES
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
             (json!("xx-large"), "Extra large (150%)"), (json!("xxx-large"), "Huge (175%)"), (json!("huge"), "Maximum (200%)")],
@@ -406,6 +410,16 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         _ => return None,
     })
 }
+
+/// Appearance > Colour: the key of the accent choice, and its custom colour.
+pub const ACCENT_KEY: &str = "accent";
+pub const ACCENT_CUSTOM_KEY: &str = "accentCustom";
+/// The accent choices: the value saved and the label. The swatches are the mockups' (settings-appearance).
+pub const ACCENTS: [(&str, &str); 10] = [
+    ("theme", "Default (brand)"), ("system", "Windows accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
+    ("#c42b1c", "Red"), ("#c8590a", "Orange"), ("#a0287a", "Magenta"), ("#4a5560", "Slate"), ("custom", "Custom colour"),
+];
+const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "2 px"), (4, "4 px"), (6, "6 px"), (8, "Default (8 px)"), (10, "10 px"), (12, "12 px"), (16, "16 px")];
 
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
@@ -601,6 +615,8 @@ impl Settings {
                 if let (Some(k), Some(kind)) = (r["key"].as_str().filter(|k| !k.is_empty()), r["kind"].as_str()) { out.insert(k.to_string(), kind.to_string()); }
             }
         }
+        // the custom accent's row only shows once "Custom colour" is chosen
+        out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
         let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
         let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
         for (id, ..) in empty.tab_list() {
@@ -854,11 +870,22 @@ impl Settings {
                 let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
                     let opts = option_override(key).unwrap_or_default();
                     let cur = self.prefs.get(key).cloned();
-                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, _ => 0 });
+                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, "cornerRadius" => 4, "menuShadow" => 2, _ => 0 });
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
                     out.insert(1.min(out.len()), sel_pref("fontSize", "Text size", "Size of text across the app."));
+                    // Colour and shape, under the theme choice (the mockups' Colour and Shape sections)
+                    let at = out.iter().position(|r| r.key == "theme").map_or(out.len(), |i| i + 1);
+                    let mut look = vec![row("section", "", "Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.")];
+                    look.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
+                    if self.str(ACCENT_KEY, "theme") == "custom" {
+                        look.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
+                    }
+                    look.push(row("section", "", "Shape", "How round the corners are and how much popup menus lift off the page."));
+                    look.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
+                    look.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
+                    out.splice(at..at, look);
                 }
                 if tab == "composing" {
                     out.push(row("section", "", "Sending", ""));
@@ -1053,7 +1080,7 @@ impl Settings {
     }
 
     /// Value to store for a select row's chosen index.
-    pub fn select_value(&self, key: &str, index: i32) -> Value {
+    pub(crate) fn select_value(&self, key: &str, index: i32) -> Value {
         // the row's choices are WebView2 and Plain text; the stored numbers are 0 and 2 (ai.rs)
         if key == "desktop.renderMode" { return json!(crate::ai::render_mode_for_choice(index)); }
         if key.starts_with("ai.") || key.starts_with("desktop.") { return json!(index); }

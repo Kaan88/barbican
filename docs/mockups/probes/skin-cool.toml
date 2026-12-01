@@ -1,0 +1,22 @@
+# v27-settings: the Cool theme (Settings > Appearance > Theme > Cool) against the mockup's Cool skin
+# (tokens-skin-cool.css): the toolkit's COOL cool blue-grey colours with the brand accent, light.
+mock = "skin-cool"
+theme = "light"
+demo = "mockups"
+steps = ["theme cool", "sleep 1"]
+
+[[probe]]
+id = "C.page"
+pkg = "C"
+kind = "color"
+at = [1265, 600]
+hex = "#f9fbfd"
+tol = 4
+
+[[probe]]
+id = "C.sidebar"
+pkg = "C"
+kind = "color"
+at = [150, 760]
+hex = "#eef2f7"
+tol = 4

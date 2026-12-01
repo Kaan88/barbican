@@ -304,7 +304,7 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 
 impl Shell {
     pub fn new(demo: bool) -> Shell {
-        let m = Metrics::DEFAULT;
+        let m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
         let theme = settings::str_pref("theme", "dark");
         let system_dark = crate::platform::system_dark();
         let (mut side, mut list) = layout::splitters(&m);
@@ -313,7 +313,7 @@ impl Shell {
         if let Some(s) = &saved.list { list.apply_setting(s); }
         Shell {
             m,
-            col: Colours::new(dark_from(&theme, system_dark)),
+            col: Self::colours_for(&theme, system_dark),
             theme,
             system_dark,
             demo,
@@ -1228,10 +1228,39 @@ impl Shell {
         }
     }
 
+    /// The colours Settings > Appearance chooses: the theme, and the accent over it.
+    fn colours_for(theme: &str, system_dark: Option<bool>) -> Colours {
+        Colours::resolve(theme, system_dark, &settings::str_pref("accent", "theme"), &settings::str_pref("accentCustom", ""))
+    }
+
+    /// A menu's look: the corner radius and the shadow Settings > Appearance chose (the defaults
+    /// are the toolkit's own rounded look).
+    fn menu_look() -> mdshared_ui::menu::Look {
+        let mut a = mdshared_ui::appearance::Appearance::DEFAULT;
+        a.radius = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
+        a.shadow = Self::shadow_strength(&settings::str_pref("menuShadow", "normal"));
+        a.menu_look()
+    }
+
+    /// "none", "soft", "normal" or "strong" as the toolkit's shadow strength (1 is its own).
+    fn shadow_strength(name: &str) -> f32 {
+        match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
+    }
+
+    /// The look settings that are not colours: the corner radius of rows, buttons and menus (8 px
+    /// is the mockups'), and how strong the popup shadow is.
+    fn apply_shape(&mut self) {
+        let r = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
+        self.m.radius = Metrics::DEFAULT.radius * r / 8.0;
+    }
+
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
-        if dark != self.col.pal.dark {
-            self.col = Colours::new(dark);
+        let colours = Self::colours_for(&self.theme, self.system_dark);
+        self.apply_shape();
+        cx.request_redraw_all();
+        if colours.pal != self.col.pal {
+            self.col = colours;
             if crate::set_dark(dark) {
                 // the page carries the theme's colours (main.rs page): the open message is shown
                 // again in the new ones where it was scrolled to, an empty view takes the new page colour
@@ -1942,13 +1971,22 @@ impl Shell {
                 cx.request_redraw_all();
                 format!("head {want}")
             }
-            "theme" if ["light", "dark", "system"].contains(&rest) => {
+            // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
+            "accent" if !rest.is_empty() => {
+                let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
+                settings::Settings::put(settings::ACCENT_KEY, Some(Value::String(kind.into())));
+                if !custom.is_empty() { settings::Settings::put(settings::ACCENT_CUSTOM_KEY, Some(Value::String(custom.into()))); }
+                self.set_theme(cx);
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+                format!("accent {:?}", self.col.pal.accent)
+            }
+            "theme" if ["light", "dark", "system", "warm", "cool"].contains(&rest) => {
                 self.theme = rest.into();
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
                 format!("dark {}", self.dark())
             }
-            "theme" => "usage: theme light|dark|system".into(),
+            "theme" => "usage: theme light|dark|system|warm|cool".into(),
             "hover" | "click" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
@@ -3062,7 +3100,10 @@ impl App for Shell {
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
-        if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        if let Some(m) = self.menu.as_mut() {
+            m.set_look(Self::menu_look());
+            m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
+        }
         self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }

@@ -94,6 +94,8 @@ const EXTRA: &[(&str, &str)] = &[
     ("showAdvancedSettings", "bool"), ("showAccountDot", "bool"),
     ("calendarNarrowWeekAllDays", "bool"), ("vacationBlockCalendar", "bool"), ("spellCheck", "bool"),
     ("birthdayCalendarColor", "text"),
+    // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)
+    ("accent", "oneof"), ("accentCustom", "text"), ("cornerRadius", "oneof"), ("menuShadow", "oneof"),
     ("emailKeywords", "arr"), ("sharedCalendarColors", "obj"), ("folderIcons", "obj"), ("folderCountModes", "obj"),
     ("notificationMutes", "obj"), ("preferredIdentityIds", "obj"),
     // Settings > Files (src/files_view.rs normalises what it reads)

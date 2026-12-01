@@ -519,7 +519,8 @@ pub fn is_dark() -> bool { DARK.with(|d| d.get()) }
 /// Bulwark's Appearance > Light or dark: "light" | "dark" | "system" (the system's app theme).
 pub fn theme_is_dark() -> bool {
     match settings::str_pref("theme", "dark").as_str() {
-        "light" => false,
+        // Warm and Cool are light schemes
+        "light" | "warm" | "cool" => false,
         // Windows app theme or the XDG portal colour scheme (platform layer)
         "system" => platform::system_dark().unwrap_or(true),
         _ => true,

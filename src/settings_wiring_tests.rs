@@ -106,3 +106,72 @@ fn every_button_row_has_an_action() {
 {}", dead.join("
 "));
 }
+
+fn acc() -> Account { Account { email: String::new(), server: String::new(), auth: String::new() } }
+
+/// What the Appearance page shows for `key`: the chosen option's label.
+fn shown(s: &Settings, key: &str) -> String {
+    let r = s.rows("appearance", &crate::ai::Config::default(), &acc()).into_iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no {key} row"));
+    r.options.get(r.index as usize).cloned().unwrap_or_default()
+}
+
+#[test]
+fn the_theme_choices_persist_and_come_back_as_the_shown_choice() {
+    let mut s = Settings::with_prefs(Map::new());
+    let mut cfg = crate::ai::Config::default();
+    assert_eq!(shown(&s, "theme"), "Dark", "dark until chosen");
+    let labels = s.rows("appearance", &cfg, &acc()).into_iter().find(|r| r.key == "theme").unwrap().options;
+    assert_eq!(labels, ["System", "Light", "Dark", "Warm", "Cool"]);
+    for (i, want) in ["system", "light", "dark", "warm", "cool"].iter().enumerate() {
+        let v = s.select_value("theme", i as i32);
+        assert_eq!(v, json!(want));
+        s.set("theme", v, &mut cfg);
+        assert_eq!(s.str("theme", ""), *want);
+        assert_eq!(shown(&s, "theme"), labels[i]);
+    }
+    // a backup keeps it, and so does an import from one
+    s.set("theme", json!("warm"), &mut cfg);
+    let export = s.export();
+    let mut other = Settings::with_prefs(Map::new());
+    other.import(&export).unwrap();
+    assert_eq!(other.str("theme", ""), "warm");
+    // a theme this app does not have is left out of an import
+    let mut other = Settings::with_prefs(Map::new());
+    let _ = other.import(&json!({"app": "mdmail", "settings": {"theme": "purple", "density": "compact"}}));
+    assert_eq!(other.str("theme", "dark"), "dark");
+    assert_eq!(other.str("density", ""), "compact");
+}
+
+#[test]
+fn the_accent_and_the_shape_persist_and_reach_the_colours() {
+    use crate::ui::metrics::{branded, Colours};
+    let mut s = Settings::with_prefs(Map::new());
+    let mut cfg = crate::ai::Config::default();
+    assert_eq!(shown(&s, "accent"), "Default (brand)");
+    assert_eq!(shown(&s, "cornerRadius"), "Default (8 px)");
+    assert_eq!(shown(&s, "menuShadow"), "Normal");
+    assert!(!s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"), "no colour box until Custom");
+    // a swatch
+    let green = s.select_value("accent", settings::ACCENTS.iter().position(|a| a.1 == "Green").unwrap() as i32);
+    assert_eq!(green, json!("#0f7b5f"));
+    s.set("accent", green, &mut cfg);
+    assert_eq!(shown(&s, "accent"), "Green");
+    let accent = s.str("accent", "theme");
+    assert_ne!(Colours::resolve("light", None, &accent, "").pal.accent, branded(false).accent);
+    // custom: the colour box appears, and its text is the accent
+    s.set("accent", json!("custom"), &mut cfg);
+    assert!(s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"));
+    s.set("accentCustom", json!("#7a3fbf"), &mut cfg);
+    assert_eq!(s.str("accentCustom", ""), "#7a3fbf");
+    assert_eq!(Colours::resolve("dark", None, &s.str("accent", ""), &s.str("accentCustom", "")).pal, Colours::resolve("dark", None, "#7a3fbf", "").pal);
+    // shape
+    s.set("cornerRadius", json!(0), &mut cfg);
+    assert_eq!(shown(&s, "cornerRadius"), "Square");
+    assert_eq!(s.int("cornerRadius", 8), 0);
+    s.set("menuShadow", json!("none"), &mut cfg);
+    assert_eq!(shown(&s, "menuShadow"), "None");
+    // all of it round trips through a backup
+    let mut other = Settings::with_prefs(Map::new());
+    assert_eq!(other.import(&s.export()).unwrap(), 0, "nothing was left out");
+    for k in ["accent", "accentCustom", "cornerRadius", "menuShadow"] { assert_eq!(other.prefs.get(k), s.prefs.get(k), "{k}"); }
+}
