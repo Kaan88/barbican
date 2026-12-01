@@ -390,7 +390,8 @@ pub(crate) struct Prepared {
 pub(crate) fn prepare_message_body(m: &Value) -> Prepared {
     let (html, text) = body_text(m);
     let is_html = m["htmlBody"].as_array().map(|a| a.iter().any(|p| p["type"] == "text/html")).unwrap_or(false);
-    let html = (is_html && !html.is_empty()).then_some(html);
+    // a draft's marks (the composer's own comments) are not part of what is shown
+    let html = (is_html && !html.is_empty()).then(|| rte::html::without_marks(&html));
     let remote = html.as_deref().is_some_and(has_remote_images);
     let sanitized = html.as_deref().map(|h| mailview::sanitize_mail_html_opts(h, false)).unwrap_or_default();
     Prepared { html, text, remote, sanitized }
@@ -867,5 +868,17 @@ mod start_tests {
         assert_eq!(start_decision(false, false, true, false), Start::Window { demo: false });
         assert_eq!(start_decision(false, false, false, false), Start::AlreadyRunning);
         assert_eq!(start_decision(false, false, false, true), Start::Window { demo: false }, "a test run beside another");
+    }
+}
+
+#[cfg(test)]
+mod draft_marks_tests {
+    #[test]
+    fn the_reader_never_gets_a_drafts_marks() {
+        let m = serde_json::json!({"id": "d", "htmlBody": [{"partId": "1", "type": "text/html"}], "textBody": [{"partId": "1", "type": "text/html"}],
+            "bodyValues": {"1": {"value": "<p>a</p><!--bb-open:0123456789abcdef0123456789abcdef--><!--bb-fwd:00--><!-- keep --><p>b</p>"}}});
+        let p = super::prepare_message_body(&m);
+        let h = p.html.unwrap();
+        assert!(!h.contains("bb-") && h.contains("<p>a</p>") && h.contains("<p>b</p>"), "{h}");
     }
 }
