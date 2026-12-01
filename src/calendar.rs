@@ -339,8 +339,9 @@ pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
             Err(e) if is_primary => return Err(e),
             Err(_) => { complete = false; continue; }
         };
-        let props = json!(EVENT_PROPS.to_vec());
-        let got = match c.get_all("CalendarEvent/get", &acc, &ids, Some(&props)) {
+        // all properties: the local Stalwart (v1.2.1 fork) leaves recurrenceRules out of a get that
+        // names its properties, so every repeating event would show once
+        let got = match c.get_all("CalendarEvent/get", &acc, &ids, None) {
             Ok(v) => v,
             Err(e) if is_primary => return Err(e),
             Err(_) => { complete = false; continue; }

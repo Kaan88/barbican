@@ -16,7 +16,7 @@ token = "--line"
 ctol = 3
 expect = 40
 tol = 1
-
+
 [[probe]]
 id = "CAL.col-1"
 pkg = "CAL"
@@ -29,7 +29,7 @@ token = "--line"
 ctol = 3
 expect = 341
 tol = 1
-
+
 [[probe]]
 id = "CAL.col-2"
 pkg = "CAL"
@@ -42,7 +42,7 @@ token = "--line"
 ctol = 3
 expect = 475
 tol = 1
-
+
 [[probe]]
 id = "CAL.allday-bottom"
 pkg = "CAL"
@@ -55,7 +55,7 @@ token = "--line"
 ctol = 3
 expect = 156
 tol = 1
-
+
 [[probe]]
 id = "CAL.hour-line"
 pkg = "CAL"
@@ -79,7 +79,7 @@ token = "--accent"
 ctol = 4
 expect = 29
 tol = 2
-
+
 [[probe]]
 id = "CAL.sel-seg"
 pkg = "CAL"

@@ -1270,7 +1270,7 @@ impl Page {
             "view": self.view.name(), "anchor": self.anchor.to_string(), "title": self.title(), "range": [from.to_string(), to.to_string()],
             "occurrences": self.occs.len(), "visible": self.visible().len(), "selected": self.sel,
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
-            "tasks": self.tasks.len(), "ask": self.ask.is_some(), "editor": self.editor.is_some(), "note": self.note, "busy": self.busy,
+            "tasks": self.tasks.len(), "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
         })
     }
 }

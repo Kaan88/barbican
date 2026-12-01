@@ -220,6 +220,12 @@ impl Editor {
 
     pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
     pub fn notes_focused(&self) -> bool { self.focus == Foc::Notes }
+    /// What the editor holds, for the automation channel.
+    pub fn summary(&self) -> Value {
+        let f = self.form();
+        serde_json::json!({"title": f.title, "start": f.start.to_string(), "end": f.end.to_string(), "repeat": f.repeat, "calendar": f.calendar, "guests": f.attendees.len(), "reminders": f.rows.len()})
+    }
+
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
@@ -860,6 +866,16 @@ mod tests {
         assert!(e.out().series);
         assert_eq!(e.repeat, 2);
         assert_eq!(e.start_dt(), dt("2026-11-09T09:00:00"));
+    }
+
+    #[test]
+    fn a_chosen_repeat_reaches_the_data() {
+        let mut e = Editor::new_event(dt("2026-12-07T09:00:00"), dt("2026-12-07T10:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        e.set_repeat(2);
+        let f = e.save_out().unwrap().form;
+        assert_eq!(f.repeat, 2);
+        let (d, _) = ce::build_data(&f, None, None);
+        assert_eq!(d["recurrenceRules"][0]["frequency"], "weekly");
     }
 
     #[test]

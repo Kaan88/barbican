@@ -16,7 +16,7 @@ token = "--line"
 ctol = 3
 expect = 40
 tol = 1
-
+
 [[probe]]
 id = "CAL.add-row-top"
 pkg = "CAL"
@@ -27,7 +27,7 @@ from = 60
 to = 110
 expect = 93
 tol = 1
-
+
 [[probe]]
 id = "CAL.add-row-bottom"
 pkg = "CAL"
@@ -38,7 +38,7 @@ from = 110
 to = 150
 expect = 128
 tol = 1
-
+
 [[probe]]
 id = "CAL.panel-left"
 pkg = "CAL"
