@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn the_file_is_written_and_read_back() {
-        let dir = std::env::temp_dir().join(format!("barbican-winstate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-winstate-{}", std::process::id()));
         let p = dir.join("window.json");
         assert_eq!(read_file(&p), None); // missing
         let s = saved(30, 40, 1200.0, 800.0);

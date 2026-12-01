@@ -63,9 +63,9 @@ pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: 
     (res, rem)
 }
 
-/// Single sign-on in the browser (blocking). `client_id` empty: Barbican's own.
+/// Single sign-on in the browser (blocking). `client_id` empty: mdmail's own.
 pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64) -> (Result<jmap::Client, String>, Option<Value>) {
-    let client = if client_id.trim().is_empty() { "barbican" } else { client_id.trim() };
+    let client = if client_id.trim().is_empty() { "mdmail" } else { client_id.trim() };
     let base = jmap::normalize_base(server);
     let res = oauth::sign_in(&base, user, client, gen).and_then(|t| jmap::Client::connect_oauth(&base, t));
     (res, remember.then(|| json!({"kind": "oauth"})))
@@ -333,7 +333,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"
     let status = if forgot.cleared { "Signed out.".to_string() } else {
-        format!("Signed out here, but your saved sign-in could not be removed from {}. Remove the Barbican entries there yourself.", platform::keystore_name())
+        format!("Signed out here, but your saved sign-in could not be removed from {}. Remove the mdmail entries there yourself.", platform::keystore_name())
     };
     Some(SignedOut { status, last })
 }

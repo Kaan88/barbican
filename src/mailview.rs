@@ -41,7 +41,7 @@ gCls=Object.getOwnPropertyDescriptor(EP,'classList').get,cHas=DOMTokenList.proto
 function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 addL.call(d,'keydown',kd,true);addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
-function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'barbican-dark-pending')}catch(e){return false}}
+function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'mdmail-dark-pending')}catch(e){return false}}
 // the page's height, for the reader to size the body's slot to (webview.rs page_height): the
 // bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
 // margin stays above it instead of collapsing through the body), plus the body's own bottom edge

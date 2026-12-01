@@ -1231,7 +1231,7 @@ mod tests {
 
     #[test]
     fn files_above_a_cap_are_not_read() {
-        let dir = std::env::temp_dir().join(format!("barbican-contacts-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-contacts-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("a.vcf");
         std::fs::write(&f, vec![b'x'; 100]).unwrap();

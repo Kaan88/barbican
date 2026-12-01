@@ -7,7 +7,7 @@
 /// The recolouring script.
 pub const SCRIPT: &str = include_str!("email_dark.js");
 /// Class on <html> that keeps the body hidden until the script ran (1.5 s failsafe).
-pub const PENDING_CLASS: &str = "barbican-dark-pending";
+pub const PENDING_CLASS: &str = "mdmail-dark-pending";
 /// The canvas the converted mail sits on: the reader's dark page colour (`pal.page`, tokens.css
 /// --page); the page hands it to email_dark.js as `<html data-canvas>` and white maps onto it.
 pub const BACKGROUND: &str = "#202020";
@@ -20,9 +20,9 @@ const NEVER: &str = "(max-width: 0.001px)";
 /// The fallback colours and the pending rules (Bulwark emailDarkModeCss).
 pub fn css() -> String {
     format!("html{{background:{BACKGROUND}}}body{{color:{TEXT};background:{BACKGROUND}}}a{{color:{LINK}}}\
-@keyframes barbican-dark-reveal{{to{{visibility:visible}}}}\
+@keyframes mdmail-dark-reveal{{to{{visibility:visible}}}}\
 html.{PENDING_CLASS}{{background-color:{BACKGROUND}!important}}\
-html.{PENDING_CLASS} body{{visibility:hidden;animation:barbican-dark-reveal 0s 1.5s forwards}}")
+html.{PENDING_CLASS} body{{visibility:hidden;animation:mdmail-dark-reveal 0s 1.5s forwards}}")
 }
 
 /// Rewrite `(prefers-color-scheme: dark|light)` inside <style> blocks so the matching one always
@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn css_hides_until_the_pass_ran() {
         let c = css();
-        assert!(c.contains("html.barbican-dark-pending body{visibility:hidden"));
+        assert!(c.contains("html.mdmail-dark-pending body{visibility:hidden"));
         assert!(c.contains("body{color:#e6e6e6;background:#202020}"));
         // the script takes the canvas from <html data-canvas> (its fallback is the same colour)
         // and looks for the same pending class

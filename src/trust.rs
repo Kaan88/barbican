@@ -12,7 +12,7 @@
 //!   blocks. The banner (:6332-6375) offers "Load external content" only under `ask`, and
 //!   "Trust sender" only when the sender is not flagged as forged.
 //! * `lib/external-mail.ts` "who is outside the organisation" (Bulwark's own switches for the
-//!   chip and the confirm are admin policy, `organisation.externalMail`; Barbican has no admin
+//!   chip and the confirm are admin policy, `organisation.externalMail`; mdmail has no admin
 //!   policy, so it keeps them as the user's settings `externalSenderLabel` and
 //!   `externalRecipientConfirm`, see docs/from-csharp/spec/decisions.md D-262).
 use serde_json::{json, Map, Value};
@@ -158,7 +158,7 @@ pub fn domain_of(address: &str) -> String {
 }
 
 /// The organisation's own domains: those of the user's identities (and login), the only
-/// source Barbican has (Bulwark adds the admin's policy list, `internalDomains`,
+/// source mdmail has (Bulwark adds the admin's policy list, `internalDomains`,
 /// lib/external-mail.ts:65). Deduplicated, ASCII form.
 pub fn own_domains(addresses: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];

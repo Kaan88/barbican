@@ -3,7 +3,7 @@
 For each screen named on the command line (a `docs/mockups/probes/<screen>.toml`):
   1. renders the mockup headless at 1280x800 (Chrome, the `.win` rectangle) -> <screen>-mock.png,
      and resolves the mockup's design tokens for the probe's theme;
-  2. starts Barbican's demo on a throwaway profile with automation on (a background window that
+  2. starts mdmail's demo on a throwaway profile with automation on (a background window that
      never takes the focus), runs the probe file's `steps`, and takes `screenshot` -> <screen>-app.png;
   3. checks every probe on both pictures (a probe that fails on the mock is a bad probe), writes
      <screen>-diff.png, <screen>-composite.png (mock | app | diff) and a pass/fail table.
@@ -39,7 +39,7 @@ _JOB = None
 
 def tie_to_job(proc):
     """Puts `proc` in a job closed with this process: a killed or crashed run leaves no Chrome or
-    Barbican behind (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)."""
+    mdmail behind (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)."""
     global _JOB
     k = ctypes.windll.kernel32
     k.CreateJobObjectW.restype = ctypes.c_void_p
@@ -188,7 +188,7 @@ def css_hex(v):
 # ---------------------------------------------------------------- the app (automation channel)
 
 class App:
-    """Barbican's demo in automation mode on its own port, profile and folders.
+    """mdmail's demo in automation mode on its own port, profile and folders.
 
     The window is a background window (`ui::background`): it never takes the keyboard or comes to
     the front. On top of that the process starts with SW_SHOWNOACTIVATE, and a watcher records
@@ -206,8 +206,8 @@ class App:
         root.mkdir(parents=True, exist_ok=True)
         if not port_free(port):
             raise SystemExit(f"mockshot: port {port} is taken: another app would be driven")
-        env = dict(os.environ, BARBICAN_AUTOMATION="1", BARBICAN_DEMO=demo, BARBICAN_PROFILE=profile,
-                   BARBICAN_AUTOMATION_PORT=str(port), BARBICAN_SHOTS_DIR=str(out),
+        env = dict(os.environ, MDMAIL_AUTOMATION="1", MDMAIL_DEMO=demo, MDMAIL_PROFILE=profile,
+                   MDMAIL_AUTOMATION_PORT=str(port), MDMAIL_SHOTS_DIR=str(out),
                    APPDATA=str(root), LOCALAPPDATA=str(root), TEMP=str(root), TMP=str(root),
                    WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"))
         si = subprocess.STARTUPINFO()
@@ -313,7 +313,7 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     finally:
         app.close()
     if app.foreground:
-        notes.append("FAIL BARBICAN CAME TO THE FRONT during: " + "; ".join(f"{t}s `{c}`" for t, c in app.foreground))
+        notes.append("FAIL MDMAIL CAME TO THE FRONT during: " + "; ".join(f"{t}s `{c}`" for t, c in app.foreground))
         failed = True
     return notes, bool(app.foreground), failed
 
@@ -539,7 +539,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("screens", nargs="*", help="probe file stems in docs/mockups/probes")
     ap.add_argument("--all", action="store_true", help="every probe file")
-    ap.add_argument("--exe", default=os.environ.get("MOCKSHOT_EXE") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release" / "barbican.exe"))
+    ap.add_argument("--exe", default=os.environ.get("MOCKSHOT_EXE") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release" / "mdmail.exe"))
     ap.add_argument("--out", default=str(REPO / "target" / "mockshot"))
     ap.add_argument("--port", type=int, default=8893)
     ap.add_argument("--check-only", action="store_true", help="no rendering or capture: check the PNGs in --out")
@@ -601,7 +601,7 @@ def main():
         failed |= bad > 0 or ok < len(rows)
         summary.append((n, ok, len(rows), bad, failed))
     head = ["# mockshot", "", f"app: {exe}" + ("" if not (a.check_only or a.no_app) else " (not run)"),
-            f"Barbican came to the front: {'YES' if front else 'no'}", "",
+            f"mdmail came to the front: {'YES' if front else 'no'}", "",
             "| screen | app pass | probes | bad probes (fail on mock) | screen |", "|---|---|---|---|---|"]
     head += [f"| {n} | {ok} | {t} | {b} | {'FAIL' if f else 'pass'} |" for n, ok, t, b, f in summary]
     text = "\n".join(head) + "\n\n" + "\n".join(report)

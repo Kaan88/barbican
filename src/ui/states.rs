@@ -188,7 +188,7 @@ pub fn offline_bar(p: &mut Painter, pal: &Palette, m: &Metrics, bar: Rect) -> Re
     p.fill(bar, fill);
     p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), line);
     p.icon(WIFI_OFF, 16.0, bar.x + 24.0, bar.cy(), pal.warn);
-    p.text(Face::Ui, m.text, bar.x + 42.0, bar.cy(), "Not connected. Barbican needs the server to show your mail.", pal.warn, bar.w - 200.0);
+    p.text(Face::Ui, m.text, bar.x + 42.0, bar.cy(), "Not connected. mdmail needs the server to show your mail.", pal.warn, bar.w - 200.0);
     let w = button::width(p, "Retry now", button::Kind::Secondary);
     let r = Rect::new(bar.right() - 8.0 - w, bar.y + 6.0, w, 28.0);
     button::draw(p, pal, r, "Retry now", button::Kind::Secondary, button::Look::default());
@@ -199,7 +199,7 @@ pub fn offline_bar(p: &mut Painter, pal: &Palette, m: &Metrics, bar: Rect) -> Re
 /// `area`. Returns the "Try again" button; the window wires it (and "Retry now") to the reload.
 pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host: &str) -> Rect {
     let ink = if pal.dark { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
-    let text = "Unable to reach the server. Check your internet connection and try again. Barbican tries again in 30 seconds.";
+    let text = "Unable to reach the server. Check your internet connection and try again. mdmail tries again in 30 seconds.";
     let lines = wrap(p, m.text, 320.0, text);
     let details = ["GET https://{host}/.well-known/jmap", "connect timed out after 15 s (attempt 4)", "last success: today 08:41"];
     let box_h = 40.0 + 8.0 + 3.0 * 16.8 + 8.0;

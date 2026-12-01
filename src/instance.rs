@@ -1,19 +1,19 @@
-//! Single-instance handoff for mailto: links (GAPS P0-8). When the OS starts Barbican for a
-//! mailto: link while Barbican already runs, the new process hands the link to the running
+//! Single-instance handoff for mailto: links (GAPS P0-8). When the OS starts mdmail for a
+//! mailto: link while mdmail already runs, the new process hands the link to the running
 //! one over a loopback socket and exits, so the link opens in the window the user has.
 //!
 //! Every instance listens on 127.0.0.1 (a free port) and writes the port and a random token
 //! to `instance.json` in the config folder; a later launch reads them, sends
 //! "<token>\n<url>\n" and waits for "ok". The token keeps other local programs from
 //! injecting links. Plain launches without a link stay independent instances (as before).
-//! With BARBICAN_AUTOMATION the file is per automation port, so test instances never take
-//! links meant for the user's own Barbican.
+//! With MDMAIL_AUTOMATION the file is per automation port, so test instances never take
+//! links meant for the user's own mdmail.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 fn file() -> std::path::PathBuf {
-    let name = match std::env::var("BARBICAN_AUTOMATION_PORT").ok().filter(|_| crate::automation::enabled()) {
+    let name = match std::env::var("MDMAIL_AUTOMATION_PORT").ok().filter(|_| crate::automation::enabled()) {
         Some(p) => format!("instance-{}.json", p.trim()),
         None => "instance.json".into(),
     };
@@ -41,7 +41,7 @@ fn read_endpoint() -> Option<Endpoint> {
 }
 
 /// Send `url` to the instance at `e`; true when it took it. The server speaks first: when the
-/// port now belongs to another program (Barbican crashed and left a stale file), its first
+/// port now belongs to another program (mdmail crashed and left a stale file), its first
 /// line is not our greeting and nothing, neither token nor link, is sent to it.
 pub fn send(e: &Endpoint, url: &str) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], e.port));
@@ -57,7 +57,7 @@ pub fn send(e: &Endpoint, url: &str) -> bool {
     r.read_line(&mut line).is_ok() && line.trim() == "ok"
 }
 
-/// Hand `url` to a running Barbican; true when one took it (this process can exit).
+/// Hand `url` to a running mdmail; true when one took it (this process can exit).
 pub fn forward(url: &str) -> bool {
     read_endpoint().is_some_and(|e| send(&e, url))
 }
@@ -120,7 +120,7 @@ thread_local! { static MINE: std::cell::RefCell<Option<Endpoint>> = const { std:
 /// Listen for links from later launches and record where (this instance becomes the target).
 pub fn listen(on_link: impl Fn(String) + Send + Sync + 'static) {
     let (Some(token), Some(greet)) = (random_hex(), random_hex()) else { return };
-    let greet = format!("barbican {greet}");
+    let greet = format!("mdmail {greet}");
     let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else { return };
     let Ok(port) = listener.local_addr().map(|a| a.port()) else { return };
     let _ = std::fs::create_dir_all(crate::config_dir());
@@ -158,15 +158,15 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
-        serve(l, "secret".into(), "barbican hi".into(), move |u| { let _ = tx.lock().unwrap().send(u); });
+        serve(l, "secret".into(), "mdmail hi".into(), move |u| { let _ = tx.lock().unwrap().send(u); });
         let e = |token: &str, greet: &str| Endpoint { port, token: token.into(), greet: greet.into(), pid: 0 };
-        assert!(!send(&e("wrong", "barbican hi"), "mailto:a@x.io"));
+        assert!(!send(&e("wrong", "mdmail hi"), "mailto:a@x.io"));
         // a server that does not greet as expected gets nothing
-        assert!(!send(&e("secret", "barbican other"), "mailto:a@x.io"));
+        assert!(!send(&e("secret", "mdmail other"), "mailto:a@x.io"));
         assert!(rx.try_recv().is_err());
         // idle connections do not block a real handoff
         let idle: Vec<_> = (0..3).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
-        assert!(send(&e("secret", "barbican hi"), "mailto:a@x.io?subject=Hand%20off"));
+        assert!(send(&e("secret", "mdmail hi"), "mailto:a@x.io?subject=Hand%20off"));
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "mailto:a@x.io?subject=Hand%20off");
         drop(idle);
     }
@@ -183,7 +183,7 @@ mod tests {
             let _ = s.read_to_end(&mut buf);
             buf
         });
-        assert!(!send(&Endpoint { port, token: "secret".into(), greet: "barbican hi".into(), pid: 0 }, "mailto:a@x.io?body=private"));
+        assert!(!send(&Endpoint { port, token: "secret".into(), greet: "mdmail hi".into(), pid: 0 }, "mailto:a@x.io?body=private"));
         assert!(got.join().unwrap().is_empty());
     }
 }

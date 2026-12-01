@@ -1,6 +1,6 @@
 //! Where the sign-in secrets live (remembered sessions, the admin API key, the AI key).
 //!
-//! * One set per profile (`profile.rs`): the entry is `Barbican/<profile>/<name>`, so two
+//! * One set per profile (`profile.rs`): the entry is `mdmail/<profile>/<name>`, so two
 //!   profiles never share a secret.
 //! * Windows: a generic credential written with `CRED_PERSIST_LOCAL_MACHINE` (C# port ADR 0008:
 //!   refresh tokens must not roam with the Windows profile; the `keyring` crate can only write
@@ -13,7 +13,7 @@ use crate::profile;
 
 /// The entry for a secret of a profile.
 pub fn target(profile: &str, name: &str) -> String {
-    format!("Barbican/{profile}/{name}")
+    format!("mdmail/{profile}/{name}")
 }
 
 /// A place secrets can be kept: the real store, or a fake in the tests.
@@ -29,7 +29,7 @@ pub trait Backend {
 /// Where a secret read came from (for the one diagnostic line per start; never a value).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// The profile's own entry (`Barbican/<profile>/<name>`).
+    /// The profile's own entry (`mdmail/<profile>/<name>`).
     New,
     /// A 0.1.0 entry, adopted just now.
     Legacy,
@@ -182,7 +182,7 @@ mod os {
 
 #[cfg(not(windows))]
 mod os {
-    fn entry(target: &str) -> Option<keyring::Entry> { keyring::Entry::new("Barbican", target).ok() }
+    fn entry(target: &str) -> Option<keyring::Entry> { keyring::Entry::new("mdmail", target).ok() }
     pub fn read(target: &str) -> Option<String> { entry(target)?.get_password().ok() }
     pub fn write(target: &str, value: &str) -> bool { entry(target).is_some_and(|e| e.set_password(value).is_ok()) }
     pub fn remove(target: &str) { if let Some(e) = entry(target) { let _ = e.delete_credential(); } }
@@ -219,8 +219,8 @@ mod tests {
 
     #[test]
     fn entries_are_named_per_profile() {
-        assert_eq!(target("default", "session"), "Barbican/default/session");
-        assert_eq!(target("auto-8792", "accounts"), "Barbican/auto-8792/accounts");
+        assert_eq!(target("default", "session"), "mdmail/default/session");
+        assert_eq!(target("auto-8792", "accounts"), "mdmail/auto-8792/accounts");
         assert_ne!(target("dev", "session"), target("default", "session"));
         // the names of 0.1.0 (user `session` under service `Barbican`) are never produced
         assert!(target("default", "session").contains('/'));
@@ -244,7 +244,7 @@ mod tests {
         b.old.borrow_mut().insert("session".into(), "{\"kind\":\"password\"}".into());
         assert_eq!(load(&b, "default", "session").as_deref(), Some("{\"kind\":\"password\"}"));
         // copied, and the old one is gone
-        assert_eq!(b.new.borrow().get("Barbican/default/session").map(String::as_str), Some("{\"kind\":\"password\"}"));
+        assert_eq!(b.new.borrow().get("mdmail/default/session").map(String::as_str), Some("{\"kind\":\"password\"}"));
         assert!(b.old.borrow().is_empty());
         // and reads from now on come from the new entry
         assert_eq!(load(&b, "default", "session").as_deref(), Some("{\"kind\":\"password\"}"));

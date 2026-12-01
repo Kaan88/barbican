@@ -2,11 +2,11 @@
 <!--
   ON HOLD: the Windows installer is Inno Setup now (packaging/inno); this MSI is built only when
   the repository variable BUILD_MSI is "true".
-  Barbican per-user MSI (WiX 3, built by `cargo wix` in .github/workflows/release.yml).
+  mdmail per-user MSI (WiX 3, built by `cargo wix` in .github/workflows/release.yml).
   Per-user so the updater (src/updater.rs, msiexec /i /passive) can upgrade it without
-  elevation. Installs to %LOCALAPPDATA%\Programs\Barbican, adds a Start menu shortcut and
-  registers the toast app id Barbican.Mail (src/platform/win.rs APP_ID) so notifications
-  carry Barbican's name and icon. Start at login is not set here: it is a user setting.
+  elevation. Installs to %LOCALAPPDATA%\Programs\mdmail, adds a Start menu shortcut and
+  registers the toast app id mdmail.Mail (src/platform/win.rs APP_ID) so notifications
+  carry mdmail's name and icon. Start at login is not set here: it is a user setting.
 -->
 <?if $(sys.BUILDARCH) = x64 ?>
     <?define Win64 = "yes" ?>
@@ -15,22 +15,22 @@
 <?endif ?>
 
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-    <Product Id="*" Name="Barbican" UpgradeCode="6B1D3A52-8C1E-4E0B-9C7A-0F4E2B9D5A11"
-             Manufacturer="Barbican" Language="1033" Codepage="1252" Version="$(var.Version)">
-        <Package Id="*" Keywords="Installer" Description="Barbican mail for Stalwart"
-                 Manufacturer="Barbican" InstallerVersion="450" Languages="1033" Compressed="yes"
+    <Product Id="*" Name="mdmail" UpgradeCode="6B1D3A52-8C1E-4E0B-9C7A-0F4E2B9D5A11"
+             Manufacturer="mdmail" Language="1033" Codepage="1252" Version="$(var.Version)">
+        <Package Id="*" Keywords="Installer" Description="mdmail mail for Stalwart"
+                 Manufacturer="mdmail" InstallerVersion="450" Languages="1033" Compressed="yes"
                  InstallScope="perUser" InstallPrivileges="limited" SummaryCodepage="1252" />
 
         <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
-                      DowngradeErrorMessage="A newer version of Barbican is already installed." />
+                      DowngradeErrorMessage="A newer version of mdmail is already installed." />
         <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" />
-        <Property Id="ARPPRODUCTICON" Value="BarbicanIcon" />
-        <Icon Id="BarbicanIcon" SourceFile="packaging\icons\barbican.ico" />
+        <Property Id="ARPPRODUCTICON" Value="mdmailIcon" />
+        <Icon Id="mdmailIcon" SourceFile="packaging\icons\mdmail.ico" />
 
         <Directory Id="TARGETDIR" Name="SourceDir">
             <Directory Id="LocalAppDataFolder">
                 <Directory Id="ProgramsDir" Name="Programs">
-                    <Directory Id="APPLICATIONFOLDER" Name="Barbican" />
+                    <Directory Id="APPLICATIONFOLDER" Name="mdmail" />
                 </Directory>
             </Directory>
             <Directory Id="ProgramMenuFolder" />
@@ -38,8 +38,8 @@
 
         <DirectoryRef Id="APPLICATIONFOLDER">
             <Component Id="MainExe" Guid="*">
-                <RegistryValue Root="HKCU" Key="Software\Barbican\Install" Name="exe" Type="string" Value="1" KeyPath="yes" />
-                <File Id="BarbicanExe" Name="barbican.exe" Source="$(var.CargoTargetBinDir)\barbican.exe" />
+                <RegistryValue Root="HKCU" Key="Software\mdmail\Install" Name="exe" Type="string" Value="1" KeyPath="yes" />
+                <File Id="mdmailExe" Name="mdmail.exe" Source="$(var.CargoTargetBinDir)\mdmail.exe" />
                 <File Id="InstallKind" Name="install-kind" Source="packaging\msi\install-kind" />
                 <RemoveFolder Id="RemoveAppFolder" On="uninstall" />
                 <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
@@ -48,21 +48,21 @@
 
         <DirectoryRef Id="ProgramMenuFolder">
             <Component Id="Shortcut" Guid="*">
-                <Shortcut Id="StartMenuShortcut" Name="Barbican" Description="Mail, calendar and contacts"
-                          Target="[APPLICATIONFOLDER]barbican.exe" WorkingDirectory="APPLICATIONFOLDER" Icon="BarbicanIcon">
-                    <ShortcutProperty Key="System.AppUserModel.ID" Value="Barbican.Mail" />
+                <Shortcut Id="StartMenuShortcut" Name="mdmail" Description="Mail, calendar and contacts"
+                          Target="[APPLICATIONFOLDER]mdmail.exe" WorkingDirectory="APPLICATIONFOLDER" Icon="mdmailIcon">
+                    <ShortcutProperty Key="System.AppUserModel.ID" Value="mdmail.Mail" />
                 </Shortcut>
-                <RegistryValue Root="HKCU" Key="Software\Barbican\Install" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
+                <RegistryValue Root="HKCU" Key="Software\mdmail\Install" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
             </Component>
             <Component Id="ToastAppId" Guid="*">
-                <RegistryKey Root="HKCU" Key="Software\Classes\AppUserModelId\Barbican.Mail" ForceDeleteOnUninstall="yes">
-                    <RegistryValue Name="DisplayName" Type="string" Value="Barbican" KeyPath="yes" />
-                    <RegistryValue Name="IconUri" Type="string" Value="[APPLICATIONFOLDER]barbican.exe" />
+                <RegistryKey Root="HKCU" Key="Software\Classes\AppUserModelId\mdmail.Mail" ForceDeleteOnUninstall="yes">
+                    <RegistryValue Name="DisplayName" Type="string" Value="mdmail" KeyPath="yes" />
+                    <RegistryValue Name="IconUri" Type="string" Value="[APPLICATIONFOLDER]mdmail.exe" />
                 </RegistryKey>
             </Component>
         </DirectoryRef>
 
-        <Feature Id="Complete" Title="Barbican" Level="1">
+        <Feature Id="Complete" Title="mdmail" Level="1">
             <ComponentRef Id="MainExe" />
             <ComponentRef Id="Shortcut" />
             <ComponentRef Id="ToastAppId" />

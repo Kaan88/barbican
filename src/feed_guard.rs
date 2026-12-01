@@ -105,7 +105,7 @@ pub enum HostClass {
     Ip(IpAddr),
     /// A name that has to be resolved.
     Name(String),
-    /// A name Barbican refuses without looking it up (localhost, .local, .internal ...).
+    /// A name mdmail refuses without looking it up (localhost, .local, .internal ...).
     LocalName(String),
     /// Looks like an IPv4 address but is not one (`1.2.3.4.5`, `08.1.1.1`, `foo.123`).
     Invalid,
@@ -156,10 +156,10 @@ impl Refusal {
         match self {
             Refusal::BadUrl => "This isn't a calendar address.".into(),
             Refusal::NotHttp => "A calendar address must start with webcal://, https:// or http://.".into(),
-            Refusal::Local(h) => format!("{h} is this computer or a computer on a local network. Barbican only subscribes to calendars on the internet."),
-            Refusal::ResolvesLocal(h) => format!("{h} points to this computer or a local network. Barbican only subscribes to calendars on the internet."),
+            Refusal::Local(h) => format!("{h} is this computer or a computer on a local network. mdmail only subscribes to calendars on the internet."),
+            Refusal::ResolvesLocal(h) => format!("{h} points to this computer or a local network. mdmail only subscribes to calendars on the internet."),
             Refusal::Unresolved(h) => format!("Could not find the calendar's server ({h})."),
-            Refusal::BadRedirect => "The calendar address redirected to an address Barbican cannot use.".into(),
+            Refusal::BadRedirect => "The calendar address redirected to an address mdmail cannot use.".into(),
             Refusal::TooManyRedirects => format!("The calendar address redirected more than {MAX_REDIRECTS} times."),
         }
     }
@@ -281,7 +281,7 @@ pub fn follow(start: &str, resolve: Resolver, mut fetch: impl FnMut(&Hop) -> Res
 
 fn redirect_message(r: Refusal) -> String {
     match r {
-        Refusal::Local(h) | Refusal::ResolvesLocal(h) => format!("The calendar address redirected to {h}, which is this computer or a local network. Barbican does not follow it."),
+        Refusal::Local(h) | Refusal::ResolvesLocal(h) => format!("The calendar address redirected to {h}, which is this computer or a local network. mdmail does not follow it."),
         Refusal::NotHttp | Refusal::BadUrl => Refusal::BadRedirect.message(),
         other => other.message(),
     }

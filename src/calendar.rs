@@ -947,7 +947,7 @@ fn ics_local(s: &str) -> String { s.replace(['-', ':'], "").chars().take(15).col
 /// One event as an iCalendar file (Bulwark downloadEventICS): (file name, text).
 pub fn event_ics(e: &Value) -> (String, String) {
     let id = e["id"].as_str().unwrap_or("");
-    let mut l: Vec<String> = vec!["BEGIN:VCALENDAR".into(), "VERSION:2.0".into(), "PRODID:-//Barbican//EN".into(), "CALSCALE:GREGORIAN".into(), "BEGIN:VEVENT".into()];
+    let mut l: Vec<String> = vec!["BEGIN:VCALENDAR".into(), "VERSION:2.0".into(), "PRODID:-//mdmail//EN".into(), "CALSCALE:GREGORIAN".into(), "BEGIN:VEVENT".into()];
     l.push(format!("UID:{}", e["uid"].as_str().unwrap_or(id)));
     l.push(format!("DTSTAMP:{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")));
     let start = e["start"].as_str().unwrap_or("");

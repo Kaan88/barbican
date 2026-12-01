@@ -3,13 +3,13 @@
 //!
 //! The release workflow publishes one manifest per channel (`stable.json`, `beta.json`) and
 //! its Ed25519 signature (`<channel>.json.sig`, base64 of the raw 64-byte signature over the
-//! file's bytes). The public key is built into the app (`BARBICAN_UPDATE_PUBKEY`, base64 of
-//! the 32-byte key) together with the feed address (`BARBICAN_UPDATE_FEED`, with `{channel}`
+//! file's bytes). The public key is built into the app (`MDMAIL_UPDATE_PUBKEY`, base64 of
+//! the 32-byte key) together with the feed address (`MDMAIL_UPDATE_FEED`, with `{channel}`
 //! standing for the channel). A build without them never checks.
 //!
 //! A newer version is downloaded in the background into the data folder and checked
 //! against the SHA-256 in the signed manifest. Nothing is installed until the user says so:
-//! "Restart now" installs at once, "Install next time" installs when Barbican next starts.
+//! "Restart now" installs at once, "Install next time" installs when mdmail next starts.
 //! Inno Setup (per-user), MSI (per-user, on hold) and AppImage installs replace themselves; the
 //! portable zip, a .deb and a development build only say that a version is available.
 use serde_json::{json, Value};
@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const BUILT_PUBKEY: Option<&str> = option_env!("BARBICAN_UPDATE_PUBKEY");
-const BUILT_FEED: Option<&str> = option_env!("BARBICAN_UPDATE_FEED");
+const BUILT_PUBKEY: Option<&str> = option_env!("MDMAIL_UPDATE_PUBKEY");
+const BUILT_FEED: Option<&str> = option_env!("MDMAIL_UPDATE_FEED");
 /// Where "Download" and release notes go when the manifest has no link.
-const BUILT_RELEASES: Option<&str> = option_env!("BARBICAN_RELEASES_URL");
+const BUILT_RELEASES: Option<&str> = option_env!("MDMAIL_RELEASES_URL");
 /// How often a running app checks (with "Check for updates automatically" on).
 pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 
@@ -129,7 +129,7 @@ pub fn detect_kind(exe: &Path, appimage: Option<&str>, marker: Option<&str>) -> 
 
 pub fn current_kind() -> Kind {
     if crate::automation::enabled() {
-        if let Ok(k) = std::env::var("BARBICAN_UPDATE_KIND") {
+        if let Ok(k) = std::env::var("MDMAIL_UPDATE_KIND") {
             return match k.as_str() { "inno" => Kind::Inno, "msi" => Kind::Msi, "zip" => Kind::Zip, "appimage" => Kind::AppImage, "deb" => Kind::Deb, _ => Kind::Dev };
         }
     }
@@ -276,16 +276,16 @@ fn set(status: Status, target: Option<&str>, notes: Option<&str>) {
 /// Feed address and key: built in, or (automation runs only) from the environment.
 pub fn config() -> Option<(String, String)> {
     let env = |k: &str| crate::automation::enabled().then(|| std::env::var(k).ok()).flatten().filter(|v| !v.is_empty());
-    let feed = env("BARBICAN_UPDATE_FEED_OVERRIDE").or(BUILT_FEED.map(String::from)).filter(|f| !f.is_empty())?;
-    let key = env("BARBICAN_UPDATE_PUBKEY_OVERRIDE").or(BUILT_PUBKEY.map(String::from)).filter(|k| !k.is_empty())?;
+    let feed = env("MDMAIL_UPDATE_FEED_OVERRIDE").or(BUILT_FEED.map(String::from)).filter(|f| !f.is_empty())?;
+    let key = env("MDMAIL_UPDATE_PUBKEY_OVERRIDE").or(BUILT_PUBKEY.map(String::from)).filter(|k| !k.is_empty())?;
     Some((feed, key))
 }
 
 /// Downloads and pending.json. Automation runs may point it elsewhere, so a test never
-/// leaves an update for the user's own Barbican.
+/// leaves an update for the user's own mdmail.
 pub fn updates_dir() -> PathBuf {
     if crate::automation::enabled() {
-        if let Some(d) = std::env::var_os("BARBICAN_UPDATES_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(d); }
+        if let Some(d) = std::env::var_os("MDMAIL_UPDATES_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(d); }
     }
     crate::platform::data_dir().join("updates")
 }
@@ -308,7 +308,7 @@ pub fn download_page() -> String {
 }
 
 fn http() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder().user_agent(format!("Barbican/{VERSION}")).timeout(std::time::Duration::from_secs(60))
+    reqwest::blocking::Client::builder().user_agent(format!("mdmail/{VERSION}")).timeout(std::time::Duration::from_secs(60))
         .build().map_err(|e| e.to_string())
 }
 
@@ -386,7 +386,7 @@ fn file_name(url: &str, version: &str, kind: Kind) -> String {
     let last = url.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("");
     let safe: String = last.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
     if safe.is_empty() || safe.starts_with('.') {
-        format!("barbican-{version}.{}", match kind { Kind::Inno => "exe", Kind::Msi => "msi", Kind::AppImage => "AppImage", Kind::Deb => "deb", _ => "zip" })
+        format!("mdmail-{version}.{}", match kind { Kind::Inno => "exe", Kind::Msi => "msi", Kind::AppImage => "AppImage", Kind::Deb => "deb", _ => "zip" })
     } else { safe }
 }
 
@@ -482,7 +482,7 @@ impl Pending {
     }
 }
 
-/// What starting Barbican should do with a pending update.
+/// What starting mdmail should do with a pending update.
 #[derive(Debug, PartialEq)]
 pub enum StartAction {
     Nothing,
@@ -502,14 +502,14 @@ pub fn start_action(p: Option<&Pending>, current: &str, hash_now: impl Fn(&Path)
 
 /// Only the default profile updates the program: a test, automation or dev profile shares the
 /// downloads folder (`data_dir()/updates`) and the installer, and must never install from under
-/// the user's own Barbican (`main` gates `on_start` the same way).
+/// the user's own mdmail (`main` gates `on_start` the same way).
 pub fn enabled_for(profile: &str) -> bool { crate::profile::is_default(profile) }
 
 /// Whether this process's profile updates the program (see [`enabled_for`]).
 pub fn enabled() -> bool { enabled_for(crate::profile::current()) }
 
 /// What a non-default profile answers when asked to approve or install an update.
-pub const NOT_THIS_PROFILE: &str = "Updates are installed by the default Barbican profile, not this one.";
+pub const NOT_THIS_PROFILE: &str = "Updates are installed by the default mdmail profile, not this one.";
 
 /// The user chose "Install next time I start".
 pub fn approve_next_start() -> Result<(), String> {
@@ -519,7 +519,7 @@ pub fn approve_next_start() -> Result<(), String> {
     p.save()
 }
 
-/// Called first thing in main(): an approved update installs now and Barbican exits (the
+/// Called first thing in main(): an approved update installs now and mdmail exits (the
 /// installer starts it again). Returns true when the caller should exit.
 pub fn on_start() -> bool {
     let p = Pending::load();
@@ -552,50 +552,50 @@ pub fn install_now() -> Result<(), String> {
     install(&p)
 }
 
-/// The installer helper: waits until this Barbican (`BARBICAN_PID`) has exited so no file is
-/// in use, runs msiexec on `BARBICAN_MSI`, then starts `BARBICAN_EXE` again (the new one, or
+/// The installer helper: waits until this mdmail (`MDMAIL_PID`) has exited so no file is
+/// in use, runs msiexec on `MDMAIL_MSI`, then starts `MDMAIL_EXE` again (the new one, or
 /// the old one when the install failed or was cancelled; a reboot-required result 3010 also
-/// relaunches). It never ends the app itself: Barbican writes the open draft on quit (up to 15 s,
+/// relaunches). It never ends the app itself: mdmail writes the open draft on quit (up to 15 s,
 /// `quit_saving_draft`) and a kill would lose it, so when the process is still there after 120 s
 /// the helper exits 1, without installing and without a relaunch. The app keeps running; nothing
 /// is pending by then (`install_now` and `on_start` clear it before starting this helper), so the
 /// next check downloads the update again. The paths come in as environment variables, never
 /// spliced into the script, so nothing in them is run as a command.
 pub const MSI_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
-if (Get-Process -Id ([int]$env:BARBICAN_PID) -ErrorAction SilentlyContinue) { \
-Wait-Process -Id ([int]$env:BARBICAN_PID) -Timeout 120 -ErrorAction SilentlyContinue; \
-if (Get-Process -Id ([int]$env:BARBICAN_PID) -ErrorAction SilentlyContinue) { exit 1 } }; \
-$p = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', ('\"' + $env:BARBICAN_MSI + '\"'), '/passive', '/norestart') -Wait -PassThru; \
-Start-Process -FilePath $env:BARBICAN_EXE";
+if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { \
+Wait-Process -Id ([int]$env:MDMAIL_PID) -Timeout 120 -ErrorAction SilentlyContinue; \
+if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { exit 1 } }; \
+$p = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', ('\"' + $env:MDMAIL_MSI + '\"'), '/passive', '/norestart') -Wait -PassThru; \
+Start-Process -FilePath $env:MDMAIL_EXE";
 
-/// The same helper for the Inno setup (packaging/inno/barbican.iss): waits for this Barbican to
-/// exit, runs `BARBICAN_SETUP` silently (no window, no restart; /CLOSEAPPLICATIONS for any other
-/// copy of the program still open), then starts `BARBICAN_EXE` again, the new program or the old
+/// The same helper for the Inno setup (packaging/inno/mdmail.iss): waits for this mdmail to
+/// exit, runs `MDMAIL_SETUP` silently (no window, no restart; /CLOSEAPPLICATIONS for any other
+/// copy of the program still open), then starts `MDMAIL_EXE` again, the new program or the old
 /// one when the setup failed. It never ends the app either: still running after 120 s means exit 1
-/// and no install, so the draft Barbican is saving is not lost; the pending download is already
+/// and no install, so the draft mdmail is saving is not lost; the pending download is already
 /// cleared, so the next check fetches the update again. The setup's own [Run] entry is skipped
-/// when silent, so Barbican starts once. No path is spliced into the script: the arguments are
+/// when silent, so mdmail starts once. No path is spliced into the script: the arguments are
 /// fixed, the paths are environment variables.
 pub const INNO_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
-if (Get-Process -Id ([int]$env:BARBICAN_PID) -ErrorAction SilentlyContinue) { \
-Wait-Process -Id ([int]$env:BARBICAN_PID) -Timeout 120 -ErrorAction SilentlyContinue; \
-if (Get-Process -Id ([int]$env:BARBICAN_PID) -ErrorAction SilentlyContinue) { exit 1 } }; \
-$p = Start-Process -FilePath $env:BARBICAN_SETUP -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS') -Wait -PassThru; \
-Start-Process -FilePath $env:BARBICAN_EXE";
+if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { \
+Wait-Process -Id ([int]$env:MDMAIL_PID) -Timeout 120 -ErrorAction SilentlyContinue; \
+if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { exit 1 } }; \
+$p = Start-Process -FilePath $env:MDMAIL_SETUP -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS') -Wait -PassThru; \
+Start-Process -FilePath $env:MDMAIL_EXE";
 
 /// Program, arguments and environment of the helper (built here so it can be tested).
 pub fn msi_command(msi: &str, exe: &str, pid: u32) -> (String, Vec<String>, Vec<(String, String)>) {
-    helper_command(MSI_SCRIPT, "BARBICAN_MSI", msi, exe, pid)
+    helper_command(MSI_SCRIPT, "MDMAIL_MSI", msi, exe, pid)
 }
 
 pub fn inno_command(setup: &str, exe: &str, pid: u32) -> (String, Vec<String>, Vec<(String, String)>) {
-    helper_command(INNO_SCRIPT, "BARBICAN_SETUP", setup, exe, pid)
+    helper_command(INNO_SCRIPT, "MDMAIL_SETUP", setup, exe, pid)
 }
 
 fn helper_command(script: &str, var: &str, package: &str, exe: &str, pid: u32) -> (String, Vec<String>, Vec<(String, String)>) {
     (powershell_exe(),
      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script].map(String::from).to_vec(),
-     vec![(var.into(), package.into()), ("BARBICAN_EXE".into(), exe.into()), ("BARBICAN_PID".into(), pid.to_string())])
+     vec![(var.into(), package.into()), ("MDMAIL_EXE".into(), exe.into()), ("MDMAIL_PID".into(), pid.to_string())])
 }
 
 /// Windows PowerShell by full path: `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
@@ -619,7 +619,7 @@ pub fn pending_path_ok(path: &Path, dir: &Path, kind: &str) -> bool {
 
 fn install(p: &Pending) -> Result<(), String> {
     if !pending_path_ok(Path::new(&p.path), &updates_dir(), &p.kind) {
-        return Err("The downloaded update is not where Barbican put it. Check again.".into());
+        return Err("The downloaded update is not where mdmail put it. Check again.".into());
     }
     match p.kind.as_str() {
         "Inno" | "Msi" => {
@@ -657,19 +657,19 @@ pub fn replace_file(new: &Path, target: &Path) -> Result<(), String> {
 pub fn status_text(s: &State, kind: Kind) -> String {
     let v = &s.target;
     match &s.status {
-        Status::Idle => "Barbican checks for updates by itself.".into(),
+        Status::Idle => "mdmail checks for updates by itself.".into(),
         Status::Off => "Updates are not set up in this build.".into(),
         Status::Checking => "Checking for updates…".into(),
         Status::UpToDate => "You have the latest version.".into(),
         Status::Downloading(p) => format!("Downloading version {v}… {p}%"),
-        Status::Ready => format!("Version {v} is ready. It installs when you restart Barbican, or restart now."),
+        Status::Ready => format!("Version {v} is ready. It installs when you restart mdmail, or restart now."),
         Status::Available => match kind {
             Kind::Deb => format!("Version {v} is available. Your package manager installs it."),
             Kind::Dev => format!("Version {v} is available. This development build does not update itself."),
             _ => format!("Version {v} is available."),
         },
-        Status::Older => format!("You have a beta. Stable {v} is older, so Barbican stays on this version until stable catches up."),
-        Status::Error(_) => "Couldn't check for updates. Barbican tries again later.".into(),
+        Status::Older => format!("You have a beta. Stable {v} is older, so mdmail stays on this version until stable catches up."),
+        Status::Error(_) => "Couldn't check for updates. mdmail tries again later.".into(),
     }
 }
 
@@ -721,12 +721,12 @@ mod tests {
 
     #[test]
     fn kinds() {
-        assert_eq!(detect_kind(Path::new("/tmp/.mount_x/usr/bin/barbican"), Some("/home/a/Barbican.AppImage"), None), Kind::AppImage);
-        assert_eq!(detect_kind(Path::new("/usr/bin/barbican"), None, None), Kind::Deb);
-        assert_eq!(detect_kind(Path::new(r"C:\Users\a\AppData\Local\Programs\Barbican\barbican.exe"), None, Some("msi\n")), Kind::Msi);
-        assert_eq!(detect_kind(Path::new(r"D:\tools\barbican\barbican.exe"), None, Some("zip")), Kind::Zip);
-        assert_eq!(detect_kind(Path::new(r"C:\src\target\release\barbican.exe"), None, None), Kind::Dev);
-        assert_eq!(detect_kind(Path::new(r"C:\Users\a\AppData\Local\Programs\Barbican\barbican.exe"), None, Some("inno")), Kind::Inno);
+        assert_eq!(detect_kind(Path::new("/tmp/.mount_x/usr/bin/mdmail"), Some("/home/a/mdmail.AppImage"), None), Kind::AppImage);
+        assert_eq!(detect_kind(Path::new("/usr/bin/mdmail"), None, None), Kind::Deb);
+        assert_eq!(detect_kind(Path::new(r"C:\Users\a\AppData\Local\Programs\mdmail\mdmail.exe"), None, Some("msi\n")), Kind::Msi);
+        assert_eq!(detect_kind(Path::new(r"D:\tools\mdmail\mdmail.exe"), None, Some("zip")), Kind::Zip);
+        assert_eq!(detect_kind(Path::new(r"C:\src\target\release\mdmail.exe"), None, None), Kind::Dev);
+        assert_eq!(detect_kind(Path::new(r"C:\Users\a\AppData\Local\Programs\mdmail\mdmail.exe"), None, Some("inno")), Kind::Inno);
         assert_eq!(Kind::Inno.asset(), "windows-x86_64-inno");
         assert!(Kind::Inno.can_install());
         assert!(Kind::Msi.can_install() && Kind::AppImage.can_install() && !Kind::Deb.can_install() && !Kind::Zip.can_install());
@@ -747,7 +747,7 @@ mod tests {
     fn manifest(channel: &str) -> String {
         json!({"version": "2.0.0", "channel": channel, "notes_url": "https://example.org/r/v2.0.0", "published": 100, "expires": 200, "assets": {
             "windows-x86_64-msi": {"url": "https://example.org/b.msi", "sha256": SHA, "size": 10},
-            "windows-x86_64-inno": {"url": "https://example.org/Barbican-Setup-2.0.0.exe", "sha256": SHA, "size": 10},
+            "windows-x86_64-inno": {"url": "https://example.org/mdmail-Setup-2.0.0.exe", "sha256": SHA, "size": 10},
             "linux-x86_64-appimage": {"url": "ftp://example.org/b.AppImage", "sha256": SHA, "size": 10},
             "linux-x86_64-deb": {"url": "https://example.org/b.deb", "sha256": "nothex", "size": 10}}}).to_string()
     }
@@ -805,7 +805,7 @@ mod tests {
 
     #[test]
     fn pending_round_trip_and_replace() {
-        let dir = std::env::temp_dir().join(format!("barbican-upd-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-upd-test-{}", std::process::id()));
         let f = dir.join("pending.json");
         let p = Pending { version: "1.2.3".into(), path: "C:/x/y.msi".into(), sha256: SHA.into(), kind: "Msi".into(), approved: true };
         p.save_to(&f).unwrap();
@@ -822,15 +822,15 @@ mod tests {
     #[test]
     fn msi_cmd() {
         // paths with spaces and quotes stay data: they only travel as environment values
-        let (prog, args, env) = msi_command(r#"C:\u s\b".msi"#, r"C:\p q\barbican.exe", 42);
+        let (prog, args, env) = msi_command(r#"C:\u s\b".msi"#, r"C:\p q\mdmail.exe", 42);
         assert!(prog.ends_with(r"\WindowsPowerShell\v1.0\powershell.exe") || prog == "powershell.exe", "{prog}");
         assert_eq!(args.last().unwrap(), MSI_SCRIPT);
         assert!(!args.iter().any(|a| a.contains("b\".msi") || a.contains("p q")));
-        assert_eq!(env, vec![("BARBICAN_MSI".to_string(), r#"C:\u s\b".msi"#.to_string()),
-            ("BARBICAN_EXE".to_string(), r"C:\p q\barbican.exe".to_string()), ("BARBICAN_PID".to_string(), "42".to_string())]);
+        assert_eq!(env, vec![("MDMAIL_MSI".to_string(), r#"C:\u s\b".msi"#.to_string()),
+            ("MDMAIL_EXE".to_string(), r"C:\p q\mdmail.exe".to_string()), ("MDMAIL_PID".to_string(), "42".to_string())]);
         // waits for this process before installing, relaunches afterwards
         assert!(MSI_SCRIPT.find("Wait-Process").unwrap() < MSI_SCRIPT.find("msiexec").unwrap());
-        assert!(MSI_SCRIPT.rfind("BARBICAN_EXE").unwrap() > MSI_SCRIPT.find("msiexec").unwrap());
+        assert!(MSI_SCRIPT.rfind("MDMAIL_EXE").unwrap() > MSI_SCRIPT.find("msiexec").unwrap());
         // a process that outlives the wait stops the helper before msiexec: nothing is killed
         assert!(MSI_SCRIPT.find("exit 1").unwrap() < MSI_SCRIPT.find("msiexec").unwrap());
         assert!(!MSI_SCRIPT.contains("Stop-Process") && !MSI_SCRIPT.contains("-Force"));
@@ -838,19 +838,19 @@ mod tests {
 
     #[test]
     fn inno_cmd() {
-        let (prog, args, env) = inno_command(r#"C:\u s\b".exe"#, r"C:\p q\barbican.exe", 42);
+        let (prog, args, env) = inno_command(r#"C:\u s\b".exe"#, r"C:\p q\mdmail.exe", 42);
         assert!(prog.ends_with(r"\WindowsPowerShell\v1.0\powershell.exe") || prog == "powershell.exe", "{prog}");
         assert_eq!(args.last().unwrap(), INNO_SCRIPT);
         assert!(!args.iter().any(|a| a.contains("b\".exe") || a.contains("p q")));
-        assert_eq!(env, vec![("BARBICAN_SETUP".to_string(), r#"C:\u s\b".exe"#.to_string()),
-            ("BARBICAN_EXE".to_string(), r"C:\p q\barbican.exe".to_string()), ("BARBICAN_PID".to_string(), "42".to_string())]);
+        assert_eq!(env, vec![("MDMAIL_SETUP".to_string(), r#"C:\u s\b".exe"#.to_string()),
+            ("MDMAIL_EXE".to_string(), r"C:\p q\mdmail.exe".to_string()), ("MDMAIL_PID".to_string(), "42".to_string())]);
         // waits for this process, then runs the setup silently, then relaunches
-        let (wait, run, relaunch) = (INNO_SCRIPT.find("Wait-Process").unwrap(), INNO_SCRIPT.find("BARBICAN_SETUP").unwrap(), INNO_SCRIPT.rfind("BARBICAN_EXE").unwrap());
+        let (wait, run, relaunch) = (INNO_SCRIPT.find("Wait-Process").unwrap(), INNO_SCRIPT.find("MDMAIL_SETUP").unwrap(), INNO_SCRIPT.rfind("MDMAIL_EXE").unwrap());
         assert!(wait < run && run < relaunch);
         for flag in ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"] { assert!(INNO_SCRIPT.contains(flag), "{flag}"); }
         // the arguments are fixed text: no environment value is spliced into them
         assert!(!INNO_SCRIPT.contains("ArgumentList $env"));
-        // Barbican saving its draft is never cut short: still running after the wait, the helper
+        // mdmail saving its draft is never cut short: still running after the wait, the helper
         // gives up before the setup runs, and the app is left running
         assert!(INNO_SCRIPT.find("exit 1").unwrap() < run);
         assert!(!INNO_SCRIPT.contains("Stop-Process") && !INNO_SCRIPT.contains("-Force"));
@@ -858,16 +858,16 @@ mod tests {
 
     #[test]
     fn pending_paths() {
-        let dir = std::env::temp_dir().join(format!("barbican-pp-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-pp-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("2.0.0")).unwrap();
-        let good = dir.join("2.0.0").join("Barbican 2.0.0.msi");
+        let good = dir.join("2.0.0").join("mdmail 2.0.0.msi");
         std::fs::write(&good, b"x").unwrap();
         std::fs::write(dir.join("evil.exe"), b"x").unwrap();
         assert!(pending_path_ok(&good, &dir, "Msi"));
         assert!(!pending_path_ok(&good, &dir, "Zip"));
         assert!(!pending_path_ok(&good, &dir, "AppImage"));
         // each kind only runs its own package type
-        let setup = dir.join("2.0.0").join("Barbican-Setup-2.0.0.exe");
+        let setup = dir.join("2.0.0").join("mdmail-Setup-2.0.0.exe");
         std::fs::write(&setup, b"x").unwrap();
         assert!(pending_path_ok(&setup, &dir, "Inno"));
         assert!(!pending_path_ok(&setup, &dir, "Msi"));
@@ -875,7 +875,7 @@ mod tests {
         assert!(!pending_path_ok(&dir.join("evil.exe"), &dir, "Msi"));
         assert!(!pending_path_ok(&dir.join("missing.msi"), &dir, "Msi"));
         assert!(!pending_path_ok(Path::new(r#"C:\x" & calc & ".msi"#), &dir, "Msi"));
-        let outside = std::env::temp_dir().join(format!("barbican-pp-out-{}.msi", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("mdmail-pp-out-{}.msi", std::process::id()));
         std::fs::write(&outside, b"x").unwrap();
         assert!(!pending_path_ok(&outside, &dir, "Msi"));
         assert!(!pending_path_ok(&dir.join("2.0.0").join("..").join("..").join(outside.file_name().unwrap()), &dir, "Msi"));
@@ -896,7 +896,7 @@ mod tests {
         assert!(check_fresh(&m("2.1.0", 150, 1000), 500, Some(&seen)).is_err());
         assert!(check_fresh(&m("2.1.0", 200, 1000), 500, Some(&seen)).is_ok());
         assert!(check_fresh(&m("2.2.0", 250, 1000), 500, Some(&seen)).is_ok());
-        let f = std::env::temp_dir().join(format!("barbican-seen-{}.json", std::process::id()));
+        let f = std::env::temp_dir().join(format!("mdmail-seen-{}.json", std::process::id()));
         save_seen(&f, &seen);
         assert_eq!(load_seen(&f), Some(seen));
         let _ = std::fs::remove_file(&f);
@@ -904,11 +904,11 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(file_name("https://x/a/Barbican-1.2.0-x86_64.AppImage?x=1", "1.2.0", Kind::AppImage), "Barbican-1.2.0-x86_64.AppImage");
-        assert_eq!(file_name("https://x/a/", "1.2.0", Kind::Msi), "barbican-1.2.0.msi");
-        assert_eq!(file_name("https://x/a/", "1.2.0", Kind::Inno), "barbican-1.2.0.exe");
-        assert_eq!(file_name("https://x/a/Barbican-Setup-1.2.0.exe", "1.2.0", Kind::Inno), "Barbican-Setup-1.2.0.exe");
-        assert_eq!(file_name("https://x/../..", "1.2.0", Kind::Msi), "barbican-1.2.0.msi");
+        assert_eq!(file_name("https://x/a/mdmail-1.2.0-x86_64.AppImage?x=1", "1.2.0", Kind::AppImage), "mdmail-1.2.0-x86_64.AppImage");
+        assert_eq!(file_name("https://x/a/", "1.2.0", Kind::Msi), "mdmail-1.2.0.msi");
+        assert_eq!(file_name("https://x/a/", "1.2.0", Kind::Inno), "mdmail-1.2.0.exe");
+        assert_eq!(file_name("https://x/a/mdmail-Setup-1.2.0.exe", "1.2.0", Kind::Inno), "mdmail-Setup-1.2.0.exe");
+        assert_eq!(file_name("https://x/../..", "1.2.0", Kind::Msi), "mdmail-1.2.0.msi");
     }
 
     /// The whole path over HTTP: a tiny local server hands out the asset; a good hash is
@@ -917,7 +917,7 @@ mod tests {
     fn download_verifies_hash() {
         use sha2::Digest;
         use std::io::{Read, Write};
-        let payload = b"barbican update payload".to_vec();
+        let payload = b"mdmail update payload".to_vec();
         let sha: String = sha2::Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -931,13 +931,13 @@ mod tests {
                 let _ = s.write_all(&p2);
             }
         });
-        let dir = std::env::temp_dir().join(format!("barbican-dl-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-dl-test-{}", std::process::id()));
         let c = http().unwrap();
-        let url = format!("http://127.0.0.1:{port}/Barbican.msi");
+        let url = format!("http://127.0.0.1:{port}/mdmail.msi");
         let got = download(&c, &Asset { url: url.clone(), sha256: sha, size: payload.len() as u64 }, &dir, "2.0.0", Kind::Msi, |_| {}).unwrap();
         assert_eq!(std::fs::read(&got).unwrap(), payload);
         assert!(download(&c, &Asset { url, sha256: SHA.into(), size: payload.len() as u64 }, &dir.join("bad"), "2.0.0", Kind::Msi, |_| {}).is_err());
-        assert!(!dir.join("bad").join("2.0.0").join("Barbican.part").exists());
+        assert!(!dir.join("bad").join("2.0.0").join("mdmail.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -969,14 +969,14 @@ mod tests {
                 }
             }
         });
-        let dir = std::env::temp_dir().join(format!("barbican-dl-size-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-dl-size-{}", std::process::id()));
         let c = http().unwrap();
-        let a = Asset { url: format!("http://127.0.0.1:{port}/Barbican.msi"), sha256: sha, size: payload.len() as u64 };
+        let a = Asset { url: format!("http://127.0.0.1:{port}/mdmail.msi"), sha256: sha, size: payload.len() as u64 };
         assert!(download(&c, &a, &dir.join("over"), "2.0.0", Kind::Msi, |_| {}).is_err());
-        assert!(!dir.join("over").join("2.0.0").join("Barbican.msi").exists());
-        assert!(!dir.join("over").join("2.0.0").join("Barbican.part").exists());
+        assert!(!dir.join("over").join("2.0.0").join("mdmail.msi").exists());
+        assert!(!dir.join("over").join("2.0.0").join("mdmail.part").exists());
         assert!(download(&c, &a, &dir.join("short"), "2.0.0", Kind::Msi, |_| {}).is_err());
-        assert!(!dir.join("short").join("2.0.0").join("Barbican.msi").exists());
+        assert!(!dir.join("short").join("2.0.0").join("mdmail.msi").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

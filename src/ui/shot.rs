@@ -4,7 +4,7 @@
 //! written opaque, as the window looks without Mica behind it.
 
 /// Where a `screenshot PATH` may write: a `.png` file under the profile's folder (`config`) or
-/// under the folder `BARBICAN_SHOTS_DIR` names (`shots`), with no `..` in the path. The answer
+/// under the folder `MDMAIL_SHOTS_DIR` names (`shots`), with no `..` in the path. The answer
 /// is the path to write, or why not. The automation channel listens on localhost only, but a
 /// line must still not be able to put a file anywhere the user can write.
 pub fn allowed_path(path: &str, config: &std::path::Path, shots: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
@@ -20,7 +20,7 @@ pub fn allowed_path(path: &str, config: &std::path::Path, shots: Option<&std::pa
     let real = resolve(p);
     let under = |root: &Path| !root.as_os_str().is_empty() && root.is_absolute() && p.starts_with(root) && real.starts_with(resolve(root));
     if under(config) || shots.is_some_and(under) { Ok(p.to_path_buf()) } else {
-        Err(format!("screenshots go under {} or BARBICAN_SHOTS_DIR", config.display()))
+        Err(format!("screenshots go under {} or MDMAIL_SHOTS_DIR", config.display()))
     }
 }
 
@@ -44,7 +44,7 @@ fn resolve(p: &std::path::Path) -> std::path::PathBuf {
 
 /// `allowed_path` with this process's folders.
 pub fn check(path: &str) -> Result<std::path::PathBuf, String> {
-    let shots = std::env::var_os("BARBICAN_SHOTS_DIR").map(std::path::PathBuf::from);
+    let shots = std::env::var_os("MDMAIL_SHOTS_DIR").map(std::path::PathBuf::from);
     allowed_path(path, &crate::config_dir(), shots.as_deref())
 }
 
@@ -125,15 +125,15 @@ mod tests {
     #[test]
     #[cfg(windows)] // Windows drive-letter paths
     fn a_screenshot_goes_only_where_it_may() {
-        let cfg = std::path::Path::new(r"C:\p\Barbican-test");
+        let cfg = std::path::Path::new(r"C:\p\mdmail-test");
         let shots = std::path::Path::new(r"C:\shots");
-        assert!(allowed_path(r"C:\p\Barbican-test\a.png", cfg, None).is_ok());
+        assert!(allowed_path(r"C:\p\mdmail-test\a.png", cfg, None).is_ok());
         assert!(allowed_path(r"C:\shots\x\b.PNG", cfg, Some(shots)).is_ok());
         assert!(allowed_path(r"C:\shots\b.png", cfg, None).is_err(), "no shots folder set");
-        assert!(allowed_path(r"C:\p\Barbican-test\a.exe", cfg, None).is_err(), "not a picture");
-        assert!(allowed_path(r"C:\p\Barbican-test\..\..\Windows\a.png", cfg, None).is_err());
+        assert!(allowed_path(r"C:\p\mdmail-test\a.exe", cfg, None).is_err(), "not a picture");
+        assert!(allowed_path(r"C:\p\mdmail-test\..\..\Windows\a.png", cfg, None).is_err());
         assert!(allowed_path(r"C:\Users\me\Desktop\a.png", cfg, Some(shots)).is_err());
         assert!(allowed_path("a.png", cfg, None).is_err(), "relative");
-        assert!(allowed_path(r"C:\p\Barbican-testing\a.png", cfg, None).is_err(), "a sibling that starts alike");
+        assert!(allowed_path(r"C:\p\mdmail-testing\a.png", cfg, None).is_err(), "a sibling that starts alike");
     }
 }

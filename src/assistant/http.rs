@@ -7,7 +7,7 @@ use super::sse::{until_cancelled, Cancel};
 /// JSON has to parse first, and validation errors of vLLM, LiteLLM or FastAPI can be large.
 pub(crate) const MAX_ERROR_BODY: usize = 1024 * 1024;
 
-/// Redirects are followed only by Barbican's rules for requests that carry credentials
+/// Redirects are followed only by mdmail's rules for requests that carry credentials
 /// (`crate::redirect`): same origin, no https to http, at most 5 hops, and for a request with a
 /// body (`idempotent` false: a POST) only 307 and 308, which keep the method and the body.
 fn redirect_policy(idempotent: bool) -> reqwest::redirect::Policy {

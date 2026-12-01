@@ -6,7 +6,7 @@
 //! transport (`app::sign_in_form` / `app::sign_in_sso`), or the demo's made-up one, and hands
 //! the answer back with `landed`. Nothing here talks to a server, so tests run it with a fake.
 //!
-//! Not built: "Sign in with an access token" (Barbican has no token sign-in; the mockup's link
+//! Not built: "Sign in with an access token" (mdmail has no token sign-in; the mockup's link
 //! waits for one). Single sign-on is built, so its building icon is drawn.
 use super::icons;
 use super::metrics::Metrics;
@@ -276,11 +276,11 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     f.parts.clear();
     // every y below is the mockup's, from the card's top (measured on shell-sign-in)
     p.icon(icons::MAIL, 20.0, x + 10.0, t + 43.0, pal.accent);
-    p.text(Face::Semibold, 15.0, x + 30.0, t + 43.0, "Barbican", pal.text, w - 30.0);
+    p.text(Face::Semibold, 15.0, x + 30.0, t + 43.0, "mdmail", pal.text, w - 30.0);
     p.text(Face::Semibold, 22.0, x, t + 87.0, "Sign in", pal.text, w);
     let mut y = t + 108.0;
     let (line, ink) = if f.status.is_empty() {
-        ("Use your mail account. Barbican talks to it over JMAP.".to_string(), pal.muted)
+        ("Use your mail account. mdmail talks to it over JMAP.".to_string(), pal.muted)
     } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
     let used = p.paragraph(Face::Ui, m.text, x, y, w, &line, ink);
     y += used.max(18.0) - 18.0 + 32.0;

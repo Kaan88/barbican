@@ -2,7 +2,7 @@
 //! a BIMI logo for mail that passed DMARC for its From domain, a Gravatar photo, or the
 //! company favicon, in that order, falling back to the initials. Everything here reaches
 //! outside hosts, so it is off by default: "Sender pictures from the web" (`senderFavicons`:
-//! favicons and BIMI logos; Bulwark has it on, Barbican asks first) and "Gravatar photos"
+//! favicons and BIMI logos; Bulwark has it on, mdmail asks first) and "Gravatar photos"
 //! (`gravatarAvatars`; a plugin in Bulwark, built in here). In Junk no pictures are shown unless
 //! `showAvatarsInJunk` (a logo lends a phishing mail credibility).
 //!
@@ -337,7 +337,7 @@ pub(crate) fn http() -> Option<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(6))
         // the icon services answer directly; a redirect would go somewhere nobody approved
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Barbican")
+        .user_agent("mdmail")
         .build().ok()
 }
 

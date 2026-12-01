@@ -25,10 +25,10 @@
 //! turned off, each address copied from a book is tagged with a hash of its account in
 //! `trustedSendersFrom` (the tag travels in settings exports, so it holds no server or user name), and a tagged address is only ever filed
 //! into that account's book; an address with no tag follows the one-account rule.
-//! Two Barbican processes (or Barbican and Bulwark) that load at the same moment can each create
+//! Two mdmail processes (or mdmail and Bulwark) that load at the same moment can each create
 //! the book; the next load reads both and uses the lowest id, and nothing is merged or deleted.
 //!
-//! Where Barbican is more careful than Bulwark (it writes to the user's server data):
+//! Where mdmail is more careful than Bulwark (it writes to the user's server data):
 //! * the book is created only when there is something to put in it, not on every load;
 //! * duplicate "Trusted Senders" books and duplicate cards are never merged or deleted: every
 //!   book of that name is read, new cards go to the lowest id;
@@ -176,7 +176,7 @@ pub fn sole_remembered(entries: &[Value], names: &[&str], server: &str, others: 
 }
 
 /// Bulwark's v14 migration (settings-store.ts:2645-2649) for a settings file that is not
-/// Barbican's own: `false` that the file does not list in `explicitSettings` means "not decided",
+/// mdmail's own: `false` that the file does not list in `explicitSettings` means "not decided",
 /// which is on.
 pub fn migrate_book_default(state: &mut Map<String, Value>) {
     if state.get(SETTING_KEY).is_none_or(|v| *v == json!(true)) { return; }

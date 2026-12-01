@@ -31,7 +31,7 @@ pub fn start_hidden_for(args: &[String], p: &Prefs, tray: bool) -> bool {
 
 /// The tray's tooltip (and the overlay's description).
 pub fn tooltip(unread: i64) -> String {
-    match unread { 0 => "Barbican".into(), 1 => "Barbican: 1 unread message".into(), n => format!("Barbican: {n} unread messages") }
+    match unread { 0 => "mdmail".into(), 1 => "mdmail: 1 unread message".into(), n => format!("mdmail: {n} unread messages") }
 }
 
 /// A notification may only modify mail in the login that issued it.
@@ -93,7 +93,7 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
     let mut out = vec![];
     let toggle = |key: &str, label: &str, desc: &str, on: bool| { let mut r = row("toggle", key, label, desc); r.on = on; r };
     if !enabled {
-        out.push(row("section", "", "Updates", "This profile does not update Barbican. The default profile checks for updates and installs them."));
+        out.push(row("section", "", "Updates", "This profile does not update mdmail. The default profile checks for updates and installs them."));
         return out;
     }
     let st = updater::state();
@@ -104,7 +104,7 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
         updater::Status::Available if !matches!(kind, updater::Kind::Dev) => ("Download", "desktop.update.download"),
         _ => ("Check now", "desktop.update.check"),
     };
-    let mut r = row("button", button, "Updates", &format!("Barbican {} · {}", updater::VERSION, updater::status_text(&st, kind)));
+    let mut r = row("button", button, "Updates", &format!("mdmail {} · {}", updater::VERSION, updater::status_text(&st, kind)));
     r.text = s(label);
     out.push(r);
     let mut ch = row("select", "desktop.updateChannel", "Update channel", "Beta versions come earlier and can have more problems.");
@@ -136,10 +136,10 @@ mod tests {
     #[test]
     fn hidden_start_only_at_login_with_tray() {
         let p = Prefs { close_to_tray: false, start_at_login: true, start_minimized: true };
-        let at_login = vec!["barbican".to_string(), "--autostart".to_string()];
+        let at_login = vec!["mdmail".to_string(), "--autostart".to_string()];
         assert!(start_hidden_for(&at_login, &p, true));
         // started by hand: the window opens
-        assert!(!start_hidden_for(&["barbican".to_string()], &p, true));
+        assert!(!start_hidden_for(&["mdmail".to_string()], &p, true));
         // no tray to come back from (or automation): the window opens
         assert!(!start_hidden_for(&at_login, &p, false));
         assert!(!start_hidden_for(&at_login, &Prefs { start_minimized: false, ..p }, true));
@@ -155,9 +155,9 @@ mod tests {
 
     #[test]
     fn tooltips() {
-        assert_eq!(tooltip(0), "Barbican");
-        assert_eq!(tooltip(1), "Barbican: 1 unread message");
-        assert_eq!(tooltip(5), "Barbican: 5 unread messages");
+        assert_eq!(tooltip(0), "mdmail");
+        assert_eq!(tooltip(1), "mdmail: 1 unread message");
+        assert_eq!(tooltip(5), "mdmail: 5 unread messages");
     }
 
     #[test]

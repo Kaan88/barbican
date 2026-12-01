@@ -131,7 +131,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "security" => "Manage your password, two-step sign-in, app passwords and your sessions.",
         "notifications" => "New mail, reminders and the sound they make.",
         "general" => "Start page, times and how the app behaves.",
-        "appearance" => "Customize the look and feel of Barbican.",
+        "appearance" => "Customize the look and feel of mdmail.",
         _ => "",
     }
 }

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 pub type Res = Result<(), String>;
 
 /// What a write that was not sent because the app quit says.
-pub const NOT_SENT_QUIT: &str = "Barbican was quitting; the change was not sent.";
+pub const NOT_SENT_QUIT: &str = "mdmail was quitting; the change was not sent.";
 /// What a write that was not sent because its account signed out says.
 pub const NOT_SENT_SIGNED_OUT: &str = "The account signed out; the change was not sent.";
 
@@ -178,9 +178,9 @@ impl Queues {
 /// After the quit drain: `n` changes did not reach the server. The window is gone, so a desktop
 /// notification says so (always, as the new-mail settings are about new mail, not this).
 pub fn tell_not_sent(n: usize) {
-    let body = if n == 1 { "1 mail change had not reached the server when Barbican quit; it may not have been made.".to_string() }
-        else { format!("{n} mail changes had not reached the server when Barbican quit; they may not have been made.") };
-    crate::notify::show(crate::notify::Note { id: "action:not-sent".into(), group: "mail:failed".into(), title: "Barbican".into(), body,
+    let body = if n == 1 { "1 mail change had not reached the server when mdmail quit; it may not have been made.".to_string() }
+        else { format!("{n} mail changes had not reached the server when mdmail quit; they may not have been made.") };
+    crate::notify::show(crate::notify::Note { id: "action:not-sent".into(), group: "mail:failed".into(), title: "mdmail".into(), body,
         context: String::new(), actions: vec![], sound: false, tone: Default::default() });
 }
 

@@ -4,7 +4,7 @@
 // already dark ones stay as sent), text and borders only change when they lack contrast against
 // the new background, images keep their pixels (a transparent one that would vanish gets its
 // original light background as a plate), and whatever is drawn on a background image keeps the
-// sender's colours. The page starts with <html class="barbican-dark-pending"> (body hidden, with
+// sender's colours. The page starts with <html class="mdmail-dark-pending"> (body hidden, with
 // a 1.5 s failsafe) so the light original never flashes. Runs once on DOMContentLoaded.
 (function () {
   // the reader's page colour, handed over as <html data-canvas="#rrggbb"> (dark_mail.rs); white
@@ -13,7 +13,7 @@
     var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(v || '');
     return m ? { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16), a: 1 } : { r: 32, g: 32, b: 32, a: 1 };
   })(document.documentElement.getAttribute('data-canvas'));
-  var PENDING = 'barbican-dark-pending';
+  var PENDING = 'mdmail-dark-pending';
   var WHITE = { r: 255, g: 255, b: 255, a: 1 };
   var SIDES = ['top', 'right', 'bottom', 'left'];
   var SKIP = { IMG: 1, VIDEO: 1, CANVAS: 1, PICTURE: 1, SOURCE: 1, svg: 1, SVG: 1, STYLE: 1, SCRIPT: 1, BR: 1, WBR: 1, HEAD: 1, TITLE: 1, META: 1, LINK: 1 };

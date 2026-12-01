@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn sizes_are_written_whole_or_not_at_all() {
-        let dir = std::env::temp_dir().join(format!("barbican-layout-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-layout-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("layout.json");
         std::fs::write(&p, "old").unwrap();

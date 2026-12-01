@@ -161,7 +161,7 @@ pub fn set_image_bytes(cid: &str, bytes: Vec<u8>) {
 fn new_cid() -> String {
     let mut r = [0u8; 8];
     let _ = getrandom::getrandom(&mut r);
-    format!("img{}@barbican", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("img{}@mdmail", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 /// Insert an image (pasted, dropped or picked) at the caret as a cid image. Returns the new cid,

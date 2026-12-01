@@ -3,7 +3,7 @@
 //! `org.bulwarkmail.template.<id>`, deletions as tombstones in `org.bulwarkmail.templates`
 //! (Bulwark lib/templates/metadata-templates.ts, lib/jmap/bulwark-metadata.ts). Where the
 //! server has no metadata there are no templates (as before; Bulwark falls back to its browser
-//! storage, which Barbican has no counterpart of).
+//! storage, which mdmail has no counterpart of).
 //!
 //! The pure parts (placeholders, the stored shape, the size limit, tombstones) are tested; the
 //! requests are `list`, `save` and `delete`.

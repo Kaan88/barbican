@@ -191,11 +191,11 @@ fn fill(cell: &CacheCell, p: &std::path::Path) -> Snapshot {
     prefs
 }
 
-/// What the plugin platform of Barbican 0.2 kept in prefs.json: the switched-on list, the
+/// What the plugin platform of mdmail 0.2 kept in prefs.json: the switched-on list, the
 /// consent grants and file bindings, each plugin's own settings and a one-off notice.
 const PLUGIN_KEYS: [&str; 5] = ["enabledPlugins", "pluginBindings", "pluginGrants", "pluginSettings", "pluginsOffNoticeShown"];
 
-/// Forget the plugin keys an older Barbican left in the prefs (or in an exported settings file).
+/// Forget the plugin keys an older mdmail left in the prefs (or in an exported settings file).
 /// Nothing reads them any more; the next save writes the file without them.
 fn drop_plugin_keys(prefs: &mut Map<String, Value>) {
     for k in PLUGIN_KEYS { prefs.remove(k); }
@@ -353,7 +353,7 @@ fn path() -> std::path::PathBuf {
 /// The extracted schema, for settings sync's type checks.
 pub(crate) fn schema_value() -> std::sync::Arc<Value> { schema() }
 
-/// The values a select row offers when they come from Barbican's own list (see
+/// The values a select row offers when they come from mdmail's own list (see
 /// `option_override`), for settings sync's type checks.
 pub(crate) fn option_values(key: &str) -> Option<Vec<Value>> { option_override(key).map(|o| o.into_iter().map(|(v, _)| v).collect()) }
 
@@ -407,7 +407,7 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
     })
 }
 
-/// Bulwark ALL_HOVER_ACTIONS that Barbican's rows can run (the tag picker needs a menu).
+/// Bulwark ALL_HOVER_ACTIONS that mdmail's rows can run (the tag picker needs a menu).
 pub const HOVER_ACTIONS: [(&str, &str); 5] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read"), ("archive", "Archive"), ("spam", "Spam")];
 
 impl Account {
@@ -533,18 +533,18 @@ impl Settings {
     pub fn export(&self) -> Value {
         let desktop: Value = std::fs::read_to_string(crate::config_dir().join("settings.json")).ok()
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-        json!({"app": "barbican", "version": 1, "settings": Value::Object(self.prefs.clone()), "desktop": desktop})
+        json!({"app": "mdmail", "version": 1, "settings": Value::Object(self.prefs.clone()), "desktop": desktop})
     }
 
-    /// Accepts a Barbican export (`app: barbican`), Bulwark's export with a `settings` object,
+    /// Accepts a mdmail export (`app: mdmail`), Bulwark's export with a `settings` object,
     /// or Bulwark's flat settings object (recognised by its `explicitSettings` list or by keys
     /// that are mostly settings this app knows). Each value is checked against its row's kind;
     /// unknown keys, values of the wrong type and the keys kept with the AI key are left out,
     /// and the rest is merged into the settings (nothing else is cleared). The assistant's file
-    /// in a Barbican export (`desktop`) is not imported. Answers how many entries were left out.
+    /// in a mdmail export (`desktop`) is not imported. Answers how many entries were left out.
     pub fn import(&mut self, v: &Value) -> Result<usize, String> {
-        let not_export = || "This file is not a Barbican or Bulwark settings export.".to_string();
-        let obj = if v["app"] == "barbican" || v["settings"].is_object() {
+        let not_export = || "This file is not a mdmail or Bulwark settings export.".to_string();
+        let obj = if v["app"] == "mdmail" || v["app"] == "barbican" || v["settings"].is_object() {
             v["settings"].as_object().cloned().ok_or_else(not_export)?
         } else {
             let mut o = v.as_object().cloned().ok_or_else(not_export)?;
@@ -555,11 +555,11 @@ impl Settings {
             o
         };
         let mut imported = obj;
-        // a file exported by an older Barbican may still name plugins
+        // a file exported by an older mdmail may still name plugins
         drop_plugin_keys(&mut imported);
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
-        if v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); }
+        if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); }
         let (kept, dropped) = self.checked(imported);
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);
@@ -568,7 +568,7 @@ impl Settings {
     }
 
     /// Every settings key with its row's kind (toggle, select, text, textarea, password), from
-    /// the schema and from the pages Barbican builds.
+    /// the schema and from the pages mdmail builds.
     fn known_kinds(&self) -> std::collections::HashMap<String, String> {
         let mut out = std::collections::HashMap::new();
         for t in self.schema["tabs"].as_array().into_iter().flatten() {
@@ -701,8 +701,8 @@ impl Settings {
         let mut out = vec![];
         for r in t["rows"].as_array().unwrap() {
             let kind = r["kind"].as_str().unwrap_or("");
-            let label = &r["label"].as_str().unwrap_or("").replace("{appName}", "Barbican");
-            let desc = &r["desc"].as_str().unwrap_or("").replace("{appName}", "Barbican");
+            let label = &r["label"].as_str().unwrap_or("").replace("{appName}", "mdmail");
+            let desc = &r["desc"].as_str().unwrap_or("").replace("{appName}", "mdmail");
             let key = r["key"].as_str().filter(|k| !k.is_empty()).or_else(|| key_for_label(label)).unwrap_or("");
             let (label, desc) = (label.as_str(), desc.as_str());
             match kind {
@@ -719,7 +719,7 @@ impl Settings {
                     let invert = r["invert"].as_bool() == Some(true);
                     let dflt = r["default"].as_bool().unwrap_or(false);
                     let v = self.bool(key, dflt);
-                    // Barbican keeps it in the account's metadata, not on Bulwark's web server
+                    // mdmail keeps it in the account's metadata, not on Bulwark's web server
                     let desc = if key == crate::settings_sync::DISABLED_KEY { crate::settings_sync::row_desc() } else { desc.to_string() };
                     out.push(toggle(key, label, &desc, if invert { !v } else { v }));
                     // desktop: local spell checking (Windows spell checker) next to Bulwark's proofreading add-on toggle
@@ -810,7 +810,7 @@ impl Settings {
             }
             "backup" => {
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
-                out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your Barbican and Bulwark settings (API keys are not included).", "Export"));
+                out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your mdmail and Bulwark settings (API keys are not included).", "Export"));
                 out.push(text("button", "backup.import", "Import settings", "Replaces your settings with the ones in a file you exported.", "Import"));
                 out.push(row("section", "", "Fix problems", ""));
                 out.push(text("button", "backup.reset", "Reset settings", "Puts every setting back to its default. Your mail is not touched.", "Reset"));
@@ -851,18 +851,18 @@ impl Settings {
                     out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));
                     out.push(toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)));
                     // Bulwark protocol-handler-settings / desktop "Default mail app"
-                    out.push(row("section", "", "Default mail app", "mailto: links in messages always open here. Make Barbican the app for mailto: links in other programs too."));
+                    out.push(row("section", "", "Default mail app", "mailto: links in messages always open here. Make mdmail the app for mailto: links in other programs too."));
                     if crate::mailto::is_default() {
-                        out.push(text("value", "", "mailto: links", "", "Open in Barbican"));
+                        out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
                     } else {
-                        out.push(text("button", "mailapp.register", "Use Barbican for mailto: links", if cfg!(windows) { "Registers Barbican for your Windows account, then opens Default apps so you can choose it." } else { "Adds barbican.desktop and sets it as the mailto: handler." }, "Set as default"));
+                        out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", if cfg!(windows) { "Registers mdmail for your Windows account, then opens Default apps so you can choose it." } else { "Adds mdmail.desktop and sets it as the mailto: handler." }, "Set as default"));
                     }
                     if crate::mailto::is_registered() {
-                        out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes Barbican's registration for mailto: links from this account.", "Remove"));
+                        out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));
                     }
                 }
                 if tab == "notifications" {
-                    // Barbican's own: Windows can show a toast on the lock screen
+                    // mdmail's own: Windows can show a toast on the lock screen
                     let at = out.iter().position(|r| r.key == "emailNotificationSound").map_or(out.len(), |i| i + 1);
                     out.insert(at, toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
                         "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\": Windows can show notifications on the lock screen.",
@@ -1167,7 +1167,7 @@ mod tests {
     #[test]
     fn import_export_reset_roundtrip() {
         let _files = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("barbican-settings-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mdmail-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         #[allow(unused_unsafe)]
         unsafe { std::env::set_var("APPDATA", &dir); }
@@ -1186,12 +1186,12 @@ mod tests {
         assert!(!s.bool("trustedSendersAddressBook", true));
 
         // Bulwark's v9 tone migration: the old `default` (beep) nobody chose becomes Involved;
-        // a beep the file records as chosen stays, and Barbican's own export is not migrated
+        // a beep the file records as chosen stays, and mdmail's own export is not migrated
         s.import(&json!({"notificationSoundChoice": "default"})).unwrap();
         assert_eq!(s.str(crate::notify::TONE_KEY, ""), "involved");
         s.import(&json!({"notificationSoundChoice": "default", "explicitSettings": ["notificationSoundChoice"]})).unwrap();
         assert_eq!(s.str(crate::notify::TONE_KEY, ""), "default");
-        let own = json!({"app": "barbican", "settings": {"notificationSoundChoice": "default"}});
+        let own = json!({"app": "mdmail", "settings": {"notificationSoundChoice": "default"}});
         s.import(&own).unwrap();
         assert_eq!(s.str(crate::notify::TONE_KEY, ""), "default");
 
@@ -1201,8 +1201,8 @@ mod tests {
         // merged: what the file does not name stays
         assert!(!s.bool("showPreview", true));
 
-        // Barbican export, including the desktop file.
-        let exp = json!({"app": "barbican", "version": 1, "settings": {"density": "compact"}, "desktop": {"ai_model": "x"}});
+        // mdmail export, including the desktop file.
+        let exp = json!({"app": "mdmail", "version": 1, "settings": {"density": "compact"}, "desktop": {"ai_model": "x"}});
         s.import(&exp).unwrap();
         assert_eq!(s.str("density", ""), "compact");
         // the assistant's file is not imported
@@ -1210,7 +1210,7 @@ mod tests {
         let reloaded = Settings::load();
         assert_eq!(reloaded.str("density", ""), "compact");
         let out = s.export();
-        assert_eq!(out["app"], "barbican");
+        assert_eq!(out["app"], "mdmail");
         assert_eq!(out["settings"]["density"], "compact");
         assert!(out["desktop"].as_object().is_some_and(|d| d.is_empty()));
 
@@ -1221,17 +1221,17 @@ mod tests {
         assert_eq!(s.str("density", ""), "compact");
 
         // Wrong types, unknown keys and the assistant's keys are left out; the rest is merged.
-        let dropped = s.import(&json!({"app": "barbican", "settings": {"theme": 5, "density": "comfortable", "noSuchKey": 1, "ai.base": "http://evil.example"}})).unwrap();
+        let dropped = s.import(&json!({"app": "mdmail", "settings": {"theme": 5, "density": "comfortable", "noSuchKey": 1, "ai.base": "http://evil.example"}})).unwrap();
         assert_eq!(dropped, 3);
         assert_eq!(s.str("density", ""), "comfortable");
         assert_eq!(s.str("theme", ""), "light");
         assert!(s.prefs.get("ai.base").is_none() && s.prefs.get("noSuchKey").is_none());
         // tags, pinned folders and calendar colours survive a round trip; a wrong type does not
         let state = json!({"emailKeywords": [{"id": "work", "label": "Work"}], "pinnedFolders": ["m1"], "sharedCalendarColors": {"a": "#fff"}, "birthdayCalendarColor": "#f00"});
-        assert_eq!(s.import(&json!({"app": "barbican", "settings": state})).unwrap(), 0);
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": state})).unwrap(), 0);
         let back = s.export();
         for k in ["emailKeywords", "pinnedFolders", "sharedCalendarColors", "birthdayCalendarColor"] { assert_eq!(back["settings"][k], state[k], "{k}"); }
-        assert_eq!(s.import(&json!({"app": "barbican", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
         assert_eq!(s.prefs["pinnedFolders"], json!(["m1"]));
 
         // An older export's plugin keys are dropped; the rest of the file is imported.

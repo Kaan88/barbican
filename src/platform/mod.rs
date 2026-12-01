@@ -1,5 +1,5 @@
 //! Platform layer: everything that differs between Windows and Linux sits behind these
-//! functions, so the rest of Barbican stays the same on both.
+//! functions, so the rest of mdmail stays the same on both.
 //!
 //! | what                 | Windows                                 | Linux                                              |
 //! |----------------------|-----------------------------------------|----------------------------------------------------|
@@ -8,7 +8,7 @@
 //! | system light/dark    | registry `AppsUseLightTheme`            | XDG portal `color-scheme`, then gsettings          |
 //! | spell checking       | ISpellChecker (rte/spell.rs)            | hunspell `-a` pipe (platform/hunspell.rs) or none  |
 //! | notifications        | WinRT toasts with app id and group      | freedesktop notifications (D-Bus) with actions     |
-//! | start at login       | HKCU `...\CurrentVersion\Run` value     | `~/.config/autostart/barbican.desktop`             |
+//! | start at login       | HKCU `...\CurrentVersion\Run` value     | `~/.config/autostart/mdmail.desktop`             |
 //! | folders              | %APPDATA% / %LOCALAPPDATA%              | $XDG_CONFIG_HOME / $XDG_DATA_HOME                  |
 use std::path::{Path, PathBuf};
 
@@ -33,19 +33,19 @@ fn app_config_dir() -> PathBuf {
     #[cfg(all(not(test), windows))]
     {
         let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-        PathBuf::from(base).join("Barbican")
+        PathBuf::from(base).join("mdmail")
     }
     #[cfg(all(not(test), not(windows)))]
     {
-        xdg_dir("XDG_CONFIG_HOME", ".config").join("barbican")
+        xdg_dir("XDG_CONFIG_HOME", ".config").join("mdmail")
     }
 }
 
-/// The folder a unit-test process keeps its config and data in (`<temp>/barbican-test-<pid>`),
+/// The folder a unit-test process keeps its config and data in (`<temp>/mdmail-test-<pid>`),
 /// so tests never touch the real %APPDATA% / %LOCALAPPDATA%. Not removed when the run ends.
 #[cfg(test)]
 fn test_root() -> PathBuf {
-    std::env::temp_dir().join(format!("barbican-test-{}", std::process::id()))
+    std::env::temp_dir().join(format!("mdmail-test-{}", std::process::id()))
 }
 
 /// Large machine-local data: downloaded updates (shared by every profile, `data_dir()/updates`)
@@ -56,11 +56,11 @@ pub fn data_dir() -> PathBuf {
     #[cfg(all(not(test), windows))]
     {
         let base = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("APPDATA")).unwrap_or_else(|_| ".".into());
-        PathBuf::from(base).join("Barbican")
+        PathBuf::from(base).join("mdmail")
     }
     #[cfg(all(not(test), not(windows)))]
     {
-        xdg_dir("XDG_DATA_HOME", ".local/share").join("barbican")
+        xdg_dir("XDG_DATA_HOME", ".local/share").join("mdmail")
     }
 }
 
@@ -80,17 +80,17 @@ pub fn webview_dir_for(profile: &str, data: &Path) -> PathBuf {
     }
 }
 
-/// Where attachments and files opened in another program are written: `<temp>/Barbican`
-/// (default) or `<temp>/Barbican-<profile>`.
+/// Where attachments and files opened in another program are written: `<temp>/mdmail`
+/// (default) or `<temp>/mdmail-<profile>`.
 pub fn temp_folder_for(profile: &str, temp: &Path) -> PathBuf {
-    if crate::profile::is_default(profile) { temp.join("Barbican") } else { temp.join(format!("Barbican-{profile}")) }
+    if crate::profile::is_default(profile) { temp.join("mdmail") } else { temp.join(format!("mdmail-{profile}")) }
 }
 
-/// The file versions before 0.7 wrote the last printed message to: `<temp>/barbican-print.html`
-/// (default) or `<temp>/barbican-print-<profile>.html`. Printing is gone; sign-out still removes
+/// The file versions before 0.7 wrote the last printed message to: `<temp>/mdmail-print.html`
+/// (default) or `<temp>/mdmail-print-<profile>.html`. Printing is gone; sign-out still removes
 /// one left behind (signout.rs).
 pub fn print_file_for(profile: &str, temp: &Path) -> PathBuf {
-    if crate::profile::is_default(profile) { temp.join("barbican-print.html") } else { temp.join(format!("barbican-print-{profile}.html")) }
+    if crate::profile::is_default(profile) { temp.join("mdmail-print.html") } else { temp.join(format!("mdmail-print-{profile}.html")) }
 }
 
 /// This process's WebView folder.
@@ -108,7 +108,7 @@ fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
 }
 
 /// Where secrets are kept, for setting descriptions.
-/// Whether this is the only Barbican running in this session (Windows: a named mutex held
+/// Whether this is the only mdmail running in this session (Windows: a named mutex held
 /// until exit). Elsewhere always true for now.
 pub fn first_instance() -> bool {
     #[cfg(windows)]
@@ -125,7 +125,7 @@ pub fn attach_parent_console() {
     unsafe { let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS); }
 }
 
-/// Windows: listen for the installer's quit signal (`Local\Barbican.Quit.<pid>`); `on_signal`
+/// Windows: listen for the installer's quit signal (`Local\mdmail.Quit.<pid>`); `on_signal`
 /// runs on a background thread. Elsewhere nothing.
 pub fn start_quit_listener(on_signal: fn()) {
     #[cfg(windows)]
@@ -134,7 +134,7 @@ pub fn start_quit_listener(on_signal: fn()) {
     let _ = on_signal;
 }
 
-/// Whether this is the first Barbican of this profile to start (Windows: decided by the
+/// Whether this is the first mdmail of this profile to start (Windows: decided by the
 /// profile's own mutex, so a second instance of another profile does not count). Elsewhere
 /// always true for now.
 pub fn first_of_profile() -> bool {
@@ -144,7 +144,7 @@ pub fn first_of_profile() -> bool {
     { true }
 }
 
-/// Live, at the moment of asking: is another Barbican process of this profile running, one that
+/// Live, at the moment of asking: is another mdmail process of this profile running, one that
 /// may have this profile's WebView folder open? Windows: the profile's named mutex, see
 /// `win.rs`. Elsewhere there is no such check yet, so the answer is the cautious one, true:
 /// sign-out then leaves the WebView folder for the next start's sweep instead of deleting a
@@ -392,28 +392,28 @@ pub enum Autostart {
     DesktopFile { path: PathBuf, contents: Option<String> },
 }
 
-/// Argument the login entry starts Barbican with ("Start in the tray" applies only then).
+/// Argument the login entry starts mdmail with ("Start in the tray" applies only then).
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 /// The program to start: the AppImage itself when running from one (its mount point changes
 /// every run), else this executable.
 pub fn launcher_path() -> PathBuf {
     if let Some(p) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) { return PathBuf::from(p); }
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("barbican"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mdmail"))
 }
 
 pub fn autostart_plan(enable: bool, exe: &std::path::Path) -> Autostart {
     if cfg!(windows) {
-        Autostart::WindowsRun { name: "Barbican".into(), command: enable.then(|| format!("\"{}\" {AUTOSTART_ARG}", exe.display())) }
+        Autostart::WindowsRun { name: "mdmail".into(), command: enable.then(|| format!("\"{}\" {AUTOSTART_ARG}", exe.display())) }
     } else {
         let path = std::env::var("XDG_CONFIG_HOME").ok().filter(|v| v.starts_with('/')).map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config"))
-            .join("autostart").join("barbican.desktop");
+            .join("autostart").join("mdmail.desktop");
         let exec = exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
         Autostart::DesktopFile {
             path,
             contents: enable.then(|| format!(
-                "[Desktop Entry]\nType=Application\nName=Barbican\nComment=Mail, calendar and contacts\nExec=\"{exec}\" {AUTOSTART_ARG}\nIcon=barbican\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")),
+                "[Desktop Entry]\nType=Application\nName=mdmail\nComment=Mail, calendar and contacts\nExec=\"{exec}\" {AUTOSTART_ARG}\nIcon=mdmail\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")),
         }
     }
 }
@@ -467,16 +467,16 @@ mod tests {
 
     #[test]
     fn autostart_plans() {
-        let exe = std::path::Path::new(if cfg!(windows) { r"C:\Apps\Barbican\barbican.exe" } else { "/opt/Barbican.AppImage" });
+        let exe = std::path::Path::new(if cfg!(windows) { r"C:\Apps\mdmail\mdmail.exe" } else { "/opt/mdmail.AppImage" });
         match autostart_plan(true, exe) {
             Autostart::WindowsRun { name, command } => {
-                assert_eq!(name, "Barbican");
-                assert_eq!(command.as_deref(), Some(r#""C:\Apps\Barbican\barbican.exe" --autostart"#));
+                assert_eq!(name, "mdmail");
+                assert_eq!(command.as_deref(), Some(r#""C:\Apps\mdmail\mdmail.exe" --autostart"#));
             }
             Autostart::DesktopFile { path, contents } => {
-                assert!(path.ends_with("autostart/barbican.desktop"));
+                assert!(path.ends_with("autostart/mdmail.desktop"));
                 let c = contents.unwrap();
-                assert!(c.contains("Exec=\"/opt/Barbican.AppImage\" --autostart\n"), "{c}");
+                assert!(c.contains("Exec=\"/opt/mdmail.AppImage\" --autostart\n"), "{c}");
                 assert!(c.starts_with("[Desktop Entry]\nType=Application\n"));
             }
         }
@@ -501,21 +501,21 @@ mod tests {
         let (data, temp) = (Path::new("/d"), Path::new("/t"));
         // the default profile keeps the names of 0.1.0 and 0.1.1
         assert_eq!(webview_dir_for("default", data), data.join("webview"));
-        assert_eq!(temp_folder_for("default", temp), temp.join("Barbican"));
-        assert_eq!(print_file_for("default", temp), temp.join("barbican-print.html"));
+        assert_eq!(temp_folder_for("default", temp), temp.join("mdmail"));
+        assert_eq!(print_file_for("default", temp), temp.join("mdmail-print.html"));
         // any other profile has its own, none of them inside or equal to the default's
         let w = webview_dir_for("dev", data);
         assert_eq!(w, data.join("profiles").join("dev").join("webview"));
         assert_ne!(w, webview_dir_for("default", data));
         assert_ne!(w, webview_dir_for("qa", data));
         assert!(!w.starts_with(data.join("webview")) && !data.join("webview").starts_with(&w));
-        assert_eq!(temp_folder_for("dev", temp), temp.join("Barbican-dev"));
-        assert!(!temp_folder_for("dev", temp).starts_with(temp.join("Barbican")));
-        assert_eq!(print_file_for("dev", temp), temp.join("barbican-print-dev.html"));
+        assert_eq!(temp_folder_for("dev", temp), temp.join("mdmail-dev"));
+        assert!(!temp_folder_for("dev", temp).starts_with(temp.join("mdmail")));
+        assert_eq!(print_file_for("dev", temp), temp.join("mdmail-print-dev.html"));
         assert_ne!(print_file_for("dev", temp), print_file_for("qa", temp));
         // this process is a test profile: its own names
         assert!(webview_dir().ends_with(Path::new("profiles").join(crate::profile::test_profile()).join("webview")));
-        assert!(mail_temp_dir().ends_with(format!("Barbican-{}", crate::profile::test_profile())));
+        assert!(mail_temp_dir().ends_with(format!("mdmail-{}", crate::profile::test_profile())));
     }
 
     #[test]

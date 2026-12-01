@@ -38,7 +38,7 @@ pub enum Place { Mail, Calendar, Contacts, Files, Settings, Admin, Composer }
 /// What the UI looks like right now, as far as the keys care.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ctx {
-    /// A message is open (Barbican's selection).
+    /// A message is open (mdmail's selection).
     pub has_mail: bool,
     /// The calendar's event editor is open.
     pub editor_open: bool,
@@ -251,9 +251,9 @@ fn files(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> Acti
 pub struct Entry(pub &'static str, pub &'static str);
 pub struct Section(pub &'static str, pub &'static [Entry]);
 
-/// The keys Barbican handles, per app, in Bulwark's sections and words. The Windows desktop
+/// The keys mdmail handles, per app, in Bulwark's sections and words. The Windows desktop
 /// key comes first, then the page key (lib/keyboard-shortcuts shortcutKeyFor, host "windows").
-/// Rows Barbican has no feature for (schedule send, agenda, task list, proofreading) are left out.
+/// Rows mdmail has no feature for (schedule send, agenda, task list, proofreading) are left out.
 pub const MAIL_HELP: &[Section] = &[
     Section("Navigation", &[
         Entry("j / ↓", "Next email"),

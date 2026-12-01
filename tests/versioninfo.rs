@@ -1,4 +1,4 @@
-//! barbican.exe carries a VERSIONINFO resource whose ProductVersion is Cargo.toml's version
+//! mdmail.exe carries a VERSIONINFO resource whose ProductVersion is Cargo.toml's version
 //! (Hub reads it first). The strings of a version resource are UTF-16 in the file, so this finds
 //! them without a Windows API. Runs only when build.rs embedded the resource (Windows MSVC with a
 //! resource compiler); the CI and release workflows check the same through Explorer's properties.
@@ -9,8 +9,8 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> { hay.windows(needle.len()).
 
 #[test]
 fn exe_has_version_resource() {
-    if option_env!("BARBICAN_VERSIONINFO").is_none() { return; }
-    let bytes = std::fs::read(env!("CARGO_BIN_EXE_barbican")).unwrap();
+    if option_env!("MDMAIL_VERSIONINFO").is_none() { return; }
+    let bytes = std::fs::read(env!("CARGO_BIN_EXE_mdmail")).unwrap();
     let version = env!("CARGO_PKG_VERSION");
     // "ProductVersion" NUL padding, then the value, then NUL
     for key in ["ProductVersion", "FileVersion"] {
@@ -20,5 +20,5 @@ fn exe_has_version_resource() {
         value.extend_from_slice(&[0, 0]);
         assert!(find(tail, &value).is_some(), "{key} is not {version}");
     }
-    assert!(find(&bytes, &utf16("barbican.exe")).is_some());
+    assert!(find(&bytes, &utf16("mdmail.exe")).is_some());
 }

@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=Barbican
+Name=mdmail
 GenericName=Mail client
 Comment=Mail, calendar and contacts for Stalwart
-Exec=barbican %u
-Icon=barbican
+Exec=mdmail %u
+Icon=mdmail
 Terminal=false
 Categories=Network;Email;Office;
 MimeType=x-scheme-handler/mailto;
-StartupWMClass=barbican
+StartupWMClass=mdmail
 X-GNOME-UsesNotifications=true

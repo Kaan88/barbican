@@ -72,7 +72,7 @@ fn list_prefs() -> ListPrefs { list_prefs_from(&crate::settings::Settings::load(
 
 fn list_prefs_from(p: &crate::settings::Settings) -> ListPrefs {
     ListPrefs {
-        // Bulwark's default is false; Barbican kept its date groups until the user turns them off
+        // Bulwark's default is false; mdmail kept its date groups until the user turns them off
         group_by_date: p.bool("groupListByDate", true),
         show_preview: p.bool("showPreview", true),
         date_format: p.str("dateFormat", "smart"),
@@ -259,9 +259,9 @@ pub fn window_title() -> String {
     badge_title(prefs.bool("faviconUnreadBadge", true), inbox_unread + others)
 }
 
-/// The window title with the unread badge: "(3) Barbican".
+/// The window title with the unread badge: "(3) mdmail".
 pub fn badge_title(on: bool, unread: i64) -> String {
-    if on && unread > 0 { format!("({unread}) Barbican") } else { "Barbican".into() }
+    if on && unread > 0 { format!("({unread}) mdmail") } else { "mdmail".into() }
 }
 
 /// Fold or unfold a folder's children in the sidebar.
@@ -535,7 +535,7 @@ pub fn sender(v: &Value) -> String {
 }
 
 /// How unified rows show their account: Bulwark's tintListRowsByAccount (a bool there;
-/// Barbican's select stores dot / tint / none). The dot needs two or more accounts.
+/// mdmail's select stores dot / tint / none). The dot needs two or more accounts.
 fn account_mark(p: &crate::settings::Settings) -> &'static str {
     let mark = match p.prefs.get("tintListRowsByAccount") {
         Some(Value::Bool(true)) => "tint",
@@ -567,7 +567,7 @@ thread_local! {
 /// Note the open message's sender for its picture (the reader may use a BIMI logo: it has the
 /// headers). Returns the From domain whose verified-brand mark may be looked up ([`brand_tip`]):
 /// only for a domain the message passed DMARC for in our own server's results, and only when the
-/// setting that lets Barbican ask the sender's DNS and hosts is on.
+/// setting that lets mdmail ask the sender's DNS and hosts is on.
 pub fn set_reader_sender(m: Option<&Value>, server_host: &str) -> Option<String> {
     let junk = LIST.with(|l| filter_in_junk(&l.borrow().filter));
     let s = m.and_then(|m| {
@@ -1963,9 +1963,9 @@ mod tests {
 
     #[test]
     fn unread_badge_title() {
-        assert_eq!(badge_title(true, 5), "(5) Barbican");
-        assert_eq!(badge_title(true, 0), "Barbican");
-        assert_eq!(badge_title(false, 5), "Barbican");
+        assert_eq!(badge_title(true, 5), "(5) mdmail");
+        assert_eq!(badge_title(true, 0), "mdmail");
+        assert_eq!(badge_title(false, 5), "mdmail");
     }
 
     #[test]

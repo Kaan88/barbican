@@ -1,5 +1,5 @@
 #!/bin/sh
-# Probe the Stalwart admin JMAP objects Barbican uses. Prints status and method results only,
+# Probe the Stalwart admin JMAP objects mdmail uses. Prints status and method results only,
 # never the key. Usage: sh tools/admin_probe.sh [keyfile] [server]
 KEYFILE=${1:-target/release/api.txt}
 SERVER=${2:-https://mail.example.com}

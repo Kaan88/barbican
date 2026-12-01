@@ -670,7 +670,7 @@ pub fn address_parts(a: &Value) -> (String, String, String, String, String) {
 }
 
 fn one(c: &Value) -> String {
-    let mut l: Vec<String> = vec!["BEGIN:VCARD".into(), "VERSION:4.0".into(), "PRODID:-//Barbican//Barbican Mail//EN".into()];
+    let mut l: Vec<String> = vec!["BEGIN:VCARD".into(), "VERSION:4.0".into(), "PRODID:-//mdmail//mdmail Mail//EN".into()];
     if let Some(u) = c["uid"].as_str() { l.push(if has_scheme(u) { format!("UID:{u}") } else { format!("UID;VALUE=text:{u}") }); }
     if let Some(k) = c["kind"].as_str() { l.push(format!("KIND:{k}")); }
     if let Some(u) = c["updated"].as_str() { l.push(format!("REV:{}", vcard_ts(u))); }

@@ -9,7 +9,7 @@
 //! not get that far: this run keeps the network-picture features (Settings > Sender
 //! pictures, Gravatar) off. The saved settings are left as they are.
 //!
-//! The marker belongs to the first Barbican of a profile: a second instance neither writes
+//! The marker belongs to the first mdmail of a profile: a second instance neither writes
 //! nor removes it (it would otherwise find the first's marker and wrongly start in safe mode,
 //! and its quit would clear the marker of a first instance that has not got past the start).
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// this long still counts as good (a slow server, an empty mailbox).
 pub const UP_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub const NOTICE: &str = "Barbican did not start properly last time, so sender pictures from the web are off for now. You can switch them on again in Settings.";
+pub const NOTICE: &str = "mdmail did not start properly last time, so sender pictures from the web are off for now. You can switch them on again in Settings.";
 
 static SAFE: AtomicBool = AtomicBool::new(false);
 /// This process wrote the marker and has not removed it yet.
@@ -38,7 +38,7 @@ pub fn begin(dir: &Path) -> bool {
 /// The start went well (or the app quit normally).
 pub fn clear(dir: &Path) { let _ = std::fs::remove_file(marker(dir)); }
 
-/// Mark this process's start as under way, when it is the first Barbican of its profile
+/// Mark this process's start as under way, when it is the first mdmail of its profile
 /// (`first`); True when the previous start never got cleared. A later instance does not
 /// guard, and so never reports a crash it did not see.
 pub fn start(dir: &Path, first: bool) -> bool {
@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn only_the_first_instance_guards_and_it_clears_once() {
-        let dir = std::env::temp_dir().join(format!("barbican-guard-first-{}", std::process::id())).join("cfg");
+        let dir = std::env::temp_dir().join(format!("mdmail-guard-first-{}", std::process::id())).join("cfg");
         let _ = std::fs::remove_dir_all(&dir);
         // a second instance neither writes a marker nor reports a crash
         assert!(!start(&dir, false));
@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_marker_left_behind_means_the_last_start_failed() {
-        let dir = std::env::temp_dir().join(format!("barbican-guard-test-{}", std::process::id())).join("cfg");
+        let dir = std::env::temp_dir().join(format!("mdmail-guard-test-{}", std::process::id())).join("cfg");
         let _ = std::fs::remove_dir_all(&dir);
         // first start: no marker yet, and one is left
         assert!(!begin(&dir));

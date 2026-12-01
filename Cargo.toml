@@ -1,5 +1,5 @@
 [package]
-name = "barbican"
+name = "mdmail"
 version = "0.2.1"
 edition = "2021"
 
@@ -26,7 +26,7 @@ notify-rust = "4"
 iana-time-zone = "0.1"
 # signed update manifests (src/updater.rs)
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-# app, tray and badge icons drawn from ui/barbican.svg
+# app, tray and badge icons drawn from ui/mdmail.svg
 resvg = { version = "0.48", default-features = false }
 parley = "=0.11.1"
 idna = "1.1"
@@ -81,24 +81,24 @@ automation-writes = []
 # .deb (cargo deb, .github/workflows/release.yml). The install-kind marker tells the updater
 # that apt owns these files, so it only says a new version exists.
 [package.metadata.deb]
-name = "barbican"
-maintainer = "Barbican"
-copyright = "Barbican contributors"
+name = "mdmail"
+maintainer = "mdmail"
+copyright = "mdmail contributors"
 extended-description = "Native mail, calendar and contacts client for Stalwart (JMAP)."
 section = "mail"
 priority = "optional"
 depends = "$auto, libwebkit2gtk-4.1-0, libgtk-3-0"
 recommends = "hunspell"
 assets = [
-    ["target/release/barbican", "usr/lib/barbican/barbican", "755"],
-    ["packaging/linux/install-kind", "usr/lib/barbican/install-kind", "644"],
-    ["packaging/linux/barbican.desktop", "usr/share/applications/barbican.desktop", "644"],
-    ["packaging/icons/barbican-256.png", "usr/share/icons/hicolor/256x256/apps/barbican.png", "644"],
-    ["packaging/icons/barbican-128.png", "usr/share/icons/hicolor/128x128/apps/barbican.png", "644"],
-    ["packaging/icons/barbican-64.png", "usr/share/icons/hicolor/64x64/apps/barbican.png", "644"],
-    ["packaging/icons/barbican-48.png", "usr/share/icons/hicolor/48x48/apps/barbican.png", "644"],
-    ["packaging/icons/barbican-32.png", "usr/share/icons/hicolor/32x32/apps/barbican.png", "644"],
-    ["packaging/icons/barbican.svg", "usr/share/icons/hicolor/scalable/apps/barbican.svg", "644"],
+    ["target/release/mdmail", "usr/lib/mdmail/mdmail", "755"],
+    ["packaging/linux/install-kind", "usr/lib/mdmail/install-kind", "644"],
+    ["packaging/linux/mdmail.desktop", "usr/share/applications/mdmail.desktop", "644"],
+    ["packaging/icons/mdmail-256.png", "usr/share/icons/hicolor/256x256/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-128.png", "usr/share/icons/hicolor/128x128/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-64.png", "usr/share/icons/hicolor/64x64/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-48.png", "usr/share/icons/hicolor/48x48/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-32.png", "usr/share/icons/hicolor/32x32/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail.svg", "usr/share/icons/hicolor/scalable/apps/mdmail.svg", "644"],
 ]
 maintainer-scripts = "packaging/linux/debian"
 

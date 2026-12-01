@@ -1,13 +1,13 @@
 //! Release tool (run by .github/workflows/release.yml):
 //!
 //!   cargo run --release --example release_manifest -- <version> <dist-dir> <download-base-url> <notes-url>
-//!       writes <dist-dir>/<channel>.json and, when BARBICAN_UPDATE_SIGNING_KEY (base64 32-byte
+//!       writes <dist-dir>/<channel>.json and, when MDMAIL_UPDATE_SIGNING_KEY (base64 32-byte
 //!       Ed25519 seed) is set, <channel>.json.sig, plus SHA256SUMS for every file in the folder.
 //!       A stable release writes both stable.json and beta.json (beta testers get it too).
 //!   cargo run --release --example release_manifest -- msi-version <tag>
 //!       prints the MSI ProductVersion for a tag (1.2.0-beta.1 -> 1.2.301, 1.2.0 -> 1.2.999).
 //!   cargo run --release --example release_manifest -- keygen
-//!       prints a new seed (keep it secret) and its public key (BARBICAN_UPDATE_PUBKEY).
+//!       prints a new seed (keep it secret) and its public key (MDMAIL_UPDATE_PUBKEY).
 #[path = "../src/release_manifest.rs"]
 mod release_manifest;
 
@@ -21,8 +21,8 @@ fn main() {
         let mut seed = [0u8; 32];
         getrandom::getrandom(&mut seed).expect("random");
         let s = base64::engine::general_purpose::STANDARD.encode(seed);
-        println!("secret seed (BARBICAN_UPDATE_SIGNING_KEY): {s}");
-        println!("public key (BARBICAN_UPDATE_PUBKEY):        {}", public_key(&s).unwrap());
+        println!("secret seed (MDMAIL_UPDATE_SIGNING_KEY): {s}");
+        println!("public key (MDMAIL_UPDATE_PUBKEY):        {}", public_key(&s).unwrap());
         return;
     }
     if args.first().map(String::as_str) == Some("msi-version") {
@@ -49,7 +49,7 @@ fn main() {
         }
     }
     std::fs::write(dir.join("SHA256SUMS"), &sums).expect("write sums");
-    let key = std::env::var("BARBICAN_UPDATE_SIGNING_KEY").ok().filter(|k| !k.trim().is_empty());
+    let key = std::env::var("MDMAIL_UPDATE_SIGNING_KEY").ok().filter(|k| !k.trim().is_empty());
     for channel in channels_for(version) {
         let body = build(version, channel, notes, &assets);
         std::fs::write(dir.join(format!("{channel}.json")), &body).expect("write manifest");
@@ -58,7 +58,7 @@ fn main() {
                 std::fs::write(dir.join(format!("{channel}.json.sig")), sign(k, body.as_bytes()).expect("sign")).expect("write sig");
                 println!("signed {channel}.json with {} asset(s)", assets.len());
             }
-            None => println!("BARBICAN_UPDATE_SIGNING_KEY not set: {channel}.json written unsigned (apps will not accept it)"),
+            None => println!("MDMAIL_UPDATE_SIGNING_KEY not set: {channel}.json written unsigned (apps will not accept it)"),
         }
     }
 }

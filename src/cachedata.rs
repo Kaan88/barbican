@@ -1,10 +1,10 @@
 //! Settings > About > "Refresh cached data" (Bulwark lib/clear-cached-data.ts and
-//! components/settings/about-data-settings.tsx:273-293, S-keyless-063): drop what Barbican keeps
+//! components/settings/about-data-settings.tsx:273-293, S-keyless-063): drop what mdmail keeps
 //! only to be faster, then load the view again from the server. Nothing the user made goes:
 //! settings, credentials, drafts and the outbox (both on the server) and other profiles are never
 //! touched.
 //!
-//! What a refresh clears, each a cache Barbican can rebuild by itself:
+//! What a refresh clears, each a cache mdmail can rebuild by itself:
 //! - `<config>/avatars/`: sender pictures (avatars.rs: "Answers are kept on disk (config dir
 //!   `avatars/`) for two weeks"); each one is fetched again when a message needs it.
 //! - sender pictures held in memory (avatars::forget_memory), verified-brand (BIMI) answers
@@ -18,7 +18,7 @@
 //!   `pending-delete.txt`: settings and the user's own state, not caches.
 //! - `calendar.json` is also a deliberate difference from Bulwark, whose refresh drops the
 //!   calendar store including its notification state (events already reminded about would fire
-//!   again): Barbican keeps what it has already rung about.
+//!   again): mdmail keeps what it has already rung about.
 //! - `profiles/`: other profiles (the default profile's config folder holds them).
 //! - the sign-in session (src/secretstore): losing it would make the user sign in again.
 //! - the WebView profile (`platform::webview_dir()`): cookies and cache of the mail view, held
@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("barbican-cachedata-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("mdmail-cachedata-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -157,7 +157,7 @@ mod tests {
         // never a path relative to wherever the program happens to run
         assert!(targets(Path::new("")).is_empty());
         assert!(targets(Path::new("config")).is_empty());
-        assert!(targets(Path::new("Barbican")).is_empty());
+        assert!(targets(Path::new("mdmail")).is_empty());
         assert_eq!(clear_in(Path::new("")).removed, Vec::<PathBuf>::new());
         // nor one that climbs out with `..`, even with a throwaway folder under it
         let root = temp_root("odd");
