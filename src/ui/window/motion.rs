@@ -63,6 +63,8 @@ pub(super) struct Fx {
     top: Option<String>,
     /// The gaps closing under removed rows (the row below, the gap's height when it began).
     gaps: Vec<(String, f32)>,
+    /// The list's scroll as of the last frame (a removal that moved it is not a gap).
+    scroll_px: f64,
 }
 
 impl Fx {
@@ -90,6 +92,7 @@ impl Fx {
             ids: Vec::new(),
             top: None,
             gaps: Vec::new(),
+            scroll_px: 0.0,
         }
     }
 }
@@ -123,10 +126,16 @@ fn removal_gaps(old: &[String], new: &[String], top: Option<&str>, row_h: f32) -
 }
 
 /// The gaps still open (`open`, as heights now) and the ones just made, as one list over the rows
-/// `ids` have: a gap under a row that is gone is dropped, two under one row add up.
-fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, ids: &[String]) -> Vec<(String, f32)> {
+/// `ids` have: a gap under a row that is gone moves to the next row of `old` that is still there
+/// (none left: the list ended, the gap with it), two under one row add up.
+fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, old: &[String], ids: &[String]) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::new();
-    for (id, px) in open.into_iter().chain(fresh) {
+    let open = open.into_iter().filter_map(|(id, px)| {
+        if ids.contains(&id) { return Some((id, px)); }
+        let at = old.iter().position(|i| *i == id)?;
+        old[at + 1..].iter().find(|i| ids.contains(i)).map(|n| (n.clone(), px))
+    });
+    for (id, px) in open.chain(fresh) {
         if px <= 0.0 || !ids.contains(&id) { continue; }
         match out.iter_mut().find(|(i, _)| *i == id) { Some(g) => g.1 += px, None => out.push((id, px)) }
     }
@@ -244,6 +253,7 @@ impl Shell {
         // rows taken out of a list that showed rows (archive, delete): the gap they leave closes
         // as a layout animation, the rows below sliding up, not a cross-fade of the old pixels
         let mut removal = false;
+        let mut clamped = false;
         let replaced = self.mlist.take_replaced();
         if self.fx.last.as_ref().is_none_or(|l| l.ids != keys.ids) {
             let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
@@ -256,13 +266,22 @@ impl Shell {
                 if anim.animates() {
                     let frac = if self.fx.gaps.is_empty() { 0.0 } else { anim.value("row-gap", 0.0, mdshared_ui::anim::fluent::MOVE) };
                     let open = self.fx.gaps.drain(..).map(|(i, px)| (i, px * frac)).collect();
-                    self.fx.gaps = merge_gaps(open, fresh, &ids);
+                    self.fx.gaps = merge_gaps(open, fresh, &self.fx.ids, &ids);
                     if !self.fx.gaps.is_empty() { anim.set("row-gap", 1.0f32); }
                 }
             }
             if fresh_none && !self.fx.gaps.is_empty() { self.fx.gaps.clear(); self.mlist.set_gaps(Vec::new()); }
+            // a removal that moved the scroll (the list was at the bottom and got shorter) moved
+            // every row above it: no gap can show that, the list cross-fades
+            if removal && self.mlist.scroll() != self.fx.scroll_px {
+                removal = false;
+                clamped = true;
+                self.fx.gaps.clear();
+                self.mlist.set_gaps(Vec::new());
+            }
             self.fx.ids = ids;
         }
+        self.fx.scroll_px = self.mlist.scroll();
         // the gaps close; once they have, they are gone
         if !self.fx.gaps.is_empty() {
             let anim = cx.anim();
@@ -300,7 +319,7 @@ impl Shell {
             for s in self.fx.hover.iter_mut() { s.cancel(anim); }
             return;
         }
-        let scrolled = last.scroll != keys.scroll;
+        let scrolled = last.scroll != keys.scroll && !clamped;
         if scrolled {
             // scrolled pixels are new ones: a running blend would ghost the old rows over them
             let anim = cx.anim();
@@ -408,10 +427,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_removal_keeps_the_open_gap_and_adds_to_one_under_the_same_row() {
+    fn a_second_removal_keeps_the_open_gap_carries_a_dropped_one_on_and_adds_to_one_under_the_same_row() {
         let now = ids("a c d");
-        let g = merge_gaps(vec![("c".into(), 20.0), ("gone".into(), 9.0)], vec![("c".into(), 60.0), ("d".into(), 60.0)], &now);
-        assert_eq!(g, vec![("c".to_string(), 80.0), ("d".to_string(), 60.0)]);
+        let old = ids("a b c d");
+        let g = merge_gaps(vec![("c".into(), 20.0), ("b".into(), 9.0)], vec![("c".into(), 60.0), ("d".into(), 60.0)], &old, &now);
+        // b is gone: its 9 px go to c, the next row still there
+        assert_eq!(g, vec![("c".to_string(), 89.0), ("d".to_string(), 60.0)]);
+        // a gap under the last row, gone, has nowhere to go
+        assert!(merge_gaps(vec![("d".into(), 9.0)], vec![], &old, &ids("a b c")).is_empty());
     }
 
     #[test]
