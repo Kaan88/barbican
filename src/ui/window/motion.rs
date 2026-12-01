@@ -485,6 +485,13 @@ mod tests {
     }
 
     #[test]
+    fn a_run_starting_in_a_surviving_group_keeps_that_groups_heading() {
+        // T: a b, Y: c d, Z: e. b, c and d go: the run starts in T, which survives, so T's heading stays
+        let (_, h) = removal_plan(&ids("a b c d e"), &ids("a e"), &hs("T T Y Y Z"), &hs("T Z"), None, 60.0, 28.0).unwrap();
+        assert!(h.is_empty());
+    }
+
+    #[test]
     fn a_removed_row_leaves_a_gap_above_the_row_below() {
         let g = removal_gaps(&ids("a b c d"), &ids("a c d"), &nh(4), &nh(3), None, 60.0, 28.0).unwrap();
         assert_eq!(g, vec![("c".to_string(), 60.0)]);
