@@ -3,14 +3,14 @@
 mock = "contacts-groups"
 theme = "light"
 demo = "mockups"
-steps = ["contacts open", "contacts openside 5", "sleep 1"]
+steps = ["contacts open", "contacts openside 8", "sleep 1"]
 
 [[probe]]
 id = "C6.side-sel-h"
 pkg = "C6"
 kind = "span"
 axis = "y"
-at = [250, 262]
+at = [250, 357]
 token = "--on"
 ctol = 4
 expect = 28

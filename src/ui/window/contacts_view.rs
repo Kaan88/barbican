@@ -208,6 +208,14 @@ impl Shell {
                 }
             }
             Act::Menu(anchor, items) => self.contacts_menu(cx, anchor, items),
+            Act::Favourite { id, on } => self.contacts_favourite(cx, id, on),
+            Act::ShowMail(addr) => {
+                self.leave_settings();
+                self.view = RailItem::Mail;
+                self.status.clear();
+                self.search.field_mut().set_text(&addr);
+                self.run_search(cx, true);
+            }
             Act::PickPhoto => self.contacts_pick_photo(),
             Act::ImportPick => self.contacts_import_pick(),
             Act::ImportRun { skip } => self.contacts_import_run(cx, skip),
@@ -523,6 +531,7 @@ impl Shell {
         if !self.contacts.loaded && !self.contacts.loading && !self.contacts.none && self.contacts.error.is_none() { self.contacts_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
         self.contacts_photo();
+        self.contacts_recent();
         let cols = self.col;
         if let Some(page) = self.contacts.page.as_mut() { page.draw(p, &cols, side, f.content, &m, on, on_side); }
         if !self.status.is_empty() {
@@ -675,6 +684,8 @@ fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> {
             c["links"] = json!({"l1": {"@type": "Link", "uri": "https://fernwood.example.org"}});
             c["notes"] = json!({"n1": {"@type": "Note", "note": "Prefers mail to calls. Vegetarian (for the offsite)."}});
         }
+        if *first || i == 4 { c["keywords"] = json!({"$favorite": true}); }
+        if *first { c["addressBookIds"] = json!({"b-work": true}); }
         if i == 15 { c["name"]["full"] = json!("Ada Fernwood"); }
         cards.push(c);
     }
@@ -798,6 +809,48 @@ impl Shell {
 }
 
 impl Shell {
+    /// The star: the favourite keyword goes on or off the card.
+    fn contacts_favourite(&mut self, cx: &mut Cx<'_, Msg>, id: String, on: bool) {
+        let Some(card) = contacts::card(&id) else { return };
+        let said = format!("{} {} favourites", contacts::display_name(&card), if on { "added to" } else { "removed from" });
+        match self.live() {
+            Some(c) => {
+                std::thread::spawn(move || {
+                    let res = contacts::set_keyword(&c, &card, contacts::FAVOURITE, on);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not change the favourite: {e}")) }
+                    });
+                });
+            }
+            None => {
+                let kw = if on { contacts::keywords_with(&card, &[contacts::FAVOURITE], &[]) } else { contacts::keywords_with(&card, &[], &[contacts::FAVOURITE]) };
+                demo_set(vec![], vec![(id, json!({"keywords": kw}))], vec![]);
+                self.contacts_done(cx, said, None);
+            }
+        }
+    }
+
+    /// The contact's recent mail is fetched off the UI thread (the demo has two fixed rows).
+    fn contacts_recent(&mut self) {
+        let Some((key, addrs)) = self.contacts.page.as_mut().and_then(|p| p.recent_wanted()) else { return };
+        let Some(c) = self.live() else {
+            if addrs.iter().any(|a| a == "ada.fernwood@example.com") {
+                let rows = vec![("Q3 planning: draft agenda for Thursday".to_string(), "Today".to_string()), ("Re: Hiring plan, second round".to_string(), "18 Nov".to_string())];
+                if let Some(p) = self.contacts.page.as_mut() { p.recent_loaded(key, rows); }
+            }
+            return;
+        };
+        std::thread::spawn(move || {
+            let rows = contacts_x::recent_mail(&c, &addrs, 5).unwrap_or_default();
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                if let Some(p) = sh.contacts.page.as_mut() { p.recent_loaded(key, rows); }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     /// A contact's photo kept on the server is fetched off the UI thread, then shown.
     fn contacts_photo(&mut self) {
         let Some((key, card)) = self.contacts.page.as_mut().and_then(|p| p.photo_wanted()) else { return };

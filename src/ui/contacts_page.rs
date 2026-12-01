@@ -54,7 +54,7 @@ pub fn initials_of(name: &str) -> String {
 pub enum Hit {
     NewContact, SideRow(usize), SideHead(usize), SidePlus(usize),
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
-    Email, Edit, More, CopyLine(usize), WriteLine(usize),
+    Email, Edit, More, Star, ShowAll, CopyLine(usize), WriteLine(usize),
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
     ConfirmYes, ConfirmNo,
     DupMerge(usize), DupMergeAll,
@@ -119,6 +119,10 @@ pub enum Act {
     /// Export one contact (None: what the list shows).
     Export(Option<String>),
     PickPhoto,
+    /// The star: mark the contact a favourite (or not).
+    Favourite { id: String, on: bool },
+    /// "Show all" of the recent mail: Mail, searched for this address.
+    ShowMail(String),
     Menu(Rect, Vec<MenuItem>),
 }
 
@@ -155,6 +159,9 @@ struct Detail {
     name: String,
     subtitle: String,
     chips: Vec<(String, bool)>,
+    fav: bool,
+    /// Key of the recent-mail rows (the id and the addresses).
+    recent_key: String,
     lines: Vec<CtLine>,
     emails: Vec<String>,
 }
@@ -192,6 +199,11 @@ pub struct Page {
     /// Photos by card id and its change stamp; None: the card has none that can be read.
     photos: std::collections::HashMap<String, Option<Picture>>,
     want_photo: Option<(String, Value)>,
+    /// Recent mail by `Detail.recent_key`: (subject, date); the key asked for and not yet back.
+    recent: std::collections::HashMap<String, Vec<(String, String)>>,
+    recent_asked: std::collections::HashSet<String>,
+    want_recent: Option<(String, Vec<String>)>,
+    favs: std::collections::HashSet<String>,
     dupes: Vec<Vec<Value>>,
     folded: std::collections::HashSet<String>,
     pub hover: Option<Hit>,
@@ -219,7 +231,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new(),
             name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new(), suggest_at: 0,
-            confirm: None, note: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, dupes: vec![], folded: Default::default(),
+            confirm: None, note: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -236,6 +248,7 @@ impl Page {
         self.confirm = None;
         self.build_side();
         self.rows = contacts::contact_rows();
+        self.favs = contacts::cards().iter().filter(|c| contacts::is_favourite(c)).filter_map(|c| c["id"].as_str().map(String::from)).collect();
         self.ents.clear();
         for (i, r) in self.rows.iter().enumerate() {
             if !r.header.is_empty() { self.ents.push(Ent::Letter(r.header.clone())); }
@@ -264,15 +277,19 @@ impl Page {
         let Some(id) = self.sel.clone() else { return };
         let Some(c) = contacts::card(&id) else { return };
         let today = chrono::Local::now().date_naive();
-        let mut chips: Vec<(String, bool)> = contacts_x::chips(&c).into_iter().map(|x| (x, false)).collect();
+        // the address book(s) as outline chips, then the categories, then the groups
+        let mut chips: Vec<(String, bool)> = c["addressBookIds"].as_object().into_iter().flat_map(|o| o.iter().filter(|(_, v)| **v == true).filter_map(|(b, _)| contacts::book_info(b).map(|x| (x.0, false)))).collect();
+        chips.extend(contacts_x::chips(&c).into_iter().map(|x| (x, false)));
         chips.extend(contacts::groups_for(&id).into_iter().filter(|g| g.2).map(|g| (g.1, true)));
-        let emails = contacts_x::detail_lines(&c, today).iter().filter(|l| l.act == "mail").map(|l| l.value.clone()).collect();
+        let emails: Vec<String> = contacts_x::detail_lines(&c, today).iter().filter(|l| l.act == "mail").map(|l| l.value.clone()).collect();
         let photo_key = format!("{id}|{}", c["updated"].as_str().unwrap_or(""));
         if !self.photos.contains_key(&photo_key) {
             if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
             else if c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo" && x["blobId"].is_string())) { self.want_photo = Some((photo_key.clone(), c.clone())); }
         }
-        self.detail = Some(Detail { id: id.clone(), photo_key, name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines: contacts_x::detail_lines(&c, today), emails });
+        let recent_key = format!("{id}|{}", emails.join(","));
+        if !emails.is_empty() && !self.recent.contains_key(&recent_key) && self.recent_asked.insert(recent_key.clone()) { self.want_recent = Some((recent_key.clone(), emails.clone())); }
+        self.detail = Some(Detail { id: id.clone(), photo_key, fav: contacts::is_favourite(&c), recent_key, name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines: contacts_x::detail_lines(&c, today), emails });
     }
 
     fn build_side(&mut self) {
@@ -285,6 +302,7 @@ impl Page {
             let count = if r.count == "0" && r.kind != "all" { String::new() } else { r.count.clone() };
             match r.kind.as_str() {
                 "all" => v.push(Side::Row { filter: String::new(), label: r.label, icon: icons::CONTACTS, count }),
+                "fav" => v.push(Side::Row { filter: "fav".into(), label: r.label, icon: icons::STAR, count }),
                 "book" => {
                     if !r.header.is_empty() { head(&mut v, &self.folded, "Address books", false); }
                     if self.folded.contains("Address books") { continue; }
@@ -546,6 +564,8 @@ impl Page {
             Hit::Email => Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()),
             Hit::Edit => { self.start_edit(); Act::Redraw }
             Hit::More => self.more_menu(rect),
+            Hit::Star => self.detail.as_ref().map(|d| Act::Favourite { id: d.id.clone(), on: !d.fav }).unwrap_or(Act::None),
+            Hit::ShowAll => self.detail.as_ref().and_then(|d| d.emails.first().cloned()).map(Act::ShowMail).unwrap_or(Act::None),
             Hit::CopyLine(i) => self.detail.as_ref().and_then(|d| d.lines.get(i)).map(|l| Act::Copy(l.value.clone())).unwrap_or(Act::None),
             Hit::WriteLine(i) => match self.detail.as_ref().and_then(|d| d.lines.get(i)) {
                 Some(l) if l.act == "mail" => Act::Write(vec![l.value.clone()]),
@@ -906,7 +926,10 @@ impl Page {
                     mlist::draw_tile(p, cols, av, &row.name, &row.initials);
                     let tx = av.right() + 10.0;
                     p.text(Face::Ui, m.text, tx, b.cy() - 9.0, &row.name, pal.text, b.right() - tx - 8.0);
-                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0, &row.email, pal.muted, b.right() - tx - 8.0);
+                    let fav = self.favs.contains(&row.id);
+                    let tw = b.right() - tx - if fav { 28.0 } else { 8.0 };
+                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0, &row.email, pal.muted, tw);
+                    if fav { p.icon(icons::STAR, 13.0, b.right() - 18.0, b.cy(), pal.accent); }
                     self.hits.push((Hit::ListRow(i), b));
                 }
             }
@@ -1036,7 +1059,12 @@ impl Page {
         let er = Rect::new(bx, y, ew, 28.0);
         button::draw_with_icon(p, &pal, er, Some(icons::EDIT), "Edit", button::Kind::Secondary, self.look(Hit::Edit));
         self.hits.push((Hit::Edit, er));
-        let mr = Rect::new(er.right() + 8.0, y, 28.0, 28.0);
+        let sr = Rect::new(er.right() + 8.0, y, 28.0, 28.0);
+        if d.fav { p.rbox(sr, 6.0, pal.on); }
+        button::draw_with_icon(p, &pal, sr, Some(icons::STAR), "", button::Kind::Subtle, self.look(Hit::Star));
+        if d.fav { p.icon(icons::STAR, 14.0, sr.cx(), sr.cy(), pal.accent); }
+        self.hits.push((Hit::Star, sr));
+        let mr = Rect::new(sr.right() + 4.0, y, 28.0, 28.0);
         button::draw_with_icon(p, &pal, mr, Some(icons::MORE), "", button::Kind::Subtle, self.look(Hit::More));
         self.hits.push((Hit::More, mr));
         y += 28.0 + 16.0;
@@ -1070,6 +1098,26 @@ impl Page {
             p.text(Face::Semibold, text, r.x + 14.0, r.y + CARD_HEAD / 2.0, "Notes", pal.text, r.w - 28.0);
             p.fill(Rect::new(r.x, r.y + CARD_HEAD - 1.0, r.w, 1.0), pal.line);
             p.paragraph(Face::Ui, small, r.x + 14.0, r.y + CARD_HEAD + 8.0, r.w - 28.0, &n.value, pal.text);
+            y += h + 12.0;
+        }
+        // recent mail: the last messages from or to the contact's addresses
+        if let Some(rows) = self.recent.get(&d.recent_key).filter(|r| !r.is_empty()) {
+            let h = CARD_HEAD + rows.len() as f32 * 36.0;
+            let r = Rect::new(x, y, w, h);
+            p.frame(r, 8.0, cols.card_fill(), pal.line);
+            p.text(Face::Semibold, text, r.x + 14.0, r.y + CARD_HEAD / 2.0, "Recent mail", pal.text, r.w - 120.0);
+            let sw = p.measure(Face::Ui, small, "Show all");
+            let sa = Rect::new(r.right() - sw - 20.0, r.y + 4.0, sw + 12.0, CARD_HEAD - 8.0);
+            p.text_right(Face::Ui, small, r.right() - 14.0, r.y + CARD_HEAD / 2.0, "Show all", if self.hover == Some(Hit::ShowAll) { pal.text } else { pal.accent });
+            self.hits.push((Hit::ShowAll, sa));
+            for (k, (subject, when)) in rows.iter().enumerate() {
+                let ry = r.y + CARD_HEAD + k as f32 * 36.0;
+                p.fill(Rect::new(r.x, ry, r.w, 1.0), pal.line);
+                p.icon(icons::MAIL, 14.0, r.x + 21.0, ry + 18.0, pal.muted);
+                let ww = p.measure(Face::Ui, small, when);
+                p.text(Face::Ui, text, r.x + 38.0, ry + 18.0, subject, pal.text, r.w - 38.0 - ww - 28.0);
+                p.text_right(Face::Ui, small, r.right() - 14.0, ry + 18.0, when, pal.muted);
+            }
             y += h + 12.0;
         }
         y
@@ -1266,6 +1314,8 @@ impl Page {
     pub fn photo_loaded(&mut self, key: String, r: Option<crate::ui_types::Raster>) {
         self.photos.insert(key, r.and_then(|r| to_picture(&r)));
     }
+    pub fn recent_wanted(&mut self) -> Option<(String, Vec<String>)> { self.want_recent.take() }
+    pub fn recent_loaded(&mut self, key: String, rows: Vec<(String, String)>) { self.recent.insert(key, rows); }
     pub fn write_all(&self) -> Act { Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()) }
 }
 
