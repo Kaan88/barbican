@@ -4,6 +4,7 @@
 //! mockups (`docs/mockups/tokens.css`), which take most of them from the toolkit.
 use mdshared_ui::gfx::Rgb;
 use mdshared_ui::theme::{Palette, DARK, LIGHT};
+use mdshared_ui::tokens::accented;
 
 /// The shell's sizes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,9 +156,25 @@ const TILES: [Rgb; 10] = [
     [0x03, 0x83, 0x87], [0x98, 0x6f, 0x0b], [0x4f, 0x6b, 0xed], [0x3b, 0x3b, 0x3b], [0xc4, 0x31, 0x4b],
 ];
 
+/// The owner's brand colour, crimson #db2d54: the mark's exact colour (`ui/barbican.svg`) and
+/// the starting point of the default accent. White on it reads at 4.65:1, but as ink on the
+/// light pane it falls short of 4.5:1 and on the dark bar it reads 3.1:1, so each theme gets
+/// a shade of the same hue (an accent is both a fill and ink in this chrome).
+pub const BRAND: Rgb = [0xdb, 0x2d, 0x54];
+/// Light: slightly darker, 5.0:1 against white text and 4.5:1 or better on every light surface.
+pub const ACCENT_LIGHT: Rgb = [0xd5, 0x25, 0x4c];
+/// Dark: lighter, 4.5:1 or better on the page, the bar and the popup.
+pub const ACCENT_DARK: Rgb = [0xe6, 0x6b, 0x86];
+
+/// A theme's palette with the brand accent. The toolkit's `accented` derives the selected row,
+/// the selection and the text on the accent from it, as it does for a chosen accent.
+pub fn branded(dark: bool) -> Palette {
+    if dark { accented(&DARK, ACCENT_DARK) } else { accented(&LIGHT, ACCENT_LIGHT) }
+}
+
 impl Colours {
     pub fn new(dark: bool) -> Colours {
-        Colours { pal: if dark { DARK } else { LIGHT }, tiles: TILES }
+        Colours { pal: branded(dark), tiles: TILES }
     }
 
     /// The tile colour for a name: the same name always gets the same tile.
@@ -193,8 +210,36 @@ mod tests {
         assert!(!dark_from("system", Some(false)));
         assert!(dark_from("system", None), "an unknown system mode is dark, as theme_is_dark has it");
         assert!(dark_from("", None));
-        assert_eq!(Colours::new(true).pal, DARK);
-        assert_eq!(Colours::new(false).pal, LIGHT);
+        assert_eq!(Colours::new(true).pal, branded(true));
+        assert_eq!(Colours::new(false).pal, branded(false));
+    }
+
+    /// WCAG contrast of two colours.
+    fn ratio(a: Rgb, b: Rgb) -> f32 {
+        let l = |c: Rgb| {
+            let f = |v: u8| { let v = v as f32 / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+        };
+        let (x, y) = (l(a), l(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn the_default_accent_is_the_brand_crimson_and_reads() {
+        assert_eq!(branded(false).accent, ACCENT_LIGHT);
+        assert_eq!(branded(true).accent, ACCENT_DARK);
+        for dark in [true, false] {
+            let p = branded(dark);
+            // the accent as ink on every surface it is drawn on, and the text on an accent fill
+            for ground in [p.page, p.bar, p.pane, p.popup, p.field] {
+                assert!(ratio(p.accent, ground) >= 4.5, "dark {dark}: accent on {ground:?} is {}", ratio(p.accent, ground));
+            }
+            assert!(ratio(p.accent, p.on_accent) >= 4.5, "dark {dark}: text on the accent");
+            assert!(ratio(p.text, p.on) >= 4.5, "dark {dark}: text on the selected row");
+            assert!(ratio(p.text, p.selection) >= 3.0, "dark {dark}: text in the selection");
+        }
+        // the brand colour itself under white text
+        assert!(ratio(BRAND, [255, 255, 255]) >= 4.5);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::settings::{Form, LayoutPreview, Outcome, Row, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
-use mdshared_ui::theme::{DARK, LIGHT};
+use super::metrics::branded;
 use mdshared_ui::theme::Palette;
 use serde_json::{json, Value};
 
@@ -356,7 +356,7 @@ impl Page {
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
         if let Some(id) = id_of(&self.rows, "theme") {
             // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
-            let (mut light, mut dark) = (LIGHT, DARK);
+            let (mut light, mut dark) = (branded(false), branded(true));
             light.bar = [243, 243, 243];
             dark.bar = [38, 38, 38];
             let (l, d) = (ThemePreview::of(&light), ThemePreview::of(&dark));

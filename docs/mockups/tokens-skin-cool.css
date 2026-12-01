@@ -19,9 +19,9 @@
   --faint: #9aa5b2; /* skin: appearance.rs COOL */
   --hover: #e2e7ed; /* skin: appearance.rs COOL */
   --press: #d8dee5; /* skin: appearance.rs COOL */
-  --on: #c8daed; /* skin: appearance.rs COOL */
+  --on: color-mix(in srgb, var(--accent) 16%, var(--pane)); /* skin: tokens.rs accented(): on = mix(pane, accent, .16) */
   --line: #dce3eb; /* skin: appearance.rs COOL */
-  --accent: #005fb8;      /* Windows 11's default blue */
+  --accent: #d5254c;      /* brand crimson (tokens.css) */
   --on-accent: #ffffff;
   --field: #ffffff; /* skin: appearance.rs COOL */
   --popup: #fbfcfe; /* skin: appearance.rs COOL */
@@ -30,7 +30,7 @@
   --thumb: #8a8a8a;       /* scrollbar thumb */
   --find-mark: #ffd400;
   --find-current: #ff8a1f;
-  --selection: #3e86c9; /* skin: appearance.rs COOL */
+  --selection: color-mix(in srgb, var(--accent) 75%, var(--page)); /* skin: tokens.rs accented(): selection = mix(page, accent, .75) */
   --danger: #c42b1c;      /* close button hover; destructive */
   --warn: #9d5d00;
   --warn-bg: #fff4ce;
