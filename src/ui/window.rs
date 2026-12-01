@@ -1649,7 +1649,7 @@ impl Shell {
 
     /// The composer's dialog (lane C's send warnings): the hook lane C fills, e.g. with
     /// `self.composer.as_ref().is_some_and(composer::modal_open)`.
-    fn composer_modal(&self) -> bool { false }
+    fn composer_modal(&self) -> bool { self.composer.as_ref().is_some_and(super::composer::modal_open) }
 
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
