@@ -23,6 +23,8 @@ pub(super) struct FilesUi {
     no_storage: bool,
     error: Option<String>,
     quota: Option<String>,
+    /// The drive's (used, total) for the sidebar's meter.
+    quota_raw: Option<(u64, u64)>,
     /// A reload was asked for while one ran.
     again: bool,
 }
@@ -70,6 +72,7 @@ impl Shell {
                         if !self.files.loaded { files::install(nodes, &format!("demo{account}")); }
                         self.files.loaded = true;
                         self.files.quota = files_page::quota_line(demo::files_quota(*account));
+                        self.files.quota_raw = demo::files_quota(*account);
                     }
                     None => self.files.no_storage = true,
                 }
@@ -92,6 +95,7 @@ impl Shell {
                                 Err(e) => sh.files.error = Some(e),
                             }
                             sh.files.quota = files_page::quota_line(quota);
+                            sh.files.quota_raw = quota;
                             sh.files_refresh();
                             if std::mem::take(&mut sh.files.again) { sh.files_load(true); }
                             cx.request_redraw_all();
@@ -114,9 +118,11 @@ impl Shell {
             Some("Loading files\u{2026}".into())
         } else { None };
         let quota = self.files.quota.clone();
+        let raw = self.files.quota_raw;
         for p in [self.files.page.as_mut(), self.files.picker.as_mut()].into_iter().flatten() {
             p.note = note.clone();
             p.quota = quota.clone();
+            p.meter = raw;
             p.refresh();
         }
     }
@@ -150,6 +156,7 @@ impl Shell {
         match a {
             Act::None | Act::Unused => return,
             Act::Redraw => {}
+            Act::Menu(anchor, entries) => return self.files_menu(cx, anchor, entries),
             Act::Say(s) => self.status = s,
             Act::Refresh => { self.status.clear(); self.files_load(true); }
             Act::Upload => self.files_upload(cx),
@@ -370,7 +377,9 @@ impl Shell {
         let (area, picker) = if self.files.picker.is_some() && self.view == RailItem::Mail && self.composer.is_some() {
             (self.picker_rect(&f), true)
         } else if self.view == RailItem::Files && self.files.page.is_some() {
-            (f.content, false)
+            // the sidebar is the page's too (folded, the strip's unfold button stays the shell's)
+            let side = if self.folded() { f.content } else { f.side };
+            (Rect::new(side.x, f.content.y, f.content.right() - side.x, f.content.h), false)
         } else { return false };
         let keys_here = picker || self.focus.focused() == Some(Fid::Files);
         let page = if picker { self.files.picker.as_mut().unwrap() } else { self.files.page.as_mut().unwrap() };
@@ -388,6 +397,11 @@ impl Shell {
             }
             // a press beside the picker closes it (as Bulwark's dialog backdrop)
             Event::Press { x, y, .. } if picker && f.content.contains(x, y) && !area.contains(x, y) => Act::Cancel,
+            Event::Press { x, y, button: Button::Right, .. } if area.contains(x, y) && !picker => {
+                self.focus.focus(Fid::Files);
+                self.focus.pointer_used();
+                page.context(x, y)
+            }
             Event::Press { x, y, .. } if area.contains(x, y) => return true,
             Event::Release { x, y, button: Button::Left } => {
                 let a = page.release(x, y);
@@ -415,6 +429,28 @@ impl Shell {
         true
     }
 
+    /// A menu of the page's tools (the details' More, the sort button, a right click).
+    fn files_menu(&mut self, cx: &mut Cx<'_, Msg>, anchor: Rect, entries: Vec<files_page::MenuEntry>) {
+        if entries.is_empty() { return; }
+        let items: Vec<MarkedItem<Pick>> = entries.into_iter().map(|e| {
+            let mut it = Item::new(Pick::File(e.tool), e.label).checked(e.checked);
+            if e.sep { it = it.sep(); }
+            if e.danger { it.danger() } else { it.into() }
+        }).collect();
+        let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).min_width(200.0);
+        if anchor.w > 0.0 { m = m.around(anchor); }
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// A tool chosen in a menu of the page's.
+    pub(super) fn files_tool(&mut self, cx: &mut Cx<'_, Msg>, t: files_page::Tool) {
+        let act = match self.files.page.as_mut() { Some(p) => p.tool(t), None => return };
+        self.files_act(cx, act);
+        cx.request_redraw_all();
+    }
+
     /// The Files view in the content area.
     pub(super) fn draw_files(&mut self, p: &mut Painter, f: &Frame, focused: bool) {
         let pal = self.col.pal;
@@ -422,7 +458,8 @@ impl Shell {
         let on = focused && self.focus.is_focused(Fid::Files);
         // another account or session since the last load (its files were dropped)
         if !self.files.loaded && !self.files.loading && !self.files.no_storage && self.files.error.is_none() { self.files_load(false); }
-        if let Some(page) = self.files.page.as_mut() { page.draw(p, &pal, f.content, m.text, m.text_small, on); }
+        let side = if self.folded() { Rect::default() } else { f.side };
+        if let Some(page) = self.files.page.as_mut() { page.draw(p, &pal, side, f.content, &m, on); }
         self.draw_files_status(p, f);
     }
 
@@ -434,7 +471,7 @@ impl Shell {
         p.fill_a(f.content, [0, 0, 0], 0.35);
         p.shadow(r, 10.0, pal.dark);
         let clip = p.clip(r);
-        if let Some(page) = self.files.picker.as_mut() { page.draw(p, &pal, r, m.text, m.text_small, focused); }
+        if let Some(page) = self.files.picker.as_mut() { page.draw_pick(p, &pal, r, m.text, m.text_small, focused); }
         p.restore(clip);
         p.frame(Rect::new(r.x, r.y, r.w, 1.0), 0.0, pal.line, pal.line);
     }
@@ -472,6 +509,8 @@ impl Shell {
             }
             "rows" => return page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", if r.folder { "dir" } else { "file" }, r.id, if r.size.is_empty() { "-" } else { &r.size }, r.name)).collect::<Vec<_>>().join(" | "),
             "cd" => { page.open(arg); Act::Redraw }
+            "view" => { page.grid = arg == "grid"; Act::Redraw }
+            "details" => { page.details = arg != "off"; Act::Redraw }
             "up" => page.up(),
             "select" => { match arg.parse::<usize>().ok().filter(|i| *i < page.rows.len()) { Some(i) => { page.sel = Some(i); Act::Redraw } None => return "error no such row".into() } }
             "activate" => match page.sel { Some(i) => page.activate(i), None => return "error nothing selected".into() },
@@ -490,7 +529,7 @@ impl Shell {
                 page.press(r.cx(), r.cy(), 1);
                 page.release(r.cx(), r.cy())
             }
-            _ => return "usage: files open|state|rows|cd KEY|up|select N|activate|tool NAME|press NAME|name TEXT|enter|target N|pick N".into(),
+            _ => return "usage: files open|view grid|list|details on|off|state|rows|cd KEY|up|select N|activate|tool NAME|press NAME|name TEXT|enter|target N|pick N".into(),
         };
         self.files_act(cx, act);
         cx.request_redraw_all();

@@ -1,7 +1,8 @@
-# C4 Files workspace (A/files-list): breadcrumb y 67, header 30, details x 980.
+# C4 Files workspace (A/files-list), light: the head 52, table header 30, rows 28 on a 30 pitch,
+# the selected row and its tick, the sidebar's selected row and Upload, the Details panel.
 mock = "files-list"
 theme = "light"
-steps = ["files open", "sleep 1"]
+steps = ["files open", "files cd fd-offsite", "files select 5", "sleep 1"]
 
 [[probe]]
 id = "C4.details-x"
@@ -25,3 +26,113 @@ at = [700, 108]
 scan = [690, 720]
 expect = 30
 tol = 1
+
+[[probe]]
+id = "C4.row-pitch"
+pkg = "C4"
+kind = "pitch"
+axis = "y"
+band = [301, 302]
+from = 127
+to = 420
+expect = 30
+tol = 1
+
+[[probe]]
+id = "C4.row-sel-h"
+pkg = "C4"
+kind = "span"
+axis = "y"
+at = [700, 291]
+token = "--on"
+ctol = 4
+expect = 28
+tol = 1
+
+[[probe]]
+id = "C4.row-sel-w"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [700, 279]
+token = "--on"
+ctol = 4
+expect = 684
+tol = 1
+
+[[probe]]
+id = "C4.tick-on"
+pkg = "C4"
+kind = "color"
+at = [304, 287]
+token = "--accent"
+tol = 3
+
+[[probe]]
+id = "C4.thead-bar"
+pkg = "C4"
+kind = "color"
+at = [700, 100]
+token = "--bar"
+tol = 3
+
+[[probe]]
+id = "C4.row-gap"
+pkg = "C4"
+kind = "color"
+at = [700, 276]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "C4.preview-h"
+pkg = "C4"
+kind = "span"
+axis = "y"
+at = [1100, 150]
+token = "--pane"
+ctol = 4
+expect = 148
+tol = 1
+
+[[probe]]
+id = "C4.info-on"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [950, 67]
+token = "--on"
+ctol = 4
+expect = 4
+tol = 1
+
+[[probe]]
+id = "C4.side-sel-h"
+pkg = "C4"
+kind = "span"
+axis = "y"
+at = [250, 336]
+token = "--on"
+ctol = 4
+expect = 28
+tol = 1
+on_mock = { at = [250, 306] }
+
+[[probe]]
+id = "C4.upload-w"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [62, 50]
+token = "--accent"
+ctol = 4
+expect = 106
+tol = 1
+
+[[probe]]
+id = "C4.page-left"
+pkg = "C4"
+kind = "color"
+at = [700, 600]
+token = "--page"
+tol = 3

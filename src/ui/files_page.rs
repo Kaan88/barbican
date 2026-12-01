@@ -13,19 +13,39 @@
 //! the "Get public link" tool appears (and [`Act::PublicLink`] is sent) only when it says yes.
 
 use super::icons;
+use super::layout;
+use super::metrics::Metrics;
 use crate::files::{self, FileRow};
+use crate::files_view::{Dir, SortKey};
+use mdshared_ui::check::Tick;
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix};
 use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::pane;
+use mdshared_ui::table::{self, Align, Column, HeaderHit, Sort, Table};
 use mdshared_ui::theme::Palette;
 
+/// The measured sizes of the mockups' Files screens (docs/mockups/files-*.html).
+const CAL_H: f32 = 52.0;
+const DETAILS_W: f32 = 300.0;
+const BTN_H: f32 = 32.0;
+const COL_CHECK: u32 = 0;
+const COL_NAME: u32 = 1;
+const COL_MODIFIED: u32 = 2;
+const COL_SIZE: u32 = 3;
+const COL_TYPE: u32 = 4;
+const COL_SHARED: u32 = 5;
 const HEAD_H: f32 = 44.0;
 const TOOL_H: f32 = 40.0;
 const EDIT_H: f32 = 44.0;
 const COLS_H: f32 = 26.0;
 const ROW_H: f32 = 32.0;
 const FOOT_H: f32 = 30.0;
+const LIST_PITCH: f32 = 30.0;
+const LIST_ROW_H: f32 = 28.0;
+const TILE_H: f32 = 168.0;
+const GRID_GAP: f32 = 10.0;
 const PAD: f32 = 16.0;
 
 /// Whether a "Get public link" item is offered. Public links wait for the plugin system: a
@@ -34,7 +54,7 @@ pub fn public_link_available() -> bool { false }
 
 /// A toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { Upload, NewFolder, Download, Rename, Move, Delete, Trash, Restore, PublicLink, Refresh, Attach, Cancel }
+pub enum Tool { Upload, NewFolder, Download, Rename, Move, Delete, Trash, Restore, PublicLink, Refresh, Attach, Cancel, Open, Star, More, Sort, SortName, SortModified, SortSize }
 
 impl Tool {
     pub fn label(self) -> &'static str {
@@ -51,10 +71,17 @@ impl Tool {
             Tool::Refresh => "Refresh",
             Tool::Attach => "Attach",
             Tool::Cancel => "Cancel",
+            Tool::Open => "Open",
+            Tool::Star => "Star",
+            Tool::More => "More",
+            Tool::Sort => "Sort",
+            Tool::SortName => "Sort by name",
+            Tool::SortModified => "Sort by modified",
+            Tool::SortSize => "Sort by size",
         }
     }
     pub fn parse(s: &str) -> Option<Tool> {
-        [Tool::Upload, Tool::NewFolder, Tool::Download, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::PublicLink, Tool::Refresh, Tool::Attach, Tool::Cancel]
+        [Tool::Upload, Tool::NewFolder, Tool::Download, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::PublicLink, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
             .into_iter().find(|t| t.label().eq_ignore_ascii_case(s) || format!("{t:?}").eq_ignore_ascii_case(s))
     }
 }
@@ -88,6 +115,16 @@ pub enum Act {
     Cancel,
     /// A line for the status.
     Say(String),
+    /// A menu of tools under a rect (the details' More, the sort button, a right click).
+    Menu(Rect, Vec<MenuEntry>),
+}
+
+/// One row of a menu the page asks the window for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuEntry { pub tool: Tool, pub label: String, pub checked: bool, pub danger: bool, pub sep: bool }
+
+impl MenuEntry {
+    fn new(tool: Tool, label: &str) -> MenuEntry { MenuEntry { tool, label: label.into(), checked: false, danger: false, sep: false } }
 }
 
 /// A name being typed: a new folder, or a rename of a node.
@@ -99,7 +136,29 @@ pub struct Edit {
 
 /// What the pointer can hit.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Hit { Tool(Tool), Crumb(usize), Row(usize), Check(usize), Target(usize), EditOk, EditCancel, Field }
+pub enum Hit {
+    Tool(Tool), Crumb(usize), Row(usize), Check(usize), Target(usize), EditOk, EditCancel, Field,
+    /// A sidebar row (My files, Recent, ..., a folder of the tree), its chevron, the Folders head.
+    Nav(usize), NavChev(usize), NavHead,
+    /// A column head, the head's check box.
+    Col(usize), CheckAll,
+    /// The grid (true) or the list switch, the Details button, the Details close button.
+    View(bool), Info, CloseDetails,
+}
+
+/// A row of the sidebar.
+#[derive(Clone, Debug, PartialEq)]
+struct Nav {
+    /// What opens: a folder key, "" for My files, or one of the list locations.
+    loc: String,
+    label: String,
+    icon: &'static str,
+    /// 0: a place; 1 and more: a folder of the tree.
+    depth: i32,
+    kids: bool,
+    open: bool,
+    count: String,
+}
 
 pub struct Page {
     /// The picker (Attach from Files) rather than the Files view.
@@ -121,6 +180,21 @@ pub struct Page {
     /// A running job ("Uploading…").
     pub busy: Option<String>,
     pub hover: Option<Hit>,
+    /// The Details panel is open (the Info button).
+    pub details: bool,
+    /// The tiles rather than the table.
+    pub grid: bool,
+    /// The sidebar's Folders section is open.
+    side_open: bool,
+    nav: Vec<Nav>,
+    /// The mail-style storage meter at the sidebar's foot: (used, total).
+    pub meter: Option<(u64, u64)>,
+    table: Table,
+    sort: (SortKey, Dir),
+    more_rect: Option<Rect>,
+    sort_rect: Option<Rect>,
+    /// The tiles per row of the grid as last drawn.
+    cols: usize,
     scroll: f32,
     hits: Vec<(Hit, Rect)>,
     list_area: Rect,
@@ -134,21 +208,31 @@ pub struct Page {
 
 impl Page {
     pub fn new(pick: bool) -> Page {
+        let fs = crate::files_view::settings();
+        let mut table = Table::new(vec![
+            { let mut c = table::check_column(COL_CHECK); c.width = 44.0; c.min = 44.0; c },
+            Column::new(COL_NAME, "Name", 160.0).min(120.0).flex(1.0).fixed(),
+            Column::new(COL_MODIFIED, "Modified", 150.0).fixed(),
+            Column::new(COL_SIZE, "Size", 90.0).align(Align::Right).fixed(),
+            Column::new(COL_TYPE, "Type", 120.0).unsortable().fixed(),
+            Column::new(COL_SHARED, "Shared", 90.0).unsortable().fixed(),
+        ]);
+        table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, quota: None, busy: None, hover: None, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
+            note: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
     /// falls back to My files.
     pub fn refresh(&mut self) {
         self.confirm = None;
-        if !self.cwd.is_empty() && self.cwd != files::TRASH_LOC && files::node(&self.cwd).is_none_or(|n| !files::is_dir(&n)) { self.cwd.clear(); }
-        if self.pick && self.cwd == files::TRASH_LOC { self.cwd.clear(); }
+        if !self.is_place() && files::node(&self.cwd).is_none_or(|n| !files::is_dir(&n)) { self.cwd.clear(); }
+        if self.pick && self.is_place() && !self.cwd.is_empty() { self.cwd.clear(); }
         let keep = self.sel.and_then(|i| self.rows.get(i)).map(|r| r.id.clone());
         let fs = crate::files_view::settings();
         let before = files::cwd();
         files::set_cwd(&self.cwd);
-        let (rows, ..) = files::listing(&fs, (fs.sort_key, fs.sort_dir), "");
+        let (rows, ..) = files::listing(&fs, self.sort, "");
         self.crumbs = files::crumbs();
         // the other page's folder is left as it was
         files::set_cwd(&before);
@@ -156,7 +240,33 @@ impl Page {
         self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.id == k));
         if self.pick { self.picked.retain(|k| files::node(k).is_some()); }
         if let Some((k, _)) = &self.moving { if files::node(k).is_none() { self.moving = None; } }
+        if !self.pick { files::expand_to(&self.cwd); self.build_nav(); }
     }
+
+    /// The rows of the sidebar: the places, then the Folders section's tree.
+    fn build_nav(&mut self) {
+        let place = |loc: &str, label: &str, icon: &'static str, count: usize| Nav { loc: loc.into(), label: label.into(), icon, depth: 0, kids: false, open: false, count: if count > 0 { count.to_string() } else { String::new() } };
+        let mut v = vec![
+            place("", "My files", icons::FOLDER, 0),
+            place(files::RECENT_LOC, "Recent", icons::RECENT, 0),
+            place(files::STARRED_LOC, "Starred", icons::STAR, 0),
+            place(files::SHARED_LOC, "Shared with me", icons::PEOPLE, files::shared_count()),
+            place(files::TRASH_LOC, "Trash", icons::DELETE, 0),
+        ];
+        if self.side_open {
+            let tree = files::tree();
+            for t in tree {
+                v.push(Nav { icon: if t.key == self.cwd { icons::FOLDER_OPEN } else { icons::FOLDER }, loc: t.key, label: t.name, depth: t.depth, kids: t.has_kids, open: t.open, count: String::new() });
+            }
+        }
+        self.nav = v;
+    }
+
+    /// The folder on screen is My files, the trash or a list (Recent, Starred, Shared with me).
+    pub fn is_place(&self) -> bool { self.cwd.is_empty() || self.cwd == files::TRASH_LOC || files::virtual_label(&self.cwd).is_some() }
+
+    /// A list that is no folder (Recent, Starred, Shared with me): nothing is uploaded or made in it.
+    pub fn in_list(&self) -> bool { files::virtual_label(&self.cwd).is_some() }
 
     pub fn open(&mut self, key: &str) {
         self.cwd = key.to_string();
@@ -183,7 +293,7 @@ impl Page {
         if self.in_trash() {
             if sel.is_some() { v.extend([Tool::Restore, Tool::Delete]); }
         } else {
-            v.extend([Tool::Upload, Tool::NewFolder]);
+            if !self.in_list() { v.extend([Tool::Upload, Tool::NewFolder]); }
             if file { v.push(Tool::Download); }
             if sel.is_some() { v.extend([Tool::Rename, Tool::Move, Tool::Delete]); }
             if sel.is_some() && public_link_available() { v.push(Tool::PublicLink); }
@@ -199,8 +309,16 @@ impl Page {
             return Act::Say("Wait for the running job to finish.".into());
         }
         match (t, sel) {
-            (Tool::Upload, _) if !self.in_trash() => Act::Upload,
-            (Tool::NewFolder, _) if !self.in_trash() => { self.start_edit(None, ""); Act::Redraw }
+            (Tool::Upload, _) if !self.in_trash() && !self.in_list() => Act::Upload,
+            (Tool::NewFolder, _) if !self.in_trash() && !self.in_list() => { self.start_edit(None, ""); Act::Redraw }
+            (Tool::Open, Some((k, _, true))) if !self.in_trash() => { self.open(&k); Act::Redraw }
+            (Tool::Open, Some((k, _, false))) if !self.in_trash() => Act::Open(k),
+            (Tool::Star, Some((k, _, _))) => { files::toggle_star(&k); self.refresh(); Act::Redraw }
+            (Tool::More, Some(_)) => match self.more_rect { Some(r) => Act::Menu(r, self.row_menu()), None => Act::None },
+            (Tool::Sort, _) => match self.sort_rect { Some(r) => Act::Menu(r, self.sort_menu()), None => Act::None },
+            (Tool::SortName, _) => { self.set_sort(SortKey::Name); Act::Redraw }
+            (Tool::SortModified, _) => { self.set_sort(SortKey::Modified); Act::Redraw }
+            (Tool::SortSize, _) => { self.set_sort(SortKey::Size); Act::Redraw }
             (Tool::Download, Some((k, _, false))) => Act::Download(k),
             (Tool::Rename, Some((k, name, _))) => { self.start_edit(Some(k), &name); Act::Redraw }
             (Tool::Move, Some((k, _, _))) => {
@@ -228,6 +346,45 @@ impl Page {
             (Tool::Cancel, _) => Act::Cancel,
             _ => Act::None,
         }
+    }
+
+    /// What the More button and a right click on a row offer.
+    pub fn row_menu(&self) -> Vec<MenuEntry> {
+        let Some(r) = self.selected() else { return vec![] };
+        let mut v = vec![];
+        if self.in_trash() {
+            v.push(MenuEntry::new(Tool::Restore, "Restore"));
+            v.push(MenuEntry { danger: true, ..MenuEntry::new(Tool::Delete, "Delete for good") });
+            return v;
+        }
+        v.push(MenuEntry::new(Tool::Open, "Open"));
+        if !r.folder { v.push(MenuEntry::new(Tool::Download, "Download")); }
+        v.push(MenuEntry { sep: true, ..MenuEntry::new(Tool::Rename, "Rename") });
+        v.push(MenuEntry::new(Tool::Move, "Move to\u{2026}"));
+        v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Remove star" } else { "Star" }));
+        if public_link_available() { v.push(MenuEntry::new(Tool::PublicLink, "Get public link")); }
+        v.push(MenuEntry { danger: true, sep: true, ..MenuEntry::new(Tool::Delete, "Delete") });
+        v
+    }
+
+    /// The sort button's menu: the order, and a reload.
+    fn sort_menu(&self) -> Vec<MenuEntry> {
+        let on = |k: SortKey| self.sort.0 == k;
+        vec![
+            MenuEntry { checked: on(SortKey::Name), ..MenuEntry::new(Tool::SortName, "Name") },
+            MenuEntry { checked: on(SortKey::Modified), ..MenuEntry::new(Tool::SortModified, "Modified") },
+            MenuEntry { checked: on(SortKey::Size), ..MenuEntry::new(Tool::SortSize, "Size") },
+            MenuEntry { sep: true, ..MenuEntry::new(Tool::Refresh, "Refresh") },
+        ]
+    }
+
+    /// Sorts by a key: a second ask for the same key turns the order round.
+    fn set_sort(&mut self, k: SortKey) {
+        let dir = if self.sort.0 == k { if self.sort.1 == Dir::Asc { Dir::Desc } else { Dir::Asc } } else { Dir::Asc };
+        self.sort = (k, dir);
+        let col = match k { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE };
+        self.table.set_sort(Some(Sort { column: col, descending: dir == Dir::Desc }));
+        self.refresh();
     }
 
     fn start_edit(&mut self, rename: Option<String>, text: &str) {
@@ -270,7 +427,7 @@ impl Page {
     /// Up one folder (Backspace, Alt+Up).
     pub fn up(&mut self) -> Act {
         if self.cwd.is_empty() { return Act::None; }
-        let parent = if self.in_trash() { String::new() } else { files::parent_of(&self.cwd).unwrap_or_default() };
+        let parent = if self.is_place() { String::new() } else { files::parent_of(&self.cwd).unwrap_or_default() };
         self.open(&parent);
         Act::Redraw
     }
@@ -299,7 +456,9 @@ impl Page {
                 if self.pick && self.rows.get(i).is_some_and(|r| !r.folder) { self.toggle_pick(i); }
                 Act::Redraw
             }
-            Some(Hit::Check(i)) => { self.sel = Some(i); self.toggle_pick(i); Act::Redraw }
+            Some(Hit::Check(i)) if self.pick => { self.sel = Some(i); self.toggle_pick(i); Act::Redraw }
+            // the browse list's check box is the selection (the actions are on one item)
+            Some(Hit::Check(i)) => { self.confirm = None; self.sel = if self.sel == Some(i) { None } else { Some(i) }; Act::Redraw }
             Some(Hit::Field) => {
                 if let Some(e) = self.edit.as_mut() { e.field.field_mut().select_all(); }
                 Act::Redraw
@@ -319,15 +478,64 @@ impl Page {
                 let Some((k, targets)) = self.moving.take() else { return Act::None };
                 match targets.get(i) { Some((dest, _)) => Act::Move(k, dest.clone()), None => Act::Redraw }
             }
+            Hit::Nav(i) => {
+                let Some(loc) = self.nav.get(i).map(|n| n.loc.clone()) else { return Act::None };
+                self.open(&loc);
+                Act::Redraw
+            }
+            Hit::NavChev(i) => {
+                if let Some(n) = self.nav.get(i) { files::toggle_expand(&n.loc); }
+                self.build_nav();
+                Act::Redraw
+            }
+            Hit::NavHead => { self.side_open = !self.side_open; self.build_nav(); Act::Redraw }
+            Hit::Col(k) => {
+                let key = match self.table.columns().get(k).map(|c| c.id) { Some(COL_NAME) => SortKey::Name, Some(COL_MODIFIED) => SortKey::Modified, Some(COL_SIZE) => SortKey::Size, _ => return Act::None };
+                self.set_sort(key);
+                Act::Redraw
+            }
+            Hit::CheckAll => { self.sel = None; Act::Redraw }
+            Hit::View(grid) => { self.grid = grid; self.scroll = 0.0; Act::Redraw }
+            Hit::Info => { self.details = !self.details; Act::Redraw }
+            Hit::CloseDetails => { self.details = false; Act::Redraw }
             Hit::EditOk => self.commit_edit(),
             Hit::EditCancel => { self.edit = None; Act::Redraw }
             _ => Act::None,
         }
     }
 
+    /// A right click: on a row it selects it and asks for its menu at the pointer.
+    pub fn context(&mut self, x: f32, y: f32) -> Act {
+        if self.pick || self.moving.is_some() || self.edit.is_some() { return Act::None; }
+        match self.hit(x, y) {
+            Some(Hit::Row(i) | Hit::Check(i)) => { self.sel = Some(i); self.confirm = None; Act::Menu(Rect::new(x, y, 0.0, 0.0), self.row_menu()) }
+            _ => Act::None,
+        }
+    }
+
+    /// The height of what the list shows, and where row `i` starts in it.
+    fn content_h(&self) -> f32 {
+        if self.moving.is_some() { return self.moving.as_ref().map_or(0.0, |m| m.1.len() as f32 * ROW_H); }
+        if self.pick { return self.rows.len() as f32 * ROW_H; }
+        if self.grid { return 12.0 + self.grid_rows() as f32 * (TILE_H + GRID_GAP) + 2.0; }
+        4.0 + self.rows.len() as f32 * LIST_PITCH + 8.0
+    }
+
+    fn grid_rows(&self) -> usize { self.rows.len().div_ceil(self.cols.max(1)) }
+
+    /// The top and bottom of row (or tile) `i` in the scrolled content.
+    fn item_span(&self, i: usize) -> (f32, f32) {
+        if self.moving.is_some() || self.pick { return (i as f32 * ROW_H, (i + 1) as f32 * ROW_H); }
+        if self.grid {
+            let top = 12.0 + (i / self.cols.max(1)) as f32 * (TILE_H + GRID_GAP);
+            return (top, top + TILE_H);
+        }
+        let top = 4.0 + i as f32 * LIST_PITCH;
+        (top, top + LIST_ROW_H)
+    }
+
     pub fn wheel(&mut self, dy: f32) -> bool {
-        let n = self.moving.as_ref().map(|m| m.1.len()).unwrap_or(self.rows.len());
-        let max = (n as f32 * ROW_H - self.list_area.h).max(0.0);
+        let max = (self.content_h() - self.list_area.h).max(0.0);
         let s = (self.scroll + dy).clamp(0.0, max);
         let changed = s != self.scroll;
         self.scroll = s;
@@ -336,10 +544,10 @@ impl Page {
 
     fn reveal(&mut self) {
         let Some(i) = self.sel else { return };
-        let top = i as f32 * ROW_H;
-        if top < self.scroll { self.scroll = top; }
+        let (top, bottom) = self.item_span(i);
+        if top < self.scroll { self.scroll = (top - 4.0).max(0.0); }
         let h = self.list_area.h.max(ROW_H);
-        if top + ROW_H > self.scroll + h { self.scroll = top + ROW_H - h; }
+        if bottom > self.scroll + h { self.scroll = bottom - h + 4.0; }
     }
 
     // ---------------- keys ----------------
@@ -368,9 +576,11 @@ impl Page {
         if mods.ctrl || mods.alt && *name != KeyName::Up { return Act::Unused; }
         let n = self.rows.len();
         match name {
-            KeyName::Down if n > 0 => { self.sel = Some(self.sel.map(|i| (i + 1).min(n - 1)).unwrap_or(0)); self.reveal(); Act::Redraw }
+            KeyName::Down if n > 0 => { let by = if self.grid && !self.pick { self.cols.max(1) } else { 1 }; self.sel = Some(self.sel.map(|i| (i + by).min(n - 1)).unwrap_or(0)); self.reveal(); Act::Redraw }
+            KeyName::Right if n > 0 && self.grid && !self.pick => { self.sel = Some(self.sel.map(|i| (i + 1).min(n - 1)).unwrap_or(0)); self.reveal(); Act::Redraw }
+            KeyName::Left if n > 0 && self.grid && !self.pick => { self.sel = Some(self.sel.map(|i| i.saturating_sub(1)).unwrap_or(0)); self.reveal(); Act::Redraw }
             KeyName::Up if mods.alt => self.up(),
-            KeyName::Up if n > 0 => { self.sel = Some(self.sel.map(|i| i.saturating_sub(1)).unwrap_or(0)); self.reveal(); Act::Redraw }
+            KeyName::Up if n > 0 => { let by = if self.grid && !self.pick { self.cols.max(1) } else { 1 }; self.sel = Some(self.sel.map(|i| i.saturating_sub(by)).unwrap_or(0)); self.reveal(); Act::Redraw }
             KeyName::Home if n > 0 => { self.sel = Some(0); self.reveal(); Act::Redraw }
             KeyName::End if n > 0 => { self.sel = Some(n - 1); self.reveal(); Act::Redraw }
             KeyName::Enter => self.sel.map(|i| self.activate(i)).unwrap_or(Act::None),
@@ -386,8 +596,8 @@ impl Page {
 
     // ---------------- drawing ----------------
 
-    /// Draws the page in `r`. `focused`: the keyboard is on it (the edit's caret).
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, text: f32, small: f32, focused: bool) {
+    /// Draws the picker (Attach from Files) in `r`. `focused`: the keyboard is on it (the edit's caret).
+    pub fn draw_pick(&mut self, p: &mut Painter, pal: &Palette, r: Rect, text: f32, small: f32, focused: bool) {
         self.hits.clear();
         p.fill(r, pal.page);
         let inner = Rect::new(r.x + PAD, r.y, (r.w - 2.0 * PAD).max(0.0), r.h);
@@ -529,8 +739,466 @@ impl Page {
         if let Some(q) = &self.quota { p.text_right(Face::Ui, small, foot.right(), foot.cy(), q, pal.muted); }
     }
 
+    // ---------------- the Files view (the mockups' files-list, files-grid) ----------------
+
+    /// Draws the Files view: the sidebar in `side`, the page in `r` (the head, the table or the
+    /// tiles, the Details panel). `focused`: the keyboard is on it (the edit's caret).
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, side: Rect, r: Rect, m: &Metrics, focused: bool) {
+        let (text, small) = (m.text, m.text_small);
+        self.hits.clear();
+        self.more_rect = None;
+        self.sort_rect = None;
+        self.draw_side(p, pal, side, m);
+        p.fill(r, pal.page);
+        let det_w = if self.details && r.w > 560.0 { DETAILS_W } else { 0.0 };
+        let main = Rect::new(r.x, r.y, r.w - det_w, r.h);
+        self.draw_calhead(p, pal, main, m);
+        let mut y = main.y + CAL_H;
+        // the name being typed
+        if let Some(e) = self.edit.as_mut() {
+            let row = Rect::new(main.x + PAD, y, main.w - 2.0 * PAD, EDIT_H);
+            let label = if e.rename.is_some() { "Rename to" } else { "New folder" };
+            p.text(Face::Ui, small, row.x, row.cy(), label, pal.muted, 90.0);
+            let ok_w = button::width(p, "OK", button::Kind::Primary);
+            let cancel_w = button::width(p, "Cancel", button::Kind::Secondary);
+            let fr = Rect::new(row.x + 96.0, row.cy() - 15.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), 30.0);
+            field::draw(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, focused);
+            self.hits.push((Hit::Field, fr));
+            let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, 30.0);
+            button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });
+            self.hits.push((Hit::EditOk, okr));
+            let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, 30.0);
+            button::draw(p, pal, cr, "Cancel", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::EditCancel), ..Default::default() });
+            self.hits.push((Hit::EditCancel, cr));
+            y = row.bottom();
+        }
+        let foot_h = if self.busy.is_some() { FOOT_H } else { 0.0 };
+        let body = Rect::new(main.x, y, main.w, (main.bottom() - foot_h - y).max(0.0));
+        if let Some(n) = &self.note {
+            p.text_center(Face::Ui, text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), n, pal.muted);
+            self.list_area = Rect::default();
+        } else if self.moving.is_some() {
+            self.draw_moving(p, pal, body, text, small);
+        } else if self.grid {
+            self.draw_grid(p, pal, body, m);
+        } else {
+            self.draw_table(p, pal, body, m);
+        }
+        if let Some(b) = &self.busy {
+            let foot = Rect::new(main.x + PAD, main.bottom() - FOOT_H, main.w - 2.0 * PAD, FOOT_H);
+            p.fill(Rect::new(main.x, foot.y, main.w, 1.0), pal.line);
+            p.text(Face::Ui, small, foot.x, foot.cy(), b, pal.muted, foot.w);
+        }
+        if det_w > 0.0 {
+            self.draw_details(p, pal, Rect::new(r.right() - det_w, r.y, det_w, r.h), m);
+        }
+    }
+
+    /// The head: the breadcrumb, then New, Upload, a line, Sort, the grid / list switch, Details.
+    fn draw_calhead(&mut self, p: &mut Painter, pal: &Palette, main: Rect, m: &Metrics) {
+        let head = Rect::new(main.x, main.y, main.w, CAL_H);
+        let cy = head.cy();
+        // the right side, from the end: padding 12, gap 6
+        let mut x = head.right() - 12.0;
+        let sq = BTN_H;
+        let info = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
+        x = info.x - 6.0;
+        let seg = Rect::new(x - 66.0, cy - 14.0, 66.0, 28.0);
+        x = seg.x - 6.0;
+        let sort = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
+        x = sort.x - 6.0;
+        let sep = Rect::new(x - 9.0, cy - 18.0, 9.0, 36.0);
+        x = sep.x - 6.0;
+        let lbl_w = |p: &mut Painter, t: &str, chev: bool| 10.0 + 16.0 + 6.0 + p.measure(Face::Ui, button::TEXT, t) + if chev { 4.0 + 12.0 } else { 0.0 } + 10.0;
+        let up_w = lbl_w(p, "Upload", false);
+        let upload = Rect::new(x - up_w, cy - sq / 2.0, up_w, sq);
+        x = upload.x - 6.0;
+        let new_w = lbl_w(p, "New", true);
+        let new = Rect::new(x - new_w, cy - sq / 2.0, new_w, sq);
+        let can_make = !self.in_trash() && !self.in_list();
+        let look = |s: &Page, h: Hit| button::Look { hovered: s.hover == Some(h), pressed: s.pressed == Some(h), ..Default::default() };
+        // the breadcrumb
+        let mut cx = head.x + 16.0;
+        let last = self.crumbs.len().saturating_sub(1);
+        let limit = if can_make { new.x - 8.0 } else { sort.x - 8.0 };
+        for (i, (_, name)) in self.crumbs.iter().enumerate() {
+            let face = if i == last { Face::Semibold } else { Face::Ui };
+            let w = p.measure(face, m.text_title, name).min((limit - cx - 12.0).max(0.0));
+            let cr = Rect::new(cx, cy - 14.0, w + 12.0, 28.0);
+            if i != last {
+                if self.hover == Some(Hit::Crumb(i)) { p.rbox(cr, 5.0, pal.hover); }
+                self.hits.push((Hit::Crumb(i), cr));
+            }
+            p.text(face, m.text_title, cx + 6.0, cy - 1.0, name, if i == last { pal.text } else { pal.text }, w);
+            cx = cr.right() + 2.0;
+            if i != last {
+                p.icon(icons::CHEV_RIGHT, 12.0, cx + 6.0, cy, pal.faint);
+                cx += 14.0;
+            }
+            if cx > limit { break; }
+        }
+        // New (a new folder) and Upload
+        if can_make {
+            let h = Hit::Tool(Tool::NewFolder);
+            button::draw_with_icon(p, pal, new, Some(icons::PLUS), "New", button::Kind::Subtle, look(self, h));
+            p.icon(icons::DOWN, 12.0, new.right() - 10.0 - 6.0, cy, pal.muted);
+            self.hits.push((h, new));
+            let h = Hit::Tool(Tool::Upload);
+            button::draw_with_icon(p, pal, upload, Some(icons::UPLOAD), "Upload", button::Kind::Subtle, look(self, h));
+            self.hits.push((h, upload));
+            p.fill(Rect::new(sep.x + 4.0, sep.y + 8.0, 1.0, sep.h - 16.0), pal.line);
+        }
+        // Sort
+        let h = Hit::Tool(Tool::Sort);
+        self.sort_rect = Some(sort);
+        button::draw_with_icon(p, pal, sort, Some(if self.sort.1 == Dir::Desc { icons::SORT_DESC } else { icons::SORT }), "", button::Kind::Subtle, look(self, h));
+        self.hits.push((h, sort));
+        // the grid / list switch
+        p.frame(seg, 6.0, pal.popup, pal.popup_line);
+        for (k, (grid, icon)) in [(true, icons::GRID), (false, icons::LIST)].into_iter().enumerate() {
+            let cell = Rect::new(seg.x + 1.0 + k as f32 * 32.0, seg.y + 1.0, 32.0, seg.h - 2.0);
+            let on = self.grid == grid;
+            if on { p.rbox(cell, 5.0, pal.accent); } else if self.hover == Some(Hit::View(grid)) { p.rbox(cell, 5.0, pal.hover); }
+            p.icon(icon, 14.0, cell.cx(), cell.cy(), if on { pal.on_accent } else { pal.text });
+            self.hits.push((Hit::View(grid), cell));
+        }
+        // Details
+        if self.details { p.rbox(info, 5.0, if self.hover == Some(Hit::Info) { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
+        let h = Hit::Info;
+        button::draw_with_icon(p, pal, info, Some(icons::INFO), "", button::Kind::Subtle, if self.details { button::Look::default() } else { look(self, h) });
+        self.hits.push((h, info));
+    }
+
+    /// The table: the head with its check box, the rows.
+    fn draw_table(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
+        let (text, small) = (m.text, m.text_small);
+        self.table.layout(body.w);
+        let head = Rect::new(body.x, body.y, body.w, table::HEADER_H);
+        let hot = match self.hover { Some(Hit::Col(k)) => Some(HeaderHit::Title(k)), _ => None };
+        table::draw_header(p, pal, &self.table, head, hot, matches!(self.pressed, Some(Hit::Col(_))));
+        let check = self.table.cell(head, 0);
+        table::draw_check(p, pal, check, Tick::new(false));
+        self.hits.push((Hit::CheckAll, check));
+        for (k, c) in self.table.columns().iter().enumerate() {
+            if c.sortable { self.hits.push((Hit::Col(k), self.table.cell(head, k))); }
+        }
+        let area = Rect::new(body.x, head.bottom(), body.w, (body.bottom() - head.bottom()).max(0.0));
+        self.list_area = area;
+        if self.rows.is_empty() {
+            let empty = if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
+            p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
+        }
+        let fs = crate::files_view::settings();
+        let clip = p.clip(area);
+        // the rows' columns: the check 40 wide, the others 4 left of the head's (the mockups' rows
+        // are inset 4 on each side)
+        let cell = |t: &Table, row: Rect, k: usize| -> Rect {
+            let c = t.cell(head, k);
+            match k {
+                0 => Rect::new(row.x, row.y, 40.0, row.h),
+                1 => Rect::new(row.x + 40.0, row.y, (c.right() - 4.0 - row.x - 40.0).max(0.0), row.h),
+                _ => Rect::new(c.x - 4.0, row.y, c.w, row.h),
+            }
+        };
+        for (i, row) in self.rows.iter().enumerate() {
+            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * LIST_PITCH - self.scroll, area.w - 8.0, LIST_ROW_H);
+            if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
+            let selected = self.sel == Some(i);
+            let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
+            pane::draw_row_fill(p, pal, rr, hot, hot && self.pressed.is_some(), selected);
+            let cy = rr.cy();
+            let c0 = cell(&self.table, rr, 0);
+            table::draw_check(p, pal, c0, Tick::new(selected));
+            let c1 = cell(&self.table, rr, 1);
+            let (icon, tint) = row_icon(row, &fs, pal);
+            p.icon(icon, 16.0, c1.x + 10.0 + 8.0, cy, tint);
+            let tc = if row.cut { pal.faint } else { pal.text };
+            p.text(Face::Ui, text, c1.x + 10.0 + 16.0 + 8.0, cy - 1.0, &row.name, tc, (c1.w - 10.0 - 16.0 - 8.0 - 10.0).max(0.0));
+            let c2 = cell(&self.table, rr, 2);
+            p.text(Face::Ui, text, c2.x + 10.0, cy - 1.0, &row.modified, pal.muted, (c2.w - 20.0).max(0.0));
+            let c3 = cell(&self.table, rr, 3);
+            p.text_right(Face::Ui, text, c3.right() - 10.0, cy - 1.0, if row.size.is_empty() { "-" } else { &row.size }, pal.muted);
+            let c4 = cell(&self.table, rr, 4);
+            p.text(Face::Ui, text, c4.x + 10.0, cy - 1.0, &type_label(&row.name, row.folder, false), pal.muted, (c4.w - 20.0).max(0.0));
+            let c5 = cell(&self.table, rr, 5);
+            if row.shared { p.icon(icons::PEOPLE, 14.0, c5.x + 10.0 + 7.0, cy, pal.muted); }
+            self.hits.push((Hit::Row(i), rr));
+            self.hits.push((Hit::Check(i), c0));
+        }
+        p.restore(clip);
+        let _ = small;
+        self.draw_scroll(p, pal, area);
+    }
+
+    /// The thin scroll bar at the right of a list that is longer than its area.
+    fn draw_scroll(&self, p: &mut Painter, pal: &Palette, area: Rect) {
+        let content = self.content_h();
+        if content <= area.h || area.h < 40.0 { return; }
+        let track = Rect::new(area.right(), area.y + 4.0, 0.0, area.h - 8.0);
+        let th = (track.h * area.h / content).clamp(28.0, track.h);
+        let ty = track.y + (track.h - th) * (self.scroll / (content - area.h)).clamp(0.0, 1.0);
+        mdshared_ui::scroll::draw_scrollbar(p, pal, track, Rect::new(track.x, ty, 0.0, th), false);
+    }
+
+    /// The tiles: a folder or a file, its icon (a thumbnail is not made), the name, the size.
+    fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics) {
+        let (text, small) = (m.text, m.text_small);
+        self.list_area = area;
+        let usable = (area.w - 32.0).max(0.0);
+        self.cols = (((usable + GRID_GAP) / (148.0 + GRID_GAP)).floor() as usize).max(1);
+        let tw = (usable - (self.cols as f32 - 1.0) * GRID_GAP) / self.cols as f32;
+        if self.rows.is_empty() {
+            let empty = if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
+            p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
+        }
+        let fs = crate::files_view::settings();
+        let clip = p.clip(area);
+        for (i, row) in self.rows.iter().enumerate() {
+            let (col, line) = (i % self.cols, i / self.cols);
+            let t = Rect::new(area.x + 16.0 + col as f32 * (tw + GRID_GAP), area.y + 12.0 + line as f32 * (TILE_H + GRID_GAP) - self.scroll, tw, TILE_H);
+            if t.bottom() < area.y || t.y > area.bottom() { continue; }
+            let selected = self.sel == Some(i);
+            let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
+            if selected { p.frame(t, 8.0, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, 8.0, pal.hover); }
+            let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, 104.0);
+            if !row.folder { p.frame(th, 6.0, pal.pane, pal.line); }
+            let (icon, tint) = row_icon(row, &fs, pal);
+            p.icon(icon, 40.0, th.cx(), th.cy(), tint);
+            if selected { table::draw_check(p, pal, Rect::new(t.x + 6.0, t.y + 6.0, 32.0, 32.0), Tick::new(true)); }
+            let ny = th.bottom() + 6.0 + 9.0;
+            p.text(Face::Ui, text, t.x + 9.0, ny, &row.name, if row.cut { pal.faint } else { pal.text }, t.w - 18.0);
+            let sub = if row.folder { format!("{} \u{b7} {}", items_text(files::children(&row.id).len()), row.modified) } else { format!("{} \u{b7} {}", row.size, row.modified) };
+            p.text(Face::Ui, 11.5, t.x + 9.0, ny + 9.0 + 6.0 + 8.0, &sub, pal.muted, t.w - 18.0);
+            self.hits.push((Hit::Row(i), t));
+            if selected { self.hits.push((Hit::Check(i), Rect::new(t.x + 6.0, t.y + 6.0, 32.0, 32.0))); }
+        }
+        p.restore(clip);
+        let _ = small;
+        self.draw_scroll(p, pal, area);
+    }
+
+    /// The Move list, in place of the rows.
+    fn draw_moving(&mut self, p: &mut Painter, pal: &Palette, body: Rect, text: f32, small: f32) {
+        let Some((k, targets)) = &self.moving else { return };
+        let name = files::node(k).and_then(|n| n["name"].as_str().map(String::from)).unwrap_or_default();
+        let hr = Rect::new(body.x + PAD, body.y, body.w - 2.0 * PAD, COLS_H);
+        p.text(Face::Semibold, small, hr.x, hr.cy(), &format!("Move \u{201c}{name}\u{201d} to:"), pal.muted, hr.w);
+        let area = Rect::new(body.x + PAD, hr.bottom(), hr.w, (body.bottom() - hr.bottom()).max(0.0));
+        self.list_area = area;
+        let clip = p.clip(area);
+        for (i, (_, label)) in targets.iter().enumerate() {
+            let rr = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H);
+            if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
+            if self.move_at == i { p.rbox(rr, 4.0, pal.selection); } else if self.hover == Some(Hit::Target(i)) { p.rbox(rr, 4.0, pal.hover); }
+            let indent = label.len() - label.trim_start().len();
+            let lx = rr.x + 10.0 + indent as f32 * 4.0;
+            p.icon(icons::FOLDER, 14.0, lx + 7.0, rr.cy(), pal.folder);
+            p.text(Face::Ui, text, lx + 22.0, rr.cy(), label.trim_start(), pal.text, rr.right() - lx - 30.0);
+            self.hits.push((Hit::Target(i), rr));
+        }
+        p.restore(clip);
+    }
+
+    /// The Details panel: the preview, the name, the actions, the facts, who it is shared with.
+    fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) {
+        let (text, small) = (m.text, m.text_small);
+        p.fill(r, pal.page);
+        p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
+        // the head: "Details" and a close button
+        let head = Rect::new(r.x + 1.0, r.y, r.w - 1.0, m.pane_head);
+        p.text(Face::Semibold, m.text_title, head.x + 14.0, head.cy() - 1.0, "Details", pal.text, head.w - 60.0);
+        let close = Rect::new(head.right() - 8.0 - 28.0, head.cy() - 14.0, 28.0, 28.0);
+        let ch = Hit::CloseDetails;
+        button::draw_with_icon(p, pal, close, Some(icons::CROSS), "", button::Kind::Subtle, button::Look { hovered: self.hover == Some(ch), pressed: self.pressed == Some(ch), ..Default::default() });
+        self.hits.push((ch, close));
+        let Some(row) = self.selected().cloned() else {
+            p.text_center(Face::Ui, small, Rect::new(r.x + 16.0, head.bottom(), r.w - 32.0, 60.0), "Select a file to see its details.", pal.muted);
+            return;
+        };
+        let fs = crate::files_view::settings();
+        let x = r.x + 1.0 + 16.0;
+        let w = r.w - 1.0 - 32.0;
+        let mut y = head.bottom();
+        // the preview: the type's icon on the pane colour
+        let prev = Rect::new(x, y, w, 150.0);
+        p.frame(prev, 8.0, pal.pane, pal.line);
+        let (icon, tint) = row_icon(&row, &fs, pal);
+        p.icon(icon, 48.0, prev.cx(), prev.cy(), tint);
+        y = prev.bottom() + 14.0;
+        p.text(Face::Semibold, 15.0, x, y + 9.0, &row.name, pal.text, w);
+        y += 18.0 + 14.0;
+        // the actions: Open, Download, more
+        let open_w = p.measure(Face::Semibold, button::TEXT, "Open") + 24.0;
+        let mut bx = x;
+        let acts = [(Tool::Open, open_w, button::Kind::Primary, ""), (Tool::Download, 28.0, button::Kind::Secondary, icons::DOWNLOAD), (Tool::More, 28.0, button::Kind::Subtle, icons::MORE)];
+        let trash = self.in_trash();
+        for (t, bw, kind, icon) in acts {
+            if trash && t != Tool::More { continue; }
+            if t == Tool::Download && row.folder { continue; }
+            let br = Rect::new(bx, y, bw, 28.0);
+            let h = Hit::Tool(t);
+            let look = button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() };
+            if icon.is_empty() { button::draw(p, pal, br, "Open", kind, look); } else { button::draw_with_icon(p, pal, br, Some(icon), "", kind, look); }
+            self.hits.push((h, br));
+            if t == Tool::More { self.more_rect = Some(br); }
+            bx += bw + 8.0;
+        }
+        y += 28.0 + 18.0;
+        // the facts
+        let node = files::node(&row.id);
+        let size = if row.folder { "-".to_string() } else { row.size.clone() };
+        let created = files::created_of(&row.id);
+        let facts = [
+            ("Type", type_label(&row.name, row.folder, true)),
+            ("Size", size),
+            ("Modified", row.modified.clone()),
+            ("Created", created),
+            ("Location", files::location(&row.id)),
+        ];
+        for (i, (k, v)) in facts.iter().enumerate() {
+            if v.is_empty() { continue; }
+            let cy = y + 8.0;
+            p.text(Face::Ui, text, x, cy, k, pal.muted, 96.0);
+            let c = if *k == "Location" { pal.accent } else { pal.text };
+            p.text(Face::Ui, text, x + 96.0 + 12.0, cy, v, c, w - 108.0);
+            y += 18.0 + if i + 1 < facts.len() { 6.0 } else { 0.0 };
+        }
+        y += 13.0;
+        let n = files::shared_with(&row.id);
+        if n > 0 && node.is_some() {
+            p.fill(Rect::new(x, y, w, 1.0), pal.line);
+            y += 1.0 + 14.0;
+            p.text(Face::Semibold, small, x, y + 8.0, &format!("Shared with {n} {}", if n == 1 { "person" } else { "people" }), pal.text, w);
+        }
+    }
+
+    /// The sidebar: Upload, the places, the folder tree, the storage meter.
+    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+        let s = layout::side_parts(side, m, false, self.meter.is_some());
+        // Upload (the accent button) where Compose stands in the mail view
+        let can_upload = !self.in_trash() && !self.in_list() && self.note.is_none();
+        let up_w = (10.0 + 16.0 + 6.0 + p.measure(Face::Semibold, button::TEXT, "Upload") + 24.0 + 10.0).round();
+        let up = Rect::new(s.compose.x, s.compose.y, up_w.min(s.compose.w.max(up_w)), s.compose.h);
+        let h = Hit::Tool(Tool::Upload);
+        if can_upload {
+            button::draw_with_icon(p, pal, up, Some(icons::UPLOAD), "Upload", button::Kind::Primary, button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() });
+            self.hits.push((h, up));
+        }
+        // the rows
+        let area = s.tree;
+        let clip = p.clip(area);
+        let mut y = area.y;
+        let mut sec_drawn = false;
+        for i in 0..self.nav.len() {
+            let n = self.nav[i].clone();
+            if n.depth > 0 && !sec_drawn {
+                sec_drawn = true;
+                y += 4.0;
+                self.draw_section(p, pal, Rect::new(area.x, y, area.w, 32.0));
+                y += 32.0;
+            }
+            let b = Rect::new(area.x, y, area.w, m.row_h);
+            y += m.row_pitch;
+            if b.bottom() < area.y || b.y > area.bottom() { continue; }
+            let selected = self.cwd == n.loc && !(n.loc.is_empty() && n.depth > 0);
+            let hot = self.hover == Some(Hit::Nav(i));
+            self.hits.push((Hit::Nav(i), b));
+            pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::Nav(i)), selected);
+            let (icon_cx, text_x);
+            if n.depth == 0 {
+                icon_cx = b.x + 18.0;
+            } else {
+                let step = (n.depth - 1) as f32 * m.indent;
+                let chev_cx = b.x + 16.0 + step;
+                if n.kids {
+                    glyph_chevron(p, chev_cx, b.cy(), m.chevron, n.open, pal.muted);
+                    self.hits.push((Hit::NavChev(i), Rect::new(chev_cx - 10.0, b.y, 20.0, b.h)));
+                }
+                icon_cx = b.x + 40.0 + step;
+            }
+            text_x = icon_cx + 18.0;
+            let tint = if n.depth > 0 { pal.folder } else if selected { pal.text } else { pal.muted };
+            p.icon(n.icon, m.icon, icon_cx, b.cy(), tint);
+            let cw = if n.count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &n.count) + 8.0 };
+            p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &n.label, pal.text, (b.right() - text_x - cw - 6.0).max(0.0));
+            if !n.count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &n.count, pal.muted); }
+        }
+        p.restore(clip);
+        // the storage meter
+        if let (Some(meter), Some((used, total))) = (s.meter, self.meter) {
+            let bar = layout::meter_bar(meter);
+            let ty = bar.y - 6.0 - 9.0;
+            let text = if total > 0 { format!("{} of {}", crate::quota::format_file_size(used), crate::quota::format_file_size(total)) } else { format!("{} used", crate::quota::format_file_size(used)) };
+            p.text(Face::Ui, 12.0, meter.x, ty, "Storage", pal.muted, 60.0);
+            p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
+            if total > 0 {
+                let frac = (used as f32 / total as f32).clamp(0.0, 1.0);
+                p.rbox(bar, 2.0, mix(pal.line, pal.text, 0.18));
+                if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
+            }
+        }
+    }
+
+    /// The Folders section's head: a chevron and the title.
+    fn draw_section(&mut self, p: &mut Painter, pal: &Palette, b: Rect) {
+        if self.hover == Some(Hit::NavHead) { p.rbox(b, 6.0, pal.hover); }
+        glyph_chevron(p, b.x + 16.0, b.cy(), 12.0, self.side_open, pal.muted);
+        p.text(Face::Semibold, 12.0, b.x + 30.0, b.cy() - 2.0, "Folders", pal.muted, b.w - 40.0);
+        self.hits.push((Hit::NavHead, b));
+    }
+
     /// The rect of a hit as last drawn (automation).
     pub fn rect_of(&self, h: Hit) -> Option<Rect> { self.hits.iter().find(|x| x.0 == h).map(|x| x.1) }
+}
+
+
+/// A disclosure chevron (right closed, down open).
+fn glyph_chevron(p: &mut Painter, cx: f32, cy: f32, size: f32, open: bool, c: Rgb) {
+    mdshared_ui::glyph::draw_disclosure(p, cx, cy, size, if open { 1.0 } else { 0.0 }, c);
+}
+
+/// The icon of a row and its colour: the type's own colour (Settings > Files, coloured icons) or muted.
+fn row_icon(row: &FileRow, fs: &crate::files_view::FilesSettings, pal: &Palette) -> (&'static str, Rgb) {
+    if row.folder { return (icons::FOLDER, if fs.colored_icons { pal.folder } else { pal.muted }); }
+    let icon = file_icon(&row.name);
+    (icon, if fs.colored_icons { file_tint(&row.name) } else { pal.muted })
+}
+
+/// The colour of a file type's icon (the mockups' `.fc-*`).
+pub fn file_tint(name: &str) -> Rgb {
+    match file_icon(name) {
+        i if i == icons::PDF => [0xc4, 0x31, 0x4b],
+        i if i == icons::SHEET => [0x49, 0x82, 0x05],
+        i if i == icons::IMAGE => [0x87, 0x64, 0xb8],
+        i if i == icons::ZIP => [0x98, 0x6f, 0x0b],
+        i if i == icons::VIDEO => [0xca, 0x50, 0x10],
+        _ => [0x0f, 0x6c, 0xbd],
+    }
+}
+
+/// "6 items".
+fn items_text(n: usize) -> String { if n == 1 { "1 item".into() } else { format!("{n} items") } }
+
+/// The type column's words ("PDF", "JPEG image"); `long`: the Details panel's ("PDF document").
+pub fn type_label(name: &str, folder: bool, long: bool) -> String {
+    if folder { return "Folder".into(); }
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let s = match ext.as_str() {
+        "pdf" => if long { "PDF document" } else { "PDF" }.to_string(),
+        "jpg" | "jpeg" => "JPEG image".into(),
+        "png" => "PNG image".into(),
+        "gif" => "GIF image".into(),
+        "webp" | "bmp" | "heic" | "svg" => format!("{} image", ext.to_uppercase()),
+        "xls" | "xlsx" | "ods" | "csv" => "Spreadsheet".into(),
+        "doc" | "docx" | "odt" | "rtf" => "Document".into(),
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => "Video".into(),
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "Audio".into(),
+        "zip" | "7z" | "rar" | "tar" | "gz" => "ZIP archive".into(),
+        "txt" | "md" | "log" => "Text".into(),
+        "" => "File".into(),
+        e => format!("{} file", e.to_uppercase()),
+    };
+    s
 }
 
 /// The type icon of a file, by its name (Bulwark file-icons, reduced to the icons the app has).
@@ -540,6 +1208,7 @@ pub fn file_icon(name: &str) -> &'static str {
         "xls" | "xlsx" | "csv" | "ods" => icons::SHEET,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "heic" => icons::IMAGE,
         "zip" | "7z" | "rar" | "tar" | "gz" => icons::ZIP,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => icons::VIDEO,
         _ => icons::DOC,
     }
 }
@@ -673,6 +1342,43 @@ mod tests {
         assert_eq!(p.tool(Tool::Attach), Act::Attach(vec!["f2".into(), "f1".into()]));
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Cancel);
         assert_eq!(p.tools(), [Tool::Attach, Tool::Cancel]);
+    }
+
+    #[test]
+    fn lists_that_are_no_folder_and_the_sort() {
+        load();
+        files::toggle_star("f2");
+        let mut p = Page::new(false);
+        p.refresh();
+        p.open(files::STARRED_LOC);
+        assert_eq!(p.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["f2"]);
+        assert_eq!(p.crumbs.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Starred"]);
+        assert!(!p.tools().contains(&Tool::Upload) && p.tool(Tool::Upload) == Act::None, "nothing is uploaded into a list");
+        assert_eq!(p.up(), Act::Redraw);
+        assert_eq!(p.cwd, "");
+        files::toggle_star("f2");
+        // a second ask for the same order turns it round
+        p.refresh();
+        p.set_sort(SortKey::Name);
+        assert_eq!(p.sort, (SortKey::Name, Dir::Desc));
+        assert_eq!(p.rows[0].name, "Documents", "folders stay first");
+        p.set_sort(SortKey::Size);
+        assert_eq!(p.sort, (SortKey::Size, Dir::Asc));
+    }
+
+    #[test]
+    fn the_row_menu_and_the_type_words() {
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        assert!(p.row_menu().is_empty());
+        p.sel = Some(1);
+        let tools: Vec<Tool> = p.row_menu().iter().map(|e| e.tool).collect();
+        assert_eq!(tools, [Tool::Open, Tool::Download, Tool::Rename, Tool::Move, Tool::Star, Tool::Delete]);
+        assert_eq!(type_label("a.JPG", false, false), "JPEG image");
+        assert_eq!(type_label("a.pdf", false, true), "PDF document");
+        assert_eq!(type_label("x", true, false), "Folder");
+        assert_eq!(type_label("a.rs", false, false), "RS file");
     }
 
     #[test]

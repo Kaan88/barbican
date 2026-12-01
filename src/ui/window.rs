@@ -1383,6 +1383,7 @@ impl Shell {
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
+            Pick::File(t) => return self.files_tool(cx, t),
         };
         // a message being written belongs to this account: it is finished or closed first
         let leaves = matches!(a, Acct::Switch(i) if i != self.active) || a == Acct::SignOut;
@@ -2156,6 +2157,14 @@ impl Shell {
         cx.frost(p, f.side);
         if !self.has_folders() { return; }
         if self.settings_side() { return self.draw_settings_list(p, f); }
+        // the Files view draws its own sidebar with its page (folded: only the unfold button)
+        if self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() {
+            if !self.folded() { return; }
+            let s = layout::strip_parts(f.side, &m);
+            self.button_fill(p, s.unfold, Target::Fold, false);
+            p.icon_rotated(icons::CHEV_DOUBLE, m.icon, s.unfold.cx(), s.unfold.cy(), 180.0, if self.hover == Some(Target::Fold) { pal.text } else { pal.muted });
+            return;
+        }
         if self.folded() { return self.draw_strip(cx, p, f); }
         let s = self.side_parts(f.side);
         // the account head (when on)
