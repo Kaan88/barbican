@@ -593,8 +593,24 @@ fn banners(s: &State) -> Vec<RxBannerData> {
             }
         }
     }
-    if let (Some(u), false) = (&s.unsub, s.unsub_hidden) { v.push(unsub_banner(u, &s.unsub_step)); }
+    // the idle state is a quiet "Unsubscribe" link in the message header ([`unsub_link`]), and a
+    // finished unsubscribe is a toast: only the confirm step, its busy state and a failure are banners
+    if let (Some(u), false) = (&s.unsub, s.unsub_hidden) {
+        if !matches!(s.unsub_step, Step::Idle | Step::Done(_)) { v.push(unsub_banner(u, &s.unsub_step)); }
+    }
     v
+}
+
+/// The tooltip of the header's "Unsubscribe" link: how it unsubscribes. None: the open message
+/// has no such link (not from a list, dismissed, or its unsubscribe is under way or done).
+pub fn unsub_link() -> Option<String> {
+    if ST.with(|s| { let s = s.borrow(); s.unsub.is_none() || s.unsub_hidden || s.unsub_step != Step::Idle }) { return None; }
+    Some(match unsub_how() {
+        Some(UnsubHow::Post(_)) => "Unsubscribe with one click".to_string(),
+        Some(UnsubHow::Browser(_)) => "Opens the unsubscribe page in your browser".to_string(),
+        Some(UnsubHow::Mail { to, .. }) => format!("Sends an unsubscribe email to {to}"),
+        _ => "Unsubscribe from this list".to_string(),
+    })
 }
 
 fn unsub_banner(u: &Unsub, step: &Step) -> RxBannerData {
@@ -1116,6 +1132,26 @@ mod tests {
         });
         let left = ST.with(|s| banners(&s.borrow()));
         assert!(left.is_empty(), "no banner of A is left to click");
+    }
+
+    #[test]
+    fn a_list_message_has_a_header_link_not_a_banner() {
+        ST.with(|s| *s.borrow_mut() = State {
+            id: "a".into(),
+            msg: json!({"subject": "A"}),
+            unsub: Some(Unsub { http: None, mailto: Some("mailto:leave@list.example".into()), one_click: false }),
+            ..Default::default()
+        });
+        assert!(ST.with(|s| banners(&s.borrow())).is_empty(), "idle: no banner");
+        assert_eq!(unsub_link().as_deref(), Some("Sends an unsubscribe email to leave@list.example"));
+        // the confirm step is a banner and the link steps aside; done is said by a toast only
+        assert!(set_banner_step("a", Banner::Unsubscribe, Step::Confirm));
+        assert_eq!(ST.with(|s| banners(&s.borrow())).len(), 1);
+        assert_eq!(unsub_link(), None);
+        assert!(set_banner_step("a", Banner::Unsubscribe, Step::Done("Unsubscribed from X.".into())));
+        assert!(ST.with(|s| banners(&s.borrow())).is_empty());
+        assert_eq!(unsub_link(), None);
+        detach();
     }
 
     #[test]

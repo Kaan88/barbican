@@ -435,7 +435,7 @@ fn special_html(m: &Value, k: usize, me: &str) -> Option<String> {
 /// The invitation of the demo's invite message (the event as the server would read it).
 pub fn invite_event(id: &str, now: i64) -> Option<Value> {
     let (mailbox, k) = id.rsplit_once("-m")?;
-    if !mailbox.ends_with("-inbox") || (k != "2" && !(k == "0" && mockup_banners())) { return None; }
+    if !mailbox.ends_with("-inbox") || ((k != "2" || mockups()) && !(k == "0" && mockup_banners())) { return None; }
     let at = chrono::DateTime::from_timestamp(now + 3 * 24 * 3600, 0)?.format("%Y-%m-%dT10:00:00").to_string();
     Some(json!({"title": "Design review", "start": at, "duration": "PT1H", "timeZone": "Etc/UTC",
         "locations": {"l1": {"name": "Room 3.14, third floor"}},
