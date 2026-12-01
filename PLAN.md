@@ -822,3 +822,11 @@ reader's empty state (reader_pane.rs). Left on purpose: the search field's resti
 toolkit's 3:1 one (a11y), the mock's Mica gradient is flat `title`.
 
 Not verified: dark sidebar shots, the Undo toast with a real send (no demo path), reduced motion.
+
+### v24-b round 2 (2026-12-01)
+
+- Dark: sidebar (expanded, folded), empty state and toasts shot dark (`*-dark.toml`); geometry matches (all pass). Left as is: the mock's faint sidebar tint over `--page` (Mica gradient), the avatar hue (hash of the name, mock blue), the empty state's "Go to Archive" button (not built).
+- Hover/press matched to kit.css: rail hover only (no press), Compose accent-hover 10% / press 20% of `--popup`, section heads `.exp-head:hover`, fold chevron to text colour on hover.
+- Reduce motion: the "reduceMotion" setting sets the toolkit animator's policy each frame (on: Never, off: Always, system: System); toasts, chevrons and the spinner then move nothing.
+- Sign-in: card 530 high (+46 with the Server field, +62 with the code); mock spacing and 28 px fields; after discovery the Server field becomes the mock's "Server: HOST, found from your email domain" line (the host edits it back into the field); the SSO button.
+- Not built: the access-token link (no token sign-in); the account popup as a custom 330 popup (the toolkit at 201a373 has no heading or two-line rows; today's menu is 330 wide).

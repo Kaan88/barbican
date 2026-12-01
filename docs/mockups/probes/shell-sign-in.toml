@@ -1,7 +1,7 @@
 # B6 sign-in (F/shell-sign-in): card 400 x 530.
 mock = "shell-sign-in"
 theme = "dark"
-steps = ["signin", "sleep 0.8"]
+steps = ["signin found example.com", "sleep 0.8"]
 
 [[probe]]
 id = "B6.card-w"

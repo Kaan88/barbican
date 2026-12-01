@@ -1583,6 +1583,8 @@ impl Shell {
             }
             Part::Retry => self.retry_restore(cx),
             Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
+            // the found server's address: its field comes back, to be edited
+            Part::ServerEdit => { self.signin.edit_server = true; self.focus.focus(Fid::Sign(Part::Field(signin::Field::Server))); }
             Part::ShowPassword => self.signin.toggle_password(),
             Part::Remember => self.signin.remember = !self.signin.remember,
             Part::CodeLink => {
@@ -1863,7 +1865,12 @@ impl Shell {
                 format!("toolbar {}", self.toolbar.setting())
             }
             "toolbar" => "usage: toolbar top|below-subject".into(),
-            "signin" if self.demo => { self.sign_in_needed(cx, String::new()); "ok".into() }
+            // `signin found HOST`: the form after the email's domain answered at HOST
+            "signin" if self.demo => {
+                self.sign_in_needed(cx, String::new());
+                if let Some(h) = rest.strip_prefix("found ") { self.signin.resolved(h.trim()); }
+                "ok".into()
+            }
             "signin" => "signin: the demo only".into(),
             "long" if self.demo => {
                 self.long_bytes = rest.parse::<usize>().unwrap_or(1_000_000).clamp(1, 20_000_000);
@@ -1960,6 +1967,7 @@ impl Shell {
             let mut v: Vec<signin::Part> = Vec::new();
             for fld in self.signin.shown() {
                 v.push(signin::Part::Field(fld));
+                if fld == signin::Field::Email && !self.signin.server_field() { v.push(signin::Part::ServerEdit); }
                 if fld == signin::Field::Password { v.push(signin::Part::ShowPassword); }
             }
             if self.signin.retry { v.insert(0, signin::Part::Retry); }
@@ -2119,7 +2127,8 @@ impl Shell {
                 continue;
             }
             let on = it == self.view && (it.is_view() || it == RailItem::Settings);
-            self.button_fill(p, r, t, on);
+            // the kit's .rail-btn: the hover fill, none for a press (`.rail-btn:hover` only)
+            if on { self.button_fill(p, r, t, true); } else if self.hover == Some(t) { p.rbox(r, self.m.radius, pal.hover); }
             if on {
                 // the kit's .rail-btn.on::before: inside the button's left edge, 12 from its ends
                 p.rbox(Rect::new(r.x, r.y + 12.0, m.mark_bar_w, r.h - 24.0), 1.5, pal.accent);
@@ -2162,7 +2171,10 @@ impl Shell {
             let b = row_box(r, &m);
             let selected = self.tree.outline.selected() == Some(&row.id);
             let hot = self.hover == Some(Target::TreeRow(i));
-            if !matches!(row.id, Key::Section(_)) {
+            if matches!(row.id, Key::Section(_)) {
+                // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
+                if hot { p.rbox(b, 6.0, pal.hover); }
+            } else {
                 pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
             }
             let x = b.x + row.depth as f32 * m.indent;
@@ -2216,7 +2228,7 @@ impl Shell {
         }
         // the fold button on its own row, then the storage meter at the foot
         self.button_fill(p, s.fold, Target::Fold, false);
-        p.icon(icons::CHEV_DOUBLE, m.icon, s.fold.cx(), s.fold.cy(), pal.muted);
+        p.icon(icons::CHEV_DOUBLE, m.icon, s.fold.cx(), s.fold.cy(), if self.hover == Some(Target::Fold) { pal.text } else { pal.muted });
         if let Some(meter) = s.meter {
             let (text, frac) = crate::glance::quota_meter(self.storage);
             let bar = layout::meter_bar(meter);
@@ -2232,7 +2244,8 @@ impl Shell {
 
     fn draw_compose(&self, p: &mut Painter, r: Rect, icon_only: bool) {
         let pal = self.col.pal;
-        let fill = if self.hover == Some(Target::Compose) { mix(pal.accent, pal.popup, 0.12) } else { pal.accent };
+        // the kit's .btn.accent: --accent-hover is 10% of the popup colour over the accent, --accent-press 20%
+        let fill = if self.hover == Some(Target::Compose) { mix(pal.accent, pal.popup, if self.pressed == Some(Target::Compose) { 0.20 } else { 0.10 }) } else { pal.accent };
         p.rbox(r, self.m.radius, fill);
         if icon_only {
             p.icon(icons::EDIT, self.m.icon, r.cx(), r.cy(), pal.on_accent);
@@ -2277,7 +2290,7 @@ impl Shell {
         }
         p.restore(clip);
         self.button_fill(p, s.unfold, Target::Fold, false);
-        p.icon_rotated(icons::CHEV_DOUBLE, m.icon, s.unfold.cx(), s.unfold.cy(), 180.0, pal.muted);
+        p.icon_rotated(icons::CHEV_DOUBLE, m.icon, s.unfold.cx(), s.unfold.cy(), 180.0, if self.hover == Some(Target::Fold) { pal.text } else { pal.muted });
     }
 
     /// The folded strip's tooltip: the folder's name and count, beside the button.
@@ -2383,6 +2396,13 @@ impl Shell {
             p.text_center(Face::Ui, m.text_small, r, "Enter or a double click opens the message full width; Esc goes back to the list.", pal.muted);
         }
     }
+}
+
+/// The animator's policy for the "reduceMotion" setting: "on" moves nothing, "off" moves whatever
+/// the system says, anything else follows the system.
+fn motion_policy(pref: &str) -> mdshared_ui::anim::Policy {
+    use mdshared_ui::anim::Policy;
+    match pref { "on" => Policy::Never, "off" => Policy::Always, _ => Policy::System }
 }
 
 /// An avatar's letters: the first letters of the first two words ("Robin Ashgrove" -> "RA"),
@@ -2717,6 +2737,9 @@ impl App for Shell {
         // a popup that just opened over the page: its still first, before the frame is shown
         self.web_before_draw(cx);
         let (w, h) = cx.size();
+        // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
+        // and the spinner then move nothing (the toolkit's animator is told once a frame)
+        cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
         let f = self.frame(cx);
         let pal = self.col.pal;
         p.fill(damage, pal.page);
@@ -2796,8 +2819,17 @@ impl App for Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{search_step, SearchStep, Timer, Timers};
+    use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_reduce_motion_setting_picks_the_animators_policy() {
+        use mdshared_ui::anim::Policy;
+        assert_eq!(motion_policy("on"), Policy::Never);
+        assert_eq!(motion_policy("off"), Policy::Always);
+        assert_eq!(motion_policy("system"), Policy::System);
+        assert_eq!(motion_policy(""), Policy::System);
+    }
 
     #[test]
     fn the_search_waits_for_the_typing_to_pause() {
