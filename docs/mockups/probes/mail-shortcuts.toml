@@ -1,0 +1,37 @@
+# V27-S2 shortcuts sheet (F/mail-shortcuts): ? opens the dialog card, 860 wide.
+mock = "mail-shortcuts"
+theme = "dark"
+steps = ["head off", "open 0", "sleep 1", "sheet", "sleep 0.6"]
+
+[[probe]]
+id = "S2.card-left"
+pkg = "S2"
+kind = "edge"
+axis = "x"
+line = 400
+from = 150
+to = 260
+token = "--popup-line"
+ctol = 3
+expect = 210
+tol = 3
+
+[[probe]]
+id = "S2.card-w"
+pkg = "S2"
+kind = "span"
+axis = "x"
+at = [640, 120]
+token = "--popup"
+ctol = 2
+expect = 858
+tol = 6
+
+[[probe]]
+id = "S2.footer-band"
+pkg = "S2"
+kind = "present"
+rect = [220, 400, 1060, 760]
+token = "--dialog-footer-fill"
+ctol = 2
+min = 5000

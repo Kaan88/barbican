@@ -3,6 +3,7 @@
 //! A later skin changes this value, not the screens. Sizes are logical px and follow the approved
 //! mockups (`docs/mockups/tokens.css`), which take most of them from the toolkit.
 use mdshared_ui::gfx::Rgb;
+use mdshared_ui::appearance::{AccentFrom, Scheme};
 use mdshared_ui::theme::{Palette, DARK, LIGHT};
 use mdshared_ui::tokens::accented;
 
@@ -172,9 +173,47 @@ pub fn branded(dark: bool) -> Palette {
     if dark { accented(&DARK, ACCENT_DARK) } else { accented(&LIGHT, ACCENT_LIGHT) }
 }
 
+/// The scheme Settings > Appearance > Theme names: "light", "dark", "warm", "cool", or "system"
+/// (the system's mode, `system_dark`; dark when it cannot be told). Anything else is dark.
+pub fn scheme_of(setting: &str, system_dark: Option<bool>) -> Scheme {
+    match setting {
+        "light" => Scheme::Light,
+        "warm" => Scheme::Warm,
+        "cool" => Scheme::Cool,
+        "system" => if system_dark.unwrap_or(true) { Scheme::Dark } else { Scheme::Light },
+        _ => Scheme::Dark,
+    }
+}
+
+/// The accent the settings name: "theme" (the brand), "system" (Windows' accent), "#rrggbb", or
+/// "custom" with `custom` the colour typed. Anything unreadable is the theme's own.
+pub fn accent_of(setting: &str, custom: &str) -> AccentFrom {
+    let named = if setting == "custom" { custom } else { setting };
+    match AccentFrom::from_name(named) {
+        Some(a @ (AccentFrom::Theme | AccentFrom::System | AccentFrom::Custom(_))) => a,
+        _ => AccentFrom::Theme,
+    }
+}
+
+/// A scheme's palette with the brand accent, or with the accent chosen (`system` is the system's
+/// accent colour, when it gives one: the brand stays without it). The toolkit's `accented` makes
+/// the colour legible on the scheme's page and derives the selected row and the selection.
+pub fn themed(scheme: Scheme, accent: AccentFrom, system: Option<Rgb>) -> Palette {
+    let brand = if scheme.is_dark() { ACCENT_DARK } else { ACCENT_LIGHT };
+    accent.apply(&accented(&scheme.palette(), brand), system, None)
+}
+
 impl Colours {
     pub fn new(dark: bool) -> Colours {
         Colours { pal: branded(dark), tiles: TILES }
+    }
+
+    /// The colours the settings choose: the theme (`theme`: light, dark, warm, cool or system),
+    /// the accent (`accent`, and `accent_custom` for "custom").
+    pub fn resolve(theme: &str, system_dark: Option<bool>, accent: &str, accent_custom: &str) -> Colours {
+        let from = accent_of(accent, accent_custom);
+        let system = if from == AccentFrom::System { mdshared_ui::platform::system_accent() } else { None };
+        Colours { pal: themed(scheme_of(theme, system_dark), from, system), tiles: TILES }
     }
 
     /// The tile colour for a name: the same name always gets the same tile.
@@ -191,13 +230,7 @@ impl Colours {
 
 /// Bulwark's Appearance > Light or dark from the setting's value and the system's mode (when
 /// known): "light", "dark" or "system"; anything else is dark, as `crate::theme_is_dark` has it.
-pub fn dark_from(setting: &str, system_dark: Option<bool>) -> bool {
-    match setting {
-        "light" => false,
-        "system" => system_dark.unwrap_or(true),
-        _ => true,
-    }
-}
+pub fn dark_from(setting: &str, system_dark: Option<bool>) -> bool { scheme_of(setting, system_dark).is_dark() }
 
 #[cfg(test)]
 mod tests {
@@ -212,6 +245,38 @@ mod tests {
         assert!(dark_from("", None));
         assert_eq!(Colours::new(true).pal, branded(true));
         assert_eq!(Colours::new(false).pal, branded(false));
+    }
+
+    #[test]
+    fn the_theme_and_the_accent_settings_make_the_palette() {
+        // the defaults are the brand palettes
+        assert_eq!(Colours::resolve("dark", None, "theme", "").pal, branded(true));
+        assert_eq!(Colours::resolve("light", None, "theme", "").pal, branded(false));
+        assert_eq!(Colours::resolve("system", Some(false), "theme", "").pal, branded(false));
+        // Warm and Cool are light schemes: the toolkit's own colours, the brand accent
+        for (name, scheme) in [("warm", Scheme::Warm), ("cool", Scheme::Cool)] {
+            let p = Colours::resolve(name, Some(true), "theme", "").pal;
+            assert!(!p.dark && !dark_from(name, Some(true)), "{name} is light even when Windows is dark");
+            assert_eq!(p.page, scheme.palette().page);
+            assert_eq!(p.accent, ACCENT_LIGHT);
+            assert_ne!(p.page, LIGHT.page);
+        }
+        // a chosen accent replaces the brand's, and stays legible on the page
+        for (name, dark) in [("light", false), ("dark", true), ("warm", false), ("cool", false)] {
+            for hex in ["#0f7b5f", "#7a3fbf", "#c42b1c", "#c8590a", "#a0287a", "#4a5560", "#ffff00", "#000000"] {
+                let p = Colours::resolve(name, None, hex, "").pal;
+                assert_eq!(p.dark, dark);
+                assert_ne!(p.accent, if dark { ACCENT_DARK } else { ACCENT_LIGHT }, "{name} {hex}");
+                assert!(ratio(p.accent, p.page) >= 4.5, "{name} {hex}: accent on the page {}", ratio(p.accent, p.page));
+                assert!(ratio(p.accent, p.on_accent) >= 4.5, "{name} {hex}: text on the accent");
+            }
+        }
+        // "custom" reads the typed colour; a bad one is the brand
+        assert_eq!(Colours::resolve("light", None, "custom", "#0f7b5f").pal, Colours::resolve("light", None, "#0f7b5f", "").pal);
+        assert_eq!(Colours::resolve("light", None, "custom", "green").pal, branded(false));
+        assert_eq!(Colours::resolve("light", None, "nonsense", "").pal, branded(false));
+        // the system's accent: without one the brand stays
+        assert_eq!(accent_of("system", ""), AccentFrom::System);
     }
 
     /// WCAG contrast of two colours.

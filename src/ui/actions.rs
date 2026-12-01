@@ -361,6 +361,26 @@ mod tests {
     }
 
     #[test]
+    fn mark_as_read_and_unread_keys_name_one_state() {
+        use serde_json::json;
+        mail::install_mailboxes("acc", "acc", vec![json!({"id": "in", "role": "inbox", "name": "Inbox"})]);
+        let load = mail::start_list(json!({"inMailbox": "in"}));
+        let emails = vec![
+            json!({"id": "rd1", "threadId": "rd1", "mailboxIds": {"in": true}, "keywords": {"$seen": true}}),
+            json!({"id": "un1", "threadId": "un1", "mailboxIds": {"in": true}, "keywords": {}}),
+        ];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 2, ..Default::default() });
+        // Ctrl+Q on a message that is already read: it stays read (not flipped to unread)
+        let ids = vec!["rd1".to_string()];
+        assert_eq!(run_confirmed(&ids, "read!", "in", "rd1", &ids).plan.action, "read");
+        assert_eq!(mail::email("rd1").unwrap()["keywords"]["$seen"], true);
+        // Ctrl+U on an unread one: it stays unread
+        let ids = vec!["un1".to_string()];
+        assert_eq!(run_confirmed(&ids, "unread!", "in", "un1", &ids).plan.action, "unread");
+        assert_ne!(mail::email("un1").unwrap()["keywords"]["$seen"], true);
+    }
+
+    #[test]
     fn spam_on_a_mixed_selection_leaves_junk_alone() {
         let g = |r: &str, i: &str| (r.to_string(), vec![i.to_string()]);
         let groups = vec![g("inbox", "a"), g("junk", "b"), g("", "c")];

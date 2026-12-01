@@ -17,7 +17,6 @@ use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::settings::{Form, LayoutPreview, Outcome, Row, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
-use super::metrics::branded;
 use mdshared_ui::theme::Palette;
 use serde_json::{json, Value};
 
@@ -383,12 +382,19 @@ impl Page {
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
         if let Some(id) = id_of(&self.rows, "theme") {
             // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
-            let (mut light, mut dark) = (branded(false), branded(true));
+            // the pictures show the accent chosen (the brand's own by default)
+            let accent = crate::settings::str_pref(crate::settings::ACCENT_KEY, "theme");
+            let custom = crate::settings::str_pref(crate::settings::ACCENT_CUSTOM_KEY, "");
+            let colours = |theme: &str| crate::ui::metrics::Colours::resolve(theme, None, &accent, &custom).pal;
+            let (mut light, mut dark) = (colours("light"), colours("dark"));
             light.bar = [243, 243, 243];
             dark.bar = [38, 38, 38];
             let (l, d) = (ThemePreview::of(&light), ThemePreview::of(&dark));
-            // options: Light, Dark, System (light and dark side by side)
-            self.form.show_as_theme_cards(id, vec![ThemeCard::new("Light", l), ThemeCard::new("Dark", d), ThemeCard::split("System", l, d)]);
+            // options, as the mockup lists them: System (light and dark side by side), Light, Dark, Warm, Cool
+            self.form.show_as_theme_cards(id, vec![
+                ThemeCard::split("System", l, d), ThemeCard::new("Light", l), ThemeCard::new("Dark", d),
+                ThemeCard::new("Warm", ThemePreview::of(&colours("warm"))), ThemeCard::new("Cool", ThemePreview::of(&colours("cool"))),
+            ]);
         }
         if let Some(id) = id_of(&self.rows, "mailLayout") {
             self.form.show_as_layouts(id, vec![

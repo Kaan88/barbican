@@ -72,6 +72,10 @@ pub const PAGE: usize = 50;
 struct ListPrefs {
     group_by_date: bool, show_preview: bool, date_format: String, h12: bool, per_page: usize,
     attachment_chips: bool, codes: bool, tint_rows: bool, hide_inline_images: bool,
+    /// Settings > Message list > Show tags in the list.
+    tag_chips: bool,
+    /// Settings > General > Date format region.
+    date_locale: String,
 }
 
 fn list_prefs() -> ListPrefs { list_prefs_from(&crate::settings::Settings::load()) }
@@ -89,6 +93,8 @@ fn list_prefs_from(p: &crate::settings::Settings) -> ListPrefs {
         codes: p.bool("showVerificationCodes", true),
         tint_rows: p.bool("tintListRowsByTag", false),
         hide_inline_images: p.bool("hideInlineImageAttachments", true),
+        tag_chips: p.bool("showTagChips", true),
+        date_locale: { let l = p.str("dateLocale", "auto"); if ["iso", "en-GB", "en-US"].contains(&l.as_str()) { l } else { "auto".into() } },
     }
 }
 
@@ -525,22 +531,24 @@ pub fn thread_when(received_at: &Value) -> String {
 pub fn recent_when(received_at: &Value) -> String {
     let Some(t) = parse_time(received_at) else { return String::new() };
     let today = Local::now().date_naive();
-    if t.date_naive() == today { "Today".into() } else if t.year() == today.year() { t.format("%d %b").to_string() } else { t.format("%d %b %Y").to_string() }
+    let loc = crate::settings::date_locale();
+    if t.date_naive() == today { "Today".into() } else { t.format(&crate::settings::date_pattern(&loc, t.year() != today.year(), false)).to_string() }
 }
 
 fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
-    let hm = if lp.h12 { t.format("%-I:%M %p").to_string() } else { t.format("%H:%M").to_string() };
+    let hm = t.format(crate::settings::clock_pattern(lp.h12)).to_string();
+    let short = || t.format(&crate::settings::date_pattern(&lp.date_locale, false, false)).to_string();
     let days = (Local::now().date_naive() - t.date_naive()).num_days();
     match lp.date_format.as_str() {
         "relative" => match days {
             0 => hm,
             1 => "Yesterday".into(),
             2..=6 => format!("{days} days ago"),
-            _ => t.format("%d %b").to_string(),
+            _ => short(),
         },
-        "full" => format!("{} {hm}", t.format("%d/%m/%Y")),
+        "full" => format!("{} {hm}", t.format(crate::settings::numeric_date_pattern(&lp.date_locale))),
         // the mockups' list: the time today, "Yesterday", then the weekday, then the date
-        _ => match days { 0 => hm, 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => t.format("%d %b").to_string() },
+        _ => match days { 0 => hm, 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => short() },
     }
 }
 
@@ -748,9 +756,12 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let tag_ids: Vec<&str> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).collect()).unwrap_or_default();
     let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(&ctx.tdefs, k)).collect();
     let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(&ctx.tdefs, k)).collect();
+    // the row's tint (below) still follows the first tag when the chips are hidden
+    let tint_from = tags.first().copied();
+    let (tags, tag_names) = if ctx.lp.tag_chips { (tags, tag_names) } else { (vec![], vec![]) };
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
     let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
-    let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tags.first().map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
+    let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tint_from.map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
     // one-time codes only for fresh mail (Bulwark: received within the last day)
     let fresh = t.as_ref().is_some_and(|t| { let age = Local::now().signed_duration_since(*t); age.num_minutes() >= -5 && age.num_hours() <= 24 });
     let subject = m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
@@ -2604,6 +2615,28 @@ mod tests {
         let mut unified = unified;
         unified.filter = json!({"unified": true});
         check_paths("unified-tint", unified, &settings(&[("tintListRowsByAccount", json!("tint"))]));
+    }
+
+    /// Settings > Message list > Show tags in the list, and General > Date format region.
+    #[test]
+    fn the_tag_chips_and_the_date_region_follow_their_settings() {
+        let tagged = || { let mut m = msg("a", "Alice", "2024-06-15T12:00:00Z"); m["keywords"]["$label:red"] = json!(true); m };
+        let rows = |p: &crate::settings::Settings| { let st = list_state(vec![tagged()]); build_rows(&st, p) };
+        let on = rows(&settings(&[("tintListRowsByTag", json!(true))]));
+        assert_eq!(on[0].tag_names.len(), 1);
+        let off = rows(&settings(&[("showTagChips", json!(false)), ("tintListRowsByTag", json!(true))]));
+        assert!(off[0].tags.is_empty() && off[0].tag_names.is_empty(), "no chips");
+        assert_eq!(off[0].row_tint, on[0].row_tint, "the tint still follows the tag");
+        // the same day in each region (the date is old, so the list shows the day, not a weekday)
+        let at = |loc: &str| rows(&settings(&[("dateLocale", json!(loc))]))[0].time.clone();
+        assert_eq!(at("auto"), "15 Jun");
+        assert_eq!(at("en-GB"), "15 Jun");
+        assert_eq!(at("en-US"), "Jun 15");
+        assert_eq!(at("iso"), "06-15");
+        let full = |loc: &str| rows(&settings(&[("dateFormat", json!("full")), ("dateLocale", json!(loc))]))[0].time.clone();
+        assert!(full("auto").starts_with("15/06/2024"));
+        assert!(full("en-US").starts_with("06/15/2024"));
+        assert!(full("iso").starts_with("2024-06-15"));
     }
 
     /// A few rows' fields pinned to hand-written values (not to another code path): the cleaned

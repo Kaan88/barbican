@@ -255,7 +255,7 @@ pub fn header_of(c: &jmap::Client, id: &str, m: &Value, thread: Option<&[Value]>
         email,
         to,
         subject: m["subject"].as_str().unwrap_or("(no subject)").to_string(),
-        date: parse_time(&m["receivedAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+        date: parse_time(&m["receivedAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
         flagged: kw["$flagged"].as_bool() == Some(true),
         atts,
         att_rows,

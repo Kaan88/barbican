@@ -1,0 +1,632 @@
+//! The command palette (Ctrl+K) and the keyboard shortcuts sheet (`?`): the shell's two modal
+//! overlays. The palette is the toolkit's (`mdshared_ui::palette`): one card with a query box and
+//! ranked entries; this file gives it the entries (the commands of `crate::palette`, the folders
+//! and the contacts) and runs what is chosen. The sheet is drawn here from `crate::shortcuts`'
+//! help tables (`help_rows`), the same tables the key handler's tests hold to the real keys.
+//!
+//! Bulwark: components/command-palette/command-palette.tsx, components/keyboard-shortcuts-modal.tsx;
+//! mockups mail-command-palette.html and mail-shortcuts.html.
+
+use super::*;
+use crate::contacts;
+use crate::palette as cmds;
+use crate::shortcuts as keys;
+use mdshared_ui::overlay;
+use mdshared_ui::palette::{Entry as PEntry, Outcome as PO, Palette as TPalette};
+use mdshared_ui::textfield::{FieldColors, TextField};
+
+/// What an entry of the palette does (the toolkit hands back its number).
+#[derive(Clone, Debug, PartialEq)]
+enum PAct {
+    Cmd(String),
+    Folder(String),
+    Contact(String),
+}
+
+/// The open palette.
+pub(super) struct PaletteHost {
+    w: TPalette,
+    acts: Vec<PAct>,
+    /// How many contacts the entries were made from (they fill in when the Contacts load lands).
+    contacts_seen: usize,
+}
+
+/// What the sheet's pointer can hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SheetHit { Tab(usize), Close, Field }
+
+/// The open shortcuts sheet.
+pub(super) struct Sheet {
+    tab: usize,
+    filter: TextField,
+    scroll: f32,
+    hits: Vec<(SheetHit, Rect)>,
+    hover: Option<SheetHit>,
+    /// The body's visible rectangle (the wheel's).
+    body: Rect,
+    /// The card as last drawn (a press outside it closes the sheet).
+    card: Rect,
+    content_h: f32,
+}
+
+/// What the overlays keep: the palette, the sheet, the notification centre.
+#[derive(Default)]
+pub(super) struct Overlays {
+    pub pal: Option<PaletteHost>,
+    pub sheet: Option<Sheet>,
+    pub centre: Option<super::centre::Centre>,
+    /// The sign-in form is the one "Add account" opened (Escape goes back).
+    pub adding: bool,
+}
+
+impl Overlays {
+    /// A modal overlay is up (it has the keyboard and every press).
+    pub fn modal(&self) -> bool { self.pal.is_some() || self.sheet.is_some() }
+}
+
+/// The sheet's tab for a rail view (Mail, Calendar, Contacts, Files; the rest show Mail's).
+fn tab_of(view: RailItem) -> usize {
+    match view { RailItem::Calendar => 1, RailItem::Contacts => 2, RailItem::Files => 3, _ => 0 }
+}
+
+/// The palette's app number for a view (`palette::Ctx::app`).
+fn app_of(view: RailItem) -> i32 { tab_of(view) as i32 }
+
+impl Shell {
+    // ---------------- the palette ----------------
+
+    /// The commands the palette offers where the user is.
+    fn palette_ctx(&self) -> cmds::Ctx {
+        let open = self.reader.guard.current().and_then(mail::email);
+        let flagged = open.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
+        let unread = open.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
+        let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
+        let role = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur);
+        let settings_open = self.view == RailItem::Settings && self.settings_page.is_some();
+        let settings_tabs: Vec<(String, String)> = self.settings_page.as_ref()
+            .map(|p| p.tabs.iter().map(|t| (t.id.clone(), t.label.clone())).collect()).unwrap_or_default();
+        let live_has = |cap: &str| match &self.session { Session::Live { client, .. } => client.has(cap), _ => true };
+        cmds::Ctx {
+            app: app_of(self.view),
+            settings_open,
+            settings_tab: self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default(),
+            settings_tabs,
+            has_mail: self.view == RailItem::Mail && open.is_some(),
+            mail_unread: unread,
+            mail_flagged: flagged,
+            in_junk: role == "junk",
+            cal_view: self.cal.page.as_ref().map_or(0, |p| p.view as i32),
+            in_trash: false,
+            calendars: live_has("urn:ietf:params:jmap:calendars"),
+            contacts: live_has("urn:ietf:params:jmap:contacts"),
+            files: live_has("urn:ietf:params:jmap:filenode"),
+            admin: false,
+            dark: self.dark(),
+            single_keys: settings::bool_pref("singleKeyShortcuts", true),
+            accounts: self.accounts.iter().map(|a| a.email.clone()).collect(),
+            account: self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// The entries: the commands in their groups, then the folders, then the contacts.
+    fn palette_entries(&self) -> (Vec<PEntry>, Vec<PAct>, Vec<(u8, String)>) {
+        let mut entries = vec![];
+        let mut acts = vec![];
+        let mut groups: Vec<(u8, String)> = vec![];
+        let group_of = |name: &str, groups: &mut Vec<(u8, String)>| -> u8 {
+            match groups.iter().find(|(_, g)| g == name) {
+                Some((n, _)) => *n,
+                None => { let n = groups.len() as u8; groups.push((n, name.to_string())); n }
+            }
+        };
+        for c in cmds::commands(&self.palette_ctx()) {
+            if c.id == "search-everything" { continue; }
+            let g = group_of(&c.group, &mut groups);
+            entries.push(PEntry::new(entries.len() as u32, c.label.clone()).icon(path_of(c.icon)).hint(c.shortcut.clone()).group(g));
+            acts.push(PAct::Cmd(c.id));
+        }
+        if self.has_folders() {
+            let g = group_of("Folders", &mut groups);
+            for f in mail::folder_rows() {
+                entries.push(PEntry::new(entries.len() as u32, f.name.clone()).icon(folder_icon(&f.icon)).hint(if f.unread > 0 { format!("{} unread", f.unread) } else { String::new() }).group(g));
+                acts.push(PAct::Folder(f.id));
+            }
+        }
+        let cards = contacts::cards();
+        if !cards.is_empty() {
+            let g = group_of("Contacts", &mut groups);
+            for c in cards.iter().take(500) {
+                let name = contacts::display_name(c);
+                if name.trim().is_empty() { continue; }
+                let email = c["emails"].as_object().and_then(|m| m.values().next()).and_then(|e| e["address"].as_str()).unwrap_or("").to_string();
+                entries.push(PEntry::new(entries.len() as u32, name).icon(icons::USER).hint(email).group(g));
+                acts.push(PAct::Contact(c["id"].as_str().unwrap_or("").to_string()));
+            }
+        }
+        (entries, acts, groups)
+    }
+
+    /// Ctrl+K: opens the palette, or closes it when it is open.
+    pub(super) fn palette_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.ov.pal.is_some() { self.ov.pal = None; return cx.request_redraw_all(); }
+        if self.signed_out() || self.modal_open() || self.cal_modal() || self.menu.is_some() { return; }
+        self.ov.sheet = None;
+        self.ov.centre = None;
+        self.contacts_prime();
+        let (entries, acts, groups) = self.palette_entries();
+        let mut w = TPalette::new();
+        w.set_placeholder("Type a command or search\u{2026}");
+        w.set_groups(groups);
+        w.set_entries(entries);
+        w.set_footer(None);
+        w.open("");
+        self.ov.pal = Some(PaletteHost { w, acts, contacts_seen: contacts::cards().len() });
+        cx.request_redraw_all();
+    }
+
+    /// The contacts are read once the palette wants them (the Contacts view loads them as well).
+    fn contacts_prime(&mut self) {
+        if self.signed_out() || self.contacts.is_loaded() { return; }
+        self.contacts_load(false);
+    }
+
+    /// The palette's events. True: taken.
+    pub(super) fn palette_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(h) = self.ov.pal.as_mut() else { return false };
+        // the contacts landed after it opened: their entries come in, the query stays
+        let have = contacts::cards().len();
+        if have != h.contacts_seen {
+            let query = h.w.query().to_string();
+            let (entries, acts, groups) = self.palette_entries();
+            if let Some(h) = self.ov.pal.as_mut() {
+                h.w.set_groups(groups);
+                h.w.set_entries(entries);
+                h.w.set_query(&query);
+                h.acts = acts;
+                h.contacts_seen = have;
+            }
+        }
+        let Some(h) = self.ov.pal.as_mut() else { return false };
+        let out = match event {
+            Event::Key(k) => {
+                let Some(name) = &k.name else { return true };
+                if k.mods.ctrl && matches!(name, KeyName::Char('k' | 'K')) { PO::Closed }
+                else { h.w.key(name, k.mods, k.text.as_deref()) }
+            }
+            Event::Text(t) => {
+                let mut o = PO::None;
+                for c in t.chars().filter(|c| !c.is_control()) {
+                    let s = c.to_string();
+                    match h.w.key(&KeyName::Char(c), Mods::default(), Some(&s)) { PO::None => {} x => o = x }
+                }
+                o
+            }
+            #[allow(deprecated)]
+            Event::PointerMove { x, y } => if h.w.pointer_move(*x, *y) { PO::Redraw } else { PO::None },
+            #[allow(deprecated)]
+            Event::Press { x, y, button: Button::Left, clicks } => h.w.press(*x, *y, Mods::default(), (*clicks).min(255) as u8),
+            #[allow(deprecated)]
+            Event::Release { x, y, button: Button::Left } => h.w.release(*x, *y),
+            Event::Press { .. } | Event::Release { .. } => PO::None,
+            Event::Wheel { dy, .. } => if h.w.wheel(-*dy) { PO::Redraw } else { PO::None },
+            _ => return false,
+        };
+        match out {
+            PO::Chosen(id) => {
+                let act = self.ov.pal.as_ref().and_then(|h| h.acts.get(id as usize).cloned());
+                self.ov.pal = None;
+                if let Some(a) = act { self.palette_run(cx, a); }
+            }
+            PO::Closed => self.ov.pal = None,
+            PO::Submitted | PO::None | PO::Redraw | PO::QueryChanged | PO::Unused => {}
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// What a chosen entry does.
+    fn palette_run(&mut self, cx: &mut Cx<'_, Msg>, act: PAct) {
+        match act {
+            PAct::Folder(id) => {
+                self.go_view(cx, RailItem::Mail);
+                self.open_folder(cx, &id);
+            }
+            PAct::Contact(id) => {
+                self.open_contacts();
+                if let Some(p) = self.contacts.page.as_mut() { p.select(&id); }
+            }
+            PAct::Cmd(id) => self.palette_command(cx, &id),
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The view `i`, as a click on its rail button.
+    pub(super) fn go_view(&mut self, cx: &mut Cx<'_, Msg>, i: RailItem) {
+        if self.view == i && i != RailItem::Settings { return; }
+        self.activate(cx, Target::Rail(i));
+    }
+
+    fn palette_command(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        use crate::ui::reader_pane::Tool;
+        if let Some(tab) = id.strip_prefix("settings:") {
+            if let Some(p) = self.settings_page.as_mut() { p.open_id(tab); }
+            return self.settings_server_load();
+        }
+        if let Some(email) = id.strip_prefix("account:") {
+            if let Some(i) = self.accounts.iter().position(|a| a.email == email) { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); }
+            return;
+        }
+        match id {
+            "mail:reply" => self.reader_tool(cx, Tool::Reply),
+            "mail:reply-all" => self.reader_tool(cx, Tool::ReplyAll),
+            "mail:forward" => self.reader_tool(cx, Tool::Forward),
+            "mail:archive" => self.reader_tool(cx, Tool::Archive),
+            "mail:delete" => self.reader_tool(cx, Tool::Delete),
+            "mail:read" | "mail:unread" => self.reader_tool(cx, Tool::Unread),
+            "mail:star" => self.reader_tool(cx, Tool::Star),
+            "mail:spam" => self.reader_tool(cx, Tool::Spam),
+            "ct:new" => { self.open_contacts(); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
+            "ct:group" => { self.open_contacts(); if let Some(p) = self.contacts.page.as_mut() { p.begin_group(); } }
+            "fl:upload" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
+            "fl:new-folder" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
+            "fl:trash" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
+            "fl:refresh" => self.files_tool(cx, crate::ui::files_page::Tool::Refresh),
+            "cal:new" => self.cal_key(cx, KeyName::Char('c')),
+            "cal:today" => self.cal_key(cx, KeyName::Char('t')),
+            "cal:view0" => self.cal_key(cx, KeyName::Char('d')),
+            "cal:view1" => self.cal_key(cx, KeyName::Char('w')),
+            "cal:view2" => self.cal_key(cx, KeyName::Char('m')),
+            "cal:refresh" => self.cal_key(cx, KeyName::F(5)),
+            "cal:search" => { if self.cal_on() { self.focus.focus(Fid::Search); self.focus.key_used(); } }
+            "go:mail" => self.go_view(cx, RailItem::Mail),
+            "go:calendar" => self.go_view(cx, RailItem::Calendar),
+            "go:contacts" => self.go_view(cx, RailItem::Contacts),
+            "go:files" => self.go_view(cx, RailItem::Files),
+            "go:settings" => self.go_view(cx, RailItem::Settings),
+            "compose" => { self.go_view(cx, RailItem::Mail); self.compose_new(cx, "", "", "", "", ""); }
+            "search" => { self.go_view(cx, RailItem::Mail); self.focus.focus(Fid::Search); self.focus.key_used(); }
+            "theme" => {
+                let to = if self.dark() { "light" } else { "dark" };
+                settings::Settings::put("theme", Some(serde_json::Value::String(to.into())));
+                self.theme = to.into();
+                self.set_theme(cx);
+            }
+            "shortcuts" => self.sheet_open(cx),
+            "a11y" => {
+                self.go_view(cx, RailItem::Settings);
+                if let Some(p) = self.settings_page.as_mut() { p.open_id("accessibility"); }
+            }
+            "sign-out" => self.menu_chose(cx, Pick::Acct(Acct::SignOut)),
+            _ => {}
+        }
+    }
+
+    /// A palette command of the Calendar screen: the page's own key, as if typed on it.
+    fn cal_key(&mut self, cx: &mut Cx<'_, Msg>, name: KeyName) {
+        if !self.cal_on() { return; }
+        let act = match self.cal.page.as_mut() { Some(p) => p.key(&name, Mods::default(), None), None => return };
+        self.cal_act(cx, act);
+    }
+
+    // ---------------- the keys every app shares ----------------
+
+    /// Where the keyboard is, as `shortcuts::resolve` names it.
+    fn key_place(&self) -> keys::Place {
+        if self.view == RailItem::Mail && self.composer.is_some() { return keys::Place::Composer; }
+        match self.view {
+            RailItem::Calendar => keys::Place::Calendar,
+            RailItem::Contacts => keys::Place::Contacts,
+            RailItem::Files => keys::Place::Files,
+            RailItem::Settings => keys::Place::Settings,
+            _ => keys::Place::Mail,
+        }
+    }
+
+    /// What `shortcuts::resolve` is told about the window.
+    fn key_ctx(&self) -> keys::Ctx {
+        keys::Ctx {
+            has_mail: self.view == RailItem::Mail && self.reader.guard.current().is_some(),
+            single_keys: settings::bool_pref("singleKeyShortcuts", true),
+            ..Default::default()
+        }
+    }
+
+    /// The key as `resolve` takes it (the text with shift applied).
+    fn key_text(name: &KeyName) -> Option<String> {
+        Some(match name {
+            KeyName::Char(c) => c.to_string(),
+            KeyName::F(5) => keys::F5.into(),
+            KeyName::F(9) => keys::F9.into(),
+            _ => return None,
+        })
+    }
+
+    /// Chords and the refresh keys, before any field has the key: Ctrl+K, Ctrl+1..4, Ctrl+N,
+    /// Alt+Shift+A, F5 and F9 in Mail, and the mail chords (Ctrl+R, Ctrl+Shift+R, Ctrl+F, Ctrl+U,
+    /// Ctrl+Q) on an open message. True: taken.
+    pub(super) fn chord_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        use crate::ui::reader_pane::Tool;
+        let Some(name) = &k.name else { return false };
+        if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.repeat { return false; }
+        if !(k.mods.ctrl || k.mods.alt || matches!(name, KeyName::F(5 | 9))) { return false; }
+        let Some(text) = Self::key_text(name) else { return false };
+        let mail = self.view == RailItem::Mail;
+        match keys::resolve(self.key_place(), self.key_ctx(), &text, k.mods.shift, k.mods.ctrl, k.mods.alt) {
+            keys::Action::Palette => { if self.menu.is_none() { self.palette_toggle(cx); } }
+            keys::Action::A11y => self.palette_command(cx, "a11y"),
+            keys::Action::GoApp(n) => self.go_view(cx, [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files][n.min(3)]),
+            keys::Action::Compose if mail => { self.palette_command(cx, "compose"); }
+            keys::Action::Refresh if mail => self.head_part(cx, super::list_head::HeadPart::Refresh),
+            keys::Action::FocusSearch if mail => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            // Mark as read / unread: the plain action, never the toggle
+            keys::Action::Mail(a @ ("read!" | "unread!")) if mail && k.mods.ctrl => {
+                let ids = self.targets(false);
+                self.act(cx, ids, a);
+            }
+            keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
+                "reply" => self.reader_tool(cx, Tool::Reply),
+                "reply-all" => self.reader_tool(cx, Tool::ReplyAll),
+                "forward" => self.reader_tool(cx, Tool::Forward),
+                _ => self.reader_tool(cx, Tool::Unread),
+            },
+            _ => return false,
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// Keys no field took: `?` opens the sheet (a single key: off with singleKeyShortcuts).
+    pub(super) fn late_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        let Some(name) = &k.name else { return false };
+        if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.mods.ctrl || k.mods.alt { return false; }
+        let Some(text) = Self::key_text(name) else { return false };
+        if keys::resolve(self.key_place(), self.key_ctx(), &text, k.mods.shift, false, false) == keys::Action::Help {
+            self.sheet_open(cx);
+            return true;
+        }
+        false
+    }
+
+    // ---------------- the shortcuts sheet ----------------
+
+    /// `?`: the sheet of the keys, on the current app's tab.
+    pub(super) fn sheet_open(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.signed_out() || self.menu.is_some() { return; }
+        self.ov.pal = None;
+        self.ov.centre = None;
+        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: TextField::new(), scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn sheet_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(s) = self.ov.sheet.as_mut() else { return false };
+        let mut close = false;
+        match event {
+            Event::Key(k) => {
+                let Some(name) = &k.name else { return true };
+                match name {
+                    KeyName::Escape => close = true,
+                    KeyName::Char('k' | 'K') if k.mods.ctrl => close = true,
+                    KeyName::Char('?') if s.filter.text().is_empty() => close = true,
+                    KeyName::Tab => { s.tab = (s.tab + if k.mods.shift { 3 } else { 1 }) % keys::TABS.len(); s.scroll = 0.0; }
+                    KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown => {
+                        let d = match name { KeyName::Up => -40.0, KeyName::Down => 40.0, KeyName::PageUp => -240.0, _ => 240.0 };
+                        s.scroll = (s.scroll + d).clamp(0.0, (s.content_h - s.body.h).max(0.0));
+                    }
+                    _ => {
+                        if s.filter.handle_key(name, k.mods, k.text.as_deref(), true) == Some(true) { s.scroll = 0.0; }
+                    }
+                }
+            }
+            Event::Text(t) => {
+                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                if !t.is_empty() { s.filter.insert(&t); s.scroll = 0.0; }
+            }
+            Event::PointerMove { x, y } => { s.hover = s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h); }
+            Event::Press { x, y, button: Button::Left, .. } => {
+                match s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h) {
+                    Some(SheetHit::Tab(i)) => { s.tab = i; s.scroll = 0.0; }
+                    Some(SheetHit::Close) => close = true,
+                    Some(SheetHit::Field) => {}
+                    // a press beside the card closes the sheet (Bulwark's backdrop)
+                    None => if !s.body.contains(*x, *y) && !s.card.contains(*x, *y) { close = true; }
+                }
+            }
+            Event::Wheel { dy, .. } => { s.scroll = (s.scroll - *dy).clamp(0.0, (s.content_h - s.body.h).max(0.0)); }
+            Event::Press { .. } | Event::Release { .. } => {}
+            _ => return false,
+        }
+        if close { self.ov.sheet = None; }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// The drawing of the open overlays (after the modals, before the menus).
+    pub(super) fn draw_overlays(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        let (w, h) = cx.size();
+        let pal = self.col.pal;
+        if let Some(host) = self.ov.pal.as_mut() {
+            // the mockup's card stands at 84 of 800 (the toolkit centres it at 12% of the height it is
+            // given): the window's height as it sees it is 87.5% of the real one
+            host.w.draw(p, &pal, Rect::new(0.0, 0.0, w, h * 0.875), self.m.title_h, true);
+        }
+        if self.ov.sheet.is_some() { self.draw_sheet(cx, p); }
+    }
+
+    fn draw_sheet(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        let (w, h) = cx.size();
+        let pal = self.col.pal;
+        let m = self.m;
+        let single_on = settings::bool_pref("singleKeyShortcuts", true);
+        let Some(s) = self.ov.sheet.as_mut() else { return };
+        let needle = s.filter.text().trim().to_lowercase();
+        // the tab's rows by section, filtered
+        let mut secs: Vec<(String, Vec<(String, Vec<String>)>)> = vec![];
+        for (head, label, alts) in keys::help_rows(s.tab) {
+            if !head.is_empty() { secs.push((head, vec![])); continue; }
+            let hay = format!("{label} {}", alts.join(" ")).to_lowercase();
+            if !needle.is_empty() && !needle.split_whitespace().all(|n| hay.contains(n)) { continue; }
+            if let Some(last) = secs.last_mut() { last.1.push((label, alts)); }
+        }
+        secs.retain(|(_, rows)| !rows.is_empty());
+        // three columns, each section into the shortest
+        const ROW: f32 = 30.0;
+        const HEAD: f32 = 28.0;
+        let mut cols: Vec<Vec<usize>> = vec![vec![], vec![], vec![]];
+        let mut hs = [0.0f32; 3];
+        for (i, (_, rows)) in secs.iter().enumerate() {
+            let c = (0..3).min_by(|a, b| hs[*a].partial_cmp(&hs[*b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+            cols[c].push(i);
+            hs[c] += HEAD + rows.len() as f32 * ROW + 10.0;
+        }
+        let content = hs.iter().cloned().fold(0.0f32, f32::max);
+        let want_h = 24.0 + 32.0 + 16.0 + content.max(80.0) + 24.0 + overlay::DIALOG_FOOTER;
+        let card = overlay::dialog_card(860.0, want_h, w, h);
+        s.card = card;
+        overlay::draw_backdrop(p, &pal, w, h);
+        let footer = overlay::draw_dialog_card(p, &pal, card);
+        s.hits.clear();
+        // the title row
+        let pad = overlay::DIALOG_PAD;
+        let top = card.y + pad;
+        p.text(Face::Semibold, m.text_title, card.x + pad, top + 16.0, "Keyboard shortcuts", pal.text, 300.0);
+        // the close button, the filter, the tabs
+        let close = Rect::new(card.right() - pad - 28.0, top + 2.0, 28.0, 28.0);
+        if s.hover == Some(SheetHit::Close) { p.rbox(close, m.radius, pal.hover); }
+        p.icon(icons::CROSS, 14.0, close.cx(), close.cy(), pal.muted);
+        s.hits.push((SheetHit::Close, close));
+        let fr = Rect::new(close.x - 12.0 - 220.0, top + 2.0, 220.0, 28.0);
+        p.frame(fr, m.radius, pal.field, pal.line);
+        p.icon(icons::SEARCH, 14.0, fr.x + 14.0, fr.cy(), pal.muted);
+        let ta = Rect::new(fr.x + 28.0, fr.y, fr.w - 36.0, fr.h);
+        s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, true);
+        s.hits.push((SheetHit::Field, fr));
+        // tabs after the title
+        let tw = p.measure(Face::Semibold, m.text_title, "Keyboard shortcuts");
+        let mut x = card.x + pad + tw + 20.0;
+        for (i, name) in keys::TABS.iter().enumerate() {
+            let lw = p.measure(Face::Ui, 13.0, name) + 20.0;
+            let r = Rect::new(x, top + 2.0, lw, 28.0);
+            if x + lw > fr.x - 8.0 { break; }
+            if i == s.tab { p.rbox(r, m.radius, pal.on); } else if s.hover == Some(SheetHit::Tab(i)) { p.rbox(r, m.radius, pal.hover); }
+            p.text_center(if i == s.tab { Face::Semibold } else { Face::Ui }, 13.0, r, name, if i == s.tab { pal.text } else { pal.muted });
+            s.hits.push((SheetHit::Tab(i), r));
+            x += lw + 2.0;
+        }
+        // the body
+        let body = Rect::new(card.x + pad, top + 32.0 + 16.0, card.w - 2.0 * pad, (footer.y - 16.0 - (top + 48.0)).max(40.0));
+        s.body = body;
+        s.content_h = content;
+        s.scroll = s.scroll.clamp(0.0, (content - body.h).max(0.0));
+        let old = p.clip(body);
+        let gap = 28.0;
+        let cw = (body.w - 2.0 * gap) / 3.0;
+        if secs.is_empty() {
+            p.text_center(Face::Ui, m.text, body, "No shortcut matches", pal.muted);
+        }
+        for (ci, col) in cols.iter().enumerate() {
+            let x0 = body.x + ci as f32 * (cw + gap);
+            let mut y = body.y - s.scroll;
+            for &si in col {
+                let (head, rows) = &secs[si];
+                p.text(Face::Semibold, m.text_label, x0, y + HEAD / 2.0, &head.to_uppercase(), pal.muted, cw);
+                y += HEAD;
+                for (label, alts) in rows {
+                    let row = Rect::new(x0, y, cw, ROW);
+                    // single keys grey out while Settings > Accessibility > Single-key shortcuts is off
+                    let dim = !single_on && alts.iter().all(|a| keys::is_single_key(a));
+                    let ink = if dim { pal.faint } else { pal.text };
+                    let kw = caps_width(p, alts);
+                    p.text(Face::Ui, m.text, row.x, row.cy(), label, ink, (cw - kw - 12.0).max(40.0));
+                    draw_caps(p, &pal, row, alts, dim);
+                    y += ROW;
+                }
+                y += 10.0;
+            }
+        }
+        p.restore(old);
+        // the footer: what the keys depend on, and Close
+        let msg = if single_on { "Single-key shortcuts are on (Settings \u{203a} Accessibility)." } else { "Single-key shortcuts are off (Settings \u{203a} Accessibility)." };
+        p.text(Face::Ui, m.text_small, footer.x + pad, footer.cy(), msg, pal.muted, footer.w - 160.0);
+        let b = Rect::new(footer.right() - pad - 96.0, footer.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0, 96.0, 32.0);
+        let hov = b.contains(self.pointer.0, self.pointer.1);
+        overlay::draw_dialog_button(p, &pal, b, "Close", false, hov, false);
+        s.hits.push((SheetHit::Close, b));
+    }
+}
+
+/// The keycaps of a row: alternatives ("Ctrl + R", "g \u{2192} i") as parts.
+fn cap_parts(alt: &str) -> Vec<String> {
+    if alt.contains(" \u{2192} ") { return alt.split('\u{2192}').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(); }
+    if alt.trim() == "+" { return vec!["+".into()]; }
+    alt.split(" + ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+fn cap_w(p: &mut Painter, text: &str) -> f32 { (p.measure(Face::Ui, 12.0, text) + 14.0).max(24.0).round() }
+
+/// The width the caps of `alts` take.
+fn caps_width(p: &mut Painter, alts: &[String]) -> f32 {
+    let mut w = 0.0;
+    for (i, a) in alts.iter().enumerate() {
+        if i > 0 { w += p.measure(Face::Ui, 12.0, "or") + 12.0; }
+        for part in cap_parts(a) { w += cap_w(p, &part) + 4.0; }
+    }
+    w
+}
+
+/// The keycaps, right-aligned in `row` (the toolkit's `draw_keycaps` look, with the `g i` pairs
+/// of the go-to keys and without its 12 px inset: the sheet's column ends at the row).
+fn draw_caps(p: &mut Painter, pal: &mdshared_ui::theme::Palette, row: Rect, alts: &[String], dim: bool) {
+    let mut x = row.right();
+    for (ai, alt) in alts.iter().enumerate().rev() {
+        for part in cap_parts(alt).iter().rev() {
+            let kw = cap_w(p, part);
+            x -= kw;
+            let cap = Rect::new(x, row.cy() - 10.0, kw, 20.0);
+            let fill = mix(pal.popup, pal.text, 0.07);
+            p.frame(cap, 4.0, fill, mix(pal.popup_line, pal.text, 0.08));
+            let px = p.px();
+            p.fill(Rect::new(cap.x + 3.0, cap.bottom() - 1.0 - px, cap.w - 6.0, px), mix(pal.popup_line, pal.text, 0.12));
+            p.text_center(Face::Ui, 12.0, cap, part, if dim { pal.faint } else { pal.text });
+            x -= 4.0;
+        }
+        if ai > 0 {
+            let ow = p.measure(Face::Ui, 12.0, "or");
+            x -= ow + 4.0;
+            p.text(Face::Ui, 12.0, x, row.cy(), "or", pal.faint, ow + 2.0);
+            x -= 8.0;
+        }
+    }
+}
+
+/// The path data of a palette command's icon (24 px stroke paths in `crate::palette`) is not the
+/// shell's 16 px set: the entries show the shell's own icon of the same name.
+fn path_of(src: &'static str) -> &'static str {
+    use crate::palette as p;
+    match src {
+        s if s == p::I_MAIL => icons::MAIL,
+        s if s == p::I_CAL || s == p::I_TODAY => icons::CALENDAR,
+        s if s == p::I_PEOPLE => icons::PEOPLE,
+        s if s == p::I_FOLDER || s == p::I_FILE => icons::FOLDER,
+        s if s == p::I_SETTINGS || s == p::I_A11Y => icons::GEAR,
+        s if s == p::I_COMPOSE => icons::EDIT,
+        s if s == p::I_SEARCH => icons::SEARCH,
+        s if s == p::I_REPLY => icons::REPLY,
+        s if s == p::I_REPLYALL => icons::REPLY_ALL,
+        s if s == p::I_FORWARD => icons::FWD,
+        s if s == p::I_ARCHIVE => icons::ARCHIVE,
+        s if s == p::I_DELETE || s == p::I_TRASH => icons::DELETE,
+        s if s == p::I_STAR => icons::STAR,
+        s if s == p::I_READ => icons::MAIL,
+        s if s == p::I_SPAM => icons::SPAM,
+        s if s == p::I_ADD => icons::PLUS,
+        s if s == p::I_REFRESH => icons::RELOAD,
+        s if s == p::I_UPLOAD => icons::UPLOAD,
+        s if s == p::I_USER => icons::USER,
+        s if s == p::I_SIGNOUT => icons::SIGN_OUT,
+        s if s == p::I_CLOCK => icons::CLOCK,
+        s if s == p::I_SUN || s == p::I_MOON => icons::PALETTE,
+        s if s == p::I_ADMIN => icons::SHIELD,
+        _ => icons::GRID,
+    }
+}

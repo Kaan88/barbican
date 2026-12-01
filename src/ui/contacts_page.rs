@@ -473,6 +473,9 @@ impl Page {
         }
     }
 
+    /// A new group: its name is asked (the sidebar's plus).
+    pub fn begin_group(&mut self) { self.begin_name(NameFor::NewGroup); }
+
     fn begin_name(&mut self, what: NameFor) {
         let mut f = FramedField::new().with_placeholder("Group name");
         if let NameFor::Rename(id) = &what { f.field_mut().set_text(&contacts::group_name(id)); f.field_mut().select_all(); }

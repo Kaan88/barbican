@@ -1,0 +1,22 @@
+# v27-settings: the Warm theme (Settings > Appearance > Theme > Warm) against the mockup's Warm skin
+# (tokens-skin-warm.css): the toolkit's WARM paper colours with the brand accent, light.
+mock = "skin-warm"
+theme = "light"
+demo = "mockups"
+steps = ["theme warm", "sleep 1"]
+
+[[probe]]
+id = "W.page"
+pkg = "W"
+kind = "color"
+at = [1265, 600]
+hex = "#fbf8f3"
+tol = 4
+
+[[probe]]
+id = "W.sidebar"
+pkg = "W"
+kind = "color"
+at = [150, 760]
+hex = "#f1ebe2"
+tol = 4

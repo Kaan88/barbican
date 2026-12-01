@@ -930,7 +930,7 @@ pub fn parsed_header(m: &Value) -> crate::msgload::Header {
         from,
         to,
         subject: if subject.is_empty() { "(no subject)".into() } else { subject },
-        date: mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+        date: mail::parse_time(&m["sentAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
         flagged: false,
         atts,
         att_rows,

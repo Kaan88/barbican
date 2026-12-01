@@ -72,6 +72,8 @@ mod security;
 mod server_settings;
 mod settings;
 mod settings_sync;
+#[cfg(test)]
+mod settings_wiring_tests;
 mod sieve;
 mod templates;
 mod tplflow;
@@ -484,7 +486,7 @@ pub(crate) fn current_state() -> Option<(bool, bool, bool, bool)> {
 }
 
 /// The open message's reader page: the document, whether it carries our script, and its colour.
-pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, &'static str)> {
+pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, String)> {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     CUR.with(|c| {
         let c = c.borrow();
@@ -518,7 +520,8 @@ pub fn is_dark() -> bool { DARK.with(|d| d.get()) }
 /// Bulwark's Appearance > Light or dark: "light" | "dark" | "system" (the system's app theme).
 pub fn theme_is_dark() -> bool {
     match settings::str_pref("theme", "dark").as_str() {
-        "light" => false,
+        // Warm and Cool are light schemes
+        "light" | "warm" | "cool" => false,
         // Windows app theme or the XDG portal colour scheme (platform layer)
         "system" => platform::system_dark().unwrap_or(true),
         _ => true,
@@ -537,7 +540,7 @@ pub fn set_dark(dark: bool) -> bool { DARK.with(|d| d.replace(dark)) != dark }
 /// no colours of its own take the reader's colours; other HTML gets Bulwark's dark conversion
 /// when `recolor` (dark_mail.rs, email_dark.js) and the accessibility colour override is off;
 /// anything else is on white.
-fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y) -> (String, bool, &'static str) {
+fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y) -> (String, bool, String) {
     // no <base>, no meta refresh, no names that shadow `document` (mailview::sanitize_mail_html,
     // already applied on the fetch thread); in a message reported as phishing also no link
     // address (mailview::links_off), applied at render since that state can arrive later
@@ -559,7 +562,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // the accessibility override paints its own page colour (a11y.rs); otherwise the page colour
     // of the theme the mail is shown in (a light mail in the dark app, "Always show emails in light
     // mode", takes the light one), white only under a light mail that brings its own background
-    let bg = if dark && a.override_active() { "#0a0a0a" } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND } else if plain || !html_sets_background(body) { mailview::LIGHT_PAGE } else { "#ffffff" };
+    let bg: String = if dark && a.override_active() { "#0a0a0a".into() } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND.into() } else if plain || !html_sets_background(body) { mailview::light_page() } else { "#ffffff".into() };
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
@@ -651,7 +654,7 @@ pub(crate) fn thread_lines(c: &jmap::Client, id: &str) -> Option<(Option<String>
     let rows = list.iter().map(|m| ThreadLine {
         id: unified::same_source(id, m["id"].as_str().unwrap_or("")),
         sender: mail::sender(m),
-        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
+        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", settings::date_pattern(&settings::date_locale(), false, false), settings::clock_pattern(settings::h12()))).to_string()).unwrap_or_default(),
         preview: mail::clean_preview(m["preview"].as_str().unwrap_or("")),
         current: m["id"] == unified::real_id(id),
         unread: m["keywords"]["$seen"].as_bool() != Some(true),
@@ -804,12 +807,62 @@ fn body_html(m: &Value) -> String {
 pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
         (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
-        (_, Some(t)) => gsearch::mailbox_search_filter(&t, None, mail::role_id),
+        (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
         (Some(m), None) if m == unified::FOLDER_ID => json!({"unified": true}),
         (Some(m), None) => json!({"inMailbox": m}),
         _ => json!({}),
+    }
+}
+
+/// The filter of a search kept across a folder switch: it runs in the folder opened whatever the
+/// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
+pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
+    match (mailbox, text) {
+        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
+        (m, None) => folder_filter_for(m, None),
+    }
+}
+
+/// The filter of a typed search (Settings > Message list > Search in): "folder" looks in the open
+/// folder (all of them when none is open), anything else in every folder except Spam and Trash;
+/// an `in:` operator in the query always names its folder.
+fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
+    if scope == "folder" {
+        return match folder {
+            Some(f) if f != "__scheduled" => mail::folder_filter(f, Some(text)),
+            _ => gsearch::mailbox_search_filter(text, None, mail::role_id),
+        };
+    }
+    let p = gsearch::parse(text);
+    if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
+    gsearch::global_mail_filter(&p, mail::role_id)
+}
+
+#[cfg(test)]
+mod search_scope_tests {
+    use super::*;
+
+    fn roles(r: &str) -> Option<String> { Some(format!("mb-{r}")) }
+
+    #[test]
+    fn a_search_looks_in_the_open_folder_or_everywhere_but_junk_and_trash() {
+        let in_folder = mail::folder_filter("inbox1", Some("cats"));
+        assert_eq!(search_filter(Some("inbox1"), "cats", "folder"), in_folder);
+        assert!(in_folder.to_string().contains("inbox1"));
+        // "all": no folder condition, Spam and Trash left out (the roles are the mailbox ids here)
+        let all = gsearch::global_mail_filter(&gsearch::parse("cats"), roles);
+        assert!(all.to_string().contains("inMailboxOtherThan") && !all.to_string().contains("inbox1"));
+        // no folder open: the folder scope falls back to every folder
+        assert!(!search_filter(None, "cats", "folder").to_string().contains("inbox1"));
+        // "all" goes through search_filter too, whatever folder is open
+        let via = search_filter(Some("inbox1"), "cats", "all");
+        assert_eq!(via, gsearch::global_mail_filter(&gsearch::parse("cats"), mail::role_id));
+        assert!(!via.to_string().contains("inbox1"));
+        // a search kept across a folder switch runs in the folder opened, scope all or not
+        assert!(folder_search_filter(Some("inbox1".into()), Some("cats".into())).to_string().contains("inbox1"));
     }
 }
 

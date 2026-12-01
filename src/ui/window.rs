@@ -8,12 +8,15 @@
 //! inbox" still only say so. U5: the reader's HTML view, banners, actions, menus, picker,
 //! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
 //! notifications, reminders and server notices are in `system` (window/system.rs).
+mod centre;
 mod composing;
 mod contacts_view;
 mod files_view;
+mod calendar_view;
 mod list_head;
 mod motion;
 mod preload;
+mod overlays;
 mod reading;
 mod searching;
 mod settings_view;
@@ -78,6 +81,8 @@ pub enum Fid {
     Comp(super::composer::Part),
     /// The Files view, or the composer's Files picker over it.
     Files,
+    /// The Calendar screen.
+    Calendar,
     /// The Files view's sidebar, the Contacts view and its sidebar.
     FilesSide, Contacts, ContactsSide,
     /// The settings page (U8).
@@ -166,6 +171,10 @@ pub struct Shell {
     background: bool,
     session: Session,
     accounts: Vec<Account>,
+    /// A switch to another live account is running on its worker (a second one waits), and the
+    /// message to open once it lands.
+    switching: bool,
+    switch_then: Option<crate::notify::MailRef>,
     active: usize,
     shared: crate::Shared,
     tree: FolderTree,
@@ -252,6 +261,7 @@ pub struct Shell {
     settings_page: Option<super::settings_page::Page>,
     /// The Files view and the composer's Files picker (v21).
     files: files_view::FilesUi,
+    cal: calendar_view::CalUi,
     /// The Contacts view (v27).
     contacts: contacts_view::ContactsUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
@@ -277,6 +287,8 @@ pub struct Shell {
     desk: super::desk::Desk,
     /// The live session's reminder runner.
     reminders: Option<crate::reminders::Runner>,
+    /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
+    ov: overlays::Overlays,
 }
 
 /// The line under the list with the reading pane off.
@@ -316,7 +328,7 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 
 impl Shell {
     pub fn new(demo: bool) -> Shell {
-        let m = Metrics::DEFAULT;
+        let m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
         let theme = settings::str_pref("theme", "dark");
         let system_dark = crate::platform::system_dark();
         let (mut side, mut list) = layout::splitters(&m);
@@ -325,13 +337,15 @@ impl Shell {
         if let Some(s) = &saved.list { list.apply_setting(s); }
         Shell {
             m,
-            col: Colours::new(dark_from(&theme, system_dark)),
+            col: Self::colours_for(&theme, system_dark),
             theme,
             system_dark,
             demo,
             background: background::wanted(),
             session: Session::Restoring,
             accounts: Vec::new(),
+            switching: false,
+            switch_then: None,
             active: 0,
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
@@ -387,6 +401,7 @@ impl Shell {
             composer: None,
             settings_page: None,
             files: Default::default(),
+            cal: Default::default(),
             contacts: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
@@ -399,6 +414,7 @@ impl Shell {
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
             reminders: None,
+            ov: Default::default(),
         }
     }
 
@@ -454,6 +470,7 @@ impl Shell {
 
     fn start_demo(&mut self, cx: &mut Cx<'_, Msg>) {
         self.demo_now = chrono::Utc::now().timestamp();
+        if demo::mockups() { self.seed_centre(); }
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account { name: a.name, email: a.email, unread: demo::inbox_unread(i) }).collect();
         self.switch_demo(cx, 0);
@@ -491,6 +508,52 @@ impl Shell {
         });
     }
 
+    /// Another remembered account (the switcher's row `i`): its saved sign-in connects on a
+    /// worker while this session stays up (a failure keeps it), then the folders and the list
+    /// are the new account's.
+    fn switch_live(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
+        let Some(name) = self.accounts.get(i).map(|a| a.name.clone()) else { return };
+        let Some(v) = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(name.as_str())) else {
+            self.status = format!("{name} is not signed in here any more; add it again.");
+            return;
+        };
+        app::before_switch(&self.srv);
+        self.switching = true;
+        self.switch_then = then;
+        self.status = format!("Switching to {name}\u{2026}");
+        let st = self.shared.clone();
+        std::thread::spawn(move || switch_worker(&st, v));
+        cx.request_redraw_all();
+    }
+
+    /// "Add account": this session is put aside (its account stays signed in) and the form comes
+    /// up; Escape goes back to the account that was shown.
+    fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
+        app::add_account(&self.shared, &self.srv);
+        self.sign_in_needed(cx, String::new());
+        self.ov.adding = true;
+        self.signin.error = false;
+        self.signin.status = "Sign in to another account. Your other accounts stay signed in. Esc goes back.".into();
+        cx.request_redraw_all();
+    }
+
+    /// Escape on the form after "Add account": the remembered account again.
+    fn add_account_back(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ov.adding = false;
+        if self.demo { return self.start_demo(cx); }
+        self.signin = SignIn::default();
+        self.start_real();
+        cx.request_redraw_all();
+    }
+
     /// "Try again" on the form after a restore that could not reach the server: the saved
     /// sign-in as the store has it now.
     fn retry_restore(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -513,6 +576,7 @@ impl Shell {
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         self.files_reset();
+        self.cal_reset();
         self.contacts_reset();
         crate::compose::clear_identities();
         self.undo = None;
@@ -549,6 +613,21 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// What the account that was shown leaves behind when another takes over.
+    fn account_left(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.drop_composer();
+        mail::forget_list();
+        self.timers.cancel(Timer::Push);
+        self.push_types.clear();
+        self.tree.clear();
+        self.open = None;
+        self.tree_scroll = 0.0;
+        self.view = RailItem::Mail;
+        self.clear_mail_view();
+        self.ov = Default::default();
+        cx.request_redraw_all();
+    }
+
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         self.mlist.replace(Vec::new());
@@ -579,6 +658,10 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
         // whatever ends the session ends its composer (nothing of it may go out through another)
         self.drop_composer();
         match &self.session {
@@ -747,10 +830,21 @@ impl Shell {
     /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
-        if self.open.as_deref() != Some(id) { self.tab = Tab::All; }
+        let changed = self.open.as_deref() != Some(id);
+        if changed { self.tab = Tab::All; }
+        // Settings > Message list > Clear search when switching folders: off keeps the search and
+        // runs it again in the folder opened (the same folder, or an emptied search, still clears)
+        let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
+            && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
+        if keep_search {
+            let text = self.searching.clone().unwrap_or_default();
+            let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
+            let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+            return self.load_list(cx, filter, hits);
+        }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
             self.search.field_mut().set_text("");
             self.timers.cancel(Timer::Search);
@@ -1220,21 +1314,57 @@ impl Shell {
         }
     }
 
+    /// The colours Settings > Appearance chooses: the theme, and the accent over it.
+    fn colours_for(theme: &str, system_dark: Option<bool>) -> Colours {
+        Colours::resolve(theme, system_dark, &settings::str_pref("accent", "theme"), &settings::str_pref("accentCustom", ""))
+    }
+
+    /// A menu's look: the corner radius and the shadow Settings > Appearance chose (the defaults
+    /// are the toolkit's own rounded look).
+    fn menu_look() -> mdshared_ui::menu::Look {
+        let mut a = mdshared_ui::appearance::Appearance::DEFAULT;
+        a.radius = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
+        a.shadow = Self::shadow_strength(&settings::str_pref("menuShadow", "normal"));
+        a.menu_look()
+    }
+
+    /// "none", "soft", "normal" or "strong" as the toolkit's shadow strength (1 is its own).
+    fn shadow_strength(name: &str) -> f32 {
+        match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
+    }
+
+    /// The look settings that are not colours: the corner radius of rows, buttons and menus (8 px
+    /// is the mockups'), and how strong the popup shadow is.
+    fn apply_shape(&mut self) {
+        let r = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
+        self.m.radius = Metrics::DEFAULT.radius * r / 8.0;
+    }
+
+    /// The page colour of the mail body in light mode: the theme's own (Warm, Cool), Light's when
+    /// the theme is dark (Always show emails in light mode). True when it changed.
+    fn sync_light_page(&self) -> bool {
+        crate::mailview::set_light_page(&light_page_hex(&self.col))
+    }
+
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
-        if dark != self.col.pal.dark {
-            self.col = Colours::new(dark);
-            if crate::set_dark(dark) {
+        let colours = Self::colours_for(&self.theme, self.system_dark);
+        self.apply_shape();
+        cx.request_redraw_all();
+        if colours.pal != self.col.pal {
+            self.col = colours;
+            let page_changed = self.sync_light_page();
+            if crate::set_dark(dark) || page_changed {
                 // the page carries the theme's colours (main.rs page): the open message is shown
                 // again in the new ones where it was scrolled to, an empty view takes the new page colour
                 match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                     Some((html, script, bg)) => if let Some(w) = self.web.as_mut() {
-                        self.rx.seq = w.reshow(&html, script, bg);
+                        self.rx.seq = w.reshow(&html, script, &bg);
                         self.reader.web_waiting = true;
                         // a still parked under a popup was the old theme: the page shows again
                         if !self.rx.covered { self.reader.show_still = false; }
                     },
-                    None => if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); },
+                    None => if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); },
                 }
             }
             cx.set_dark(dark);
@@ -1370,9 +1500,9 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.ov.modal(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()),
+            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
     }
 
@@ -1450,8 +1580,10 @@ impl Shell {
                 let r = layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
+            Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
+            Target::Rail(RailItem::Calendar) => self.open_calendar(),
             Target::Rail(RailItem::Contacts) => self.open_contacts(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
@@ -1529,6 +1661,7 @@ impl Shell {
             Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
+            Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
@@ -1545,9 +1678,15 @@ impl Shell {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
                 Session::Demo { .. } => self.switch_demo(cx, i),
-                _ => self.status = "Switching to another saved account comes with account management (not built yet).".into(),
+                Session::Live { .. } => self.switch_live(cx, i, None),
+                _ => {}
             },
-            Acct::Add | Acct::Manage => self.status = "Accounts are managed on the sign-in screen and in Settings (not built yet).".into(),
+            Acct::Add => self.add_account(cx),
+            Acct::Manage => {
+                self.go_view(cx, RailItem::Settings);
+                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
+                self.settings_server_load();
+            }
             Acct::Unified => self.status = "The unified inbox is turned on in Settings (not built yet).".into(),
             Acct::SignOut => self.sign_out(cx),
         }
@@ -1586,6 +1725,7 @@ impl Shell {
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         let Some(name) = k.name.clone() else { return };
+        if self.late_key(cx, &k) { return; }
         let focused = self.focus.focused();
         let plain = k.mods == Mods::default();
         match name {
@@ -1602,6 +1742,8 @@ impl Shell {
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
             KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
+            // Escape on the form that "Add account" opened: back to the account that was shown
+            KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
             // Bulwark's "c": a new message (a single key: off with singleKeyShortcuts)
             KeyName::Char('c') if plain && !k.repeat && settings::bool_pref("singleKeyShortcuts", true) && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
@@ -1708,7 +1850,15 @@ impl Shell {
                 self.mlist.select_all();
                 return self.selection_changed(cx);
             }
+            // Bulwark's j and k move the cursor, o opens (single keys: off with singleKeyShortcuts)
+            KeyName::Char('j') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Down,
+            KeyName::Char('k') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Up,
+            KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.pane_off => return self.open_full(cx),
             KeyName::Enter | KeyName::Space if self.pane_off => return self.open_full(cx),
+            KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => {
+                if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
+                return;
+            }
             KeyName::Enter => {
                 if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
                 return;
@@ -1841,6 +1991,7 @@ impl Shell {
                 self.menu = None;
                 cx.request_redraw_all();
             }
+            FieldOutcome::Edited if self.cal_on() => self.cal_search(),
             FieldOutcome::Edited if self.title_search_edited(cx) => {}
             FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}
@@ -1899,6 +2050,7 @@ impl Shell {
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
+        if cmd == "cal" { return Some(self.cal_command(cx, rest)); }
         if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
@@ -1934,16 +2086,27 @@ impl Shell {
                 cx.request_redraw_all();
                 format!("head {want}")
             }
-            "theme" if ["light", "dark", "system"].contains(&rest) => {
+            // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
+            "accent" if !rest.is_empty() => {
+                let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
+                settings::Settings::put(settings::ACCENT_KEY, Some(Value::String(kind.into())));
+                if !custom.is_empty() { settings::Settings::put(settings::ACCENT_CUSTOM_KEY, Some(Value::String(custom.into()))); }
+                self.set_theme(cx);
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+                format!("accent {:?}", self.col.pal.accent)
+            }
+            "theme" if ["light", "dark", "system", "warm", "cool"].contains(&rest) => {
                 self.theme = rest.into();
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
                 format!("dark {}", self.dark())
             }
-            "theme" => "usage: theme light|dark|system".into(),
-            "hover" | "click" => match (num(args.next()), num(args.next())) {
+            "theme" => "usage: theme light|dark|system|warm|cool".into(),
+            "hover" | "click" | "down" | "up" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
+                    if cmd == "down" { self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 }); }
+                    if cmd == "up" { self.event(cx, Event::Release { x, y, button: Button::Left }); }
                     if cmd == "click" {
                         self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
                         self.event(cx, Event::Release { x, y, button: Button::Left });
@@ -1961,6 +2124,10 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // palette, sheet, centre: open (or close) the overlays, for the shots
+            "palette" => { self.palette_toggle(cx); "ok".into() }
+            "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
+            "centre" => { self.centre_toggle(cx); "ok".into() }
             // state off|empty|loading|error: the mockups' pane states, for the shots (automation only)
             "state" => match states::Forced::parse(rest.trim()) {
                 Some(f) if crate::automation::enabled() => { self.forced = f; cx.request_redraw_all(); "ok".into() }
@@ -2101,6 +2268,8 @@ impl Shell {
             "search": self.search.text(),
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
             "menu": self.menu.is_some(),
+            "overlay": if self.ov.pal.is_some() { "palette" } else if self.ov.sheet.is_some() { "sheet" } else if self.ov.centre.is_some() { "centre" } else { "" },
+            "bell_unread": self.bell_unread(),
             "timers": super::timers::Timer::ALL.iter().filter(|t| self.timers.is_armed(**t)).map(|t| t.name()).collect::<Vec<_>>(),
         });
         // the list and the reader (U4b): a second object, the macro's recursion has a limit
@@ -2168,7 +2337,8 @@ impl Shell {
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
-        let files_side = self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() && !folded;
+        let files_side = ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() && !folded;
+        let cal_on = self.cal_on();
         let contacts_on = self.contacts_owns_side();
         let files_side = files_side || (contacts_on && !folded);
         let f = &mut self.focus;
@@ -2196,9 +2366,10 @@ impl Shell {
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
         if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
-        if files_side && !contacts_on { f.add_in_group(Fid::GSide, Fid::FilesSide); }
+        if files_side && !contacts_on && !cal_on { f.add_in_group(Fid::GSide, Fid::FilesSide); }
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
+        if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
         f.end_frame();
     }
 
@@ -2335,6 +2506,12 @@ impl Shell {
             // muted, the selected one in the text colour (the kit's .rail-btn, .rail-btn.on)
             p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), if on { pal.text } else { pal.muted });
             if it == RailItem::Mail { self.small_badge(p, r, inbox_unread, true, false); }
+            // the kit's .rail-btn .dot: 7 px in the accent, ringed with the title colour, 9 in from the corner
+            if it == RailItem::Notifications && self.bell_unread() > 0 {
+                let c = (r.right() - 9.0 - 3.5, r.y + 9.0 + 3.5);
+                p.rbox(Rect::new(c.0 - 5.5, c.1 - 5.5, 11.0, 11.0), 5.5, pal.title);
+                p.rbox(Rect::new(c.0 - 3.5, c.1 - 3.5, 7.0, 7.0), 3.5, pal.accent);
+            }
         }
     }
 
@@ -2347,7 +2524,7 @@ impl Shell {
         if self.settings_side() { return self.draw_settings_list(p, f); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
-        if self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() {
+        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() {
             if !self.folded() { return; }
             let s = layout::strip_parts(f.side, &m);
             self.button_fill(p, s.unfold, Target::Fold, false);
@@ -2552,6 +2729,7 @@ impl Shell {
         }
         if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
         if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
+        if self.cal_on() { return self.draw_calendar(p, f, focused); }
         if self.view == RailItem::Contacts && self.contacts.page.is_some() { return self.draw_contacts(p, f, focused); }
         if self.view != RailItem::Mail {
             let title = format!("{} \u{2014} not built yet", self.view.label());
@@ -2579,6 +2757,8 @@ impl Shell {
                 focused: self.focus.is_focused(Fid::Reader) && focused,
                 pointer_in: f.reader.contains(px, py),
                 high_contrast: hc,
+                labels: settings::bool_pref("showToolbarLabels", true),
+                quick_reply: settings::bool_pref("quickReplyEnabled", true),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
@@ -2682,6 +2862,38 @@ fn folder_icon(code: &str) -> &'static str {
     }
 }
 
+/// Switches to another remembered account (blocking: a worker thread): as a restore, but a
+/// failure only says so and the session in use stays.
+fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
+    let gen = app::session_gen();
+    let ended = || post::hop(|sh, cx| { sh.switching = false; sh.switch_then = None; cx.request_redraw_all(); });
+    let Some((res, v)) = app::restore_connect(v, true, None, gen) else { ended(); return };
+    let c = match res {
+        Ok(c) => c,
+        Err((msg, _)) => { post::hop(move |sh, cx| { sh.switching = false; sh.switch_then = None; sh.status = msg; cx.request_redraw_all(); }); return; }
+    };
+    let server = v["server"].as_str().unwrap_or("").to_string();
+    let user = v["user"].as_str().unwrap_or("").to_string();
+    let (remember, origin) = app::restored_remember(&v);
+    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { ended(); return };
+    let load = mail::fetch_mailboxes(&session.client, None);
+    let names = app::account_names();
+    post::hop(move |sh, cx| {
+        let held = sh.shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|x| Arc::ptr_eq(x, &session.client));
+        if !app::is_current(gen) || !held {
+            sh.drop_orphan(&session.client);
+            sh.switching = false;
+            sh.switch_then = None;
+            cx.request_redraw_all();
+            return;
+        }
+        sh.switching = false;
+        sh.account_left(cx);
+        sh.session_up(cx, session, load, names);
+        if let Some(r) = sh.switch_then.take() { sh.open_here(cx, r, true); }
+    });
+}
+
 /// Restores a remembered session (blocking: a worker thread) and brings it up, or shows the form
 /// with why not, and "Try again" when the server was only not reached.
 fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate::secrets::Source>) {
@@ -2711,6 +2923,7 @@ impl App for Shell {
         post::attach(cx.proxy());
         cx.set_backdrop(Backdrop::Mica, &self.col.pal);
         crate::set_dark(self.dark());
+        self.sync_light_page();
         self.blink = platform::caret_blink_time();
         self.restore_window(cx);
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
@@ -2728,6 +2941,18 @@ impl App for Shell {
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
+        // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
+        if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
+        // the palette and the shortcuts sheet are modal: every event is theirs
+        if self.palette_event(cx, &event) || self.sheet_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        // the notification centre, a popover: its card has the pointer, Escape closes it
+        if self.menu.is_none() && self.centre_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         if self.modal_event(cx, &event) {
             self.after(cx);
             return;
@@ -2760,6 +2985,10 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -3062,7 +3291,12 @@ impl App for Shell {
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
-        if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        self.draw_centre(cx, p);
+        self.draw_overlays(cx, p);
+        if let Some(m) = self.menu.as_mut() {
+            m.set_look(Self::menu_look());
+            m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
+        }
         self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
@@ -3092,6 +3326,30 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
+    }
+}
+
+/// The hex of the light page for these colours (a dark theme uses Light's).
+fn light_page_hex(col: &Colours) -> String {
+    let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
+    format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
+}
+
+#[cfg(test)]
+mod light_page_tests {
+    use super::*;
+
+    #[test]
+    fn the_mail_page_follows_warm_and_cool_from_the_start() {
+        let warm = Colours::resolve("warm", Some(false), "theme", "");
+        assert_eq!(light_page_hex(&warm), "#fbf8f3");
+        crate::mailview::set_light_page(&light_page_hex(&warm));
+        assert_eq!(crate::mailview::light_page(), "#fbf8f3");
+        let cool = Colours::resolve("cool", Some(false), "theme", "");
+        assert_eq!(light_page_hex(&cool), "#f9fbfd");
+        // a dark theme keeps Light's page for light mode
+        let dark = Colours::resolve("dark", Some(true), "theme", "");
+        assert_eq!(light_page_hex(&dark), light_page_hex(&Colours::resolve("light", Some(false), "theme", "")));
     }
 }
 

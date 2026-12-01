@@ -376,23 +376,22 @@ pub fn cancel_notice(p: &CancelPlan, trusted: bool, sender: &str) -> Option<Stri
     })
 }
 
-/// The properties read for the stored copies of an invitation's event: everything the calendar
-/// loads, plus the two the parsed message can carry and the calendar does not load, so a
-/// comparison against the stored event (Bulwark compares against the whole event) does not see
-/// them as always changed.
-pub fn stored_props() -> Vec<&'static str> {
-    let mut v = crate::calendar::EVENT_PROPS.to_vec();
-    for k in ["descriptionContentType", "recurrenceIdTimeZone", "links", "categories", "locale"] { if !v.contains(&k) { v.push(k); } }
-    v
+/// The request for the stored copies of an event. It names no properties: the local Stalwart
+/// (v1.2.1 fork) leaves `recurrenceRules` out of a get that names them, so a repeating event
+/// would look like a single one to a cancellation or a counter proposal. Reading everything also
+/// covers what the parsed message carries and the calendar does not load (content type, links,
+/// categories, locale), so a comparison against the stored event does not see them as changed.
+pub fn stored_request(acc: &str, uid: &str) -> Value {
+    json!([
+        ["CalendarEvent/query", {"accountId": acc, "filter": {"uid": uid}, "limit": 50}, "q"],
+        ["CalendarEvent/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"}}, "g"]
+    ])
 }
 
 /// All events stored with this uid (the series and any occurrence stored on its own).
 pub fn stored_all(c: &crate::jmap::Client, uid: &str) -> Result<Vec<Value>, String> {
     let acc = c.account_for(CAP);
-    let r = c.call(json!([
-        ["CalendarEvent/query", {"accountId": acc, "filter": {"uid": uid}, "limit": 50}, "q"],
-        ["CalendarEvent/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"}, "properties": stored_props()}, "g"]
-    ]))?;
+    let r = c.call(stored_request(&acc, uid))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
     if r[1][0] == "error" { return Err(crate::jmap::method_error(&r[1][1])); }
     Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default())
@@ -1096,10 +1095,10 @@ mod tests {
 
     #[test]
     fn stored_copies_are_read_with_what_the_parsed_message_carries() {
-        let props = stored_props();
-        for k in ["descriptionContentType", "recurrenceIdTimeZone", "title", "sequence"] { assert!(props.contains(&k), "{k}"); }
-        let mut seen = std::collections::HashSet::new();
-        assert!(props.iter().all(|k| seen.insert(*k)), "no property twice");
+        // all properties, none named: a named get loses recurrenceRules on this Stalwart
+        let req = stored_request("a1", "uid-1");
+        assert!(req[1][1].get("properties").is_none(), "the get names no properties");
+        assert_eq!(req[0][1]["filter"]["uid"], "uid-1");
         // a counter that repeats the stored event, content type included, changes nothing
         let mut cur = ev();
         cur["description"] = json!("Agenda");
@@ -1422,7 +1421,7 @@ mod tests {
 
     #[test]
     fn a_new_override_keeps_links_categories_and_locale() {
-        for k in ["links", "categories", "locale"] { assert!(stored_props().contains(&k), "{k} is fetched"); }
+        assert!(stored_request("a1", "u")[1][1].get("properties").is_none(), "links, categories and locale are read");
         let mut s = series();
         s["links"] = json!({"k1": {"href": "https://example.test/agenda", "rel": "describedby"}});
         s["categories"] = json!({"work": true});

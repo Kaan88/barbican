@@ -21,6 +21,11 @@ pub(super) struct ContactsUi {
     again: bool,
 }
 
+impl ContactsUi {
+    /// Whether the cards were read (the palette asks before it lists contacts).
+    pub fn is_loaded(&self) -> bool { self.loaded || self.loading || self.none }
+}
+
 impl Shell {
     /// Another session or account: nothing of the last one's contacts is kept.
     pub(super) fn contacts_reset(&mut self) {
@@ -64,7 +69,7 @@ impl Shell {
     }
 
     /// Reads the books and cards (once, or `again`), then shows them.
-    fn contacts_load(&mut self, again: bool) {
+    pub(super) fn contacts_load(&mut self, again: bool) {
         match &self.session {
             // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the cards come after it, as a server's would
             Session::Demo { account } if !self.contacts.loaded && !super::preload::demo_latency().is_zero() => {
@@ -476,7 +481,7 @@ impl Shell {
         }
     }
 
-    fn contacts_import_pick(&mut self) {
+    pub(super) fn contacts_import_pick(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
         match contacts_x::read_import(&files) {
             Ok(plan) => { if let Some(p) = self.contacts.page.as_mut() { p.open_import(plan); } }
@@ -509,7 +514,7 @@ impl Shell {
         }
     }
 
-    fn contacts_export(&mut self, cx: &mut Cx<'_, Msg>, id: Option<String>) {
+    pub(super) fn contacts_export(&mut self, cx: &mut Cx<'_, Msg>, id: Option<String>) {
         let (cards, name) = match &id {
             Some(i) => match contacts::card(i) { Some(c) => { let n = contacts::display_name(&c); (vec![c], contacts_x::export_file_name(&n)) } None => return },
             None => (contacts_x::export_cards(), "contacts.vcf".to_string()),
@@ -812,7 +817,7 @@ mod tests {
 impl Shell {
     /// The title row's search hint for the view that is open.
     pub(super) fn search_hint(&self) -> &'static str {
-        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", _ => "Search mail" }
+        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", RailItem::Calendar => "Search calendar", _ => "Search mail" }
     }
 
     /// The title row's search was edited: in Contacts and Files it filters the view's list

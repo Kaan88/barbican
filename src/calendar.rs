@@ -294,11 +294,6 @@ pub fn calendar_accounts(c: &Client) -> Vec<(String, String, bool)> {
     out
 }
 
-pub const EVENT_PROPS: [&str; 34] = ["id", "@type", "uid", "title", "description", "start", "duration", "timeZone", "showWithoutTime", "calendarIds",
-    "locations", "virtualLocations", "recurrenceRules", "excludedRecurrenceRules", "recurrenceOverrides", "recurrenceId", "status", "freeBusyStatus",
-    "privacy", "participants", "organizerCalendarAddress", "replyTo", "isOrigin", "alerts", "useDefaultAlerts", "due", "progress", "percentComplete",
-    "priority", "updated", "excludedRecurrenceIds", "keywords", "color", "sequence"];
-
 // ---------------- loading ----------------
 
 /// What a full load read: the calendars and events of every calendar account (ids namespaced),
@@ -339,8 +334,9 @@ pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
             Err(e) if is_primary => return Err(e),
             Err(_) => { complete = false; continue; }
         };
-        let props = json!(EVENT_PROPS.to_vec());
-        let got = match c.get_all("CalendarEvent/get", &acc, &ids, Some(&props)) {
+        // all properties: the local Stalwart (v1.2.1 fork) leaves recurrenceRules out of a get that
+        // names its properties, so every repeating event would show once
+        let got = match c.get_all("CalendarEvent/get", &acc, &ids, None) {
             Ok(v) => v,
             Err(e) if is_primary => return Err(e),
             Err(_) => { complete = false; continue; }

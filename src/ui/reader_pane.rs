@@ -132,7 +132,7 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         from,
         to: names(m, "to", me),
         cc: names(m, "cc", me),
-        date: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+        date: crate::mail::parse_time(&m["receivedAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
         subject: m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
         tags: tag_chips(m),
@@ -638,6 +638,10 @@ pub struct Look {
     pub focused: bool,
     pub pointer_in: bool,
     pub high_contrast: bool,
+    /// Settings > Appearance > Show toolbar labels (a single message: Reply and Move say their name).
+    pub labels: bool,
+    /// Settings > Composing > Quick reply: the reply bar under a conversation's open message.
+    pub quick_reply: bool,
 }
 
 /// The page's own side margin (main.rs page: messageSpacing auto/always).
@@ -966,7 +970,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let mut view = area;
     if top {
         let bar = Rect::new(area.x, area.y, area.w, m.toolbar_h);
-        let labels = rd.thread.is_empty();
+        let labels = rd.thread.is_empty() && look.labels;
         rd.geo.tools = toolbar(p, m, bar, look.back, labels);
         draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), labels);
         p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
@@ -1063,7 +1067,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the open message's card ends 14 + 1 under its content, the quick reply bar (62 high) follows
     let card_h = y + if conv { 15.0 } else { 0.0 } - card_top;
     let reply_y = card_top + card_h + 8.0;
-    let content_h = if conv { reply_y + 62.0 + 20.0 } else { y + 16.0 };
+    let quick = conv && look.quick_reply;
+    let content_h = if quick { reply_y + 62.0 + 20.0 } else if conv { card_top + card_h + 20.0 } else { y + 16.0 };
     rd.scroll.set_view((f64::from(view.w), f64::from(view.h)));
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
@@ -1097,7 +1102,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let labels = rd.thread.is_empty();
+        let labels = rd.thread.is_empty() && look.labels;
         let tools = toolbar(p, m, bar, look.back, labels);
         draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), labels);
         // on screen for the hits
@@ -1184,7 +1189,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
     if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
     // the quick reply bar under the open message (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
-    if conv {
+    if quick {
         let r = Rect::new(pad, reply_y, w - 2.0 * pad, 62.0);
         p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
         let me = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
