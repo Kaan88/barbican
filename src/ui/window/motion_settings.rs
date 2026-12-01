@@ -62,11 +62,12 @@ impl Shell {
         // a view change or a scroll makes new pixels: a running blend would ghost the old ones over them
         let now = (self.view, on, self.view_scroll());
         let was = self.sfx.scroll.replace((now.0, now.1, now.2.0, now.2.1));
-        if was.is_some_and(|w| (w.0, w.1) != (now.0, now.1) || (w.2, w.3) != now.2) {
+        let scrolled = was.is_some_and(|w| (w.0, w.1) != (now.0, now.1) || (w.2, w.3) != now.2);
+        if scrolled {
             let anim = cx.anim();
             for s in [&mut self.sfx.page, &mut self.sfx.menu, &mut self.sfx.content] { s.cancel(anim); }
         }
-        self.content_motion_begin(cx, p, f);
+        self.content_motion_begin(cx, p, f, scrolled);
         let (tab, open) = match self.settings_page.as_ref().filter(|_| on) {
             Some(page) => (Some(page.tab_id().to_string()), page.dropdown_open()),
             None => (None, false),
@@ -76,9 +77,9 @@ impl Shell {
         let anim = cx.anim();
         // a page replacing a page; the view changing to or from Settings has the view fade
         if let (Some(a), Some(b)) = (was_tab, tab.as_ref()) {
-            if a != *b { self.sfx.page.begin(anim, p, f.content); }
+            if a != *b && !scrolled { self.sfx.page.begin(anim, p, f.content); }
         }
-        if on && was_open != open && !self.sfx.page.running() {
+        if on && was_open != open && !scrolled && !self.sfx.page.running() {
             self.sfx.menu.begin(anim, p, f.content);
         }
     }
@@ -119,11 +120,13 @@ impl Shell {
         Some((self.view, h.finish()))
     }
 
-    fn content_motion_begin(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, f: &Frame) {
+    /// `scrolled`: the view's scroll moved this frame (a selection that revealed itself): the old
+    /// pixels are one scroll off, so no blend begins.
+    fn content_motion_begin(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, f: &Frame, scrolled: bool) {
         let key = self.content_key();
         let was = std::mem::replace(&mut self.sfx.content_key, key);
         if let (Some(a), Some(b)) = (was, key) {
-            if a.0 == b.0 && a.1 != b.1 { self.sfx.content.begin(cx.anim(), p, f.content); }
+            if a.0 == b.0 && a.1 != b.1 && !scrolled { self.sfx.content.begin(cx.anim(), p, f.content); }
         }
     }
 

@@ -150,7 +150,7 @@ fn removal_plan(old: &[String], new: &[String], old_heads: &[Option<String>], ne
                 let early = early_n as f32 * row_h + gone.len() as f32 * head_h;
                 if early > 0.0 {
                     out.push((format!("{HEAD}{id}"), early));
-                    if let Some(h) = gone.first() { ghosts.push((format!("{HEAD}{id}"), (*h).clone())); }
+                    if let Some(h) = gone.first().filter(|h| old_heads.get(from).and_then(|o| o.as_ref()) == Some(**h)) { ghosts.push((format!("{HEAD}{id}"), (*h).clone())); }
                 }
                 if own_n > 0 { out.push((id.clone(), own_n as f32 * row_h)); }
             }
