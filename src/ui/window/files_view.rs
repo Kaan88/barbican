@@ -42,8 +42,10 @@ impl Shell {
     pub(super) fn open_files(&mut self) {
         self.leave_settings();
         self.view = RailItem::Files;
+        self.search.clear();
         self.status.clear();
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
+        if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
         self.files_load(false);
         self.focus.focus(Fid::Files);
     }

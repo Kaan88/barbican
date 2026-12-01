@@ -37,8 +37,10 @@ impl Shell {
     pub(super) fn open_contacts(&mut self) {
         self.leave_settings();
         self.view = RailItem::Contacts;
+        self.search.clear();
         self.status.clear();
         if self.contacts.page.is_none() { self.contacts.page = Some(Page::new()); }
+        if let Some(p) = self.contacts.page.as_mut() { p.set_query(""); }
         self.contacts_load(false);
         self.focus.focus(Fid::Contacts);
     }
@@ -520,6 +522,7 @@ impl Shell {
         let on_side = focused && self.focus.is_focused(Fid::ContactsSide);
         if !self.contacts.loaded && !self.contacts.loading && !self.contacts.none && self.contacts.error.is_none() { self.contacts_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
+        self.contacts_photo();
         let cols = self.col;
         if let Some(page) = self.contacts.page.as_mut() { page.draw(p, &cols, side, f.content, &m, on, on_side); }
         if !self.status.is_empty() {
@@ -771,5 +774,41 @@ mod tests {
         contacts::delete_card(&c, &gid).expect("group deleted");
         assert_eq!(load(&c), before, "alice has the cards she had");
         assert!(contacts::groups().iter().all(|g| contacts::display_name(g) != "Probe group"));
+    }
+}
+
+impl Shell {
+    /// The title row's search hint for the view that is open.
+    pub(super) fn search_hint(&self) -> &'static str {
+        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", _ => "Search mail" }
+    }
+
+    /// The title row's search was edited: in Contacts and Files it filters the view's list
+    /// (true: handled, the mail search stays out of it).
+    pub(super) fn title_search_edited(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        let q = self.search.text().to_string();
+        match self.view {
+            RailItem::Contacts if self.contacts.page.is_some() => { if let Some(p) = self.contacts.page.as_mut() { p.set_query(&q); } }
+            RailItem::Files if self.files.page.is_some() => { if let Some(p) = self.files.page.as_mut() { p.query = q; p.refresh(); } }
+            _ => return false,
+        }
+        cx.request_redraw_all();
+        true
+    }
+}
+
+impl Shell {
+    /// A contact's photo kept on the server is fetched off the UI thread, then shown.
+    fn contacts_photo(&mut self) {
+        let Some((key, card)) = self.contacts.page.as_mut().and_then(|p| p.photo_wanted()) else { return };
+        let Some(c) = self.live() else { return };
+        std::thread::spawn(move || {
+            let r = contacts_x::load_photo(Some(&c), &card);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                if let Some(p) = sh.contacts.page.as_mut() { p.photo_loaded(key, r); p.refresh(); }
+                cx.request_redraw_all();
+            });
+        });
     }
 }

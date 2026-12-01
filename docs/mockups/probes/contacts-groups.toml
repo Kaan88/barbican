@@ -10,10 +10,11 @@ id = "C6.side-sel-h"
 pkg = "C6"
 kind = "span"
 axis = "y"
-at = [250, 336]
+at = [250, 262]
 token = "--on"
 ctol = 4
 expect = 28
+on_mock = { at = [250, 336] }
 tol = 1
 
 [[probe]]

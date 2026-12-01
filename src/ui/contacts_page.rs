@@ -21,6 +21,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::pane;
+use mdshared_ui::picture::Picture;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
 use serde_json::Value;
@@ -150,6 +151,7 @@ pub enum Mode {
 
 struct Detail {
     id: String,
+    photo_key: String,
     name: String,
     subtitle: String,
     chips: Vec<(String, bool)>,
@@ -187,6 +189,9 @@ pub struct Page {
     pub busy: Option<String>,
     detail: Option<Detail>,
     gdata: Option<GroupData>,
+    /// Photos by card id and its change stamp; None: the card has none that can be read.
+    photos: std::collections::HashMap<String, Option<Picture>>,
+    want_photo: Option<(String, Value)>,
     dupes: Vec<Vec<Value>>,
     folded: std::collections::HashSet<String>,
     pub hover: Option<Hit>,
@@ -214,7 +219,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new(),
             name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new(), suggest_at: 0,
-            confirm: None, note: None, busy: None, detail: None, gdata: None, dupes: vec![], folded: Default::default(),
+            confirm: None, note: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -262,7 +267,12 @@ impl Page {
         let mut chips: Vec<(String, bool)> = contacts_x::chips(&c).into_iter().map(|x| (x, false)).collect();
         chips.extend(contacts::groups_for(&id).into_iter().filter(|g| g.2).map(|g| (g.1, true)));
         let emails = contacts_x::detail_lines(&c, today).iter().filter(|l| l.act == "mail").map(|l| l.value.clone()).collect();
-        self.detail = Some(Detail { id: id.clone(), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines: contacts_x::detail_lines(&c, today), emails });
+        let photo_key = format!("{id}|{}", c["updated"].as_str().unwrap_or(""));
+        if !self.photos.contains_key(&photo_key) {
+            if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
+            else if c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo" && x["blobId"].is_string())) { self.want_photo = Some((photo_key.clone(), c.clone())); }
+        }
+        self.detail = Some(Detail { id: id.clone(), photo_key, name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines: contacts_x::detail_lines(&c, today), emails });
     }
 
     fn build_side(&mut self) {
@@ -994,8 +1004,12 @@ impl Page {
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
         let av = Rect::new(x, y, 80.0, 80.0);
-        p.rbox(av, (av.w * 0.23).round(), cols.tile(&d.name));
-        p.text_center(Face::Semibold, 38.0, av, &initials_of(&d.name), [255, 255, 255]);
+        if let Some(Some(pic)) = self.photos.get_mut(&d.photo_key) {
+            pic.draw(p, av, (av.w * 0.23).round(), 1.0);
+        } else {
+            p.rbox(av, (av.w * 0.23).round(), cols.tile(&d.name));
+            p.text_center(Face::Semibold, 38.0, av, &initials_of(&d.name), [255, 255, 255]);
+        }
         let tx = av.right() + 18.0;
         p.text(Face::Semibold, 24.0, tx, y + 18.0, &d.name, pal.text, x + w - tx);
         if !d.subtitle.is_empty() { p.text(Face::Ui, text, tx, y + 42.0, &d.subtitle, pal.muted, x + w - tx); }
@@ -1240,6 +1254,18 @@ impl Page {
     pub fn open_side_at(&mut self, i: usize) -> Act { self.side_at = i; self.open_side(i) }
     pub fn detail_name(&self) -> Option<String> { self.detail.as_ref().map(|d| d.name.clone()).or_else(|| self.gdata.as_ref().map(|g| g.name.clone())) }
     pub fn dupe_count(&self) -> usize { self.dupes.len() }
+    /// The title row's search: the list is filtered by it (the pane's own box shows it too).
+    pub fn set_query(&mut self, q: &str) {
+        self.search.field_mut().set_text(q);
+        contacts::search(q);
+        self.list_scroll = 0.0;
+        self.refresh();
+    }
+    /// A photo kept on the server that the window should fetch: (key, card).
+    pub fn photo_wanted(&mut self) -> Option<(String, Value)> { self.want_photo.take() }
+    pub fn photo_loaded(&mut self, key: String, r: Option<crate::ui_types::Raster>) {
+        self.photos.insert(key, r.and_then(|r| to_picture(&r)));
+    }
     pub fn write_all(&self) -> Act { Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()) }
 }
 
@@ -1306,6 +1332,21 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_photo_is_decoded_for_the_detail() {
+        use base64::Engine;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 10, 10, 255]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()));
+        contacts::install(vec![json!({"id": "b1", "name": "P"})], vec![json!({"id": "c1", "uid": "u1", "name": {"full": "Pia"}, "media": {"m1": {"kind": "photo", "uri": uri}}, "addressBookIds": {"b1": true}})]);
+        contacts::set_filter("");
+        contacts::search("");
+        let mut p = Page::new();
+        p.refresh();
+        assert!(p.photos.values().any(|x| x.is_some()));
+        assert!(p.photo_wanted().is_none());
+    }
+
+    #[test]
     fn delete_asks_first() {
         load();
         let mut p = Page::new();
@@ -1314,4 +1355,8 @@ mod tests {
         assert!(p.confirm.is_some());
         assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Delete("c1".into()));
     }
+}
+
+fn to_picture(r: &crate::ui_types::Raster) -> Option<Picture> {
+    mdshared_text::image::Image::new(r.width(), r.height(), r.as_raw().clone()).map(Picture::new)
 }

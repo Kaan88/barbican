@@ -188,6 +188,8 @@ pub struct Page {
     side_open: bool,
     /// The sidebar row the keyboard is on, and whether the sidebar has the keyboard (v27).
     nav_at: usize,
+    /// The title row's search text: only names containing it are listed.
+    pub query: String,
     pub side_on: bool,
     nav: Vec<Nav>,
     /// The mail-style storage meter at the sidebar's foot: (used, total).
@@ -222,7 +224,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
+            note: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -235,7 +237,7 @@ impl Page {
         let fs = crate::files_view::settings();
         let before = files::cwd();
         files::set_cwd(&self.cwd);
-        let (rows, ..) = files::listing(&fs, self.sort, "");
+        let (rows, ..) = files::listing(&fs, self.sort, &self.query);
         self.crumbs = files::crumbs();
         // the other page's folder is left as it was
         files::set_cwd(&before);

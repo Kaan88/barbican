@@ -1,0 +1,39 @@
+# Contacts, list and detail (light): the list pane 320 wide, 48 px rows, the selected row, the
+# editor's accent button absent, the detail's accent Email button.
+# steps unverified: written without running the app (no GUI in the lane that built the screen).
+mock = "contacts-list-detail"
+theme = "dark"
+demo = "mockups"
+steps = ["contacts open", "contacts select 0", "sleep 1"]
+
+[[probe]]
+id = "C6.list-edge"
+pkg = "C6"
+kind = "edge"
+axis = "x"
+line = 400
+from = 560
+to = 640
+token = "--line"
+ctol = 3
+expect = 604
+tol = 3
+
+[[probe]]
+id = "C6.row-sel-h"
+pkg = "C6"
+kind = "span"
+axis = "y"
+at = [560, 130]
+token = "--on"
+ctol = 4
+expect = 48
+tol = 1
+
+[[probe]]
+id = "C6.page-right"
+pkg = "C6"
+kind = "color"
+at = [1200, 700]
+token = "--page"
+tol = 3

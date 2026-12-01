@@ -1838,6 +1838,7 @@ impl Shell {
                 self.menu = None;
                 cx.request_redraw_all();
             }
+            FieldOutcome::Edited if self.title_search_edited(cx) => {}
             FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}
         }
@@ -2234,6 +2235,7 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.title, pal.title);
+        self.search.set_placeholder(self.search_hint());
         cx.frost(p, f.title);
         p.icon(icons::MAIL, m.mark_icon, 22.0, f.title.cy(), pal.accent);
         p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "mdmail", pal.text, m.mark_w - 44.0);
