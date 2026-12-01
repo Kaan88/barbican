@@ -742,7 +742,7 @@ impl Shell {
         self.reveal_selection(cx);
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
-            let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
+            let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
             let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
             return self.load_list(cx, filter, hits);
         }
@@ -1254,15 +1254,20 @@ impl Shell {
         self.m.radius = Metrics::DEFAULT.radius * r / 8.0;
     }
 
+    /// The page colour of the mail body in light mode: the theme's own (Warm, Cool), Light's when
+    /// the theme is dark (Always show emails in light mode). True when it changed.
+    fn sync_light_page(&self) -> bool {
+        crate::mailview::set_light_page(&light_page_hex(&self.col))
+    }
+
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
         self.apply_shape();
         cx.request_redraw_all();
         if colours.pal != self.col.pal {
-            let colours_page = colours.pal.page;
             self.col = colours;
-            let page_changed = !dark && crate::mailview::set_light_page(&format!("#{:02x}{:02x}{:02x}", colours_page[0], colours_page[1], colours_page[2]));
+            let page_changed = self.sync_light_page();
             if crate::set_dark(dark) || page_changed {
                 // the page carries the theme's colours (main.rs page): the open message is shown
                 // again in the new ones where it was scrolled to, an empty view takes the new page colour
@@ -2758,6 +2763,7 @@ impl App for Shell {
         post::attach(cx.proxy());
         cx.set_backdrop(Backdrop::Mica, &self.col.pal);
         crate::set_dark(self.dark());
+        self.sync_light_page();
         self.blink = platform::caret_blink_time();
         self.restore_window(cx);
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
@@ -3134,6 +3140,30 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
+    }
+}
+
+/// The hex of the light page for these colours (a dark theme uses Light's).
+fn light_page_hex(col: &Colours) -> String {
+    let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
+    format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
+}
+
+#[cfg(test)]
+mod light_page_tests {
+    use super::*;
+
+    #[test]
+    fn the_mail_page_follows_warm_and_cool_from_the_start() {
+        let warm = Colours::resolve("warm", Some(false), "theme", "");
+        assert_eq!(light_page_hex(&warm), "#fbf8f3");
+        crate::mailview::set_light_page(&light_page_hex(&warm));
+        assert_eq!(crate::mailview::light_page(), "#fbf8f3");
+        let cool = Colours::resolve("cool", Some(false), "theme", "");
+        assert_eq!(light_page_hex(&cool), "#f9fbfd");
+        // a dark theme keeps Light's page for light mode
+        let dark = Colours::resolve("dark", Some(true), "theme", "");
+        assert_eq!(light_page_hex(&dark), light_page_hex(&Colours::resolve("light", Some(false), "theme", "")));
     }
 }
 

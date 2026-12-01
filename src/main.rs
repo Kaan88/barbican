@@ -815,6 +815,16 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
     }
 }
 
+/// The filter of a search kept across a folder switch: it runs in the folder opened whatever the
+/// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
+pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
+    match (mailbox, text) {
+        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
+        (m, None) => folder_filter_for(m, None),
+    }
+}
+
 /// The filter of a typed search (Settings > Message list > Search in): "folder" looks in the open
 /// folder (all of them when none is open), anything else in every folder except Spam and Trash;
 /// an `in:` operator in the query always names its folder.
@@ -846,6 +856,12 @@ mod search_scope_tests {
         assert!(all.to_string().contains("inMailboxOtherThan") && !all.to_string().contains("inbox1"));
         // no folder open: the folder scope falls back to every folder
         assert!(!search_filter(None, "cats", "folder").to_string().contains("inbox1"));
+        // "all" goes through search_filter too, whatever folder is open
+        let via = search_filter(Some("inbox1"), "cats", "all");
+        assert_eq!(via, gsearch::global_mail_filter(&gsearch::parse("cats"), mail::role_id));
+        assert!(!via.to_string().contains("inbox1"));
+        // a search kept across a folder switch runs in the folder opened, scope all or not
+        assert!(folder_search_filter(Some("inbox1".into()), Some("cats".into())).to_string().contains("inbox1"));
     }
 }
 
