@@ -51,13 +51,15 @@ pub enum Timer {
     SendWait,
     /// Quitting waits this long for the draft save (old desktop.rs: 15 s).
     QuitWait,
+    /// The pointer rests on a folder of the tree: its list is prefetched (`window/preload.rs`).
+    Prefetch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 16] = [Timer::Toast, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 17] = [Timer::Prefetch, Timer::Toast, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -79,6 +81,7 @@ impl Timer {
             Timer::Toast => "mdmail.toast",
             Timer::SendWait => "mdmail.send-wait",
             Timer::QuitWait => "mdmail.quit-wait",
+            Timer::Prefetch => "mdmail.prefetch",
         }
     }
 
@@ -104,13 +107,14 @@ impl Timer {
             Timer::Toast => Duration::from_secs(6),
             Timer::SendWait => Duration::from_secs(60),
             Timer::QuitWait => Duration::from_secs(15),
+            Timer::Prefetch => Duration::from_millis(80),
         }
     }
 
     pub fn policy(self) -> Policy {
         match self {
             Timer::Push => Policy::Coalesce,
-            Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open => Policy::Debounce,
+            Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
             Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast => Policy::Once,
         }

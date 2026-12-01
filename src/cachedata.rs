@@ -86,6 +86,7 @@ pub fn forget_memory() {
     crate::avatars::forget_memory();
     crate::bimi::forget_all();
     crate::bodycache::with(|c| c.clear());
+    crate::listcache::with(|c| c.clear());
 }
 
 /// Call on the thread that owns the avatar cache. Invalidate in-flight requests

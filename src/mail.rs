@@ -977,7 +977,7 @@ fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) 
 
 /// Bulwark's unread-first Inbox (Mountain View layout, mvInboxType "unread-first"): the
 /// newest `mvUnreadSectionSize` unread messages on top, then the read ones. UI thread only.
-fn unread_first_size(filter: &Value) -> Option<usize> {
+pub fn unread_first_size(filter: &Value) -> Option<usize> {
     let p = crate::settings::Settings::load();
     if p.str("interfaceLayout", "default") != "mountain-view" || p.str("mvInboxType", "unread-first") != "unread-first" { return None; }
     let mb = filter["inMailbox"].as_str()?;
@@ -1219,6 +1219,36 @@ pub fn list_counts() -> (usize, usize) { LIST.with(|l| { let l = l.borrow(); (l.
 
 /// A list is being loaded and its first page has not landed.
 pub fn list_loading() -> bool { LIST.with(|l| l.borrow().loading) }
+
+/// The open list's first page as it is now (marks and syncs applied), for the preload cache
+/// (`listcache`) to show it again at once: its key's filter and unread-first size, the page and
+/// the unread section. None while a page loads, for a list with no rows or a search.
+pub fn first_page_snapshot() -> Option<(Value, Option<usize>, crate::jmap::ListPage, usize)> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        if l.loading || l.emails.is_empty() || !l.filter["text"].is_null() || l.filter["unified"] == true { return None; }
+        let n = page_size().max(l.section);
+        let emails: Vec<Value> = l.emails.iter().take(n).cloned().collect();
+        let threads = emails.iter().filter_map(|m| m["threadId"].as_str()).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
+        let s = l.sync.as_ref();
+        let page = crate::jmap::ListPage {
+            total: l.total, threads, emails,
+            query_state: s.map(|s| s.query.clone()), email_state: s.map(|s| s.email.clone()), thread_state: s.map(|s| s.thread.clone()),
+            can_calculate_changes: s.is_some(),
+        };
+        Some((l.filter.clone(), l.unread_first, page, l.section))
+    })
+}
+
+/// A first page that was fetched again behind a cached one (the same list, the generation the
+/// cached page was shown for): its rows replace the cached ones. False when another list was
+/// started meanwhile. UI thread; the caller rebuilds the rows keeping the place (`list_changed`).
+pub fn list_refreshed(c: &Client, generation: u64, res: Result<(crate::jmap::ListPage, usize), String>) -> bool {
+    // more pages were paged in meanwhile: the first page would cut them off
+    if LIST.with(|l| { let l = l.borrow(); l.generation != generation || l.emails.len() > page_size().max(l.section) }) { return false; }
+    if res.is_err() { return false; }
+    list_loaded(c, generation, res).is_some()
+}
 
 /// The ids of the loaded list.
 pub fn list_ids() -> Vec<String> {

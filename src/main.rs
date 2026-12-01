@@ -31,6 +31,7 @@ mod agent;
 mod ai;
 mod assistant;
 mod bodycache;
+mod listcache;
 mod cachedata;
 mod allday;
 mod calendar;

@@ -12,6 +12,8 @@ mod composing;
 mod contacts_view;
 mod files_view;
 mod list_head;
+mod motion;
+mod preload;
 mod reading;
 mod searching;
 mod settings_view;
@@ -29,7 +31,7 @@ use super::metrics::{dark_from, Colours, Metrics};
 use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
 use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
-use super::{background, demo, icons, post, shot, states, Msg};
+use super::{background, demo, icons, post, shot, skeleton, states, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::{self, WinButton};
@@ -223,6 +225,10 @@ pub struct Shell {
     sel_hidden: Vec<SelAct>,
     /// The demo's clock (fixed at its start, so the dates and pages agree) and its list.
     demo_now: i64,
+    /// The session whose folders the start-up preload has been started for (`window/preload.rs`).
+    preload_for: String,
+    /// What moves between frames (`window/motion.rs`).
+    fx: motion::Fx,
     demo_list: Option<DemoList>,
     /// The sign-in form and the server settings a sign-out resets.
     signin: SignIn,
@@ -363,6 +369,8 @@ impl Shell {
             head_menu: None,
             sel_hidden: Vec::new(),
             demo_now: 0,
+            preload_for: String::new(),
+            fx: motion::Fx::new(),
             demo_list: None,
             signin: SignIn::default(),
             srv: Default::default(),
@@ -459,6 +467,7 @@ impl Shell {
         self.clear_mail_view();
         self.folders_changed(cx);
         self.open_folder(cx, &demo::inbox(account));
+        self.prefetch_startup();
     }
 
     /// Start-up without the demo: restore the remembered session on a worker, then show its
@@ -691,6 +700,7 @@ impl Shell {
                 if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
                     self.folders_changed(cx);
                     if let Some(id) = inbox { self.open_folder(cx, &id); }
+                    self.prefetch_startup();
                 }
             }
             Err(e) => self.status = format!("Could not load the folders: {e}"),
@@ -746,38 +756,13 @@ impl Shell {
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        self.store_left_list();
         let load = mail::start_list(filter);
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
         self.close_reader(cx);
         self.reading = false;
-        match &self.session {
-            Session::Demo { account } => {
-                let account = *account;
-                let page = match &demo_list {
-                    Some(DemoList::Search(hits)) => demo::search_page(account, hits, 0, load.page, self.demo_now),
-                    Some(DemoList::Folder(id)) => demo::page(account, id, 0, load.page, self.demo_now),
-                    None => demo::page(account, "", 0, 0, self.demo_now),
-                };
-                self.demo_list = demo_list;
-                mail::list_landed_local(load.generation, page);
-                self.list_landed(cx);
-            }
-            Session::Live { client, .. } => {
-                let c = client.clone();
-                std::thread::spawn(move || {
-                    let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        if let Some(r) = mail::list_loaded(&c, load.generation, res) {
-                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}"); }
-                            sh.list_landed(cx);
-                        }
-                    });
-                });
-            }
-            _ => {}
-        }
+        self.land_first_page(cx, load, demo_list);
         cx.request_redraw_all();
     }
 
@@ -2567,7 +2552,7 @@ impl Shell {
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             p.fill(f.reader, pal.page);
-            states::reader_skeleton(p, &pal, &m, f.reader);
+            states::reader_skeleton(p, &pal, f.reader);
         } else if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
@@ -2603,12 +2588,15 @@ impl Shell {
         let (px, py) = self.content_pointer();
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
-        let empty = self.mlist.rows.is_empty() || self.forced == states::Forced::Empty;
-        let loading = self.forced == states::Forced::Loading || (self.mlist.rows.is_empty() && mail::list_loading());
+        let (empty, loading) = self.list_flags();
         if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in); }
-        // the mockups' loading and empty states (A5)
+        // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
+        // is due (before that the page stays blank: a fast load never shows one)
         if loading {
-            states::list_skeleton(p, &pal, body);
+            p.fill(body, pal.page);
+            if let Some(phase) = self.fx.list_skel {
+                skeleton::list(p, &self.col, &m, body, self.mlist.row_h(), m.list_head, self.fx.list_grouped.then_some("Today"), phase);
+            }
         } else if empty {
             let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
             let (glyph, heading, text) = if self.searching.is_some() {
@@ -2789,6 +2777,8 @@ impl App for Shell {
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
+                    // resting on a folder fetches its list ahead of the click
+                    if matches!(t, Some(Target::TreeRow(_))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
                 }
                 // the scrollbars widen under the pointer
                 let (lx, ly) = self.last_move;
@@ -2938,6 +2928,7 @@ impl App for Shell {
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
+            Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
@@ -3000,6 +2991,8 @@ impl App for Shell {
         cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
         let f = self.frame(cx);
         let pal = self.col.pal;
+        // what changed since the last frame is saved to blend from, before this one draws
+        self.motion_begin(cx, p, &f);
         p.fill(damage, pal.page);
         // each part is drawn only where the damage reaches it (the painter's clip is the damage)
         if meets(damage, f.title) { self.draw_title(cx, p, &f); }
@@ -3031,6 +3024,7 @@ impl App for Shell {
             if meets(damage, f.content) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc);
+                self.motion_content(cx, p);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
         }
@@ -3054,6 +3048,7 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        self.motion_end(cx, p, &f);
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }

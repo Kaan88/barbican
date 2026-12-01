@@ -265,10 +265,7 @@ impl Shell {
             self.head_geo.push((part, r));
             x += w + GAP;
         }
-        // a list on its way: said in the head, not only in a tooltip
-        if mail::list_loading() && refresh.x - GAP - x > 60.0 {
-            p.text_right(Face::Ui, m.text_small, refresh.x - GAP - 4.0, head.cy(), "Loading\u{2026}", pal.muted);
-        }
+        // (a list on its way shows its skeleton, not words)
         self.icon_button(p, refresh, HeadPart::Refresh, icons::RELOAD);
         self.icon_button(p, more, HeadPart::More, icons::MORE);
     }

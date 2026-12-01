@@ -337,7 +337,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     }
 }
 
-fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
+pub(super) fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
     p.fill(r, pal.page);
     p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() - 1.0, text, pal.muted, r.w - 32.0);
 }
@@ -352,8 +352,8 @@ struct RowState { selected: bool, hot: bool, pressed: bool, cursor: bool, ticks:
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
 fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState) {
     let pal = cols.pal;
-    let dense = r.h < 40.0;
-    let b = Rect::new(r.x + 6.0, r.y, r.w - 14.0, if dense { r.h } else { r.h - 2.0 });
+    let geo = super::skeleton::row_geo(r, m);
+    let (dense, b) = (geo.dense, geo.b);
     // while the rows show ticks the tick says which are selected (kit: no .on fill then)
     let on = st.selected && !st.ticks;
     if on {
@@ -371,7 +371,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
-    let right = b.right() - 10.0;
+    let right = geo.right;
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
         let y = b.cy();
@@ -392,23 +392,17 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         }
         return;
     }
-    let relaxed = r.h >= 84.0;
-    let pad = if relaxed { 13.0 } else { 9.0 };
-    let line = 19.0;
-    let y1 = b.y + pad + line / 2.0;
-    let y2 = y1 + line;
-    let y3 = y2 + line;
+    let [y1, y2, y3] = geo.lines;
     let x = if st.ticks {
         // the tick in place of the avatar (kit .tick: 16 px, top 8)
         let t = tick_rect(r);
         draw_tick(p, &pal, t, st.selected);
         t.right() + 12.0
     } else {
-        let side = if relaxed { 40.0 } else { m.list_avatar };
-        let av = Rect::new(b.x + 14.0, b.y + pad + 2.0, side, side);
+        let av = geo.avatar;
         // the letters of the first two words, as the reader and the switcher draw them
         draw_tile(p, cols, av, &row.sender, &super::reader_pane::initials(&row.sender));
-        av.right() + 12.0
+        geo.text_x
     };
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);

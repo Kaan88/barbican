@@ -104,8 +104,8 @@ pub fn command(line: &str) -> String {
             crate::notify::activate(crate::notify::Activation { action: args.first().copied().unwrap_or("open").into(), context: args.get(1).copied().unwrap_or("").into() });
             "ok".into()
         }
-        "cache-clear" => { crate::bodycache::with(|c| c.clear()); "ok".into() }
-        "cache" => crate::bodycache::with(|c| format!("bodies {} bytes {} shell false", c.len(), c.bytes())),
+        "cache-clear" => { crate::bodycache::with(|c| c.clear()); crate::listcache::with(|c| c.clear()); "ok".into() }
+        "cache" => crate::bodycache::with(|c| format!("bodies {} bytes {} shell false | {}", c.len(), c.bytes(), crate::listcache::with(|l| { let (h, m) = l.stats(); format!("lists {} bytes {} hits {h} misses {m}", l.len(), l.bytes()) }))),
         "update-check" => { if crate::updater::enabled() { crate::updater::check(true); "ok".into() } else { "updates are off in this profile".into() } }
         other => format!("unknown command {other}"),
     }
