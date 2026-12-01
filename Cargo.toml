@@ -72,7 +72,7 @@ webview2-com = "=0.39.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
-rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+rfd = { version = "0.15", default-features = false }
 
 [features]
 # the automation channel's writing test commands (rx-import / rx-find / rx-destroy); test builds only
