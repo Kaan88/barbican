@@ -263,7 +263,7 @@ impl Shell {
             // saved and sent through this one) and only a plain one (the composer has no rich text:
             // an HTML draft would lose its formatting and images)
             Ok((m, _, _)) if m["keywords"]["$draft"].as_bool() == Some(true) && self.composer.is_none() && self.view == RailItem::Mail
-                && self.draft_is_ours(id) && crate::compose::is_plain_draft(&m) => {
+                && self.draft_is_ours(id) && crate::compose::composer_draft(&m) => {
                 self.reader_closed();
                 self.compose_draft(cx, &m);
                 return cx.request_redraw_all();

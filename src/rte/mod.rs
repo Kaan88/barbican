@@ -6,6 +6,7 @@ pub mod editor;
 pub mod html;
 pub mod layout;
 pub mod model;
+pub mod quote;
 pub mod spell;
 
 use crate::ui_types::Raster;

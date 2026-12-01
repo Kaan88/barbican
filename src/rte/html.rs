@@ -692,9 +692,11 @@ pub fn export(doc: &Doc) -> String {
                 h.push_str(&format!("<div style=\"{al}\"><img {attrs} style=\"{style}max-width:100%;height:auto\"></div>"));
                 i += 1;
             }
-            Kind::Quoted { html, cite, .. } => {
+            Kind::Quoted { html, cite, open, .. } => {
                 if *cite {
-                    h.push_str(&format!("<blockquote type=\"cite\" style=\"margin:0 0 0 .8ex;border-left:2px solid #d4d4d8;padding-left:1ex\">{html}</blockquote>"));
+                    // an open quote is marked by a comment before it, so a saved draft opens it again
+                    if *open { h.push_str(OPEN_MARK); }
+                    h.push_str(&format!("<blockquote type=\"cite\" style=\"{QUOTE_STYLE}\">{html}</blockquote>"));
                 } else {
                     h.push_str(&format!("<div>{html}</div>"));
                 }
@@ -862,6 +864,14 @@ pub fn html_text(h: &str) -> String {
     to_text(&d)
 }
 
+/// The look of a quote's blockquote.
+pub const QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #d4d4d8;padding-left:1ex";
+/// Before the blockquote of a quote that was open when the draft was saved.
+const OPEN_MARK: &str = "<!--bb-open-->";
+
+/// `h` without the marks only a draft carries (a sent message has no use for them).
+pub fn without_marks(h: &str) -> String { h.replace(OPEN_MARK, "") }
+
 /// Import a whole message body (drafts): a top-level `<blockquote type="cite">`
 /// becomes the collapsible quoted block again.
 pub fn import_with_quotes(h: &str) -> Vec<Block> {
@@ -885,10 +895,12 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     }
     let Some(end) = end else { return import(h) };
     let after = lower[end..].find('>').map(|e| end + e + 1).unwrap_or(lower.len());
-    let mut blocks = import(&h[..a]);
+    let head = h[..a].trim_end();
+    let open = head.ends_with(OPEN_MARK);
+    let mut blocks = import(head.strip_suffix(OPEN_MARK).unwrap_or(head));
     while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     let inner = h[inner_start..end].to_string();
-    blocks.push(Block::new(Kind::Quoted { text: html_text(&inner), html: inner, open: false, cite: true }));
+    blocks.push(Block::new(Kind::Quoted { text: html_text(&inner), html: inner, open, cite: true }));
     let tail = import(&h[after..]);
     if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks

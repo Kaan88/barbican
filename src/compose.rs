@@ -515,6 +515,13 @@ pub fn is_plain_draft(m: &Value) -> bool {
         parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
 }
 
+/// Whether the composer can open draft `m`: a plain one, or an HTML one the composer itself made
+/// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
+/// out of the text, and the text it shows is the rest).
+pub fn composer_draft(m: &Value) -> bool {
+    is_plain_draft(m) || cid_html(m).contains(rte::html::QUOTE_STYLE)
+}
+
 fn draft_body(m: &Value) -> DraftBody {
     // a plain-text draft: JMAP lists its text/plain part as the HTML body too; read as HTML its
     // line breaks would be lost
@@ -603,7 +610,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             subject: f.subject.clone(),
             text: rte::to_text(),
             html: (!f.plain).then(rte::to_html),
-            inline: if f.plain { vec![] } else { outgoing_inline(rte::inline_images(), &s.quoted_inline) },
+            // the quote's own images go with it only while the quote is in the message
+            inline: if f.plain { vec![] } else { outgoing_inline(rte::inline_images(), &quoted_inline_of(&rte::doc(), &s.quoted_inline)) },
             attachments: s.attachments.clone(),
             in_reply_to: s.in_reply_to.clone(),
             references: s.references.clone(),
@@ -911,6 +919,7 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
         return SendCheck::Stop("Press Send again to send.".into());
     }
     o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
+    if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
     let held = HELD.with(|h| h.get());
     let verdict = gate(held, fp, intent, || pre_send_warning(&o, prefs, intent), || external_warning(&o, prefs, intent, &crate::own_addresses()));
     if let Err((stage, w)) = verdict {
