@@ -905,7 +905,9 @@ pub fn html_text_nested(h: &str) -> String {
             _ => {
                 let t = to_text(&Doc { blocks: vec![b] });
                 for l in t.split('\n') {
-                    out.push(if depth == 0 { l.to_string() } else if l.is_empty() { ">".repeat(depth) } else { format!("{} {l}", ">".repeat(depth)) });
+                    // RFC 3676: one "> " per level, ">" alone for an empty line
+                    let marks = "> ".repeat(depth);
+                    out.push(if depth == 0 { l.to_string() } else if l.is_empty() { marks.trim_end().to_string() } else { format!("{marks}{l}") });
                 }
             }
         }

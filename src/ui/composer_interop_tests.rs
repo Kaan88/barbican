@@ -306,14 +306,24 @@ fn client_reply(client: &str, n: usize, our_html: &str, our_text: &str, refs: &[
         "bodyValues": {"h": {"value": html}, "t": {"value": text + "\n"}}}), levels)
 }
 
-fn chain(order: &[&str], first: &str) {
+fn chain(order: &[&str], first: &str, via_draft: bool) {
     let mut m = fixture(first);
     let mut expect = depth(&html_of(&m));
     let mut said: Vec<String> = vec![];
     for (n, client) in order.iter().enumerate() {
         let bb = format!("bb-{n}");
-        let out = reply_to(&m, &bb, How::Fold);
+        let mut out = reply_to(&m, &bb, How::Fold);
+        if via_draft {
+            // the reply is saved as a draft and opened again before it is sent
+            let (mut c, _) = reopened(ComposeKind::Reply, &m, &bb);
+            c.sync_body();
+            let again = compose::outgoing(&c.form());
+            out.text = again.text;
+            out.html = again.html.map(|h| crate::rte::html::without_marks(&h));
+        }
         let (html, text) = (out.html.clone().unwrap(), out.text.clone());
+        assert!(!text.contains(">>"), "round {n}: levels are '> > '
+{text}");
         expect += 1;
         assert_eq!(depth(&html), expect, "round {n} ({client}): one level more than before");
         said.push(bb.clone());
@@ -334,14 +344,16 @@ fn chain(order: &[&str], first: &str) {
 
 #[test]
 fn six_rounds_with_gmail_nest_one_level_per_round() {
-    chain(&["gmail"; 6], "gmail");
+    chain(&["gmail"; 6], "gmail", false);
+    chain(&["gmail"; 6], "gmail", true);
 }
 
 #[test]
 fn mixed_chains_keep_every_clients_markup_nested_and_nothing_lost() {
-    chain(&["outlook", "gmail", "yahoo", "apple", "thunderbird", "proton", "fastmail", "gmail"], "outlook");
-    chain(&["gmail", "outlook", "gmail", "yahoo", "gmail", "fastmail"], "gmail-chain3");
-    chain(&["proton", "thunderbird", "apple"], "gmail-plain");
+    chain(&["outlook", "gmail", "yahoo", "apple", "thunderbird", "proton", "fastmail", "gmail"], "outlook", false);
+    chain(&["gmail", "outlook", "gmail", "yahoo", "gmail", "fastmail"], "gmail-chain3", false);
+    chain(&["proton", "thunderbird", "apple"], "gmail-plain", false);
+    chain(&["outlook", "gmail", "yahoo", "apple", "thunderbird", "proton", "fastmail", "gmail"], "outlook", true);
 }
 
 #[test]
@@ -448,5 +460,29 @@ fn forward_drafts_reopen_in_the_composer_with_their_original() {
         let h = out.html.expect(name);
         assert!(h.contains("Forwarded message") && h.contains(&html_of(&m)), "{name}: the original intact after reopen\n{h}");
         assert!(!crate::rte::html::without_marks(&h).contains("bb-"), "{name}: sending strips the draft marks");
+    }
+}
+
+#[test]
+fn a_saved_and_reopened_draft_sends_the_same_text_and_html() {
+    for name in ["gmail-chain3", "gmail", "outlook", "apple", "thunderbird", "gmail-plain"] {
+        let m = fixture(name);
+        let direct = reply_to(&m, "Mine.", How::Fold);
+        let (mut c, _) = reopened(ComposeKind::Reply, &m, "Mine.");
+        c.sync_body();
+        let again = compose::outgoing(&c.form());
+        let strip = |o: &crate::jmap::Outgoing| (o.text.clone(), o.html.clone().map(|h| crate::rte::html::without_marks(&h)));
+        let (dt, dh) = strip(&direct);
+        let (at, ah) = strip(&again);
+        // the same lines at the same depth (blank separators, rules and an image's alt text aside)
+        let core = |t: &str| t.lines().filter(|l| !l.trim_start_matches(['>', ' ', '_', '-']).is_empty() && !l.contains("[logo]")).map(String::from).collect::<Vec<_>>();
+        assert_eq!(core(&dt), core(&at), "{name}: the text part keeps its '> ' depth");
+        assert_eq!(dh, ah, "{name}: the HTML part is the same");
+        assert!(!at.contains(">>"), "{name}: levels are '> > ', not '>>'
+{at}");
+        // again, after a second save and reopen
+        let (mut c2, _) = reopened(ComposeKind::Reply, &m, "Mine.");
+        c2.sync_body();
+        assert_eq!(strip(&compose::outgoing(&c2.form())).0, at, "{name}: a second reopen sends what the first did");
     }
 }
