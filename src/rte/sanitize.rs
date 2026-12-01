@@ -129,20 +129,20 @@ fn number_unit(s: &str) -> Option<(f32, String)> {
     n.parse::<f32>().ok().map(|v| (v, unit))
 }
 
-/// A font size that stays readable: keywords (not `smaller`), px, pt and rem at a floor, and em
-/// or % never below 100% (they compound in nested elements, so a shrinking one could hide text).
+/// A font size that stays readable and cannot swell over its neighbours: the absolute keywords,
+/// px up to 48, pt up to 36, rem 0.8 to 3. Never em or % (they compound when nested).
 fn font_size_ok(v: &str) -> bool {
     let l = v.trim().to_ascii_lowercase();
-    if matches!(l.as_str(), "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "larger") { return true; }
+    if matches!(l.as_str(), "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large") { return true; }
     let Some((n, u)) = number_unit(&l) else { return false };
-    match u.as_str() { "px" => n >= 6.0, "pt" => n >= 4.5, "rem" => n >= 0.8, "em" => n >= 1.0, "%" => n >= 100.0, _ => false }
+    match u.as_str() { "px" => (6.0..=48.0).contains(&n), "pt" => (4.5..=36.0).contains(&n), "rem" => (0.8..=3.0).contains(&n), _ => false }
 }
 
+/// A line height of `normal` or a unitless number from 1 to 3: lines never overlap.
 fn line_height_ok(v: &str) -> bool {
     let l = v.trim().to_ascii_lowercase();
     if l == "normal" { return true; }
-    let Some((n, u)) = number_unit(&l) else { return false };
-    match u.as_str() { "" | "em" | "rem" => n >= 0.5, "px" => n >= 6.0, "pt" => n >= 4.5, "%" => n >= 50.0, _ => false }
+    matches!(number_unit(&l), Some((n, u)) if u.is_empty() && (1.0..=3.0).contains(&n))
 }
 
 /// Colours without alpha: 3 or 6 digit hex, names, rgb()/hsl() (and rgba()/hsla()) of exactly
@@ -196,7 +196,7 @@ fn style_value_ok(prop: &str, v: &str) -> bool {
         "text-decoration" | "text-decoration-line" => return decoration_ok(&l),
         p if p.starts_with("border") => { if !border_thin(&l) { return false; } }
         // keywords only: a length lifts or drops the text over its neighbours
-        "vertical-align" => { if l.chars().any(|c| c.is_ascii_digit()) { return false; } }
+        "vertical-align" => return matches!(l.trim(), "baseline" | "sub" | "super" | "top" | "middle" | "bottom"),
         _ => {}
     }
     if prop == "display" { return matches!(l.trim(), "block" | "inline" | "inline-block" | "table" | "table-row" | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-column" | "table-column-group" | "table-caption"); }
@@ -438,7 +438,8 @@ fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
             "colspan" | "rowspan" | "border" | "cellpadding" | "cellspacing" | "start" => numeric(&v),
             "width" | "height" => numeric(&v),
             "align" | "valign" => token_ok(&v),
-            "bgcolor" | "color" | "face" | "size" => !v.to_ascii_lowercase().contains("transparent") && (token_ok(&v) || (v.starts_with('#') && v.len() <= 7)),
+            "size" => matches!(v.trim(), "1" | "2" | "3" | "4" | "5" | "6" | "7"),
+            "bgcolor" | "color" | "face" => !v.to_ascii_lowercase().contains("transparent") && (token_ok(&v) || (v.starts_with('#') && v.len() <= 7)),
             "style" => {
                 let s = safe_style(&v);
                 if s.is_empty() { continue; }
@@ -600,7 +601,7 @@ mod tests {
         // ten nested shrinking spans cannot be built: no relative size below 100% passes
         let nested = format!("{}x{}", "<span style=\"font-size:80%\">".repeat(10), "</span>".repeat(10));
         assert!(!quoted(&nested).contains("font-size"));
-        for ok in ["font-size:14px", "font-size:1.1em", "font-size:100%", "font-size:12pt", "font-size:large", "color:#fff", "color:#336699", "color:rgb(1,2,3)", "color:rgb(1 2 3)", "color:hsl(10,20%,30%)", "color:red", "color:rgba(1,2,3)"] {
+        for ok in ["font-size:14px", "font-size:48px", "font-size:36pt", "font-size:2rem", "font-size:12pt", "font-size:large", "line-height:1.2", "line-height:normal", "color:#fff", "color:#336699", "color:rgb(1,2,3)", "color:rgb(1 2 3)", "color:hsl(10,20%,30%)", "color:red", "color:rgba(1,2,3)"] {
             assert!(quoted(&format!("<div style=\"{ok}\">d</div>")).contains(ok), "{ok}");
         }
     }
@@ -648,5 +649,36 @@ mod tests {
         assert_eq!(quoted("<p style=\"font:12px 'Segoe UI', Arial\">t</p>"), "<p style=\"font-size:12px;font-family:'Segoe UI', Arial\">t</p>");
         assert_eq!(quoted("<p style=\"font-family:'Segoe UI';color:red\">t</p>"), "<p style=\"font-family:'Segoe UI';color:red\">t</p>");
         assert_eq!(quoted("<p style=\"font-family:'unterminated;color:red\">t</p>"), "<p>t</p>");
+    }
+
+    #[test]
+    fn a_huge_font_in_a_small_line_cannot_paint_over_its_neighbours() {
+        for bad in [
+            "font-size:200px;line-height:0.5", "line-height:0.5", "line-height:6px", "line-height:120%", "line-height:1.5em", "line-height:0", "line-height:3.5", "line-height:0.99",
+            "font-size:49px", "font-size:37pt", "font-size:3.1rem", "font-size:120px", "font-size:1em", "font-size:100%", "font-size:1.1em", "font-size:larger", "font-size:smaller",
+            "vertical-align:10px", "vertical-align:50%", "vertical-align:text-top", "vertical-align:sub 4px",
+        ] {
+            let c = quoted(&format!("<div style=\"{bad}\">d</div>"));
+            for gone in ["line-height:0", "line-height:6", "line-height:1.5em", "line-height:120", "line-height:3.5", "font-size:49", "font-size:37", "font-size:3.1", "font-size:120", "font-size:1em",
+                "font-size:100%", "font-size:1.1em", "larger", "smaller", "vertical-align", "font-size:200"] {
+                assert!(!c.contains(gone), "{bad} -> {c}");
+            }
+        }
+        // the reviewer's vectors, as written
+        assert!(!quoted("<div style=\"font-size:200px;line-height:0.5\">XX</div>").contains("style="));
+        let c = quoted("<div style=\"line-height:6px\"><span style=\"font-size:120px;background-color:red\">XXXX</span></div>");
+        assert!(!c.contains("line-height") && !c.contains("120px") && c.contains("background-color:red"), "{c}");
+        // absolute sizes nest without compounding
+        let nested = format!("{}x{}", "<span style=\"font-size:48px\">".repeat(5), "</span>".repeat(5));
+        assert_eq!(quoted(&nested).matches("font-size:48px").count(), 5);
+        assert!(quoted("<div style=\"line-height:1.2;vertical-align:middle\">d</div>").contains("line-height:1.2;vertical-align:middle"));
+        // the font shorthand follows the same rules
+        assert_eq!(quoted("<p style=\"font:12px/1.2 Arial\">t</p>"), "<p style=\"font-size:12px;line-height:1.2;font-family:Arial\">t</p>");
+        assert_eq!(quoted("<p style=\"font:12px/6px Arial\">t</p>"), "<p>t</p>");
+        assert_eq!(quoted("<p style=\"font:200px Arial\">t</p>"), "<p>t</p>");
+        assert_eq!(quoted("<p style=\"font:1em Arial\">t</p>"), "<p>t</p>");
+        // <font size> is 1 to 7
+        assert!(quoted("<font size=\"3\">a</font>").contains("size=\"3\""));
+        for bad in ["0", "8", "+7", "-2", "99", "200px", "1e9"] { assert!(!quoted(&format!("<font size=\"{bad}\">a</font>")).contains("size="), "{bad}"); }
     }
 }
