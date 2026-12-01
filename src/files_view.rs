@@ -602,7 +602,7 @@ pub fn path_of(names: &[String]) -> String {
 
 /// A full date and time for the panel (Bulwark formatFullDate), in the list's style.
 pub fn full_date(t: chrono::DateTime<chrono::Local>, clock: &str) -> String {
-    t.format(&format!("%d %b %Y, {clock}")).to_string()
+    t.format(&format!("{}, {clock}", crate::settings::date_pattern(&crate::settings::date_locale(), true, false))).to_string()
 }
 
 // ---------------------------------------------------------------- listed nodes

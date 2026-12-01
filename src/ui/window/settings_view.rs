@@ -5,6 +5,13 @@ use super::*;
 use crate::ui::settings_page::{self as sp, Act, Page};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 
+/// The settings that change how a message list row reads: a change builds the rows again.
+const LIST_KEYS: [&str; 12] = [
+    "groupListByDate", "showPreview", "dateFormat", "dateLocale", "timeFormat", "showTagChips", "showAttachmentChips",
+    "showVerificationCodes", "tintListRowsByTag", "tintListRowsByAccount", "hideInlineImageAttachments",
+    "showAccountDot",
+];
+
 impl Shell {
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self) {
@@ -162,7 +169,8 @@ impl Shell {
     /// What the window read at start follows a saved change at once.
     fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
-            "theme" => {
+            // the colours and the shape follow at once, in every view (they all draw with `col` and `m`)
+            "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" => {
                 self.theme = settings::str_pref("theme", "dark");
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
@@ -176,6 +184,15 @@ impl Shell {
                 if !self.pane_off { self.selection_changed(cx); }
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
+            "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
+            // what the sidebar's rows show, and the badge in the window title and on the taskbar
+            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" => self.folders_changed(cx),
+            "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
+            // what a list row shows: the rows are built again from the same messages
+            k if LIST_KEYS.contains(&k) => {
+                self.mlist.rebuild(mail::list_rows());
+                self.mlist.set_row_h(mail::row_height(&settings::Settings::load()));
+            }
             _ => {}
         }
     }
@@ -188,7 +205,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on) { self.status = e; }
         }
-        for key in ["theme", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
         // the same page, read again (open_settings keeps it)
         if self.settings_page.is_some() { self.open_settings(); }
     }
@@ -262,6 +279,28 @@ impl Shell {
                     });
                 });
                 crate::trustbook::apply_pending(done, c);
+            }
+            // Contacts > Import / Export: the vCard file flows of the Contacts view
+            "contacts.import" => { self.open_contacts(); self.contacts_import_pick(); }
+            "contacts.export" => { self.open_contacts(); self.contacts_export(cx, None); }
+            // Composing > Default mail app
+            "mailapp.register" | "mailapp.unregister" => {
+                let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
+                crate::mailto::refresh_default();
+                self.status = r.unwrap_or_else(|e| e);
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+            }
+            // About > Updates (the default profile only)
+            "desktop.update.check" => {
+                if crate::updater::enabled() { crate::updater::check(true); self.status = "Checking for updates\u{2026}".into(); } else { self.status = crate::updater::NOT_THIS_PROFILE.into(); }
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+            }
+            "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
+            "desktop.update.restart" => {
+                match crate::updater::install_now() {
+                    Ok(()) => self.quit(cx),
+                    Err(e) => self.status = e,
+                }
             }
             k if k.starts_with("server.") && self.settings_page.as_ref().is_some_and(|p| p.waits_for_server()) => {
                 self.status = sp::SERVER_WAIT.into();

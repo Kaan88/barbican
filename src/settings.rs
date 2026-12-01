@@ -384,7 +384,11 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         // Bulwark UNREAD_SECTION_SIZES
         "mvUnreadSectionSize" => vec![(json!(5), "5 messages"), (json!(10), "10 messages"), (json!(15), "15 messages"), (json!(20), "20 messages"), (json!(25), "25 messages"), (json!(50), "50 messages")],
         "composePlacement" => vec![(json!("sidebar"), "In the sidebar"), (json!("rail"), "On the navigation rail"), (json!("floating"), "Floating button")],
-        "theme" => vec![(json!("light"), "Light"), (json!("dark"), "Dark"), (json!("system"), "System")],
+        "theme" => vec![(json!("system"), "System"), (json!("light"), "Light"), (json!("dark"), "Dark"), (json!("warm"), "Warm"), (json!("cool"), "Cool")],
+        // the accent: the brand's own, Windows', a swatch of the mockups, or a colour typed
+        ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
+        "cornerRadius" => RADII.iter().map(|(v, l)| (json!(v), *l)).collect(),
+        "menuShadow" => vec![(json!("none"), "None"), (json!("soft"), "Soft"), (json!("normal"), "Normal"), (json!("strong"), "Strong")],
         // Bulwark FONT_SIZES
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
             (json!("xx-large"), "Extra large (150%)"), (json!("xxx-large"), "Huge (175%)"), (json!("huge"), "Maximum (200%)")],
@@ -406,6 +410,44 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         _ => return None,
     })
 }
+
+/// Appearance > Colour: the key of the accent choice, and its custom colour.
+pub const ACCENT_KEY: &str = "accent";
+pub const ACCENT_CUSTOM_KEY: &str = "accentCustom";
+/// The accent choices: the value saved and the label. The swatches are the mockups' (settings-appearance).
+pub const ACCENTS: [(&str, &str); 10] = [
+    ("theme", "Default (brand)"), ("system", "Windows accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
+    ("#c42b1c", "Red"), ("#c8590a", "Orange"), ("#a0287a", "Magenta"), ("#4a5560", "Slate"), ("custom", "Custom colour"),
+];
+const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6, "Soft"), (8, "Default"), (10, "Round"), (12, "Rounder"), (16, "Roundest")];
+
+/// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
+/// nothing is worse than none). Each has the reason. A test keeps every other row with a key
+/// read by some code (`every_shown_row_is_read_somewhere`).
+pub const NOT_APPLICABLE: [(&str, &str); 19] = [
+    ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
+    ("proInterface", "an experimental Bulwark layout"),
+    ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
+    ("debugMode", "no log viewer; crashes are written by the crash guard"),
+    ("rtlEditingSupport", "the composer has no paragraph direction button yet"),
+    ("showOnboardingOnNewDevices", "no introductory tour in the desktop app"),
+    ("uiStyle", "Bulwark's web styles (Bento, Nordic); the look is the Theme and Accent rows"),
+    ("keepAppsLoaded", "the web app's tabs; the apps here are views of one window"),
+    ("swipeRightAction", "touch screens only"),
+    ("swipeLeftAction", "touch screens only"),
+    ("listColumns", "the message list has no table mode yet (needs the toolkit table in the list)"),
+    ("messageListOrderScope", "the list order presets are not offered, so there is no scope to choose"),
+    ("sidebarAccountSwitcher", "the same switch as 'Show account header in sidebar' (sidebarAccountHead)"),
+    ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
+    ("showSharedMailAccounts", "shared mailboxes are not listed in the sidebar yet"),
+    ("compactSharedMailboxes", "shared mailboxes are not listed in the sidebar yet"),
+    ("hoverActions", "the message list has no hover buttons yet"),
+    ("hoverActionsMode", "the message list has no hover buttons yet"),
+    ("hoverActionsCorner", "the message list has no hover buttons yet"),
+];
+
+/// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
+pub fn not_applicable(key: &str) -> bool { NOT_APPLICABLE.iter().any(|(k, _)| *k == key) }
 
 /// Bulwark ALL_HOVER_ACTIONS that mdmail's rows can run (the tag picker needs a menu).
 pub const HOVER_ACTIONS: [(&str, &str); 5] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read"), ("archive", "Archive"), ("spam", "Spam")];
@@ -576,6 +618,8 @@ impl Settings {
                 if let (Some(k), Some(kind)) = (r["key"].as_str().filter(|k| !k.is_empty()), r["kind"].as_str()) { out.insert(k.to_string(), kind.to_string()); }
             }
         }
+        // the custom accent's row only shows once "Custom colour" is chosen
+        out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
         let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
         let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
         for (id, ..) in empty.tab_list() {
@@ -650,7 +694,7 @@ impl Settings {
     /// Numeric pref; tolerates numbers stored as strings.
     pub fn int(&self, key: &str, default: i64) -> i64 { get_int(&self.prefs, key, default) }
 
-    fn tab_list(&self) -> Vec<(String, String, String, String, i32)> {
+    pub(crate) fn tab_list(&self) -> Vec<(String, String, String, String, i32)> {
         // id, label, group, icon, indent
         let mut out = vec![];
         for t in self.schema["tabs"].as_array().unwrap() {
@@ -705,6 +749,7 @@ impl Settings {
             let desc = &r["desc"].as_str().unwrap_or("").replace("{appName}", "mdmail");
             let key = r["key"].as_str().filter(|k| !k.is_empty()).or_else(|| key_for_label(label)).unwrap_or("");
             let (label, desc) = (label.as_str(), desc.as_str());
+            if not_applicable(key) { continue; }
             match kind {
                 "section" => out.push(row("section", "", label, desc)),
                 // Settings > Files: one synced object (Bulwark filesSettings, src/files_view.rs)
@@ -828,23 +873,22 @@ impl Settings {
                 let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
                     let opts = option_override(key).unwrap_or_default();
                     let cur = self.prefs.get(key).cloned();
-                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, _ => 0 });
+                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, "cornerRadius" => 4, "menuShadow" => 2, _ => 0 });
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
                     out.insert(1.min(out.len()), sel_pref("fontSize", "Text size", "Size of text across the app."));
-                }
-                if tab == "message_list" {
-                    // Bulwark hoverActions / hoverActionsMode / hoverActionsCorner
-                    out.push(row("section", "", "Hover actions", "The buttons that appear on a message when the pointer is over it."));
-                    let on = self.hover_actions();
-                    for (id, name) in HOVER_ACTIONS {
-                        out.push(toggle(&format!("hoverAction:{id}"), name, "", on.iter().any(|a| a == id)));
+                    // Colour and shape come after the schema rows, as the mockup orders the page
+                    let at = out.len();
+                    let mut look = vec![row("section", "", "Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.")];
+                    look.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
+                    if self.str(ACCENT_KEY, "theme") == "custom" {
+                        look.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
                     }
-                    out.push(sel_pref("hoverActionsMode", "Show them", "In the row replaces the time; floating shows them over a corner of the row."));
-                    if self.str("hoverActionsMode", "inline") == "floating" {
-                        out.push(sel_pref("hoverActionsCorner", "Corner", ""));
-                    }
+                    look.push(row("section", "", "Shape", "How round the corners are and how much popup menus lift off the page."));
+                    look.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
+                    look.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
+                    out.splice(at..at, look);
                 }
                 if tab == "composing" {
                     out.push(row("section", "", "Sending", ""));
@@ -1039,7 +1083,7 @@ impl Settings {
     }
 
     /// Value to store for a select row's chosen index.
-    pub fn select_value(&self, key: &str, index: i32) -> Value {
+    pub(crate) fn select_value(&self, key: &str, index: i32) -> Value {
         // the row's choices are WebView2 and Plain text; the stored numbers are 0 and 2 (ai.rs)
         if key == "desktop.renderMode" { return json!(crate::ai::render_mode_for_choice(index)); }
         if key.starts_with("ai.") || key.starts_with("desktop.") { return json!(index); }
@@ -1276,6 +1320,41 @@ mod tests {
 /// hot paths (admin tables, dashboard tooltips).
 pub fn h12() -> bool {
     current().get("timeFormat").and_then(|v| v.as_str()) == Some("12h")
+}
+
+/// Bulwark's "Date format region" (dateLocale): "auto" and "en-GB" write the day first, "en-US"
+/// the month first, "iso" year-month-day. Anything else is "auto".
+pub fn date_locale() -> String {
+    let l = str_pref("dateLocale", "auto");
+    if ["iso", "en-GB", "en-US"].contains(&l.as_str()) { l } else { "auto".into() }
+}
+
+/// chrono pattern of a calendar date in the chosen region; `year` adds the year, `weekday` the
+/// abbreviated weekday in front ("Tue 18 Nov 2026", "Tue Nov 18, 2026", "2026-11-18").
+pub fn date_pattern(locale: &str, year: bool, weekday: bool) -> String {
+    let day = match (locale, year) {
+        ("iso", true) => "%Y-%m-%d",
+        ("iso", false) => "%m-%d",
+        ("en-US", true) => "%b %-d, %Y",
+        ("en-US", false) => "%b %-d",
+        (_, true) => "%d %b %Y",
+        (_, false) => "%d %b",
+    };
+    if weekday { format!("%a {day}") } else { day.to_string() }
+}
+
+/// The all-numeric date of "Always full date" in the chosen region.
+pub fn numeric_date_pattern(locale: &str) -> &'static str {
+    match locale { "iso" => "%Y-%m-%d", "en-US" => "%m/%d/%Y", _ => "%d/%m/%Y" }
+}
+
+/// The time of day as the timeFormat setting writes it.
+pub fn clock_pattern(h12: bool) -> &'static str { if h12 { "%-I:%M %p" } else { "%H:%M" } }
+
+/// A message's date and time as the reader and the thread show it, following the date region and
+/// the time format: "Tue 18 Nov 2026, 14:03".
+pub fn long_stamp(t: &chrono::DateTime<chrono::Local>) -> String {
+    t.format(&format!("{}, {}", date_pattern(&date_locale(), true, true), clock_pattern(h12()))).to_string()
 }
 
 /// The running program's settings (the one object every settings change goes through), so a change

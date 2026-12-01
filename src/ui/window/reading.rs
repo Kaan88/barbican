@@ -190,7 +190,7 @@ impl Shell {
         let prefs = settings::snapshot();
         let Some((html, script, bg)) = crate::current_page(&prefs) else { return };
         if let Some(w) = self.web.as_mut() {
-            self.rx.seq = w.show(&html, script, bg);
+            self.rx.seq = w.show(&html, script, &bg);
             self.reader.web_waiting = true;
         }
     }
@@ -202,7 +202,7 @@ impl Shell {
         self.rx.msg = None;
         self.rx.closed.clear();
         self.risky_close();
-        if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); }
+        if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
     }
 
     /// Before the frame is drawn: a popup that just opened over the page takes its still first
@@ -1210,6 +1210,8 @@ impl Shell {
                 self.refresh_banners();
                 cx.request_redraw_all();
             }
+            // Settings > Reading > Attachment click action: a click saves it, or opens it
+            Part::Att(i) if settings::str_pref("mailAttachmentAction", "preview") == "download" => self.save_att(cx, i as usize),
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),

@@ -455,7 +455,7 @@ impl Shell {
         }
     }
 
-    fn contacts_import_pick(&mut self) {
+    pub(super) fn contacts_import_pick(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
         match contacts_x::read_import(&files) {
             Ok(plan) => { if let Some(p) = self.contacts.page.as_mut() { p.open_import(plan); } }
@@ -488,7 +488,7 @@ impl Shell {
         }
     }
 
-    fn contacts_export(&mut self, cx: &mut Cx<'_, Msg>, id: Option<String>) {
+    pub(super) fn contacts_export(&mut self, cx: &mut Cx<'_, Msg>, id: Option<String>) {
         let (cards, name) = match &id {
             Some(i) => match contacts::card(i) { Some(c) => { let n = contacts::display_name(&c); (vec![c], contacts_x::export_file_name(&n)) } None => return },
             None => (contacts_x::export_cards(), "contacts.vcf".to_string()),

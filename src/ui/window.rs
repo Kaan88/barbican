@@ -304,7 +304,7 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 
 impl Shell {
     pub fn new(demo: bool) -> Shell {
-        let m = Metrics::DEFAULT;
+        let m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
         let theme = settings::str_pref("theme", "dark");
         let system_dark = crate::platform::system_dark();
         let (mut side, mut list) = layout::splitters(&m);
@@ -313,7 +313,7 @@ impl Shell {
         if let Some(s) = &saved.list { list.apply_setting(s); }
         Shell {
             m,
-            col: Colours::new(dark_from(&theme, system_dark)),
+            col: Self::colours_for(&theme, system_dark),
             theme,
             system_dark,
             demo,
@@ -731,10 +731,21 @@ impl Shell {
     /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
-        if self.open.as_deref() != Some(id) { self.tab = Tab::All; }
+        let changed = self.open.as_deref() != Some(id);
+        if changed { self.tab = Tab::All; }
+        // Settings > Message list > Clear search when switching folders: off keeps the search and
+        // runs it again in the folder opened (the same folder, or an emptied search, still clears)
+        let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
+            && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
         self.tree.select_folder(id);
         self.open = Some(id.to_string());
         self.reveal_selection(cx);
+        if keep_search {
+            let text = self.searching.clone().unwrap_or_default();
+            let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
+            let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+            return self.load_list(cx, filter, hits);
+        }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
             self.search.field_mut().set_text("");
             self.timers.cancel(Timer::Search);
@@ -1217,21 +1228,57 @@ impl Shell {
         }
     }
 
+    /// The colours Settings > Appearance chooses: the theme, and the accent over it.
+    fn colours_for(theme: &str, system_dark: Option<bool>) -> Colours {
+        Colours::resolve(theme, system_dark, &settings::str_pref("accent", "theme"), &settings::str_pref("accentCustom", ""))
+    }
+
+    /// A menu's look: the corner radius and the shadow Settings > Appearance chose (the defaults
+    /// are the toolkit's own rounded look).
+    fn menu_look() -> mdshared_ui::menu::Look {
+        let mut a = mdshared_ui::appearance::Appearance::DEFAULT;
+        a.radius = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
+        a.shadow = Self::shadow_strength(&settings::str_pref("menuShadow", "normal"));
+        a.menu_look()
+    }
+
+    /// "none", "soft", "normal" or "strong" as the toolkit's shadow strength (1 is its own).
+    fn shadow_strength(name: &str) -> f32 {
+        match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
+    }
+
+    /// The look settings that are not colours: the corner radius of rows, buttons and menus (8 px
+    /// is the mockups'), and how strong the popup shadow is.
+    fn apply_shape(&mut self) {
+        let r = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
+        self.m.radius = Metrics::DEFAULT.radius * r / 8.0;
+    }
+
+    /// The page colour of the mail body in light mode: the theme's own (Warm, Cool), Light's when
+    /// the theme is dark (Always show emails in light mode). True when it changed.
+    fn sync_light_page(&self) -> bool {
+        crate::mailview::set_light_page(&light_page_hex(&self.col))
+    }
+
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
-        if dark != self.col.pal.dark {
-            self.col = Colours::new(dark);
-            if crate::set_dark(dark) {
+        let colours = Self::colours_for(&self.theme, self.system_dark);
+        self.apply_shape();
+        cx.request_redraw_all();
+        if colours.pal != self.col.pal {
+            self.col = colours;
+            let page_changed = self.sync_light_page();
+            if crate::set_dark(dark) || page_changed {
                 // the page carries the theme's colours (main.rs page): the open message is shown
                 // again in the new ones where it was scrolled to, an empty view takes the new page colour
                 match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                     Some((html, script, bg)) => if let Some(w) = self.web.as_mut() {
-                        self.rx.seq = w.reshow(&html, script, bg);
+                        self.rx.seq = w.reshow(&html, script, &bg);
                         self.reader.web_waiting = true;
                         // a still parked under a popup was the old theme: the page shows again
                         if !self.rx.covered { self.reader.show_still = false; }
                     },
-                    None => if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); },
+                    None => if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); },
                 }
             }
             cx.set_dark(dark);
@@ -1931,13 +1978,22 @@ impl Shell {
                 cx.request_redraw_all();
                 format!("head {want}")
             }
-            "theme" if ["light", "dark", "system"].contains(&rest) => {
+            // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
+            "accent" if !rest.is_empty() => {
+                let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
+                settings::Settings::put(settings::ACCENT_KEY, Some(Value::String(kind.into())));
+                if !custom.is_empty() { settings::Settings::put(settings::ACCENT_CUSTOM_KEY, Some(Value::String(custom.into()))); }
+                self.set_theme(cx);
+                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+                format!("accent {:?}", self.col.pal.accent)
+            }
+            "theme" if ["light", "dark", "system", "warm", "cool"].contains(&rest) => {
                 self.theme = rest.into();
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
                 format!("dark {}", self.dark())
             }
-            "theme" => "usage: theme light|dark|system".into(),
+            "theme" => "usage: theme light|dark|system|warm|cool".into(),
             "hover" | "click" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
@@ -2576,6 +2632,8 @@ impl Shell {
                 focused: self.focus.is_focused(Fid::Reader) && focused,
                 pointer_in: f.reader.contains(px, py),
                 high_contrast: hc,
+                labels: settings::bool_pref("showToolbarLabels", true),
+                quick_reply: settings::bool_pref("quickReplyEnabled", true),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
@@ -2705,6 +2763,7 @@ impl App for Shell {
         post::attach(cx.proxy());
         cx.set_backdrop(Backdrop::Mica, &self.col.pal);
         crate::set_dark(self.dark());
+        self.sync_light_page();
         self.blink = platform::caret_blink_time();
         self.restore_window(cx);
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
@@ -3049,7 +3108,10 @@ impl App for Shell {
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
-        if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        if let Some(m) = self.menu.as_mut() {
+            m.set_look(Self::menu_look());
+            m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
+        }
         self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
@@ -3078,6 +3140,30 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
+    }
+}
+
+/// The hex of the light page for these colours (a dark theme uses Light's).
+fn light_page_hex(col: &Colours) -> String {
+    let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
+    format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
+}
+
+#[cfg(test)]
+mod light_page_tests {
+    use super::*;
+
+    #[test]
+    fn the_mail_page_follows_warm_and_cool_from_the_start() {
+        let warm = Colours::resolve("warm", Some(false), "theme", "");
+        assert_eq!(light_page_hex(&warm), "#fbf8f3");
+        crate::mailview::set_light_page(&light_page_hex(&warm));
+        assert_eq!(crate::mailview::light_page(), "#fbf8f3");
+        let cool = Colours::resolve("cool", Some(false), "theme", "");
+        assert_eq!(light_page_hex(&cool), "#f9fbfd");
+        // a dark theme keeps Light's page for light mode
+        let dark = Colours::resolve("dark", Some(true), "theme", "");
+        assert_eq!(light_page_hex(&dark), light_page_hex(&Colours::resolve("light", Some(false), "theme", "")));
     }
 }
 
