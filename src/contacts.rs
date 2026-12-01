@@ -224,13 +224,26 @@ fn is_member(group: &Value, card: &Value) -> bool {
     group["members"].as_object().is_some_and(|m| m.iter().any(|(k, v)| *v == Value::Bool(true) && (bare(k) == id || (!uid.is_empty() && bare(k) == uid))))
 }
 
+/// The keyword that marks a favourite card. Bulwark has no favourite contacts, so this app
+/// picks `$favorite` (a JMAP-style system keyword, kept out of the categories).
+pub const FAVOURITE: &str = "$favorite";
+
+/// Whether the card is a favourite.
+pub fn is_favourite(c: &Value) -> bool { c["keywords"][FAVOURITE] == true }
+
+/// The categories of a card: its keywords but the favourite mark.
 fn keywords(c: &Value) -> Vec<String> {
+    keywords_all(c).into_iter().filter(|k| k != FAVOURITE).collect()
+}
+
+fn keywords_all(c: &Value) -> Vec<String> {
     c["keywords"].as_object().map(|o| o.iter().filter(|(_, v)| **v == Value::Bool(true)).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
 }
 
 fn in_filter(c: &Value, f: &str, groups: &[Value]) -> bool {
     if f.is_empty() { return true; }
     if f == "uncat" { return keywords(c).is_empty(); }
+    if f == "fav" { return is_favourite(c); }
     if let Some(k) = f.strip_prefix("kw:") { return keywords(c).iter().any(|x| x == k); }
     if let Some(b) = f.strip_prefix("book:") { return c["addressBookIds"][b] == true; }
     if let Some(g) = f.strip_prefix("group:") {
@@ -270,6 +283,7 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
     ST.with(|s| {
         let s = s.borrow();
         let mut v = vec![nav("all", "", "All contacts", "\u{E77B}", s.cards.len(), "")];
+        v.push(nav("fav", "", "Favourites", "\u{E734}", s.cards.iter().filter(|c| is_favourite(c)).count(), ""));
         // `depth` is the row's index within its section (the sidebar tints groups and lays
         // categories out as a two-column chip grid by it)
         for (i, b) in s.books.iter().enumerate() {

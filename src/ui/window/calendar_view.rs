@@ -33,8 +33,6 @@ pub(super) struct CalUi {
     again: bool,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
-    /// The search field says "Search calendar".
-    labelled: bool,
 }
 
 impl CalUi {
@@ -121,15 +119,6 @@ fn day_text(d: NaiveDate) -> String { d.format("%Y-%m-%d").to_string() }
 impl Shell {
     /// The Calendar screen is the view and has its page (it draws its own sidebar).
     pub(super) fn cal_on(&self) -> bool { self.view == RailItem::Calendar && self.cal.page.is_some() && !self.signed_out() }
-
-    /// The title row's search says what it searches on this screen.
-    pub(super) fn cal_search_label(&mut self) {
-        let on = self.cal_on();
-        if on != self.cal.labelled {
-            self.cal.labelled = on;
-            self.search.set_placeholder(if on { "Search calendar" } else { "Search mail" });
-        }
-    }
 
     /// The search field's text filters the events on screen.
     pub(super) fn cal_search(&mut self) {

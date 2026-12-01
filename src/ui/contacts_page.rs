@@ -1,0 +1,1416 @@
+//! The Contacts screen (Bulwark contacts-app; mockups contacts-list-detail, contacts-editor,
+//! contacts-groups): the sidebar (New contact, All contacts, address books, groups, categories,
+//! Duplicates, Import vCard), the list (search, letter headings), and the right pane: a contact's
+//! detail, a group, the duplicates, an import's summary, or the editor. The data is
+//! `crate::contacts` (AddressBook / ContactCard, JMAP for Contacts) and `crate::contacts_x`; this
+//! module only draws, hit-tests and turns presses and keys into [`Act`]s. The window's side
+//! (loading, the workers, the demo, the automation commands) is `window/contacts_view.rs`.
+
+pub mod editor;
+
+use super::icons;
+use super::layout;
+use super::list as mlist;
+use super::metrics::{Colours, Metrics};
+use crate::contacts::{self, ContactRow};
+use crate::contacts_x::{self, CtLine, ImportPlan, PhotoEdit};
+use editor::Editor;
+use mdshared_ui::controls::button;
+use mdshared_ui::controls::field::{self, FramedField};
+use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::host::{Cx, Event};
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::pane;
+use mdshared_ui::picture::Picture;
+use mdshared_ui::textfield::{FieldInput, FieldOutcome};
+use mdshared_ui::theme::Palette;
+use serde_json::Value;
+
+/// The list pane's width (the mockups' `.pane.list`).
+pub const LIST_W: f32 = 320.0;
+const PANE_HEAD: f32 = 44.0;
+const ROW_H: f32 = 48.0;
+const ROW_PITCH: f32 = 50.0;
+const HEAD_H: f32 = 26.0;
+const CARD_HEAD: f32 = 38.0;
+const LINE_H: f32 = 22.0;
+const PAD: f32 = 28.0;
+
+// icons the mockups use that the shared set does not have (16 grid, stroke)
+pub const MERGE: &str = "M3 3.5l5 5v5M13 3.5l-5 5";
+pub const GLOBE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM2 8h12M8 2c2 1.8 2.8 3.8 2.8 6S10 12.2 8 14c-2-1.8-2.8-3.8-2.8-6S6 3.8 8 2z";
+pub const CAKE: &str = "M3 13.5h10v-4H3zM3 9.5c1.3 0 1.3-1.2 2.6-1.2s1.3 1.2 2.7 1.2 1.3-1.2 2.6-1.2 1.3 1.2 2.1 1.2M8 8V5M8 2.8v.7";
+pub const PIN: &str = "M8 14s4.5-4 4.5-7.5a4.5 4.5 0 1 0-9 0C3.5 10 8 14 8 14zM6.5 6.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
+pub const COPY: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM3 10.5v-7a1 1 0 0 1 1-1h7";
+
+/// A name as the avatar letters (the first letters of the first two words).
+pub fn initials_of(name: &str) -> String {
+    let w: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
+    w.iter().flat_map(|c| c.to_uppercase()).collect()
+}
+
+/// What the pointer can hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    NewContact, SideRow(usize), SideHead(usize), SidePlus(usize),
+    Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
+    Email, Edit, More, Star, ShowAll, CopyLine(usize), WriteLine(usize),
+    GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
+    ConfirmYes, ConfirmNo,
+    DupMerge(usize), DupMergeAll,
+    ImportAll, ImportSkip, ImportCancel,
+    NameOk, NameCancel, NameField,
+    EdSave, EdCancel, EdKind(usize), EdRemove(usize), EdAdd(&'static str), EdPhoto, EdPhotoRemove, EdBook, EdGroups, EdInput(usize),
+}
+
+/// What a menu entry of the page does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuCmd {
+    SortLast, GroupLetter,
+    Import, ExportShown, ExportOne(String),
+    EditContact(String), DeleteContact(String),
+    /// A contact joins or leaves a group.
+    InGroup { contact: String, group: String, on: bool },
+    DeleteGroup(String), RenameGroup(String),
+    /// The editor: row `.0` takes kind `.1`.
+    Kind(usize, i32),
+    Book(String),
+    EdGroup(String),
+}
+
+/// A menu the page asks the window for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuItem { pub label: String, pub cmd: MenuCmd, pub checked: bool, pub danger: bool, pub sep: bool }
+
+fn mi(label: &str, cmd: MenuCmd) -> MenuItem { MenuItem { label: label.into(), cmd, checked: false, danger: false, sep: false } }
+
+/// The editor's Save: the form, the photo edit, the address book, the group changes.
+pub struct SaveJob { pub id: Option<String>, pub orig: Option<Value>, pub form: contacts_x::Form, pub fields: Vec<contacts_x::Field>, pub photo: PhotoEdit, pub book: Option<String>, pub groups: Vec<(String, bool)> }
+impl std::fmt::Debug for SaveJob { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "SaveJob({:?})", self.id) } }
+impl Clone for SaveJob { fn clone(&self) -> SaveJob { SaveJob { id: self.id.clone(), orig: self.orig.clone(), form: self.form.clone(), fields: self.fields.clone(), photo: self.photo.clone(), book: self.book.clone(), groups: self.groups.clone() } } }
+impl PartialEq for SaveJob { fn eq(&self, o: &SaveJob) -> bool { self.id == o.id && self.orig == o.orig } }
+
+/// What a press or a key asks of the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    None,
+    Redraw,
+    /// A key the page does not use.
+    Unused,
+    Say(String),
+    /// The filter or the search changed: nothing to fetch, the page reads the held contacts again.
+    Reload,
+    /// F5: read the address books and cards from the server again.
+    Refetch,
+    /// Write to these addresses (the composer, the existing call).
+    Write(Vec<String>),
+    Copy(String),
+    /// The editor's Save: the form, the photo edit, the address book, the group changes.
+    Save(Box<SaveJob>),
+    Delete(String),
+    NewGroup(String),
+    RenameGroup(String, String),
+    DeleteGroup(String),
+    Member { group: String, contact: String, on: bool },
+    /// Merge duplicate group `n` (None: all of them).
+    Merge(Option<usize>),
+    ImportPick,
+    ImportRun { skip: bool },
+    /// Export one contact (None: what the list shows).
+    Export(Option<String>),
+    PickPhoto,
+    /// The star: mark the contact a favourite (or not).
+    Favourite { id: String, on: bool },
+    /// "Show all" of the recent mail: Mail, searched for this address.
+    ShowMail(String),
+    Menu(Rect, Vec<MenuItem>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Side {
+    Head { title: String, plus: bool, folded: bool },
+    Row { filter: String, label: String, icon: &'static str, count: String },
+    Sep,
+    Tool { label: String, icon: &'static str, count: String, import: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Ent { Letter(String), Row(usize) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirm { Contact(String, String), Group(String, String) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NameFor { NewGroup, Rename(String) }
+
+/// Where the keyboard is inside the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kb { List, Search, Name, GroupAdd }
+
+pub enum Mode {
+    View,
+    Edit(Box<Editor>),
+    Import(ImportPlan),
+}
+
+struct Detail {
+    id: String,
+    photo_key: String,
+    name: String,
+    subtitle: String,
+    chips: Vec<(String, bool)>,
+    fav: bool,
+    /// Key of the recent-mail rows (the id and the addresses).
+    recent_key: String,
+    lines: Vec<CtLine>,
+    emails: Vec<String>,
+}
+
+struct GroupData {
+    id: String,
+    name: String,
+    book: String,
+    members: Vec<(String, String, String)>,
+}
+
+pub struct Page {
+    side: Vec<Side>,
+    pub rows: Vec<ContactRow>,
+    ents: Vec<Ent>,
+    /// The selected contact (its id).
+    pub sel: Option<String>,
+    /// A group's page is open (its id).
+    pub group: Option<String>,
+    pub mode: Mode,
+    pub kb: Kb,
+    pub search: FramedField,
+    pub search_input: FieldInput,
+    pub name_edit: Option<(NameFor, FramedField, FieldInput)>,
+    pub group_add: FramedField,
+    pub group_add_input: FieldInput,
+    suggest_at: usize,
+    pub confirm: Option<Confirm>,
+    /// Shown instead of the list: nothing loaded yet, no contacts.
+    pub note: Option<String>,
+    /// A running job ("Importing...").
+    pub busy: Option<String>,
+    detail: Option<Detail>,
+    gdata: Option<GroupData>,
+    /// Photos by card id and its change stamp; None: the card has none that can be read.
+    photos: std::collections::HashMap<String, Option<Picture>>,
+    want_photo: Option<(String, Value)>,
+    /// Recent mail by `Detail.recent_key`: (subject, date); the key asked for and not yet back.
+    recent: std::collections::HashMap<String, Vec<(String, String)>>,
+    recent_asked: std::collections::HashSet<String>,
+    want_recent: Option<(String, Vec<String>)>,
+    favs: std::collections::HashSet<String>,
+    dupes: Vec<Vec<Value>>,
+    folded: std::collections::HashSet<String>,
+    pub hover: Option<Hit>,
+    pressed: Option<Hit>,
+    hits: Vec<(Hit, Rect)>,
+    side_scroll: f32,
+    list_scroll: f32,
+    detail_scroll: f32,
+    side_area: Rect,
+    list_area: Rect,
+    detail_area: Rect,
+    detail_h: f32,
+    /// The side row the keyboard is on (an index into `side`).
+    pub side_at: usize,
+    menu_cmds: Vec<MenuCmd>,
+    /// A search box's rect, for the window's text routing.
+    search_rect: Rect,
+    name_rect: Rect,
+    gadd_rect: Rect,
+}
+
+impl Page {
+    pub fn new() -> Page {
+        Page {
+            side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
+            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new(),
+            name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new(), suggest_at: 0,
+            confirm: None, note: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
+            side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
+            search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
+        }
+    }
+
+    pub fn editing(&self) -> bool { matches!(self.mode, Mode::Edit(_)) }
+    pub fn filter(&self) -> String { contacts::current_filter() }
+
+    // ---------------- data ----------------
+
+    /// Reads the held contacts again: the sidebar, the list, the open detail.
+    pub fn refresh(&mut self) {
+        self.confirm = None;
+        self.build_side();
+        self.rows = contacts::contact_rows();
+        self.favs = contacts::cards().iter().filter(|c| contacts::is_favourite(c)).filter_map(|c| c["id"].as_str().map(String::from)).collect();
+        self.ents.clear();
+        for (i, r) in self.rows.iter().enumerate() {
+            if !r.header.is_empty() { self.ents.push(Ent::Letter(r.header.clone())); }
+            self.ents.push(Ent::Row(i));
+        }
+        if self.sel.as_ref().is_some_and(|s| !self.rows.iter().any(|r| &r.id == s)) { self.sel = None; }
+        if self.sel.is_none() && self.group.is_none() && !self.editing() { self.sel = self.rows.first().map(|r| r.id.clone()); }
+        if self.filter() == "dupes:" { self.dupes = contacts_x::dupe_groups(); } else { self.dupes.clear(); }
+        if let Some(g) = &self.group { if contacts::group_name(g).is_empty() { self.group = None; } }
+        self.load_detail();
+    }
+
+    fn load_detail(&mut self) {
+        self.detail = None;
+        self.gdata = None;
+        if let Some(g) = self.group.clone() {
+            let all = contacts::groups();
+            if let Some(gc) = all.iter().find(|x| x["id"] == g) {
+                let book = gc["addressBookIds"].as_object().and_then(|o| o.keys().next().cloned()).and_then(|b| contacts::book_info(&b).map(|x| x.0)).unwrap_or_default();
+                let members: Vec<(String, String, String)> = contacts::cards().iter().filter(|c| is_member(gc, c))
+                    .map(|c| (c["id"].as_str().unwrap_or("").to_string(), contacts::display_name(c), contacts::first(c, "emails", "address").unwrap_or_default())).collect();
+                self.gdata = Some(GroupData { id: g, name: contacts::display_name(gc), book, members });
+            }
+            return;
+        }
+        let Some(id) = self.sel.clone() else { return };
+        let Some(c) = contacts::card(&id) else { return };
+        let today = chrono::Local::now().date_naive();
+        // the address book(s) as outline chips, then the categories, then the groups
+        let mut chips: Vec<(String, bool)> = c["addressBookIds"].as_object().into_iter().flat_map(|o| o.iter().filter(|(_, v)| **v == true).filter_map(|(b, _)| contacts::book_info(b).map(|x| (x.0, false)))).collect();
+        chips.extend(contacts_x::chips(&c).into_iter().map(|x| (x, false)));
+        chips.extend(contacts::groups_for(&id).into_iter().filter(|g| g.2).map(|g| (g.1, true)));
+        let emails: Vec<String> = contacts_x::detail_lines(&c, today).iter().filter(|l| l.act == "mail").map(|l| l.value.clone()).collect();
+        let photo_key = format!("{id}|{}", c["updated"].as_str().unwrap_or(""));
+        if !self.photos.contains_key(&photo_key) {
+            if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
+            else if c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo" && x["blobId"].is_string())) { self.want_photo = Some((photo_key.clone(), c.clone())); }
+        }
+        let recent_key = format!("{id}|{}", emails.join(","));
+        if !emails.is_empty() && !self.recent.contains_key(&recent_key) && self.recent_asked.insert(recent_key.clone()) { self.want_recent = Some((recent_key.clone(), emails.clone())); }
+        self.detail = Some(Detail { id: id.clone(), photo_key, fav: contacts::is_favourite(&c), recent_key, name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines: contacts_x::detail_lines(&c, today), emails });
+    }
+
+    fn build_side(&mut self) {
+        let (nav, _) = contacts::nav_rows();
+        let mut v: Vec<Side> = vec![];
+        let mut dupes = None;
+        let mut keywords = false;
+        let head = |v: &mut Vec<Side>, folded: &std::collections::HashSet<String>, title: &str, plus: bool| v.push(Side::Head { title: title.into(), plus, folded: folded.contains(title) });
+        for r in nav {
+            let count = if r.count == "0" && r.kind != "all" { String::new() } else { r.count.clone() };
+            match r.kind.as_str() {
+                "all" => v.push(Side::Row { filter: String::new(), label: r.label, icon: icons::CONTACTS, count }),
+                "fav" => v.push(Side::Row { filter: "fav".into(), label: r.label, icon: icons::STAR, count }),
+                "book" => {
+                    if !r.header.is_empty() { head(&mut v, &self.folded, "Address books", false); }
+                    if self.folded.contains("Address books") { continue; }
+                    let work = r.label.to_lowercase().contains("work");
+                    v.push(Side::Row { filter: format!("book:{}", r.id), label: r.label, icon: if work { icons::BUILDING } else { icons::USER }, count });
+                }
+                "group" => {
+                    if !r.header.is_empty() { head(&mut v, &self.folded, "Groups", true); }
+                    if self.folded.contains("Groups") { continue; }
+                    v.push(Side::Row { filter: format!("group:{}", r.id), label: r.label, icon: icons::PEOPLE, count });
+                }
+                "section" => head(&mut v, &self.folded, "Groups", true),
+                "dupes" => dupes = Some(r.count),
+                "keyword" => {
+                    if !keywords { head(&mut v, &self.folded, "Categories", false); keywords = true; }
+                    if self.folded.contains("Categories") { continue; }
+                    v.push(Side::Row { filter: format!("kw:{}", r.id), label: r.label, icon: icons::TAG, count });
+                }
+                "uncat" if keywords && !self.folded.contains("Categories") => v.push(Side::Row { filter: "uncat".into(), label: r.label, icon: icons::TAG, count }),
+                _ => {}
+            }
+        }
+        v.push(Side::Sep);
+        if let Some(n) = dupes { v.push(Side::Tool { label: "Duplicates".into(), icon: MERGE, count: n, import: false }); }
+        v.push(Side::Tool { label: "Import vCard".into(), icon: icons::DOWNLOAD, count: String::new(), import: true });
+        self.side = v;
+        if self.side_at >= self.side.len() { self.side_at = 0; }
+    }
+
+    fn side_selected(&self, i: usize) -> bool {
+        match &self.side[i] {
+            Side::Row { filter, .. } => match &self.group {
+                Some(g) => *filter == format!("group:{g}"),
+                None => *filter == self.filter(),
+            },
+            Side::Tool { import: false, .. } => self.filter() == "dupes:",
+            _ => false,
+        }
+    }
+
+    fn side_target(&self, i: usize) -> bool { matches!(self.side.get(i), Some(Side::Row { .. } | Side::Tool { .. })) }
+
+    /// Opens a sidebar row: a filter, a group's page, the duplicates, or the import.
+    fn open_side(&mut self, i: usize) -> Act {
+        self.confirm = None;
+        match self.side.get(i).cloned() {
+            Some(Side::Row { filter, .. }) => {
+                if let Mode::Edit(_) = self.mode { self.mode = Mode::View; }
+                if let Some(g) = filter.strip_prefix("group:") {
+                    contacts::set_filter("");
+                    self.group = Some(g.to_string());
+                } else {
+                    contacts::set_filter(&filter);
+                    self.group = None;
+                    self.sel = None;
+                }
+                self.list_scroll = 0.0;
+                self.detail_scroll = 0.0;
+                self.refresh();
+                Act::Reload
+            }
+            Some(Side::Tool { import: false, .. }) => {
+                if let Mode::Edit(_) = self.mode { self.mode = Mode::View; }
+                contacts::set_filter("dupes:");
+                self.group = None;
+                self.sel = None;
+                self.refresh();
+                Act::Reload
+            }
+            Some(Side::Tool { import: true, .. }) => Act::ImportPick,
+            Some(Side::Head { title, .. }) => {
+                if !self.folded.remove(&title) { self.folded.insert(title); }
+                self.build_side();
+                Act::Redraw
+            }
+            _ => Act::None,
+        }
+    }
+
+    pub fn select(&mut self, id: &str) {
+        self.sel = Some(id.to_string());
+        self.group = None;
+        self.confirm = None;
+        self.detail_scroll = 0.0;
+        if let Mode::Edit(_) = self.mode { self.mode = Mode::View; }
+        self.load_detail();
+        self.reveal();
+    }
+
+    fn sel_row(&self) -> Option<usize> { let s = self.sel.as_ref()?; self.rows.iter().position(|r| &r.id == s) }
+
+    fn ent_y(&self, k: usize) -> (f32, f32) {
+        let mut y = 0.0;
+        for (i, e) in self.ents.iter().enumerate() {
+            let h = match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => ROW_PITCH };
+            if i == k { return (y, h); }
+            y += h;
+        }
+        (y, 0.0)
+    }
+
+    fn reveal(&mut self) {
+        let Some(r) = self.sel_row() else { return };
+        let Some(k) = self.ents.iter().position(|e| *e == Ent::Row(r)) else { return };
+        let (y, h) = self.ent_y(k);
+        let view = self.list_area.h.max(100.0);
+        if y < self.list_scroll { self.list_scroll = y; } else if y + h > self.list_scroll + view { self.list_scroll = y + h - view; }
+    }
+
+    // ---------------- editor entry points ----------------
+
+    pub fn start_new(&mut self) {
+        self.confirm = None;
+        self.mode = Mode::Edit(Box::new(Editor::new(None)));
+        self.kb = Kb::List;
+    }
+
+    pub fn start_edit(&mut self) {
+        let Some(id) = self.sel.clone() else { return };
+        if self.group.is_some() { return; }
+        let Some(c) = contacts::card(&id) else { return };
+        self.confirm = None;
+        self.mode = Mode::Edit(Box::new(Editor::new(Some(&c))));
+    }
+
+    pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); self.confirm = None; }
+
+    pub fn close_editor(&mut self) { if self.editing() { self.mode = Mode::View; } }
+
+    fn save(&mut self) -> Act {
+        let Mode::Edit(ed) = &mut self.mode else { return Act::None };
+        match ed.collect() {
+            Ok((form, fields)) => Act::Save(Box::new(SaveJob {
+                id: ed.orig.as_ref().and_then(|o| o["id"].as_str().map(String::from)), orig: ed.orig.clone(), form, fields,
+                photo: ed.photo.clone(), book: ed.book.clone(), groups: ed.group_changes(),
+            })),
+            Err(_) => Act::Redraw,
+        }
+    }
+
+    pub fn photo_picked(&mut self, mime: String, bytes: Vec<u8>) { if let Mode::Edit(ed) = &mut self.mode { ed.set_photo(mime, bytes); } }
+
+    // ---------------- menus ----------------
+
+    pub fn take_menu(&mut self, items: &[MenuItem]) { self.menu_cmds = items.iter().map(|i| i.cmd.clone()).collect(); }
+    pub fn menu_cmd(&self, i: usize) -> Option<MenuCmd> { self.menu_cmds.get(i).cloned() }
+
+    pub fn menu_pick(&mut self, cmd: MenuCmd) -> Act {
+        match cmd {
+            MenuCmd::SortLast => { let on = crate::settings::bool_pref("sortContactsByLastName", false); crate::settings::set_pref("sortContactsByLastName", Value::Bool(!on)); self.refresh(); Act::Redraw }
+            MenuCmd::GroupLetter => { let on = crate::settings::bool_pref("groupContactsByLetter", true); crate::settings::set_pref("groupContactsByLetter", Value::Bool(!on)); self.refresh(); Act::Redraw }
+            MenuCmd::Import => Act::ImportPick,
+            MenuCmd::ExportShown => Act::Export(None),
+            MenuCmd::ExportOne(id) => Act::Export(Some(id)),
+            MenuCmd::EditContact(id) => { self.select(&id); self.start_edit(); Act::Redraw }
+            MenuCmd::DeleteContact(id) => { let n = contacts::card(&id).map(|c| contacts::display_name(&c)).unwrap_or_default(); self.confirm = Some(Confirm::Contact(id, n)); Act::Redraw }
+            MenuCmd::InGroup { contact, group, on } => Act::Member { group, contact, on },
+            MenuCmd::DeleteGroup(id) => { let n = contacts::group_name(&id); self.confirm = Some(Confirm::Group(id, n)); Act::Redraw }
+            MenuCmd::RenameGroup(id) => { self.begin_name(NameFor::Rename(id)); Act::Redraw }
+            MenuCmd::Kind(i, k) => { if let Mode::Edit(ed) = &mut self.mode { ed.set_kind(i, k); } Act::Redraw }
+            MenuCmd::Book(b) => { if let Mode::Edit(ed) = &mut self.mode { ed.book = Some(b); } Act::Redraw }
+            MenuCmd::EdGroup(g) => { if let Mode::Edit(ed) = &mut self.mode { ed.toggle_group(&g); } Act::Redraw }
+        }
+    }
+
+    fn begin_name(&mut self, what: NameFor) {
+        let mut f = FramedField::new().with_placeholder("Group name");
+        if let NameFor::Rename(id) = &what { f.field_mut().set_text(&contacts::group_name(id)); f.field_mut().select_all(); }
+        self.name_edit = Some((what, f, FieldInput::new()));
+        self.kb = Kb::Name;
+    }
+
+    fn commit_name(&mut self) -> Act {
+        let Some((what, f, _)) = self.name_edit.take() else { return Act::None };
+        self.kb = Kb::List;
+        let name = f.text().trim().to_string();
+        if name.is_empty() { return Act::Redraw; }
+        match what { NameFor::NewGroup => Act::NewGroup(name), NameFor::Rename(id) => Act::RenameGroup(id, name) }
+    }
+
+    fn more_menu(&self, anchor: Rect) -> Act {
+        let Some(d) = &self.detail else { return Act::None };
+        let mut v = vec![mi("Edit", MenuCmd::EditContact(d.id.clone())), mi("Export as vCard", MenuCmd::ExportOne(d.id.clone()))];
+        let gs = contacts::groups_for(&d.id);
+        for (k, (g, name, on)) in gs.iter().enumerate() {
+            let mut it = mi(&format!("In group: {name}"), MenuCmd::InGroup { contact: d.id.clone(), group: g.clone(), on: !on });
+            it.checked = *on;
+            it.sep = k == 0;
+            v.push(it);
+        }
+        let mut del = mi("Delete contact", MenuCmd::DeleteContact(d.id.clone()));
+        del.danger = true;
+        del.sep = true;
+        v.push(del);
+        Act::Menu(anchor, v)
+    }
+
+    fn list_more_menu(&self, anchor: Rect) -> Act {
+        let mut imp = mi("Import vCard\u{2026}", MenuCmd::Import);
+        imp.sep = false;
+        Act::Menu(anchor, vec![imp, mi("Export the list as vCard", MenuCmd::ExportShown)])
+    }
+
+    fn sort_menu(&self, anchor: Rect) -> Act {
+        let mut a = mi("Sort by last name", MenuCmd::SortLast);
+        a.checked = crate::settings::bool_pref("sortContactsByLastName", false);
+        let mut b = mi("Group by letter", MenuCmd::GroupLetter);
+        b.checked = crate::settings::bool_pref("groupContactsByLetter", true);
+        Act::Menu(anchor, vec![a, b])
+    }
+
+    fn group_more_menu(&self, anchor: Rect) -> Act {
+        let Some(g) = &self.gdata else { return Act::None };
+        let mut del = mi("Delete group", MenuCmd::DeleteGroup(g.id.clone()));
+        del.danger = true;
+        Act::Menu(anchor, vec![mi("Rename group", MenuCmd::RenameGroup(g.id.clone())), del])
+    }
+
+    // ---------------- pointer ----------------
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        let h = self.hit(x, y);
+        let changed = h != self.hover;
+        self.hover = h;
+        changed
+    }
+
+    pub fn press(&mut self, x: f32, y: f32) -> Act {
+        let h = self.hit(x, y);
+        self.pressed = h;
+        match h {
+            Some(Hit::Search) => { self.kb = Kb::Search; Act::Redraw }
+            Some(Hit::NameField) => { self.kb = Kb::Name; Act::Redraw }
+            Some(Hit::GroupAdd) => { self.kb = Kb::GroupAdd; Act::Redraw }
+            Some(Hit::ListRow(i)) => {
+                self.kb = Kb::List;
+                if let Some(id) = self.rows.get(i).map(|r| r.id.clone()) { self.select(&id); }
+                Act::Redraw
+            }
+            Some(Hit::EdInput(n)) => { if let Mode::Edit(ed) = &mut self.mode { ed.kb = editor::Kb::Input(n); } Act::Redraw }
+            Some(_) => Act::Redraw,
+            None => Act::None,
+        }
+    }
+
+    pub fn release(&mut self, x: f32, y: f32) -> Act {
+        let Some(p) = self.pressed.take() else { return Act::None };
+        if self.hit(x, y) != Some(p) { return Act::Redraw; }
+        let rect = self.hits.iter().rev().find(|(h, _)| *h == p).map(|x| x.1).unwrap_or_default();
+        match p {
+            Hit::NewContact => { self.start_new(); Act::Redraw }
+            Hit::SideRow(i) | Hit::SideHead(i) => { self.side_at = i; self.open_side(i) }
+            Hit::SidePlus(_) => { self.begin_name(NameFor::NewGroup); Act::Redraw }
+            Hit::SearchClear => { self.search.field_mut().clear(); contacts::search(""); self.refresh(); Act::Reload }
+            Hit::SortBtn => self.sort_menu(rect),
+            Hit::MoreBtn => self.list_more_menu(rect),
+            Hit::Email => Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()),
+            Hit::Edit => { self.start_edit(); Act::Redraw }
+            Hit::More => self.more_menu(rect),
+            Hit::Star => self.detail.as_ref().map(|d| Act::Favourite { id: d.id.clone(), on: !d.fav }).unwrap_or(Act::None),
+            Hit::ShowAll => self.detail.as_ref().and_then(|d| d.emails.first().cloned()).map(Act::ShowMail).unwrap_or(Act::None),
+            Hit::CopyLine(i) => self.detail.as_ref().and_then(|d| d.lines.get(i)).map(|l| Act::Copy(l.value.clone())).unwrap_or(Act::None),
+            Hit::WriteLine(i) => match self.detail.as_ref().and_then(|d| d.lines.get(i)) {
+                Some(l) if l.act == "mail" => Act::Write(vec![l.value.clone()]),
+                Some(l) if l.act == "url" => { crate::platform::open_url(&l.value); Act::None }
+                _ => Act::None,
+            },
+            Hit::GroupEmail => Act::Write(self.gdata.as_ref().map(|g| g.members.iter().filter(|m| !m.2.is_empty()).map(|m| m.2.clone()).collect()).unwrap_or_default()),
+            Hit::GroupRename => { if let Some(g) = self.gdata.as_ref().map(|g| g.id.clone()) { self.begin_name(NameFor::Rename(g)); } Act::Redraw }
+            Hit::GroupMore => self.group_more_menu(rect),
+            Hit::GroupRemove(i) => match self.gdata.as_ref().and_then(|g| g.members.get(i).map(|m| (g.id.clone(), m.0.clone()))) {
+                Some((group, contact)) => Act::Member { group, contact, on: false },
+                None => Act::None,
+            },
+            Hit::Suggest(i) => self.add_suggested(i),
+            Hit::ConfirmYes => match self.confirm.take() {
+                Some(Confirm::Contact(id, _)) => Act::Delete(id),
+                Some(Confirm::Group(id, _)) => Act::DeleteGroup(id),
+                None => Act::None,
+            },
+            Hit::ConfirmNo => { self.confirm = None; Act::Redraw }
+            Hit::DupMerge(n) => Act::Merge(Some(n)),
+            Hit::DupMergeAll => Act::Merge(None),
+            Hit::ImportAll => Act::ImportRun { skip: false },
+            Hit::ImportSkip => Act::ImportRun { skip: true },
+            Hit::ImportCancel => { self.mode = Mode::View; Act::Redraw }
+            Hit::NameOk => self.commit_name(),
+            Hit::NameCancel => { self.name_edit = None; self.kb = Kb::List; Act::Redraw }
+            Hit::EdSave => self.save(),
+            Hit::EdCancel => { self.mode = Mode::View; Act::Redraw }
+            Hit::EdKind(i) => match &self.mode { Mode::Edit(ed) => Act::Menu(rect, ed.kind_menu(i).into_iter().map(|(l, c, on)| MenuItem { label: l, cmd: c, checked: on, danger: false, sep: false }).collect()), _ => Act::None },
+            Hit::EdRemove(i) => { if let Mode::Edit(ed) = &mut self.mode { ed.remove(i); } Act::Redraw }
+            Hit::EdAdd(s) => { if let Mode::Edit(ed) = &mut self.mode { ed.add(s); } Act::Redraw }
+            Hit::EdPhoto => Act::PickPhoto,
+            Hit::EdPhotoRemove => { if let Mode::Edit(ed) = &mut self.mode { ed.remove_photo(); } Act::Redraw }
+            Hit::EdBook => match &self.mode {
+                Mode::Edit(ed) => Act::Menu(rect, ed.books.iter().map(|(id, n)| MenuItem { label: n.clone(), cmd: MenuCmd::Book(id.clone()), checked: ed.book.as_deref() == Some(id), danger: false, sep: false }).collect()),
+                _ => Act::None,
+            },
+            Hit::EdGroups => match &self.mode {
+                Mode::Edit(ed) => Act::Menu(rect, ed.groups.iter().map(|g| MenuItem { label: g.1.clone(), cmd: MenuCmd::EdGroup(g.0.clone()), checked: g.3, danger: false, sep: false }).collect()),
+                _ => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    /// A right click: on a list row it selects it and opens its menu.
+    pub fn context(&mut self, x: f32, y: f32) -> Act {
+        if self.editing() { return Act::None; }
+        match self.hit(x, y) {
+            Some(Hit::ListRow(i)) => {
+                if let Some(id) = self.rows.get(i).map(|r| r.id.clone()) { self.select(&id); }
+                self.more_menu(Rect::new(x, y, 0.0, 0.0))
+            }
+            Some(Hit::SideRow(i)) => match self.side.get(i) {
+                Some(Side::Row { filter, .. }) if filter.starts_with("group:") => {
+                    let id = filter["group:".len()..].to_string();
+                    Act::Menu(Rect::new(x, y, 0.0, 0.0), vec![mi("Rename group", MenuCmd::RenameGroup(id.clone())), { let mut d = mi("Delete group", MenuCmd::DeleteGroup(id)); d.danger = true; d }])
+                }
+                _ => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if self.side_area.contains(x, y) { self.side_scroll = (self.side_scroll - dy).max(0.0); return true; }
+        if self.list_area.contains(x, y) { self.list_scroll = (self.list_scroll - dy).max(0.0); return true; }
+        if let Mode::Edit(ed) = &mut self.mode { if self.detail_area.contains(x, y) { ed.wheel(dy); return true; } }
+        if self.detail_area.contains(x, y) { self.detail_scroll = (self.detail_scroll - dy).clamp(0.0, (self.detail_h - self.detail_area.h).max(0.0)); return true; }
+        false
+    }
+
+    // ---------------- text boxes ----------------
+
+    /// Routes an event to the text boxes (search, the name being typed, the group's add box, the
+    /// editor's). True when one took it.
+    pub fn route<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event, keyed: bool, text: f32) -> bool {
+        if let Mode::Edit(ed) = &mut self.mode {
+            if ed.route(cx, event, keyed, text) { return true; }
+        }
+        if let Some((_, f, i)) = self.name_edit.as_mut() {
+            let r = self.name_rect;
+            match f.on_event(cx, i, r, keyed && self.kb == Kb::Name, event) {
+                FieldOutcome::Focus => { self.kb = Kb::Name; cx.request_redraw_all(); return true; }
+                o if o.taken() => return true,
+                _ => {}
+            }
+        }
+        if self.gdata.is_some() {
+            let r = self.gadd_rect;
+            match self.group_add.on_event(cx, &mut self.group_add_input, r, keyed && self.kb == Kb::GroupAdd, event) {
+                FieldOutcome::Focus => { self.kb = Kb::GroupAdd; cx.request_redraw_all(); return true; }
+                FieldOutcome::Edited => { self.suggest_at = 0; return true; }
+                o if o.taken() => return true,
+                _ => {}
+            }
+        }
+        if !self.editing() {
+            let r = self.search_rect;
+            match self.search.on_event(cx, &mut self.search_input, r, keyed && self.kb == Kb::Search, event) {
+                FieldOutcome::Focus => { self.kb = Kb::Search; cx.request_redraw_all(); return true; }
+                FieldOutcome::Edited => {
+                    let q = self.search.text().to_string();
+                    contacts::search(&q);
+                    self.list_scroll = 0.0;
+                    self.refresh();
+                    cx.request_redraw_all();
+                    return true;
+                }
+                o if o.taken() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The people the group's add box suggests: not yet members first filtered by what is typed.
+    fn suggestions(&self) -> Vec<(String, String, String, bool)> {
+        let q = self.group_add.text().trim().to_lowercase();
+        let Some(g) = &self.gdata else { return vec![] };
+        if q.is_empty() { return vec![]; }
+        contacts::cards().iter().filter_map(|c| {
+            let name = contacts::display_name(c);
+            let email = contacts::first(c, "emails", "address").unwrap_or_default();
+            if !(name.to_lowercase().contains(&q) || email.to_lowercase().contains(&q)) { return None; }
+            let id = c["id"].as_str()?.to_string();
+            Some((id.clone(), name, email, g.members.iter().any(|m| m.0 == id)))
+        }).take(6).collect()
+    }
+
+    fn add_suggested(&mut self, i: usize) -> Act {
+        let s = self.suggestions();
+        let Some((id, _, _, member)) = s.get(i).cloned() else { return Act::None };
+        if member { return Act::Say("Already in the group".into()); }
+        let Some(group) = self.gdata.as_ref().map(|g| g.id.clone()) else { return Act::None };
+        self.group_add.field_mut().clear();
+        Act::Member { group, contact: id, on: true }
+    }
+
+    // ---------------- keys ----------------
+
+    /// The sidebar's keys (it has its own stop): Up and Down walk the rows and open them.
+    pub fn side_key(&mut self, name: &KeyName, mods: Mods) -> Act {
+        if mods.ctrl || mods.alt { return Act::Unused; }
+        let n = self.side.len();
+        let step = |from: usize, d: i64, s: &Page| -> Option<usize> {
+            let mut i = from as i64 + d;
+            while i >= 0 && (i as usize) < n { if s.side_target(i as usize) { return Some(i as usize); } i += d; }
+            None
+        };
+        match name {
+            KeyName::Down => { if let Some(i) = step(self.side_at, 1, self) { self.side_at = i; return self.open_if_filter(i); } Act::Redraw }
+            KeyName::Up => { if let Some(i) = step(self.side_at, -1, self) { self.side_at = i; return self.open_if_filter(i); } Act::Redraw }
+            KeyName::Home => { if let Some(i) = step(0, 0, self).or_else(|| step(0, 1, self)) { self.side_at = i; return self.open_if_filter(i); } Act::Redraw }
+            KeyName::End => { if let Some(i) = step(n, -1, self) { self.side_at = i; return self.open_if_filter(i); } Act::Redraw }
+            KeyName::Enter | KeyName::Space => { let i = self.side_at; self.open_side(i) }
+            _ => Act::Unused,
+        }
+    }
+
+    fn open_if_filter(&mut self, i: usize) -> Act {
+        // the import row only acts on Enter
+        if matches!(self.side.get(i), Some(Side::Tool { import: true, .. })) { return Act::Redraw; }
+        self.open_side(i)
+    }
+
+    pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
+        let _ = typed;
+        // a delete is confirmed by the buttons or Enter, and dropped by any other key
+        if let Some(c) = self.confirm.clone() {
+            return match name {
+                KeyName::Enter => { self.confirm = None; match c { Confirm::Contact(id, _) => Act::Delete(id), Confirm::Group(id, _) => Act::DeleteGroup(id) } }
+                KeyName::Escape => { self.confirm = None; Act::Redraw }
+                _ => { self.confirm = None; Act::Redraw }
+            };
+        }
+        if let Mode::Edit(ed) = &mut self.mode {
+            return match name {
+                KeyName::Escape => { self.mode = Mode::View; Act::Redraw }
+                KeyName::Enter if mods.ctrl => self.save(),
+                KeyName::Char('s') if mods.ctrl => self.save(),
+                _ => match ed.key(name, mods) { Some(_) => Act::Redraw, None => Act::Unused },
+            };
+        }
+        if let Mode::Import(_) = &self.mode {
+            return match name { KeyName::Escape => { self.mode = Mode::View; Act::Redraw } KeyName::Enter => Act::ImportRun { skip: true }, _ => Act::Unused };
+        }
+        match self.kb {
+            Kb::Name => match name {
+                KeyName::Enter => return self.commit_name(),
+                KeyName::Escape => { self.name_edit = None; self.kb = Kb::List; return Act::Redraw; }
+                _ => return Act::Unused,
+            },
+            Kb::GroupAdd => match name {
+                KeyName::Enter => return self.add_suggested(self.suggest_at),
+                KeyName::Down => { self.suggest_at = (self.suggest_at + 1).min(self.suggestions().len().saturating_sub(1)); return Act::Redraw; }
+                KeyName::Up => { self.suggest_at = self.suggest_at.saturating_sub(1); return Act::Redraw; }
+                KeyName::Escape => { if self.group_add.text().is_empty() { self.kb = Kb::List; } else { self.group_add.field_mut().clear(); } return Act::Redraw; }
+                _ => return Act::Unused,
+            },
+            Kb::Search => match name {
+                KeyName::Enter | KeyName::Down => { self.kb = Kb::List; return Act::Redraw; }
+                KeyName::Escape => {
+                    if self.search.text().is_empty() { self.kb = Kb::List; } else { self.search.field_mut().clear(); contacts::search(""); self.refresh(); }
+                    return Act::Reload;
+                }
+                _ => return Act::Unused,
+            },
+            Kb::List => {}
+        }
+        if mods.alt { return Act::Unused; }
+        if mods.ctrl {
+            return match name { KeyName::Char('n') => { self.start_new(); Act::Redraw } KeyName::Char('f') => { self.kb = Kb::Search; Act::Redraw } _ => Act::Unused };
+        }
+        let n = self.rows.len();
+        let go = |s: &mut Page, i: usize| { if let Some(id) = s.rows.get(i).map(|r| r.id.clone()) { s.select(&id); } Act::Redraw };
+        match name {
+            KeyName::Down if n > 0 => { let i = self.sel_row().map(|i| (i + 1).min(n - 1)).unwrap_or(0); go(self, i) }
+            KeyName::Up if n > 0 => { let i = self.sel_row().map(|i| i.saturating_sub(1)).unwrap_or(0); go(self, i) }
+            KeyName::Home if n > 0 => go(self, 0),
+            KeyName::End if n > 0 => go(self, n - 1),
+            KeyName::PageDown if n > 0 => { let i = self.sel_row().map(|i| (i + 8).min(n - 1)).unwrap_or(0); go(self, i) }
+            KeyName::PageUp if n > 0 => { let i = self.sel_row().map(|i| i.saturating_sub(8)).unwrap_or(0); go(self, i) }
+            KeyName::Enter => { if self.group.is_none() && self.sel.is_some() { self.start_edit(); Act::Redraw } else { Act::None } }
+            KeyName::Delete => {
+                if let (Some(d), None) = (&self.detail, &self.group) { self.confirm = Some(Confirm::Contact(d.id.clone(), d.name.clone())); Act::Redraw } else { Act::None }
+            }
+            KeyName::Char('/') => { self.kb = Kb::Search; Act::Redraw }
+            KeyName::F(5) => Act::Refetch,
+            _ => Act::Unused,
+        }
+    }
+
+    // ---------------- drawing ----------------
+
+    /// Draws the sidebar in `side` and the screen in `r`.
+    pub fn draw(&mut self, p: &mut Painter, cols: &Colours, side: Rect, r: Rect, m: &Metrics, focused_main: bool, focused_side: bool) {
+        let pal = cols.pal;
+        self.hits.clear();
+        self.draw_side(p, &pal, side, m, focused_side);
+        p.fill(r, pal.page);
+        let list = Rect::new(r.x, r.y, LIST_W.min(r.w * 0.45), r.h);
+        let detail = Rect::new(list.right(), r.y, (r.w - list.w).max(0.0), r.h);
+        self.draw_list(p, cols, list, m, focused_main);
+        p.fill(Rect::new(list.right() - 1.0, list.y, 1.0, list.h), pal.line);
+        self.detail_area = detail;
+        if let Mode::Edit(ed) = &mut self.mode {
+            ed.draw(p, cols, detail, m, self.hover, &mut self.hits, focused_main);
+        } else {
+            self.draw_detail(p, cols, detail, m, focused_main);
+        }
+        // the inputs' menus, over everything
+        let win = r;
+        self.search_input.draw_menu(p, &pal, win);
+        if let Some((_, _, i)) = self.name_edit.as_mut() { i.draw_menu(p, &pal, win); }
+        self.group_add_input.draw_menu(p, &pal, win);
+    }
+
+    fn look(&self, h: Hit) -> button::Look { button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() } }
+
+    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics, focused: bool) {
+        let s = layout::side_parts(side, m, false, false);
+        // New contact (the accent button where Compose stands)
+        let w = (10.0 + 16.0 + 6.0 + p.measure(Face::Semibold, button::TEXT, "New contact") + 24.0 + 10.0).round();
+        let nb = Rect::new(s.compose.x, s.compose.y, w.min(s.compose.w.max(w)), s.compose.h);
+        button::draw_with_icon(p, pal, nb, Some(icons::PLUS), "New contact", button::Kind::Primary, self.look(Hit::NewContact));
+        self.hits.push((Hit::NewContact, nb));
+        let area = Rect::new(s.tree.x, s.tree.y, s.tree.w, (side.bottom() - s.tree.y - 8.0).max(0.0));
+        self.side_area = area;
+        let total: f32 = self.side.iter().map(|e| match e { Side::Head { .. } => 32.0 + 4.0, Side::Sep => 21.0, _ => m.row_pitch }).sum();
+        self.side_scroll = self.side_scroll.min((total - area.h).max(0.0));
+        let clip = p.clip(area);
+        let mut y = area.y - self.side_scroll;
+        for i in 0..self.side.len() {
+            match self.side[i].clone() {
+                Side::Head { title, plus, folded } => {
+                    y += 4.0;
+                    let b = Rect::new(area.x, y, area.w, 32.0);
+                    y += 32.0;
+                    if b.bottom() < area.y || b.y > area.bottom() { continue; }
+                    if self.hover == Some(Hit::SideHead(i)) { p.rbox(b, 6.0, pal.hover); }
+                    p.icon(if folded { icons::CHEV_RIGHT } else { icons::DOWN }, 12.0, b.x + 16.0, b.cy(), pal.muted);
+                    p.text(Face::Semibold, 12.0, b.x + 30.0, b.cy(), &title, pal.muted, b.w - 70.0);
+                    self.hits.push((Hit::SideHead(i), b));
+                    if plus {
+                        let pb = Rect::new(b.right() - 30.0, b.cy() - 12.0, 24.0, 24.0);
+                        if self.hover == Some(Hit::SidePlus(i)) { p.rbox(pb, 5.0, pal.hover); }
+                        p.icon(icons::PLUS, 12.0, pb.cx(), pb.cy(), pal.muted);
+                        self.hits.push((Hit::SidePlus(i), pb));
+                    }
+                }
+                Side::Sep => {
+                    y += 10.0;
+                    p.fill(Rect::new(area.x + 6.0, y, area.w - 12.0, 1.0), pal.line);
+                    y += 11.0;
+                }
+                Side::Row { label, icon, count, .. } | Side::Tool { label, icon, count, .. } => {
+                    let b = Rect::new(area.x, y, area.w, m.row_h);
+                    y += m.row_pitch;
+                    if b.bottom() < area.y || b.y > area.bottom() { continue; }
+                    let selected = self.side_selected(i);
+                    let hot = self.hover == Some(Hit::SideRow(i));
+                    self.hits.push((Hit::SideRow(i), b));
+                    pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::SideRow(i)), selected);
+                    if focused && self.side_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
+                    p.icon(icon, m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
+                    let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
+                    p.text(Face::Ui, m.text, b.x + 36.0, b.cy() - 1.0, &label, pal.text, (b.right() - b.x - 36.0 - cw - 6.0).max(0.0));
+                    if !count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &count, pal.muted); }
+                }
+            }
+        }
+        p.restore(clip);
+    }
+
+    fn draw_list(&mut self, p: &mut Painter, cols: &Colours, r: Rect, m: &Metrics, focused: bool) {
+        let pal = cols.pal;
+        // the pane head: the search box, sort, more
+        let head = Rect::new(r.x, r.y, r.w, PANE_HEAD);
+        let more = Rect::new(head.right() - 8.0 - 28.0, head.cy() - 14.0, 28.0, 28.0);
+        let sort = Rect::new(more.x - 4.0 - 28.0, more.y, 28.0, 28.0);
+        let sr = Rect::new(head.x + 8.0, head.cy() - 16.0, (sort.x - 8.0 - head.x - 8.0).max(60.0), 32.0);
+        self.search_rect = sr;
+        let on = focused && self.kb == Kb::Search;
+        field::draw(p, &pal, sr, &mut self.search, field::Look { focused: on, ..Default::default() }, on);
+        self.hits.push((Hit::Search, sr));
+        for (rect, icon, h) in [(sort, icons::SORT, Hit::SortBtn), (more, icons::MORE, Hit::MoreBtn)] {
+            button::draw_with_icon(p, &pal, rect, Some(icon), "", button::Kind::Subtle, self.look(h));
+            self.hits.push((h, rect));
+        }
+        let area = Rect::new(r.x, head.bottom(), r.w, (r.h - PANE_HEAD).max(0.0));
+        self.list_area = area;
+        if let Some(n) = self.note.clone().or_else(|| self.rows.is_empty().then(|| if self.search.text().is_empty() { "No contacts here yet.".to_string() } else { "No contact matches the search.".to_string() })) {
+            p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y + 20.0, area.w, 40.0), &n, pal.muted);
+            return;
+        }
+        let total: f32 = self.ents.iter().map(|e| match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => ROW_PITCH }).sum();
+        self.list_scroll = self.list_scroll.clamp(0.0, (total - area.h).max(0.0));
+        let clip = p.clip(area);
+        let mut y = area.y - self.list_scroll;
+        for e in self.ents.clone() {
+            match e {
+                Ent::Letter(l) => {
+                    if y + HEAD_H >= area.y && y <= area.bottom() { p.text(Face::Semibold, 12.0, area.x + 16.0, y + HEAD_H / 2.0, &l, pal.muted, 40.0); }
+                    y += HEAD_H;
+                }
+                Ent::Row(i) => {
+                    let b = Rect::new(area.x + 6.0, y, area.w - 12.0, ROW_H);
+                    y += ROW_PITCH;
+                    if b.bottom() < area.y || b.y > area.bottom() { continue; }
+                    let row = &self.rows[i];
+                    let selected = self.sel.as_deref() == Some(row.id.as_str()) && self.group.is_none();
+                    let hot = self.hover == Some(Hit::ListRow(i));
+                    pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Hit::ListRow(i)), selected);
+                    if selected && focused && self.kb == Kb::List { p.outline(b.inset(1.0), 5.0, pal.accent); }
+                    let av = Rect::new(b.x + 10.0, b.cy() - 16.0, 32.0, 32.0);
+                    mlist::draw_tile(p, cols, av, &row.name, &row.initials);
+                    let tx = av.right() + 10.0;
+                    p.text(Face::Ui, m.text, tx, b.cy() - 9.0, &row.name, pal.text, b.right() - tx - 8.0);
+                    let fav = self.favs.contains(&row.id);
+                    let tw = b.right() - tx - if fav { 28.0 } else { 8.0 };
+                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0, &row.email, pal.muted, tw);
+                    if fav { p.icon(icons::STAR, 13.0, b.right() - 18.0, b.cy(), pal.accent); }
+                    self.hits.push((Hit::ListRow(i), b));
+                }
+            }
+        }
+        p.restore(clip);
+    }
+
+    fn draw_detail(&mut self, p: &mut Painter, cols: &Colours, r: Rect, m: &Metrics, focused: bool) {
+        let pal = cols.pal;
+        let (text, small) = (m.text, m.text_small);
+        p.fill(r, pal.page);
+        let clip = p.clip(r);
+        let w = (r.w - 2.0 * PAD).clamp(200.0, 760.0);
+        let x = r.x + PAD;
+        let mut y = r.y + 24.0 - self.detail_scroll;
+        // the import's summary, the delete question, the name being typed
+        if let Mode::Import(plan) = &self.mode {
+            let plan = plan.clone();
+            p.text(Face::Semibold, m.text_title, x, y + 12.0, "Import contacts", pal.text, w);
+            y += 36.0;
+            p.paragraph(Face::Ui, text, x, y, w, &plan.summary, pal.muted);
+            y += p.paragraph_height(Face::Ui, text, w, &plan.summary) + 8.0;
+            if !plan.dupes.is_empty() {
+                let t = format!("{} of them look like contacts you already have.", plan.dupes.len());
+                p.text(Face::Ui, text, x, y + 10.0, &t, pal.text, w);
+                y += 28.0;
+            }
+            let mut bx = x;
+            for (label, kind, h) in [("Import all", button::Kind::Primary, Hit::ImportAll), ("Skip duplicates", button::Kind::Secondary, Hit::ImportSkip), ("Cancel", button::Kind::Secondary, Hit::ImportCancel)] {
+                if h == Hit::ImportSkip && plan.dupes.is_empty() { continue; }
+                let bw = button::width(p, label, kind);
+                let br = Rect::new(bx, y, bw, 30.0);
+                button::draw(p, &pal, br, label, kind, self.look(h));
+                self.hits.push((h, br));
+                bx = br.right() + 8.0;
+            }
+            p.restore(clip);
+            return;
+        }
+        if let Some(c) = self.confirm.clone() {
+            let (what, name) = match &c { Confirm::Contact(_, n) => ("contact", n.clone()), Confirm::Group(_, n) => ("group", n.clone()) };
+            let bar = Rect::new(x, y - 8.0, w, 44.0);
+            p.frame(bar, 6.0, pal.warn_bg, pal.warn);
+            p.text(Face::Ui, text, bar.x + 14.0, bar.cy(), &format!("Delete the {what} {name}? Enter confirms."), pal.text, bar.w - 220.0);
+            let dw = button::width(p, "Delete", button::Kind::Destructive);
+            let cw = button::width(p, "Cancel", button::Kind::Secondary);
+            let dr = Rect::new(bar.right() - 8.0 - dw, bar.cy() - 14.0, dw, 28.0);
+            let cr = Rect::new(dr.x - 6.0 - cw, dr.y, cw, 28.0);
+            button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, self.look(Hit::ConfirmNo));
+            button::draw(p, &pal, dr, "Delete", button::Kind::Destructive, self.look(Hit::ConfirmYes));
+            self.hits.push((Hit::ConfirmNo, cr));
+            self.hits.push((Hit::ConfirmYes, dr));
+            y += 52.0;
+        }
+        if self.name_edit.is_some() {
+            let label = if matches!(self.name_edit, Some((NameFor::Rename(_), ..))) { "Group name" } else { "New group" };
+            p.text(Face::Ui, small, x, y + 16.0, label, pal.muted, 90.0);
+            let ok_w = button::width(p, "OK", button::Kind::Primary);
+            let cn_w = button::width(p, "Cancel", button::Kind::Secondary);
+            let fr = Rect::new(x + 96.0, y, (w - 96.0 - ok_w - cn_w - 24.0).clamp(80.0, 380.0), 32.0);
+            self.name_rect = fr;
+            let on = focused && self.kb == Kb::Name;
+            if let Some((_, f, _)) = self.name_edit.as_mut() { field::draw(p, &pal, fr, f, field::Look { focused: on, ..Default::default() }, on); }
+            self.hits.push((Hit::NameField, fr));
+            let okr = Rect::new(fr.right() + 8.0, fr.y + 1.0, ok_w, 30.0);
+            let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, 30.0);
+            button::draw(p, &pal, okr, "OK", button::Kind::Primary, self.look(Hit::NameOk));
+            button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, self.look(Hit::NameCancel));
+            self.hits.push((Hit::NameOk, okr));
+            self.hits.push((Hit::NameCancel, cr));
+            y += 48.0;
+        }
+        if self.filter() == "dupes:" && self.group.is_none() {
+            y = self.draw_dupes(p, cols, x, y, w, m);
+        } else if let Some(g) = self.gdata.take() {
+            y = self.draw_group(p, cols, &g, x, y, w, m, focused);
+            self.gdata = Some(g);
+        } else if let Some(d) = self.detail.take() {
+            y = self.draw_contact(p, cols, &d, x, y, w, m);
+            self.detail = Some(d);
+        } else {
+            p.text_center(Face::Ui, text, Rect::new(r.x, r.y + 60.0, r.w, 40.0), if self.rows.is_empty() { "Add a contact with New contact." } else { "Select a contact." }, pal.muted);
+        }
+        self.detail_h = y + self.detail_scroll - r.y + 24.0;
+        p.restore(clip);
+        if self.busy.is_some() {
+            let b = self.busy.clone().unwrap_or_default();
+            let foot = Rect::new(r.x + PAD, r.bottom() - 30.0, r.w - 2.0 * PAD, 30.0);
+            p.fill(Rect::new(r.x, foot.y, r.w, 1.0), pal.line);
+            p.text(Face::Ui, small, foot.x, foot.cy(), &b, pal.muted, foot.w);
+        }
+    }
+
+    fn draw_contact(&mut self, p: &mut Painter, cols: &Colours, d: &Detail, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
+        let pal = cols.pal;
+        let (text, small) = (m.text, m.text_small);
+        let av = Rect::new(x, y, 80.0, 80.0);
+        if let Some(Some(pic)) = self.photos.get_mut(&d.photo_key) {
+            pic.draw(p, av, (av.w * 0.23).round(), 1.0);
+        } else {
+            p.rbox(av, (av.w * 0.23).round(), cols.tile(&d.name));
+            p.text_center(Face::Semibold, 38.0, av, &initials_of(&d.name), [255, 255, 255]);
+        }
+        let tx = av.right() + 18.0;
+        p.text(Face::Semibold, 24.0, tx, y + 18.0, &d.name, pal.text, x + w - tx);
+        if !d.subtitle.is_empty() { p.text(Face::Ui, text, tx, y + 42.0, &d.subtitle, pal.muted, x + w - tx); }
+        let mut cx_ = tx;
+        for (c, group) in &d.chips {
+            let cw = p.measure(Face::Ui, small, c) + if *group { 30.0 } else { 18.0 };
+            if cx_ + cw > x + w { break; }
+            let cr = Rect::new(cx_, y + 56.0, cw, 22.0);
+            if *group { p.rbox(cr, 11.0, pal.on); p.icon(icons::PEOPLE, 12.0, cr.x + 12.0, cr.cy(), pal.muted); } else { p.frame(cr, 11.0, pal.page, pal.line); }
+            p.text(Face::Ui, small, cr.x + if *group { 22.0 } else { 9.0 }, cr.cy(), c, pal.text, cw);
+            cx_ = cr.right() + 6.0;
+        }
+        y = av.bottom() + 16.0;
+        // Email, Edit, more
+        let mut bx = x;
+        if !d.emails.is_empty() {
+            let bw = button::width_with_icon(p, "Email", button::Kind::Primary);
+            let br = Rect::new(bx, y, bw, 28.0);
+            button::draw_with_icon(p, &pal, br, Some(icons::MAIL), "Email", button::Kind::Primary, self.look(Hit::Email));
+            self.hits.push((Hit::Email, br));
+            bx = br.right() + 8.0;
+        }
+        let ew = button::width_with_icon(p, "Edit", button::Kind::Secondary);
+        let er = Rect::new(bx, y, ew, 28.0);
+        button::draw_with_icon(p, &pal, er, Some(icons::EDIT), "Edit", button::Kind::Secondary, self.look(Hit::Edit));
+        self.hits.push((Hit::Edit, er));
+        let sr = Rect::new(er.right() + 8.0, y, 28.0, 28.0);
+        if d.fav { p.rbox(sr, 6.0, pal.on); }
+        button::draw_with_icon(p, &pal, sr, Some(icons::STAR), "", button::Kind::Subtle, self.look(Hit::Star));
+        if d.fav { p.icon(icons::STAR, 14.0, sr.cx(), sr.cy(), pal.accent); }
+        self.hits.push((Hit::Star, sr));
+        let mr = Rect::new(sr.right() + 4.0, y, 28.0, 28.0);
+        button::draw_with_icon(p, &pal, mr, Some(icons::MORE), "", button::Kind::Subtle, self.look(Hit::More));
+        self.hits.push((Hit::More, mr));
+        y += 28.0 + 16.0;
+        // the cards, two columns when there is room
+        let two = w >= 520.0;
+        let colw = if two { (w - 12.0) / 2.0 } else { w };
+        let titles: [(&str, &[&str]); 4] = [
+            ("Email addresses", &["EMAIL"]), ("Phone numbers", &["PHONE"]), ("Address", &["ADDRESS"]),
+            ("More", &["DATES", "WEB", "MESSAGING & SOCIAL", "RELATED PEOPLE", "ABOUT"]),
+        ];
+        let mut cards: Vec<(&str, Vec<usize>)> = vec![];
+        for (t, secs) in titles {
+            let idx: Vec<usize> = d.lines.iter().enumerate().filter(|(_, l)| secs.contains(&l.section.as_str())).map(|(i, _)| i).collect();
+            if !idx.is_empty() { cards.push((t, idx)); }
+        }
+        // a grid: each row of cards is as tall as its tallest card
+        let per = if two { 2 } else { 1 };
+        for row in cards.chunks(per) {
+            let row_h = row.iter().map(|(_, idx)| Self::card_h(d, idx)).fold(0.0f32, f32::max);
+            for (c, (title, idx)) in row.iter().enumerate() {
+                let cx0 = x + c as f32 * (colw + 12.0);
+                self.draw_card(p, cols, Rect::new(cx0, y, colw, row_h), title, idx, d, m);
+            }
+            y += row_h + 12.0;
+        }
+        // notes, full width
+        for n in d.lines.iter().filter(|l| l.section == "NOTES") {
+            let ph = p.paragraph_height(Face::Ui, small, w - 28.0, &n.value);
+            let h = CARD_HEAD + ph + 18.0;
+            let r = Rect::new(x, y, w, h);
+            p.frame(r, 8.0, cols.card_fill(), pal.line);
+            p.text(Face::Semibold, text, r.x + 14.0, r.y + CARD_HEAD / 2.0, "Notes", pal.text, r.w - 28.0);
+            p.fill(Rect::new(r.x, r.y + CARD_HEAD - 1.0, r.w, 1.0), pal.line);
+            p.paragraph(Face::Ui, small, r.x + 14.0, r.y + CARD_HEAD + 8.0, r.w - 28.0, &n.value, pal.text);
+            y += h + 12.0;
+        }
+        // recent mail: the last messages from or to the contact's addresses
+        if let Some(rows) = self.recent.get(&d.recent_key).filter(|r| !r.is_empty()) {
+            let h = CARD_HEAD + rows.len() as f32 * 36.0;
+            let r = Rect::new(x, y, w, h);
+            p.frame(r, 8.0, cols.card_fill(), pal.line);
+            p.text(Face::Semibold, text, r.x + 14.0, r.y + CARD_HEAD / 2.0, "Recent mail", pal.text, r.w - 120.0);
+            let sw = p.measure(Face::Ui, small, "Show all");
+            let sa = Rect::new(r.right() - sw - 20.0, r.y + 4.0, sw + 12.0, CARD_HEAD - 8.0);
+            p.text_right(Face::Ui, small, r.right() - 14.0, r.y + CARD_HEAD / 2.0, "Show all", if self.hover == Some(Hit::ShowAll) { pal.text } else { pal.accent });
+            self.hits.push((Hit::ShowAll, sa));
+            for (k, (subject, when)) in rows.iter().enumerate() {
+                let ry = r.y + CARD_HEAD + k as f32 * 36.0;
+                p.fill(Rect::new(r.x, ry, r.w, 1.0), pal.line);
+                p.icon(icons::MAIL, 14.0, r.x + 21.0, ry + 18.0, pal.muted);
+                let ww = p.measure(Face::Ui, small, when);
+                p.text(Face::Ui, text, r.x + 38.0, ry + 18.0, subject, pal.text, r.w - 38.0 - ww - 28.0);
+                p.text_right(Face::Ui, small, r.right() - 14.0, ry + 18.0, when, pal.muted);
+            }
+            y += h + 12.0;
+        }
+        y
+    }
+
+    /// One card of the detail: a heading and its lines; the height it took.
+    /// The row heights of a card's lines.
+    fn line_hs(d: &Detail, idx: &[usize]) -> Vec<f32> {
+        idx.iter().map(|&i| d.lines[i].value.lines().count().max(1) as f32 * LINE_H + 12.0).collect()
+    }
+
+    /// A card's own height.
+    fn card_h(d: &Detail, idx: &[usize]) -> f32 { CARD_HEAD + Self::line_hs(d, idx).iter().sum::<f32>() }
+
+    /// One card; `r.h` is the height to fill (the grid row's), at least its own.
+    fn draw_card(&mut self, p: &mut Painter, cols: &Colours, r: Rect, title: &str, idx: &[usize], d: &Detail, m: &Metrics) -> f32 {
+        let pal = cols.pal;
+        let small = m.text_small;
+        let label_w = 60.0;
+        let hs = Self::line_hs(d, idx);
+        let total = Self::card_h(d, idx).max(r.h);
+        let box_ = Rect::new(r.x, r.y, r.w, total);
+        p.frame(box_, 8.0, cols.card_fill(), pal.line);
+        p.text(Face::Semibold, m.text, box_.x + 14.0, box_.y + CARD_HEAD / 2.0, title, pal.text, box_.w - 28.0);
+        let mut y = box_.y + CARD_HEAD;
+        for (k, &i) in idx.iter().enumerate() {
+            let l = &d.lines[i];
+            let rr = Rect::new(box_.x, y, box_.w, hs[k]);
+            p.fill(Rect::new(rr.x, rr.y, rr.w, 1.0), pal.line);
+            let icon = match l.section.as_str() { "DATES" => Some(CAKE), "WEB" => Some(GLOBE), "ADDRESS" => None, _ => None };
+            let mut tx = rr.x + 14.0;
+            let ink = if l.tint == "rose" { pal.accent } else { pal.text };
+            if let Some(ic) = icon { p.icon(ic, 14.0, tx + 7.0, rr.y + 17.0, pal.muted); tx += 22.0; }
+            else {
+                p.text(Face::Ui, small, tx, rr.y + 17.0, &l.label, pal.muted, label_w + 10.0);
+                tx += label_w + 14.0;
+            }
+            let clickable = l.act == "mail" || l.act == "url";
+            let copy = matches!(l.act.as_str(), "mail" | "tel");
+            let vw = rr.right() - tx - if copy { 38.0 } else { 14.0 };
+            let vc = if clickable && self.hover == Some(Hit::WriteLine(i)) { pal.text } else if clickable { pal.accent } else { ink };
+            for (j, line) in l.value.lines().enumerate() {
+                p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, vc, vw);
+            }
+            if l.section == "DATES" && !l.label.is_empty() { p.text_right(Face::Ui, small, rr.right() - 14.0, rr.y + 17.0, &l.label, pal.muted); }
+            if clickable { self.hits.push((Hit::WriteLine(i), Rect::new(tx, rr.y + 4.0, vw, 26.0))); }
+            if copy {
+                let cb = Rect::new(rr.right() - 34.0, rr.y + 4.0, 26.0, 26.0);
+                if self.hover == Some(Hit::CopyLine(i)) { p.rbox(cb, 5.0, pal.hover); }
+                p.icon(COPY, 12.0, cb.cx(), cb.cy(), pal.muted);
+                self.hits.push((Hit::CopyLine(i), cb));
+            }
+            y += hs[k];
+        }
+        total
+    }
+
+    fn draw_group(&mut self, p: &mut Painter, cols: &Colours, g: &GroupData, x: f32, mut y: f32, w: f32, m: &Metrics, focused: bool) -> f32 {
+        let pal = cols.pal;
+        let (text, small) = (m.text, m.text_small);
+        let av = Rect::new(x, y, 56.0, 56.0);
+        p.rbox(av, 13.0, cols.tile(&g.name));
+        p.icon(icons::PEOPLE, 24.0, av.cx(), av.cy(), [255, 255, 255]);
+        let sub = format!("{} member{}{}", g.members.len(), if g.members.len() == 1 { "" } else { "s" }, if g.book.is_empty() { String::new() } else { format!(" \u{b7} {}", g.book) });
+        p.text(Face::Semibold, 24.0, av.right() + 16.0, y + 18.0, &g.name, pal.text, x + w - av.right() - 16.0);
+        p.text(Face::Ui, text, av.right() + 16.0, y + 42.0, &sub, pal.muted, x + w - av.right() - 16.0);
+        y = av.bottom() + 16.0;
+        let mut bx = x;
+        let has_mail = g.members.iter().any(|m| !m.2.is_empty());
+        if has_mail {
+            let bw = button::width_with_icon(p, "Email the group", button::Kind::Primary);
+            let br = Rect::new(bx, y, bw, 28.0);
+            button::draw_with_icon(p, &pal, br, Some(icons::MAIL), "Email the group", button::Kind::Primary, self.look(Hit::GroupEmail));
+            self.hits.push((Hit::GroupEmail, br));
+            bx = br.right() + 8.0;
+        }
+        let rw = button::width_with_icon(p, "Rename", button::Kind::Secondary);
+        let rr = Rect::new(bx, y, rw, 28.0);
+        button::draw_with_icon(p, &pal, rr, Some(icons::EDIT), "Rename", button::Kind::Secondary, self.look(Hit::GroupRename));
+        self.hits.push((Hit::GroupRename, rr));
+        let mr = Rect::new(rr.right() + 8.0, y, 28.0, 28.0);
+        button::draw_with_icon(p, &pal, mr, Some(icons::MORE), "", button::Kind::Subtle, self.look(Hit::GroupMore));
+        self.hits.push((Hit::GroupMore, mr));
+        y += 28.0 + 14.0;
+        // the add box, its suggestions under it
+        let fr = Rect::new(x, y, w, 32.0);
+        self.gadd_rect = fr;
+        let on = focused && self.kb == Kb::GroupAdd;
+        field::draw(p, &pal, fr, &mut self.group_add, field::Look { focused: on, ..Default::default() }, on);
+        self.hits.push((Hit::GroupAdd, fr));
+        y += 32.0 + 14.0;
+        // the members
+        let rows_h = 46.0;
+        let list_h = (g.members.len() as f32 * rows_h).max(rows_h);
+        let card = Rect::new(x, y, w, list_h);
+        p.frame(card, 8.0, cols.card_fill(), pal.line);
+        if g.members.is_empty() { p.text_center(Face::Ui, small, card, "No members yet. Type a name above to add one.", pal.muted); }
+        for (i, mem) in g.members.iter().enumerate() {
+            let rr = Rect::new(card.x, card.y + i as f32 * rows_h, card.w, rows_h);
+            if i > 0 { p.fill(Rect::new(rr.x, rr.y, rr.w, 1.0), pal.line); }
+            let av = Rect::new(rr.x + 14.0, rr.cy() - 14.0, 28.0, 28.0);
+            mlist::draw_tile(p, cols, av, &mem.1, &initials_of(&mem.1));
+            p.text(Face::Ui, text, av.right() + 10.0, rr.cy() - 8.0, &mem.1, pal.text, rr.w - 120.0);
+            p.text(Face::Ui, small, av.right() + 10.0, rr.cy() + 9.0, &mem.2, pal.muted, rr.w - 120.0);
+            let xb = Rect::new(rr.right() - 8.0 - 28.0, rr.cy() - 14.0, 28.0, 28.0);
+            button::draw_with_icon(p, &pal, xb, Some(icons::CROSS), "", button::Kind::Subtle, self.look(Hit::GroupRemove(i)));
+            self.hits.push((Hit::GroupRemove(i), xb));
+        }
+        let end = card.bottom() + 12.0;
+        // the suggestions float over the members
+        let sug = self.suggestions();
+        if !sug.is_empty() && on {
+            let sh = sug.len() as f32 * 34.0 + 8.0;
+            let sr = Rect::new(x, fr.bottom() + 4.0, w.min(380.0), sh);
+            p.shadow(sr, 8.0, pal.dark);
+            p.frame(sr, 8.0, pal.popup, pal.popup_line);
+            for (i, (_, name, email, member)) in sug.iter().enumerate() {
+                let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);
+                if i == self.suggest_at.min(sug.len() - 1) || self.hover == Some(Hit::Suggest(i)) { p.rbox(rr, 5.0, pal.hover); }
+                let ink = if *member { pal.faint } else { pal.text };
+                mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name).chars().take(1).collect::<String>());
+                p.text(Face::Ui, text, rr.x + 36.0, rr.cy(), name, ink, rr.w - 200.0);
+                let hint = if *member { "already in the group".to_string() } else { email.clone() };
+                p.text_right(Face::Ui, small, rr.right() - 8.0, rr.cy(), &hint, pal.muted);
+                self.hits.push((Hit::Suggest(i), rr));
+            }
+        }
+        end
+    }
+
+    fn draw_dupes(&mut self, p: &mut Painter, cols: &Colours, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
+        let pal = cols.pal;
+        let (text, small) = (m.text, m.text_small);
+        p.text(Face::Semibold, 24.0, x, y + 16.0, "Duplicates", pal.text, w);
+        y += 40.0;
+        if self.dupes.is_empty() {
+            p.text(Face::Ui, text, x, y + 10.0, "No duplicate contacts found.", pal.muted, w);
+            return y + 30.0;
+        }
+        let all = "Merge all";
+        let aw = button::width_with_icon(p, all, button::Kind::Primary);
+        let ar = Rect::new(x, y, aw, 28.0);
+        button::draw_with_icon(p, &pal, ar, Some(MERGE), all, button::Kind::Primary, self.look(Hit::DupMergeAll));
+        self.hits.push((Hit::DupMergeAll, ar));
+        y += 28.0 + 14.0;
+        let rows = contacts_x::dupe_rows(&self.dupes);
+        let mut gi = -1;
+        let mut card: Option<(f32, f32)> = None;
+        let _ = &mut card;
+        for r in rows {
+            if r.group != gi {
+                gi = r.group;
+                y += if gi > 0 { 10.0 } else { 0.0 };
+                p.text(Face::Semibold, small, x, y + 11.0, &format!("Group {}", gi + 1), pal.muted, 200.0);
+                let mw = button::width(p, "Merge", button::Kind::Secondary);
+                let mr = Rect::new(x + w - mw, y, mw, 26.0);
+                button::draw(p, &pal, mr, "Merge", button::Kind::Secondary, self.look(Hit::DupMerge(gi as usize)));
+                self.hits.push((Hit::DupMerge(gi as usize), mr));
+                y += 30.0;
+            }
+            let rr = Rect::new(x, y, w, 46.0);
+            p.frame(rr, 6.0, cols.card_fill(), pal.line);
+            let av = Rect::new(rr.x + 10.0, rr.cy() - 14.0, 28.0, 28.0);
+            mlist::draw_tile(p, cols, av, &r.name, &initials_of(&r.name));
+            p.text(Face::Ui, text, av.right() + 10.0, rr.cy() - 8.0, &r.name, pal.text, rr.w - 150.0);
+            p.text(Face::Ui, small, av.right() + 10.0, rr.cy() + 9.0, &r.detail, pal.muted, rr.w - 150.0);
+            if r.keep { p.text_right(Face::Ui, small, rr.right() - 12.0, rr.cy(), "kept", pal.accent); }
+            y += 50.0;
+        }
+        y
+    }
+
+    // ---------------- automation ----------------
+
+    pub fn rect_of(&self, h: Hit) -> Option<Rect> { self.hits.iter().find(|x| x.0 == h).map(|x| x.1) }
+    pub fn side_len(&self) -> usize { self.side.len() }
+    pub fn side_label(&self, i: usize) -> String {
+        match self.side.get(i) {
+            Some(Side::Row { label, count, .. } | Side::Tool { label, count, .. }) => format!("{label}{}", if count.is_empty() { String::new() } else { format!(" ({count})") }),
+            Some(Side::Head { title, .. }) => format!("[{title}]"),
+            _ => "-".into(),
+        }
+    }
+    pub fn side_is_target(&self, i: usize) -> bool { self.side_target(i) }
+    pub fn open_side_at(&mut self, i: usize) -> Act { self.side_at = i; self.open_side(i) }
+    pub fn detail_name(&self) -> Option<String> { self.detail.as_ref().map(|d| d.name.clone()).or_else(|| self.gdata.as_ref().map(|g| g.name.clone())) }
+    pub fn dupe_count(&self) -> usize { self.dupes.len() }
+    /// The title row's search: the list is filtered by it (the pane's own box shows it too).
+    pub fn set_query(&mut self, q: &str) {
+        self.search.field_mut().set_text(q);
+        contacts::search(q);
+        self.list_scroll = 0.0;
+        self.refresh();
+    }
+    /// A photo kept on the server that the window should fetch: (key, card).
+    pub fn photo_wanted(&mut self) -> Option<(String, Value)> { self.want_photo.take() }
+    pub fn photo_loaded(&mut self, key: String, r: Option<crate::ui_types::Raster>) {
+        self.photos.insert(key, r.and_then(|r| to_picture(&r)));
+    }
+    pub fn recent_wanted(&mut self) -> Option<(String, Vec<String>)> { self.want_recent.take() }
+    pub fn recent_loaded(&mut self, key: String, rows: Vec<(String, String)>) { self.recent.insert(key, rows); }
+    pub fn write_all(&self) -> Act { Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()) }
+}
+
+/// Whether `card` is a member of `group` (members keyed by uid, bare or urn:uuid:, or by id).
+fn is_member(group: &Value, card: &Value) -> bool {
+    let bare = |k: &str| k.strip_prefix("urn:uuid:").unwrap_or(k).to_string();
+    let uid = card["uid"].as_str().map(bare).unwrap_or_default();
+    let id = card["id"].as_str().unwrap_or("");
+    group["members"].as_object().is_some_and(|m| m.iter().any(|(k, v)| *v == Value::Bool(true) && (bare(k) == id || (!uid.is_empty() && bare(k) == uid))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn load() {
+        contacts::install(
+            vec![json!({"id": "b1", "name": "Personal", "isDefault": true})],
+            vec![
+                json!({"id": "c1", "uid": "u1", "name": {"full": "Ada Fernwood"}, "emails": {"e1": {"address": "ada@example.com"}}, "addressBookIds": {"b1": true}}),
+                json!({"id": "c2", "uid": "u2", "name": {"full": "Basil Quarry"}, "emails": {"e1": {"address": "basil@example.org"}}, "addressBookIds": {"b1": true}}),
+                json!({"id": "g1", "kind": "group", "name": {"full": "Offsite"}, "members": {"u1": true}, "addressBookIds": {"b1": true}}),
+            ],
+        );
+        contacts::set_filter("");
+        contacts::search("");
+    }
+
+    #[test]
+    fn the_list_has_letters_and_the_first_contact_is_open() {
+        load();
+        let mut p = Page::new();
+        p.refresh();
+        assert_eq!(p.rows.len(), 2);
+        assert_eq!(p.ents.iter().filter(|e| matches!(e, Ent::Letter(_))).count(), 2);
+        assert_eq!(p.sel.as_deref(), Some("c1"));
+        assert_eq!(p.detail.as_ref().map(|d| d.name.as_str()), Some("Ada Fernwood"));
+    }
+
+    #[test]
+    fn a_group_opens_its_page_with_the_members() {
+        load();
+        let mut p = Page::new();
+        p.refresh();
+        let i = (0..p.side_len()).find(|&i| p.side_label(i).starts_with("Offsite")).unwrap();
+        p.open_side_at(i);
+        assert_eq!(p.group.as_deref(), Some("g1"));
+        assert_eq!(p.gdata.as_ref().map(|g| g.members.len()), Some(1));
+        assert_eq!(p.rows.len(), 2, "the list keeps showing everyone, as the mockup does");
+    }
+
+    #[test]
+    fn the_editor_wants_a_name_or_an_email() {
+        load();
+        let mut p = Page::new();
+        p.refresh();
+        p.start_new();
+        assert!(matches!(p.save(), Act::Redraw), "an empty form is not saved");
+        let Mode::Edit(ed) = &mut p.mode else { panic!() };
+        ed.inputs[1].f.field_mut().set_text("Hana");
+        let Act::Save(job) = p.save() else { panic!("a named contact saves") };
+        assert_eq!(job.form.given, "Hana");
+    }
+
+    #[test]
+    fn an_inline_photo_is_decoded_for_the_detail() {
+        use base64::Engine;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 10, 10, 255]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()));
+        contacts::install(vec![json!({"id": "b1", "name": "P"})], vec![json!({"id": "c1", "uid": "u1", "name": {"full": "Pia"}, "media": {"m1": {"kind": "photo", "uri": uri}}, "addressBookIds": {"b1": true}})]);
+        contacts::set_filter("");
+        contacts::search("");
+        let mut p = Page::new();
+        p.refresh();
+        assert!(p.photos.values().any(|x| x.is_some()));
+        assert!(p.photo_wanted().is_none());
+    }
+
+    #[test]
+    fn delete_asks_first() {
+        load();
+        let mut p = Page::new();
+        p.refresh();
+        assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::Redraw);
+        assert!(p.confirm.is_some());
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Delete("c1".into()));
+    }
+}
+
+fn to_picture(r: &crate::ui_types::Raster) -> Option<Picture> {
+    mdshared_text::image::Image::new(r.width(), r.height(), r.as_raw().clone()).map(Picture::new)
+}

@@ -1045,3 +1045,24 @@ Not verified / left:
 - Search on this screen filters the events and tasks shown by title and place (no server search).
 - Toolkit asks: caret positioning on press in `FramedField`; Tab order/a11y for dropdown buttons; a guest/token field that holds chips inside the frame (`tokenfield` may fit; not tried).
 - mockshot only picks the mockups data set for `mail-*` screens.
+- Inline reply: `Composer.inline` (an `InlineHead`) makes the same composer draw in the reader's rect under a compact header, as a card (`composer::draw` wraps `draw_form`). Opened from `compose_answer` when `compose::should_dock(replyUnderMessage)` and the pane is on and no message is open over the list. Window hooks (outside the brief's files, minimal): `list_shown`, the splitter and `draw_composer`'s area in window.rs (`comp_area`, `comp_full`). Nothing in reader_pane.rs or reading.rs. Pop out = `Composer::pop_out`.
+- While an inline reply is open a press in the list is refused with "Send or close the reply first." (no silent draft save, no second composer). Open: switching messages with the list keys is not guarded beyond that.
+- Priority (G-077): `Outgoing.priority` (jmap.rs, one field and the two headers). Footer flag cycles Normal, High, Low. Not done: restoring the priority of a re-opened draft, and classification labels.
+- @mentions (G-075): logic in compose.rs (port of recipient-mentions.ts), list over the body. Body is plain text, so the sent text has "@Name" but no mailto link or chip. Not done: mentions of the directory.
+- G-079 (link to a file from Files) skipped: no share-link API in the code, and the owner decided public links wait for the plugin system.
+- Probe compose-inline passes (665 vs 666). Shots: barbican-wt/review/img/v27-compose. Not verified by eye: light theme, hover and the @ list in the running app.
+
+## v27-contacts: Contacts screen, Files sidebar keys
+
+- Built: `src/ui/contacts_page.rs` (+ `contacts_page/editor.rs`) and `src/ui/window/contacts_view.rs`. Sidebar (books,
+  groups, categories, Duplicates, Import vCard), list with letters and search, detail, group page (add with suggestions,
+  remove, Email the group, rename, delete), duplicates and merge, vCard import (summary bar) and export, editor
+  (names, company, typed email/phone/address/date/website/related rows, notes, photo, book, groups), delete with confirm,
+  "Email" through `compose_new`. Demo data for the demo and `MDMAIL_DEMO=mockups`. Automation: `contacts open|state|side|rows|openside N|select N|edit|new|set N TEXT|add S|save|cancel|delete|confirm|search T|merge|write|export`.
+- window.rs touches: `mod`, `Fid::{FilesSide,Contacts,ContactsSide}`, field + init, reset, rail dispatch, draw, side draw, event, focus groups (3 lines), automation line. reading.rs: `Pick::Contact(u32)`.
+- Favourites: keyword `$favorite` on the card (Bulwark has no favourite contacts; kept out of the categories), star in the detail header and list rows, a "Favourites" sidebar row with its count (`kw` filter `fav`).
+- Recent mail card: Email/query (OR of from/to per address, newest first, 5) + Email/get, off the UI thread; "Show all" opens Mail searched for the first address. Demo shows two fixed rows for Ada.
+- Header chips: address book (outline), categories, groups. Detail avatar uses the same `Colours::tile(name)` as the list, so a person has one colour; the palette's pick for "Ada Fernwood" is dark, the mock's t1 is blue (not changed).
+- Left out on purpose: "Schedule" (Calendar is not built) and "Directory" (the principals directory is not wired to the sidebar).
+- Checked: full `cargo test` passes; `live_contact_round_trip` (ignored; local Stalwart, alice) created, edited, grouped, exported and deleted a contact and left alice at 3 cards; mockshot contacts-list-detail 3/3 on the debug exe. Editor and group probes were written but not run.
+- Files sidebar: a stop `Fid::FilesSide` (Tab/F6), arrows, Home/End, Enter/Space, Right/Left fold the tree; ring drawn by the page.
