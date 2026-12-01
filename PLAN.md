@@ -965,5 +965,15 @@ Not done / left:
 - Top/bottom posting: no setting exists in Barbican or Bulwark; the reply is always on top.
 - Editing the quote in any line drops its HTML images (the HTML is derived from the lines); an untouched quote keeps them.
 - The reader: Bulwark folds quoted history of received HTML mail behind "•••" (`lib/quote-collapse.ts`); Barbican's reader only styles a plain text quote (bar, small muted text). Not changed (reader code is v24-a's; the mockups show no fold). 
-- The undo of a draft's HTML in the text area is the toolkit's: folding replaces the text, so Ctrl+Z does not unfold.
-- Not checked: a real server (draft round trip through Stalwart, the comment kept), typing with the mouse in the body.
+- Superseded below: folding is now one undo step and Ctrl+Z follows it.
+- Checked against the local Stalwart, see the interop section below.
+
+### v24-quote interop and review fixes (2026-12-01)
+
+- Markup of our reply quote: Gmail's (`div.gmail_quote.gmail_quote_container > div.gmail_attr + blockquote.gmail_quote[type=cite]` with Gmail's inline style), so Gmail, Thunderbird and Apple Mail fold it; the original's own markup stays inside, one level deeper. Text part: "On ... wrote:" + one "> " per level (RFC 3676).
+- Headers: References = parent's References (or its In-Reply-To) + its Message-ID, each once, root + newest 11 kept (12 at most); one `Re:`/`Fwd:` (RE:, AW:, SV:, Re[2]: folded); a plain-text original is quoted as text, an HTML-only one gets a nested text part.
+- `rte/sanitize.rs`: allowlist sanitizer for quoted originals and reopened drafts (replaces the strip-list `clean_quoted_html`): quote marker classes/ids, dir, type=cite, filtered style, href http/https/mailto, src cid:/data:image only; remote images become their alt text; scripts, handlers, forms, frames, link, base, svg, comments go.
+- "Plain text only" (`plainTextMode`) sends replies and forwards as text with the "> " quote and no cid images. Forward drafts reopen in the composer (the forwarded original is marked `<!--bb-fwd-->`..`<!--/bb-fwd-->`, stripped when sent).
+- Quote tracking: the start snaps to a line end; an edit from above into the quote makes the changed lines the user's. The quote's text is cleaned like the text area's (no false "edited" on open). Text below a folded quote is shown below the pill (a blank line between holds it). Toggling replaces only the changed range (one undo step); undo/redo of a fold brings the quote's state back.
+- Tests: `src/ui/composer_interop_tests.rs` (ten generated fixtures in `src/fixtures/mail/`: Gmail, Gmail 3-level, Outlook, Apple Mail, Thunderbird, Yahoo, Proton, Fastmail, Gmail plain text, HTML only; 6-round Gmail chain, mixed-client chains, also through save and reopen).
+- Live check (local Stalwart, alice to bob, @barbican.test only): each fixture imported into alice's Inbox, Barbican's reply built with `build_email_object`, submitted, bob's raw MIME checked (multipart/alternative text then HTML, UTF-8, lines under 998, In-Reply-To/References, one Re:, quote markers kept, no marks leaked, no unsafe markup); everything removed afterwards. Not checkable here: how Gmail's own web UI and Outlook render and trim it.
