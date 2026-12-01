@@ -63,6 +63,9 @@ fn cast_at(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32, scale: f32
 /// shadow). The toolkit's own menu shadow can only be set by `shadow_strength`, which steps coarsely.
 pub fn menu(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MENU); }
 
+/// The same at the Settings > Appearance menu shadow (1 normal, 0 none, 0.5 soft, 2 strong).
+pub fn menu_at(p: &mut Painter, r: Rect, radius: f32, dark: bool, strength: f32) { cast(p, r, radius, dark, MENU * strength.max(0.0)); }
+
 /// A text field's right-click menu, drawn with the shadow cast here (`FieldInput::draw_menu` would
 /// use the toolkit's, which steps coarsely at a strength under 1). Same as the window's menu.
 pub fn draw_field_menu(input: &mut mdshared_ui::textfield::FieldInput, p: &mut Painter, pal: &mdshared_ui::theme::Palette, window: Rect) {
@@ -76,6 +79,31 @@ pub fn draw_field_menu(input: &mut mdshared_ui::textfield::FieldInput, p: &mut P
             m.draw_in(p, pal, window);
         }
     }
+}
+
+/// The look of a `TextArea`'s right-click menu: as `menu_look` but with the toolkit's shadow off, so
+/// `draw_area_menu` casts it (the toolkit has no way to reach a TextArea menu's own look after
+/// the menu opens, and its truncated strength comes out as 50% in light).
+pub fn area_menu_look() -> mdshared_ui::menu::Look { let mut l = menu_look(); l.shadow = false; l.soft_shadow = false; l }
+
+/// The open menu's body inside the toolkit's `edit_menu_bounds` (the menu inset by 18 px of shadow
+/// reach and the 2 px pop margin on every side, plus `MENU_DROP` (6) of height above (menu opened
+/// below its point, the usual case) or below (flipped above it) the menu). It is taken as opened
+/// below unless that would run off `window`.
+fn area_menu_rect(b: Rect, window: Rect) -> Rect {
+    let (x, w, h) = (b.x + 20.0, (b.w - 40.0).max(0.0), (b.h - 46.0).max(0.0));
+    let below = b.y + 26.0;
+    let y = if below + h > window.bottom() - 4.0 { b.y + 20.0 } else { below };
+    Rect::new(x, y, w, h)
+}
+
+/// A `TextArea`'s right-click menu with its shadow cast here (`TextArea::draw_menu` draws the menu
+/// whose own shadow is off, see `area_menu_look`). The shadow follows the bounds the toolkit
+/// reports for the menu as last placed, so the very first frame of a menu has none.
+/// TOOLKIT ask: a menu accessor on `TextArea` (like `FieldInput::menu_mut`), then this is exact.
+pub fn draw_area_menu(a: &mut mdshared_ui::textarea::TextArea, p: &mut Painter, pal: &mdshared_ui::theme::Palette, window: Rect) {
+    if let Some(b) = a.edit_menu_bounds() { menu(p, area_menu_rect(b, window), 8.0, pal.dark); }
+    a.draw_menu(p, pal, window);
 }
 
 pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, LOW); }

@@ -1,0 +1,61 @@
+# V27-S1 command palette (F/mail-command-palette): Ctrl+K, the toolkit's card over the mail view.
+mock = "mail-command-palette"
+theme = "dark"
+steps = ["head off", "open 0", "sleep 1", "palette", "type go to cal", "sleep 0.6"]
+
+# the card: 640 wide, centred, its top edge at 84
+[[probe]]
+id = "S1.card-top"
+pkg = "S1"
+kind = "edge"
+axis = "y"
+line = 500
+from = 60
+to = 110
+token = "--popup-line"
+ctol = 3
+expect = 84
+tol = 2
+
+[[probe]]
+id = "S1.card-left"
+pkg = "S1"
+kind = "edge"
+axis = "x"
+line = 100
+from = 280
+to = 360
+token = "--popup-line"
+ctol = 3
+expect = 320
+tol = 2
+
+[[probe]]
+id = "S1.card-w"
+pkg = "S1"
+kind = "span"
+axis = "x"
+at = [640, 90]
+token = "--popup"
+ctol = 2
+expect = 638
+tol = 4
+
+# the selected row is filled with --on and carries the accent mark
+[[probe]]
+id = "S1.row-on"
+pkg = "S1"
+kind = "present"
+rect = [330, 150, 950, 230]
+token = "--on"
+ctol = 3
+min = 3000
+
+[[probe]]
+id = "S1.accent-mark"
+pkg = "S1"
+kind = "present"
+rect = [320, 150, 345, 230]
+token = "--accent"
+ctol = 6
+min = 20

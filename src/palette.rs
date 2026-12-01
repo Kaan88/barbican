@@ -10,35 +10,35 @@ use crate::gsearch::{self, Hit, Parsed, Scope};
 use std::collections::HashMap;
 
 // stroke icons, 24 x 24 path data in the style of design/mockups (`I`)
-const I_MAIL: &str = "M4 4h16v16H4z M22 6l-10 7L2 6";
-const I_CAL: &str = "M3 4h18v18H3z M16 2v4 M8 2v4 M3 10h18";
-const I_PEOPLE: &str = "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z";
-const I_FOLDER: &str = "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
-const I_SETTINGS: &str = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
-const I_ADMIN: &str = "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
-const I_COMPOSE: &str = "M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z";
-const I_SEARCH: &str = "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
-const I_KEYS: &str = "M2 6h20v12H2z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M7 14h10";
-const I_SUN: &str = "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z M12 1v2 M12 21v2 M4.2 4.2l1.4 1.4 M18.4 18.4l1.4 1.4 M1 12h2 M21 12h2 M4.2 19.8l1.4-1.4 M18.4 5.6l1.4-1.4";
-const I_MOON: &str = "M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z";
-const I_USER: &str = "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z";
-const I_SIGNOUT: &str = "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5-5-5 M21 12H9";
-const I_REPLY: &str = "M9 17l-5-5 5-5 M20 18v-2a4 4 0 0 0-4-4H4";
-const I_REPLYALL: &str = "M7 17l-5-5 5-5 M12 17l-5-5 5-5 M22 18v-2a4 4 0 0 0-4-4H7";
-const I_FORWARD: &str = "M15 17l5-5-5-5 M4 18v-2a4 4 0 0 1 4-4h12";
-const I_ARCHIVE: &str = "M21 8v13H3V8 M1 3h22v5H1z M10 12h4";
-const I_DELETE: &str = "M3 6h18 M19 6l-1 14H6L5 6 M8 6V4h8v2";
-const I_STAR: &str = "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z";
-const I_READ: &str = "M3 9l9 6 9-6 M3 9v11h18V9l-9-6z";
-const I_SPAM: &str = "M12 9v4 M12 17h.01 M10.3 3.9 1.8 18h20.4L13.7 3.9a2 2 0 0 0-3.4 0z";
-const I_ADD: &str = "M12 5v14 M5 12h14";
-const I_REFRESH: &str = "M23 4v6h-6 M1 20v-6h6 M3.51 9a9 9 0 0 1 14.85-3.36L23 10 M1 14l4.64 4.36A9 9 0 0 0 20.49 15";
-const I_UPLOAD: &str = "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
-const I_TRASH: &str = "M3 6h18 M19 6l-1 14H6L5 6 M8 6V4h8v2";
-const I_A11Y: &str = "M12 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4z M5 8l7 2 7-2 M12 10v5 M9 22l3-7 3 7";
-const I_FILE: &str = "M14 2H6v20h12V8z M14 2v6h6";
-const I_CLOCK: &str = "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 6v6l4 2";
-const I_TODAY: &str = "M3 4h18v18H3z M16 2v4 M8 2v4 M3 10h18 M10 15h4";
+pub const I_MAIL: &str = "M4 4h16v16H4z M22 6l-10 7L2 6";
+pub const I_CAL: &str = "M3 4h18v18H3z M16 2v4 M8 2v4 M3 10h18";
+pub const I_PEOPLE: &str = "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z";
+pub const I_FOLDER: &str = "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+pub const I_SETTINGS: &str = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+pub const I_ADMIN: &str = "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+pub const I_COMPOSE: &str = "M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z";
+pub const I_SEARCH: &str = "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+pub const I_KEYS: &str = "M2 6h20v12H2z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M7 14h10";
+pub const I_SUN: &str = "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z M12 1v2 M12 21v2 M4.2 4.2l1.4 1.4 M18.4 18.4l1.4 1.4 M1 12h2 M21 12h2 M4.2 19.8l1.4-1.4 M18.4 5.6l1.4-1.4";
+pub const I_MOON: &str = "M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z";
+pub const I_USER: &str = "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z";
+pub const I_SIGNOUT: &str = "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5-5-5 M21 12H9";
+pub const I_REPLY: &str = "M9 17l-5-5 5-5 M20 18v-2a4 4 0 0 0-4-4H4";
+pub const I_REPLYALL: &str = "M7 17l-5-5 5-5 M12 17l-5-5 5-5 M22 18v-2a4 4 0 0 0-4-4H7";
+pub const I_FORWARD: &str = "M15 17l5-5-5-5 M4 18v-2a4 4 0 0 1 4-4h12";
+pub const I_ARCHIVE: &str = "M21 8v13H3V8 M1 3h22v5H1z M10 12h4";
+pub const I_DELETE: &str = "M3 6h18 M19 6l-1 14H6L5 6 M8 6V4h8v2";
+pub const I_STAR: &str = "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z";
+pub const I_READ: &str = "M3 9l9 6 9-6 M3 9v11h18V9l-9-6z";
+pub const I_SPAM: &str = "M12 9v4 M12 17h.01 M10.3 3.9 1.8 18h20.4L13.7 3.9a2 2 0 0 0-3.4 0z";
+pub const I_ADD: &str = "M12 5v14 M5 12h14";
+pub const I_REFRESH: &str = "M23 4v6h-6 M1 20v-6h6 M3.51 9a9 9 0 0 1 14.85-3.36L23 10 M1 14l4.64 4.36A9 9 0 0 0 20.49 15";
+pub const I_UPLOAD: &str = "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
+pub const I_TRASH: &str = "M3 6h18 M19 6l-1 14H6L5 6 M8 6V4h8v2";
+pub const I_A11Y: &str = "M12 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4z M5 8l7 2 7-2 M12 10v5 M9 22l3-7 3 7";
+pub const I_FILE: &str = "M14 2H6v20h12V8z M14 2v6h6";
+pub const I_CLOCK: &str = "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 6v6l4 2";
+pub const I_TODAY: &str = "M3 4h18v18H3z M16 2v4 M8 2v4 M3 10h18 M10 15h4";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cmd {
@@ -113,8 +113,8 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             }
             1 => {
                 let g = "Calendar";
-                v.push(cmd("cal:new", g, I_ADD, "New event", &k("n")));
-                v.push(cmd("cal:search", g, I_SEARCH, "Search events", &k("/")));
+                v.push(cmd("cal:new", g, I_ADD, "New event", &k("c")));
+                v.push(cmd("cal:search", g, I_SEARCH, "Search events", ""));
                 v.push(cmd("cal:today", g, I_TODAY, "Go to today", &k("t")));
                 for (i, (key, label)) in [("d", "Day view"), ("w", "Week view"), ("m", "Month view")].iter().enumerate() {
                     if x.cal_view != i as i32 { v.push(cmd(&format!("cal:view{i}"), g, I_CAL, label, &k(key))); }

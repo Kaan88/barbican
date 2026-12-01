@@ -1,0 +1,89 @@
+# Calendar week view: head, day columns, all-day band, hour rows, today's circle.
+mock = "cal-week"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "sleep 1"]
+
+[[probe]]
+id = "CAL.head-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "CAL.col-1"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 700
+from = 330
+to = 360
+token = "--line"
+ctol = 3
+expect = 341
+tol = 1
+
+[[probe]]
+id = "CAL.col-2"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 700
+from = 460
+to = 490
+token = "--line"
+ctol = 3
+expect = 475
+tol = 1
+
+[[probe]]
+id = "CAL.allday-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 700
+from = 140
+to = 170
+token = "--line"
+ctol = 3
+expect = 156
+tol = 1
+
+[[probe]]
+id = "CAL.hour-line"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1240
+from = 160
+to = 200
+token = "--line"
+ctol = 3
+expect = 184
+tol = 1
+
+[[probe]]
+id = "CAL.today-circle"
+pkg = "CAL"
+kind = "span"
+axis = "x"
+at = [630, 122]
+token = "--accent"
+ctol = 4
+expect = 29
+tol = 2
+
+[[probe]]
+id = "CAL.sel-seg"
+pkg = "CAL"
+kind = "present"
+rect = [955, 55, 1005, 80]
+token = "--accent"
+min = 100

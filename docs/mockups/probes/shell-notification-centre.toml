@@ -1,0 +1,51 @@
+# V27-S3 notification centre (F/shell-notification-centre): the bell's card, 400 wide, beside the rail.
+mock = "shell-notification-centre"
+theme = "dark"
+demo = "mockups"
+steps = ["head off", "open 0", "sleep 1", "centre", "sleep 0.6"]
+
+[[probe]]
+id = "S3.card-left"
+pkg = "S3"
+kind = "edge"
+axis = "x"
+line = 400
+from = 40
+to = 100
+token = "--popup-line"
+ctol = 3
+expect = 60
+tol = 3
+
+[[probe]]
+id = "S3.card-w"
+pkg = "S3"
+kind = "span"
+axis = "x"
+at = [260, 172]
+token = "--popup"
+ctol = 2
+expect = 398
+tol = 6
+
+[[probe]]
+id = "S3.card-bottom"
+pkg = "S3"
+kind = "edge"
+axis = "y"
+line = 300
+from = 760
+to = 799
+token = "--popup-line"
+ctol = 3
+expect = 786
+tol = 3
+
+[[probe]]
+id = "S3.bell-dot"
+pkg = "S3"
+kind = "present"
+rect = [18, 668, 44, 700]
+token = "--accent"
+ctol = 6
+min = 20

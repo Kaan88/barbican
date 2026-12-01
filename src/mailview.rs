@@ -110,10 +110,18 @@ requestAnimationFrame(function(){post('revealed:'+s)})}
 /// The light page colour (tokens.css --page, light): under a mail shown light.
 pub const LIGHT_PAGE: &str = "#fbfbfb";
 
+thread_local! { static LIGHT_PAGE_NOW: std::cell::RefCell<String> = std::cell::RefCell::new(LIGHT_PAGE.into()); }
+
+/// The page colour of the light theme in use (Light, Warm and Cool differ); true when it changed.
+pub fn set_light_page(hex: &str) -> bool { LIGHT_PAGE_NOW.with(|p| { let ch = *p.borrow() != hex; if ch { *p.borrow_mut() = hex.to_string(); } ch }) }
+
+/// The light page colour now: under a mail shown light.
+pub fn light_page() -> String { LIGHT_PAGE_NOW.with(|p| p.borrow().clone()) }
+
 /// The reader's background in the current theme: the page colour (`pal.page`, tokens.css --page),
 /// so a mail's body sits on the same colour as the reader's header around it.
-pub fn reader_bg() -> &'static str {
-    if crate::DARK.with(|d| d.get()) { "#202020" } else { LIGHT_PAGE }
+pub fn reader_bg() -> String {
+    if crate::DARK.with(|d| d.get()) { "#202020".into() } else { light_page() }
 }
 
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page

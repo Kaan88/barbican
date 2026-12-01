@@ -222,7 +222,7 @@ impl Shell {
 
     /// A click on a mail notification: the window comes up, the message's account is shown, then
     /// its folder, then the message. Without a message id: that account's Inbox.
-    fn open_from_toast(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef) {
+    pub(super) fn open_from_toast(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef) {
         self.show_main(cx);
         let (current, signed_in): (String, Vec<String>) = match &self.session {
             Session::Demo { account } => {
@@ -238,7 +238,11 @@ impl Shell {
             notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
             notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
                 (Session::Demo { .. }, Some(i)) => { self.switch_demo(cx, i); self.open_here(cx, r, true); }
-                _ => self.status = format!("That message belongs to {user}; switching accounts is not built yet (U8)."),
+                (Session::Live { .. }, Some(_)) => match self.accounts.iter().position(|a| a.name == user) {
+                    Some(i) => self.switch_live(cx, i, Some(r)),
+                    None => self.status = format!("That message belongs to {user}, which is not signed in here."),
+                },
+                _ => self.status = format!("That message belongs to {user}, which is not signed in here."),
             },
         }
     }
@@ -264,7 +268,7 @@ impl Shell {
 
     /// Where the message is now comes from the list or from the server (it may have moved since
     /// the notification, or be gone). `fresh`: the account was switched to just now.
-    fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
+    pub(super) fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
         self.leave_settings();
         self.view = RailItem::Mail;
         self.menu = None;
@@ -376,13 +380,16 @@ impl Shell {
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
             self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
-            notices::record(notices::Level::Info, &desk::missed_title(missed.len()), &rows);
+            let target = reminder_target(&self.reminder_login());
+            self.note_centre(notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
         let owner = self.reminder_owner().unwrap_or_default();
+        let target = reminder_target(&self.reminder_login());
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
+            self.note_centre(notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
             if let Some(n) = desk::reminder_note(d, &owner, dnd, sound, tone, now) { notify::show(hide(n)); }
         }
         if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
@@ -395,6 +402,15 @@ impl Shell {
         match &self.session {
             Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| reminders::owner_key("demo", &a.email)),
             _ => self.reminders.as_ref().map(|r| r.owner.clone()),
+        }
+    }
+
+    /// The login the account's mail entries carry (what sign-out forgets by), not the owner key.
+    fn reminder_login(&self) -> String {
+        match &self.session {
+            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| a.email).unwrap_or_default(),
+            Session::Live { client, .. } => crate::unified::login_of(client),
+            _ => String::new(),
         }
     }
 
@@ -528,6 +544,7 @@ impl Shell {
                 subject: m["subject"].as_str().unwrap_or("").into(), preview: m["preview"].as_str().unwrap_or("").into() })
             .collect();
         let login = demo::accounts().into_iter().nth(account).map(|a| a.email).unwrap_or_default();
+        for m in &batch { self.note_centre(notices::Kind::Mail, notices::Level::Info, &m.sender, &m.subject, &notify::mail_context(&m.id, &m.mailbox, &login)); }
         let mut prefs = crate::app::NewMailPrefs::of(&settings::Settings::load());
         prefs.dnd |= dnd;
         match crate::app::new_mail_note(&prefs, &batch, &login, true) {
@@ -541,4 +558,26 @@ impl Shell {
     }
 
     pub(super) fn desk_new() -> Desk { Desk::new(crate::automation::enabled()) }
+}
+
+/// The centre entry target of a calendar notice: the account's login, as sign-out matches it.
+fn reminder_target(login: &str) -> String { notices::calendar_target(login) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_target_uses_the_login_so_sign_out_drops_it() {
+        // a live runner's owner key is "<base>|<user>", lowercased: not what sign-out is given
+        let owner = reminders::owner_key("https://Mail.X.test/", "Alice@X.test");
+        let login = "alice@x.test";
+        assert_ne!(reminder_target(&owner), reminder_target(login));
+        let mut c = notices::Center::default();
+        c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Standup", "in 5 min", &reminder_target(login), 1);
+        c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Other", "in 5 min", &reminder_target("bob@x.test"), 2);
+        c.drop_accounts(&[login, "alice@x.test"]);
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.entries[0].title, "Other");
+    }
 }

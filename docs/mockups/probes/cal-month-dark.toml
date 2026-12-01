@@ -1,0 +1,91 @@
+# Calendar month view: week rows 113 apart, day columns 142, the header row.
+mock = "cal-month"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view month", "sleep 1"]
+
+[[probe]]
+id = "CAL.head-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "CAL.grid-top"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 60
+to = 110
+token = "--line"
+ctol = 3
+expect = 93
+tol = 1
+
+[[probe]]
+id = "CAL.week-line-0"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 220
+to = 250
+token = "--line"
+ctol = 3
+expect = 234
+tol = 1
+
+[[probe]]
+id = "CAL.week-line-1"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 335
+to = 365
+token = "--line"
+ctol = 3
+expect = 347
+tol = 1
+
+[[probe]]
+id = "CAL.week-line-2"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 450
+to = 480
+token = "--line"
+ctol = 3
+expect = 460
+tol = 1
+
+[[probe]]
+id = "CAL.col-line"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 200
+from = 400
+to = 450
+token = "--line"
+ctol = 3
+expect = 427
+tol = 1
+
+[[probe]]
+id = "CAL.sel-seg"
+pkg = "CAL"
+kind = "present"
+rect = [1015, 55, 1065, 80]
+token = "--accent"
+min = 100
