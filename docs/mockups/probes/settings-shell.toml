@@ -8,7 +8,7 @@ steps = ["settings open", "settings tab general", "sleep 0.8"]
 id = "C1.page-fill"
 pkg = "C1"
 kind = "color"
-at = [1000, 720]
+at = [1180, 780]
 token = "--page"
 tol = 3
 
@@ -16,7 +16,8 @@ tol = 3
 id = "C1.segment-on"
 pkg = "C1"
 kind = "present"
-rect = [960, 185, 1125, 222]
+rect = [870, 278, 1125, 312]
+on_mock = { rect = [960, 185, 1125, 222] }
 token = "--on"
 ctol = 4
 min = 200
@@ -25,7 +26,8 @@ min = 200
 id = "C1.segment-not-accent"
 pkg = "C1"
 kind = "absent"
-rect = [960, 185, 1125, 222]
+rect = [870, 278, 1125, 312]
+on_mock = { rect = [960, 185, 1125, 222] }
 token = "--accent"
 ctol = 6
 max = 0
@@ -35,7 +37,7 @@ id = "C1.nav-pitch"
 pkg = "C1"
 kind = "pitch"
 axis = "y"
-band = [100, 180]
+band = [100, 160]
 from = 90
 to = 325
 expect = 34
@@ -49,3 +51,14 @@ kind = "ink-height"
 rect = [313, 58, 335, 96]
 expect = 20
 tol = 0
+
+[[probe]]
+id = "S.title-x"
+pkg = "S"
+kind = "edge"
+axis = "x"
+line = 77
+from = 290
+to = 500
+expect = 313
+tol = 1

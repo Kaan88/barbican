@@ -16,7 +16,8 @@ use mdshared_ui::controls::button;
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::settings::{Form, Outcome, Row, Style, Value as FormValue};
+use mdshared_ui::settings::{Form, LayoutPreview, Outcome, Row, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
+use mdshared_ui::theme::{DARK, LIGHT};
 use mdshared_ui::theme::Palette;
 use serde_json::{json, Value};
 
@@ -27,9 +28,9 @@ const NAV_ROW: f32 = 34.0;
 const NAV_HEAD: f32 = 30.0;
 /// The page's title row, its side margin and the rows' column width at most.
 const TITLE_H: f32 = 64.0;
-const PAGE_PAD: f32 = 32.0;
-/// (The toolkit's single-page form is 600 px wide at most: the mockups' 820 is a toolkit ask.)
-const COLUMN_W: f32 = 600.0;
+const PAGE_PAD: f32 = 30.0;
+/// The inline column's width as the mockups draw it (their 820 px box less its edge).
+const COLUMN_W: f32 = 820.0;
 /// The page title's size (tokens.css --text-display).
 const TITLE_PX: f32 = 28.0;
 
@@ -320,17 +321,54 @@ impl Page {
             None => {}
         }
         self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
+        // the mockup's "Theme" heading over the theme cards
+        if id == "appearance" {
+            if let Some(i) = self.rows.iter().position(|r| r.kind == "select" && r.key == "theme") {
+                self.rows.insert(i, SettingRow { kind: "section".into(), label: "Theme".into(), ..Default::default() });
+            }
+        }
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         let mut style = Style::CLASSIC;
         style.backdrop = 0.0;
         style.caps_headings = false;
         // the mockups' grey pill (kit `.seg.neutral`), not the accent
         style.neutral_segments = true;
+        style.on_pill = true;
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
-            self.form = Form::new("", rows).single_page().style(style);
+            self.form = Form::new("", rows).inline(COLUMN_W).style(style);
         } else {
             self.form.set_rows(rows);
+        }
+        self.decorate();
+    }
+
+    /// What the inline form draws beyond its rows: each group's description under its heading,
+    /// the theme as cards and the mail layout as previews (the mockups' appearance page).
+    fn decorate(&mut self) {
+        for r in 0..self.rows.len() {
+            let row = &self.rows[r];
+            if row.kind == "section" && !row.desc.is_empty() {
+                let (h, d) = (row.label.clone(), row.desc.clone());
+                self.form.describe_group(&h, d);
+            }
+        }
+        let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
+        if let Some(id) = id_of(&self.rows, "theme") {
+            // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
+            let (mut light, mut dark) = (LIGHT, DARK);
+            light.bar = [243, 243, 243];
+            dark.bar = [38, 38, 38];
+            let (l, d) = (ThemePreview::of(&light), ThemePreview::of(&dark));
+            // options: Light, Dark, System (light and dark side by side)
+            self.form.show_as_theme_cards(id, vec![ThemeCard::new("Light", l), ThemeCard::new("Dark", d), ThemeCard::split("System", l, d)]);
+        }
+        if let Some(id) = id_of(&self.rows, "mailLayout") {
+            self.form.show_as_layouts(id, vec![
+                LayoutPreview::new("Split pane", &[1.0, 1.6, 2.2], Some(2)),
+                LayoutPreview::new("Focused list", &[1.0, 3.8], Some(1)),
+                LayoutPreview::new("Reading pane at bottom", &[1.0, 3.8], Some(1)),
+            ]);
         }
     }
 
@@ -627,31 +665,13 @@ impl Page {
 
     // ---------------- drawing ----------------
 
-    /// The mockups' cards: a frame around each run of rows under a heading. The form draws no
-    /// cards (toolkit ask), so the frame is drawn over its rows as four lines.
-    fn draw_cards(&self, p: &mut Painter, pal: &Palette) {
-        let rows = self.form.rows();
-        let mut i = 0;
-        while i < rows.len() {
-            if rows[i].id().is_none() { i += 1; continue; }
-            let start = i;
-            while i < rows.len() && rows[i].id().is_some() { i += 1; }
-            let a = self.form.rect_of_row(start);
-            let b = self.form.rect_of_row(i - 1);
-            let r = Rect::new(a.x, a.y, a.w, b.bottom() - a.y);
-            for l in [Rect::new(r.x, r.y, r.w, 1.0), Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), Rect::new(r.x, r.y, 1.0, r.h), Rect::new(r.right() - 1.0, r.y, 1.0, r.h)] {
-                p.fill(l, pal.line);
-            }
-        }
-    }
-
     /// The multi-line editor in place of the rows: the row's name and help, the text, Save and
     /// Cancel (Ctrl+Enter, Escape).
     #[allow(clippy::too_many_arguments)]
     fn draw_lines(&mut self, p: &mut Painter, pal: &Palette, page: Rect, pad: f32, top: f32, text: f32, caret_on: bool) {
         let Some(l) = self.lines.as_mut() else { return };
         let x = page.x + pad;
-        let w = (page.right() - pad - x).clamp(120.0, COLUMN_W - 24.0);
+        let w = (page.right() - pad - x).clamp(120.0, INLINE_COLUMN_W - 24.0);
         let mut y = top;
         p.text(Face::Semibold, text, x, y + 8.0, &l.label, pal.text, w);
         y += 22.0;
@@ -692,7 +712,7 @@ impl Page {
     /// The search field and the page list in `area` (the side pane, as in
     /// `docs/mockups/settings-shell.html`).
     pub fn draw_list(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool) {
-        let fr = Rect::new(area.x + 8.0, area.y + 8.0, (area.w - 16.0).max(0.0), self.find.height());
+        let fr = Rect::new(area.x + 6.0, area.y + 6.0, (area.w - 16.0).max(0.0), 28.0);
         self.find_rect = fr;
         let look = field::Look { focused: self.find_focus, ..field::Look::default() };
         field::draw(p, pal, fr, &mut self.find, look, caret_on && self.find_focus);
@@ -716,7 +736,7 @@ impl Page {
         if let Some(i) = pinned {
             let line = nav.bottom() + 6.0;
             p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
-            let r = Rect::new(nav.x + 6.0, line + 6.0, nav.w - 12.0, NAV_ROW);
+            let r = Rect::new(nav.x + 4.0, line + 6.0, nav.w - 12.0, NAV_ROW);
             self.draw_nav_row(p, pal, i, r, text, radius);
             self.nav.push((i, r));
         }
@@ -732,7 +752,7 @@ impl Page {
                 p.fill(Rect::new(nav.x + 12.0, y + 6.0, nav.w - 24.0, 1.0), pal.line);
             }
             y += self.nav_gap(i, filtered);
-            let r = Rect::new(nav.x + 6.0, y, nav.w - 12.0, NAV_ROW);
+            let r = Rect::new(nav.x + 4.0, y, nav.w - 12.0, NAV_ROW);
             y += NAV_ROW;
             if r.bottom() < nav.y || r.y > nav.bottom() { continue; }
             self.draw_nav_row(p, pal, i, r, text, radius);
@@ -753,56 +773,28 @@ impl Page {
     /// One page in the list: its icon and name, the selection with its accent bar.
     fn draw_nav_row(&self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, text: f32, radius: f32) {
         let t = &self.tabs[i];
-        if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 2.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
+        if i == self.tab { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 4.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); } else if self.hover == Some(i) { p.rbox(r, radius, pal.hover); }
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        p.icon(tab_icon(&t.id), 14.0, r.x + 18.0 + indent, r.cy(), ink);
-        p.text(Face::Ui, text, r.x + 34.0 + indent, r.cy(), &t.label, ink, r.w - 40.0 - indent);
+        p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
+        p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
     }
 
-    /// The page inline, as Bulwark's: its title at the top left, the rows below in a column of
-    /// readable width at the left, scrolling under the title. No card, no Close button.
-    ///
-    /// The toolkit's `settings::Form` draws only as a centred dialog card (title, frame, Close
-    /// in a footer). Until it can draw inline (toolkit ask), the card is placed so that its body
-    /// is the column, the panel is the card's own colour, and everything outside the body (the
-    /// card's title, frame, shadow and footer) is clipped away.
+    /// The page inline, as the mockups: its title at the top left and the toolkit's inline form
+    /// below it (rounded group cards, each heading above its card, an 820 px column), scrolling
+    /// under the title.
     pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, text: f32, caret_on: bool) {
-        // the page colour around the column; the form (rows on its popup fill) is drawn with the
-        // card fill, so its body reads as the mockups' cards (tokens.css --card-fill)
         p.fill(page, pal.page);
-        let mut card = *pal;
-        // (an open dropdown's menu draws in the card fill too, until the toolkit's card-fill
-        // style field, asked with K-a)
-        card.popup = crate::ui::metrics::Colours::new(pal.dark).card_fill();
-        let pal = &card;
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
-        p.text(Face::Semibold, TITLE_PX, page.x + pad, page.y + 38.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        p.text(Face::Semibold, TITLE_PX, page.x + pad - 1.0, page.y + 36.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
-        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad, page.y + 66.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
-        let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 22.0 };
-        let body_h = (page.bottom() - body_top).max(0.0);
+        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 1.0, page.y + 65.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
+        let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
-        // the card's body starts DIALOG_PAD + 36 below its top and ends 76 above its bottom
-        // a row sits 12 px into the card: its frame lines up with the title
-        let card_x = page.x + pad - 12.0;
-        let card_w = (page.right() - pad + 24.0 - card_x).clamp(200.0, COLUMN_W);
-        let card_y = body_top - 60.0;
-        let card_h = body_h + 136.0;
-        // dialog_card centres the card 16 px in and 24 px down in the window it is given
-        let mut win = Rect::new(card_x - 16.0, card_y - 24.0, card_w + 32.0, card_h + 48.0);
-        let c = self.form.layout(p, win);
-        // a short page (or the toolkit's height cap) gives a shorter card, centred: lift it
-        win.y -= (c.y - card_y).max(0.0);
-        self.form.layout(p, win);
-        let body = self.form.body_rect();
-        let (top, bottom) = (body.y.max(body_top), body.bottom().min(page.bottom()));
-        let left = body.x.max(page.x);
-        let clip = p.clip(Rect::new(left, top, (body.right() - left).max(0.0), (bottom - top).max(0.0)));
-        self.form.draw(p, pal, win, caret_on);
-        self.draw_cards(p, pal);
-        p.restore(clip);
+        // the form's own scrollbar sits at this rectangle's right edge
+        let body = Rect::new(page.x + pad - 1.0, body_top - 1.0, (page.right() - 8.0 - page.x - pad + 1.0).max(0.0), (page.bottom() - body_top + 1.0).max(0.0));
+        self.form.draw(p, pal, body, caret_on);
     }
 }
 

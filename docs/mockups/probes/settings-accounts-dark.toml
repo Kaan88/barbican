@@ -1,0 +1,60 @@
+# v24-s: the settings page inline (rounded cards, headings above them); the page colour beside the column.
+mock = "settings-accounts"
+theme = "dark"
+steps = ["settings open", "settings tab account", "sleep 0.8"]
+
+[[probe]]
+id = "S.page-fill"
+pkg = "S"
+kind = "color"
+at = [1180, 780]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "S.title-x"
+pkg = "S"
+kind = "edge"
+axis = "x"
+line = 77
+from = 290
+to = 500
+expect = 315
+tol = 1
+
+[[probe]]
+id = "S.title-y"
+pkg = "S"
+kind = "edge"
+axis = "y"
+band = [315, 340]
+from = 50
+to = 100
+expect = 67
+tol = 1
+
+[[probe]]
+id = "S.card-left"
+pkg = "S"
+kind = "edge"
+axis = "x"
+line = 200
+from = 290
+to = 340
+token = "--line"
+ctol = 4
+expect = 314
+tol = 1
+
+[[probe]]
+id = "S.card-right"
+pkg = "S"
+kind = "edge"
+axis = "x"
+line = 200
+from = 1100
+to = 1200
+token = "--line"
+ctol = 4
+expect = 1131
+tol = 1

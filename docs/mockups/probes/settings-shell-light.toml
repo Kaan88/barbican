@@ -1,0 +1,34 @@
+# v24-s: the settings page inline (rounded cards, headings above them); the page colour beside the column.
+mock = "settings-shell"
+theme = "light"
+steps = ["settings open", "settings tab general", "sleep 0.8"]
+
+[[probe]]
+id = "S.page-fill"
+pkg = "S"
+kind = "color"
+at = [1180, 780]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "S.title-x"
+pkg = "S"
+kind = "edge"
+axis = "x"
+line = 77
+from = 290
+to = 500
+expect = 313
+tol = 1
+
+[[probe]]
+id = "S.title-y"
+pkg = "S"
+kind = "edge"
+axis = "y"
+band = [315, 340]
+from = 50
+to = 100
+expect = 67
+tol = 1
