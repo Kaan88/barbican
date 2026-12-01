@@ -530,3 +530,18 @@ fn toggling_the_pill_keeps_the_undo_history_and_undo_follows_the_fold() {
     assert!(c.body.undo());
     assert_eq!(c.body.text(), "");
 }
+
+/// Writes the Email/set objects of replies to the fixtures (for the live check against the local
+/// Stalwart: `BB_LIVE_DIR=... cargo test dump_live_replies -- --ignored`).
+#[test]
+#[ignore]
+fn dump_live_replies() {
+    let Ok(dir) = std::env::var("BB_LIVE_DIR") else { return };
+    let ident = json!({"id": "a", "name": "Alice Test", "email": "alice@barbican.test"});
+    for (name, _) in FIXTURES {
+        let mut out = reply_to(&fixture(name), "My live reply. Ünïcode ok, café.", How::Fold);
+        out.to = "bob@barbican.test".into();
+        let obj = crate::jmap::build_email_object(&out, &ident, "MAILBOX", false, "alice@barbican.test").unwrap();
+        std::fs::write(format!("{dir}/{name}.json"), serde_json::to_string(&obj).unwrap()).unwrap();
+    }
+}
