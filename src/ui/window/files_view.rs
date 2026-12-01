@@ -381,7 +381,9 @@ impl Shell {
             let side = if self.folded() { f.content } else { f.side };
             (Rect::new(side.x, f.content.y, f.content.right() - side.x, f.content.h), false)
         } else { return false };
+        let folded = self.folded();
         let keys_here = picker || self.focus.focused() == Some(Fid::Files);
+        let side_keys = !picker && self.focus.focused() == Some(Fid::FilesSide);
         let page = if picker { self.files.picker.as_mut().unwrap() } else { self.files.page.as_mut().unwrap() };
         let act = match *event {
             Event::PointerMove { x, y } => {
@@ -391,7 +393,9 @@ impl Shell {
             }
             Event::Press { x, y, button: Button::Left, clicks } if area.contains(x, y) => {
                 self.status.clear();
-                self.focus.focus(Fid::Files);
+                // a press in the sidebar gives it the keyboard (it is a stop of its own)
+                let to_side = !picker && !folded && f.side.contains(x, y);
+                self.focus.focus(if to_side { Fid::FilesSide } else { Fid::Files });
                 self.focus.pointer_used();
                 page.press(x, y, clicks.min(3) as u8)
             }
@@ -411,6 +415,11 @@ impl Shell {
             Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
                 if page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
+            }
+            Event::Key(ref k) if side_keys => {
+                let Some(name) = k.name.clone() else { return false };
+                if matches!(name, KeyName::F(6)) { return false; }
+                page.side_key(&name, k.mods)
             }
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
@@ -459,7 +468,7 @@ impl Shell {
         // another account or session since the last load (its files were dropped)
         if !self.files.loaded && !self.files.loading && !self.files.no_storage && self.files.error.is_none() { self.files_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
-        if let Some(page) = self.files.page.as_mut() { page.draw(p, &pal, side, f.content, &m, on); }
+        if let Some(page) = self.files.page.as_mut() { page.side_on = focused && self.focus.is_focused(Fid::FilesSide); page.draw(p, &pal, side, f.content, &m, on); }
         self.draw_files_status(p, f);
     }
 

@@ -186,6 +186,9 @@ pub struct Page {
     pub grid: bool,
     /// The sidebar's Folders section is open.
     side_open: bool,
+    /// The sidebar row the keyboard is on, and whether the sidebar has the keyboard (v27).
+    nav_at: usize,
+    pub side_on: bool,
     nav: Vec<Nav>,
     /// The mail-style storage meter at the sidebar's foot: (used, total).
     pub meter: Option<(u64, u64)>,
@@ -219,7 +222,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
+            note: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -449,6 +452,7 @@ impl Page {
         let h = self.hit(x, y);
         self.pressed = h;
         match h {
+            Some(Hit::Nav(i)) => { self.nav_at = i; Act::Redraw }
             Some(Hit::Row(i)) => {
                 if self.sel != Some(i) { self.confirm = None; }
                 self.sel = Some(i);
@@ -555,6 +559,28 @@ impl Page {
     }
 
     // ---------------- keys ----------------
+
+    /// The sidebar's keys (it is a stop of its own, Tab and F6 reach it): Up and Down walk the rows,
+    /// Home and End jump, Enter or Space opens the row, Right and Left open and close a folder.
+    pub fn side_key(&mut self, name: &KeyName, mods: Mods) -> Act {
+        if mods.ctrl || mods.alt { return Act::Unused; }
+        let n = self.nav.len();
+        if n == 0 { return Act::Unused; }
+        self.nav_at = self.nav_at.min(n - 1);
+        match name {
+            KeyName::Down => { self.nav_at = (self.nav_at + 1).min(n - 1); Act::Redraw }
+            KeyName::Up => { self.nav_at = self.nav_at.saturating_sub(1); Act::Redraw }
+            KeyName::Home => { self.nav_at = 0; Act::Redraw }
+            KeyName::End => { self.nav_at = n - 1; Act::Redraw }
+            KeyName::Enter | KeyName::Space => { let loc = self.nav[self.nav_at].loc.clone(); self.open(&loc); Act::Redraw }
+            KeyName::Right | KeyName::Left => {
+                let r = self.nav[self.nav_at].clone();
+                let opens = *name == KeyName::Right;
+                if r.kids && r.open != opens { files::toggle_expand(&r.loc); self.build_nav(); Act::Redraw } else { Act::Unused }
+            }
+            _ => Act::Unused,
+        }
+    }
 
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
         // a delete for good is confirmed only by the very next key
@@ -1106,8 +1132,10 @@ impl Page {
             if b.bottom() < area.y || b.y > area.bottom() { continue; }
             let selected = self.cwd == n.loc && !(n.loc.is_empty() && n.depth > 0);
             let hot = self.hover == Some(Hit::Nav(i));
+            if !self.side_on && selected { self.nav_at = i; }
             self.hits.push((Hit::Nav(i), b));
             pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::Nav(i)), selected);
+            if self.side_on && self.nav_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
             let (icon_cx, text_x);
             if n.depth == 0 {
                 icon_cx = b.x + 18.0;
@@ -1240,6 +1268,32 @@ mod tests {
             json!({"id": "f2", "parentId": null, "name": "notes.txt", "@type": "File", "blobId": "b2", "size": 10, "mediaType": "text/plain"}),
         ];
         files::install(nodes, "A");
+    }
+
+    #[test]
+    fn the_sidebar_is_walked_with_the_arrow_keys_and_enter() {
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        let none = Mods::default();
+        assert_eq!(p.nav_at, 0);
+        assert_eq!(p.side_key(&KeyName::Down, none), Act::Redraw);
+        assert_eq!(p.nav_at, 1, "Recent");
+        assert_eq!(p.side_key(&KeyName::Enter, none), Act::Redraw);
+        assert_eq!(p.cwd, files::RECENT_LOC);
+        assert_eq!(p.side_key(&KeyName::End, none), Act::Redraw);
+        let last = p.nav.len() - 1;
+        assert_eq!(p.nav_at, last);
+        assert_eq!(p.side_key(&KeyName::Up, Mods { ctrl: true, ..none }), Act::Unused, "a shortcut is not the sidebar's");
+        assert_eq!(p.side_key(&KeyName::Tab, none), Act::Unused, "Tab leaves it");
+        // the Folders tree: Right opens a folder with children, Left closes it
+        let i = p.nav.iter().position(|n| n.depth > 0 && n.kids);
+        if let Some(i) = i {
+            p.nav_at = i;
+            let open = p.nav[i].open;
+            assert_eq!(p.side_key(if open { &KeyName::Left } else { &KeyName::Right }, none), Act::Redraw);
+            assert_ne!(p.nav[i].open, open);
+        }
     }
 
     #[test]
