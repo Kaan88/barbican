@@ -1,0 +1,36 @@
+# Contacts, editor (light): the command bar 44 high with Cancel and Save, the form under it on the page colour.
+# steps unverified: written without running the app (no GUI in the lane that built the screen).
+mock = "contacts-editor"
+theme = "light"
+demo = "mockups"
+steps = ["contacts open", "contacts select 8", "contacts edit", "sleep 1"]
+
+[[probe]]
+id = "C6.bar-foot"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 900
+from = 41
+to = 120
+token = "--line"
+ctol = 3
+expect = 84
+tol = 2
+
+[[probe]]
+id = "C6.form-page"
+pkg = "C6"
+kind = "color"
+at = [1250, 500]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "C6.save-accent"
+pkg = "C6"
+kind = "present"
+rect = [1180, 52, 1264, 76]
+token = "--accent"
+ctol = 4
+min = 400

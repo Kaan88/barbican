@@ -500,6 +500,14 @@ pub fn thread_when(received_at: &Value) -> String {
     time_label_with(&t, &list_prefs())
 }
 
+/// A message's date as the contact detail's recent mail shows it: "Today", else "18 Nov"
+/// (with the year when it is not this one).
+pub fn recent_when(received_at: &Value) -> String {
+    let Some(t) = parse_time(received_at) else { return String::new() };
+    let today = Local::now().date_naive();
+    if t.date_naive() == today { "Today".into() } else if t.year() == today.year() { t.format("%d %b").to_string() } else { t.format("%d %b %Y").to_string() }
+}
+
 fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
     let hm = if lp.h12 { t.format("%-I:%M %p").to_string() } else { t.format("%H:%M").to_string() };
     let days = (Local::now().date_naive() - t.date_naive()).num_days();

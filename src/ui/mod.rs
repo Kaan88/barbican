@@ -22,6 +22,7 @@
 pub mod actions;
 pub mod background;
 pub mod composer;
+pub mod contacts_page;
 pub mod files_page;
 pub mod demo;
 pub mod demo_mock;

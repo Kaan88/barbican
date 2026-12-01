@@ -528,9 +528,27 @@ fn photo_bytes(c: Option<&Client>, card: &Value) -> Option<Vec<u8>> {
 
 /// The chips over a card's detail: its kind when it is not a person, then its categories.
 pub fn chips(c: &Value) -> Vec<String> {
-    let mut chips: Vec<String> = c["keywords"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+    let mut chips: Vec<String> = c["keywords"].as_object().map(|o| o.iter().filter(|(k, v)| **v == true && *k != crate::contacts::FAVOURITE).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
     if c["kind"].as_str().is_some_and(|k| k != "individual") { chips.insert(0, match c["kind"].as_str() { Some("org") => "Organisation", Some("group") => "Group", Some(k) => k, None => "" }.to_string()); }
     chips
+}
+
+/// The newest `n` messages from or to any of `addrs` (JMAP Email/query with a from/to filter,
+/// newest first): (subject, date label).
+pub fn recent_mail(client: &Client, addrs: &[String], n: usize) -> Result<Vec<(String, String)>, String> {
+    if addrs.is_empty() { return Ok(vec![]); }
+    let conds: Vec<Value> = addrs.iter().flat_map(|a| [json!({"from": a}), json!({"to": a})]).collect();
+    let r = client.request(json!([
+        ["Email/query", {"accountId": client.account, "filter": {"operator": "OR", "conditions": conds},
+            "sort": [{"property": "receivedAt", "isAscending": false}], "limit": n}, "0"],
+        ["Email/get", {"accountId": client.account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+            "properties": ["subject", "receivedAt"]}, "1"]
+    ])).map_err(|e| e.to_string())?;
+    if let Some(e) = r.iter().find(|x| x[0] == "error") { return Err(e[1]["description"].as_str().or(e[1]["type"].as_str()).unwrap_or("error").to_string()); }
+    let mut rows: Vec<(String, Value)> = r[1][1]["list"].as_array().cloned().unwrap_or_default().into_iter()
+        .map(|m| (m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(), m["receivedAt"].clone())).collect();
+    rows.sort_by(|a, b| b.1.as_str().cmp(&a.1.as_str()));
+    Ok(rows.into_iter().map(|(s, t)| (s, crate::mail::recent_when(&t))).collect())
 }
 
 /// A card's photo, decoded and at most 256 px (from its data: URI, or its blob on the server).
