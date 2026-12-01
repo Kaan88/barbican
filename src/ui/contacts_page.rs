@@ -1080,15 +1080,16 @@ impl Page {
             let idx: Vec<usize> = d.lines.iter().enumerate().filter(|(_, l)| secs.contains(&l.section.as_str())).map(|(i, _)| i).collect();
             if !idx.is_empty() { cards.push((t, idx)); }
         }
-        let mut col_y = [y, y];
-        for (k, (title, idx)) in cards.iter().enumerate() {
-            let c = if two { if col_y[0] <= col_y[1] { 0 } else { 1 } } else { 0 };
-            let _ = k;
-            let cx0 = x + c as f32 * (colw + 12.0);
-            let h = self.draw_card(p, cols, Rect::new(cx0, col_y[c], colw, 0.0), title, idx, d, m);
-            col_y[c] += h + 12.0;
+        // a grid: each row of cards is as tall as its tallest card
+        let per = if two { 2 } else { 1 };
+        for row in cards.chunks(per) {
+            let row_h = row.iter().map(|(_, idx)| Self::card_h(d, idx)).fold(0.0f32, f32::max);
+            for (c, (title, idx)) in row.iter().enumerate() {
+                let cx0 = x + c as f32 * (colw + 12.0);
+                self.draw_card(p, cols, Rect::new(cx0, y, colw, row_h), title, idx, d, m);
+            }
+            y += row_h + 12.0;
         }
-        y = col_y[0].max(col_y[1]);
         // notes, full width
         for n in d.lines.iter().filter(|l| l.section == "NOTES") {
             let ph = p.paragraph_height(Face::Ui, small, w - 28.0, &n.value);
@@ -1124,18 +1125,21 @@ impl Page {
     }
 
     /// One card of the detail: a heading and its lines; the height it took.
+    /// The row heights of a card's lines.
+    fn line_hs(d: &Detail, idx: &[usize]) -> Vec<f32> {
+        idx.iter().map(|&i| d.lines[i].value.lines().count().max(1) as f32 * LINE_H + 12.0).collect()
+    }
+
+    /// A card's own height.
+    fn card_h(d: &Detail, idx: &[usize]) -> f32 { CARD_HEAD + Self::line_hs(d, idx).iter().sum::<f32>() }
+
+    /// One card; `r.h` is the height to fill (the grid row's), at least its own.
     fn draw_card(&mut self, p: &mut Painter, cols: &Colours, r: Rect, title: &str, idx: &[usize], d: &Detail, m: &Metrics) -> f32 {
         let pal = cols.pal;
         let small = m.text_small;
-        // the heights first
         let label_w = 60.0;
-        let mut hs = vec![];
-        for &i in idx {
-            let l = &d.lines[i];
-            let n = l.value.lines().count().max(1) as f32;
-            hs.push(n * LINE_H + 12.0);
-        }
-        let total = CARD_HEAD + hs.iter().sum::<f32>();
+        let hs = Self::line_hs(d, idx);
+        let total = Self::card_h(d, idx).max(r.h);
         let box_ = Rect::new(r.x, r.y, r.w, total);
         p.frame(box_, 8.0, cols.card_fill(), pal.line);
         p.text(Face::Semibold, m.text, box_.x + 14.0, box_.y + CARD_HEAD / 2.0, title, pal.text, box_.w - 28.0);
