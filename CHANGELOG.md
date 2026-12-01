@@ -1,12 +1,13 @@
 # Changelog
 
-Each release of Barbican is listed here, newest first. The section for a version is the text of its
+Each release of mdmail (called Barbican until this rename) is listed here, newest first. The section for a version is the text of its
 GitHub release, its first line is the note Hub shows, and a release is refused when the version
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Barbican is now mdmail: a new name, a new icon (a cream envelope with a letter on a brown tile) and new colours (accent #af553b in light, #ffb397 in dark). The program is mdmail.exe and installs as mdmail; installing it over Barbican replaces barbican.exe, asks a running Barbican to quit first, and removes Barbican's start-at-login, mailto: and notification registrations, so turn "Start at login" and "Use mdmail for mailto: links" on again in Settings. Settings, sign-ins and data now live under mdmail's own names (%APPDATA%\mdmail, %LOCALAPPDATA%\mdmail, Credential Manager entries mdmail/<profile>/<name>) and are not moved from Barbican's by the app. Synced settings and calendar subscriptions on the server keep working. Environment variables are now MDMAIL_* (BARBICAN_* are no longer read).
 - Speed: the message list no longer rebuilds every row when you tick a message, select all, mark messages read or unread, or load more — each changed row updates in place and a load-more adds only the new rows — and sender pictures that stream in now update only the rows they belong to, so a long list stays responsive.
 - Opening a message is faster and the reader no longer jumps while it loads: the body is cleaned and prepared in the background as it is fetched and kept in memory, so opening a message you already saw is instant, and while the next message loads only its header changes — the attachments, the conversation and the banners stay put until the whole message is ready.
 - Speed: switching to Calendar, Contacts or Files no longer re-reads the whole account when the data is already loaded and kept fresh by live updates, so the views appear at once; the calendar expands recurring events only for the visible range on a background thread and lays each day out from a per-day index, and Files builds its folder tree from a parent index.

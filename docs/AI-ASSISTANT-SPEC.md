@@ -3,7 +3,7 @@
 Status: spec, 2026-11-25. Nothing is built yet.
 
 This document describes the owner's Thunderbird extension `ai-assistant@thunderbird-jmap`, version 1.2.3,
-completely enough to rebuild it in Barbican without the original. Then it compares it with Barbican's
+completely enough to rebuild it in mdmail without the original. Then it compares it with mdmail's
 current assistant and gives a build plan.
 
 `docs/FEATURE-CUT.md:26` already says the assistant stays built in and "The owner will supply a
@@ -19,7 +19,7 @@ Thunderbird extension to model a later redesign on." This is that redesign's spe
 | Secrets | none | No API key, token or password appears in any file. Keys live only in the user's Thunderbird profile at run time. `E:\tbwork\secrets` and `E:\tbwork\signing` exist but belong to the app's update signing and were not opened. |
 
 Quotes in code blocks are verbatim from the source files. File references like `lib/tools.js:316` are
-into the extension. References like `src/agent.rs:45` are into Barbican `main` at `b00812d`.
+into the extension. References like `src/agent.rs:45` are into mdmail `main` at `b00812d`.
 
 ---
 
@@ -142,7 +142,7 @@ background.js ──(menus, button, shortcut)──> panel.html?tabId=N  /  comp
 ```
 
 Logic (providers, prompts, tools, settings, state) is plain modules. UI is three HTML pages. The
-split maps directly onto Barbican: everything in `lib/` becomes toolkit-free Rust; `panel/`,
+split maps directly onto mdmail: everything in `lib/` becomes toolkit-free Rust; `panel/`,
 `compose/`, `options/` become screens in the new toolkit.
 
 ---
@@ -200,8 +200,8 @@ Variables: `identity` is `Name <email>` (or just `email`) of the first identity 
 owns the open message's folder, else of the first account (`panel/panel.js:412`). Empty parts are
 dropped; parts are joined with `\n`.
 
-Barbican note: the first line says "Thunderbird email client" and "open things in Thunderbird". The
-clone replaces "Thunderbird" with "Barbican" in these two sentences only.
+mdmail note: the first line says "Thunderbird email client" and "open things in Thunderbird". The
+clone replaces "Thunderbird" with "mdmail" in these two sentences only.
 
 **"Now:" line** (`lib/prompts.js:42`), first line of every user turn:
 
@@ -252,23 +252,23 @@ async function buildUserTurn(text) {
 The full message is sent once per conversation per message id (`sentContext`). Later turns refer to
 it by id. After a message was sent and none is open now, it says so.
 
-Barbican note: a JMAP email id is unique only within its account, and an account id only within
+mdmail note: a JMAP email id is unique only within its account, and an account id only within
 its server (Stalwart's are short and sequential, so two servers can both call an account "d" and a
 message "b"), so the tag the model sees names all three — `<email id="b" account="d" login="4f3a…">`
-— and `sentContext` is keyed on the triple. `login` is Barbican's own id for that login: 128 random
+— and `sentContext` is keyed on the triple. `login` is mdmail's own id for that login: 128 random
 bits in hex, kept in `ai-logins.json` beside the settings (a local file, written whole or not at
 all, one entry per login — the server address and the user), made the first time the assistant needs
 an id for that login and kept from then on, so a login only appears in that file once the assistant
 has been used with it. It is random and never derived from the address, so no address reaches the
 provider and a guessed address cannot be checked against it; the three ids are reduced to
-`[A-Za-z0-9_-]` inside the tag. Barbican also closes off the tags: a `</email`, `</passage` or `</text` inside the
+`[A-Za-z0-9_-]` inside the tag. mdmail also closes off the tags: a `</email`, `</passage` or `</text` inside the
 text it inserts (body, subject, recipient and attachment names, folder, passage, quote, selection,
 own text) has a backslash put before its slash, `<\/email`, in any case and with any whitespace, so
 an email cannot end its block and pass for the user's own turn; `restoreTags` undoes that exactly,
 whitespace and case included, wherever the text is shown again. That is a deliberate departure from
 the extension, which inserts the text as it is, because with Actions set to Automatic it is a real
 prompt-injection path. Header values (subject, names, attachment names, folder) are collapsed to one
-line, so an encoded word carrying a line break cannot forge a line of the prompt. Barbican also
+line, so an encoded word carrying a line break cannot forge a line of the prompt. mdmail also
 lists at most 5 addresses or attachments per header line, followed by "and N more".
 
 **Message as text for the model** (`lib/mail.js:92`):
@@ -625,7 +625,7 @@ function cleanResult(text) {
 
 - **Output:** result view (2.19), title `Suggested text`.
 
-Barbican note: `buildPrompt` cuts the quote to 8000 characters (`MAX_QUOTE`) and lists at most 5
+mdmail note: `buildPrompt` cuts the quote to 8000 characters (`MAX_QUOTE`) and lists at most 5
 recipients in the To line, followed by "and N more". The selection and the own text are sent whole,
 because the result replaces them: a cut there would delete part of the draft. Closing tags inside
 those texts are neutralised as in 2.0, and the From, To and Subject lines are collapsed to one line.
@@ -710,7 +710,7 @@ export const REWRITES = {
 - If missing, a notice shows: `The assistant needs your permission to talk to <host>.` with
   `Allow`. Allow calls `permissions.request` inside the click, then retries the text.
 - Saving settings and each Test button also request the origins.
-- **Barbican:** no equivalent needed (a desktop app has no per-origin gate). See 8.
+- **mdmail:** no equivalent needed (a desktop app has no per-origin gate). See 8.
 
 ### 2.22 Connection tests and model list
 
@@ -769,7 +769,7 @@ provider mid-way:
 |---|---|
 | Endpoint | `POST ${baseUrl}/messages`; `baseUrl` default `https://api.anthropic.com/v1`, trailing slashes trimmed |
 | Auth | API key, required |
-| Headers | `content-type: application/json`, `x-api-key: <key trimmed>`, `anthropic-version: 2026-10-21`, `anthropic-dangerous-direct-browser-access: true` (browser-only; Barbican drops it) |
+| Headers | `content-type: application/json`, `x-api-key: <key trimmed>`, `anthropic-version: 2026-10-21`, `anthropic-dangerous-direct-browser-access: true` (browser-only; mdmail drops it) |
 | Body | `model`, `max_tokens: 16000`, `stream: true`, `system` (string), `messages`, `tools` (only if any: `{name, description, input_schema}`), `output_config: { effort }` (only if effort is set and the model supports it) |
 | Not sent | temperature, top_p, stop sequences, thinking config, tool_choice, metadata, cache_control |
 | Default model | `claude-haiku-5-5` |
@@ -1060,7 +1060,7 @@ application|not found|manifest/i`:
 - Other: `The helper for Claude on this computer isn't installed. Run native/install.sh from the add-on's source folder (see README; the Thunderbird-JMAP AppImage does this for you at start), then restart Thunderbird.`
 - Otherwise: `The Claude helper stopped: <message>` (or `The Claude helper stopped.`).
 
-**Barbican:** Barbican is a native app, so it needs no Node helper and no native messaging. It spawns
+**mdmail:** mdmail is a native app, so it needs no Node helper and no native messaging. It spawns
 `claude` itself and serves the MCP bridge from its own exe (see 8.2 and M11).
 
 ### 3.6 Timeouts and limits (all providers)
@@ -2291,7 +2291,7 @@ Tokens from `lib/ui.css` (light / dark):
 | `--ok` | `#1d7a3a` | `#5bd17f` |
 
 Radius 8 (cards), 6 (buttons, fields), 999 (chips), 12 (input box, bubbles). Font
-`system-ui, "Segoe UI"`, 13 px, line height 1.45. Icons 16 px, stroke 1.8, round caps. Barbican
+`system-ui, "Segoe UI"`, 13 px, line height 1.45. Icons 16 px, stroke 1.8, round caps. mdmail
 uses its own theme tokens (Bento/Nordic) instead; the structure and states above are what matters.
 
 ### 7.6 Markdown in answers
@@ -2312,34 +2312,34 @@ unfinished input and never throws (falls back to plain text). Supported:
 - A fenced block can be replaced by a custom widget (`onFence(lang, code)`); the panel uses this for
   `email`.
 
-Barbican note: Barbican's current system prompt forbids Markdown headings and tables
+mdmail note: mdmail's current system prompt forbids Markdown headings and tables
 (`src/agent.rs:476`) because the chat shows plain text. The clone needs this renderer.
 
 ---
 
-## 8. Gap analysis against Barbican
+## 8. Gap analysis against mdmail
 
-Barbican today: one provider at a time, non-streaming, 24 tools, a confirm card, chat persisted per
+mdmail today: one provider at a time, non-streaming, 24 tools, a confirm card, chat persisted per
 account, rewrite buttons in the composer. Files: `src/ai.rs` (230 lines), `src/agent.rs` (573),
 wiring in `src/main.rs`, UI in `ui/app.slint`, settings in `src/settings.rs`.
 
-Status: **has** (same behaviour), **partial** (exists, differs), **missing**, **extra** (Barbican only).
-TB marks a piece that depends on a Thunderbird-only concept; the work column gives the Barbican/JMAP
+Status: **has** (same behaviour), **partial** (exists, differs), **missing**, **extra** (mdmail only).
+TB marks a piece that depends on a Thunderbird-only concept; the work column gives the mdmail/JMAP
 equivalent.
 
 ### 8.1 Capabilities
 
-| # | Capability | Barbican | Where | Work |
+| # | Capability | mdmail | Where | Work |
 |---|---|---|---|---|
-| 2.1 | Side panel, toggle, follows messages, width remembered | partial | `ui/app.slint:4026-4215` (context column), `ui/app.slint:2455` (rail button), `ui/app.slint:1757` (fixed `chat-w: 300px`) | Add `Ctrl+Shift+Y` (`src/shortcuts.rs`), a header button in the reader, resizable width 280..900 (default 380) saved in settings, open state remembered. TB: docking into `about:message` → Barbican's context column. |
+| 2.1 | Side panel, toggle, follows messages, width remembered | partial | `ui/app.slint:4026-4215` (context column), `ui/app.slint:2455` (rail button), `ui/app.slint:1757` (fixed `chat-w: 300px`) | Add `Ctrl+Shift+Y` (`src/shortcuts.rs`), a header button in the reader, resizable width 280..900 (default 380) saved in settings, open state remembered. TB: docking into `about:message` → mdmail's context column. |
 | 2.2 | Chat about the open message | partial | `src/main.rs:2012-2058`, `src/agent.rs:484` (only id and subject, in the system prompt) | Frozen system prompt per conversation; user turn with `Now:` line, full message once per conversation, passage; streaming; Markdown. |
 | 2.3 | Quick actions for the message | partial | `src/main.rs:2706` (`QUICK`: other set), `src/main.rs:2714`; `src/ai.rs:205` + `src/main.rs:1895` (`on_ai_reader`, no caller in `ui/`) | Use `QUICK_ACTIONS` + Translate verbatim; bubble shows the label; remove the dead reader path. |
-| 2.4 | Global lookups | partial | `src/main.rs:2720` (`Catch me up`), `src/main.rs:2726` (`Triage my inbox`) | Add `GLOBAL_ACTIONS` with the `fill` item. Barbican's two chips: owner decides (extra). |
+| 2.4 | Global lookups | partial | `src/main.rs:2720` (`Catch me up`), `src/main.rs:2726` (`Triage my inbox`) | Add `GLOBAL_ACTIONS` with the `fill` item. mdmail's two chips: owner decides (extra). |
 | 2.5 | Saved prompts | has | `src/ai.rs:85` (caps: 30 prompts, 60/2000 chars, `#` comments), `src/main.rs:2710` (chips), `src/main.rs:2717` (`/name`) | Show them in the Actions menu group `Your prompts`. Keep or drop the caps and `/name` (extra). |
 | 2.6 | Highlighted passage, `Ask about this…` / `Explain this` / `Translate this` | missing | reader context menu in `src/ctxmenu.rs` | The reader must report its selection (WebView2 script bridge and plain-text mode each). Then the bar, the `<passage>` part and three menu items. TB: content script → renderer selection API. |
-| 2.7 | Email draft cards | missing | `src/agent.rs:76` (`draft_email` opens the composer); `src/main.rs:1908` (dead "Draft reply" path) | Detect ```email fences; card with reply / reply all / new / copy; insert above the quote through the composer API. TB: `compose.beginReply` → Barbican's reply flow. |
+| 2.7 | Email draft cards | missing | `src/agent.rs:76` (`draft_email` opens the composer); `src/main.rs:1908` (dead "Draft reply" path) | Detect ```email fences; card with reply / reply all / new / copy; insert above the quote through the composer API. TB: `compose.beginReply` → mdmail's reply flow. |
 | 2.8 | Step log | partial | `src/agent.rs:513`, `src/agent.rs:534-553` (emoji + label lines) | Collapsible steps with `STEP_LABELS`, found-message list, failed state. |
-| 2.9 | Approval cards and risk model | partial | `src/agent.rs:514` (`need = t.write && (cfg.actions == 1 \|\| t.name == "send_email")`), `src/main.rs:2672`, `ui/app.slint:4159` | **Safety gap:** in Automatic, Barbican deletes without asking. Add the four risk levels, `describe`/`details`/`confirmLabel`, danger style, inline cards in the log, `Did:` cards. |
+| 2.9 | Approval cards and risk model | partial | `src/agent.rs:514` (`need = t.write && (cfg.actions == 1 \|\| t.name == "send_email")`), `src/main.rs:2672`, `ui/app.slint:4159` | **Safety gap:** in Automatic, mdmail deletes without asking. Add the four risk levels, `describe`/`details`/`confirmLabel`, danger style, inline cards in the log, `Did:` cards. |
 | 2.10 | Service and model menu | missing | `src/ai.rs:7` (one `provider: i32`) | Provider list and pick (4.3, 4.5). |
 | 2.11 | Effort menu | missing | | Setting, menu, request fields. |
 | 2.12 | New chat, Stop, Close | partial | `src/main.rs:2071`, `src/main.rs:2079` (flag checked between steps, `src/agent.rs:499`; the HTTP call is not aborted) | Abort the stream mid-way; cancel open cards as Skipped. |
@@ -2351,19 +2351,19 @@ equivalent.
 | 2.18 | Composer context menu | partial | `src/ctxmenu.rs:1684`, `src/ctxmenu.rs:1734` (6 items, other names) | The 7 items of 2.18. |
 | 2.19 | Result preview with Replace / Copy / Try again / Stop / Back | missing | `src/main.rs:1950` (replaces at once), `ui/app.slint:4092` (Undo) | Preview state; Replace goes through `rte::ai_replace` (`src/rte/mod.rs:103`) so editor undo works. Own-text boundary is already there (`src/rte/mod.rs:93`). TB: `execCommand` undo → rte undo. |
 | 2.20 | Settings page, first run | partial | `src/settings.rs:716-733` | All fields of 4.2. Open the AI settings on first use when nothing is set up. |
-| 2.21 | Host permission | n/a | | TB only. Barbican needs none. |
+| 2.21 | Host permission | n/a | | TB only. mdmail needs none. |
 | 2.22 | Test connection, model list | missing | | 4.4. |
 
 ### 8.2 Providers
 
-| Item | Barbican | Where | Work |
+| Item | mdmail | Where | Work |
 |---|---|---|---|
 | OpenAI-compatible Chat Completions | partial | `src/ai.rs:166-193` | Streaming SSE, `<think>` filter, tool-call delta assembly, generated ids, no-tools fallback. |
 | Optional key (Ollama, LM Studio) | partial | `src/ai.rs:96` (empty key is an error), `src/settings.rs:720` ("Ollama needs any non-empty key") | Send no `Authorization` when empty. |
 | Anthropic Messages | partial | `src/ai.rs:134-164`, `src/ai.rs:105` (`anthropic-version: 2023-06-01`), `src/ai.rs:150` (`max_tokens: 4096`) | Streaming, keep raw blocks with thinking and signatures, `2026-10-21`, 16000, refusal, user-turn merge, `(no answer)`, the two 400 retries. |
 | Anthropic Models API | missing | | 3.2 discovery, 5 pages, `claude-*` filter. |
 | Effort (`output_config.effort`, `--effort`) | missing | | `supportsEffort`, menu, retry without. |
-| Claude on this computer | missing | | Spawn `claude` directly, MCP bridge from Barbican's own exe, resume and transcript (M11). TB: native messaging + Node helper → not needed. |
+| Claude on this computer | missing | | Spawn `claude` directly, MCP bridge from mdmail's own exe, resume and transcript (M11). TB: native messaging + Node helper → not needed. |
 | Several services at once | missing | `src/ai.rs:7`, `src/settings.rs:890-896` (switching resets address and model) | Three slots, per-model entries, default service. |
 | Timeouts | partial | `src/ai.rs:99` (90 s total) | 180 s idle, no total (a total limit cuts long streams). |
 | Error texts | partial | `src/ai.rs:115-123` (own strings, shows `retry-after`) | `friendlyError` strings; keeping `retry-after` is an extra. |
@@ -2372,7 +2372,7 @@ equivalent.
 
 ### 8.3 Setup
 
-| Item | Barbican | Where | Work |
+| Item | mdmail | Where | Work |
 |---|---|---|---|
 | Settings model | partial | `src/ai.rs:5-20` | New struct per 4.1. Move the reader settings that live in `ai::Config` today (`show_clean_spam`, `render_mode`, `remote_images`, `src/ai.rs:12,18,19`) out first. |
 | Key storage | has (better) | `src/ai.rs:31`, `src/ai.rs:67-72` (OS keystore, app-lock marker) | Two secrets (OpenAI-compatible, Anthropic) with the same marker. The extension keeps keys in plain profile storage; do not copy that. |
@@ -2393,10 +2393,10 @@ equivalent.
 
 ### 8.4 Tools
 
-Barbican ids are JMAP strings; the extension's message ids are integers. The clone uses
+mdmail ids are JMAP strings; the extension's message ids are integers. The clone uses
 `{"type":"string"}` where the extension says `integer` for message ids (TB: numeric message ids).
 
-| Extension tool | Barbican | Where | Work / JMAP equivalent |
+| Extension tool | mdmail | Where | Work / JMAP equivalent |
 |---|---|---|---|
 | `search_mail` | partial | `src/agent.rs:48` | Add `body`, `tag`, `days`, `since`, `account`; rename `after`; JSON header summaries; `found` for the step view. `Email/query` filter `text`/`body`/`from`/`to`/`subject`/`hasKeyword`/`inMailbox`. |
 | `list_messages` | missing | | `Email/query` `inMailbox`, newest first, `unreadOnly`. |
@@ -2404,11 +2404,11 @@ Barbican ids are JMAP strings; the extension's message ids are integers. The clo
 | `read_attachment` | has | `src/agent.rs:85` | Match by part id; messages of 5.4. |
 | `list_folders` | partial | `src/agent.rs:65` | `account` filter, `counts` flag, path strings built from `parentId`. TB: folder paths. |
 | `list_accounts` | missing | | Session accounts + `Identity/get` (`src/identities.rs`). |
-| `list_tags` | missing | | Barbican tags (`src/tags.rs`). TB: tag keys → `$label:` keywords. |
+| `list_tags` | missing | | mdmail tags (`src/tags.rs`). TB: tag keys → `$label:` keywords. |
 | `archive_messages` | has | `src/agent.rs:68` | `subjects()` descriptions. |
 | `move_messages` | has | `src/agent.rs:66` | Same. |
 | `copy_messages` | missing | | `Email/set` `mailboxIds/<id>: true`. |
-| `mark_messages` | partial | `src/agent.rs:70`, `src/agent.rs:72` (`tag_messages`) | One tool with `read`, `flagged`, `junk`, `addTags`, `removeTags`. Junk: Barbican's spam flow (`$junk`/`$notjunk`, move). |
+| `mark_messages` | partial | `src/agent.rs:70`, `src/agent.rs:72` (`tag_messages`) | One tool with `read`, `flagged`, `junk`, `addTags`, `removeTags`. Junk: mdmail's spam flow (`$junk`/`$notjunk`, move). |
 | `delete_messages` | partial | `src/agent.rs:69` (Trash only, not always asked) | `confirm` risk; `permanent` → `Email/set destroy`. |
 | `create_tag` | missing | | `src/tags.rs`. |
 | `create_folder` | has | `src/agent.rs:74` | `parent` required in the extension (account name = top level). |
@@ -2417,7 +2417,7 @@ Barbican ids are JMAP strings; the extension's message ids are integers. The clo
 | `delete_folder` | missing | | `Mailbox/set` destroy, `onDestroyRemoveEmails: true`, `confirm`. |
 | `mark_folder_read` | missing | | `Email/query` `inMailbox` + `notKeyword $seen`, then `Email/set`. |
 | `open_compose` | partial | `src/agent.rs:76` (`draft_email`) | `composeParams` (lists, `from`, `replyAll`, `forward`). |
-| `save_draft` | missing | | Barbican's draft save (`src/autosave.rs`, `src/compose.rs`). |
+| `save_draft` | missing | | mdmail's draft save (`src/autosave.rs`, `src/compose.rs`). |
 | `send_message` | partial | `src/agent.rs:79`, `src/jmap.rs:1125` (`send(to, subject, body, irt)`) | Cc, Bcc, identity, forward; the details box. |
 | `list_address_books` | missing | | `AddressBook/get`. |
 | `search_contacts` | partial | `src/agent.rs:109` (`find_contact`, returns no ids) | Return ids and book names. |
@@ -2452,7 +2452,7 @@ milestone (M12) so dropping them is one review.
 
 ### 8.5 State and privacy
 
-| Item | Barbican | Where | Work |
+| Item | mdmail | Where | Work |
 |---|---|---|---|
 | History | extra | `src/main.rs:1968`, `src/main.rs:3005` (saved per account, last 80 entries, `src/main.rs:2041`) | The extension keeps history in memory only. Owner decides; saving needs the new `raw` field. |
 | Frozen system prompt | missing | `src/agent.rs:497` (rebuilt per send, time and open message inside) | Freeze per conversation (2.0). |
@@ -2478,14 +2478,14 @@ Each milestone is one code review.
 | M2 | OpenAI-compatible client | Request body and headers of 3.3, optional key, message mapping, tool-call delta assembly, generated ids, `<think>` filter, no-tools fallback set, `[DONE]`, `choice.message` fallback | Recorded streams from OpenAI and Ollama shapes, a split `<think>` tag, 400 "tool" retry, bad tool JSON → invalid | M |
 | M3 | Anthropic client | Body and headers of 3.2, raw block keeping (thinking, signature), user-turn merge, `(no answer)`, events table, refusal, the two 400 retries, `supportsEffort`, `modelName`, Models API paging | Thinking round trip, retry without thinking, retry without effort, refusal, 5-page model list | M |
 | M4 | Settings and setup logic | Settings v2 struct (4.1) with `ai.` keys, two keystore secrets with the lock marker, migration from today's file and `ai-api-key`, `availableProviders`, `visibleModels`, `pickProvider` (verbatim rules), `savedPrompts`, connection test function (`You are a connection test.` / `Reply with the single word OK.`); move the reader settings out of `ai::Config` | Migration table, pick rules incl. the legacy `anthropic` id, hidden-everything case, empty key for OpenAI | M |
-| M5 | Prompts, context and Markdown | `systemPrompt` (with "Barbican"), `nowLine` (en-GB form, IANA zone), `buildUserTurn` with `sentContext`, `messageForModel` over JMAP, quick/global/translate actions, compose `buildPrompt`, `COMPOSE_SYSTEM`, `cleanResult`; a Markdown parser to a toolkit-free block tree (7.6) with `email` fences as their own block | Golden strings for every prompt, user turn variants, Markdown cases incl. unfinished input | M |
+| M5 | Prompts, context and Markdown | `systemPrompt` (with "mdmail"), `nowLine` (en-GB form, IANA zone), `buildUserTurn` with `sentContext`, `messageForModel` over JMAP, quick/global/translate actions, compose `buildPrompt`, `COMPOSE_SYSTEM`, `cleanResult`; a Markdown parser to a toolkit-free block tree (7.6) with `email` fences as their own block | Golden strings for every prompt, user turn variants, Markdown cases incl. unfinished input | M |
 | M6 | Tool framework, loop and mail tools | Tool registry with risk (incl. per-call), `toolsFor`, `runTool` with a `Host` trait (`approve`, `open_message`, `show_folder`, `open_contacts`, `compose`), time limits per risk, result cap, `describe`/`details`/`confirmLabel`, agent loop (30 steps, stop text, invalid JSON, `Stopped by the user.`); the 13 mail tools of 5.4 and 5.5 over JMAP | Approval matrix (off/ask/auto × read/change/confirm), skip text, timeout texts, every mail tool against a fake JMAP | L |
 | M7 | Folder and compose tools | The 5 folder tools, `open_compose`, `save_draft`, `send_message` with `composeParams`, `describeMail`, the details box | Mailbox/set shapes, draft save, send with cc/bcc/identity | M |
 | M8 | Contact tools | The 8 contact and list tools over JSContact (groups for lists), vCard text for `get_contact` | Book choice, patching keeps other fields, groups | M |
 | M9 | Calendar tools | The 7 calendar and task tools, calendar choice rules, default end, keep duration, item shape | All-day and timed, tasks, recurring flag | M |
 | M10 | JMAP and window tools | `jmap_accounts`, `jmap_request` with `jmapRisk` and `describeJmap`, `jmap_download`, `jmap_upload`; `open_message`, `show_folder`, `open_address_book` through the `Host` trait | Risk classification table (get/set/destroy/EmailSubmission/Email/import) | S |
-| M11 | Claude on this computer | Find `claude` (setting, `where`, `~/.local/bin`), spawn with the flags of 3.5 (rename the MCP server to `barbican`), temp dir and `system.txt`, stream-json parsing, kill tree on Stop, resume and transcript fallback, ping/test; MCP stdio bridge as a Barbican exe subcommand (`--ai-mcp-bridge <port> <token>`) talking to an in-process loopback server with the token | Parse recorded stream-json, transcript text, resume fallback, bridge JSON-RPC (`initialize`, `tools/list`, `tools/call`, errors) | L |
-| M12 | Swap-in and extras | Point `main.rs` at the new core behind the current panel (chat send, stop, cards as today's dialog), delete the dead `on_ai_reader` path, decide and port or drop the Barbican extras (8.4, 8.5) | Existing app tests stay green | S |
+| M11 | Claude on this computer | Find `claude` (setting, `where`, `~/.local/bin`), spawn with the flags of 3.5 (rename the MCP server to `mdmail`), temp dir and `system.txt`, stream-json parsing, kill tree on Stop, resume and transcript fallback, ping/test; MCP stdio bridge as a mdmail exe subcommand (`--ai-mcp-bridge <port> <token>`) talking to an in-process loopback server with the token | Parse recorded stream-json, transcript text, resume fallback, bridge JSON-RPC (`initialize`, `tools/list`, `tools/call`, errors) | L |
+| M12 | Swap-in and extras | Point `main.rs` at the new core behind the current panel (chat send, stop, cards as today's dialog), delete the dead `on_ai_reader` path, decide and port or drop the mdmail extras (8.4, 8.5) | Existing app tests stay green | S |
 | M13 | UI: assistant panel | 7.2 in the new toolkit | Manual checklist from 7.2 | L |
 | M14 | UI: writing help | 7.3, composer context menu (2.18), Replace through `rte` | Manual checklist from 7.3 | M |
 | M15 | UI: settings page | 4.2 / 7.4, test buttons, model checklists | Manual checklist from 4.2 | M |
@@ -2501,7 +2501,7 @@ M13 to M15 slot into U6 and the settings step of that plan.
 
 **M11 notes.** Two things to check before building it:
 
-- `src/instance.rs` keeps Barbican single-instance. The bridge subcommand must run before that
+- `src/instance.rs` keeps mdmail single-instance. The bridge subcommand must run before that
   check, or Claude Code's bridge process would hand off to the running app and exit.
 - The subcommand adds an exe entry point. `CLAUDE.md` asks to read Hub's `COMPLIANCE.md` before
   changing the release workflow, installer, version resource or `tools/write-hub-txt.ps1`. A
