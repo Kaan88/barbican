@@ -9,7 +9,8 @@
 //! draws the new state as always, and `finish` blends. A scroll is never animated (the rows
 //! moved but are the same ones), and a window whose motion is off or reduced begins nothing.
 use super::*;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use crate::ui::fx::{self, Slot};
 use crate::ui::skeleton;
 use std::collections::hash_map::DefaultHasher;
@@ -24,6 +25,8 @@ struct Keys {
     ids: u64,
     scroll: u64,
     reader: (u8, Option<String>),
+    /// The reader's scroll offset (a scrolled message is the same message: no blend over it).
+    reader_scroll: u64,
     hover: Option<Target>,
     overlay: (bool, bool, bool),
 }
@@ -48,10 +51,13 @@ pub(super) struct Fx {
     page_since: Option<Instant>,
     /// The Contacts and Files pages' skeleton phase while it shows.
     page_skel: Option<f32>,
-    /// Whether the list has date groups (read once as a load starts, not per frame).
-    pub(super) list_grouped: bool,
-    /// The heading's text in the skeleton.
-    pub(super) list_head_text: &'static str,
+    /// The groups of the list the skeleton stands for (headings and row counts: the folder's last
+    /// known page, else the real grouping rule's guess), read once as a load starts.
+    pub(super) list_shape: Vec<(Option<String>, usize)>,
+    /// The groups of each folder's list as last shown, by `Shell::shape_key`.
+    shapes: HashMap<String, Vec<(Option<String>, usize)>>,
+    /// When the skeletons' pulse began (it ticks at `skeleton::PULSE_MS`, not every frame).
+    skel_t0: Option<Instant>,
 }
 
 impl Fx {
@@ -73,8 +79,9 @@ impl Fx {
             tab_last: None,
             page_since: None,
             page_skel: None,
-            list_grouped: true,
-            list_head_text: "Today",
+            list_shape: Vec::new(),
+            shapes: HashMap::new(),
+            skel_t0: None,
         }
     }
 }
@@ -109,23 +116,35 @@ impl Shell {
             list,
             ids: h.finish(),
             scroll: s.finish(),
+            reader_scroll: { let mut s = DefaultHasher::new(); let (x, y) = self.reader.scroll.offset(); x.to_bits().hash(&mut s); y.to_bits().hash(&mut s); s.finish() },
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
             hover: self.hover,
             overlay: (pops.modal, pops.field_menu, pops.menu.is_some()),
         }
     }
 
+    /// Which list a skeleton stands for: the folder and the tab (a search has none of its own).
+    fn shape_key(&self) -> String { format!("{:?}|{:?}", self.tree.selected_folder(), self.tab) }
+
     /// The start of a frame, before anything is drawn: the skeletons' gate and pulse, and the
     /// regions that changed since the last frame are saved to blend from.
     pub(super) fn motion_begin(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, f: &Frame) {
-        if self.signed_out() { self.fx.last = None; self.fx.list_skel = None; self.fx.reader_skel = None; return; }
+        if self.signed_out() { self.fx.last = None; self.fx.list_skel = None; self.fx.reader_skel = None; self.fx.shapes.clear(); return; }
         let now = cx.now();
         // the skeletons: a load shows one once it has run `SHOW_AFTER`, so a fast one never does
         let (_, loading) = self.list_flags();
         let list_on = loading && self.list_shown();
         let reader_on = self.reader_shown() && (self.reader.shown == rp::Shown::Loading || (self.reader.shown == rp::Shown::Ready && self.reader.web_waiting));
         // (an unread-first Inbox always has its heading on the first row)
-        if list_on && self.fx.list_since.is_none() { self.fx.list_grouped = crate::settings::Settings::load().bool("groupListByDate", true) || mail::list_unread_first().is_some(); self.fx.list_head_text = if mail::list_unread_first().is_some() { "Unread" } else { "Today" }; }
+        if list_on && self.fx.list_since.is_none() {
+            let known = if self.searching.is_none() { self.fx.shapes.get(&self.shape_key()).cloned() } else { None };
+            let unread_first = mail::list_unread_first().is_some();
+            self.fx.list_shape = known.unwrap_or_else(|| mail::default_shape(crate::settings::Settings::load().bool("groupListByDate", true), unread_first));
+            // a list that showed rows a moment ago (another folder) gets its skeleton under the
+            // fade at once, so no blank page sits between the old rows and the new ones; only a
+            // list that was empty to begin with (the first load) waits for `SHOW_AFTER`
+            if self.fx.last.as_ref().is_some_and(|l| l.list >= 2) { self.fx.list_since = now.checked_sub(skeleton::SHOW_AFTER); }
+        }
         let forced = self.forced == states::Forced::Loading;
         let due = |since: &mut Option<Instant>, on: bool, anim: &mut mdshared_ui::anim::Animator| -> bool {
             if !on { *since = None; return false; }
@@ -144,7 +163,7 @@ impl Shell {
             _ => false,
         };
         let page_due = due(&mut self.fx.page_since, page_on, cx.anim());
-        let phase = if list_due || reader_due || page_due { skeleton::PULSE.phase(cx.anim(), "skel") } else { 0.5 };
+        let phase = if list_due || reader_due || page_due { self.skeleton_phase(cx) } else { self.fx.skel_t0 = None; 0.5 };
         self.fx.page_skel = page_due.then_some(phase);
         if let Some(c) = self.contacts.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Contacts); }
         if let Some(c) = self.files.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Files); }
@@ -166,6 +185,12 @@ impl Shell {
             }
         }
         let keys = self.motion_keys();
+        // the list as shown is what its skeleton will stand for next time
+        if keys.list == 2 && self.searching.is_none() && self.fx.last.as_ref().map(|l| l.ids) != Some(keys.ids) {
+            if self.fx.shapes.len() >= 32 { self.fx.shapes.clear(); }
+            let (k, s) = (self.shape_key(), self.mlist.shape());
+            self.fx.shapes.insert(k, s);
+        }
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
         let menu_now = self.popups().menu;
         let menu_before = std::mem::replace(&mut self.fx.last_menu, menu_now);
@@ -202,6 +227,10 @@ impl Shell {
             self.fx.list.cancel(anim);
             for s in self.fx.hover.iter_mut() { s.cancel(anim); }
         }
+        if last.reader_scroll != keys.reader_scroll && last.reader == keys.reader {
+            // the same message scrolled: its new pixels are not the old ones
+            self.fx.reader.cancel(cx.anim());
+        }
         let mut other = false;
         if list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled)) {
             self.fx.list.begin(cx.anim(), p, list_r);
@@ -220,6 +249,19 @@ impl Shell {
                 self.fx.hover[i].begin(cx.anim(), p, inflate(r, 1.0));
             }
         }
+    }
+
+    /// The skeletons' phase: the pulse sampled every `PULSE_MS` (about 20 frames a second, a slow
+    /// breath needs no more), the next sample asked for as a wake-up, not as a continuous
+    /// animation. Still at the middle when motion is reduced.
+    fn skeleton_phase(&mut self, cx: &mut Cx<'_, Msg>) -> f32 {
+        if !cx.anim().animates() { return 0.5; }
+        let now = cx.now();
+        let t0 = *self.fx.skel_t0.get_or_insert(now);
+        let step = skeleton::PULSE_MS;
+        let tick = now.duration_since(t0).as_millis() as u64 / step;
+        cx.anim().wake_at(t0 + Duration::from_millis((tick + 1) * step));
+        skeleton::PULSE.at(Duration::from_millis(tick * step))
     }
 
     /// After the content is drawn (and before anything over it): the regions' blends.

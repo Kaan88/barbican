@@ -22,6 +22,9 @@ pub const SHOW_AFTER: Duration = Duration::from_millis(150);
 /// is reduced.
 pub const PULSE: Periodic = Periodic::new(Duration::from_millis(1100)).ping_pong().still_at(0.5);
 
+/// The pulse is drawn this often (ms): about 20 frames a second.
+pub const PULSE_MS: u64 = 50;
+
 /// Where the parts of a message row sit, for the row's own box `r` (the list's row rectangle).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowGeo {
@@ -99,22 +102,27 @@ pub fn row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, i: usize, phas
     bar(p, c, g.text_x, g.lines[2], room * PREVIEW[k], h);
 }
 
-/// The list's skeleton in `area` (the list's body): the day's heading and the rows under it, as
-/// many as fill the area. `heading` is None when the list has no date groups.
-pub fn list(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, row_h: f32, head_h: f32, heading: Option<&str>, phase: f32) {
+/// The list's skeleton in `area` (the list's body): the headings and rows of `shape` (a group's
+/// heading, none without date groups, and its row count) laid out as `MessageList` lays the real
+/// list, as far as the area goes. The shape is the folder's last known page when there is one.
+pub fn list(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, row_h: f32, head_h: f32, shape: &[(Option<String>, usize)], phase: f32) {
     let pal = cols.pal;
     let clip = p.clip(area);
     p.fill(area, pal.page);
     let mut y = area.y;
-    if let Some(h) = heading {
-        super::list::draw_heading(p, &pal, m, Rect::new(area.x, y, area.w, head_h), h);
-        y += head_h;
-    }
     let mut i = 0;
-    while y < area.bottom() {
-        row(p, cols, m, Rect::new(area.x, y, area.w, row_h), i, phase);
-        y += row_h;
-        i += 1;
+    'groups: for (heading, n) in shape {
+        if let Some(h) = heading {
+            super::list::draw_heading(p, &pal, m, Rect::new(area.x, y, area.w, head_h), h);
+            y += head_h;
+        }
+        for _ in 0..*n {
+            if y >= area.bottom() { break 'groups; }
+            row(p, cols, m, Rect::new(area.x, y, area.w, row_h), i, phase);
+            y += row_h;
+            i += 1;
+        }
+        if y >= area.bottom() { break; }
     }
     p.restore(clip);
 }
@@ -188,6 +196,11 @@ mod tests {
                 assert!(g.lines[2] + 9.5 <= g.b.bottom() + 0.01, "{h}: the third line fits the row");
             }
         }
+    }
+
+    #[test]
+    fn the_pulse_ticks_slowly() {
+        assert!(PULSE_MS >= 33, "no more than about 30 frames a second");
     }
 
     #[test]

@@ -488,6 +488,20 @@ pub fn tint(s: &str) -> Color {
     rgb(P[(h as usize) % P.len()])
 }
 
+/// The shape a list is expected to have before any page of it is known, from the real grouping
+/// rule: the date headings of the last days in `group_label`'s words with a typical count of
+/// rows under each (an unread-first Inbox: its two sections). The last group is open-ended.
+pub fn default_shape(grouped: bool, unread_first: bool) -> Vec<(Option<String>, usize)> {
+    if unread_first { return vec![(Some("Unread".into()), 3), (Some("Everything else".into()), usize::MAX)]; }
+    if !grouped { return vec![(None, usize::MAX)]; }
+    let now = Local::now();
+    let counts = [4usize, 5, 6, 6, 8];
+    let mut out: Vec<(Option<String>, usize)> = counts.iter().enumerate()
+        .map(|(i, n)| (Some(group_label(&(now - chrono::Duration::days(i as i64)))), *n)).collect();
+    if let Some(l) = out.last_mut() { l.1 = usize::MAX; }
+    out
+}
+
 fn group_label(t: &DateTime<Local>) -> String {
     let today = Local::now().date_naive();
     match (today - t.date_naive()).num_days() {
@@ -2006,6 +2020,16 @@ pub fn clean_preview(p: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_default_shape_follows_the_grouping_rule() {
+        let s = super::default_shape(true, false);
+        assert_eq!(s[0].0.as_deref(), Some("Today"));
+        assert_eq!(s[1].0.as_deref(), Some("Yesterday"));
+        assert_eq!(s.last().map(|g| g.1), Some(usize::MAX), "the last group fills the rest");
+        assert_eq!(super::default_shape(false, false), vec![(None, usize::MAX)]);
+        assert_eq!(super::default_shape(true, true)[0].0.as_deref(), Some("Unread"));
+    }
+
     #[test]
     fn ancestors_walk_up_the_tree() {
         let l = vec![json!({"id": "a"}), json!({"id": "b", "parentId": "a"}), json!({"id": "c", "parentId": "b"}),

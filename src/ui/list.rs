@@ -262,6 +262,11 @@ impl MessageList {
     }
 
     /// The headings as laid out (for the automation channel): text and number of rows.
+    /// The groups as laid out: the heading (none without date groups) and the rows under it.
+    pub fn shape(&self) -> Vec<(Option<String>, usize)> {
+        self.groups.iter().map(|g| (g.heading.clone(), g.len)).collect()
+    }
+
     pub fn headings(&self) -> Vec<(String, usize)> {
         self.groups.iter().filter_map(|g| g.heading.clone().map(|h| (h, g.len))).collect()
     }
@@ -491,6 +496,12 @@ mod tests {
         l.set_view(view);
         l.replace(rows(spec));
         l
+    }
+
+    #[test]
+    fn the_shape_is_the_groups_as_laid_out() {
+        let l = list(&[("Today", 3), ("Yesterday", 2)], 400.0);
+        assert_eq!(l.shape(), vec![(Some("Today".into()), 3), (Some("Yesterday".into()), 2)]);
     }
 
     #[test]
