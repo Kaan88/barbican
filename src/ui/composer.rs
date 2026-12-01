@@ -188,10 +188,11 @@ impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        let mk = |ph: &str| (FramedField::new().with_placeholder(ph), FieldInput::new());
-        let mut fields = [mk(""), mk(""), mk(""), mk("")];
+        let mk = |face: Face| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), FieldInput::new());
+        // the subject is semibold (kit `.cfield` with font-weight 600)
+        let mut fields = [mk(Face::Ui), mk(Face::Ui), mk(Face::Ui), mk(Face::Semibold)];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
-        let mut body = TextArea::with_text(&crate::rte::to_text()).tab_key(TabKey::MoveFocus).placeholder("Write your message");
+        let mut body = TextArea::with_text(&crate::rte::to_text()).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE);
         body.set_caret(0);
         Composer {
             title: title.to_string(),
@@ -759,24 +760,34 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     use mdshared_ui::infobar::{self, InfoBar, Severity};
     use mdshared_ui::overlay;
     let Some(w) = c.warn.clone() else { return };
-    let inner_w = WARN_W - 2.0 * WARN_PAD;
+    // the card has a 1 px border; the body and the footer pad from inside it (kit `.dialog`)
+    let inner_w = WARN_W - 2.0 * WARN_PAD - 2.0;
     let sev = if w.kind == WarnKind::External { Severity::Info } else { Severity::Warning };
-    let bar = (w.kind != WarnKind::Confirm).then(|| InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false));
+    // the row's own icon, as the mockup has them (the attachment's clip, the outside recipients' globe)
+    let bar = (w.kind != WarnKind::Confirm).then(|| {
+        let b = InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false);
+        match w.kind {
+            WarnKind::Attachment => b.icon(icons::CLIP),
+            WarnKind::External => b.icon(mdshared_ui::glyph::GLOBE),
+            _ => b,
+        }
+    });
     let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
-    let title_h = 28.0;
-    let check_h = 32.0;
-    let body_h = WARN_PAD + title_h + 12.0 + if bar.is_some() { bar_h + 12.0 } else { 0.0 } + check_h + 12.0;
+    // kit `.dlg-body`: the title (17 px, a 25 px line), 14 px between its rows, the check row 30 px
+    let title_h = 25.0;
+    let check_h = 30.0;
+    let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
     let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
     overlay::draw_backdrop(p, pal, window.w, window.h);
     let foot = overlay::draw_dialog_card(p, pal, card);
-    let x = card.x + WARN_PAD;
-    let mut y = card.y + WARN_PAD;
-    p.text(Face::Semibold, 20.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
-    y += title_h + 12.0;
+    let x = card.x + 1.0 + WARN_PAD;
+    let mut y = card.y + 1.0 + WARN_PAD;
+    p.text(Face::Semibold, 17.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
+    y += title_h + 14.0;
     if let Some(b) = &bar {
         let r = Rect::new(x, y, inner_w, bar_h);
         infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
-        y += bar_h + 12.0;
+        y += bar_h + 14.0;
     }
     // the check: "Don't warn me ... again"
     let label = w.kind.check_label();
@@ -795,7 +806,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
     let sw = overlay::dialog_button_w(p, "Send anyway") + 20.0;
     let bw = overlay::dialog_button_w(p, "Back to editing");
-    let sr = Rect::new(card.right() - WARN_PAD - sw, by, sw, 32.0);
+    let sr = Rect::new(card.right() - 1.0 - WARN_PAD - sw, by, sw, 32.0);
     let br = Rect::new(sr.x - 8.0 - bw, by, bw, 32.0);
     overlay::draw_dialog_button(p, pal, br, "Back to editing", false, w.hover == Some(Part::WarnBack), false);
     overlay::draw_dialog_button(p, pal, sr, "", true, w.hover == Some(Part::WarnSend), false);
@@ -805,7 +816,9 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     p.text(Face::Semibold, 13.0, gx + 22.0, sr.cy(), "Send anyway", pal.on_accent, tw + 1.0);
     c.parts.push((Part::WarnBack, br));
     c.parts.push((Part::WarnSend, sr));
-    {
+    // the keyboard's place shows once the keyboard moved in the dialog (the mockup draws none at
+    // first: Back to editing is the default, and Enter and Escape say so)
+    if w.kbd || high_contrast {
         let r = match w.focus { Part::WarnDont => cr, Part::WarnSend => sr, _ => br };
         mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
     }
@@ -828,8 +841,10 @@ const CHIP_H: f32 = 24.0;
 /// The narrowest the typing field gets beside the chips before it goes to a line of its own.
 const INPUT_MIN: f32 = 140.0;
 /// The head bar, a form row's least height, the footer (kit `.compose-foot`).
-const HEAD_H: f32 = 44.0;
+const HEAD_H: f32 = 45.0;
 const ROW_H: f32 = 40.0;
+/// The middle of a form row's content (the row is 40 px with its hairline in the last).
+const MID: f32 = 19.5;
 const FOOT_H: f32 = 56.0;
 /// The room at the sides of a form row and the footer (kit `.cfield`, `.compose-foot`).
 const ROW_PAD: f32 = 12.0;
@@ -840,9 +855,13 @@ const ICON_BTN: f32 = 32.0;
 /// The body's room (kit `.editor`: 16 above, 20 at the sides).
 const BODY_PAD_Y: f32 = 16.0;
 const BODY_PAD_X: f32 = 20.0;
+/// The body's line height as a multiple of its size (kit `.editor`: 1.6).
+const BODY_LINE: f32 = 1.6;
 /// Send and its schedule caret (kit `.splitbtn`).
 const SEND_W: f32 = 96.0;
 const CARET_W: f32 = 32.0;
+/// How far past a half's edge its box is drawn (and clipped away) so the inner corners are square.
+const SPLIT_BLEED: f32 = 12.0;
 
 /// The warning fill and edge of an external recipient's chip (tokens.css `--warning-fill`, and
 /// `--warning-line`: the warning ink at 45% over the fill).
@@ -913,6 +932,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // the fields sit on the page with no box of their own (the toolkit field's fill is the page)
     let mut bare = *pal;
     bare.field = pal.page;
+    bare.line = pal.page;
     let (x, w) = (area.x, area.w.max(200.0));
     // ---- the head: the pencil, what it is, and the way out (the draft is kept)
     let mut y = area.y;
@@ -940,7 +960,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         for (i, (name, size, _)) in atts.iter().enumerate() {
             let nw = p.measure(Face::Ui, m.text, name).min(220.0);
             let sw = p.measure(Face::Ui, m.text_small, size);
-            let cw = (4.0 + 24.0 + 8.0 + nw + 8.0 + sw + 8.0 + 20.0 + 6.0).min(right - x - ROW_PAD - more_w - 6.0);
+            let cw = (85.0 + nw + sw).min(right - x - ROW_PAD - more_w - 6.0);
             if ax + cw > right && ax > x + ROW_PAD { line += 1; ax = x + ROW_PAD; }
             let last = line == max_lines - 1;
             let rest = i + 1 < atts.len();
@@ -955,7 +975,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     // nothing hidden: the tray needs no button (unless it was opened and can close again)
     if hidden == 0 && c.atts_open && cards.iter().all(|c| c.2 < 3.0) { c.atts_open = false; }
     let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
-    let tray_h = if atts.is_empty() { 0.0 } else { 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
+    let tray_h = if atts.is_empty() { 0.0 } else { 1.0 + 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
     let tray_top = foot_top - tray_h;
     // ---- the header rows: scrolled (wheel, or the keyboard's place) when the window is too
     // short for them and the body's least height
@@ -1016,22 +1036,23 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
             Some((n, e)) => format!("{n} <{e}>"),
             None => from.get(c.from_index).cloned().unwrap_or_default(),
         };
-        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
+        p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, LABEL_W);
         let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
-        let orr = Rect::new(right - ow, y + 6.0, ow, ROW_H - 12.0);
+        let orr = Rect::new(right - ow + 6.0, y + 6.0, ow, ROW_H - 12.0);
         if hot(Part::Override) { p.rbox(orr, m.radius, pal.hover); }
         p.text_center(Face::Ui, m.text_small, orr, "Override", pal.accent);
         c.parts.push((Part::Override, orr));
         let tw = p.measure(Face::Ui, m.text, &label).min((orr.x - 8.0 - x0 - 60.0).max(0.0));
-        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 28.0 + 22.0).min(orr.x - 8.0 - x0), ROW_H - 12.0);
+        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 29.0 + 32.0).min(orr.x - 8.0 - x0), ROW_H - 12.0);
         if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
         if label.is_empty() {
             // the identities are still being read
             p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, &c.ids_note, pal.muted, right - x0);
         } else {
-            avatar(p, cols, Rect::new(x0, y + ROW_H / 2.0 - 8.0, 16.0, 16.0), &label, look.high_contrast);
-            p.text(Face::Ui, m.text, x0 + 22.0, y + ROW_H / 2.0, &label, pal.text, tw);
-            p.icon(icons::DOWN, 12.0, x0 + 22.0 + tw + 12.0, y + ROW_H / 2.0, pal.muted);
+            // kit: a 1 px (transparent) border, the 16 px avatar, 12 px to the text
+            avatar(p, cols, Rect::new(x0 + 1.0, y + MID - 8.0, 16.0, 16.0), &label, look.high_contrast);
+            p.text(Face::Ui, m.text, x0 + 1.0 + 16.0 + 12.0, y + MID, &label, pal.text, tw);
+            p.icon(icons::DOWN, 12.0, x0 + 1.0 + 16.0 + 12.0 + tw + 14.0, y + MID, pal.muted);
         }
         c.parts.push((Part::From, fr));
         y += ROW_H;
@@ -1043,7 +1064,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let (wfill, wline) = warning(pal, look.high_contrast);
     for fld in c.shown_fields() {
         let top = y;
-        p.text(Face::Ui, m.text, label_x, top + ROW_H / 2.0, fld.label(), pal.muted, LABEL_W);
+        p.text(Face::Ui, m.text, label_x, top + MID, fld.label(), pal.muted, LABEL_W);
         let mut fr_right = right;
         if fld == Fld::To && !c.show_cc {
             // "Cc" and "Bcc": each opens the two rows, the keyboard going to its own
@@ -1051,7 +1072,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
             for (part, label) in [(Part::BccLink, "Bcc"), (Part::CcBcc, "Cc")] {
                 let lw = p.measure(Face::Ui, m.text_small, label) + 12.0;
                 lx -= lw;
-                let lr = Rect::new(lx, top + 6.0, lw, ROW_H - 12.0);
+                let lr = Rect::new(lx + 6.0, top + 6.0, lw, ROW_H - 12.0);
                 if hot(part) { p.rbox(lr, m.radius, pal.hover); }
                 p.text_center(Face::Ui, m.text_small, lr, label, pal.accent);
                 c.parts.push((part, lr));
@@ -1066,9 +1087,12 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         if fld != Fld::Subject {
             for (i, chip) in c.chips(fld).iter().enumerate() {
                 let tw = p.measure(Face::Ui, m.text_small, &chip.label).min(220.0);
-                let cw = (3.0 + 16.0 + 6.0 + tw + 4.0 + 18.0 + 3.0).min(cr - cl);
+                // kit `.token`: 1 px edge, 3 px, the avatar, 6 px, the name, 8 px, 1 px edge; the remove
+                // button takes 18 px more while the pointer is on the chip or it is selected
+                let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
+                let cw = (1.0 + 3.0 + 16.0 + 6.0 + tw + 8.0 + 1.0 + if open { 18.0 } else { 0.0 }).min(cr - cl);
                 if cx + cw > cr && cx > cl { cx = cl; ly += LINE_H; }
-                placed.push((i, Rect::new(cx, ly + (LINE_H - CHIP_H) / 2.0, cw, CHIP_H)));
+                placed.push((i, Rect::new(cx, ly + (LINE_H - CHIP_H) / 2.0, cw, CHIP_H), open));
                 cx += cw + 4.0;
             }
             if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += LINE_H; }
@@ -1083,7 +1107,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         // or beside them is the input's (`part_at` takes the last that holds the point)
         c.parts.push((Part::Field(fld), r));
         c.parts.push((Part::Field(fld), rowr));
-        for (i, r) in placed {
+        for (i, r, open) in placed {
             let chip = &c.chips(fld)[i];
             let ext = c.external(chip);
             let (bg, edge) = match () {
@@ -1094,25 +1118,28 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
                 _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
             };
             p.frame(r, CHIP_H / 2.0, bg, edge);
-            avatar(p, cols, Rect::new(r.x + 3.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
+            avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-            p.text(Face::Ui, m.text_small, r.x + 3.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 50.0).max(0.0));
-            let xr = Rect::new(r.right() - 21.0, r.y + 3.0, 18.0, 18.0);
-            if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.press); }
-            p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
+            p.text(Face::Ui, m.text_small, r.x + 4.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 35.0 - if open { 18.0 } else { 0.0 }).max(0.0));
             c.parts.push((Part::Chip(fld, i as u16), r));
-            c.parts.push((Part::ChipX(fld, i as u16), xr));
+            if open {
+                let xr = Rect::new(r.right() - 25.0, r.y + 3.0, 18.0, 18.0);
+                if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.press); }
+                p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
+                c.parts.push((Part::ChipX(fld, i as u16), xr));
+            }
         }
         let caret = look.caret_on && fl.focused;
-        super::fieldstyle::draw_bare(p, &bare, r, &mut c.fields[fld as usize].0, fl, caret);
+        // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
+        // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
+        // underline are invisible (the rows have no box)
+        let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
+        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, caret);
+        if !fl.focused || fl.disabled {
+            p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
+        }
         y = top + row_h;
         hairline(p, pal, x, y - 1.0, w);
-        // the keyboard's place: the row's hairline turns the accent (the mockups' underline;
-        // the toolkit's own underline takes over when it lands), 2 px from the keyboard
-        if fl.focused && !fl.disabled {
-            let t = if strong { 2.0 } else { 1.0 };
-            p.fill(Rect::new(x, y - t, w, t), pal.accent);
-        }
         if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, top, cr - x0, row_h)); }
     }
     // ---- the find bar (Ctrl+F), a row of its own
@@ -1180,25 +1207,25 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         let card = cols.card_fill();
         for &(i, ax, line, cw, nw) in &cards {
             let (name, size, badge) = &atts[i];
-            let r = Rect::new(ax, tray_top + 8.0 + line * 38.0, cw, 32.0);
+            let r = Rect::new(ax, tray_top + 1.0 + 8.0 + line * 38.0, cw, 32.0);
             p.frame(r, 6.0, card, pal.line);
             let (tile, glyph) = file_tile(badge);
-            let tr = Rect::new(r.x + 4.0, r.y + 4.0, 24.0, 24.0);
+            let tr = Rect::new(r.x + 5.0, r.y + 4.0, 24.0, 24.0);
             let (tile, gink) = if look.high_contrast { (pal.accent, pal.on_accent) } else { (tile, [255, 255, 255]) };
             p.rbox(tr, 4.0, tile);
             p.icon(glyph, 14.0, tr.cx(), tr.cy(), gink);
-            let nw = nw.min((r.w - 72.0).max(0.0));
+            let nw = nw.min((r.w - 85.0).max(0.0));
             let shown = mid_ellipsis(p, m.text, name, nw);
             p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), &shown, pal.text, nw + 1.0);
-            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 34.0 - (tr.right() + 16.0 + nw)).max(0.0));
-            let xr = Rect::new(r.right() - 26.0, r.y + 6.0, 20.0, 20.0);
+            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 39.0 - (tr.right() + 16.0 + nw)).max(0.0));
+            let xr = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, 20.0);
             if hot(Part::AttRemove(i as u16)) { p.rbox(xr, 4.0, pal.hover); }
             p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
         }
         if hidden > 0 || c.atts_open {
             let label = if hidden > 0 { format!("+{hidden} more") } else { "Show fewer".to_string() };
-            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 6.0, tray_top + 8.0 + c.2 * 38.0)).unwrap_or((x + ROW_PAD, tray_top + 8.0));
+            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 6.0, tray_top + 9.0 + c.2 * 38.0)).unwrap_or((x + ROW_PAD, tray_top + 9.0));
             let mr = Rect::new(lx, ly, p.measure(Face::Ui, m.text_small, &label) + 16.0, 32.0);
             if hot(Part::AttMore) { p.rbox(mr, m.radius, pal.hover); }
             p.text_center(Face::Ui, m.text_small, mr, &label, pal.accent);
@@ -1206,17 +1233,24 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
         }
     }
     hairline(p, pal, x, foot_top, w);
-    let by = foot_top + (FOOT_H - button::HEIGHT) / 2.0;
+    // the footer is the hairline and 55 px: its controls are centred in those
+    let by = (foot_top + 1.0 + (FOOT_H - 1.0 - button::HEIGHT) / 2.0).round();
     // Send, joined to the schedule caret (Bulwark's split Send button)
     let send_label = c.busy.unwrap_or("Send");
     let tw = p.measure(Face::Semibold, m.text, send_label);
     let sr = Rect::new(x + ROW_PAD, by, SEND_W, button::HEIGHT);
-    button::draw(p, pal, sr, "", button::Kind::Primary, lk(Part::Send));
+    // the two halves are one split button: rounded on the outer corners only (each half's box
+    // is drawn wider and clipped to the half, so its inner corners are square), a 1 px gap
+    // between them (kit `.splitbtn`)
+    let clip = p.clip(sr);
+    button::draw(p, pal, Rect::new(sr.x, sr.y, sr.w + SPLIT_BLEED, sr.h), "", button::Kind::Primary, lk(Part::Send));
+    p.restore(clip);
     let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
     if c.busy.is_none() {
-        let gx = sr.cx() - (16.0 + 6.0 + tw) / 2.0;
-        p.icon(icons::SEND, 16.0, gx + 8.0, sr.cy(), ink);
-        p.text(Face::Semibold, m.text, gx + 22.0, sr.cy(), send_label, ink, tw + 1.0);
+        let group = button::LEADING_ICON + button::LEADING_GAP + tw;
+        let gx = sr.cx() - group / 2.0;
+        p.icon(icons::SEND, button::LEADING_ICON, gx + button::LEADING_ICON / 2.0, sr.cy(), ink);
+        p.text(Face::Semibold, m.text, gx + button::LEADING_ICON + button::LEADING_GAP, sr.cy(), send_label, ink, tw + 1.0);
     } else {
         // the busy label in Send's own 96 px (the footer does not shift)
         let room = sr.w - 12.0;
@@ -1224,12 +1258,14 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     }
     c.parts.push((Part::Send, sr));
     let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
-    button::draw(p, pal, dr, "", button::Kind::Primary, lk(Part::Schedule));
+    let clip = p.clip(dr);
+    button::draw(p, pal, Rect::new(dr.x - SPLIT_BLEED, dr.y, dr.w + SPLIT_BLEED, dr.h), "", button::Kind::Primary, lk(Part::Schedule));
+    p.restore(clip);
     p.icon(icons::DOWN, 12.0, dr.cx(), dr.cy(), ink);
     c.parts.push((Part::Schedule, dr));
     // Attach, Attach from Files: subtle icon buttons
     let tool_ink = if c.busy.is_some() { pal.faint } else { pal.text };
-    let mut bx = dr.right() + 8.0 + 4.0;
+    let mut bx = dr.right() + 8.0 + 8.0;
     for (part, glyph) in [(Part::Attach, icons::CLIP), (Part::FromFiles, icons::FOLDER)] {
         let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
         button::draw(p, pal, r, "", button::Kind::Subtle, lk(part));

@@ -707,6 +707,9 @@ pub(crate) fn split_move(ids: Vec<String>) -> (Vec<String>, Vec<String>) {
 
 thread_local! { static MY_ADDRS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
+/// The own addresses of a session that has no server identities (the demo: its accounts).
+pub fn set_own_addresses(addrs: Vec<String>) { MY_ADDRS.with(|a| *a.borrow_mut() = addrs); }
+
 /// The login's identities, read at sign-in and kept current by push (livesync): the own
 /// addresses and the name on the mail screen.
 /// Returns them in the order shown (the first names the user).

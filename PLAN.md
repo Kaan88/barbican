@@ -788,3 +788,24 @@ live updates while the view is open, a confirm before delete for good.
 * The picker closes only on a press beside it; the streamed upload fails when the file cannot be
   read again; the download's part file is a `PartGuard`; a vanished move target is no move; a
   reload asked while one runs follows it; the Move list has the keys while open; no F2 in the trash.
+
+## v24-c (composer and identities against their mockups)
+
+- Checker: compose-new, compose-identities, compose-send-warnings now fill the composer like the mocks
+  (chips with an outside recipient, Cc, subject, body, two attachment cards, the From flyout with a
+  masked address, the outside-recipient warning). `-light` variants of the three. Probes: new 33,
+  identities 13, send-warnings 11, each dark and light, all pass. New automation: `composer attachdemo
+  NAME KB`, `composer pref KEY on|off`; the demo has one masked address and its own addresses.
+- Changes: head 45 (hairline at 84), tray 49, split Send (square inner corners, 1 px gap), footer
+  controls on the mock's rows, From row text 12 px after the avatar, chips as the kit token (no x
+  until hover or selected), toolkit underline edge, semibold Subject, body line height 1.6, From
+  flyout 440 / 8 px in / heading row, links at the right edge, dialog title 17 px, 14 px gaps, 1 px
+  border inset, icons per warning row, focus ring in the dialog only after a key.
+- Not done: TokenField (its chips would need the same outside colour, suggestions and keyboard
+  hooks the composer owns; no gain). Two-line menu rows (52 px, mock rows are 32 with a 20 px tile).
+  Rich text bar, priority, emoji, templates, contacts button, upload progress, several warnings at
+  once, a schedule dialog (compose-schedule) and an inline reply (compose-inline probe fails: the
+  reply opens the full composer) are features. The Subject field shows the toolkit's clear x.
+- Other lanes: the content pane starts 1 px left of the mock (hairlines from x 283, mock 284) in
+  the shell; the dialog footer is 1 px shorter than the mock's (toolkit DIALOG_FOOTER).
+- Backdrop: in the headless shot it covers the sidebar, rail and title row exactly as the mock.

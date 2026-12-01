@@ -1,19 +1,127 @@
-# C3 send warnings (F/compose-send-warnings): a dialog with a footer band.
-# steps: a recipient and no subject, so Send stops on the empty-subject warning (the mock's
-# outside-recipient one needs a setting that is off by default; the dialog is the same).
+# C3 send warnings (F/compose-send-warnings): a dialog with a footer band. Steps: the outside-recipient
+# warning is turned on (`composer pref`), so Send stops on it as the mock does; the dialog is the same.
 mock = "compose-send-warnings"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new dana@partner.test", "composer set body Hello Dana", "composer send", "sleep 0.5", "composer warn ?? Subject"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer pref externalRecipientConfirm on", "composer new Ivo Petrak <ivo@partner.example.net>, Ada Fernwood <ada.fernwood@example.com>", "composer set subject Re: Q3 planning: draft agenda for Thursday", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Two small things: could we give the hiring plan twenty minutes instead of fifteen? Delia has a lot to cover.\\n\\nSee you Thursday,", "composer attachdemo venue-quotes.pdf 412", "composer attachdemo lake-house-2.jpg 1840", "composer send", "sleep 0.5", "composer warn ?? outside"]
+
+[[probe]]
+id = "C3.backdrop-sidebar"
+pkg = "C3"
+kind = "color"
+at = [50, 300]
+hex = "#191919"
+tol = 6
+
+[[probe]]
+id = "C3.backdrop-title"
+pkg = "C3"
+kind = "color"
+at = [600, 15]
+hex = "#0f0f0f"
+tol = 3
+
+[[probe]]
+id = "C3.backdrop-page"
+pkg = "C3"
+kind = "color"
+at = [1100, 150]
+hex = "#111111"
+tol = 3
 
 [[probe]]
 id = "C3.dialog-w"
 pkg = "C3"
 kind = "span"
 axis = "x"
-at = [640, 230]
-# the card is centred and as tall as its bars: the longest --popup run across its rows
-scan = [220, 560]
+at = [640, 300]
+scan = [262, 560]
 token = "--popup"
 ctol = 2
 expect = 500
-tol = 6
+tol = 2
+on_mock = { at = [640, 230], scan = [220, 560] }
+
+[[probe]]
+id = "C3.dialog-left"
+pkg = "C3"
+kind = "edge"
+axis = "x"
+line = 300
+from = 370
+to = 410
+expect = 390
+tol = 1
+token = "--popup-line"
+ctol = 6
+
+[[probe]]
+id = "C3.dialog-footer-fill"
+pkg = "C3"
+kind = "span"
+axis = "y"
+at = [640, 500]
+scan = [500, 520]
+token = "--dialog-footer-fill"
+ctol = 3
+expect = 71
+tol = 1
+on_mock = { at = [640, 540], scan = [540, 560] }
+
+[[probe]]
+id = "C3.dialog-title-w"
+pkg = "C3"
+kind = "ink-width"
+rect = [405, 296, 880, 318]
+expect = 213
+tol = 4
+delta = 60
+on_mock = { rect = [405, 243, 880, 262] }
+
+[[probe]]
+id = "C3.dialog-title-x"
+pkg = "C3"
+kind = "edge"
+axis = "x"
+band = [300, 318]
+from = 395
+to = 440
+expect = 415
+tol = 1
+delta = 60
+on_mock = { band = [245, 262] }
+
+[[probe]]
+id = "C3.dialog-send-right"
+pkg = "C3"
+kind = "edge"
+axis = "x"
+band = [490, 510]
+from = 885
+to = 840
+expect = 864
+tol = 2
+token = "--accent"
+ctol = 8
+on_mock = { band = [535, 555] }
+
+[[probe]]
+id = "C3.dialog-send-h"
+pkg = "C3"
+kind = "span"
+axis = "y"
+at = [855, 495]
+token = "--accent"
+ctol = 8
+expect = 32
+tol = 1
+on_mock = { at = [855, 545] }
+
+[[probe]]
+id = "C3.dialog-no-ring"
+pkg = "C3"
+kind = "absent"
+rect = [560, 478, 600, 520]
+token = "--accent"
+ctol = 10
+max = 0
+on_mock = { rect = [560, 528, 600, 570] }

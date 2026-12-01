@@ -170,6 +170,11 @@ impl Shell {
     /// Reads the masked addresses for the From menu (live sessions only; a server without them
     /// leaves the list empty). `use_id`: a masked address just made, to send from once read.
     fn load_masked(&mut self, use_id: Option<String>) {
+        // the demo has one made-up masked address (nothing is made or read on a server)
+        if matches!(self.session, Session::Demo { .. }) {
+            self.comp.masked = vec![("Masked: shop sign-ups".into(), "k7q2.p9@example.com".into())];
+            return;
+        }
         let Session::Live { client, .. } = &self.session else { self.comp.masked.clear(); return };
         let c = client.clone();
         // the composer it is for, and its From now: a new one goes in only if neither changed
@@ -289,6 +294,8 @@ impl Shell {
                 let ids: Vec<serde_json::Value> = demo::accounts().iter().map(|a| serde_json::json!({
                     "id": a.id, "name": a.name, "email": a.email, "textSignature": "", "htmlSignature": "",
                 })).collect();
+                // the demo's own addresses (the external-recipient check reads them)
+                crate::set_own_addresses(ids.iter().filter_map(|i| i["email"].as_str().map(String::from)).collect());
                 // no hop needed: the composer is open now
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
@@ -611,7 +618,9 @@ impl Shell {
             CPart::From => {
                 let items = self.from_menu_items();
                 if let Some(r) = self.composer.as_ref().and_then(|k| k.rect(CPart::From)) {
-                    let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(composer::FROM_MENU_W);
+                    // the menu's left edge is 8 px in from the hover box (mockup: left 364, the box 356; top 128, the box ends at 119)
+                    let r = Rect::new(r.x + 8.0, r.y, r.w, r.h + 9.0);
+                    let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).max_width(composer::FROM_MENU_W).min_width(composer::FROM_MENU_W);
                     m.set_high_contrast(cx.high_contrast());
                     self.menu = Some(m);
                 }
@@ -683,7 +692,7 @@ impl Shell {
         }).collect();
         let masked = &self.comp.masked;
         if !masked.is_empty() || matches!(self.session, Session::Live { .. }) {
-            items.push(Item::new(Pick::From(composer::FROM_NONE), "Masked addresses").enabled(false).sep().into());
+            items.push(Item::new(Pick::From(composer::FROM_NONE), "Masked addresses").sep().heading());
             for (i, (desc, email)) in masked.iter().enumerate() {
                 let on = over.as_deref() == Some(email.to_lowercase().as_str());
                 items.push(Item::new(Pick::From(composer::from_masked(i)), menu::escape_access(desc)).hint(email.clone()).icon(icons::SHIELD).radio(on));
@@ -1288,6 +1297,14 @@ impl Shell {
                     _ => format!("error warn {arg}"),
                 }
             }
+            // a setting the checks before sending read (the demo's settings page does not save):
+            // `composer pref externalRecipientConfirm on`
+            "pref" => {
+                let (key, on) = arg.split_once(' ').unwrap_or((arg, "on"));
+                if key.is_empty() { return "usage: composer pref KEY on|off".into(); }
+                crate::settings::set_pref(key, serde_json::Value::Bool(on == "on"));
+                "ok".into()
+            }
             "from" => { self.composer_act(cx, CPart::From); "ok".into() }
             "override" => {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
@@ -1302,6 +1319,17 @@ impl Shell {
             "close" => { self.composer_act(cx, CPart::Close); "ok".into() }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
             "attach" => { self.composer_act(cx, CPart::Attach); "ok".into() }
+            // a demo attachment by name and size in KB (the demo only: nothing is read or uploaded)
+            "attachdemo" => {
+                if !self.demo { return "no demo session".into(); }
+                let (name, kb) = arg.rsplit_once(' ').unwrap_or((arg, "1"));
+                compose::add_attachments(vec![crate::jmap::Attachment {
+                    blob_id: "demo".into(), name: name.into(), mime: compose::mime_for(name).into(),
+                    size: kb.parse::<usize>().unwrap_or(1) * 1000,
+                }]);
+                cx.request_redraw_all();
+                "ok".into()
+            }
             "fromfiles" => { self.composer_act(cx, CPart::FromFiles); "ok".into() }
             "save" => { self.compose_save(cx, false); "ok".into() }
             "undo" => if self.undo_send(cx) { "ok".into() } else { "nothing to undo".into() },
