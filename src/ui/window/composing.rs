@@ -22,6 +22,10 @@ const SENT_LINE: &str = "Message sent.";
 /// What an inline reply says when the list, a folder or the search is used under it.
 pub(super) const INLINE_FIRST: &str = "Send or close the reply first.";
 
+/// Whether the guard is up: an inline reply in the Mail view, and no overlay of the composer
+/// (the Files picker is centred over the whole content area, the list's part of it included).
+pub(super) fn inline_guard_on(mail: bool, inline: bool, picker: bool) -> bool { mail && inline && !picker }
+
 /// The focus stops an inline reply takes out of the order: the list and its head, the folder
 /// tree and the title row's search.
 pub(super) fn inline_skips(id: Fid) -> bool { matches!(id, Fid::List | Fid::ListHead(_) | Fid::Tree | Fid::Search) }
@@ -158,7 +162,7 @@ impl Shell {
     /// reach (a press or a key there says so): a message opened or a folder switched under a
     /// reply would leave it beside an unrelated list. True when the event was refused.
     pub(super) fn inline_guard(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if self.view != RailItem::Mail || !self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { return false; }
+        if !inline_guard_on(self.view == RailItem::Mail, self.composer.as_ref().is_some_and(|k| k.inline.is_some()), self.files.picker.is_some()) { return false; }
         let f = self.frame(cx);
         let focus = self.focus.focused();
         let hit = match event {
@@ -1486,6 +1490,13 @@ mod tests {
         assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Send)), &KeyName::Enter));
         assert!(inline_blocks_key(Some(Fid::Comp(CPart::Send)), &KeyName::Char('/')), "/ would take the keyboard to the search");
         assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Body)), &KeyName::Char('/')), "typed in the reply");
+    }
+
+    #[test]
+    fn the_guard_stands_down_while_the_files_picker_is_open() {
+        assert!(inline_guard_on(true, true, false));
+        assert!(!inline_guard_on(true, true, true), "the picker covers the list");
+        assert!(!inline_guard_on(true, false, false) && !inline_guard_on(false, true, false));
     }
 
     #[test]
