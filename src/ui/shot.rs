@@ -123,6 +123,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows drive-letter paths
     fn a_screenshot_goes_only_where_it_may() {
         let cfg = std::path::Path::new(r"C:\p\Barbican-test");
         let shots = std::path::Path::new(r"C:\shots");
