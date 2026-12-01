@@ -632,7 +632,7 @@ mod tests {
         let (g, r) = sticky_at(area, 372.0, 28.0, &flows).unwrap();
         assert_eq!((g, r.y), (0, 100.0));
         // the next heading 20 under the top: pushed up 8, from the heading's drawn top not its slot's
-        let (g, r) = sticky_at(area, 392.0, 28.0, &flows).unwrap();
+        let (g, r) = sticky_at(area, 380.0, 28.0, &flows).unwrap();
         assert_eq!((g, r.y), (0, 92.0));
         // once heading 1 is above the top it takes over
         assert_eq!(sticky_at(area, 401.0, 28.0, &flows).map(|(g, r)| (g, r.y)), Some((1, 100.0)));
