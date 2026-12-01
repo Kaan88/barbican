@@ -246,9 +246,9 @@
   --faint: #767676;
   --hover: #3a3a3a;
   --press: #444444;
-  --on: #634d46;
+  --on: #593e33;
   --line: #383838;
-  --accent: #ffb397;      /* Letter Pocket accent text on dark: 8:1 or better on the dark surfaces, black on it 12:1 (metrics.rs ACCENT_DARK) */
+  --accent: #dc7b53;      /* Letter Pocket terracotta for dark: 4.66:1 or better on the dark surfaces, black on it 7.0:1 (metrics.rs ACCENT_DARK) */
   --on-accent: #000000;
   --field: #1d1d1d;
   --popup: #2c2c2c;
@@ -257,7 +257,7 @@
   --thumb: #9a9a9a;
   --find-mark: #c9a400;
   --find-current: #ff8c1a;
-  --selection: #9b7161;
+  --selection: #87523c;
   --danger: #c42b1c;
   --warn: #fcb54a;
   --warn-bg: #3a3020;

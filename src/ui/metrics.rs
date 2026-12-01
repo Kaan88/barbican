@@ -162,9 +162,9 @@ const TILES: [Rgb; 10] = [
 pub const BRAND: Rgb = [0xa4, 0x51, 0x39];
 /// Light: #af553b, white text on it 5.0:1, and 4.5:1 or better as ink on every light surface.
 pub const ACCENT_LIGHT: Rgb = [0xaf, 0x55, 0x3b];
-/// Dark: the kit's accent text on dark, #ffb397: 8.1:1 or better on the page, the bar and the
-/// popup, and black text on it 12.2:1.
-pub const ACCENT_DARK: Rgb = [0xff, 0xb3, 0x97];
+/// Dark: a deeper terracotta of the brand, #dc7b53: 4.66:1 or better on the page, the bar and
+/// the popup, and black text on it 7.0:1.
+pub const ACCENT_DARK: Rgb = [0xdc, 0x7b, 0x53];
 
 /// A theme's palette with the brand accent. The toolkit's `accented` derives the selected row,
 /// the selection and the text on the accent from it, as it does for a chosen accent.

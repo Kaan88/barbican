@@ -213,7 +213,7 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Re
                 } else {
                     ("Sign-in failed", "mdmail could not sign you in. Return to the app for details.")
                 };
-                let page = format!("<!doctype html><meta charset=utf-8><title>{title}</title><body style=\"font-family:Segoe UI,sans-serif;background:#111;color:#eee;display:grid;place-items:center;height:90vh\"><div><h2 style=\"color:#ffb397\">{title}</h2><p>{msg}</p></div>");
+                let page = format!("<!doctype html><meta charset=utf-8><title>{title}</title><body style=\"font-family:Segoe UI,sans-serif;background:#111;color:#eee;display:grid;place-items:center;height:90vh\"><div><h2 style=\"color:#dc7b53\">{title}</h2><p>{msg}</p></div>");
                 let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes());
                 if let Some(e) = q.get("error") {
                     return Err(format!("The provider refused the sign-in: {e} {}", q.get("error_description").cloned().unwrap_or_default()));
