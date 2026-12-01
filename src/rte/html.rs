@@ -928,34 +928,77 @@ pub fn html_text_nested(h: &str) -> String {
     out.join("\n")
 }
 /// Before the blockquote of a quote that was open when the draft was saved.
+/// A fresh random token (32 hex digits).
+fn fresh_token() -> String {
+    let mut b = [0u8; 16];
+    if getrandom::getrandom(&mut b).is_err() {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        b = t.to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+}
+
+fn token_valid(t: &str) -> bool { t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit()) }
+
+/// The token kept in `dir`: read when there is one, else made and stored without a race (a
+/// temporary file, user-only where the platform has modes, hard-linked into place: two
+/// instances starting together end with the same token). An unreadable or invalid file is left
+/// alone (logged, without any token) and this session uses a token of its own; so does a failed
+/// write.
+pub fn token_in(dir: &std::path::Path) -> String {
+    let path = dir.join("draft-mark.txt");
+    let read = || std::fs::read_to_string(&path).map(|t| t.trim().to_string());
+    match read() {
+        Ok(t) if token_valid(&t) => return t,
+        Ok(_) => { eprintln!("barbican: draft-mark.txt is not a token; leaving it, using one for this session"); return fresh_token(); }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => { eprintln!("barbican: draft-mark.txt cannot be read ({:?}); using one for this session", e.kind()); return fresh_token(); }
+        Err(_) => {}
+    }
+    let token = fresh_token();
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join(format!("draft-mark.{}.tmp", fresh_token()));
+    let written = {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&tmp).and_then(|mut f| f.write_all(token.as_bytes()).and_then(|_| f.sync_all()))
+    };
+    if let Err(e) = written {
+        eprintln!("barbican: the draft mark file cannot be written ({:?}); the token lives for this session only", e.kind());
+        let _ = std::fs::remove_file(&tmp);
+        return token;
+    }
+    let linked = std::fs::hard_link(&tmp, &path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => token,
+        // another instance was first: its token is the one
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read() {
+            Ok(t) if token_valid(&t) => t,
+            _ => fresh_token(),
+        },
+        Err(_) => {
+            // no hard links here: create the file itself, the first to do so wins
+            use std::io::Write;
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => { let _ = f.write_all(token.as_bytes()); token }
+                Err(_) => match read() { Ok(t) if token_valid(&t) => t, _ => token },
+            }
+        }
+    }
+}
+
 /// The secret of this installation's draft marks: a mail's author cannot know it, so a received
 /// message cannot plant a mark that a reopened draft would believe. Kept in the config folder.
 fn mark_token() -> &'static str {
     static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let fresh = || {
-            let mut b = [0u8; 16];
-            if getrandom::getrandom(&mut b).is_err() {
-                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-                b = t.to_le_bytes();
-            }
-            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
-        };
         #[cfg(test)]
-        { fresh() }
+        { fresh_token() }
         #[cfg(not(test))]
-        {
-            let path = crate::config_dir().join("draft-mark.txt");
-            match std::fs::read_to_string(&path) {
-                Ok(t) if t.trim().len() == 32 && t.trim().chars().all(|c| c.is_ascii_hexdigit()) => t.trim().to_string(),
-                _ => {
-                    let t = fresh();
-                    let _ = std::fs::create_dir_all(crate::config_dir());
-                    let _ = std::fs::write(&path, &t);
-                    t
-                }
-            }
-        }
+        { token_in(&crate::config_dir()) }
     })
 }
 
@@ -1209,5 +1252,61 @@ mod source_tests {
         let b = import("<img src=\"https://x.org/a.png\" style=\"width: 300px; height:auto\">");
         let Kind::Image(i) = &b[0].kind else { panic!() };
         assert_eq!(i.width, 300);
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    fn dir(n: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("bb-token-{n}-{}", fresh_token()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_token_is_made_once_and_read_after() {
+        let d = dir("once");
+        let t = token_in(&d);
+        assert!(token_valid(&t));
+        assert_eq!(token_in(&d), t);
+        assert_eq!(std::fs::read_to_string(d.join("draft-mark.txt")).unwrap(), t);
+        // no temporary files are left
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn instances_starting_together_end_with_the_same_token() {
+        let d = dir("race");
+        let all: Vec<String> = (0..16).map(|_| { let d = d.clone(); std::thread::spawn(move || token_in(&d)) }).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(all.iter().all(|t| *t == all[0]), "{all:?}");
+        assert_eq!(std::fs::read_to_string(d.join("draft-mark.txt")).unwrap(), all[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_invalid_file_is_left_alone_and_the_session_has_its_own_token() {
+        let d = dir("bad");
+        std::fs::write(d.join("draft-mark.txt"), "not a token").unwrap();
+        let t = token_in(&d);
+        assert!(token_valid(&t));
+        assert_eq!(std::fs::read_to_string(d.join("draft-mark.txt")).unwrap(), "not a token");
+        let _ = std::fs::remove_dir_all(&d);
+        // a folder that cannot take the file: the token lives in memory, no panic
+        let f = std::env::temp_dir().join(format!("bb-token-file-{}", fresh_token()));
+        std::fs::write(&f, "x").unwrap();
+        assert!(token_valid(&token_in(&f)));
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn a_stored_token_is_read_with_its_newline() {
+        let d = dir("nl");
+        std::fs::write(d.join("draft-mark.txt"), "0123456789abcdef0123456789abcdef
+").unwrap();
+        assert_eq!(token_in(&d), "0123456789abcdef0123456789abcdef");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

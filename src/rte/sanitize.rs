@@ -70,9 +70,12 @@ fn decode_once(v: &str) -> String {
 
 /// The style properties that stay: looks only, nothing that positions, loads or scripts.
 fn property_ok(name: &str) -> bool {
-    matches!(name, "color" | "background-color" | "width" | "height" | "max-width" | "max-height" | "min-width" | "min-height" | "display" | "vertical-align"
-        | "line-height" | "direction" | "white-space" | "list-style-type" | "unicode-bidi" | "word-break" | "overflow-wrap")
-        || name == "font" || name.starts_with("font-") || name.starts_with("text-") || name.starts_with("margin") || name.starts_with("padding")
+    // no height (text would run over what follows), no text-indent, text-shadow or unicode-bidi
+    // (text pushed away, blurred or reordered), no font shorthand (its size cannot be checked)
+    matches!(name, "color" | "background-color" | "width" | "max-width" | "min-width" | "display" | "vertical-align"
+        | "line-height" | "direction" | "white-space" | "list-style-type" | "word-break" | "overflow-wrap")
+        || name.starts_with("font-") || (name.starts_with("text-") && !matches!(name, "text-indent" | "text-shadow" | "text-overflow"))
+        || name.starts_with("margin") || name.starts_with("padding")
         || (name.starts_with("border") && !name.contains("image"))
 }
 
@@ -88,7 +91,41 @@ fn style_value_ok(prop: &str, v: &str) -> bool {
         if !matches!(name.as_str(), "rgb" | "rgba" | "hsl" | "hsla") { return false; }
         i = at + 1;
     }
-    if prop == "display" { return matches!(l.trim(), "block" | "inline" | "inline-block" | "none" | "table" | "table-row" | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-column" | "table-column-group" | "table-caption"); }
+    // a quoted original must not hide, cover or swallow the text around it
+    let bytes = l.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'-' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit() || *n == b'.') && !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) { return false; }
+    }
+    if l.contains("transparent") || l.contains("!important") { return false; }
+    let first_num = |s: &str| -> Option<(f32, String)> {
+        let s = s.trim();
+        let n: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        n.parse::<f32>().ok().map(|v| (v, s[n.len()..].trim().to_string()))
+    };
+    match prop {
+        "color" | "background-color" => {
+            // a nearly invisible rgba/hsla
+            if let Some(a) = l.strip_suffix(')').and_then(|x| x.rsplit(',').next()).filter(|_| l.starts_with("rgba(") || l.starts_with("hsla(")) {
+                if first_num(a).is_some_and(|(v, u)| u.is_empty() && v < 0.3) || a.trim().ends_with('%') && first_num(a).is_some_and(|(v, _)| v < 30.0) { return false; }
+            }
+        }
+        "font-size" => {
+            if let Some((v, u)) = first_num(&l) {
+                let min = match u.as_str() { "px" => 6.0, "pt" => 4.5, "em" | "rem" => 0.4, "%" => 40.0, _ => 0.0 };
+                if v < min || (min == 0.0 && v == 0.0) { return false; }
+            }
+        }
+        "line-height" => {
+            if let Some((v, u)) = first_num(&l) {
+                let min = match u.as_str() { "" | "em" | "rem" => 0.5, "px" => 6.0, "pt" => 4.5, "%" => 50.0, _ => 0.0 };
+                if v < min { return false; }
+            }
+        }
+        // keywords only: a length lifts or drops the text over its neighbours
+        "vertical-align" => { if l.chars().any(|c| c.is_ascii_digit()) { return false; } }
+        _ => {}
+    }
+    if prop == "display" { return matches!(l.trim(), "block" | "inline" | "inline-block" | "table" | "table-row" | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-column" | "table-column-group" | "table-caption"); }
     true
 }
 
@@ -281,7 +318,7 @@ fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
             "colspan" | "rowspan" | "border" | "cellpadding" | "cellspacing" | "start" => numeric(&v),
             "width" | "height" => numeric(&v),
             "align" | "valign" => token_ok(&v),
-            "bgcolor" | "color" | "face" | "size" => token_ok(&v) || (v.starts_with('#') && v.len() <= 7),
+            "bgcolor" | "color" | "face" | "size" => !v.to_ascii_lowercase().contains("transparent") && (token_ok(&v) || (v.starts_with('#') && v.len() <= 7)),
             "style" => {
                 let s = safe_style(&v);
                 if s.is_empty() { continue; }
@@ -404,5 +441,27 @@ mod tests {
     fn classes_and_ids_are_the_known_markers_only() {
         let c = quoted("<div class=\"gmail_quote evil x_ok\" id=\"track-42\"><p class=\"cta\" id=\"divRplyFwdMsg\">t</p><span id=\"yahoo_quoted_7\">u</span></div>");
         assert_eq!(c, "<div class=\"gmail_quote x_ok\"><p id=\"divRplyFwdMsg\">t</p><span id=\"yahoo_quoted_7\">u</span></div>");
+    }
+
+    #[test]
+    fn a_quoted_original_cannot_hide_cover_or_swallow_text_around_it() {
+        for bad in [
+            "margin-top:-40px", "margin:0 0 0 -9999px", "margin-left: -1em", "text-indent:-9999px", "text-indent:9999px", "position:relative;top:-20px",
+            "display:none", "display:flex", "visibility:hidden", "opacity:0", "opacity:.01", "font-size:0", "font-size:0px", "font-size:1px", "font-size:2pt",
+            "font-size:0.1em", "font-size:5%", "color:transparent", "color:rgba(0,0,0,0)", "color:rgba(255,255,255,.1)", "background-color:transparent",
+            "line-height:0", "line-height:0px", "line-height:2px", "height:0", "max-height:1px", "vertical-align:-500px", "vertical-align:400px",
+            "font:0px Arial", "letter-spacing:-5px", "text-shadow:0 0 9px red", "unicode-bidi:bidi-override", "margin:0px;color:red !important",
+            "padding-left:-10px", "width:-5px",
+        ] {
+            let c = quoted(&format!("<div style=\"{bad}\">d</div>"));
+            for gone in ["-4", "-9", "-1", "-2", "-5", "none", "visibility", "opacity", "font-size:0", "font-size:1px", "font-size:2pt", "font-size:0.1", "font-size:5%", "transparent",
+                "rgba(0,0,0,0)", "rgba(255", "line-height:0", "line-height:2px", "height", "vertical-align", "font:", "letter-spacing", "shadow", "bidi", "important", "indent", "width:-", "flex", "top:"] {
+                assert!(!c.contains(gone), "{bad} -> {c}");
+            }
+        }
+        // ordinary looks stay
+        let ok = quoted("<div style=\"font-size:14px;line-height:1.5;color:rgba(0,0,0,.8);margin:4px 0;vertical-align:top;display:block\">d</div>");
+        assert!(ok.contains("font-size:14px") && ok.contains("line-height:1.5") && ok.contains("rgba(0,0,0,.8)") && ok.contains("vertical-align:top") && ok.contains("display:block"), "{ok}");
+        assert!(!quoted("<font color=\"transparent\">x</font>").contains("color"));
     }
 }
