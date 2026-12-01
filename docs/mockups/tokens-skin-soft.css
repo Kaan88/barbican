@@ -50,9 +50,10 @@
   /* backdrop behind a dialog: overlay.rs draw_backdrop, black at 0.28 on light */
   --backdrop: rgba(0, 0, 0, .28);
   /* shadow strength on a light palette: gfx/soft.rs LIGHT_SHADOW */
-  --shadow-k: .45;
+  --shadow-k: .22;
   /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
-     A CSS approximation of that stepped shadow; not pixel-exact. */
+     A CSS approximation of that stepped shadow; not pixel-exact.
+     Strengths are src/ui/elevation.rs (mid .45, dark x.8), roughly half the old full shadow. */
   --shadow-popup: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
   --shadow-dialog: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
   /* gfx/soft.rs Shade::POPUP: 0 8px 24px 55%, 0 2px 6px 35%, times LIGHT_SHADOW (opt-in) */
@@ -265,7 +266,7 @@
 
   --dialog-footer-fill: color-mix(in srgb, #000 22%, var(--popup)); /* overlay.rs, dark */
   --backdrop: rgba(0, 0, 0, .45);
-  --shadow-k: 1;
+  --shadow-k: .5;
   /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
   --shadow-popup: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
   --shadow-dialog: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */

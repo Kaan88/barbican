@@ -371,7 +371,7 @@ impl Shell {
         y += ROW + PAD + 1.0;
         let rect = Rect::new(left, top, width, y - top);
         // the card
-        p.shadow(rect, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, 8.0, pal.popup, pal.popup_line);
         for c in &chips {
             p.frame(c.r, 10.0, pal.page, pal.popup_line);
@@ -630,7 +630,7 @@ impl Shell {
         let mut geo: Vec<(PHit, Rect)> = Vec::new();
         let ph: f32 = 338.0;
         let rect = Rect::new(x, y, pw, ph.min(h - y - 8.0));
-        p.shadow(rect, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, 8.0, pal.popup, pal.popup_line);
         let Some(panel) = self.sx.panel.as_mut() else { return };
         let (px, py) = (self.pointer.0, self.pointer.1);

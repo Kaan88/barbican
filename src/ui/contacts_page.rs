@@ -1233,7 +1233,7 @@ impl Page {
         if !sug.is_empty() && on {
             let sh = sug.len() as f32 * 34.0 + 8.0;
             let sr = Rect::new(x, fr.bottom() + 4.0, w.min(380.0), sh);
-            p.shadow(sr, 8.0, pal.dark);
+            crate::ui::elevation::mid(p, sr, 8.0, pal.dark);
             p.frame(sr, 8.0, pal.popup, pal.popup_line);
             for (i, (_, name, email, member)) in sug.iter().enumerate() {
                 let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);

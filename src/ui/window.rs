@@ -3049,7 +3049,12 @@ impl App for Shell {
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
-        if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        if let Some(m) = self.menu.as_mut() {
+            // one elevation for every menu (ui::elevation::MENU), whichever code opened it
+            let mut look = m.look();
+            if look.shadow_strength != super::elevation::MENU { look.shadow_strength = super::elevation::MENU; m.set_look(look); }
+            m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
+        }
         self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }

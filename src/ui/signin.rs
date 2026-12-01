@@ -268,7 +268,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
     let c = card(area, f.show_code, f.server_field());
-    p.shadow(c, 8.0, pal.dark);
+    crate::ui::elevation::mid(p, c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
     let x = c.x + 32.0;
     let w = c.w - 64.0;

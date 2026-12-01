@@ -27,6 +27,7 @@ pub mod files_page;
 pub mod demo;
 pub mod demo_mock;
 pub mod desk;
+pub mod elevation;
 pub mod empty;
 pub mod fieldstyle;
 pub mod folder_tree;

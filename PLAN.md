@@ -1059,3 +1059,7 @@ Checked by reading only: the invitation banner is built (reader.rs `Invite`, rea
 - Left out on purpose: "Schedule" (Calendar is not built) and "Directory" (the principals directory is not wired to the sidebar).
 - Checked: full `cargo test` passes; `live_contact_round_trip` (ignored; local Stalwart, alice) created, edited, grouped, exported and deleted a contact and left alice at 3 cards; mockshot contacts-list-detail 3/3 on the debug exe. Editor and group probes were written but not run.
 - Files sidebar: a stop `Fid::FilesSide` (Tab/F6), arrows, Home/End, Enter/Space, Right/Left fold the tree; ring drawn by the page.
+
+## v27-shadows: softer drop shadows
+
+Owner: less drop shadow strength overall, including the sign-in screen. All app-drawn shadows now go through `src/ui/elevation.rs`: low .25 (inline composer card, status pills, small lists), mid .45 (sign-in card, popovers, suggestion lists), high .55 (picker panels), DIALOG .5 (`draw_dialog_card_with` soft shadow), MENU .5 (set on the open menu's Look in window.rs draw), dark x.8. Was 1.0 (composer .4). `docs/mockups/tokens*.css` shadow tokens lowered to match. Before/after in review/img/v27-shadows. Toolkit-drawn, not overridable here: toasts and tips (`shadow_under_frame` at 1.0), the window's own drop shadow (shadow.rs PEAK_ACTIVE .35), settings modal Style (not used). Toolkit ask: a strength on toast/tip frames and the window shadow, or one global shadow scale. shell-dialog-confirm probes B3 fail the same before and after (steps unverified, not this lane).

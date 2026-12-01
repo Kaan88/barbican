@@ -958,7 +958,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
     let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
     overlay::draw_backdrop(p, pal, window.w, window.h);
-    let foot = overlay::draw_dialog_card(p, pal, card);
+    let foot = overlay::draw_dialog_card_with(p, pal, card, 10.0, Some(crate::ui::elevation::DIALOG));
     let x = card.x + 1.0 + WARN_PAD;
     let mut y = card.y + 1.0 + WARN_PAD;
     p.text(Face::Semibold, 17.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
@@ -1126,7 +1126,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
     // the mock's --shadow-popup is three faint layers (3px down, 3, 9 and 16 px blur), lighter
     // than the toolkit's popup shadow at full strength
-    p.shadow_with(card, 8.0, pal.dark, 0.4);
+    crate::ui::elevation::low(p, card, 8.0, pal.dark);
     p.frame(card, 8.0, pal.page, pal.line);
     let clip = p.clip(card.inset(1.0));
     let r = draw_form(p, cols, m, card.inset(1.0), c, look);
@@ -1556,7 +1556,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let hl = c.highlight();
         let row_h = 40.0;
         let lr = Rect::new(anchor.x, anchor.bottom() + 2.0, anchor.w.min(420.0), row_h * s.list.len() as f32 + 8.0);
-        p.shadow(lr, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
         for (i, x) in s.list.iter().enumerate() {
             let row = crate::chips::suggestion_row(x);
@@ -1585,7 +1585,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let lx = cr.x.min(area.right() - lw - 8.0).max(area.x + 8.0);
         let ly = if cr.bottom() + 4.0 + lh <= area.bottom() { cr.bottom() + 4.0 } else { (cr.y - 4.0 - lh).max(area.y) };
         let lr = Rect::new(lx, ly, lw, lh);
-        p.shadow(lr, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
         for (row, (i, x)) in mn.list.iter().enumerate().skip(first).take(shown).enumerate() {
             let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + row as f32 * row_h, lr.w - 8.0, row_h);
