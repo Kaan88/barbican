@@ -20,7 +20,7 @@ pub fn allowed(asked: bool, automation: bool, profile: &str) -> bool {
 
 /// This process runs on the demo source.
 pub fn enabled() -> bool {
-    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1" || v == "mockups");
+    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1" || v == "mockups" || v == "mockups-banners");
     allowed(asked, crate::automation::enabled(), crate::profile::current())
 }
 
@@ -28,8 +28,12 @@ pub fn enabled() -> bool {
 /// folders and tags are what `docs/mockups/` shows.
 pub fn mockups() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups") && enabled())
+    *ON.get_or_init(|| std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups" || v == "mockups-banners") && enabled())
 }
+
+/// The mockup set with every reader banner on its first message (`BARBICAN_DEMO=mockups-banners`,
+/// for the banners mockup only): spam, remote images, a read receipt and an invitation.
+pub fn mockup_banners() -> bool { mockups() && std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups-banners") }
 
 fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 
@@ -431,7 +435,7 @@ fn special_html(m: &Value, k: usize, me: &str) -> Option<String> {
 /// The invitation of the demo's invite message (the event as the server would read it).
 pub fn invite_event(id: &str, now: i64) -> Option<Value> {
     let (mailbox, k) = id.rsplit_once("-m")?;
-    if k != "2" || !mailbox.ends_with("-inbox") { return None; }
+    if !mailbox.ends_with("-inbox") || (k != "2" && !(k == "0" && mockup_banners())) { return None; }
     let at = chrono::DateTime::from_timestamp(now + 3 * 24 * 3600, 0)?.format("%Y-%m-%dT10:00:00").to_string();
     Some(json!({"title": "Design review", "start": at, "duration": "PT1H", "timeZone": "Etc/UTC",
         "locations": {"l1": {"name": "Room 3.14, third floor"}},

@@ -357,6 +357,8 @@ impl Shell {
             let (severity, title, message, actions) = actions::bar_of(&b);
             v.push(BannerView { key: b.id.clone(), severity, title, message, actions, closable: false });
         }
+        // the invitation (the card with its own buttons) goes last, as in the mock
+        v.sort_by_key(|b| b.actions.len() > 2);
         self.reader.banners = v;
     }
 

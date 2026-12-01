@@ -154,7 +154,24 @@ pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
     m["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
     m["htmlBody"] = json!([{"partId": "1", "type": "text/plain"}]);
     m["bodyValues"] = json!({"1": {"value": text}});
+    if k == 0 && crate::ui::demo::mockup_banners() { banners(&mut m, &text); }
     m
+}
+
+/// The banners mockup's message: marked as spam by the server, a picture to block (on the loopback
+/// discard port, so nothing leaves the machine), a read receipt asked for and an invitation.
+fn banners(m: &mut Value, text: &str) {
+    m["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.2 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"},
+        {"name": "Disposition-Notification-To", "value": "ada.fernwood@example.com"}]);
+    let mut files = m["attachments"].as_array().cloned().unwrap_or_default();
+    files.push(json!({"name": "invite.ics", "type": "text/calendar", "size": 1_200, "disposition": "attachment", "blobId": "demo-ics-1"}));
+    m["attachments"] = json!(files);
+    let mut html = String::from("<html><body style=\"font-family:Segoe UI,sans-serif\">");
+    for para in text.split("\n\n") { html.push_str(&format!("<p>{}</p>", para.replace('\n', "<br>"))); }
+    html.push_str("<img src=\"http://127.0.0.1:9/pixel.png\" width=\"1\" height=\"1\"></body></html>");
+    m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
+    m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
+    m["bodyValues"] = json!({"1": {"value": html}});
 }
 
 #[cfg(test)]

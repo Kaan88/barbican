@@ -652,7 +652,7 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let bx = area.cx() - 60.0;
     for i in 0..3 {
         let card = Rect::new(bx + 10.0 + 12.0 * i as f32, y + 12.0 * i as f32, 90.0, 60.0);
-        p.frame(card, m.radius + 3.0, pal.pane, pal.line);
+        p.frame(card, m.radius + 3.0, card_fill(&pal), pal.line);
     }
     y += 96.0 + gap;
     let head = format!("{n} emails selected");
@@ -694,6 +694,9 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         if is_key { x += key(p, x, t) + 3.0; } else { x += p.text(Face::Ui, size, x, y + 10.0, t, pal.muted, area.w); }
     }
 }
+
+/// A card's fill (the mockups' `--card-fill`: the field on light, the bar on dark).
+fn card_fill(pal: &mdshared_ui::theme::Palette) -> Rgb { if pal.dark { pal.bar } else { pal.field } }
 
 /// Where the quoted reply starts in a plain text body: its first line starting with ">" (with the
 /// "On ... wrote:" line above it), as a byte offset.
@@ -787,19 +790,27 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if !head.cc.is_empty() { lines_h += 18.0; }
     y += lines_h.max(m.reader_avatar) + 16.0;
     // the banners (toolkit infobar)
-    let bw = (w - 2.0 * pad).max(80.0);
+    // in the body's column, as the mock has them (x 742)
+    let bx = m.body_x.min((w / 4.0).max(pad));
+    let bw = (w - bx - pad).max(80.0);
     // a bar draws two buttons: one with more (the invitation's Accept, Maybe, Decline) gets a
     // row of its own buttons inside it (a toolkit ask)
     let row_of = |b: &BannerView| b.actions.len() > 2;
     let bars: Vec<InfoBar> = rd.banners.iter().map(|b| {
         let mut bar = InfoBar::new(b.severity, b.title.clone(), b.message.clone()).closable(b.closable);
-        if !row_of(b) { for (i, (_, label, _)) in b.actions.iter().enumerate() { bar = bar.action(i as u32, label.clone()); } }
+        // the actions on the title row, none the accent: a quiet button and a text one (the mock's banners)
+        if !row_of(b) {
+            for (i, (_, label, _)) in b.actions.iter().enumerate() {
+                bar = bar.action_with(i as u32, label.clone(), if i == 0 { infobar::ActionKind::Secondary } else { infobar::ActionKind::Subtle });
+            }
+            bar = bar.inline_actions(true);
+        }
         bar
     }).collect();
     let mut bar_rects = Vec::new();
     for (bar, b) in bars.iter().zip(&rd.banners) {
         let h = bar.height(p, bw) + if row_of(b) { 44.0 } else { 0.0 };
-        bar_rects.push(Rect::new(pad, y, bw, h));
+        bar_rects.push(Rect::new(bx, y, bw, h));
         y += h + 8.0;
     }
     if !bars.is_empty() { y += 4.0; }
@@ -876,7 +887,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 let t = &rd.thread[*i];
                 let r = Rect::new(pad, ty, w - 2.0 * pad, row_h - 6.0);
                 let hot = rd.hover_part == Some(Part::Thread(*i as u16));
-                p.frame(r, m.radius + 2.0, if hot { pal.hover } else { pal.pane }, pal.line);
+                p.frame(r, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
                 let av = Rect::new(r.x + 10.0, r.cy() - 14.0, 28.0, 28.0);
                 draw_tile(p, cols, av, &t.sender, &t.initials);
                 let dw = p.measure(Face::Ui, m.text_small, &t.date);
@@ -1013,7 +1024,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             let (c, r) = (i % cols_n, i / cols_n);
             let card = Rect::new(ax + c as f32 * (m.att_w + 12.0), att_y + 30.0 + r as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
             let hot = rd.hover_part == Some(Part::Att(i as u16));
-            p.frame(card, m.radius + 2.0, if hot { pal.hover } else { pal.pane }, pal.line);
+            p.frame(card, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
             let side = (card.h - 14.0).min(36.0);
             let tile = Rect::new(card.x + 8.0, card.cy() - side / 2.0, side, side);
             match &a.thumb {
