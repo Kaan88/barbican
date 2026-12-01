@@ -273,7 +273,7 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
 .tip { position: absolute; z-index: 35; height: var(--tip-h); padding: 0 9px; display: flex; align-items: center; gap: 8px; white-space: nowrap;
   font-size: var(--sizes-text-small); background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--radius-tip); box-shadow: var(--shadow-popup); }
 .toast { height: var(--toast-h); padding: 0 18px; display: inline-flex; align-items: center; gap: 14px; white-space: nowrap; background: var(--popup);
-  border: 1px solid var(--popup-line); border-radius: var(--radius-toast); box-shadow: var(--shadow-popup); font-size: var(--sizes-text); }
+  border: 1px solid var(--popup-line); border-radius: var(--radius-toast); box-shadow: var(--shadow-toast); font-size: var(--sizes-text); }
 .toast .link { font-weight: var(--weight-semibold); }    /* NEW: Bubble::toast has no action */
 .toast .ic { color: var(--muted); }
 .toasts { position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; flex-direction: column-reverse; align-items: center; gap: 8px; z-index: 36; }
@@ -319,7 +319,7 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
 
 /* ---- palette.rs: the command palette ---------------------------------------------------- */
 .cpal { position: absolute; z-index: 45; left: 50%; top: 84px; transform: translateX(-50%); width: var(--palette-w); background: var(--popup);
-  border: 1px solid var(--popup-line); border-radius: var(--radius-dialog); box-shadow: var(--shadow-dialog); overflow: hidden; }
+  border: 1px solid var(--popup-line); border-radius: var(--radius-dialog); box-shadow: var(--shadow-toolkit-dialog); overflow: hidden; }
 .cpal-field { height: var(--palette-field-h); display: flex; align-items: center; gap: 12px; padding: 0 18px 0 16px; font-size: var(--text-palette); border-bottom: 1px solid var(--popup-line); }
 .cpal-field .ic { color: var(--muted); }
 .cpal-list { padding: 6px; }

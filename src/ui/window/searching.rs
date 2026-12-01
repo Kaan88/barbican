@@ -245,7 +245,7 @@ impl Panel {
         let mut words = FramedField::new().with_placeholder("Words in the message");
         words.field_mut().set_text(&init.words);
         Panel {
-            from, from_in: FieldInput::new(), words, words_in: FieldInput::new(), focus: Some(1),
+            from, from_in: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), words, words_in: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), focus: Some(1),
             date: 0, custom_after: p.mail.after.clone(),
             read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
             attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true),
@@ -371,7 +371,7 @@ impl Shell {
         y += ROW + PAD + 1.0;
         let rect = Rect::new(left, top, width, y - top);
         // the card
-        p.shadow(rect, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, 8.0, pal.popup, pal.popup_line);
         for c in &chips {
             p.frame(c.r, 10.0, pal.page, pal.popup_line);
@@ -630,7 +630,7 @@ impl Shell {
         let mut geo: Vec<(PHit, Rect)> = Vec::new();
         let ph: f32 = 338.0;
         let rect = Rect::new(x, y, pw, ph.min(h - y - 8.0));
-        p.shadow(rect, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, 8.0, pal.popup, pal.popup_line);
         let Some(panel) = self.sx.panel.as_mut() else { return };
         let (px, py) = (self.pointer.0, self.pointer.1);
@@ -695,8 +695,8 @@ impl Shell {
         panel.rect = rect;
         panel.geo = geo;
         let full = Rect::new(0.0, 0.0, w, h);
-        panel.from_in.draw_menu(p, &pal, full);
-        panel.words_in.draw_menu(p, &pal, full);
+        crate::ui::elevation::draw_field_menu(&mut panel.from_in, p, &pal, full);
+        crate::ui::elevation::draw_field_menu(&mut panel.words_in, p, &pal, full);
         if fp.0.is_some() && (cx.focused() || self.background) { cx.animating(rect); }
     }
 

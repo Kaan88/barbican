@@ -579,7 +579,7 @@ impl Editor {
         let body_h = 24.0 + 24.0 + rows as f32 * (ROW + GAP) + 8.0;
         let c0 = overlay::dialog_card(CUST_W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
         let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
-        let foot = overlay::draw_dialog_card(p, pal, card);
+        let foot = crate::ui::elevation::dialog_card(p, pal, card);
         let x0 = card.x + overlay::DIALOG_PAD;
         let mut y = card.y + overlay::DIALOG_PAD;
         p.text(Face::Semibold, 15.0, x0, y + 10.0, "Custom repeat", pal.text, card.w);
@@ -946,7 +946,7 @@ impl Editor {
         p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         let c0 = overlay::dialog_card(W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
         let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
-        let foot = overlay::draw_dialog_card(p, pal, card);
+        let foot = crate::ui::elevation::dialog_card(p, pal, card);
         let x0 = card.x + overlay::DIALOG_PAD;
         let iw = card.w - 2.0 * overlay::DIALOG_PAD;
         let mut y = card.y + overlay::DIALOG_PAD;
@@ -1086,7 +1086,7 @@ impl Editor {
             let h = rows as f32 * 40.0 + 8.0;
             let mut r = Rect::new(fr.x, fr.bottom() + 2.0, fr.w.min(380.0), h);
             if r.bottom() > self.area.bottom() - 8.0 { r.y = (fr.y - h - 2.0).max(8.0); }
-            p.shadow(r, 8.0, pal.dark);
+            crate::ui::elevation::mid(p, r, 8.0, pal.dark);
             p.frame(r, 8.0, pal.popup, pal.popup_line);
             for (i, s) in self.sug.clone().iter().enumerate() {
                 let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 40.0, r.w - 8.0, 40.0);
@@ -1109,7 +1109,7 @@ impl Editor {
             let h = d.items.len() as f32 * 30.0 + 8.0;
             let mut r = Rect::new(d.anchor.x, d.anchor.bottom() + 2.0, w, h);
             if r.bottom() > self.area.bottom() - 8.0 { r.y = (d.anchor.y - h - 2.0).max(8.0); }
-            p.shadow(r, 8.0, pal.dark);
+            crate::ui::elevation::mid(p, r, 8.0, pal.dark);
             p.frame(r, 8.0, pal.popup, pal.popup_line);
             for (i, label) in d.items.iter().enumerate() {
                 let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 30.0, r.w - 8.0, 30.0);

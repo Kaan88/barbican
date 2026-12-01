@@ -50,10 +50,15 @@
   /* backdrop behind a dialog: overlay.rs draw_backdrop, black at 0.28 on light */
   --backdrop: rgba(0, 0, 0, .28);
   /* shadow strength on a light palette: gfx/soft.rs LIGHT_SHADOW */
-  --shadow-k: .45;
+  --shadow-scale: .7; /* see tokens.css */
+  --shadow-k: calc(.45 * var(--shadow-scale));
   /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
      A CSS approximation of that stepped shadow; not pixel-exact. */
-  --shadow-popup: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
+  --shadow-popup: var(--shadow-soft);
+  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
+  --shadow-toast: 0 8px 24px rgba(0,0,0,calc(.55 * .45)), 0 2px 6px rgba(0,0,0,calc(.35 * .45)); /* skin: gfx/soft.rs Shade::POPUP at the old strength, not scaled */
+  --shadow-toolkit: var(--shadow-toast);
+  --shadow-toolkit-dialog: var(--shadow-toast);
   --shadow-dialog: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
   /* gfx/soft.rs Shade::POPUP: 0 8px 24px 55%, 0 2px 6px 35%, times LIGHT_SHADOW (opt-in) */
   --shadow-soft: 0 8px 24px rgba(0,0,0,calc(.55 * var(--shadow-k))), 0 2px 6px rgba(0,0,0,calc(.35 * var(--shadow-k)));
@@ -265,9 +270,13 @@
 
   --dialog-footer-fill: color-mix(in srgb, #000 22%, var(--popup)); /* overlay.rs, dark */
   --backdrop: rgba(0, 0, 0, .45);
-  --shadow-k: 1;
+  --shadow-k: var(--shadow-scale);
   /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
-  --shadow-popup: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
+  --shadow-popup: var(--shadow-soft);
+  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
+  --shadow-toast: 0 8px 24px rgba(0,0,0,calc(.55 * 1)), 0 2px 6px rgba(0,0,0,calc(.35 * 1)); /* skin: gfx/soft.rs Shade::POPUP at the old strength, not scaled */
+  --shadow-toolkit: var(--shadow-toast);
+  --shadow-toolkit-dialog: 0 3px 3px rgba(0,0,0,.17), 0 3px 9px rgba(0,0,0,.21), 0 4px 18px rgba(0,0,0,.2);
   --shadow-dialog: var(--shadow-soft); /* skin: gfx/soft.rs Shade::POPUP (the opt-in soft shadow) */
   --card-fill: var(--bar);      /* purge_mockup.rs card(): bar on dark */
 

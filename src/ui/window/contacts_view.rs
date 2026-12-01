@@ -564,7 +564,7 @@ impl Shell {
             let pal = self.col.pal;
             let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
             let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 74.0, w, 30.0);
-            p.shadow(r, 6.0, pal.dark);
+            crate::ui::elevation::low(p, r, 6.0, pal.dark);
             p.frame(r, 6.0, pal.popup, pal.line);
             p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
         }

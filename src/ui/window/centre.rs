@@ -317,7 +317,7 @@ impl Shell {
         c.rect = card;
         c.hits.clear();
         let hov = |c: &Centre, h: &CHit| c.hover.as_ref() == Some(h);
-        p.shadow(card, 10.0, pal.dark);
+        crate::ui::elevation::mid(p, card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, pal.popup_line);
         // the head: title, the unread count, Mark all read, More
         let px = p.px();

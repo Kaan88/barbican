@@ -493,7 +493,7 @@ impl TaskPanel {
             let h = d.items.len() as f32 * 30.0 + 8.0;
             let mut pr = Rect::new(d.anchor.x, d.anchor.bottom() + 2.0, w, h);
             if pr.bottom() > r.bottom() - 8.0 { pr.y = (d.anchor.y - h - 2.0).max(r.y + 8.0); }
-            p.shadow(pr, 8.0, pal.dark);
+            crate::ui::elevation::mid(p, pr, 8.0, pal.dark);
             p.frame(pr, 8.0, pal.popup, pal.popup_line);
             for (i, label) in d.items.iter().enumerate() {
                 let row = Rect::new(pr.x + 4.0, pr.y + 4.0 + i as f32 * 30.0, pr.w - 8.0, 30.0);

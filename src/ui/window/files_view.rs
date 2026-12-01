@@ -505,7 +505,7 @@ impl Shell {
         let m = self.m;
         let r = self.picker_rect(f);
         p.fill_a(f.content, [0, 0, 0], 0.35);
-        p.shadow(r, 10.0, pal.dark);
+        crate::ui::elevation::high(p, r, 10.0, pal.dark);
         let clip = p.clip(r);
         if let Some(page) = self.files.picker.as_mut() { page.draw_pick(p, &pal, r, m.text, m.text_small, focused); }
         p.restore(clip);
@@ -518,7 +518,7 @@ impl Shell {
         let m = self.m;
         let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
         let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 74.0, w, 30.0);
-        p.shadow(r, 6.0, pal.dark);
+        crate::ui::elevation::low(p, r, 6.0, pal.dark);
         p.frame(r, 6.0, pal.popup, pal.line);
         p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
     }

@@ -287,7 +287,7 @@ impl Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
-            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
+            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -545,7 +545,7 @@ impl Page {
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
-                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus);
+                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look());
                         area.set_caret(r.text.len());
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw

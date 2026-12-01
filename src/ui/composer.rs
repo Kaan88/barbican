@@ -228,12 +228,12 @@ impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        let mk = |face: Face| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), FieldInput::new());
+        let mk = |face: Face| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), FieldInput::new().menu_look(crate::ui::elevation::menu_look()));
         // the subject is semibold (kit `.cfield` with font-weight 600)
         let mut fields = [mk(Face::Ui), mk(Face::Ui), mk(Face::Ui), mk(Face::Semibold)];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
-        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE);
+        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::area_menu_look());
         body.set_caret(0);
         Composer {
             inline: None,
@@ -411,7 +411,7 @@ impl Composer {
     /// Opens the find bar, seeded with the body's selection when it is on one line.
     pub fn open_find(&mut self) {
         let seed = self.body.find_seed().map(str::to_string);
-        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_placeholder("Find in message"), FieldInput::new()));
+        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_placeholder("Find in message"), FieldInput::new().menu_look(crate::ui::elevation::menu_look())));
         if let Some(t) = seed { ff.field_mut().set_text(&t); }
         let q = ff.text().to_string();
         self.body.set_find(&q, FindOptions::default());
@@ -639,7 +639,7 @@ impl Composer {
         let mk = |ph: &str, t: &str| {
             let mut f = FramedField::new().with_placeholder(ph);
             f.field_mut().set_text(t);
-            (f, FieldInput::new())
+            (f, FieldInput::new().menu_look(crate::ui::elevation::menu_look()))
         };
         self.over = Some([mk("Name", &n), mk("Address", &e)]);
         self.over_error = None;
@@ -958,7 +958,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
     let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
     overlay::draw_backdrop(p, pal, window.w, window.h);
-    let foot = overlay::draw_dialog_card(p, pal, card);
+    let foot = crate::ui::elevation::dialog_card(p, pal, card);
     let x = card.x + 1.0 + WARN_PAD;
     let mut y = card.y + 1.0 + WARN_PAD;
     p.text(Face::Semibold, 17.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
@@ -1124,9 +1124,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     hairline(p, pal, area.x, bar.bottom() - 1.0, area.w);
     // the card: 12 px under the header, 16 at the sides (kit: margin 12 16, line, popup shadow)
     let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
-    // the mock's --shadow-popup is three faint layers (3px down, 3, 9 and 16 px blur), lighter
-    // than the toolkit's popup shadow at full strength
-    p.shadow_with(card, 8.0, pal.dark, 0.4);
+    // elevation::card: the old .4 strength, as the mock's --shadow-popup
+    crate::ui::elevation::card(p, card, 8.0, pal.dark);
     p.frame(card, 8.0, pal.page, pal.line);
     let clip = p.clip(card.inset(1.0));
     let r = draw_form(p, cols, m, card.inset(1.0), c, look);
@@ -1556,7 +1555,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let hl = c.highlight();
         let row_h = 40.0;
         let lr = Rect::new(anchor.x, anchor.bottom() + 2.0, anchor.w.min(420.0), row_h * s.list.len() as f32 + 8.0);
-        p.shadow(lr, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
         for (i, x) in s.list.iter().enumerate() {
             let row = crate::chips::suggestion_row(x);
@@ -1585,7 +1584,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let lx = cr.x.min(area.right() - lw - 8.0).max(area.x + 8.0);
         let ly = if cr.bottom() + 4.0 + lh <= area.bottom() { cr.bottom() + 4.0 } else { (cr.y - 4.0 - lh).max(area.y) };
         let lr = Rect::new(lx, ly, lw, lh);
-        p.shadow(lr, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
         for (row, (i, x)) in mn.list.iter().enumerate().skip(first).take(shown).enumerate() {
             let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + row as f32 * row_h, lr.w - 8.0, row_h);
@@ -1613,10 +1612,10 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
 
 /// Draws the fields' and the body's edit menus (last, over everything).
 pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer) {
-    for (_, i) in c.fields.iter_mut() { i.draw_menu(p, pal, window); }
-    if let Some((_, i)) = c.find.as_mut() { i.draw_menu(p, pal, window); }
-    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { i.draw_menu(p, pal, window); } }
-    c.body.draw_menu(p, pal, window);
+    for (_, i) in c.fields.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
+    if let Some((_, i)) = c.find.as_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
+    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); } }
+    crate::ui::elevation::draw_area_menu(&mut c.body, p, pal, window);
     // the send warnings dialog over everything (B3's dialog helper can take this over)
     let hc = c.high_contrast;
     draw_warn(p, pal, window, c, hc);

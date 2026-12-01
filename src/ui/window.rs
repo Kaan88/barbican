@@ -358,7 +358,7 @@ impl Shell {
             list,
             saved,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
-            search_input: FieldInput::new(),
+            search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
             sx: SearchUi::new(),
             over_clear: false,
             ime: None,
@@ -2105,7 +2105,7 @@ impl Shell {
                 format!("dark {}", self.dark())
             }
             "theme" => "usage: theme light|dark|system|warm|cool".into(),
-            "hover" | "click" | "down" | "up" => match (num(args.next()), num(args.next())) {
+            "hover" | "click" | "rclick" | "down" | "up" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
                     if cmd == "down" { self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 }); }
@@ -2113,6 +2113,10 @@ impl Shell {
                     if cmd == "click" {
                         self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
                         self.event(cx, Event::Release { x, y, button: Button::Left });
+                    }
+                    if cmd == "rclick" {
+                        self.event(cx, Event::Press { x, y, button: Button::Right, clicks: 1 });
+                        self.event(cx, Event::Release { x, y, button: Button::Right });
                     }
                     "ok".into()
                 }
@@ -2692,7 +2696,7 @@ impl Shell {
         let mut tip = Bubble::tip(p, &text, r, w, h);
         tip.rect.x = r.right() + 6.0;
         tip.rect.y = (r.cy() - tip.rect.h / 2.0).round();
-        tip.draw(p, &self.col.pal);
+        crate::ui::elevation::tip(p, &tip, &self.col.pal);
     }
 
     /// The content's border (the kit's `.content`): a 1 px line along its top and, with the split
@@ -3292,7 +3296,7 @@ impl App for Shell {
         if self.list_shown() { self.draw_head_tip(p, w, h); }
         if self.composer.is_some() { self.draw_comp_tip(p, w, h); }
         if let (Some(Target::Part(rp::Part::Unsub)), Some(tip)) = (self.hover, self.reader.unsub_tip.as_ref()) {
-            if let Some(r) = self.reader.part_rect(rp::Part::Unsub) { Bubble::tip(p, tip, r, w, h).draw(p, &self.col.pal); }
+            if let Some(r) = self.reader.part_rect(rp::Part::Unsub) { let b = Bubble::tip(p, tip, r, w, h); crate::ui::elevation::tip(p, &b, &self.col.pal); }
         }
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
@@ -3300,18 +3304,28 @@ impl App for Shell {
         self.draw_centre(cx, p);
         self.draw_overlays(cx, p);
         if let Some(m) = self.menu.as_mut() {
-            m.set_look(Self::menu_look());
-            m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
+            // one elevation for every menu (ui::elevation::menu_at), whichever code opened it: the
+            // shadow is cast here (scaled by the menuShadow setting), the toolkit's own is off
+            let mut look = Self::menu_look();
+            let strength = look.shadow_strength;
+            look.shadow = false; look.soft_shadow = false;
+            m.set_look(look);
+            let area = Rect::new(0.0, 0.0, w, h);
+            m.place_in(p, area);
+            super::elevation::menu_at(p, m.rect(), look.radius, pal.dark, strength);
+            m.draw_in(p, &pal, area);
         }
         self.paint_tag_dots(p);
-        self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {
-            for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+            for (_, input) in self.signin.fields.iter_mut() { crate::ui::elevation::draw_field_menu(input, p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
+        // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
+        if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {
             if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {

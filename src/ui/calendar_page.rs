@@ -791,7 +791,7 @@ impl Page {
         if let Some(b) = &self.busy {
             let w = (p.measure(Face::Ui, m.text_small, b) + 28.0).min(r.w - 24.0);
             let br = Rect::new((r.cx() - w / 2.0).round(), r.bottom() - 46.0, w, 30.0);
-            p.shadow(br, 6.0, pal.dark);
+            crate::ui::elevation::mid(p, br, 6.0, pal.dark);
             p.frame(br, 6.0, pal.popup, pal.line);
             p.text_center(Face::Ui, m.text_small, br, b, pal.text);
         }
@@ -856,7 +856,7 @@ impl Page {
         let h = menu.items.len() as f32 * 32.0 + 8.0;
         let x = (menu.anchor.right() - w).max(8.0);
         let r = Rect::new(x, menu.anchor.bottom() + 4.0, w, h);
-        p.shadow(r, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, r, 8.0, pal.dark);
         p.frame(r, 8.0, pal.popup, pal.popup_line);
         for (i, (label, _)) in menu.items.iter().enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 32.0, r.w - 8.0, 32.0);
@@ -882,7 +882,7 @@ impl Page {
         let body_h = if opts.is_empty() { 96.0 } else { 100.0 + opts.len() as f32 * 36.0 };
         let c0 = overlay::dialog_card(420.0, body_h + overlay::DIALOG_FOOTER, w.w, w.h);
         let card = Rect::new(c0.x + w.x, c0.y + w.y, c0.w, c0.h);
-        let foot = overlay::draw_dialog_card(p, pal, card);
+        let foot = crate::ui::elevation::dialog_card(p, pal, card);
         p.text(Face::Semibold, 17.0, card.x + overlay::DIALOG_PAD, card.y + 34.0, title, pal.text, card.w - 2.0 * overlay::DIALOG_PAD);
         p.text(Face::Ui, m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0, text, pal.muted, card.w - 2.0 * overlay::DIALOG_PAD);
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
@@ -1120,7 +1120,7 @@ impl Page {
         let sel = self.sel.as_deref() == Some(o.id.as_str());
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == o.id);
         let (bg, bar) = self.event_ink(pal, c);
-        if sel { p.shadow(r, 4.0, pal.dark); }
+        if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
         p.rbox(r, 4.0, if dragging { mix(pal.page, c, 0.06) } else { bg });
         p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, bar);
         if sel { p.frame(r, 4.0, bg, c); p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, bar); }

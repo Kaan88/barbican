@@ -976,7 +976,7 @@ impl Shell {
         let m = self.m;
         let (w, h) = cx.size();
         let _ = (w, h);
-        p.shadow(g.panel, 8.0, pal.dark);
+        crate::ui::elevation::mid(p, g.panel, 8.0, pal.dark);
         p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
         let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
@@ -1028,7 +1028,7 @@ impl Shell {
         let m = self.m;
         let (w, h) = cx.size();
         p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
-        p.shadow(panel, 10.0, pal.dark);
+        crate::ui::elevation::high(p, panel, 10.0, pal.dark);
         p.frame(panel, 10.0, pal.popup, pal.line);
         p.text(Face::Semibold, m.text_title, panel.x + 20.0, panel.y + 28.0, &d.kind, pal.text, panel.w - 40.0);
         p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 52.0, "The composer comes in U6. It will open with:", pal.muted, panel.w - 40.0);
@@ -1068,7 +1068,7 @@ impl Shell {
         let m = self.m;
         let (w, h) = cx.size();
         p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
-        p.shadow(panel, 10.0, pal.dark);
+        crate::ui::elevation::high(p, panel, 10.0, pal.dark);
         p.frame(panel, 10.0, pal.popup, pal.line);
         let wide = panel.w - 40.0;
         p.text(Face::Semibold, m.text_title, panel.x + 20.0, panel.y + 28.0, "Open this attachment?", pal.text, wide);

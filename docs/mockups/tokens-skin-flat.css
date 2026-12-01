@@ -50,10 +50,15 @@
   /* backdrop behind a dialog: overlay.rs draw_backdrop, black at 0.28 on light */
   --backdrop: rgba(0, 0, 0, .28);
   /* shadow strength on a light palette: gfx/soft.rs LIGHT_SHADOW */
-  --shadow-k: .45;
+  --shadow-scale: .7; /* see tokens.css */
+  --shadow-k: calc(.45 * var(--shadow-scale));
   /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
      A CSS approximation of that stepped shadow; not pixel-exact. */
-  --shadow-popup: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
+  --shadow-popup: none;
+  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
+  --shadow-toast: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
+  --shadow-toolkit: var(--shadow-toast);
+  --shadow-toolkit-dialog: var(--shadow-toast);
   --shadow-dialog: 0 0 0 1px var(--popup-line); /* skin: invented: Look::FLAT's square corners carried to the rest */
   /* gfx/soft.rs Shade::POPUP: 0 8px 24px 55%, 0 2px 6px 35%, times LIGHT_SHADOW (opt-in) */
   --shadow-soft: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
@@ -265,9 +270,13 @@
 
   --dialog-footer-fill: color-mix(in srgb, #000 22%, var(--popup)); /* overlay.rs, dark */
   --backdrop: rgba(0, 0, 0, .45);
-  --shadow-k: 1;
+  --shadow-k: var(--shadow-scale);
   /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
-  --shadow-popup: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
+  --shadow-popup: none;
+  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
+  --shadow-toast: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
+  --shadow-toolkit: var(--shadow-toast);
+  --shadow-toolkit-dialog: var(--shadow-toast);
   --shadow-dialog: 0 0 0 1px var(--popup-line); /* skin: invented: Look::FLAT's square corners carried to the rest */
   --card-fill: var(--bar);      /* purge_mockup.rs card(): bar on dark */
 

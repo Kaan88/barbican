@@ -31,6 +31,7 @@ pub mod task_panel;
 pub mod demo;
 pub mod demo_mock;
 pub mod desk;
+pub mod elevation;
 pub mod empty;
 pub mod fieldstyle;
 pub mod fx;

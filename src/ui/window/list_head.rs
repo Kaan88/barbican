@@ -369,7 +369,7 @@ impl Shell {
             part => match part.tip() { Some(t) => t.to_string(), None => return },
         };
         let tip = Bubble::tip(p, &text, r, w, h);
-        tip.draw(p, &self.col.pal);
+        crate::ui::elevation::tip(p, &tip, &self.col.pal);
     }
 }
 

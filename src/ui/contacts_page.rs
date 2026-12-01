@@ -237,8 +237,8 @@ impl Page {
     pub fn new() -> Page {
         Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
-            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new(),
-            name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new(), suggest_at: 0,
+            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
+            name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), suggest_at: 0,
             confirm: None, note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
@@ -482,7 +482,7 @@ impl Page {
     fn begin_name(&mut self, what: NameFor) {
         let mut f = FramedField::new().with_placeholder("Group name");
         if let NameFor::Rename(id) = &what { f.field_mut().set_text(&contacts::group_name(id)); f.field_mut().select_all(); }
-        self.name_edit = Some((what, f, FieldInput::new()));
+        self.name_edit = Some((what, f, FieldInput::new().menu_look(crate::ui::elevation::menu_look())));
         self.kb = Kb::Name;
     }
 
@@ -831,9 +831,9 @@ impl Page {
         }
         // the inputs' menus, over everything
         let win = r;
-        self.search_input.draw_menu(p, &pal, win);
-        if let Some((_, _, i)) = self.name_edit.as_mut() { i.draw_menu(p, &pal, win); }
-        self.group_add_input.draw_menu(p, &pal, win);
+        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, win);
+        if let Some((_, _, i)) = self.name_edit.as_mut() { crate::ui::elevation::draw_field_menu(i, p, &pal, win); }
+        crate::ui::elevation::draw_field_menu(&mut self.group_add_input, p, &pal, win);
     }
 
     fn look(&self, h: Hit) -> button::Look { button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() } }
@@ -1251,7 +1251,7 @@ impl Page {
         if !sug.is_empty() && on {
             let sh = sug.len() as f32 * 34.0 + 8.0;
             let sr = Rect::new(x, fr.bottom() + 4.0, w.min(380.0), sh);
-            p.shadow(sr, 8.0, pal.dark);
+            crate::ui::elevation::mid(p, sr, 8.0, pal.dark);
             p.frame(sr, 8.0, pal.popup, pal.popup_line);
             for (i, (_, name, email, member)) in sug.iter().enumerate() {
                 let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);

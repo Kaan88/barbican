@@ -484,7 +484,7 @@ impl Shell {
         let card = overlay::dialog_card(860.0, want_h, w, h);
         s.card = card;
         overlay::draw_backdrop(p, &pal, w, h);
-        let footer = overlay::draw_dialog_card(p, &pal, card);
+        let footer = crate::ui::elevation::dialog_card(p, &pal, card);
         s.hits.clear();
         // the title row
         let pad = overlay::DIALOG_PAD;
