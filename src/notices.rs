@@ -31,6 +31,15 @@ impl Level {
     fn parse(s: &str) -> Option<Level> { match s { "info" => Some(Level::Info), "warning" => Some(Level::Warning), "error" => Some(Level::Error), _ => None } }
 }
 
+/// What an entry of the centre is about (the mock's filters: Mail, Calendar, System).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Kind { Mail, Calendar, #[default] System }
+
+impl Kind {
+    pub fn name(self) -> &'static str { match self { Kind::Mail => "mail", Kind::Calendar => "calendar", Kind::System => "system" } }
+    fn parse(s: &str) -> Kind { match s { "mail" => Kind::Mail, "calendar" => Kind::Calendar, _ => Kind::System } }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub id: String,
@@ -40,6 +49,9 @@ pub struct Entry {
     pub title: String,
     pub body: String,
     pub read: bool,
+    pub kind: Kind,
+    /// What a click opens: "mail:<message id>:<mailbox id>" (empty: nothing).
+    pub target: String,
 }
 
 /// The list behind the bell.
@@ -49,28 +61,35 @@ pub struct Center { pub entries: Vec<Entry>, next: u64 }
 impl Center {
     /// Newest first, the last [`MAX_ENTRIES`] kept.
     pub fn add(&mut self, level: Level, title: &str, body: &str, time: i64) -> String {
+        self.add_kind(Kind::System, level, title, body, "", time)
+    }
+    /// [`add`](Self::add) for an entry of a kind, with what a click on it opens.
+    pub fn add_kind(&mut self, kind: Kind, level: Level, title: &str, body: &str, target: &str, time: i64) -> String {
         self.next += 1;
         let id = format!("{time:x}-{}", self.next);
-        self.entries.insert(0, Entry { id: id.clone(), time, level, title: title.into(), body: body.into(), read: false });
+        self.entries.insert(0, Entry { id: id.clone(), time, level, title: title.into(), body: body.into(), read: false, kind, target: target.into() });
         self.entries.truncate(MAX_ENTRIES);
         id
     }
-    /// Bulwark marks one entry read when a plugin's entry is clicked (notification-center.tsx:54-59);
-    /// mdmail has no plugins and its entries are not clickable.
-    #[allow(dead_code)]
+    /// Unread entries of a kind (`None`: all).
+    pub fn unread_of(&self, kind: Option<Kind>) -> usize { self.entries.iter().filter(|e| !e.read && kind.is_none_or(|k| e.kind == k)).count() }
+    /// Removes one entry.
+    pub fn remove(&mut self, id: &str) { self.entries.retain(|e| e.id != id); }
+    /// An entry read (the centre marks it when it is opened or its mark is pressed).
     pub fn mark_read(&mut self, id: &str) { for e in self.entries.iter_mut().filter(|e| e.id == id) { e.read = true; } }
     pub fn mark_all_read(&mut self) { for e in &mut self.entries { e.read = true; } }
     pub fn clear(&mut self) { self.entries.clear(); }
     pub fn unread(&self) -> usize { self.entries.iter().filter(|e| !e.read).count() }
 
     pub fn to_json(&self) -> Value {
-        Value::Array(self.entries.iter().map(|e| json!({"id": e.id, "time": e.time, "level": e.level.name(), "title": e.title, "body": e.body, "read": e.read})).collect())
+        Value::Array(self.entries.iter().map(|e| json!({"id": e.id, "time": e.time, "level": e.level.name(), "title": e.title, "body": e.body, "read": e.read, "kind": e.kind.name(), "target": e.target})).collect())
     }
     /// What was saved; malformed entries are dropped (Bulwark isEntry).
     pub fn from_json(v: &Value) -> Center {
         let entries: Vec<Entry> = v.as_array().map(|a| a.iter().filter_map(|e| Some(Entry {
             id: e["id"].as_str()?.into(), time: e["time"].as_i64()?, level: Level::parse(e["level"].as_str()?)?,
             title: e["title"].as_str()?.into(), body: e["body"].as_str()?.into(), read: e["read"].as_bool()?,
+            kind: Kind::parse(e["kind"].as_str().unwrap_or("")), target: e["target"].as_str().unwrap_or("").into(),
         })).take(MAX_ENTRIES).collect()).unwrap_or_default();
         Center { next: entries.len() as u64, entries }
     }
@@ -336,8 +355,14 @@ pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
 /// Add an entry to the centre (warnings and errors, as Bulwark's toasts do).
 /// Without a signed-in session nothing is kept: the list was wiped with the last account.
 pub fn record(level: Level, title: &str, body: &str) {
+    record_kind(Kind::System, level, title, body, "");
+}
+
+/// [`record`] for an entry of a kind (new mail, a reminder) with what a click on it opens.
+pub fn record_kind(kind: Kind, level: Level, title: &str, body: &str, target: &str) {
     if crate::livesync::current().is_none() { return; }
-    center(|c| c.add(level, title, body, chrono::Utc::now().timestamp_millis()), true);
+    center(|c| c.add_kind(kind, level, title, body, target, chrono::Utc::now().timestamp_millis()), true);
+    crate::ui::post::hop(|_, cx| cx.request_redraw_all());
 }
 
 /// The last account signed out: the list goes (Bulwark onFullSignOut), the file with the wipe.

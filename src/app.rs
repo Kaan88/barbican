@@ -6,7 +6,7 @@
 //! (docs/UI-TOOLKIT-EVAL.md, U2-U4) calls these and draws the result. The session generation
 //! (`SESSION_GEN`) makes work started for one session drop its result once another sign-in or a
 //! sign-out has happened.
-use crate::{admin, agent, ai, bodycache, config_dir, folders, gsearch, jmap, livesync, mail, notify, oauth, platform, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
+use crate::{admin, agent, ai, bodycache, config_dir, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, platform, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
 use jmap::auth_rejected;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -440,6 +440,15 @@ pub fn new_mail_note(p: &NewMailPrefs, batch: &[notify::NewMail], login: &str, a
     Some(if p.preview { n } else { notify::without_content(n, batch.len()) })
 }
 
+/// New mail into the notification centre (the bell): one entry per message, whatever Do not
+/// disturb says (it keeps the toast and the sound quiet, not the list).
+pub fn record_new_mail(batch: &[notify::NewMail], account: &str) {
+    for m in batch.iter().take(10) {
+        let who = if m.sender.is_empty() { "New message" } else { m.sender.as_str() };
+        notices::record_kind(notices::Kind::Mail, notices::Level::Info, who, &m.subject, &notify::mail_context(&m.id, &m.mailbox, account));
+    }
+}
+
 /// Desktop notification for newly arrived unread inbox mail (Bulwark: emailNotificationsEnabled,
 /// lib/desktop/mail-notifications.ts): mail that arrives together is told about once, one
 /// message with Archive / Mark as read / Delete, several as a count that opens the Inbox.
@@ -483,6 +492,7 @@ pub fn check_new_mail(c: Arc<jmap::Client>) {
         batch.reverse();
         // signed out or switched meanwhile: nothing to tell
         if !is_current(gen) { return; }
+        record_new_mail(&batch, &unified::login_of(&c));
         if let Some(n) = new_mail_note(&how, &batch, &unified::login_of(&c), roles.contains_key("archive")) { notify::show(n); }
     });
 }

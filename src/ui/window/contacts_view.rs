@@ -21,6 +21,11 @@ pub(super) struct ContactsUi {
     again: bool,
 }
 
+impl ContactsUi {
+    /// Whether the cards were read (the palette asks before it lists contacts).
+    pub fn is_loaded(&self) -> bool { self.loaded || self.loading || self.none }
+}
+
 impl Shell {
     /// Another session or account: nothing of the last one's contacts is kept.
     pub(super) fn contacts_reset(&mut self) {
@@ -64,7 +69,7 @@ impl Shell {
     }
 
     /// Reads the books and cards (once, or `again`), then shows them.
-    fn contacts_load(&mut self, again: bool) {
+    pub(super) fn contacts_load(&mut self, again: bool) {
         match &self.session {
             Session::Demo { account } => {
                 match demo_contacts(*account) {

@@ -29,6 +29,8 @@ pub enum Pick {
     /// (`server.ident.primary:ID`, `server.ident.delete:ID`), and whether it is a first press of
     /// Delete (which only asks to be chosen again).
     Ident(String, bool),
+    /// An entry of the notification centre's menu.
+    Centre(super::centre::CAct),
 }
 
 #[derive(Clone, Debug, PartialEq)]

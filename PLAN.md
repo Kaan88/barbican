@@ -1059,3 +1059,14 @@ Checked by reading only: the invitation banner is built (reader.rs `Invite`, rea
 - Left out on purpose: "Schedule" (Calendar is not built) and "Directory" (the principals directory is not wired to the sidebar).
 - Checked: full `cargo test` passes; `live_contact_round_trip` (ignored; local Stalwart, alice) created, edited, grouped, exported and deleted a contact and left alice at 3 cards; mockshot contacts-list-detail 3/3 on the debug exe. Editor and group probes were written but not run.
 - Files sidebar: a stop `Fid::FilesSide` (Tab/F6), arrows, Home/End, Enter/Space, Right/Left fold the tree; ring drawn by the page.
+
+## v27-shell: palette, shortcuts sheet, account switcher, notification centre
+
+- Command palette (Ctrl+K): hosts the toolkit's `mdshared_ui::palette::Palette` (old pointer route); entries come from `palette::commands`, `mail::folder_rows` and `contacts::cards`; `window/overlays.rs`.
+- Shortcuts sheet (?): `shortcuts::help_rows` is trimmed to real bindings and a unit test (`every_help_key_is_a_real_binding`) ties each row to `resolve` or a named allowlist, so the sheet and the key handler cannot drift. j/k, o, c, Ctrl+1..4 and Ctrl+N (Mail only) added.
+- Account switcher: switch (`switch_worker` over `restore_connect(switching)`; a failure keeps the session), Add account (`app::add_account`, Esc returns), Manage accounts (Settings Account tab). Live switching is not exercised against the local Stalwart yet.
+- Notification centre (`window/centre.rs`): `notices::Center` gained kind and target; new mail, reminders and missed reminders are recorded; bell dot; Do not disturb. Demo seeds the mockup's entries in memory only.
+- Probes: mail-command-palette, mail-shortcuts, shell-notification-centre (dark pass; light has mock-side bad probes on pixel counts).
+- Toolkit asks: the palette's pointer route is deprecated and lacks the query box's edit menu; no neutral segment style (the centre's All/Mail/Calendar/System).
+- Not done: confirm dialog for permanent delete, empty/error/loading states beyond the existing ones.
+
