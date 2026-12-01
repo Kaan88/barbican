@@ -380,7 +380,7 @@ impl Shell {
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
             self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
-            let target = notices::calendar_target(&self.reminder_owner().unwrap_or_default());
+            let target = reminder_target(&self.reminder_login());
             self.note_centre(notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
