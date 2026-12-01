@@ -1,0 +1,343 @@
+//! The list pane's head (kit `.pane-head`): the folder's name, the tabs All / Unread / Starred,
+//! refresh and more; with several messages selected, the selection bar (kit `.selbar`) instead.
+
+use super::*;
+use mdshared_ui::controls::{checkbox, ChoiceLook};
+
+/// The list's tab: which of the folder's messages it shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tab { #[default] All, Unread, Starred }
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::All, Tab::Unread, Tab::Starred];
+    pub fn label(self) -> &'static str { match self { Tab::All => "All", Tab::Unread => "Unread", Tab::Starred => "Starred" } }
+    /// The search predicate (gsearch) the tab adds.
+    pub fn predicate(self) -> Option<&'static str> { match self { Tab::All => None, Tab::Unread => Some("is:unread"), Tab::Starred => Some("is:starred") } }
+    /// Whether a message (its JMAP keywords) is shown on this tab.
+    fn shows(self, m: &Value) -> bool {
+        match self {
+            Tab::All => true,
+            Tab::Unread => m["keywords"]["$seen"] != true,
+            Tab::Starred => m["keywords"]["$flagged"] == true,
+        }
+    }
+}
+
+/// What the selection bar does to the selected messages (the mockup's order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SelAct { Archive, Delete, Read, Move, Tag, Spam }
+
+impl SelAct {
+    const ALL: [SelAct; 6] = [SelAct::Archive, SelAct::Delete, SelAct::Read, SelAct::Move, SelAct::Tag, SelAct::Spam];
+    fn icon(self) -> &'static str {
+        match self {
+            SelAct::Archive => icons::ARCHIVE, SelAct::Delete => icons::DELETE, SelAct::Read => icons::UNREAD,
+            SelAct::Move => icons::MOVE_TO, SelAct::Tag => icons::TAG, SelAct::Spam => icons::SPAM,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SelAct::Archive => "Archive", SelAct::Delete => "Delete", SelAct::Read => "Mark as read",
+            SelAct::Move => "Move to", SelAct::Tag => "Tag", SelAct::Spam => "Report spam",
+        }
+    }
+}
+
+/// A part of the list head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear }
+
+impl HeadPart {
+    /// The tooltip of an icon button.
+    fn tip(self) -> Option<&'static str> {
+        Some(match self {
+            HeadPart::Refresh => "Refresh",
+            HeadPart::More => "More",
+            HeadPart::SelMore => "More actions",
+            HeadPart::Check => "Select all",
+            HeadPart::Sel(a) => a.label(),
+            _ => return None,
+        })
+    }
+}
+
+const PAD_L: f32 = 14.0;
+const PAD_R: f32 = 8.0;
+const GAP: f32 = 4.0;
+const SEL_GAP: f32 = 2.0;
+const BTN: f32 = 32.0;
+const SWITCH_H: f32 = 28.0;
+const SWITCH_PAD: f32 = 8.0;
+const TICK: f32 = 16.0;
+
+impl Shell {
+    /// Whether the head is the selection bar.
+    pub(super) fn selection_bar(&self) -> bool { self.mlist.selected_count() > 1 }
+
+    /// Whether the open list has tabs (the scheduled view has none).
+    pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") }
+
+    /// The search text a list asks for: `text` with the tab's predicate added.
+    pub(super) fn with_tab(&self, text: Option<String>) -> Option<String> {
+        match (text, self.tab.predicate().filter(|_| self.tabs_shown())) {
+            (t, None) => t,
+            (Some(t), Some(p)) => Some(format!("{t} {p}")),
+            (None, Some(p)) => Some(p.to_string()),
+        }
+    }
+
+    /// The list filter for folder `id` on the current tab (the scheduled view has no tabs).
+    pub(super) fn folder_list_filter(&self, id: &str) -> Value {
+        match self.tab.predicate() {
+            Some(p) if id != "__scheduled" => mail::folder_filter(id, Some(p)),
+            _ => crate::folder_filter_for(Some(id.to_string()), None),
+        }
+    }
+
+    /// The demo's rows for a list on the current tab: `base` as it is on All, else the hits
+    /// whose keywords the tab shows.
+    pub(super) fn demo_tabbed(&self, base: DemoList) -> DemoList {
+        let Session::Demo { account } = self.session else { return base };
+        if self.tab == Tab::All || !self.tabs_shown() { return base; }
+        let hits: Vec<(String, usize)> = match base {
+            DemoList::Folder(id) => (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect(),
+            DemoList::Search(h) => h,
+        };
+        DemoList::Search(hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect())
+    }
+
+    /// The list shown again from the top (a tab, refresh in the demo).
+    fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.searching.is_some() {
+            self.searching = None;
+            self.run_search(cx, false);
+        } else if let Some(id) = self.open.clone() {
+            let filter = self.folder_list_filter(&id);
+            let demo = self.demo_tabbed(DemoList::Folder(id));
+            self.load_list(cx, filter, Some(demo));
+        }
+    }
+
+    /// Everything the list's filter finds is marked read (on the server, past the loaded rows),
+    /// then the list and the counts are fetched again.
+    pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
+        let filter = mail::list_filter();
+        let virtual_list = filter["unified"] == true || filter["scheduled"] == true;
+        match &self.session {
+            Session::Live { client, .. } if !virtual_list => {
+                let c = client.clone();
+                self.status = "Marking as read\u{2026}".into();
+                std::thread::spawn(move || {
+                    let res = crate::ctxmenu::mark_read_by_query(&c, filter);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        sh.status = match res {
+                            Ok(n) => marked_note(n),
+                            Err(e) => format!("Could not mark them as read: {e}"),
+                        };
+                        sh.reload_folders();
+                        sh.reload_list();
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+            // the demo, and the virtual lists (no one query finds them): the loaded rows
+            _ => {
+                let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone())
+                    .filter(|i| mail::email(i).is_some_and(|m| m["keywords"]["$seen"] != true)).collect();
+                let n = ids.len();
+                if n > 0 { self.act(cx, ids, "read!"); }
+                self.status = marked_note(n);
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// A press on the head let go over the same part (or Enter on it).
+    pub(super) fn head_part(&mut self, cx: &mut Cx<'_, Msg>, part: HeadPart) {
+        let rect = self.head_rect(part).unwrap_or_default();
+        match part {
+            HeadPart::Name => {}
+            HeadPart::Tab(t) => if t != self.tab { self.tab = t; self.relist(cx); },
+            HeadPart::Refresh => match self.session {
+                Session::Live { .. } => { self.reload_folders(); self.reload_list(); }
+                _ => self.relist(cx),
+            },
+            HeadPart::More => {
+                let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+                let all = if mail::has_more() { "Select all loaded" } else { "Select all" };
+                let items = vec![
+                    Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
+                    Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD),
+                ];
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.head_menu = Some(part);
+            }
+            HeadPart::SelMore => {
+                let ids = self.targets(true);
+                let items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| Item::new(Pick::Do(self.sel_cmd(*a, &ids)), a.label()).icon(a.icon())).collect();
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.head_menu = Some(part);
+            }
+            HeadPart::Check => {
+                if self.mlist.selected_count() >= self.mlist.rows.len() { self.mlist.sel.clear(); } else { self.mlist.select_all(); }
+                self.selection_changed(cx);
+            }
+            HeadPart::Clear => { self.mlist.sel.clear(); self.selection_changed(cx); }
+            HeadPart::Sel(SelAct::Tag) => self.tag_menu(cx, true, (rect.x, rect.bottom())),
+            HeadPart::Sel(a) => {
+                let ids = self.targets(true);
+                let c = self.sel_cmd(a, &ids);
+                self.rx.menu_for = ids;
+                self.mail_cmd(cx, c);
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The mail command of a selection bar action on `ids`.
+    fn sel_cmd(&self, a: SelAct, ids: &[String]) -> reading::Cmd {
+        use reading::Cmd;
+        let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
+        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        match a {
+            SelAct::Archive => Cmd::Mail("archive".into()),
+            SelAct::Delete => Cmd::Mail("delete".into()),
+            SelAct::Read => Cmd::Mail(if unread { "read!" } else { "unread!" }.into()),
+            SelAct::Spam => Cmd::Mail(if junk { "notspam" } else { "spam" }.into()),
+            SelAct::Move => Cmd::Move,
+            SelAct::Tag => Cmd::Tag,
+        }
+    }
+
+    /// The head's part under the pointer.
+    pub(super) fn head_at(&self, x: f32, y: f32) -> Option<HeadPart> {
+        self.head_geo.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+    }
+
+    /// The head's keyboard stops, in order (the name is not one).
+    pub(super) fn head_stops(&self) -> Vec<HeadPart> {
+        self.head_geo.iter().map(|(p, _)| *p).filter(|p| *p != HeadPart::Name).collect()
+    }
+
+    pub(super) fn head_rect(&self, part: HeadPart) -> Option<Rect> {
+        self.head_geo.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
+    }
+
+    /// Draws the head (or the selection bar) in `head` and records its parts.
+    pub(super) fn draw_list_head(&mut self, p: &mut Painter, head: Rect) {
+        self.head_geo.clear();
+        if self.menu.is_none() { self.head_menu = None; }
+        if self.selection_bar() { return self.draw_selection_bar(p, head); }
+        let pal = self.col.pal;
+        let m = self.m;
+        let name = match &self.searching {
+            Some(t) => format!("Results for \u{201c}{t}\u{201d}"),
+            None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
+        };
+        let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
+        let refresh = Rect::new(more.x - GAP - BTN, more.y, BTN, BTN);
+        let tabs: Vec<(Tab, f32)> = if self.tabs_shown() {
+            Tab::ALL.iter().map(|t| (*t, p.measure(Face::Semibold, m.text_small, t.label()) + 2.0 * SWITCH_PAD)).collect()
+        } else { Vec::new() };
+        let tabs_w: f32 = tabs.iter().map(|(_, w)| w + GAP).sum();
+        let room = (refresh.x - GAP - head.x - PAD_L - 8.0 - GAP - tabs_w).max(0.0);
+        let name_w = p.measure(Face::Semibold, m.text_title, &name).min(room);
+        let nr = Rect::new(head.x + PAD_L, head.y, name_w, head.h);
+        p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), &name, pal.text, name_w + 1.0);
+        self.head_geo.push((HeadPart::Name, nr));
+        let mut x = nr.right() + 8.0 + GAP;
+        let y = (head.cy() - SWITCH_H / 2.0).round();
+        for (t, w) in tabs {
+            let r = Rect::new(x, y, w, SWITCH_H);
+            let part = HeadPart::Tab(t);
+            self.part_fill(p, r, part);
+            let lit = t == self.tab;
+            p.text(Face::Semibold, m.text_small, r.x + SWITCH_PAD, r.cy(), t.label(), if lit { pal.text } else { pal.muted }, w);
+            if lit { p.rbox(Rect::new(r.x + SWITCH_PAD, r.bottom() + 2.0, w - 2.0 * SWITCH_PAD, 2.0), 1.0, pal.accent); }
+            self.head_geo.push((part, r));
+            x += w + GAP;
+        }
+        // a list on its way: said in the head, not only in a tooltip
+        if mail::list_loading() && refresh.x - GAP - x > 60.0 {
+            p.text_right(Face::Ui, m.text_small, refresh.x - GAP - 4.0, head.cy(), "Loading\u{2026}", pal.muted);
+        }
+        self.icon_button(p, refresh, HeadPart::Refresh, icons::RELOAD);
+        self.icon_button(p, more, HeadPart::More, icons::MORE);
+    }
+
+    fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {
+        let pal = self.col.pal;
+        let m = self.m;
+        p.fill(head, pal.on);
+        p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
+        let n = self.mlist.selected_count();
+        let all = n >= self.mlist.rows.len();
+        let state = if all { checkbox::State::Checked } else { checkbox::State::Mixed };
+        // the toolkit's mark sits 4 in from its rect and is as tall as the rect
+        let tick = Rect::new(head.x + PAD_L, (head.cy() - TICK / 2.0).round(), TICK, TICK);
+        checkbox::draw(p, &pal, Rect::new(tick.x - 4.0, tick.y, TICK + 4.0, TICK), "", state, ChoiceLook::default());
+        self.head_geo.push((HeadPart::Check, tick.inset(-4.0)));
+        // all the loaded rows of a longer list: said so (Select all reaches the loaded ones only)
+        let label = if all && mail::has_more() { format!("{n} selected (loaded)") } else { format!("{n} selected") };
+        let mut x = tick.right() + SEL_GAP + 10.0;
+        let lw = p.measure(Face::Semibold, m.text, &label);
+        p.text(Face::Semibold, m.text, x, head.cy(), &label, pal.text, lw + 1.0);
+        x += lw + 10.0 + SEL_GAP;
+        let cw = p.measure(Face::Ui, m.text, "Clear") + 24.0;
+        let clear = Rect::new(head.right() - PAD_R - cw, (head.cy() - SWITCH_H / 2.0).round(), cw, SWITCH_H);
+        let by = (head.cy() - BTN / 2.0).round();
+        // the buttons that fit; the rest go into a "..." menu at the end
+        let room = clear.x - SEL_GAP - x;
+        let slots = ((room / (BTN + SEL_GAP)).floor().max(0.0)) as usize;
+        let shown = if slots >= SelAct::ALL.len() { SelAct::ALL.len() } else { slots.saturating_sub(1) };
+        self.sel_hidden = SelAct::ALL[shown..].to_vec();
+        for a in &SelAct::ALL[..shown] {
+            self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::Sel(*a), a.icon());
+            x += BTN + SEL_GAP;
+        }
+        if !self.sel_hidden.is_empty() && slots >= 1 {
+            self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::SelMore, icons::MORE);
+        }
+        self.part_fill(p, clear, HeadPart::Clear);
+        p.text_center(Face::Ui, m.text, clear, "Clear", pal.text);
+        self.head_geo.push((HeadPart::Clear, clear));
+    }
+
+    fn icon_button(&mut self, p: &mut Painter, r: Rect, part: HeadPart, icon: &str) {
+        self.part_fill(p, r, part);
+        let ink = if self.hover == Some(Target::ListHead(part)) { self.col.pal.text } else { self.col.pal.muted };
+        p.icon(icon, self.m.icon, r.cx(), r.cy(), ink);
+        self.head_geo.push((part, r));
+    }
+
+    /// A head part's hover or pressed fill; pressed too while the menu it opened is up.
+    fn part_fill(&self, p: &mut Painter, r: Rect, part: HeadPart) {
+        let t = Target::ListHead(part);
+        if self.head_menu == Some(part) && self.menu.is_some() {
+            p.rbox(r, self.m.radius, self.col.pal.press);
+        } else if self.hover == Some(t) {
+            p.rbox(r, self.m.radius, if self.pressed == Some(t) { self.col.pal.press } else { self.col.pal.hover });
+        }
+    }
+
+    /// The hovered part's tooltip: the name's is the folder's count, a button's its name.
+    pub(super) fn draw_head_tip(&self, p: &mut Painter, w: f32, h: f32) {
+        let Some(Target::ListHead(part)) = self.hover else { return };
+        if self.menu.is_some() { return; }
+        let Some(r) = self.head_rect(part) else { return };
+        let text = match part {
+            HeadPart::Name => {
+                let (total, _) = mail::list_counts();
+                if total == 1 { "1 message".to_string() } else { format!("{} messages", fmt_count(total)) }
+            }
+            part => match part.tip() { Some(t) => t.to_string(), None => return },
+        };
+        let tip = Bubble::tip(p, &text, r, w, h);
+        tip.draw(p, &self.col.pal);
+    }
+}
+
+fn marked_note(n: usize) -> String {
+    match n { 0 => "Nothing to mark as read.".into(), 1 => "Marked 1 as read.".into(), n => format!("Marked {} as read.", fmt_count(n)) }
+}
