@@ -52,10 +52,11 @@ pkg = "C2"
 kind = "edge"
 axis = "y"
 line = 1200
-from = 150
+# the To row's bottom: the keyboard is in To (mock and app), and the app draws the focused row's
+# hairline in the accent (its keyboard mark), so the edge is any ink, not --line only
+from = 155
 to = 175
-token = "--line"
-ctol = 3
+delta = 16
 expect = 164
 tol = 2
 

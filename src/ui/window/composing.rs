@@ -353,7 +353,7 @@ impl Shell {
         let scale = cx.scale();
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
-        if self.composer.as_ref().is_some_and(|k| k.warn.is_some()) { return self.warn_event(cx, event); }
+        if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
         // the recipient fields' and the find bar's own keys, before the fields edit with them
         if let Event::Key(kp) = event {
             if !busy && self.composer_field_key(cx, focused, kp) { return true; }
@@ -472,46 +472,40 @@ impl Shell {
         }
     }
 
-    /// Every event while the send warnings dialog is open: it is modal.
-    fn warn_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let part = |sh: &Self, x: f32, y: f32| sh.composer.as_ref().and_then(|k| k.part_at(x, y));
-        match *event {
-            Event::PointerMove { x, y } => {
-                let p = part(self, x, y);
-                if let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) {
-                    if w.hover != p { w.hover = p; cx.request_redraw_all(); }
-                }
-                cx.set_cursor(Cursor::Default);
-            }
-            Event::Press { x, y, button: Button::Left, .. } => { self.pressed = part(self, x, y).map(Target::Comp); }
-            Event::Release { x, y, button: Button::Left } => {
-                let was = self.pressed.take();
-                if let (Some(Target::Comp(p)), Some(q)) = (was, part(self, x, y)) { if p == q { self.composer_act(cx, p); } }
-            }
-            Event::Key(ref kp) => {
-                let Some(name) = kp.name.clone() else { return true };
-                // the dialog has the keyboard only while the composer does (a key typed in the
-                // titlebar search is the search's), and Ctrl+Enter is never "Send anyway"
-                if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { return false; }
-                if kp.mods.ctrl || kp.mods.alt { return true; }
-                let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) else { return true };
-                match name {
-                    KeyName::Tab => { w.step(!kp.mods.shift); cx.request_redraw_all(); }
-                    KeyName::Left | KeyName::Up => { w.step(false); cx.request_redraw_all(); }
-                    KeyName::Right | KeyName::Down => { w.step(true); cx.request_redraw_all(); }
-                    KeyName::Escape if !kp.repeat => self.composer_act(cx, CPart::WarnBack),
-                    // a held key repeats: only the press itself acts (a repeat would send)
-                    KeyName::Enter | KeyName::Space if !kp.repeat => {
-                        let f = w.focus;
-                        w.kbd = true;
-                        self.composer_act(cx, f);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
+    /// Every event while the send warnings dialog is open, before anything else of the window's
+    /// (the menus, the search, the list, the reader, the sidebar, the rail, the title row): it is
+    /// modal (`Composer::warn_event`). False only for what is the window's own (a resize, the
+    /// theme, closing the window).
+    pub(super) fn warn_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        // a menu open when the dialog came (or a pending `g`) does not outlive it
+        if self.menu.take().is_some() { cx.request_redraw_all(); }
+        self.go_armed = None;
+        let Some(k) = self.composer.as_mut() else { return false };
+        let out = k.warn_event(event);
+        if let Event::Key(_) = event {
+            // the keyboard is the dialog's: wherever it was (the list, the rail), it comes into
+            // the composer, so Back to editing leaves it there
+            if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+            self.focus.key_used();
         }
-        true
+        if let Event::PointerMove { .. } = event {
+            // what the pointer was over behind the dialog is not lit any more
+            if self.hover.take().is_some() { cx.request_redraw_all(); }
+            cx.set_cursor(Cursor::Default);
+        }
+        if matches!(event, Event::Press { .. }) { self.pressed = None; }
+        match out {
+            composer::WarnDo::Window => false,
+            composer::WarnDo::Take(redraw) => {
+                if redraw { cx.request_redraw_all(); }
+                true
+            }
+            composer::WarnDo::Act(p) => {
+                self.composer_act(cx, p);
+                cx.request_redraw_all();
+                true
+            }
+        }
     }
 
     /// Keys a recipient field or the find field answers before editing: the suggestions' arrows,
@@ -594,6 +588,9 @@ impl Shell {
         // while a send or a discard runs nothing else may; Close waits only for a save
         let busy = self.composer.as_ref().and_then(|c| c.busy);
         if busy.is_some() && !(part == CPart::Close && busy == Some("Saving\u{2026}")) { return; }
+        // while the send warnings dialog is up only its own parts act (automation, a timer or a
+        // menu reaching for Send, Close or the bin behind it do nothing)
+        if self.composer.as_ref().is_some_and(composer::modal_open) && !matches!(part, CPart::WarnDont | CPart::WarnBack | CPart::WarnSend) { return; }
         let src = self.comp.rcpt.clone();
         // any other action: the bin's first press is forgotten
         if part != CPart::Discard { if let Some(k) = self.composer.as_mut() { k.disarm(); } }
@@ -724,6 +721,11 @@ impl Shell {
 
     /// Send now (`at` None) or at `at` (Unix ms, schedule send).
     pub(super) fn compose_send(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>) {
+        // nothing sends past the send warnings dialog but its own Send anyway (which closes it first)
+        if self.composer.as_ref().is_some_and(composer::modal_open) {
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
         if self.compose_offline() { return cx.request_redraw_all(); }
         // no identities yet: the server would pick the sender; ask for them again instead
         if matches!(self.session, Session::Live { .. }) && compose::from_list().is_empty() {
@@ -754,9 +756,16 @@ impl Shell {
                 k.busy = None;
                 let ext: Vec<String> = crate::trust::external_recipients(&f.to, &f.cc, &f.bcc, &k.own_domains).into_iter().map(|r| r.address).collect();
                 k.warn = composer::SendWarn::classify(&why, at, &ext);
+                let modal = k.warn.is_some();
                 k.note = why; k.note_error = true;
                 // a quit waiting on this send (queued behind a save) is not going to happen
                 if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+                // the dialog is modal: the keyboard comes into it from wherever it was (Ctrl+Enter
+                // sends from the list too), and a menu open behind it closes
+                if modal {
+                    self.menu = None;
+                    if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+                }
             }
             SendCheck::Go(o, delay) => {
                 k.busy = Some("Sending\u{2026}");

@@ -1647,8 +1647,9 @@ impl Shell {
     /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
     fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() }
 
-    /// The composer's dialog (lane C's send warnings): the hook lane C fills, e.g. with
-    /// `self.composer.as_ref().is_some_and(composer::modal_open)`.
+    /// The composer's send warnings dialog is up: it takes every key and press first
+    /// (`warn_event`), and the title row's search, the menus, the list, the reader, the sidebar
+    /// and the rail get none.
     fn composer_modal(&self) -> bool { self.composer.as_ref().is_some_and(super::composer::modal_open) }
 
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -2441,7 +2442,15 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if self.menu_event(cx, &event) {
+        // the composer's send warnings dialog is modal: every key and press is its, wherever the
+        // keyboard was and whatever view is shown; what it leaves (a resize, the theme, closing
+        // the window) goes past every other handler to the window's own below
+        let composer_modal = self.composer_modal();
+        if composer_modal && self.warn_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if !composer_modal && self.menu_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2450,19 +2459,19 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.files_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.settings_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.settings_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !self.signed_out() && self.view == RailItem::Mail && self.composer_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.view == RailItem::Mail && self.composer_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && self.signed_out() && self.signin_event(cx, &event) {
+        if self.menu.is_none() && !composer_modal && self.signed_out() && self.signin_event(cx, &event) {
             self.after(cx);
             return;
         }

@@ -1,8 +1,9 @@
 # C3 send warnings (F/compose-send-warnings): a dialog with a footer band.
-# steps unverified: no automation step raises the warnings yet.
+# steps: a recipient and no subject, so Send stops on the empty-subject warning (the mock's
+# outside-recipient one needs a setting that is off by default; the dialog is the same).
 mock = "compose-send-warnings"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new", "composer send", "sleep 0.5"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "composer new dana@partner.test", "composer set body Hello Dana", "composer send", "sleep 0.5", "composer warn ?? Subject"]
 
 [[probe]]
 id = "C3.dialog-w"
@@ -10,6 +11,8 @@ pkg = "C3"
 kind = "span"
 axis = "x"
 at = [640, 230]
+# the card is centred and as tall as its bars: the longest --popup run across its rows
+scan = [220, 560]
 token = "--popup"
 ctol = 2
 expect = 500

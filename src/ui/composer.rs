@@ -156,8 +156,9 @@ pub struct Composer {
     body_rect: Rect,
 }
 
-/// A modal of the composer is open (the send warnings dialog): the window keeps its other
-/// handlers (the titlebar search) out while it is (window.rs `composer_modal`).
+/// A modal of the composer is open (the send warnings dialog): the window gives it every key and
+/// press (`Composer::warn_event`) and keeps its other handlers out while it is (window.rs
+/// `composer_modal`).
 pub fn modal_open(c: &Composer) -> bool { c.warn.is_some() }
 
 /// The From menu's width (mockup compose-identities).
@@ -624,11 +625,89 @@ pub struct SendWarn {
     pub at: Option<i64>,
     /// "Don't warn me … again" is ticked.
     pub dont: bool,
-    /// The keyboard's place: the check, Back, Send anyway.
+    /// The keyboard's place: the check, Back, Send anyway. Back to editing at first (the
+    /// default button): an Enter meant for something else never sends.
     pub focus: Part,
     /// The keyboard moved in it: the focus ring shows.
     pub kbd: bool,
     pub hover: Option<Part>,
+    /// The dialog part the left button went down on (a click is a press and a release on it).
+    pub pressed: Option<Part>,
+}
+
+/// What the window does with an event while the send warnings dialog is up (`Composer::warn_event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarnDo {
+    /// The window's own, nothing the dialog covers: resizing, the theme, the window's focus,
+    /// closing, a press lost, the pointer leaving.
+    Window,
+    /// The dialog took it (whatever it was aimed at); `true`: it changed and is drawn again.
+    Take(bool),
+    /// The dialog took it: press this part of it (the check, Back to editing, Send anyway).
+    Act(Part),
+}
+
+impl Composer {
+    /// Every event while the send warnings dialog is up: it is modal, wherever the keyboard was
+    /// (the list, the rail, the title row) and wherever the pointer is. Every key is the
+    /// dialog's: Tab and the arrows move in it, Enter and Space press its focused button (Back to
+    /// editing at first: only a Tab or a click reaches Send anyway), Escape is Back to editing, and nothing else acts (Delete, `e`, the `g`
+    /// chords, Ctrl+Enter). Every press and wheel turn is the dialog's; only a click on one of
+    /// its own parts does anything.
+    pub fn warn_event(&mut self, event: &mdshared_ui::host::Event) -> WarnDo {
+        use mdshared_ui::host::{Button, Event};
+        use mdshared_ui::keys::KeyName;
+        let hit = match *event {
+            Event::PointerMove { x, y } | Event::Press { x, y, .. } | Event::Release { x, y, .. } =>
+                self.part_at(x, y).filter(|p| matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend)),
+            _ => None,
+        };
+        let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
+        match *event {
+            Event::PointerMove { .. } => {
+                let changed = w.hover != hit;
+                w.hover = hit;
+                WarnDo::Take(changed)
+            }
+            Event::PointerLeave => {
+                w.hover = None;
+                WarnDo::Window
+            }
+            Event::Press { button: Button::Left, .. } => {
+                w.pressed = hit;
+                WarnDo::Take(false)
+            }
+            Event::Release { button: Button::Left, .. } => match (w.pressed.take(), hit) {
+                (Some(p), Some(q)) if p == q => WarnDo::Act(p),
+                _ => WarnDo::Take(false),
+            },
+            Event::PressLost { .. } => {
+                w.pressed = None;
+                WarnDo::Window
+            }
+            Event::Key(ref kp) => {
+                let Some(name) = kp.name.clone() else { return WarnDo::Take(false) };
+                // Ctrl+Enter (the composer's send) and every other shortcut are nothing here
+                if kp.mods.ctrl || kp.mods.alt { return WarnDo::Take(false); }
+                match name {
+                    KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
+                    KeyName::Left | KeyName::Up => { w.step(false); WarnDo::Take(true) }
+                    KeyName::Right | KeyName::Down => { w.step(true); WarnDo::Take(true) }
+                    KeyName::Escape if !kp.repeat => WarnDo::Act(Part::WarnBack),
+                    // a held key repeats: only the press itself acts (a repeat would send)
+                    KeyName::Enter | KeyName::Space if !kp.repeat => {
+                        w.kbd = true;
+                        WarnDo::Act(w.focus)
+                    }
+                    _ => WarnDo::Take(false),
+                }
+            }
+            // typed text, the wheel, the other buttons, a native child (the reader's page) asking
+            // for the keyboard: nothing behind the dialog gets them
+            Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_) | Event::Preedit(_) | Event::ChildFocus(_) => WarnDo::Take(false),
+            _ => WarnDo::Window,
+        }
+    }
 }
 
 impl SendWarn {
@@ -654,7 +733,7 @@ impl SendWarn {
         } else {
             return None;
         };
-        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnSend, kbd: false, hover: None })
+        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None })
     }
 
     /// The dialog's title.
@@ -665,7 +744,7 @@ impl SendWarn {
     /// Tab (or Shift+Tab) in the dialog.
     pub fn step(&mut self, forward: bool) {
         let order = [Part::WarnDont, Part::WarnBack, Part::WarnSend];
-        let i = order.iter().position(|p| *p == self.focus).unwrap_or(2) as i32;
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(1) as i32;
         self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(3) as usize];
         self.kbd = true;
     }
@@ -727,7 +806,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     c.parts.push((Part::WarnBack, br));
     c.parts.push((Part::WarnSend, sr));
     {
-        let r = match w.focus { Part::WarnDont => cr, Part::WarnBack => br, _ => sr };
+        let r = match w.focus { Part::WarnDont => cr, Part::WarnSend => sr, _ => br };
         mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
     }
 }
@@ -1379,6 +1458,8 @@ mod tests {
         assert_eq!(w.kind, WarnKind::Confirm);
         assert!(SendWarn::classify("Add at least one recipient.", None, &[]).is_none());
         let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None, &[]).unwrap();
+        assert_eq!(w.focus, Part::WarnBack, "the default button is the safe one");
+        w.step(true);
         assert_eq!(w.focus, Part::WarnSend);
         w.step(true);
         assert_eq!(w.focus, Part::WarnDont);
@@ -1428,5 +1509,97 @@ mod tests {
         assert_eq!(c.find_label(), "No results");
         c.close_find();
         assert!(c.find.is_none());
+    }
+
+    /// A composer whose Send raised the outside-recipient warning, laid out as a frame draws it:
+    /// the form's Send and Close under the dialog, the dialog's three parts over it.
+    fn warned() -> Composer {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let mut c = Composer::new("New message", "", &opening("ivo@example.com", "", "Plans"));
+        let ext = vec!["ivo@example.com".to_string()];
+        c.warn = SendWarn::classify("This message goes outside your organisation to ivo@example.com (To). Press Send again to send anyway.", None, &ext);
+        c.parts.push((Part::Close, Rect::new(900.0, 60.0, 32.0, 32.0)));
+        c.parts.push((Part::Send, Rect::new(300.0, 700.0, 96.0, 32.0)));
+        c.parts.push((Part::WarnDont, Rect::new(380.0, 400.0, 300.0, 32.0)));
+        c.parts.push((Part::WarnBack, Rect::new(520.0, 470.0, 130.0, 32.0)));
+        c.parts.push((Part::WarnSend, Rect::new(660.0, 470.0, 120.0, 32.0)));
+        assert!(modal_open(&c));
+        c
+    }
+
+    fn key(name: mdshared_ui::keys::KeyName, ctrl: bool) -> mdshared_ui::host::Event {
+        let mods = mdshared_ui::keys::Mods { ctrl, ..Default::default() };
+        mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods, text: None, repeat: false })
+    }
+
+    #[test]
+    fn the_send_warning_takes_every_key_wherever_the_keyboard_was() {
+        use mdshared_ui::keys::KeyName;
+        // the keyboard was in the list (or the rail, the title row) when the dialog came: the
+        // window hands every key to the dialog first, and the composer's focus plays no part
+        let mut c = warned();
+        // Delete and `e` (the list's delete and archive) are nothing: no part acts, none leaks
+        assert_eq!(c.warn_event(&key(KeyName::Delete, false)), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&key(KeyName::Char('e'), false)), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&key(KeyName::Char('g'), false)), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&key(KeyName::Char('i'), false)), WarnDo::Take(false));
+        // Ctrl+Enter (the composer's send, from anywhere) never sends past the dialog
+        assert_eq!(c.warn_event(&key(KeyName::Enter, true)), WarnDo::Take(false));
+        assert!(c.warn.is_some());
+        // Escape is Back to editing
+        assert_eq!(c.warn_event(&key(KeyName::Escape, false)), WarnDo::Act(Part::WarnBack));
+        // Enter presses the focused button: Back to editing at first (an Enter meant for the list
+        // does not send), Send anyway only where Tab took it
+        let mut c = warned();
+        assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnBack));
+        assert_eq!(c.warn_event(&key(KeyName::Space, false)), WarnDo::Act(Part::WarnBack));
+        assert_eq!(c.warn_event(&key(KeyName::Tab, false)), WarnDo::Take(true));
+        assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnSend);
+        assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnSend));
+        assert_eq!(c.warn_event(&key(KeyName::Tab, false)), WarnDo::Take(true));
+        assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnDont);
+        assert_eq!(c.warn_event(&key(KeyName::Enter, false)), WarnDo::Act(Part::WarnDont));
+        assert_eq!(c.warn_event(&key(KeyName::Tab, false)), WarnDo::Take(true));
+        assert_eq!(c.warn.as_ref().unwrap().focus, Part::WarnBack, "Tab cycles the three");
+        // a held Enter repeating does not send
+        let held = mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Enter), mods: Default::default(), text: None, repeat: true });
+        assert_eq!(c.warn_event(&held), WarnDo::Take(false));
+        // typed text goes nowhere either
+        assert_eq!(c.warn_event(&mdshared_ui::host::Event::Text("e".into())), WarnDo::Take(false));
+    }
+
+    #[test]
+    fn the_send_warning_takes_every_press_and_only_its_own_parts_act() {
+        use mdshared_ui::host::{Button, Event};
+        let mut c = warned();
+        let click = |c: &mut Composer, x: f32, y: f32| {
+            let a = c.warn_event(&Event::Press { x, y, button: Button::Left, clicks: 1 });
+            let b = c.warn_event(&Event::Release { x, y, button: Button::Left });
+            (a, b)
+        };
+        // a click on the list (beside the composer), the sidebar, the rail, the title row's search
+        for (x, y) in [(150.0, 300.0), (40.0, 200.0), (10.0, 100.0), (500.0, 12.0)] {
+            assert_eq!(click(&mut c, x, y), (WarnDo::Take(false), WarnDo::Take(false)), "{x},{y}");
+        }
+        // the composer's own Send and Close under the dialog do nothing either
+        assert_eq!(click(&mut c, 310.0, 710.0), (WarnDo::Take(false), WarnDo::Take(false)));
+        assert_eq!(click(&mut c, 910.0, 70.0), (WarnDo::Take(false), WarnDo::Take(false)));
+        // a right press (the list's context menu) and the wheel are the dialog's too
+        assert_eq!(c.warn_event(&Event::Press { x: 150.0, y: 300.0, button: Button::Right, clicks: 1 }), WarnDo::Take(false));
+        assert_eq!(c.warn_event(&Event::Wheel { dx: 0.0, dy: -48.0, precise: false }), WarnDo::Take(false));
+        // a press on Send anyway let go elsewhere is not a click
+        c.warn_event(&Event::Press { x: 670.0, y: 480.0, button: Button::Left, clicks: 1 });
+        assert_eq!(c.warn_event(&Event::Release { x: 150.0, y: 300.0, button: Button::Left }), WarnDo::Take(false));
+        assert!(c.warn.is_some());
+        // its own parts do act
+        assert_eq!(click(&mut c, 400.0, 410.0).1, WarnDo::Act(Part::WarnDont));
+        assert_eq!(click(&mut c, 530.0, 480.0).1, WarnDo::Act(Part::WarnBack));
+        assert_eq!(click(&mut c, 670.0, 480.0).1, WarnDo::Act(Part::WarnSend));
+        // what is the window's own still is
+        assert_eq!(c.warn_event(&Event::CloseRequested), WarnDo::Window);
+        assert_eq!(c.warn_event(&Event::Resize { w: 1200.0, h: 800.0 }), WarnDo::Window);
+        // with the dialog gone nothing is the dialog's
+        c.warn = None;
+        assert_eq!(c.warn_event(&Event::Press { x: 150.0, y: 300.0, button: Button::Left, clicks: 1 }), WarnDo::Window);
     }
 }
