@@ -3304,7 +3304,7 @@ impl App for Shell {
             for (_, input) in self.signin.fields.iter_mut() { crate::ui::elevation::draw_field_menu(input, p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
         // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
-        if crate::ui::elevation::take_area_menu_unplaced() { cx.animating(Rect::new(0.0, 0.0, w, h)); }
+        if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {
             if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {
