@@ -541,6 +541,9 @@ pub struct Look {
     pub high_contrast: bool,
 }
 
+/// The page's own side margin (main.rs page: messageSpacing auto/always).
+const WEB_MARGIN: f32 = 16.0;
+
 const TOOLS: [Tool; 13] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star, Tool::Newer, Tool::Older, Tool::More];
 
 /// Lays the toolbar out in `bar`: the buttons from the left, Newer, Older and More at the right.
@@ -699,14 +702,17 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if note { y += 40.0; }
     let body_x = m.body_x.min((w / 4.0).max(pad));
     let body_w = (w - body_x - pad).max(40.0);
-    let ax = if web { pad } else { body_x };
+    let ax = body_x;
     let cols_n = (((w - ax - pad) + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
     let att_h = if rd.atts.is_empty() { 0.0 } else { 30.0 + rd.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0) };
     let body_y = y;
     let face = Face::Ui;
     let body_h = if web {
-        // the page scrolls itself: it takes the room the view has left
-        (view.h - body_y - att_h - 40.0).max(240.0)
+        // sized to the page once the shell measured it, so the attachments follow a short mail;
+        // a longer page (or one not measured yet) takes the room the view has left and scrolls itself
+        let fill = (view.h - body_y - att_h - 40.0).max(240.0);
+        // (a pixel over: the view is placed on whole device pixels and must not come out short of it)
+        match super::webview::page_height() { Some(h) if h + 1.0 < fill => (h + 1.0).max(24.0), _ => fill }
     } else {
         match rd.shown {
             Shown::Ready if !rd.body.text().is_empty() => {
@@ -722,7 +728,11 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let content_h = y + 16.0;
     rd.scroll.set_view((f64::from(view.w), f64::from(view.h)));
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
-    rd.geo.body = if web { Rect::new(pad / 2.0, body_y, w - pad, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
+    // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
+    // in from there, so the slot starts that much to the left
+    // a page wider than that column (a fixed-width newsletter) takes the reader's full width
+    let wide = web && super::webview::page_wide();
+    rd.geo.body = if wide { Rect::new(pad / 2.0, body_y, w - pad, body_h) } else if web { Rect::new(body_x - WEB_MARGIN, body_y, body_w + WEB_MARGIN, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
     let (ox, oy) = rd.scroll.offset();
     let (ox, oy) = (ox as f32, oy as f32);
     let to_screen = move |r: Rect| Rect::new(r.x + view.x - ox, r.y + view.y - oy, r.w, r.h);
@@ -823,7 +833,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let body_r = rd.geo.body;
     match &rd.shown {
         Shown::Ready if web => {
-            p.frame(body_r, m.radius, pal.page, pal.line);
+            p.fill(body_r, pal.page);
             if rd.web_waiting && !rd.show_still { p.text(Face::Ui, m.text, body_r.x + 12.0, body_r.y + 20.0, "Loading\u{2026}", pal.muted, body_r.w - 24.0); }
             let sr = to_screen(body_r);
             let (x0, y0) = (sr.x.max(view.x), sr.y.max(view.y));

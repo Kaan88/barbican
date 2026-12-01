@@ -8,28 +8,14 @@
 pub const SCRIPT: &str = include_str!("email_dark.js");
 /// Class on <html> that keeps the body hidden until the script ran (1.5 s failsafe).
 pub const PENDING_CLASS: &str = "barbican-dark-pending";
-/// The canvas the converted mail sits on (the reader's dark background; white maps near it).
-pub const BACKGROUND: &str = "#0a0a0a";
+/// The canvas the converted mail sits on: the reader's dark page colour (`pal.page`, tokens.css
+/// --page); the page hands it to email_dark.js as `<html data-canvas>` and white maps onto it.
+pub const BACKGROUND: &str = "#202020";
 const TEXT: &str = "#e6e6e6";
 const LINK: &str = "#8ab4f8";
 
 const ALWAYS: &str = "(min-width: 0px)";
 const NEVER: &str = "(max-width: 0.001px)";
-
-/// Whether the mail ships its own dark styles.
-pub fn has_native_dark(html: &str) -> bool {
-    let l = html.to_ascii_lowercase();
-    let mut i = 0;
-    while let Some(p) = l[i..].find("prefers-color-scheme") {
-        let rest = l[i + p + "prefers-color-scheme".len()..].trim_start();
-        if let Some(r) = rest.strip_prefix(':') { if r.trim_start().starts_with("dark") { return true; } }
-        i += p + 1;
-    }
-    false
-}
-
-/// `color-scheme` of the page: dark only for a mail with its own dark styles shown dark.
-pub fn color_scheme(dark: bool, native: bool) -> &'static str { if dark && native { "dark" } else { "light" } }
 
 /// The fallback colours and the pending rules (Bulwark emailDarkModeCss).
 pub fn css() -> String {
@@ -110,17 +96,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_dark_detection() {
-        assert!(has_native_dark("<style>@media (prefers-color-scheme: dark){body{background:#000}}</style>"));
-        assert!(has_native_dark("<STYLE>@media (PREFERS-COLOR-SCHEME:DARK){}</STYLE>"));
-        assert!(!has_native_dark("<style>@media (prefers-color-scheme: light){}</style>"));
-        assert!(!has_native_dark("<p>no styles</p>"));
-        assert_eq!(color_scheme(true, true), "dark");
-        assert_eq!(color_scheme(true, false), "light");
-        assert_eq!(color_scheme(false, true), "light");
-    }
-
-    #[test]
     fn pins_media_queries_to_the_app_theme() {
         let h = "<style>@media (prefers-color-scheme: dark){a{}} @media ( prefers-color-scheme : light ){b{}}</style><p>(prefers-color-scheme: dark)</p>";
         let d = resolve_color_scheme_media(h, true);
@@ -137,9 +112,11 @@ mod tests {
     fn css_hides_until_the_pass_ran() {
         let c = css();
         assert!(c.contains("html.barbican-dark-pending body{visibility:hidden"));
-        assert!(c.contains("body{color:#e6e6e6;background:#0a0a0a}"));
-        // the script looks for the same canvas colour and pending class
-        assert!(SCRIPT.contains("{ r: 10, g: 10, b: 10, a: 1 }"));
+        assert!(c.contains("body{color:#e6e6e6;background:#202020}"));
+        // the script takes the canvas from <html data-canvas> (its fallback is the same colour)
+        // and looks for the same pending class
+        assert!(SCRIPT.contains("getAttribute('data-canvas')"));
+        assert!(SCRIPT.contains("{ r: 32, g: 32, b: 32, a: 1 }") && BACKGROUND == "#202020");
         assert!(SCRIPT.contains(&format!("'{PENDING_CLASS}'")));
     }
 }

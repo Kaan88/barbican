@@ -86,6 +86,20 @@ fn rgb(c: u32) -> Color {
     Color::from_argb_encoded(0xff000000 | c)
 }
 
+/// A tag's name: its label, else the last part of its id.
+fn tag_name(defs: &[crate::tags::TagDef], id: &str) -> String {
+    defs.iter().find(|t| t.id == id).map(|t| t.label.clone()).filter(|l| !l.is_empty())
+        .unwrap_or_else(|| id.rsplit(crate::tags::SEPARATOR).next().unwrap_or(id).to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn a_tag_is_named_by_its_label_else_its_last_part() {
+    let defs = vec![crate::tags::TagDef { id: "work".into(), label: "Work".into(), color: "blue".into() }];
+    assert_eq!(tag_name(&defs, "work"), "Work");
+    assert_eq!(tag_name(&defs, "projects/offsite"), "offsite");
+}
+
 /// A tag's colour (the user's tags, src/tags.rs; an unknown keyword is grey).
 fn tag_color(defs: &[crate::tags::TagDef], id: &str) -> Color {
     rgb(crate::a11y::color(defs.iter().find(|t| t.id == id).map(|t| crate::tags::color_rgb(&t.color)).unwrap_or(0x9ca3af)))
@@ -616,6 +630,8 @@ pub struct Mail {
     pub draft: bool,
     pub checked: bool,
     pub tags: Vec<Color>,
+    /// The tags' names, in the order of `tags` (the list's chips).
+    pub tag_names: Vec<String>,
     pub account: String,
     pub account_color: Color,
     pub id: String,
@@ -687,7 +703,9 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let avatar = row_avatar(m, &ctx.ap, ctx.junk);
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
-    let tags: Vec<Color> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).map(|k| tag_color(&ctx.tdefs, k)).collect()).unwrap_or_default();
+    let tag_ids: Vec<&str> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).collect()).unwrap_or_default();
+    let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(&ctx.tdefs, k)).collect();
+    let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(&ctx.tdefs, k)).collect();
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
     let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
     let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tags.first().map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
@@ -722,6 +740,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         draft: kw["$draft"].as_bool() == Some(true),
         checked,
         tags,
+        tag_names,
         account: if ctx.mark == "dot" { acct.into() } else { "".into() },
         account_color: acct_color.unwrap_or(rgb(0)),
         id,
@@ -854,7 +873,8 @@ pub fn attachment_names(m: &Value, hide_inline: bool) -> Vec<String> {
 /// Bulwark density: extra-compact / compact / regular / comfortable, as a row height.
 pub fn row_height(p: &crate::settings::Settings) -> f32 {
     match p.str("density", "regular").as_str() {
-        "extra-compact" => 60.0, "compact" => 74.0, "comfortable" => 92.0, _ => 82.0,
+        // the kit's .mrow.dense/.xdense (one line, no gap), .mrow (76 + 2 gap), .relaxed (40 px avatar)
+        "extra-compact" => 26.0, "compact" => 32.0, "comfortable" => 86.0, _ => 78.0,
     }
 }
 
@@ -2068,6 +2088,7 @@ mod tests {
         vary!("hl-subject", hl_subject, styled());
         vary!("hl-preview", hl_preview, styled());
         vary!("tags", tags, vec![Color::from_argb_u8(255, 1, 1, 1)]);
+        vary!("tag-names", tag_names, vec!["Work".to_string()]);
         vary!("files", files, vec!["x.pdf".to_string()]);
         vary!("avatar-kind", avatar_kind, 1);
         vary!("avatar", avatar, one_pixel());
@@ -2267,6 +2288,7 @@ mod tests {
         assert_eq!(a.account.as_str(), "");
         assert_eq!(a.account_color, no_colour);
         assert_eq!(a.tags.iter().copied().collect::<Vec<_>>(), vec![Color::from_argb_u8(255, 0xef, 0x44, 0x44)]);
+        assert_eq!(a.tag_names, vec!["Red".to_string()], "the chip carries the tag's label");
         // the row tint is the tag's own red at 12% opacity (Bulwark tintListRowsByTag)
         assert_eq!(a.row_tint, Color::from_argb_u8(31, 0xef, 0x44, 0x44));
         assert_eq!(a.avatar_kind, 0);
