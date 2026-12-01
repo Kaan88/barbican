@@ -1,0 +1,30 @@
+Message-ID: <Ab12Cd34Ef56@example.org>
+In-Reply-To: <CAG0001=proton@mail.example.org>
+References: <CAG0001=proton@mail.example.org>
+Date: Mon, 02 Mar 2026 11:00:00 +0000
+Subject: Re: Keys
+From: Pia Lund <pia@example.org>
+To: Robin Ashgrove <robin@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1_proton"
+
+--b1_proton
+Content-Type: text/plain; charset=utf-8
+
+Sent the keys.
+
+On Monday, March 2nd, 2026 at 10:00 AM, Robin Ashgrove <robin@example.com> wrote:
+
+> Please send the keys.
+
+--b1_proton
+Content-Type: text/html; charset=utf-8
+
+<div style="font-family: Arial, sans-serif; font-size: 14px;">Sent the keys.</div><div style="font-family: Arial, sans-serif; font-size: 14px;"><br></div><div class="protonmail_quote">
+        On Monday, March 2nd, 2026 at 10:00 AM, Robin Ashgrove &lt;robin@example.com&gt; wrote:<br>
+        <blockquote class="protonmail_quote" type="cite">
+            <div style="font-family: Arial, sans-serif; font-size: 14px;">Please send the keys.</div>
+        </blockquote><br>
+</div>
+
+--b1_proton--

@@ -1,0 +1,21 @@
+Message-ID: <CAG0001=lunch@mail.example.org>
+Date: Mon, 2 Mar 2026 09:00:00 +0100
+Subject: Lunch on Wednesday?
+From: Gus Halloran <gus@example.org>
+To: Robin Ashgrove <robin@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="000000000000a1"
+
+--000000000000a1
+Content-Type: text/plain; charset="UTF-8"
+
+Can we move lunch to one o'clock?
+
+Gus
+
+--000000000000a1
+Content-Type: text/html; charset="UTF-8"
+
+<div dir="ltr">Can we move lunch to one o&#39;clock?<div><br></div><div>Gus</div></div>
+
+--000000000000a1--

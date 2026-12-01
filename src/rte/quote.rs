@@ -36,11 +36,7 @@ pub struct QuoteView {
     last: String,
 }
 
-/// The text of a reply's attribution: "On <date>, <who> wrote:".
-fn is_attribution(t: &str) -> bool {
-    let t = t.trim();
-    t.starts_with("On ") && t.ends_with("wrote:") && !t.contains('\n')
-}
+use super::html::is_attribution;
 
 /// Text of `blocks` as `to_text` writes it, without losing the empty lines at the end.
 fn blocks_text(blocks: &[Block]) -> String {
@@ -85,7 +81,7 @@ pub fn quote_html(lines: &[String]) -> String {
             let mut j = i;
             while j < lines.len() && lines[j].starts_with('>') { j += 1; }
             let inner: Vec<String> = lines[i..j].iter().map(|l| strip_level(l).to_string()).collect();
-            out.push_str(&format!("<blockquote type=\"cite\" style=\"{}\">{}</blockquote>", html::QUOTE_STYLE, quote_html(&inner)));
+            out.push_str(&format!("<blockquote class=\"gmail_quote\" type=\"cite\" style=\"{}\">{}</blockquote>", html::QUOTE_STYLE, quote_html(&inner)));
             i = j;
         } else {
             let l = &lines[i];
@@ -273,7 +269,7 @@ mod tests {
         assert_eq!(text, "Sure.\nOn Mon 2 Mar 2026, 09:00, Ada <ada@example.org> wrote:\n> Lunch at one?\n> > older");
         let h = html::export(&q.doc("Sure."));
         assert!(h.contains("<p>Lunch at one?</p><blockquote>older</blockquote>"), "{h}");
-        assert!(h.contains("<blockquote type=\"cite\""));
+        assert!(h.contains("<blockquote class=\"gmail_quote\" type=\"cite\""));
     }
 
     #[test]
@@ -300,7 +296,7 @@ mod tests {
         let h = html::export(&d);
         assert!(!h.contains("Lunch at one?"), "{h}");
         assert!(h.contains("older"), "{h}");
-        assert!(h.contains("<blockquote type=\"cite\""));
+        assert!(h.contains("<blockquote class=\"gmail_quote\" type=\"cite\""));
         assert_eq!(html::to_text(&d), "Hi\nOn Mon 2 Mar 2026, 09:00, Ada <ada@example.org> wrote:\n> > older");
         // folded again: the edit stays
         let (t2, _) = q.fold(&t, caret);

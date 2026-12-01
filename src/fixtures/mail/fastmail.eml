@@ -1,0 +1,24 @@
+Message-ID: <fm-8d3a0c@example.org>
+In-Reply-To: <CAG0001=fm@mail.example.org>
+References: <CAG0001=fm@mail.example.org>
+Date: Mon, 02 Mar 2026 12:00:00 +0100
+Subject: Re: Trip plan
+From: Nils Voss <nils@example.org>
+To: Robin Ashgrove <robin@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="fm_1"
+
+--fm_1
+Content-Type: text/plain; charset=utf-8
+
+Booked.
+
+On Mon, 2 Mar 2026, at 11:00, Robin Ashgrove wrote:
+> Shall I book the train?
+
+--fm_1
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html><html><head><title></title></head><body><div>Booked.</div><div><br></div><div>On Mon, 2 Mar 2026, at 11:00, Robin Ashgrove wrote:</div><blockquote type="cite" id="qt" style=""><div>Shall I book the train?</div></blockquote></body></html>
+
+--fm_1--

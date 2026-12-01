@@ -1782,7 +1782,7 @@ mod tests {
         let h = o.html.clone().expect("a reply with its original goes out as text and HTML");
         // HTML: the user's text, the attribution, the original in a cite blockquote with its own nesting
         assert!(h.find("Sounds good.").unwrap() < h.find("wrote:").unwrap(), "{h}");
-        assert!(h.contains("<blockquote type=\"cite\""), "{h}");
+        assert!(h.contains("<blockquote class=\"gmail_quote\" type=\"cite\""), "{h}");
         assert!(h.contains("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>"), "{h}");
         // text: the attribution and "> " lines, the original's own quoted line "> > "
         assert!(o.text.starts_with("Sounds good.\nOn "), "{}", o.text);
@@ -1806,7 +1806,7 @@ mod tests {
         let o = sent(&mut c);
         let h = o.html.clone().unwrap();
         assert!(!h.contains("Lunch at one?"), "the edited quote is sent, not the original: {h}");
-        assert_eq!(h.matches("<blockquote type=\"cite\"").count(), 3, "nesting kept: {h}");
+        assert_eq!(h.matches("<blockquote class=\"gmail_quote\" type=\"cite\"").count(), 3, "nesting kept: {h}");
         assert!(o.text.contains("> > > deep"), "{}", o.text);
         // collapse again: the edit is what stays folded
         c.toggle_quote();
@@ -1896,3 +1896,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "composer_interop_tests.rs"]
+mod interop_tests;

@@ -1,0 +1,25 @@
+Message-ID: <6c1d2e3f-0000-4000-8000-000000000002@example.org>
+In-Reply-To: <CAG0001=tb@mail.example.org>
+References: <CAG0001=tb@mail.example.org>
+Date: Mon, 2 Mar 2026 18:00:00 +0100
+Subject: Re: Slides
+From: Mia Sorel <mia@example.org>
+To: Robin Ashgrove <robin@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="------------tb1"
+
+This is a multi-part message in MIME format.
+--------------tb1
+Content-Type: text/plain; charset=UTF-8; format=flowed
+
+Version 3 is attached.
+
+On 2/3/26 17:00, Robin Ashgrove wrote:
+> Can you send the slides?
+
+--------------tb1
+Content-Type: text/html; charset=UTF-8
+
+<!DOCTYPE html><html><head><meta http-equiv="content-type" content="text/html; charset=UTF-8"></head><body><p>Version 3 is attached.</p><div class="moz-cite-prefix">On 2/3/26 17:00, Robin Ashgrove wrote:<br></div><blockquote type="cite" cite="mid:CAG0001=tb@mail.example.org"><p>Can you send the slides?</p></blockquote></body></html>
+
+--------------tb1--

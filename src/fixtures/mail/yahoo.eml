@@ -1,0 +1,25 @@
+Message-ID: <1234567890.1111.1772438400000@mail.example.org>
+In-Reply-To: <CAG0001=yahoo@mail.example.org>
+References: <CAG0001=yahoo@mail.example.org>
+Date: Mon, 2 Mar 2026 10:00:00 +0000 (UTC)
+Subject: Re: Parcel pickup
+From: Kit Morrow <kit@example.org>
+To: Robin Ashgrove <robin@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="----=_Part_1_1"
+
+------=_Part_1_1
+Content-Type: text/plain; charset=UTF-8
+
+I can pick it up on Thursday.
+
+    On Monday, March 2, 2026, 9:00 AM, Robin Ashgrove <robin@example.com> wrote:
+
+  Could you collect the parcel?
+
+------=_Part_1_1
+Content-Type: text/html; charset=UTF-8
+
+<div class="yahoo-style-wrap" style="font-family:Helvetica Neue, Helvetica, Arial, sans-serif;font-size:13px;"><div dir="ltr" data-setdir="false">I can pick it up on Thursday.</div><div id="yMail_cursorElementTracker_1"><br></div> <div><br></div><div class="yahoo_quoted" id="yahoo_quoted_5503"> <div style="font-family:'Helvetica Neue', Helvetica, Arial, sans-serif;font-size:13px;color:#26282a;"> <div> On Monday, March 2, 2026, 9:00 AM, Robin Ashgrove &lt;robin@example.com&gt; wrote: </div> <div><br></div> <div><br></div> <div><div dir="ltr">Could you collect the parcel?</div></div> </div> </div></div>
+
+------=_Part_1_1--
