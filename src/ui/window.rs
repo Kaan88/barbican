@@ -2509,7 +2509,7 @@ impl Shell {
         let mut tip = Bubble::tip(p, &text, r, w, h);
         tip.rect.x = r.right() + 6.0;
         tip.rect.y = (r.cy() - tip.rect.h / 2.0).round();
-        tip.draw(p, &self.col.pal);
+        crate::ui::elevation::tip(p, &tip, &self.col.pal);
     }
 
     /// The content's border (the kit's `.content`): a 1 px line along its top and, with the split
@@ -3044,7 +3044,7 @@ impl App for Shell {
         if self.list_shown() { self.draw_head_tip(p, w, h); }
         if self.composer.is_some() { self.draw_comp_tip(p, w, h); }
         if let (Some(Target::Part(rp::Part::Unsub)), Some(tip)) = (self.hover, self.reader.unsub_tip.as_ref()) {
-            if let Some(r) = self.reader.part_rect(rp::Part::Unsub) { Bubble::tip(p, tip, r, w, h).draw(p, &self.col.pal); }
+            if let Some(r) = self.reader.part_rect(rp::Part::Unsub) { let b = Bubble::tip(p, tip, r, w, h); crate::ui::elevation::tip(p, &b, &self.col.pal); }
         }
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));

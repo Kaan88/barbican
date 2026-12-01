@@ -1124,9 +1124,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     hairline(p, pal, area.x, bar.bottom() - 1.0, area.w);
     // the card: 12 px under the header, 16 at the sides (kit: margin 12 16, line, popup shadow)
     let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
-    // the mock's --shadow-popup is three faint layers (3px down, 3, 9 and 16 px blur), lighter
-    // than the toolkit's popup shadow at full strength
-    crate::ui::elevation::low(p, card, 8.0, pal.dark);
+    // elevation::mid: Shade::POPUP at MID, the mock's --shadow-popup
+    crate::ui::elevation::mid(p, card, 8.0, pal.dark);
     p.frame(card, 8.0, pal.page, pal.line);
     let clip = p.clip(card.inset(1.0));
     let r = draw_form(p, cols, m, card.inset(1.0), c, look);

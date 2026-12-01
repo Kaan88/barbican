@@ -4,7 +4,7 @@
 //! docs/mockups/tokens.css (`--shadow-popup`, `--shadow-dialog`, `--shadow-k`) follows these.
 use mdshared_ui::gfx::{LIGHT_SHADOW, Painter, Rect, Shade};
 
-/// A small thing set on the page: a status pill, a list under a field, the inline composer card.
+/// A small thing set on the page: a status pill, a list under a field.
 pub const LOW: f32 = 0.10;
 /// A popover or card: the sign-in card, suggestion lists, panels.
 pub const MID: f32 = 0.15;
@@ -29,6 +29,14 @@ fn cast(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32) {
 pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, LOW); }
 pub fn mid(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MID); }
 pub fn high(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, HIGH); }
+
+/// A tooltip drawn at the mid step (the mock's `--shadow-toast` is the popup step); the toolkit's
+/// own `Bubble::draw` casts it at full strength. Same frame and text as the toolkit's tip.
+pub fn tip(p: &mut Painter, b: &mdshared_ui::overlay::Bubble, pal: &mdshared_ui::theme::Palette) {
+    mid(p, b.rect, 5.0, pal.dark);
+    p.frame(b.rect, 5.0, pal.popup, pal.popup_line);
+    p.text(mdshared_ui::gfx::Face::Ui, 12.0, b.rect.x + 9.0, b.rect.cy(), &b.text, pal.text, b.rect.w - 18.0);
+}
 
 #[cfg(test)]
 mod tests {

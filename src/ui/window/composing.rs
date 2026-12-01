@@ -1269,7 +1269,8 @@ impl Shell {
         let Some(Target::Comp(CPart::Quote)) = self.hover else { return };
         let Some(k) = self.composer.as_ref() else { return };
         let Some(r) = k.rect(CPart::Quote) else { return };
-        Bubble::tip(p, k.quote_tip(), r, w, h).draw(p, &self.col.pal);
+        let b = Bubble::tip(p, k.quote_tip(), r, w, h);
+        crate::ui::elevation::tip(p, &b, &self.col.pal);
     }
 
     pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
