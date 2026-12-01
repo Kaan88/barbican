@@ -294,11 +294,6 @@ pub fn calendar_accounts(c: &Client) -> Vec<(String, String, bool)> {
     out
 }
 
-pub const EVENT_PROPS: [&str; 34] = ["id", "@type", "uid", "title", "description", "start", "duration", "timeZone", "showWithoutTime", "calendarIds",
-    "locations", "virtualLocations", "recurrenceRules", "excludedRecurrenceRules", "recurrenceOverrides", "recurrenceId", "status", "freeBusyStatus",
-    "privacy", "participants", "organizerCalendarAddress", "replyTo", "isOrigin", "alerts", "useDefaultAlerts", "due", "progress", "percentComplete",
-    "priority", "updated", "excludedRecurrenceIds", "keywords", "color", "sequence"];
-
 // ---------------- loading ----------------
 
 /// What a full load read: the calendars and events of every calendar account (ids namespaced),

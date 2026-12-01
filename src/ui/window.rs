@@ -1947,9 +1947,11 @@ impl Shell {
                 format!("dark {}", self.dark())
             }
             "theme" => "usage: theme light|dark|system".into(),
-            "hover" | "click" => match (num(args.next()), num(args.next())) {
+            "hover" | "click" | "down" | "up" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
+                    if cmd == "down" { self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 }); }
+                    if cmd == "up" { self.event(cx, Event::Release { x, y, button: Button::Left }); }
                     if cmd == "click" {
                         self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
                         self.event(cx, Event::Release { x, y, button: Button::Left });

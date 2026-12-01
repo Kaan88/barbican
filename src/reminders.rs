@@ -460,9 +460,8 @@ pub fn missed(due: &[Due], acked: &std::collections::HashSet<String>, last: Opti
 
 // ---------------- reading and checking ----------------
 
-/// Properties of the events the reminders read.
-const EVENT_PROPS: [&str; 19] = ["id", "@type", "uid", "title", "start", "duration", "timeZone", "showWithoutTime", "calendarIds", "recurrenceRules",
-    "excludedRecurrenceRules", "recurrenceOverrides", "alerts", "useDefaultAlerts", "status", "due", "progress", "locations", "virtualLocations"];
+// The events are read with all their properties: the local Stalwart (v1.2.1 fork) leaves
+// recurrenceRules out of a get that names its properties, and a repeating event would never ring.
 
 /// Where a fetch for `owner` starts reading: the last check (at most a week back), or the stale
 /// threshold on a first run, less a day.
@@ -480,7 +479,6 @@ pub type Fetched = (Vec<Value>, Vec<Value>, Option<Vec<(String, Option<Vec<Value
 /// failure of the primary account is an error. Blocking: call off the UI thread.
 pub fn fetch_events(c: &Client, from: i64, now: i64, far_due: bool) -> Result<Fetched, String> {
     let primary = c.account_for(CAL);
-    let props = json!(EVENT_PROPS);
     let (mut all_cals, mut all_events) = (vec![], vec![]);
     let mut far_results: Vec<(String, Option<Vec<Value>>)> = vec![];
     // every account with calendars: the user's own and the ones shared with them
@@ -490,7 +488,7 @@ pub fn fetch_events(c: &Client, from: i64, now: i64, far_due: bool) -> Result<Fe
             let mut cals = r[0][1]["list"].as_array().cloned().unwrap_or_default();
             let ahead = fetch_ahead(&cals);
             let ids = c.query_all("CalendarEvent/query", &acc, window_filter(from, now, ahead))?;
-            let mut events = c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))?;
+            let mut events = c.get_all("CalendarEvent/get", &acc, &ids, None)?;
             for k in cals.iter_mut() { let id = calendar::ns(&primary, &acc, k["id"].as_str().unwrap_or("")); k["id"] = json!(id); }
             for e in events.iter_mut() { calendar::namespace_event(e, &primary, &acc); }
             all_cals.extend(cals); all_events.extend(events);
@@ -499,7 +497,7 @@ pub fn fetch_events(c: &Client, from: i64, now: i64, far_due: bool) -> Result<Fe
                 let far: Result<Vec<Value>, String> = (|| {
                     let ids = c.query_all("CalendarEvent/query", &acc, far_filter(now, ahead))
                         .or_else(|_| c.query_all("CalendarEvent/query", &acc, far_filter_bounded(now, ahead, 10)))?;
-                    c.get_all("CalendarEvent/get", &acc, &ids, Some(&props))
+                    c.get_all("CalendarEvent/get", &acc, &ids, None)
                 })();
                 far_results.push((acc.clone(), far.ok().map(|mut far| {
                     far.retain(|e| needs_far(e, ahead));

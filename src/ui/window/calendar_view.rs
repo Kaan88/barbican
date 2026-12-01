@@ -48,6 +48,8 @@ enum Op {
     Visible(String, bool),
     TaskDone(String, bool),
     NewTask(String, String),
+    /// Changes to a task: its id and the update.
+    TaskPatch(String, serde_json::Map<String, Value>),
 }
 
 /// JSON-pointer style patches as a CalendarEvent/set update (`a/b/c`: nested, null removes),
@@ -249,6 +251,16 @@ impl Shell {
         page.agenda = cal_extra::agenda_rows(&vis, from, to, &self.cal.cals, &self.cal.subs, page.h12, page.today);
         let hidden: HashSet<String> = page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect();
         let (tasks, counts) = cal_extra::tasks_view(&self.cal.events, &self.cal.cals, &hidden, 0, None, page.today, page.h12);
+        // the sidebar's task lists with what is open in each; the view narrowed to one of them
+        let own = cal_extra::own_lists(&self.cal.cals, &self.cal.subs);
+        let flagged = own.iter().any(|c| c["_tasks"] == true);
+        page.task_lists = own.into_iter().filter(|c| c["id"] != calendar::BIRTHDAY_CAL && (!flagged || c["_tasks"] == true)).map(|c| {
+            let id = c["id"].as_str().unwrap_or("").to_string();
+            let open = tasks.iter().filter(|t| t.form.list == id && !t.done).count() as i32;
+            (id.clone(), cal_editor::calendar_label(c), cp::color_of(&self.cal.cals, &id), open)
+        }).collect();
+        if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
+        let tasks: Vec<_> = match page.task_list.clone() { Some(l) => tasks.into_iter().filter(|t| t.form.list == l).collect(), None => tasks };
         page.tasks = tasks;
         page.task_counts = counts;
         // the selection and its details go when what they name went
@@ -290,8 +302,21 @@ impl Shell {
         let merged = Self::cal_merged(&master, occ.as_ref().map(|o| o.0.as_str()));
         let mut ed = Editor::edit(merged, id.to_string(), occ, &self.cal.cals, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
+    }
+
+    /// The guest suggestions of an editor: the contacts and the people written to, read once per
+    /// session (the composer's sources); an editor opened before they arrive gets them then.
+    fn cal_sources(&mut self, ed: &mut Editor) {
+        if self.comp.rcpt.is_none() { self.load_recipients(); }
+        if let Some(s) = self.comp.rcpt.clone() { ed.set_sources(s); }
+    }
+
+    /// The sources came in: an editor already open takes them.
+    pub(super) fn cal_sources_arrived(&mut self, s: &std::rc::Rc<crate::recipients::Sources>) {
+        if let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) { ed.set_sources(s.clone()); }
     }
 
     fn cal_open_new(&mut self, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) -> Result<(), String> {
@@ -299,6 +324,7 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::agent::local_tz(), None);
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
     }
@@ -355,6 +381,8 @@ impl Shell {
             Act::Delete(id, scope) => self.cal_write(cx, Op::Delete { id, scope }, "Event deleted.".into()),
             Act::Move(id, to, all_day, scope) => self.cal_write(cx, Op::Move { id, to, all_day, scope }, "Event moved.".into()),
             Act::TaskDone(id, done) => self.cal_write(cx, Op::TaskDone(id, done), String::new()),
+            Act::TaskPatch(id, patch) => self.cal_write(cx, Op::TaskPatch(id, patch), String::new()),
+            Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
             Act::NewTask(text) => {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
                 match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(cx, Op::NewTask(t, d), "Task added.".into()), None => {} }
@@ -435,6 +463,11 @@ impl Shell {
             }
             Op::Visible(id, shown) => calendar::set_call(c, "Calendar/set", json!({"update": {id: {"isVisible": shown}}})),
             Op::TaskDone(id, done) => calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: {"progress": if done { "completed" } else { "needs-action" }}}})),
+            Op::TaskPatch(id, mut patch) => {
+                // a moved task: the server's calendar id (no account prefix)
+                if let Some(ids) = patch.get("calendarIds").cloned() { patch.insert("calendarIds".into(), calendar::server_calendar_ids(&ids)); }
+                calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: Value::Object(patch)}}))
+            }
             Op::NewTask(title, due) => {
                 let list = calendar::default_task_list(cals, subs).ok_or("There is no calendar to put the task in.")?;
                 let t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
@@ -504,6 +537,11 @@ impl Shell {
                 self.cal.events[at]["progress"] = json!(if done { "completed" } else { "needs-action" });
                 Ok(())
             }
+            Op::TaskPatch(id, patch) => {
+                let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
+                apply_patch(&mut self.cal.events[at], &patch);
+                Ok(())
+            }
             Op::NewTask(title, due) => {
                 let list = calendar::default_task_list(&self.cal.cals, &self.cal.subs).ok_or("There is no calendar to put the task in.")?;
                 let mut t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
@@ -545,13 +583,25 @@ impl Shell {
         let Some(page) = self.cal.page.as_mut() else { return false };
         // the editor's notes: a text area of the toolkit, given every event first
         let asking = page.has_ask_pub();
-        if let Some(ed) = page.editor.as_mut().filter(|_| !asking) {
+        if let Some(ed) = page.editor.as_mut().filter(|e| !asking && !e.overlay_open()) {
             let area = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
             let focused = ed.notes_focused() && keys_here;
             match ed.notes.on_event(cx, area, focused, event) {
                 AreaOutcome::Focus => { ed.focus_notes(); self.focus.focus(Fid::Calendar); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 o if o.taken() => { cx.request_redraw_all(); return true; }
                 _ => {}
+            }
+        }
+        // the task panel's notes, the same way
+        if let Some(page) = self.cal.page.as_mut().filter(|p| p.view == View::Tasks && p.editor.is_none() && !asking) {
+            if let Some(tp) = page.task_panel.as_mut().filter(|t| !t.overlay_open()) {
+                let area = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
+                let focused = tp.notes_focused() && keys_here;
+                match tp.notes.on_event(cx, area, focused, event) {
+                    AreaOutcome::Focus => { tp.focus_notes(); self.focus.focus(Fid::Calendar); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
+                    o if o.taken() => { cx.request_redraw_all(); return true; }
+                    _ => {}
+                }
             }
         }
         let Some(page) = self.cal.page.as_mut() else { return false };
@@ -700,6 +750,34 @@ impl Shell {
                 }
                 _ => return "usage: cal move ID YYYY-MM-DDTHH:MM [scope]".into(),
             },
+            "tp" => {
+                let page = self.cal.page.as_mut().unwrap();
+                let (what, val) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+                if what == "state" { return page.panel_summary().map(|v| v.to_string()).unwrap_or_else(|| "error no task panel is open (cal select ID in the Tasks view)".into()); }
+                if what == "list" && val.is_empty() { return page.task_lists.iter().map(|l| format!("{} {} {}", l.0, l.1, l.3)).collect::<Vec<_>>().join(" | "); }
+                let val = val.to_string();
+                let r = page.panel_do(|tp| match what {
+                    "title" => tp.set_title(&val),
+                    "notes" => tp.set_notes(&val.replace("\n", "
+")),
+                    "prio" => tp.set_priority(val.parse().unwrap_or(0)),
+                    "done" => tp.set_done(val != "off"),
+                    "repeat" => tp.set_repeat(val.parse().unwrap_or(0)),
+                    "step" => tp.add_step(&val),
+                    "tick" => tp.toggle_step(val.parse().unwrap_or(usize::MAX)),
+                    "unstep" => tp.remove_step(val.parse().unwrap_or(usize::MAX)),
+                    "list" => tp.set_list(&val),
+                    "due" => {
+                        let mut w = val.split_whitespace();
+                        let d = w.next().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+                        let t = w.next().and_then(|t| { let (h, m) = t.split_once(':')?; Some((h.parse().ok()?, m.parse().ok()?)) });
+                        tp.set_due(d, t);
+                    }
+                    _ => {}
+                });
+                match r { Some(a) => a, None => return "error no task panel is open (cal select ID in the Tasks view)".into() }
+            }
+            "tasklist" => { let page = self.cal.page.as_mut().unwrap(); if let Some(i) = page.task_lists.iter().position(|l| l.0 == arg || l.1 == arg) { page.task_list = Some(page.task_lists[i].0.clone()); } else { page.task_list = None; } Act::Range }
             "task" => Act::NewTask(arg.to_string()),
             "done" => { let done = !self.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == arg).is_some_and(|t| t.done); Act::TaskDone(arg.to_string(), done) }
             _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|guest|allday|repeat|calendar|reminder|times|save|answer|cancel|delete|move|task|done".into(),

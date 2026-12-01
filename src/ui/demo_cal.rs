@@ -112,9 +112,14 @@ pub fn data(account: usize, today: NaiveDate) -> Option<Data> {
         if let Some(d) = due { t["due"] = json!(d.and_hms_opt(0, 0, 0).unwrap().format("%Y-%m-%dT%H:%M:%S").to_string()); }
         t
     };
+    let mut lake = task("t2", "Book the lake house", Some(day(11, 25)), false, "c-tasks", 1);
+    lake["description"] = json!("Deposit is 30%, the rest on arrival.");
+    lake["checklist"] = json!([
+        {"title": "Ask Delia for the final head count", "done": true}, {"title": "Check the cancellation terms", "done": true},
+        {"title": "Pay the deposit", "done": false}, {"title": "Send the address to everyone", "done": false}]);
     ev.extend([
         task("t1", "Send the signed contract back", Some(day(11, 23)), false, "c-tasks", 1),
-        task("t2", "Book the lake house", Some(day(11, 25)), false, "c-tasks", 1),
+        lake,
         task("t3", "Pay the November invoice", Some(day(11, 25)), false, "c-tasks", 0),
         task("t4", "Reply to Hana about clause 4.2", Some(day(11, 25)), false, "c-tasks", 0),
         task("t5", "Finish the workshop slides", Some(day(11, 27)), false, "c-tasks", 0),

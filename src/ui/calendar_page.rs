@@ -12,6 +12,7 @@ use super::calendar_editor::{self as ced, EdAct, Editor};
 use super::icons;
 use super::layout;
 use super::metrics::Metrics;
+use super::task_panel::{TAct, TaskPanel};
 use crate::cal_extra::{AgendaRow, TaskItem};
 use crate::calendar::Occ;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
@@ -119,6 +120,10 @@ pub enum Act {
     /// Move an occurrence (id) to a new start (the end follows), in a scope.
     Move(String, NaiveDateTime, bool, i32),
     TaskDone(String, bool),
+    /// Write these changes to a task (its id).
+    TaskPatch(String, serde_json::Map<String, serde_json::Value>),
+    /// Several, in order.
+    Seq(Vec<Act>),
     NewTask(String),
     /// A task's calendar list id was picked (Tasks view's New task).
     NewTaskButton,
@@ -127,7 +132,7 @@ pub enum Act {
 #[derive(Clone, Debug, PartialEq)]
 enum Hit {
     New, Today, Prev, Next, Seg(usize), TasksBtn, More, MiniPrev, MiniNext, MiniDay(NaiveDate),
-    Cal(usize), Sec(u8),
+    Cal(usize), Sec(u8), TaskList(usize),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
     Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
     DetailsEdit, DetailsMore,
@@ -206,13 +211,19 @@ pub struct Page {
     ask: Option<Ask>,
     drag: Option<Drag>,
     menu: Option<MenuState>,
-    sections_open: [bool; 3],
+    sections_open: [bool; 4],
     pub task_field: FramedField,
     pub task_focus: bool,
     /// The title row's search: only the events (and tasks) that match are shown.
     pub query: String,
     /// The task whose panel is open in the Tasks view.
     pub task_sel: Option<String>,
+    /// The panel of that task (its fields).
+    pub task_panel: Option<TaskPanel>,
+    /// The task list the Tasks view is narrowed to (a calendar id).
+    pub task_list: Option<String>,
+    /// The task lists of the sidebar: id, name, colour, open tasks.
+    pub task_lists: Vec<(String, String, Rgb, i32)>,
     win: Rect,
     /// The mockups' fixed "now": no clock line moves.
     pub frozen: bool,
@@ -247,8 +258,8 @@ impl Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, busy: None, sel: None, details: None, editor: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
-            grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true],
-            task_field, task_focus: false, query: String::new(), task_sel: None, win: Rect::default(), frozen: false,
+            grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
+            task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
         }
     }
 
@@ -278,7 +289,7 @@ impl Page {
             }
             View::Month => self.anchor.format("%B %Y").to_string(),
             View::Agenda => "Agenda: from today".to_string().replace("today", if self.anchor == self.today { "today" } else { "here" }),
-            View::Tasks => "My tasks".to_string(),
+            View::Tasks => self.tasks_title(),
         }
     }
 
@@ -342,13 +353,65 @@ impl Page {
     }
 
     /// The occurrences the views show (owned, for the agenda and the automation channel).
-    /// Opens (or closes, `None`) a task's panel.
-    pub fn select_task(&mut self, id: Option<String>) { self.task_sel = id; }
+    /// The Tasks view's title: the list it is narrowed to, or "My tasks".
+    fn tasks_title(&self) -> String {
+        self.task_list.as_ref().and_then(|id| self.task_lists.iter().find(|l| &l.0 == id)).map_or_else(|| "My tasks".to_string(), |l| l.1.clone())
+    }
+
+    /// Opens (or closes, `None`) a task's panel; what the panel held that was not written yet goes first.
+    pub fn select_task(&mut self, id: Option<String>) -> Act {
+        let out = match self.task_panel.as_mut() { Some(tp) if id.as_deref() != Some(tp.id.as_str()) => { let a = tp.flush(); self.panel_act(a) } _ => Act::None };
+        if self.task_sel != id { self.task_panel = None; }
+        self.task_sel = id;
+        self.sync_panel();
+        match out { Act::None => Act::Redraw, a => a }
+    }
+
+    /// The panel of the selected task: made when there is none, and brought up to date with what
+    /// the server holds while nothing in it is being edited.
+    fn sync_panel(&mut self) {
+        let Some(id) = self.task_sel.clone() else { self.task_panel = None; return };
+        let Some(item) = self.tasks.iter().find(|t| t.id == id).cloned() else { self.task_panel = None; self.task_sel = None; return };
+        let flagged = self.cals.iter().any(|c| c.tasks);
+        let lists: Vec<(String, String, Rgb)> = self.cals.iter().filter(|c| c.group == Group::Mine && c.writable && c.id != crate::calendar::BIRTHDAY_CAL && (!flagged || c.tasks)).map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
+        let stale = self.task_panel.as_ref().is_some_and(|tp| tp.id == id && !tp.captures() && tp.is_clean() && tp.written() != &item.form);
+        if self.task_panel.as_ref().is_none_or(|tp| tp.id != id) || stale {
+            let scroll = self.task_panel.as_ref().map(|tp| tp.scroll_pos());
+            let mut tp = TaskPanel::new(&item, lists, self.today, self.first_dow);
+            if let Some(s) = scroll { tp.set_scroll(s); }
+            self.task_panel = Some(tp);
+        }
+    }
+
+    /// What the task panel asked for.
+    fn panel_act(&mut self, a: TAct) -> Act {
+        match a {
+            TAct::None => Act::None,
+            TAct::Redraw => Act::Redraw,
+            TAct::Close => { self.task_panel = None; self.task_sel = None; Act::Redraw }
+            TAct::Delete(id) => { self.ask = Some(Ask::Delete(id)); Act::Redraw }
+            TAct::Patch(id, m) => Act::TaskPatch(id, m),
+        }
+    }
+
+    /// The panel set through the automation channel, then written (`None`: no panel is open).
+    pub fn panel_do(&mut self, f: impl FnOnce(&mut TaskPanel)) -> Option<Act> {
+        let tp = self.task_panel.as_mut()?;
+        f(tp);
+        let a = tp.flush();
+        Some(match self.panel_act(a) { Act::None => Act::Redraw, a => a })
+    }
+
+    /// What the open panel holds.
+    pub fn panel_summary(&self) -> Option<serde_json::Value> { self.task_panel.as_ref().map(|t| t.summary()) }
+
+    /// The panel's changes are written and the panel closes.
+    pub fn close_task_panel(&mut self) -> Act { self.select_task(None) }
 
     pub fn visible_occs(&self) -> Vec<Occ> { self.visible().into_iter().cloned().collect() }
 
     /// Typed text goes to the page (the editor's fields or the task field).
-    pub fn wants_text(&self) -> bool { self.editor.is_some() || (self.task_focus && self.view == View::Tasks) }
+    pub fn wants_text(&self) -> bool { self.editor.is_some() || (self.task_focus && self.view == View::Tasks) || (self.view == View::Tasks && self.task_panel.as_ref().is_some_and(|p| p.wants_text())) }
 
     /// The editor's Save, as a press on its button would ask it.
     pub fn press_save(&mut self) -> Act {
@@ -389,6 +452,13 @@ impl Page {
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { return ed.pointer_move(x, y); } }
+        if self.ask.is_none() && self.view == View::Tasks {
+            if let Some(tp) = self.task_panel.as_mut() {
+                let inside = tp.contains(x, y);
+                let c = tp.pointer_move(x, y);
+                if inside { let was = self.hover.take().is_some(); return c || was; }
+            }
+        }
         if let Some(d) = self.drag.as_mut() {
             if !d.moved && ((x - d.from.0).abs() > DRAG_PX || (y - d.from.1).abs() > DRAG_PX) { d.moved = true; }
             if d.moved {
@@ -424,6 +494,25 @@ impl Page {
             let h = self.hit(x, y);
             if !matches!(h, Some(Hit::Menu(_))) { self.menu = None; return Act::Redraw; }
         }
+        // the task panel takes the presses on it; a press elsewhere leaves it, and what it held goes first
+        let mut before = Act::None;
+        if self.ask.is_none() && self.view == View::Tasks {
+            if let Some(tp) = self.task_panel.as_mut() {
+                if tp.contains(x, y) {
+                    self.task_focus = false;
+                    self.pressed = None;
+                    let a = tp.press(x, y);
+                    return self.panel_act(a);
+                }
+                let a = tp.blur();
+                before = self.panel_act(a);
+            }
+        }
+        let after = self.press_page(x, y, clicks);
+        match before { Act::None | Act::Redraw => after, b => Act::Seq(vec![b, after]) }
+    }
+
+    fn press_page(&mut self, x: f32, y: f32, clicks: u8) -> Act {
         let h = self.hit(x, y);
         self.pressed = h.clone();
         self.task_focus = matches!(h, Some(Hit::TaskAdd));
@@ -443,7 +532,7 @@ impl Page {
                 if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
                 Act::Select(id)
             }
-            Some(Hit::TaskRow(id)) => { self.task_sel = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; Act::Redraw }
+            Some(Hit::TaskRow(id)) => { let next = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; self.select_task(next) }
             Some(Hit::TaskBox(_)) | Some(Hit::TaskAdd) => Act::Redraw,
             Some(Hit::Slot(t)) if clicks >= 2 => { self.pressed = None; self.new_at(t) }
             Some(Hit::Cell(d)) if clicks >= 2 => { self.pressed = None; let t = d.and_hms_opt(9, 0, 0).unwrap(); self.new_at(t) }
@@ -466,6 +555,9 @@ impl Page {
 
     pub fn release(&mut self, x: f32, y: f32) -> Act {
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.release(x, y); return self.editor_act(a); } }
+        if self.ask.is_none() && self.view == View::Tasks {
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.pressing() || tp.contains(x, y)) { let a = tp.release(x, y); return self.panel_act(a); }
+        }
         if let Some(d) = self.drag.take() {
             self.pressed = None;
             if d.moved {
@@ -485,7 +577,7 @@ impl Page {
             Hit::Prev => self.nav("prev"),
             Hit::Next => self.nav("next"),
             Hit::Seg(i) => { self.set_view([View::Day, View::Week, View::Month, View::Agenda][i.min(3)]); Act::Range }
-            Hit::TaskClose => { self.task_sel = None; Act::Redraw }
+            Hit::TaskClose => self.close_task_panel(),
             Hit::TasksBtn => { let v = if self.view == View::Tasks { View::Week } else { View::Tasks }; self.set_view(v); Act::Range }
             Hit::More => {
                 let anchor = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r).unwrap_or_default();
@@ -505,6 +597,11 @@ impl Page {
             Hit::MiniNext => { self.mini_step(1); Act::Redraw }
             Hit::MiniDay(d) => { self.goto(d); if self.view == View::Month { self.view = View::Day; } Act::Range }
             Hit::Cal(i) => self.toggle_cal(i),
+            Hit::TaskList(i) => {
+                let id = self.task_lists.get(i).map(|l| l.0.clone());
+                self.task_list = if self.task_list == id { None } else { id };
+                Act::Range
+            }
             Hit::Sec(k) => { if let Some(o) = self.sections_open.get_mut(k as usize) { *o = !*o; } Act::Redraw }
             Hit::DayHead(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
             Hit::More1(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
@@ -574,6 +671,9 @@ impl Page {
 
     pub fn wheel(&mut self, dy: f32) -> bool {
         if self.editor.is_some() || self.ask.is_some() { return false; }
+        if self.view == View::Tasks {
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return tp.wheel(dy); }
+        }
         let max = match self.view {
             View::Day | View::Week => 24.0 * HOUR - self.grid_body.h.max(0.0),
             View::Agenda => (self.agenda.len() as f32 * 54.0 + 40.0 - self.content.h + HEAD_H).max(0.0),
@@ -603,6 +703,9 @@ impl Page {
             };
         }
         if self.menu.is_some() && *name == KeyName::Escape { self.menu = None; return Act::Redraw; }
+        if self.view == View::Tasks {
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures()) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
+        }
         if self.task_focus && self.view == View::Tasks {
             match name {
                 KeyName::Escape if self.task_field.is_empty() => { self.task_focus = false; return Act::Redraw; }
@@ -687,9 +790,10 @@ impl Page {
         let head = Rect::new(r.x, r.y, r.w, HEAD_H);
         let cy = head.cy();
         if self.view == View::Tasks {
-            p.text(Face::Semibold, 20.0, head.x + 16.0, cy, "My tasks", pal.text, head.w);
+            let tt = self.tasks_title();
+            p.text(Face::Semibold, 20.0, head.x + 16.0, cy, &tt, pal.text, head.w);
             let open = self.tasks.iter().filter(|t| !t.done).count();
-            let tw = p.measure(Face::Semibold, 20.0, "My tasks");
+            let tw = p.measure(Face::Semibold, 20.0, &tt);
             p.text(Face::Ui, m.text_small, head.x + 16.0 + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, 120.0);
         } else {
             let mut x = head.x + 16.0;
@@ -748,6 +852,7 @@ impl Page {
             Ask::Scope(ScopeFor::Delete(_)) => ("Delete a repeating event", "Which events do you want to delete?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
+            Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "It is removed from the calendar. Guests are told if you organize it.", vec![]),
         };
         let w = self.win;
@@ -830,6 +935,33 @@ impl Page {
         // the calendar lists
         let groups: [(Group, &str); 3] = [(Group::Mine, "My calendars"), (Group::Shared, "Shared with me"), (Group::Subscribed, "Subscribed")];
         let tasks_view = self.view == View::Tasks;
+        if tasks_view && !self.task_lists.is_empty() {
+            // the lists the tasks live in, with what is open in each
+            let hr = Rect::new(area.x, y, area.w, 32.0);
+            let open = self.sections_open[3];
+            if self.hover == Some(Hit::Sec(3)) { p.rbox(hr, 6.0, pal.hover); }
+            p.icon(if open { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, hr.x + 16.0, hr.cy(), pal.muted);
+            p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), "Task lists", pal.text, hr.w - 48.0);
+            self.hits.push((Hit::Sec(3), hr));
+            y = hr.bottom();
+            if open {
+                for i in 0..self.task_lists.len() {
+                    let row = Rect::new(area.x, y, area.w, m.row_h);
+                    y += m.row_pitch;
+                    if row.bottom() > side.bottom() { break; }
+                    let (id, name, _color, n) = self.task_lists[i].clone();
+                    let on = self.task_list.as_deref() == Some(id.as_str());
+                    let hot = self.hover == Some(Hit::TaskList(i));
+                    pane::draw_row_fill(p, pal, row, hot, hot && self.pressed == Some(Hit::TaskList(i)), on);
+                    p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 20.0, row.cy(), if on { pal.accent } else { pal.muted });
+                    let cw = if n > 0 { p.measure(Face::Ui, m.text_small, &n.to_string()) + 8.0 } else { 0.0 };
+                    p.text(Face::Ui, m.text, row.x + 36.0, row.cy() - 1.0, &name, pal.text, row.w - 36.0 - cw - 16.0);
+                    if n > 0 { p.text_right(Face::Ui, m.text_small, row.right() - 12.0, row.cy(), &n.to_string(), pal.muted); }
+                    self.hits.push((Hit::TaskList(i), row));
+                }
+                y += 6.0;
+            }
+        }
         for (gi, (g, title)) in groups.iter().enumerate() {
             let members: Vec<usize> = (0..self.cals.len()).filter(|&i| self.cals[i].group == *g).collect();
             if members.is_empty() { continue; }
@@ -837,7 +969,7 @@ impl Page {
             let open = self.sections_open[gi];
             if self.hover == Some(Hit::Sec(gi as u8)) { p.rbox(hr, 6.0, pal.hover); }
             p.icon(if open { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, hr.x + 16.0, hr.cy(), pal.muted);
-            p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), if tasks_view && *g == Group::Mine { "Task lists" } else { title }, pal.text, hr.w - 48.0);
+            p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), title, pal.text, hr.w - 48.0);
             self.hits.push((Hit::Sec(gi as u8), hr));
             y = hr.bottom();
             if !open { continue; }
@@ -1113,6 +1245,7 @@ impl Page {
     // ---------------- tasks ----------------
 
     fn draw_tasks(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) {
+        self.sync_panel();
         let panel = self.task_sel.as_ref().and_then(|id| self.tasks.iter().find(|t| &t.id == id)).cloned();
         let w = body.w - if panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
         let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), 36.0);
@@ -1161,30 +1294,10 @@ impl Page {
         }
         if !any { p.text_center(Face::Ui, m.text, Rect::new(list.x, list.y, list.w, 100.0), "No tasks. Type one above and press Enter.", pal.muted); }
         p.restore(clip);
-        if let Some(t) = panel {
-            // the task's panel (read only here: the list does the checking and the adding)
+        if panel.is_some() {
             let r = Rect::new(body.right() - TASKS_DETAILS_W, body.y - 1.0, TASKS_DETAILS_W, body.h + 1.0);
-            p.fill(r, pal.page);
-            p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
-            p.text(Face::Semibold, m.text, r.x + 16.0, r.y + 26.0, "Task", pal.text, 120.0);
-            let x = Rect::new(r.right() - 40.0, r.y + 10.0, 32.0, 32.0);
-            p.icon(icons::CROSS, 12.0, x.cx(), x.cy(), pal.muted);
-            self.hits.push((Hit::TaskClose, x));
-            let tr = Rect::new(r.x + 16.0, r.y + 52.0, r.w - 32.0, 32.0);
-            p.frame(tr, 6.0, pal.field, mix(pal.line, pal.text, 0.3));
-            p.text(Face::Ui, m.text, tr.x + 10.0, tr.cy(), &t.title, pal.text, tr.w - 20.0);
-            let mut y = tr.bottom() + 16.0;
-            let prio = ["None", "High", "Normal", "Low"][t.priority.clamp(0, 3) as usize];
-            for (k, v) in [("Due", t.due.clone()), ("Priority", prio.to_string()), ("List", t.list.clone())] {
-                p.text(Face::Ui, m.text_small, r.x + 16.0, y + 16.0, k, pal.muted, 80.0);
-                p.text(Face::Ui, m.text, r.x + 100.0, y + 16.0, &v, pal.text, r.w - 116.0);
-                y += 36.0;
-            }
-            if !t.notes.is_empty() {
-                let nr = Rect::new(r.x + 16.0, y + 8.0, r.w - 32.0, 64.0);
-                p.frame(nr, 6.0, pal.field, mix(pal.line, pal.text, 0.3));
-                p.text(Face::Ui, m.text, nr.x + 10.0, nr.y + 20.0, &t.notes, pal.text, nr.w - 20.0);
-            }
+            let today = self.today;
+            if let Some(tp) = self.task_panel.as_mut() { tp.draw(p, pal, r, m, focused, today); }
         }
     }
 

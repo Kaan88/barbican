@@ -4,15 +4,21 @@
 //! Cancel, Save). It builds a `cal_editor::Form`; what a save writes is `cal_editor`'s
 //! (`build_data`, `save_scoped`), run by the window (`window/calendar_view.rs`).
 //!
-//! Not here, for lack of a toolkit piece or of room: the custom repeat editor (an event whose
-//! rule is not daily/weekly/monthly/yearly keeps it and shows "Custom"), guest suggestions from
-//! the contacts, the time zone picker and "Add video call".
+//! The custom repeat has its own small dialog over this one (every N units, the weekdays, the
+//! day of the month or the nth weekday, how it ends). The guests are the toolkit's `TokenField`
+//! (chips inside the field's frame) with suggestions from the contacts and the people written to
+//! (`recipients::suggest`).
+//!
+//! Not here: the time zone picker (the mockup cuts it: times are in the Windows zone) and "Add
+//! video call" (the mockup draws it, but nothing in the app or the server says what link it
+//! would add, so it would do nothing).
 
 use super::calendar_page::Act;
 use super::icons;
 use super::metrics::Metrics;
 use crate::cal_editor::{self as ce, Form, Person};
 use crate::recurrence::Rule;
+use crate::recipients::{Sources, Suggestion};
 use crate::reminders::{self, EdRow, Row};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use mdshared_ui::controls::button;
@@ -25,16 +31,22 @@ use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
+use mdshared_ui::tokenfield::{self, TokenField};
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::toggle::{self, Toggle};
 use serde_json::{Map, Value};
+use std::rc::Rc;
 
 const W: f32 = 760.0;
 const ROW: f32 = 32.0;
 const GAP: f32 = 16.0;
 const NOTES_H: f32 = 56.0;
+const CUST_W: f32 = 440.0;
 
 const REPEATS: [&str; 5] = ["Does not repeat", "Daily", "Weekly", "Monthly", "Yearly"];
+const UNITS: [&str; 4] = ["days", "weeks", "months", "years"];
+const ENDS: [&str; 3] = ["Never", "On a date", "After"];
+const DAY_LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 /// The reminder choices: (amount, unit) as `reminders::Row` reads them.
 const PRESETS: [(i64, i32); 10] = [(0, 0), (5, 1), (10, 1), (15, 1), (30, 1), (1, 2), (2, 2), (1, 3), (2, 3), (1, 4)];
 
@@ -68,12 +80,90 @@ enum Foc { Title, StartDate, StartTime, EndDate, EndTime, Location, Guests, Note
 
 #[derive(Clone, Debug, PartialEq)]
 enum EHit {
-    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, Location, Guests, RemoveGuest(usize), Notes, Send,
-    Delete, FreeBusy, Cancel, Save, Choice(usize), Backdrop,
+    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, Location, Guests, Notes, Send,
+    Delete, FreeBusy, Cancel, Save, Choice(usize), Backdrop, Sugg(usize),
+    // the custom repeat dialog
+    CN, CUnit, CDay(usize), CMonth, CEnds, CUntil, CCount, CCancel, CDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { Calendar, Repeat, Reminder(Option<usize>), FreeBusy }
+enum DropKind { Calendar, Repeat, Reminder(Option<usize>), FreeBusy, CUnit, CMonth, CEnds }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CFoc { N, Count, Until }
+
+/// The custom repeat dialog's fields (what `Rule` holds, as the person sets it).
+struct Cust {
+    n: FramedField,
+    unit: usize,
+    /// Monday first.
+    days: [bool; 7],
+    /// Monthly: on the nth weekday of the month instead of the day number.
+    nth: bool,
+    ends: usize,
+    until: DatePicker,
+    count: FramedField,
+    focus: CFoc,
+    start: NaiveDateTime,
+}
+
+impl Cust {
+    fn new(rule: Option<&Rule>, start: NaiveDateTime) -> Cust {
+        let wd = start.weekday().num_days_from_monday() as usize;
+        let mut days = [false; 7];
+        let mut c = Cust {
+            n: plain("1", "1"), unit: 1, days, nth: false, ends: 0, until: DatePicker::new(Some(date_of(start.date() + Duration::days(30)))),
+            count: plain("1", "10"), focus: CFoc::N, start,
+        };
+        if let Some(r) = rule {
+            c.n.field_mut().set_text(&r.interval.to_string());
+            c.unit = match r.freq.as_str() { "daily" => 0, "weekly" => 1, "monthly" => 2, "yearly" => 3, _ => 1 };
+            for (d, _) in &r.by_day { days[d.num_days_from_monday() as usize] = true; }
+            c.nth = r.nth_day().is_some();
+            if let Some(n) = r.count { c.ends = 2; c.count.field_mut().set_text(&n.to_string()); }
+            else if let Some(u) = r.until { c.ends = 1; c.until = DatePicker::new(Some(date_of(u.date()))); }
+        }
+        if c.unit == 1 && !days.iter().any(|d| *d) { days[wd] = true; }
+        c.days = days;
+        c
+    }
+
+    fn number(f: &FramedField, max: i64) -> i64 { f.text().trim().parse::<i64>().unwrap_or(1).clamp(1, max) }
+
+    /// The rule the fields give (Bulwark's custom recurrence editor).
+    fn rule(&self) -> Rule {
+        let mut r = Rule::simple(["daily", "weekly", "monthly", "yearly"][self.unit.min(3)]);
+        r.interval = Self::number(&self.n, 999);
+        let wd = self.start.weekday();
+        match self.unit {
+            1 => {
+                let mut d: Vec<(chrono::Weekday, Option<i64>)> = (0..7).filter(|i| self.days[*i]).map(|i| (weekday_at(i), None)).collect();
+                if d.is_empty() { d.push((wd, None)); }
+                r.by_day = d;
+            }
+            2 => {
+                if self.nth { r.by_day = vec![(wd, Some(nth_of(self.start.date())))]; } else { r.by_month_day = vec![self.start.day() as i64]; }
+            }
+            _ => {}
+        }
+        match self.ends {
+            1 => { r.until = self.until.date().map(|d| naive_date(d).and_time(self.start.time())); }
+            2 => r.count = Some(Self::number(&self.count, 9999)),
+            _ => {}
+        }
+        r
+    }
+}
+
+fn weekday_at(i: usize) -> chrono::Weekday { [chrono::Weekday::Mon, chrono::Weekday::Tue, chrono::Weekday::Wed, chrono::Weekday::Thu, chrono::Weekday::Fri, chrono::Weekday::Sat, chrono::Weekday::Sun][i.min(6)] }
+
+/// Which of its weekday in the month a date is: 1 to 4, or -1 for the last (the fifth).
+fn nth_of(d: NaiveDate) -> i64 { let n = (d.day() as i64 - 1) / 7 + 1; if n >= 5 || d.day() + 7 > days_in_month(d) { -1 } else { n } }
+fn days_in_month(d: NaiveDate) -> u32 {
+    let (y, m) = if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
+    NaiveDate::from_ymd_opt(y, m, 1).map(|n| (n - Duration::days(1)).day()).unwrap_or(28)
+}
+fn nth_name(n: i64) -> &'static str { match n { -1 => "last", 1 => "first", 2 => "second", 3 => "third", _ => "fourth" } }
 
 #[derive(Clone, Debug)]
 struct Pop { kind: DropKind, anchor: Rect, items: Vec<String>, sel: usize }
@@ -88,8 +178,15 @@ pub struct Editor {
     pub notes: TextArea,
     pub notes_rect: Rect,
     send: bool,
-    guest_field: FramedField,
+    guest_tf: TokenField,
+    guest_layout: tokenfield::Layout,
+    guest_frame: Rect,
     guests: Vec<Person>,
+    sources: Option<Rc<Sources>>,
+    sug: Vec<Suggestion>,
+    sug_at: usize,
+    sug_for: String,
+    cust: Option<Box<Cust>>,
     organizer: bool,
     organizer_email: String,
     cals: Vec<(String, String, Rgb)>,
@@ -116,6 +213,7 @@ pub struct Editor {
     pressed: Option<EHit>,
     start_r: Rect,
     end_r: Rect,
+    until_r: Rect,
     area: Rect,
     ptr: (f32, f32),
     pub error: Option<String>,
@@ -141,17 +239,16 @@ impl Editor {
     fn base(cals: &[Value], me: Vec<String>) -> Editor {
         let list: Vec<(String, String, Rgb)> = cals.iter().filter(|c| ce::writable(c, false) && c["_shared"] != true || (c["_shared"] == true && ce::writable(c, false)))
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
-        let mut guest = FramedField::new().with_placeholder("Add guests by email");
-        guest.set_escape_clears(true);
         Editor {
             event: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
             location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes"), notes_rect: Rect::default(), send: true,
-            guest_field: guest, guests: vec![], organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
+            guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
+            guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
             cals: list, cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()),
             tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
-            me, first_weekday: 0, focus: Foc::Title, drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(),
+            me, first_weekday: 0, focus: Foc::Title, drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
             area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None, prev_start: None,
         }
@@ -200,6 +297,7 @@ impl Editor {
         e.series = event["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty()) || occ.as_ref().is_some_and(|o| !o.0.is_empty());
         e.organizer = ce::user_organizes(&event, &e.me) || event["participants"].as_object().is_none_or(|p| p.len() <= 1);
         e.guests = ce::attendees_of(&event);
+        e.sync_tokens();
         e.organizer_email = ce::event_organizer(&event).map(|p| p.email).unwrap_or_else(|| e.me.first().cloned().unwrap_or_default());
         let c = cals.iter().find(|c| c["id"] == cal_id.as_str());
         e.default_alerts = ce::editor_defaults(Some(&event), c, &cal_id, all_day);
@@ -220,6 +318,8 @@ impl Editor {
 
     pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
     pub fn notes_focused(&self) -> bool { self.focus == Foc::Notes }
+    /// A list, a calendar or the custom dialog is open over the notes: they must not take its presses.
+    pub fn overlay_open(&self) -> bool { !self.sug.is_empty() || self.drop.is_some() || self.cust.is_some() || self.start.is_open() || self.end.is_open() }
     /// What the editor holds, for the automation channel.
     pub fn summary(&self) -> Value {
         let f = self.form();
@@ -230,8 +330,10 @@ impl Editor {
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
     pub fn set_notes(&mut self, t: &str) { self.notes.set_text(t); }
+    /// Where the guest suggestions come from (the contacts and the people written to).
+    pub fn set_sources(&mut self, s: Rc<Sources>) { self.sources = Some(s); }
     pub fn add_guest_text(&mut self, t: &str) -> Result<(), String> {
-        self.guest_field.field_mut().set_text(t);
+        self.guest_tf.field_mut().set_text(t);
         if self.add_guest() { Ok(()) } else { Err(format!("{t} is not an email address")) }
     }
     pub fn set_all_day_on(&mut self, on: bool) { self.set_all_day(on); }
@@ -302,7 +404,7 @@ impl Editor {
 
     /// The save the window runs: None while an address is still being typed wrong.
     pub fn save_out(&mut self) -> Option<Out> {
-        if !self.guest_field.text().trim().is_empty() && !self.add_guest() { return None; }
+        if !self.guest_tf.text().trim().is_empty() && !self.add_guest() { return None; }
         self.error = None;
         Some(self.out())
     }
@@ -310,19 +412,234 @@ impl Editor {
     pub fn keep_pending(&mut self, out: Out) { self.pending = Some(out); }
     pub fn take_pending(&mut self) -> Option<Out> { self.pending.take() }
 
+    /// The tokens are the guests, one each.
+    fn sync_tokens(&mut self) {
+        while self.guest_tf.remove(0).is_some() {}
+        for g in &self.guests { self.guest_tf.push(&if g.name.is_empty() { g.email.clone() } else { g.name.clone() }); }
+    }
+
     fn add_guest(&mut self) -> bool {
-        let t = self.guest_field.text().to_string();
+        let t = self.guest_tf.text().to_string();
         let mut added = 0;
         for part in t.split([',', ';']) {
             let part = part.trim();
             if part.is_empty() { continue; }
             match ce::parse_person(part) {
                 Some(p) => { ce::add_attendees(&mut self.guests, vec![p], Some(self.organizer_email.as_str()), self.organizer, &self.me); added += 1; }
-                None => { self.guest_field.set_error(format!("\u{201c}{part}\u{201d} is not an email address.")); return false; }
+                None => { self.error = Some(format!("\u{201c}{part}\u{201d} is not an email address.")); return false; }
             }
         }
-        if added > 0 || t.trim().is_empty() { self.guest_field.clear_error(); self.guest_field.field_mut().set_text(""); }
+        if added > 0 || t.trim().is_empty() { self.error = None; self.guest_tf.field_mut().clear(); self.sync_tokens(); self.sug.clear(); self.sug_for.clear(); }
         true
+    }
+
+    /// The suggestions for what is typed in the guest field.
+    fn refresh_suggestions(&mut self) {
+        let q = if self.focus == Foc::Guests { self.guest_tf.text().trim().to_string() } else { String::new() };
+        if q == self.sug_for { return; }
+        self.sug_for = q.clone();
+        self.sug_at = 0;
+        self.sug = match &self.sources {
+            Some(s) if !q.is_empty() => {
+                let on = self.guests.iter().map(|g| g.email.clone()).collect::<Vec<_>>().join(", ");
+                crate::chips::suggestions(s, &on, &q).into_iter().take(5).collect()
+            }
+            _ => vec![],
+        };
+    }
+
+    fn pick_suggestion(&mut self, i: usize) {
+        let Some(s) = self.sug.get(i).cloned() else { return };
+        let people: Vec<Person> = match (&s.group, &self.sources) {
+            (Some((id, _)), Some(src)) => src.groups.iter().find(|g| &g.0 == id).map(|g| g.2.iter().map(|m| Person { name: m.name.clone(), email: m.email.clone() }).collect()).unwrap_or_default(),
+            _ => vec![Person { name: s.name.clone(), email: s.email.clone() }],
+        };
+        ce::add_attendees(&mut self.guests, people, Some(self.organizer_email.as_str()), self.organizer, &self.me);
+        self.guest_tf.field_mut().clear();
+        self.sync_tokens();
+        self.sug.clear();
+        self.sug_for.clear();
+        self.focus = Foc::Guests;
+    }
+
+    fn guest_key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) {
+        if !self.sug.is_empty() {
+            match name {
+                KeyName::Down => { self.sug_at = (self.sug_at + 1).min(self.sug.len() - 1); return; }
+                KeyName::Up => { self.sug_at = self.sug_at.saturating_sub(1); return; }
+                KeyName::Enter => { self.pick_suggestion(self.sug_at); return; }
+                _ => {}
+            }
+        }
+        match self.guest_tf.key(name, mods, typed, true) {
+            tokenfield::Outcome::Submit => { self.add_guest(); }
+            tokenfield::Outcome::Removed(i, _) => { if i < self.guests.len() { self.guests.remove(i); } }
+            tokenfield::Outcome::Edited(true) => {
+                self.error = None;
+                if self.guest_tf.text().trim_end().ends_with([',', ';']) { self.add_guest(); }
+            }
+            _ => {}
+        }
+        self.refresh_suggestions();
+    }
+
+    // ---------------- the custom repeat dialog ----------------
+
+    fn open_cust(&mut self) {
+        let start = self.start_dt();
+        self.cust = Some(Box::new(Cust::new(self.custom.as_ref(), start)));
+        self.drop = None;
+    }
+
+    fn close_cust(&mut self, keep: bool) {
+        if let (true, Some(c)) = (keep, self.cust.as_ref()) {
+            let r = c.rule();
+            let (rep, custom) = if r.is_simple() { (match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 }, None) } else { (5, Some(r)) };
+            self.repeat = rep;
+            self.custom = custom;
+        }
+        self.cust = None;
+        self.drop = None;
+    }
+
+    /// The rule the open dialog gives (for the automation channel and the tests).
+    pub fn custom_rule(&self) -> Option<Rule> { self.cust.as_ref().map(|c| c.rule()) }
+
+    fn cust_press(&mut self, x: f32, y: f32) -> Act {
+        let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
+        let today = Self::today_date(self.area_today());
+        let labels = self.labels();
+        let (ur, area) = (self.until_r, self.area);
+        let Some(c) = self.cust.as_mut() else { return Act::Redraw };
+        if c.until.is_open() {
+            let o = c.until.press(ur, area, x, y, today, &labels);
+            if o != Outcome::ClosedOutside { return Act::Redraw; }
+        }
+        self.pressed = h.clone();
+        match h {
+            Some(EHit::CN) => c.focus = CFoc::N,
+            Some(EHit::CCount) => c.focus = CFoc::Count,
+            Some(EHit::CUntil) => { c.focus = CFoc::Until; c.until.press(ur, area, x, y, today, &labels); }
+            Some(EHit::CDay(i)) => { c.days[i] = !c.days[i]; }
+            _ => {}
+        }
+        Act::Redraw
+    }
+
+    fn cust_release(&mut self, x: f32, y: f32) -> Act {
+        let ur = self.until_r;
+        if let Some(c) = self.cust.as_mut() { c.until.release(ur, x, y); }
+        let Some(p) = self.pressed.take() else { return Act::Redraw };
+        let over = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
+        if over.as_ref() != Some(&p) { return Act::Redraw; }
+        match p {
+            EHit::CCancel => self.close_cust(false),
+            EHit::CDone => self.close_cust(true),
+            EHit::CUnit => self.open_drop(DropKind::CUnit),
+            EHit::CMonth => self.open_drop(DropKind::CMonth),
+            EHit::CEnds => self.open_drop(DropKind::CEnds),
+            _ => {}
+        }
+        Act::Redraw
+    }
+
+    fn cust_key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, today: NaiveDate) -> Act {
+        let labels = self.labels();
+        let (ur, area) = (self.until_r, self.area);
+        let Some(c) = self.cust.as_mut() else { return Act::Redraw };
+        if c.until.is_open() { c.until.key(name, mods, ur, area, date_of(today), &labels); return Act::Redraw; }
+        match name {
+            KeyName::Escape => { self.close_cust(false); return Act::Redraw; }
+            KeyName::Enter => { if c.focus == CFoc::Until { c.until.key(name, mods, ur, area, date_of(today), &labels); } else { self.close_cust(true); } return Act::Redraw; }
+            KeyName::Tab => {
+                let order: Vec<CFoc> = [Some(CFoc::N), (c.ends == 2).then_some(CFoc::Count), (c.ends == 1).then_some(CFoc::Until)].into_iter().flatten().collect();
+                let at = order.iter().position(|f| *f == c.focus).unwrap_or(0);
+                c.focus = order[if mods.shift { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
+                return Act::Redraw;
+            }
+            _ => {}
+        }
+        let digits = typed.is_none_or(|t| t.chars().all(|ch| ch.is_ascii_digit()));
+        match c.focus {
+            CFoc::N => { if digits { let _ = c.n.key(name, mods, typed, true, false); } }
+            CFoc::Count => { if digits { let _ = c.count.key(name, mods, typed, true, false); } }
+            CFoc::Until => { c.until.key(name, mods, ur, area, date_of(today), &labels); }
+        }
+        Act::Redraw
+    }
+
+    /// The custom dialog, over the editor.
+    fn draw_cust(&mut self, p: &mut Painter, pal: &Palette, win: Rect, focused: bool) {
+        let labels = self.labels();
+        let Some(mut c) = self.cust.take() else { return };
+        p.fill_a(win, [0, 0, 0], if pal.dark { 0.35 } else { 0.2 });
+        let rows = 2 + usize::from(c.unit == 1 || c.unit == 2);
+        let body_h = 24.0 + 24.0 + rows as f32 * (ROW + GAP) + 8.0;
+        let c0 = overlay::dialog_card(CUST_W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
+        let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
+        let foot = overlay::draw_dialog_card(p, pal, card);
+        let x0 = card.x + overlay::DIALOG_PAD;
+        let mut y = card.y + overlay::DIALOG_PAD;
+        p.text(Face::Semibold, 15.0, x0, y + 10.0, "Custom repeat", pal.text, card.w);
+        y += 36.0;
+        // every N unit
+        p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "Repeat every", pal.text, 100.0);
+        let nr = Rect::new(x0 + 96.0, y, 64.0, ROW);
+        field::draw(p, pal, nr, &mut c.n, field::Look { focused: c.focus == CFoc::N, ..Default::default() }, c.focus == CFoc::N && focused);
+        self.hits.push((EHit::CN, nr));
+        let n = Cust::number(&c.n, 999);
+        let unit_label = if n == 1 { UNITS[c.unit.min(3)].trim_end_matches('s').to_string() } else { UNITS[c.unit.min(3)].to_string() };
+        self.dropdown(p, pal, Rect::new(nr.right() + 8.0, y, 130.0, ROW), &unit_label, EHit::CUnit, None);
+        y += ROW + GAP;
+        if c.unit == 1 {
+            p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "On", pal.text, 90.0);
+            for i in 0..7 {
+                let r = Rect::new(x0 + 96.0 + i as f32 * 36.0, y, 32.0, ROW);
+                let on = c.days[i];
+                let hot = self.hover == Some(EHit::CDay(i));
+                if on { p.rbox(r, 16.0, pal.accent); } else { p.frame(r, 16.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3)); }
+                p.text_center(Face::Semibold, 12.0, r, DAY_LETTERS[i], if on { pal.on_accent } else { pal.text });
+                self.hits.push((EHit::CDay(i), r));
+            }
+            y += ROW + GAP;
+        } else if c.unit == 2 {
+            p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "On", pal.text, 90.0);
+            let d = c.start.date();
+            let label = if c.nth { format!("The {} {}", nth_name(nth_of(d)), d.format("%A")) } else { format!("Day {}", d.day()) };
+            self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 220.0, ROW), &label, EHit::CMonth, None);
+            y += ROW + GAP;
+        }
+        // ends
+        p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "Ends", pal.text, 90.0);
+        self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 130.0, ROW), ENDS[c.ends.min(2)], EHit::CEnds, None);
+        let ex = x0 + 96.0 + 130.0 + 8.0;
+        if c.ends == 1 {
+            self.until_r = Rect::new(ex, y, 150.0, ROW);
+            datepicker::draw(p, pal, self.until_r, &mut c.until, &labels, datepicker::Look { date_focused: c.focus == CFoc::Until && focused, ring: true, ..Default::default() });
+            self.hits.push((EHit::CUntil, self.until_r));
+        } else if c.ends == 2 {
+            let cr = Rect::new(ex, y, 64.0, ROW);
+            field::draw(p, pal, cr, &mut c.count, field::Look { focused: c.focus == CFoc::Count, ..Default::default() }, c.focus == CFoc::Count && focused);
+            self.hits.push((EHit::CCount, cr));
+            let k = Cust::number(&c.count, 9999);
+            p.text(Face::Ui, 13.0, cr.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
+        }
+        // the footer
+        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+        let sw = overlay::dialog_button_w(p, "Done");
+        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
+        let cw = overlay::dialog_button_w(p, "Cancel");
+        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
+        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(EHit::CCancel), self.pressed == Some(EHit::CCancel));
+        overlay::draw_dialog_button(p, pal, save, "Done", true, self.hover == Some(EHit::CDone), self.pressed == Some(EHit::CDone));
+        self.hits.push((EHit::CCancel, cancel));
+        self.hits.push((EHit::CDone, save));
+        if c.until.is_open() && c.ends == 1 {
+            let td = date_of(self.today);
+            let hov = c.until.calendar_layout().zip(c.until.calendar()).and_then(|(l, cc)| l.hit(cc, if labels.first_weekday < 7 { labels.first_weekday } else { 0 }, self.ptr.0, self.ptr.1));
+            datepicker::draw_popup(p, pal, &c.until, &labels, td, hov.filter(|h| matches!(h, CalendarHit::Day(_) | CalendarHit::Previous | CalendarHit::Next)), false);
+        }
+        self.cust = Some(c);
     }
 
     fn deletable(&self) -> bool { self.event.is_some() }
@@ -358,6 +675,11 @@ impl Editor {
             if let Some(EHit::Choice(i)) = h { self.choose(d.kind, i); }
             return Act::Redraw;
         }
+        if self.cust.is_some() { return self.cust_press(x, y); }
+        if let Some(EHit::Sugg(i)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) {
+            self.pick_suggestion(i);
+            return Act::Redraw;
+        }
         // an open calendar takes the press first
         let today = Self::today_date(self.area_today());
         let labels = self.labels();
@@ -386,7 +708,7 @@ impl Editor {
             }
             Some(EHit::Title) => { self.focus = Foc::Title; }
             Some(EHit::Location) => { self.focus = Foc::Location; }
-            Some(EHit::Guests) => { self.focus = Foc::Guests; }
+            Some(EHit::Guests) => { self.focus = Foc::Guests; let (l, f) = (self.guest_layout.clone(), self.guest_frame); self.guest_tf.press(&l, f, x, y); }
             Some(EHit::Notes) => { self.focus = Foc::Notes; }
             _ => {}
         }
@@ -398,8 +720,11 @@ impl Editor {
 
     pub fn release(&mut self, x: f32, y: f32) -> Act {
         self.ptr = (x, y);
+        if self.cust.is_some() { return self.cust_release(x, y); }
         self.start.release(self.start_r, x, y);
         self.end.release(self.end_r, x, y);
+        let l = self.guest_layout.clone();
+        if let tokenfield::Outcome::Removed(i, _) = self.guest_tf.release(&l, x, y) { if i < self.guests.len() { self.guests.remove(i); } }
         let Some(p) = self.pressed.take() else { return Act::Redraw };
         let over = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         if over.as_ref() != Some(&p) { return Act::Redraw; }
@@ -415,7 +740,6 @@ impl Editor {
             EHit::Reminder(i) => self.open_drop(DropKind::Reminder(Some(i))),
             EHit::AddReminder => self.open_drop(DropKind::Reminder(None)),
             EHit::RemoveReminder(i) => { self.touch_reminders(); if i < self.rows.len() { self.rows.remove(i); } }
-            EHit::RemoveGuest(i) => { if i < self.guests.len() { self.guests.remove(i); } }
             _ => {}
         }
         Act::Redraw
@@ -452,7 +776,8 @@ impl Editor {
 
     fn open_drop(&mut self, kind: DropKind) {
         let anchor = self.hits.iter().find(|(h, _)| match (kind, h) {
-            (DropKind::Calendar, EHit::Cal) | (DropKind::Repeat, EHit::Repeat) | (DropKind::FreeBusy, EHit::FreeBusy) | (DropKind::Reminder(None), EHit::AddReminder) => true,
+            (DropKind::Calendar, EHit::Cal) | (DropKind::Repeat, EHit::Repeat) | (DropKind::FreeBusy, EHit::FreeBusy) | (DropKind::Reminder(None), EHit::AddReminder)
+            | (DropKind::CUnit, EHit::CUnit) | (DropKind::CMonth, EHit::CMonth) | (DropKind::CEnds, EHit::CEnds) => true,
             (DropKind::Reminder(Some(i)), EHit::Reminder(j)) => i == *j,
             _ => false,
         }).map(|(_, r)| *r).unwrap_or_default();
@@ -460,10 +785,16 @@ impl Editor {
             DropKind::Calendar => (self.cals.iter().map(|c| c.1.clone()).collect(), self.cal),
             DropKind::Repeat => {
                 let mut v: Vec<String> = REPEATS.iter().map(|s| s.to_string()).collect();
-                if let Some(r) = &self.custom { v.push(format!("Custom: {}", r.summary())); }
+                v.push(match &self.custom { Some(r) => format!("Custom: {}", r.summary()), None => "Custom\u{2026}".into() });
                 (v, self.repeat as usize)
             }
             DropKind::FreeBusy => (vec!["Show as busy".into(), "Show as free".into()], self.freebusy as usize),
+            DropKind::CUnit => (UNITS.iter().map(|s| s.to_string()).collect(), self.cust.as_ref().map_or(0, |c| c.unit)),
+            DropKind::CEnds => (ENDS.iter().map(|s| s.to_string()).collect(), self.cust.as_ref().map_or(0, |c| c.ends)),
+            DropKind::CMonth => {
+                let d = self.cust.as_ref().map_or(self.start_dt().date(), |c| c.start.date());
+                (vec![format!("Day {}", d.day()), format!("The {} {}", nth_name(nth_of(d)), d.format("%A"))], usize::from(self.cust.as_ref().is_some_and(|c| c.nth)))
+            }
             DropKind::Reminder(_) => {
                 let mut v: Vec<String> = PRESETS.iter().map(|&(value, unit)| reminders::row_label(&Row { value, unit, action: 0 })).collect();
                 if matches!(kind, DropKind::Reminder(Some(_))) { v.insert(0, "No reminder".into()); }
@@ -478,7 +809,10 @@ impl Editor {
             DropKind::Calendar => {
                 if i < self.cals.len() { self.cal = i; }
             }
-            DropKind::Repeat => { if i <= 5 { self.repeat = i as i32; if i == 5 && self.custom.is_none() { self.repeat = 0; } } }
+            DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else if i == 5 { self.open_cust(); } }
+            DropKind::CUnit => { if let Some(c) = self.cust.as_mut() { c.unit = i.min(3); if i == 1 && !c.days.iter().any(|d| *d) { c.days[c.start.weekday().num_days_from_monday() as usize] = true; } } }
+            DropKind::CEnds => { if let Some(c) = self.cust.as_mut() { c.ends = i.min(2); c.focus = match c.ends { 2 => CFoc::Count, 1 => CFoc::Until, _ => CFoc::N }; } }
+            DropKind::CMonth => { if let Some(c) = self.cust.as_mut() { c.nth = i == 1; } }
             DropKind::FreeBusy => self.freebusy = i as i32,
             DropKind::Reminder(None) => {
                 self.touch_reminders();
@@ -524,11 +858,13 @@ impl Editor {
             }
             return Act::Redraw;
         }
+        if self.cust.is_some() { return self.cust_key(name, mods, typed, today); }
         let labels = self.labels();
         let td = date_of(today);
         // a calendar open takes the keys
         if self.start.is_open() { let b = self.start.date(); let o = self.start.key(name, mods, self.start_r, self.area, td, &labels); if o == Outcome::Changed { self.after_start(b); } if o != Outcome::Unused { return Act::Redraw; } }
         if self.end.is_open() { let o = self.end.key(name, mods, self.end_r, self.area, td, &labels); if o != Outcome::Unused { return Act::Redraw; } }
+        if *name == KeyName::Escape && self.focus == Foc::Guests && !self.sug.is_empty() { self.sug.clear(); return Act::Redraw; }
         if *name == KeyName::Escape { return self.finish(EdAct::Close); }
         if *name == KeyName::Enter && mods.ctrl { return self.finish(EdAct::Save); }
         if *name == KeyName::Tab { self.tab(mods.shift); return Act::Redraw; }
@@ -540,11 +876,7 @@ impl Editor {
             Foc::Title => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Title, name, mods, typed); } }
             Foc::Location => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Location, name, mods, typed); } }
             Foc::Notes => { self.text_key(Foc::Notes, name, mods, typed); }
-            Foc::Guests => {
-                if *name == KeyName::Enter || (*name == KeyName::Char(',')) && typed.is_none() { self.add_guest(); }
-                else if *name == KeyName::Backspace && self.guest_field.is_empty() { self.guests.pop(); }
-                else { self.text_key(Foc::Guests, name, mods, typed); }
-            }
+            Foc::Guests => self.guest_key(name, mods, typed),
         }
         Act::Redraw
     }
@@ -556,9 +888,8 @@ impl Editor {
 
     fn text_key(&mut self, f: Foc, name: &KeyName, mods: Mods, typed: Option<&str>) {
         if f == Foc::Notes { return; }
-        let fld = match f { Foc::Title => &mut self.title, Foc::Location => &mut self.location, _ => &mut self.guest_field };
+        let fld = match f { Foc::Title => &mut self.title, _ => &mut self.location };
         let _ = fld.key(name, mods, typed, true, false);
-        if f == Foc::Guests { self.guest_field.clear_error(); }
     }
 
     fn stops(&self) -> Vec<Foc> {
@@ -571,10 +902,13 @@ impl Editor {
     }
 
     fn tab(&mut self, back: bool) {
+        if self.focus == Foc::Guests && !self.guest_tf.text().trim().is_empty() { self.add_guest(); }
         let s = self.stops();
         let at = s.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.prev_start = Some(self.start_dt());
         self.focus = s[if back { (at + s.len() - 1) % s.len() } else { (at + 1) % s.len() }];
+        self.guest_tf.focus_text();
+        self.refresh_suggestions();
     }
 
     // ---------------- drawing ----------------
@@ -600,8 +934,11 @@ impl Editor {
         let labels = self.labels();
         let td = date_of(today);
         let n_rows = self.rows.len().max(1);
-        let guest_lines = 1 + self.guests.len() / 5;
-        let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + ROW + guest_lines.saturating_sub(1) as f32 * (ROW + 4.0) + GAP + NOTES_H + 24.0 + if self.organizer && !self.guests.is_empty() { 30.0 } else { 0.0 }
+        // the guest field is as high as its chips need at the card's width
+        let card_w = W.min(win.w - 32.0).max(200.0);
+        let guest_lay = self.guest_tf.layout(p, Rect::new(0.0, 0.0, card_w - 2.0 * overlay::DIALOG_PAD - 32.0, ROW));
+        let guest_h = guest_lay.height.max(ROW);
+        let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + guest_h + GAP + NOTES_H + 24.0 + if self.organizer && !self.guests.is_empty() { 30.0 } else { 0.0 }
             + if self.error.is_some() { 24.0 } else { 0.0 };
         p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         let c0 = overlay::dialog_card(W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
@@ -681,26 +1018,15 @@ impl Editor {
         // guests
         self.icon_row(p, pal, x0, y, icons::PEOPLE);
         let gr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
-        // the chips stand in the row, the input after them (a wrapped row when they do not fit)
-        let mut gy = gr.y;
-        let mut gx = gr.x;
-        for i in 0..self.guests.len() {
-            let g = self.guests[i].clone();
-            let label = if g.name.is_empty() { g.email.clone() } else { g.name.clone() };
-            let w = (p.measure(Face::Ui, 12.0, &label) + 44.0).min(gr.w);
-            if gx + w > gr.right() - 140.0 && gx > gr.x { gx = gr.x; gy += ROW + 4.0; }
-            let chip = Rect::new(gx, gy + 4.0, w, 24.0);
-            p.frame(chip, 12.0, mix(pal.popup, pal.text, 0.05), pal.popup_line);
-            p.text(Face::Ui, 12.0, chip.x + 10.0, chip.cy(), &label, pal.text, w - 36.0);
-            let xr = Rect::new(chip.right() - 24.0, chip.y, 24.0, 24.0);
-            p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
-            self.hits.push((EHit::RemoveGuest(i), xr));
-            gx += w + 6.0;
-        }
-        let fr = Rect::new(gx, gy, (gr.right() - gx).max(120.0), ROW);
-        field::draw(p, pal, fr, &mut self.guest_field, field::Look { focused: self.focus == Foc::Guests, ..Default::default() }, self.focus == Foc::Guests && focused);
-        self.hits.push((EHit::Guests, Rect::new(gr.x, gr.y, gr.w, gy + ROW - gr.y)));
-        y = gy + ROW + GAP;
+        // the chips stand inside the field's frame (the toolkit's token field), wrapping when they do not fit
+        let lay = self.guest_tf.layout(p, gr);
+        let fr = Rect::new(gr.x, gr.y, gr.w, lay.height.max(ROW));
+        let hov_rm = match lay.hit(&self.guest_tf, fr, self.ptr.0, self.ptr.1) { tokenfield::Hit::Remove(i) => Some(i), _ => None };
+        tokenfield::draw(p, pal, fr, &mut self.guest_tf, &lay, tokenfield::Look { focused: self.focus == Foc::Guests && focused, hovered_remove: hov_rm, ..Default::default() }, self.focus == Foc::Guests && focused);
+        self.hits.push((EHit::Guests, fr));
+        self.guest_frame = fr;
+        self.guest_layout = lay;
+        y = fr.bottom() + GAP;
         if self.organizer && !self.guests.is_empty() {
             let rr = checkbox::rect(p, Rect::new(x0 + 28.0, y - 4.0, iw - 28.0, 28.0), "Send invitations to participants");
             let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), ..Default::default() };
@@ -744,11 +1070,35 @@ impl Editor {
         self.hits.push((EHit::Save, save));
         // popups last
         for pk in [&self.start, &self.end] {
-            if pk.is_open() {
+            if pk.is_open() && self.cust.is_none() {
                 let hov = pk.calendar_layout().zip(pk.calendar()).and_then(|(l, c)| l.hit(c, if labels.first_weekday < 7 { labels.first_weekday } else { 0 }, self.ptr.0, self.ptr.1));
                 datepicker::draw_popup(p, pal, pk, &labels, td, hov.filter(|h| matches!(h, CalendarHit::Day(_) | CalendarHit::Previous | CalendarHit::Next)), false);
             }
         }
+        if !self.sug.is_empty() && self.cust.is_none() {
+            let rows = self.sug.len();
+            let fr = self.guest_frame;
+            let h = rows as f32 * 40.0 + 8.0;
+            let mut r = Rect::new(fr.x, fr.bottom() + 2.0, fr.w.min(380.0), h);
+            if r.bottom() > self.area.bottom() - 8.0 { r.y = (fr.y - h - 2.0).max(8.0); }
+            p.shadow(r, 8.0, pal.dark);
+            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            for (i, s) in self.sug.clone().iter().enumerate() {
+                let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 40.0, r.w - 8.0, 40.0);
+                if self.hover == Some(EHit::Sugg(i)) || i == self.sug_at { p.rbox(row, 5.0, pal.hover); }
+                let sr = crate::chips::suggestion_row(s);
+                let av = Rect::new(row.x + 8.0, row.cy() - 14.0, 28.0, 28.0);
+                p.rbox(av, 14.0, mix(pal.on, pal.accent, 0.3));
+                p.text_center(Face::Semibold, 11.0, av, &sr.initials, pal.text);
+                if sr.detail.is_empty() { p.text(Face::Ui, 13.0, av.right() + 10.0, row.cy(), &sr.name, pal.text, row.right() - av.right() - 18.0); }
+                else {
+                    p.text(Face::Ui, 13.0, av.right() + 10.0, row.cy() - 8.0, &sr.name, pal.text, row.right() - av.right() - 18.0);
+                    p.text(Face::Ui, 11.5, av.right() + 10.0, row.cy() + 9.0, &sr.detail, pal.muted, row.right() - av.right() - 18.0);
+                }
+                self.hits.push((EHit::Sugg(i), row));
+            }
+        }
+        if self.cust.is_some() { self.draw_cust(p, pal, win, focused); }
         if let Some(d) = self.drop.clone() {
             let w = d.anchor.w.max(d.items.iter().map(|s| p.measure(Face::Ui, 13.0, s)).fold(0.0f32, f32::max) + 32.0);
             let h = d.items.len() as f32 * 30.0 + 8.0;
@@ -785,7 +1135,7 @@ mod tests {
         let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "Europe/Berlin".into(), None);
         e.title.field_mut().set_text("  Review  ");
         e.location.field_mut().set_text("Room 2");
-        e.guest_field.field_mut().set_text("bob@example.org");
+        e.guest_tf.field_mut().set_text("bob@example.org");
         assert!(e.save_out().is_some());
         let out = e.out();
         assert_eq!(out.form.calendar, "c1", "the default calendar, not the read-only one");
@@ -878,13 +1228,104 @@ mod tests {
         assert_eq!(d["recurrenceRules"][0]["frequency"], "weekly");
     }
 
+    fn people() -> Rc<Sources> {
+        Rc::new(Sources {
+            contacts: vec![("Ada Fernwood".into(), "ada@example.org".into()), ("Basil Quarry".into(), "basil@example.org".into())],
+            groups: vec![("g1".into(), "Project team".into(), vec![crate::recipients::Recipient { name: "Ada Fernwood".into(), email: "ada@example.org".into(), group: None },
+                crate::recipients::Recipient { name: "Basil Quarry".into(), email: "basil@example.org".into(), group: None }])],
+            recent: vec![],
+        })
+    }
+
+    #[test]
+    fn typing_a_guest_suggests_contacts_and_picking_makes_a_chip() {
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "UTC".into(), None);
+        e.set_sources(people());
+        e.focus = Foc::Guests;
+        for ch in "ad".chars() { e.key(&KeyName::Char(ch), Mods::default(), Some(&ch.to_string()), NaiveDate::default()); }
+        assert!(e.sug.iter().any(|s| s.email == "ada@example.org"), "{:?}", e.sug);
+        e.key(&KeyName::Enter, Mods::default(), None, NaiveDate::default());
+        assert_eq!(e.guests.len(), 1);
+        assert_eq!(e.guest_tf.tokens().collect::<Vec<_>>(), ["Ada Fernwood"]);
+        assert!(e.guest_tf.text().is_empty() && e.sug.is_empty());
+        // someone already a guest is not suggested again; a group adds its members
+        for ch in "ada".chars() { e.key(&KeyName::Char(ch), Mods::default(), Some(&ch.to_string()), NaiveDate::default()); }
+        assert_eq!(e.sug.iter().filter(|s| s.email == "ada@example.org").count(), 0);
+        e.sug = vec![Suggestion { name: "Project team".into(), email: String::new(), group: Some(("g1".into(), 2)) }];
+        e.pick_suggestion(0);
+        assert_eq!(e.guests.len(), 2, "Ada was there already");
+        // Backspace on an empty text takes the last chip into the keyboard, the next removes it
+        e.key(&KeyName::Backspace, Mods::default(), None, NaiveDate::default());
+        e.key(&KeyName::Backspace, Mods::default(), None, NaiveDate::default());
+        assert_eq!(e.guests.len(), 1);
+        assert_eq!(e.guest_tf.tokens().len(), 1);
+    }
+
+    #[test]
+    fn a_comma_turns_the_typed_address_into_a_chip() {
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "UTC".into(), None);
+        e.focus = Foc::Guests;
+        for ch in "zed@example.org,".chars() { e.key(&KeyName::Char(ch), Mods::default(), Some(&ch.to_string()), NaiveDate::default()); }
+        assert_eq!(e.guests.len(), 1);
+        assert_eq!(e.guests[0].email, "zed@example.org");
+    }
+
+    #[test]
+    fn the_custom_repeat_dialog_writes_its_rule() {
+        // Friday 2026-11-27 is the fourth Friday and the last one of the month
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        e.choose(DropKind::Repeat, 5);
+        assert!(e.cust.is_some());
+        let r = e.custom_rule().unwrap();
+        assert_eq!((r.freq.as_str(), r.interval), ("weekly", 1));
+        assert_eq!(r.by_day, vec![(chrono::Weekday::Fri, None)], "the start's weekday");
+        {
+            let c = e.cust.as_mut().unwrap();
+            c.n.field_mut().set_text("2");
+            c.days[0] = true;
+            c.ends = 2;
+            c.count.field_mut().set_text("6");
+        }
+        e.close_cust(true);
+        let f = e.form();
+        assert_eq!(f.repeat, 5);
+        let rule = f.custom.clone().unwrap();
+        assert_eq!(rule.summary(), "Every 2 weeks on Mon, Fri \u{b7} 6 occurrences");
+        let (d, _) = ce::build_data(&f, None, None);
+        assert_eq!(d["recurrenceRules"][0]["interval"], 2);
+        assert_eq!(d["recurrenceRules"][0]["count"], 6);
+        // reopened, the dialog shows what was set
+        e.choose(DropKind::Repeat, 5);
+        let c = e.cust.as_ref().unwrap();
+        assert_eq!((c.unit, c.ends, c.days), (1, 2, [true, false, false, false, true, false, false]));
+        e.close_cust(false);
+        assert_eq!(e.repeat, 5, "cancel keeps the rule");
+        // monthly on the nth weekday, until a date
+        e.choose(DropKind::Repeat, 5);
+        {
+            let c = e.cust.as_mut().unwrap();
+            c.unit = 2;
+            c.nth = true;
+            c.ends = 1;
+            c.until.set_date(Some(date_of(NaiveDate::from_ymd_opt(2027, 6, 30).unwrap())));
+        }
+        let r = e.custom_rule().unwrap();
+        assert_eq!(r.by_day, vec![(chrono::Weekday::Fri, Some(-1))]);
+        assert_eq!(r.until, Some(dt("2027-06-30T14:00:00")));
+        assert!(r.summary().contains("last Friday"), "{}", r.summary());
+        // a plain preset takes the custom rule away
+        e.close_cust(false);
+        e.choose(DropKind::Repeat, 2);
+        assert_eq!((e.repeat, e.custom.is_none()), (2, true));
+    }
+
     #[test]
     fn a_bad_address_stays_in_the_field() {
         let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "UTC".into(), None);
-        e.guest_field.field_mut().set_text("not an address");
+        e.guest_tf.field_mut().set_text("not an address");
         assert!(e.save_out().is_none());
-        assert!(e.guest_field.error().is_some());
-        e.guest_field.field_mut().set_text("a@example.org, b@example.org");
+        assert!(e.error.is_some());
+        e.guest_tf.field_mut().set_text("a@example.org, b@example.org");
         assert!(e.save_out().is_some());
         assert_eq!(e.guests.len(), 2);
     }

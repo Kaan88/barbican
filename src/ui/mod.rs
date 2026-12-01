@@ -27,6 +27,7 @@ pub mod files_page;
 pub mod calendar_page;
 pub mod calendar_editor;
 pub mod demo_cal;
+pub mod task_panel;
 pub mod demo;
 pub mod demo_mock;
 pub mod desk;

@@ -292,6 +292,9 @@ pub struct TaskItem {
     pub priority: i32,
     pub list: String,
     pub color: Color,
+    /// What the panel edits.
+    pub form: TaskForm,
+    pub repeat_text: String,
 }
 
 /// The Tasks view: the tasks of `events` outside `hidden` calendars that `filter` (see
@@ -316,6 +319,7 @@ pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::H
             priority: priority_level(t["priority"].as_i64().unwrap_or(0)),
             list: cals.iter().find(|c| c["id"] == cal.as_str()).and_then(|c| c["name"].as_str()).unwrap_or("").into(),
             color: calendar::color_for(cals, &cal),
+            form: task_form(Some(t)), repeat_text: task_repeat_text(t),
         }
     }).collect();
     (rows, counts)
@@ -384,10 +388,19 @@ pub struct TaskForm {
     pub priority: i32,
     /// 0 needs action, 1 in process, 2 completed, 3 cancelled
     pub progress: i32,
-    /// 0 none, 1 daily, 2 weekly, 3 monthly, 4 yearly
+    /// 0 none, 1 daily, 2 weekly, 3 monthly, 4 yearly, 5 a custom rule (kept as it is)
     pub repeat: i32,
     /// index into the reminder choices (0 none)
     pub alert: i32,
+    /// The steps (a checklist): title and done.
+    pub steps: Vec<(String, bool)>,
+    /// The task list (calendar id, namespaced).
+    pub list: String,
+}
+
+/// The steps a task carries (`checklist`: title and done each).
+pub fn task_steps(t: &Value) -> Vec<(String, bool)> {
+    t["checklist"].as_array().map(|a| a.iter().filter_map(|s| Some((s["title"].as_str()?.to_string(), s["done"] == true))).collect()).unwrap_or_default()
 }
 
 /// The editor's fields of a task (`None`: a new one).
@@ -404,9 +417,35 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
         due_time: due.filter(|_| timed).map(|d| d.format("%H:%M").to_string()).unwrap_or_else(|| "09:00".into()),
         priority: priority_level(t["priority"].as_i64().unwrap_or(0)),
         progress: match t["progress"].as_str() { Some("in-process") => 1, Some("completed") => 2, Some("cancelled") => 3, _ => 0 },
-        repeat: match t["recurrenceRules"][0]["frequency"].as_str().unwrap_or("") { "daily" => 1, "weekly" => 2, "monthly" => 3, "yearly" => 4, _ => 0 },
+        repeat: match t["recurrenceRules"].as_array().and_then(|a| a.first()).map(Rule::parse) {
+            None => 0,
+            Some(r) if r.is_simple() => match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 },
+            Some(_) => 5,
+        },
         alert: alert.and_then(|ms| TASK_ALERT_MIN.iter().position(|m| *m >= 0 && *m * 60_000 == -ms)).unwrap_or(0) as i32,
+        steps: task_steps(t),
+        list: calendar::first_calendar(t),
     }
+}
+
+/// How a custom repeat of a task reads ("Every 2 weeks on Mon"), empty for none or a plain one.
+pub fn task_repeat_text(t: &Value) -> String {
+    t["recurrenceRules"].as_array().and_then(|a| a.first()).map(Rule::parse).filter(|r| !r.is_simple()).map(|r| r.summary()).unwrap_or_default()
+}
+
+/// What changed between two states of the task editor, as an update: only the fields that differ
+/// (a custom repeat the person did not touch stays on the server), the steps as `checklist`, a
+/// moved task as `calendarIds` (still namespaced: the writer takes the account off).
+pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value> {
+    let fields = |f: &TaskForm| task_fields(&f.title, &f.notes, &f.due_date, f.has_time.then_some(f.due_time.as_str()), f.priority, f.progress, f.repeat, f.alert, tz).unwrap_or_default();
+    let (a, mut b) = (fields(old), fields(new));
+    b.retain(|k, v| a.get(k) != Some(v));
+    if new.title.trim().is_empty() { b.remove("title"); }
+    if new.steps != old.steps {
+        b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
+    }
+    if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
+    b
 }
 
 /// The task the editor holds, as JSCalendar Task fields (null clears on an edit).
@@ -435,7 +474,8 @@ pub fn task_fields(title: &str, notes: &str, due: &str, time: Option<&str>, prio
     }
     m.insert("priority".into(), json!([0, 1, 5, 9][priority.clamp(0, 3) as usize]));
     m.insert("progress".into(), json!(["needs-action", "in-process", "completed", "cancelled"][progress.clamp(0, 3) as usize]));
-    m.insert("recurrenceRules".into(), match repeat { 1..=4 => json!([Rule::simple(["daily", "weekly", "monthly", "yearly"][repeat as usize - 1]).to_json()]), _ => Value::Null });
+    // 5 is a custom rule the editor does not hold: it stays out
+    if repeat != 5 { m.insert("recurrenceRules".into(), match repeat { 1..=4 => json!([Rule::simple(["daily", "weekly", "monthly", "yearly"][repeat as usize - 1]).to_json()]), _ => Value::Null }); }
     let mins = TASK_ALERT_MIN[alert.clamp(0, 6) as usize];
     m.insert("alerts".into(), if mins < 0 || due.is_empty() { Value::Null } else {
         json!({"alert1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": if mins == 0 { "PT0S".to_string() } else { format!("-PT{mins}M") }, "relativeTo": "end"}, "action": "display"}})
@@ -1004,6 +1044,53 @@ mod tests {
         assert!(f["due"].is_null() && f["alerts"].is_null());
         assert_eq!(f["progress"], "completed");
         assert!(task_fields("x", "", "20-11", None, 0, 0, 0, 0, "UTC").is_err());
+    }
+
+    #[test]
+    fn a_task_edit_sends_only_what_changed() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Book the lake house", "due": "2026-11-25T17:00:00", "timeZone": "Europe/Berlin", "showWithoutTime": false,
+            "priority": 5, "progress": "needs-action", "calendarIds": {"c1": true}, "description": "Deposit is 30%.",
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 2}],
+            "checklist": [{"title": "Check the terms", "done": true}, {"title": "Pay the deposit", "done": false}]});
+        let old = task_form(Some(&t));
+        assert_eq!(old.repeat, 5, "a custom repeat is kept as it is");
+        assert_eq!(old.steps, vec![("Check the terms".to_string(), true), ("Pay the deposit".to_string(), false)]);
+        assert_eq!(old.list, "c1");
+        assert_eq!(task_repeat_text(&t), "Every 2 weeks");
+        assert!(task_patch(&old, &old, "Europe/Berlin").is_empty(), "nothing changed, nothing sent");
+        // a step ticked, a step added: the whole checklist, nothing else (the custom repeat stays)
+        let mut f = old.clone();
+        f.steps[1].1 = true;
+        f.steps.push(("Send the address".into(), false));
+        let p = task_patch(&old, &f, "Europe/Berlin");
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["checklist"]);
+        assert_eq!(p["checklist"][2], json!({"title": "Send the address", "done": false}));
+        // the last step removed clears the property
+        let mut f = old.clone();
+        f.steps.clear();
+        assert!(task_patch(&old, &f, "UTC")["checklist"].is_null());
+        // priority, the due date without a time, the list, completion and "Never"
+        let mut f = old.clone();
+        f.priority = 1;
+        f.due_date = "2026-11-27".into();
+        f.has_time = false;
+        f.list = "c2".into();
+        f.progress = 2;
+        f.repeat = 0;
+        f.title = "  ".into();
+        let p = task_patch(&old, &f, "Europe/Berlin");
+        assert_eq!(p["priority"], 1);
+        assert_eq!(p["due"], "2026-11-27T00:00:00");
+        assert_eq!(p["showWithoutTime"], true);
+        assert_eq!(p["calendarIds"], json!({"c2": true}));
+        assert_eq!(p["progress"], "completed");
+        assert!(p["recurrenceRules"].is_null() && p.contains_key("recurrenceRules"), "Never takes the custom rule off");
+        assert!(!p.contains_key("title"), "an empty title is not written");
+        // a time goes in with the zone
+        let mut f = old.clone();
+        f.due_time = "09:30".into();
+        let p = task_patch(&old, &f, "Europe/Berlin");
+        assert_eq!(p["due"], "2026-11-25T09:30:00");
     }
 
     #[test]

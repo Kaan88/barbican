@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Calendar: tasks can be edited in the side panel (title, done, due date and time, priority, list, repeat, steps, notes) and the Tasks sidebar lists the task lists; the event editor has a custom repeat dialog, guest chips inside the field and guest suggestions from your contacts; repeating events now count in invitations (cancel, counter proposals) and reminders.
 - Calendar: the Calendar screen is back on the new interface with Day, Week, Month, Agenda and Tasks views, today and previous/next, a mini month, a calendar list with show/hide, an event editor (title, calendar, all day, start and end, repeat, reminders, place, guests, notes), and create, edit, drag to move and delete, asking which events when one repeats.
 - The quoted history of a reply (Gmail, Apple Mail, Thunderbird, Outlook, and "On ... wrote:" in plain text) is folded behind a "••• Show quoted text" toggle in the reader; a click opens it in place.
 - Replies and forwards open under the message in the reading pane (setting replyUnderMessage, on by default), with the list beside them; the expand button opens the full composer, and sending, undo send, scheduling and the send warnings work as before. The composer has a priority button (High or Low adds X-Priority and Importance), and an @ in the body offers the message's people and contacts (recipientMentionsEnabled, mentionAddsRecipientTo); a contact you pick is added to To or Cc.
