@@ -1,0 +1,25 @@
+# A2 banners (F/mail-reader-banners): x 742, one-line bar 46, no accent-filled buttons.
+mock = "mail-reader-banners"
+theme = "light"
+demo = "mockups-banners"
+steps = ["open 0", "sleep 1.5"]
+
+[[probe]]
+id = "A2.banner-x"
+pkg = "A2"
+kind = "edge"
+axis = "x"
+line = 230
+from = 670
+to = 800
+expect = 742
+tol = 2
+
+[[probe]]
+id = "A2.no-accent-button"
+pkg = "A2"
+kind = "absent"
+rect = [742, 196, 1256, 400]
+token = "--accent"
+ctol = 3
+max = 20

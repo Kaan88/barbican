@@ -20,9 +20,22 @@ pub fn allowed(asked: bool, automation: bool, profile: &str) -> bool {
 
 /// This process runs on the demo source.
 pub fn enabled() -> bool {
-    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1");
+    let asked = std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "1" || v == "mockups" || v == "mockups-banners");
     allowed(asked, crate::automation::enabled(), crate::profile::current())
 }
+
+/// The mockup data set runs (`BARBICAN_DEMO=mockups`, `demo_mock`): the first account's Inbox,
+/// folders and tags are what `docs/mockups/` shows.
+pub fn mockups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups" || v == "mockups-banners") && enabled())
+}
+
+/// The mockup set with every reader banner on its first message (`BARBICAN_DEMO=mockups-banners`,
+/// for the banners mockup only): spam, remote images, a read receipt and an invitation.
+pub fn mockup_banners() -> bool { mockups() && std::env::var("BARBICAN_DEMO").is_ok_and(|v| v == "mockups-banners") }
+
+fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 
 /// A made-up account.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +92,7 @@ const TREE: [Spec; 20] = [
 /// The second and third accounts get smaller trees: the first few folders, fewer messages.
 fn tree_of(account: usize) -> Vec<Spec> {
     match account {
+        0 if mockups() => super::demo_mock::TREE.iter().map(|&(k, n, p, r, c, _)| (k, n, p, r, c)).collect(),
         0 => TREE.to_vec(),
         _ => TREE.iter().filter(|s| s.3 != "" || ["projects", "receipts", "q3"].contains(&s.0))
             .map(|&(k, n, p, r, c)| (k, n, p, r, c / (account * 3))).collect(),
@@ -91,7 +105,9 @@ fn mailbox_id(account: usize, key: &str) -> String { format!("a{account}-{key}")
 pub fn mailboxes(account: usize) -> Vec<Value> {
     tree_of(account).iter().enumerate().map(|(i, &(key, name, parent, role, n))| {
         let id = mailbox_id(account, key);
-        let unread = (0..n).filter(|&k| !seen(account, &id, k, role)).count();
+        let mut unread = (0..n).filter(|&k| !seen(account, &id, k, role)).count();
+        // the mockups' counts (12 in the Inbox, 2 drafts, 3 in Spam)
+        if mockups() && account == 0 { unread = super::demo_mock::TREE.iter().find(|t| t.0 == key).map(|t| t.5).unwrap_or(unread); }
         json!({
             "id": id,
             "name": name,
@@ -183,6 +199,7 @@ fn gap_secs(n: usize) -> i64 { (2 * 365 * 24 * 3600 / n.max(1) as i64).clamp(600
 /// Message `k` (0 is the newest) of a folder, as Email/get returns it, received relative to
 /// `now` (seconds since the epoch).
 pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
+    if account == 0 && is_mock_inbox(mailbox) && k < super::demo_mock::ROWS.len() { return super::demo_mock::message(k, mailbox, now); }
     let role = role_of(account, mailbox);
     let n = total(account, mailbox);
     let gap = gap_secs(n);
@@ -288,6 +305,7 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
     let k: usize = k.parse().ok()?;
     let account: usize = mailbox.strip_prefix('a')?.split('-').next()?.parse().ok()?;
     if k >= total(account, mailbox) { return None; }
+    if account == 0 && is_mock_inbox(mailbox) { return Some(super::demo_mock::body(k, mailbox, now)); }
     let mut m = message(account, mailbox, k, now);
     let r = seed(account, mailbox, k, 3);
     let from = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
@@ -417,7 +435,7 @@ fn special_html(m: &Value, k: usize, me: &str) -> Option<String> {
 /// The invitation of the demo's invite message (the event as the server would read it).
 pub fn invite_event(id: &str, now: i64) -> Option<Value> {
     let (mailbox, k) = id.rsplit_once("-m")?;
-    if k != "2" || !mailbox.ends_with("-inbox") { return None; }
+    if !mailbox.ends_with("-inbox") || (k != "2" && !(k == "0" && mockup_banners())) { return None; }
     let at = chrono::DateTime::from_timestamp(now + 3 * 24 * 3600, 0)?.format("%Y-%m-%dT10:00:00").to_string();
     Some(json!({"title": "Design review", "start": at, "duration": "PT1H", "timeZone": "Etc/UTC",
         "locations": {"l1": {"name": "Room 3.14, third floor"}},
@@ -471,6 +489,8 @@ pub fn long_message(bytes: usize, now: i64) -> Value {
 pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
     let needle = text.trim().to_lowercase();
     if needle.is_empty() { return Vec::new(); }
+    let parsed = crate::gsearch::parse(text);
+    if parsed.has_operators { return search_terms(account, &parsed, now); }
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
     for (key, ..) in tree_of(account) {
         let id = mailbox_id(account, key);
@@ -478,6 +498,36 @@ pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
             let m = message(account, &id, k, now);
             let hay = [&m["subject"], &m["preview"], &m["from"][0]["name"], &m["from"][0]["email"]];
             if hay.iter().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&needle))) {
+                let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
+                hits.push((at, id.clone(), k));
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
+/// The messages the query syntax finds (`from:`, `subject:`, `has:attachment`, `is:unread`,
+/// `is:starred`, `after:`, `before:`; the other words must each be in the subject, the preview or
+/// the sender), newest first: the server's filter, for the demo.
+fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64) -> Vec<(String, usize)> {
+    let mut hits: Vec<(i64, String, usize)> = Vec::new();
+    let has = |v: &Value, s: &str| v.as_str().is_some_and(|x| x.to_lowercase().contains(&s.to_lowercase()));
+    for (key, ..) in tree_of(account) {
+        let id = mailbox_id(account, key);
+        for k in 0..total(account, &id) {
+            let m = message(account, &id, k, now);
+            let f = &m["from"][0];
+            let day = m["receivedAt"].as_str().unwrap_or("").get(..10).unwrap_or("").to_string();
+            let ok = p.terms.iter().all(|t| [&m["subject"], &m["preview"], &f["name"], &f["email"]].iter().any(|v| has(v, t)))
+                && p.mail.from.as_ref().is_none_or(|s| has(&f["name"], s) || has(&f["email"], s))
+                && p.mail.subject.as_ref().is_none_or(|s| has(&m["subject"], s))
+                && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
+                && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
+                && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)
+                && p.mail.after.as_ref().is_none_or(|a| day.as_str() >= a.as_str())
+                && p.mail.before.as_ref().is_none_or(|b| day.as_str() <= b.as_str());
+            if ok {
                 let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
                 hits.push((at, id.clone(), k));
             }
@@ -507,6 +557,7 @@ pub fn page(account: usize, mailbox: &str, pos: usize, n: usize, now: i64) -> Li
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
+    if account == 0 && is_mock_inbox(mailbox) { threads = super::demo_mock::thread_sizes(mailbox); }
     ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
 }
 

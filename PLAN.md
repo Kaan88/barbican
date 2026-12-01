@@ -871,3 +871,68 @@ Measured on the mockshot pairs (`../v24-f-shots/`), light and dark. Probes: file
 - Not built: upload conflict dialog (the app has no conflict prompt: a taken name gets a number; owner has not decided), file preview / lightbox (files-preview), thumbnails for pictures (tiles show the type icon), the people avatars in the Shared column and the people rows in Details (needs Principal names; the column shows a people icon), a Share button (public links wait for plugins), multi-select (check boxes mirror the single selection; the actions are single-item), a New menu (New = new folder).
 - Left over: the title search says "Search mail" in Files; the Folders order is alphabetical (mock: Projects first); sizes use the app's binary units ("2 GB of 9.3 GB").
 - Toolkit asks: table header (a) hairline between columns full height as the mock's `border-right`, now inset 7; (b) sort mark: the mock draws `ic-up` 12 px, the toolkit draws its SORT glyph; opt-in `SortMark::Chevron`. `table::draw_row_fill` squares: the mock's rows have radius 5 (pane::draw_row_fill used instead); opt-in `Selection::Rounded(5)`. propgrid: mock `.kv` has a fixed 96 px label column, 12 gap and 24 pitch, toolkit takes the widest label, gap 16: opt-in `PropGrid::with_columns(label_w, gap)`; the kv is drawn by hand. Subtle buttons: icon ink is muted in the mock, the label's in the toolkit.
+
+## v24-a mail and densities (2026-12-01)
+
+* `BARBICAN_DEMO=mockups` (automation, throwaway profile only; `1` is unchanged): `ui/demo_mock.rs`
+  has the 12 inbox rows of the mail mockups (senders, subjects, previews, times, tags, unread, stars,
+  clips, thread counts), the folder tree and counts (Inbox 12, Drafts 2, Spam 3, Projects 4,
+  Offsite 1), the tags (Work, Urgent, Receipts, Travel, News, Family) and Ada Fernwood's open
+  message (quote, 3 attachment cards, picture built in, no banner). Account 0 only. mockshot runs
+  `mail-*` mocks on it (a probe file may say `demo = "1"`: mail-thread does).
+* Densities: probe files `mail-densities-{xc,regular,comfortable}` beside `mail-densities`
+  (compact). One-line rows: the sender column is 160 px always (the subjects line up; the old code
+  shrank it per row), marks 25 px apart and 12 from the time (kit `.mrow.dense` gap 12).
+* List date label "Yesterday" / weekday (mock) instead of "Mon 18:20" in the default format.
+* List pane 381 wide (splitter 665 with the sidebar's own 1 px), date heading 3 px up, reader
+  subject 2 px down. `tools/mockshot/measure.py OUT SCREEN NAME x0 y0 x1 y1 [@ ay0 ay1]..` prints ink
+  runs of a band in the mock and the app.
+* A5.icon-tile: the app lacked the element (it drew two lines of text). The reader now draws the
+  mockup's summary: stacked cards, "N emails selected", "From ...", Archive / Delete / Mark as read /
+  Move to / Tag buttons (they do what the selection bar does) and the key hints.
+* Probes fixed: A2.subject-size (the mock's own subject, 393), A1 on the mockup message, the tag
+  probe opens the menu with `tool tag`.
+* Left: the mock's rows are 76 or 78 high (a chip row is taller), the toolkit list has one row
+  height; panes have a 1 px top border in the mock (y 40) the app lacks; the list/sidebar edge is
+  1 px left (sidebar, v24-b); reader: no tag chip after the subject, no quote bar, star tile, "Save to
+  Files", the cards' more button; the paragraph gaps (plain text vs HTML in the mock). mail-tag: the
+  menu opens (`shell` says so) but the capture does not show it, so B5.flyout-w cannot pass.
+  mail-thread A4.card-h (40 vs 48) was already failing.
+
+### v24-a lane D (2026-12-01)
+
+Done: reader tag chip, star tile, quote bar, attachment more button, banners in the body column (toolkit inline actions, invitation last), card fill, 1 px content top border, toolbar groups and widths from the kit, Move picker as a flyout under the Move button (300 wide), tag menu 260 wide. Probes: mail-3pane 18, -light 6, -a1 5, multiselect 2, densities 1 each, attachments 1, banners 2, tag 1, move 2.
+
+Left, with reasons:
+- Row height 76 (no chip row) vs 78 (chip row): the toolkit list has one fixed row height. Toolkit ask: in `list::rows` / `sections` an opt-in per-row height callback (`row_h(i) -> f32`, default the fixed height) so a row with a chip line can be 2 px taller; today every row is 78 or every row 76.
+- Tag and Move flyouts: toolkit at 201a373 has no menu `heading`, `two_line`, `lead` colour dot, `multi_check` or `keeps_open`; the tag flyout's header, filter field and "Manage tags" need them. The Move picker has no filter field or "New folder" yet (no action behind them).
+- Not started (no probe files, not built): mail-context-menu, mail-search-filters, mail-search-suggestions, mail-command-palette (Barbican has no command palette), mail-shortcuts (no `?` sheet), mail-focus (the focus layout exists: mailLayout=focus; needs a probe and pass).
+- mail-thread: A4.card-h 40 vs 48 still fails (1/2).
+- Save to Files: backend `reader::save_to_files` exists, no UI flow.
+- Sidebar 1 px narrow and rail gaps: v24-b.
+
+### v24-a lane D part 2 (2026-12-01)
+
+Done: mail-thread (cards 50 px with 8 gap, "N more messages" between hairlines, the open message a card with reply and more, quick reply bar, count after the chip; the mockups demo has the six-message "Server move checklist" on row 8 via `demo_mock::thread_extra`); tag flyout from toolkit rows (`new_marked`, `multi_check` keeping the menu open through `Menu::activate` / `menu_keep`, colour dots painted over a ring icon by `paint_tag_dots`, Create / Manage tags open Settings > organize); empty / loading / error panes (`ui/states.rs`; list skeleton, reader skeleton, empty tile + keycaps, "Go to Archive", the offline bar and error pane); automation `state off|empty|loading|error` (automation only) and `ctx at X Y`; context menu in the mock's order with Delete in the error ink and "Find emails from"; probe files mail-context-menu, -focus, -search-filters, -search-suggestions, light variants of banners, attachments, tag, move, shell-error and -loading.
+
+Left, with reasons:
+- Tag flyout: no filter field (the toolkit menu has no field row; ask: a `Menu` header slot for a text field), ticks are check marks not tick boxes, the dot and label columns are the toolkit's fixed 18 / 20 / 18 (mock 21 / 40 / 52).
+- Move picker is the app's own panel (not a toolkit menu): no filter field, "New folder", chevrons or accent bar yet.
+- Context menu: no Pin, Rules or the Move / Tag cascades with "Recent" (Move to and Tag open their dialog / flyout); hints show the real keys (Shift+R) where the mock shows letters.
+- mail-search-suggestions: the dropdown (chip row, People, Recent, Advanced search) is not drawn at all (`search_ui::suggestions` has the data); B9.popup-w fails until it is. mail-search-filters: no Filters button, chip row or Filters panel (Bulwark advanced search); the results head says "Results for ..." with tabs.
+- mail-command-palette and mail-shortcuts: Barbican has neither; not built.
+- Thread: collapsed dates read "25 Nov 03:03" (mock "Thu"), avatar tile colours are hashed (mock teal), the open card has no "Show quoted text" fold, toolbar shows labels (mock thread is icon only). The list is 1 px wide of the mock in the focus layout (rows 2 px narrower), row height 76 / 78 (toolkit).
+- The error pane is a picture (Try again / Retry now do nothing); the app has no real "not connected" pane yet.
+- Sidebar 1 px narrow: v24-b.
+
+### v24-a lane D part 3 (2026-12-01)
+
+Done: the error pane's "Try again" and the offline bar's "Retry now" are real (`Shell::retry_now`: the forced picture goes, folders, list and storage are asked for again; the demo says "Reloaded."). The search dropdown (`window/searching.rs`): operator chips, People, Recent searches (cross removes), Advanced search; Up/Down/Enter/Escape, a click picks; Ctrl+Shift+F opens Advanced search. Filters (results head: "Results", "N found in All folders", Filters button, removable chips, Clear all; the Filters panel writes only existing `gsearch` terms: `from:`, words, `after:` (Date steps Any time / Past week / month / year), `is:unread|read|starred`, `has:attachment`, keeps `to:`/`subject:`/`before:`/`in:`). `demo::search` honours the operators. Move picker: filter field, chevrons, accent bar, 28 px buttons. Thread: collapsed dates (time / Yesterday / weekday / day month), icon-only toolbar in a conversation.
+Left, with reasons:
+- Dropdown: the mock's "to" and "in:Archive" chips/rows are not built (`in:` takes trash/junk only; no "search mail to" in `search_history`); no row is lit at rest (the mock lights the first; Enter would hijack the typed search).
+- Filters panel: no "Search in" and no "Size" (gsearch has neither term; no new semantics), Date is a stepping control not a dropdown (the app has no `Dropdown` use yet; toolkit ask: none, wire `dropdown::Dropdown` + `draw_dropdown_menu`), From is a text field not a contact token; results head dropped the tabs and Refresh/More as the mock does (Read in the panel replaces the Unread tab). The chip row does not wrap.
+- Move picker: no "New folder" (folder creation is its own job); no match highlight in names.
+- Thread: no "Show quoted text" fold (the reader styles the quote, it has no fold); avatar colours still hashed.
+- Tag flyout / context menu / toolkit asks of part 2 unchanged.
+
+Review fixes (lane D part 3): the Move picker's keys, scroll and Enter use only the rows the filter shows (`Picker::step`, `chosen`); the mail view's click areas (Go to Archive, error pane buttons) are cleared each frame and gated on the mail view; dropdown hover only lights a row (Enter is the typed text unless an arrow key chose one); the Filters panel rewrites only the terms it owns (`compose`, tested), chips do not add an existing term; the selection summary follows the live selection and offers Mark as read / unread like the bar; tag flyout keys 1-9 toggle, reader tag chips refresh, server writes go through one ordered queue (`remote_queue`); the quick reply bar uses the account's name and names its recipients (it is Reply all); the results head has a More menu (Refresh, Select all, Mark all as read); collapsed thread dates use the list's label, so the date format and 12 hour settings apply (the setting exists: default = mockup style, relative, full), the list is unchanged.

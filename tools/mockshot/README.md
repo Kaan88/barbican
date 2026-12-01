@@ -15,7 +15,7 @@ on the app) and `report.md` (removed at the start of each run). Exit code 1 when
 a probe fails on the mock, a screen has no probes, a step answers `error`/`usage`/`no ...`/`timeout`,
 the screenshot fails, the window is not 1280x800 at scale 1 (never rescaled), or Barbican came to the front.
 
-The app runs with `BARBICAN_AUTOMATION=1 BARBICAN_DEMO=1` on profile `mockshot`, port 8893
+The app runs with `BARBICAN_AUTOMATION=1 BARBICAN_DEMO=1` (`BARBICAN_DEMO=mockups`, the mockups' own senders, folders, tags and open message, for the screens whose mock is `mail-*`; a probe file can say `demo = "1"` or `"mockups"`) on profile `mockshot`, port 8893
 (`--port`; when taken, the next free port: the tool connects only once `netstat` shows its own child
 listening, so it never drives or quits another app), on a fresh profile per screen, with APPDATA, LOCALAPPDATA, TEMP and the WebView2 folder under `--out/runtime`: never
 the real profile. It starts with SW_SHOWNOACTIVATE and is a background window; a watcher logs

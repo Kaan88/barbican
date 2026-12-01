@@ -1,0 +1,38 @@
+# B8 search results with filters (F/mail-search-filters). The app has no Filters button, chip row or
+# Filters panel yet (Bulwark's advanced search); these probes cover what the results list shares with the mock.
+# The demo's results are its own messages (content differs), so only geometry is checked.
+mock = "mail-search-filters"
+theme = "dark"
+demo = "mockups"
+steps = ["search contract from:hana has:attachment after:2020-01-01", "sleep 1", "filters", "sleep 0.5"]
+
+[[probe]]
+id = "B8.title-h"
+pkg = "B8"
+kind = "ink-height"
+rect = [299, 50, 345, 72]
+expect = 11
+tol = 1
+
+[[probe]]
+id = "B8.search-field"
+pkg = "B8"
+kind = "edge"
+axis = "x"
+line = 20
+from = 280
+to = 320
+delta = 20
+expect = 295
+tol = 2
+
+[[probe]]
+id = "B8.search-w"
+pkg = "B8"
+kind = "span"
+axis = "x"
+at = [500, 8]
+token = "--field"
+ctol = 6
+expect = 518
+tol = 4

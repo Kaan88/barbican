@@ -137,14 +137,13 @@ ctol = 4
 expect = 76
 tol = 1
 
-# subject 22 px: ink width of the demo's first subject, 'This week: twelve small tools worth a look', Segoe UI Semibold: 386 at 20 px, 420 at 22 (PIL metrics); the mock's 'Q3 planning: draft agenda for Thursday' is 393 at 22
+# subject 22 px: ink width of 'Q3 planning: draft agenda for Thursday' (the mockup demo opens it, as the mock does), Segoe UI Semibold: 393 at 22
 [[probe]]
 id = "A2.subject-size"
 pkg = "A2"
 kind = "ink-width"
-rect = [680, 100, 1180, 128]
-on_mock = { rect = [680, 100, 1090, 134], expect = 393 }
-expect = 420
+rect = [680, 100, 1090, 134]
+expect = 393
 tol = 8
 
 # the content's top-left corner is rounded (radius 8): no line colour where a square corner would draw it
@@ -165,3 +164,62 @@ rect = [300, 40, 320, 41]
 token = "--line"
 min = 10
 ctol = 12
+
+# D: the quoted reply has a 2 px bar at the body's left (x 743), the star is a tile at the right of
+# the sender row, the subject carries its tag chip.
+[[probe]]
+id = "D.quote-bar-x"
+pkg = "D"
+kind = "edge"
+axis = "x"
+line = 535
+from = 700
+to = 800
+bg = "--page"
+delta = 10
+expect = 743
+tol = 3
+
+[[probe]]
+id = "D.star-tile-left"
+pkg = "D"
+kind = "edge"
+axis = "x"
+line = 164
+from = 1216
+to = 1270
+bg = "--page"
+delta = 6
+expect = 1224
+tol = 3
+
+[[probe]]
+id = "D.subject-chip"
+pkg = "D"
+kind = "present"
+rect = [1094, 108, 1160, 128]
+token = "--hover"
+ctol = 3
+min = 100
+
+# D: the content's 1 px top border (kit .content) and the toolbar's right group (More at x 1251).
+[[probe]]
+id = "D.content-top-line"
+pkg = "D"
+kind = "color"
+at = [900, 40]
+token = "--line"
+tol = 3
+
+[[probe]]
+id = "D.toolbar-more-x"
+pkg = "D"
+kind = "edge"
+axis = "x"
+line = 63
+from = 1235
+to = 1279
+bg = "--page"
+delta = 40
+expect = 1251
+tol = 2

@@ -25,6 +25,8 @@ pub enum Cmd {
     Mail(String),
     Move,
     Tag,
+    /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
+    ManageTags,
     Phish,
     DownloadAll,
     OpenAtt(usize),
@@ -33,6 +35,8 @@ pub enum Cmd {
     SelectAll,
     /// Mark all of the list read (on the server, past the loaded rows).
     MarkAllRead,
+    /// The list's Refresh (the results head has it in its More menu).
+    Refresh,
 }
 
 /// Why the page's own picture was asked for.
@@ -79,9 +83,24 @@ pub struct Rx {
 }
 
 /// Where the picker's parts are.
-struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect }
+struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect, field: Rect }
 
 const PICK_ROW: f32 = 30.0;
+
+/// Runs a server write after the ones before it: quick toggles (two tags in a row, a star then a
+/// move) reach the server in the order they were made.
+fn remote_queue(job: Box<dyn FnOnce() + Send>) {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    static Q: OnceLock<Mutex<mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+    let q = Q.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || {
+            for j in rx { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = q.lock() { let _ = tx.send(job); }
+}
 
 impl Shell {
     // ---------------- the HTML view ----------------
@@ -317,7 +336,10 @@ impl Shell {
     /// The conversation of `id` among the loaded rows (the demo; the server path fetches it).
     pub(super) fn listed_thread(&self, id: &str) -> Vec<Value> {
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
-        self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect()
+        let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect();
+        // the mockups' own six-message conversation (demo only)
+        if demo::mockups() { v.extend(crate::ui::demo_mock::thread_extra(&t, self.demo_now)); }
+        v
     }
 
     // ---------------- banners ----------------
@@ -357,6 +379,8 @@ impl Shell {
             let (severity, title, message, actions) = actions::bar_of(&b);
             v.push(BannerView { key: b.id.clone(), severity, title, message, actions, closable: false });
         }
+        // the invitation (the card with its own buttons) goes last, as in the mock
+        v.sort_by_key(|b| b.actions.len() > 2);
         self.reader.banners = v;
     }
 
@@ -563,7 +587,7 @@ impl Shell {
         self.after_local(cx, &p.plan, open);
         if let Session::Live { client, .. } = &self.session {
             let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-            std::thread::spawn(move || {
+            remote_queue(Box::new(move || {
                 let res = mail::apply_remote(&c, &plan);
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
@@ -580,7 +604,7 @@ impl Shell {
                     }
                     cx.request_redraw_all();
                 });
-            });
+            }));
         }
         cx.request_redraw_all();
     }
@@ -596,7 +620,10 @@ impl Shell {
             }
         } else if let Some(m) = (!open.is_empty()).then(|| mail::email(open)).flatten() {
             // the header follows a star; the banners a spam move
-            if let Some(h) = self.reader.head.as_mut() { h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true); }
+            if let Some(h) = self.reader.head.as_mut() {
+                h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
+                h.tags = rp::tag_chips(&m);
+            }
         }
     }
 
@@ -686,7 +713,12 @@ impl Shell {
     // ---------------- menus ----------------
 
     pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
-        let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(220.0);
+        self.mail_menu_w(cx, at, ids, items, 220.0);
+    }
+
+    /// The same with a least width (the tag flyout is 260 wide in the mock).
+    pub(super) fn mail_menu_w(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, width: f32) {
+        let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
         self.menu = Some(m);
@@ -702,21 +734,34 @@ impl Shell {
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
-        let mut items = Vec::new();
+        // the mockup's order (kit mail-context-menu): answer / mark / file / delete, Delete in the error ink
+        let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         if one {
-            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"));
-            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"));
-            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"));
+            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into());
+            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
+            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
         }
-        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").sep());
-        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete"));
-        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO));
-        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG));
-        items.push(Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" }).sep());
-        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S"));
-        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!"));
-        if one && !from_list { items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep()); }
-        self.mail_menu(cx, at, ids, items);
+        let mark_sep = !items.is_empty();
+        let mut mark = Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" });
+        if mark_sep { mark = mark.sep(); }
+        items.push(mark.into());
+        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
+        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
+        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG).into());
+        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").into());
+        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").into());
+        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").danger());
+        if one && !from_list { items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into()); }
+        // "Find emails from <sender>": the search box with from:
+        if let Some(addr) = first["from"][0]["email"].as_str().filter(|_| one) {
+            let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
+            items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
+        }
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
@@ -748,19 +793,83 @@ impl Shell {
         self.mail_menu(cx, (r.x, r.bottom()), ids, items);
     }
 
-    /// The tags, checked where the first message has them (Bulwark's "Tag as…", numbered).
+    /// The tags as the mockup's flyout has them (kit mail-tag): a tick row per tag that keeps the
+    /// menu open (several tags in one visit), its colour dot (painted over a ring by
+    /// `paint_tag_dots`) and number key, then "Create tag" and "Manage tags". Checked where the
+    /// first message has the tag (Bulwark's "Tag as...", numbered).
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
         let ids = self.targets(from_list);
         let first = ids.first().and_then(|i| mail::email(i));
-        let items: Vec<Item<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
+        let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).checked(on).icon(icons::TAG);
+            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).icon(icons::DOT);
             if i < 9 { it = it.hint((i + 1).to_string()); }
-            it
+            it.multi_check(on)
         }).collect();
         if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
-        self.mail_menu(cx, at, ids, items);
+        items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
+        items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
+        // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
+        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays.
+    /// The row's id says what to do the next time: the other way round.
+    pub(super) fn menu_keep(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
+        let ids = self.rx.menu_for.clone();
+        let now_on = self.menu.as_ref().and_then(|m| m.hover.and_then(|i| m.items.get(i))).is_some_and(|it| it.checked);
+        if let Pick::Do(Cmd::Mail(act)) = &a {
+            if let Some((_, tag)) = act.split_once(':') {
+                let act = format!("{}:{tag}", if now_on { "tag" } else { "untag" });
+                self.act(cx, ids.clone(), &act);
+                // the next press does the opposite
+                if let Some(m) = self.menu.as_mut() {
+                    if let Some(i) = m.hover { if let Some(it) = m.items.get_mut(i) {
+                        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if now_on { "untag" } else { "tag" })));
+                    } }
+                }
+            }
+        }
+        self.rx.menu_for = ids;
+        cx.request_redraw_all();
+    }
+
+    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open; false when
+    /// the open menu has no such tag row.
+    pub(super) fn tag_toggle_at(&mut self, cx: &mut Cx<'_, Msg>, n: usize) -> bool {
+        let ids = self.rx.menu_for.clone();
+        let Some(m) = self.menu.as_mut() else { return false };
+        let Some(it) = m.items.get_mut(n) else { return false };
+        let Pick::Do(Cmd::Mail(a)) = it.id.clone() else { return false };
+        let Some((verb, tag)) = a.split_once(':') else { return false };
+        if verb != "tag" && verb != "untag" { return false; }
+        // the row's id is what to do now; the next press does the opposite
+        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if verb == "tag" { "untag" } else { "tag" })));
+        it.checked = verb == "tag";
+        self.act(cx, ids, &a);
+        cx.request_redraw_all();
+        true
+    }
+
+    /// The tag flyout's colour dots, over the ring each tag row has as its icon.
+    pub(super) fn paint_tag_dots(&self, p: &mut Painter) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let defs = crate::tags::defs();
+        for (i, it) in m.items.iter().enumerate() {
+            let Pick::Do(Cmd::Mail(a)) = &it.id else { continue };
+            let Some(id) = a.strip_prefix("tag:").or_else(|| a.strip_prefix("untag:")) else { continue };
+            let Some(t) = defs.iter().find(|t| t.id == id) else { continue };
+            let c = crate::a11y::color(crate::tags::color_rgb(&t.color));
+            let r = m.row_rect(i);
+            // the icon column: 18 in for the mark, 20 more for the icon
+            p.rbox(Rect::new(r.x + 38.0 - 4.5, r.cy() - 4.5, 9.0, 9.0), 4.5, [(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+        }
     }
 
     /// A mail command chosen from a menu.
@@ -769,8 +878,16 @@ impl Shell {
         let from_list = ids.len() != 1 || self.reader.guard.current() != ids.first().map(String::as_str);
         match c {
             Cmd::Compose(k) => self.compose(cx, k, from_list),
+            Cmd::Mail(a) if a.starts_with("find-from:") => {
+                self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
+                self.run_search(cx, true);
+            }
             Cmd::Mail(a) => self.act(cx, ids, &a),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
+            Cmd::ManageTags => {
+                self.open_settings();
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
+            }
             Cmd::Tag => { let p = self.pointer; self.rx.menu_for = ids; let ids = std::mem::take(&mut self.rx.menu_for); self.tag_menu_for(cx, ids, p); }
             Cmd::Phish => match crate::reader::ask_phishing() {
                 Ok(()) => { self.refresh_banners(); }
@@ -780,6 +897,7 @@ impl Shell {
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),
+            Cmd::Refresh => self.head_part(cx, super::list_head::HeadPart::Refresh),
             Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
         }
         cx.request_redraw_all();
@@ -808,6 +926,8 @@ impl Shell {
 
     /// The picker's choice: the messages move there.
     fn picker_move(&mut self, cx: &mut Cx<'_, Msg>) {
+        // nothing chosen (the filter matches nothing): the picker stays and nothing moves
+        if self.rx.picker.as_ref().is_none_or(|p| p.chosen().is_none()) { return; }
         let Some(p) = self.rx.picker.take() else { return };
         if let Some(to) = p.chosen().cloned() { self.act(cx, p.ids, &format!("move:{to}")); }
         cx.request_redraw_all();
@@ -816,15 +936,23 @@ impl Shell {
     fn picker_geo(&self, cx: &Cx<'_, Msg>) -> Option<PickerGeo> {
         let p = self.rx.picker.as_ref()?;
         let f = self.frame(cx);
-        let w = 380.0f32.min(f.content.w - 24.0);
-        let h = 460.0f32.min(f.content.h - 24.0);
-        let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h);
-        let list = Rect::new(panel.x + 12.0, panel.y + 52.0, panel.w - 24.0, panel.h - 52.0 - 56.0);
-        let rows = p.outline.visible().iter().enumerate().map(|(i, _)| (i, Rect::new(list.x, list.y + i as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
+        // a flyout under the toolbar's Move button (the mock: 300 wide, 12 px padding, a small heading,
+        // the folders up to 260 px high, a rule and Cancel / Move); without the button it is centred
+        let w = 300.0f32.min(f.content.w - 24.0);
+        let shown = p.shown();
+        let rows_h = (shown.len() as f32 * PICK_ROW).min(260.0);
+        let h = (12.0 + 16.0 + 8.0 + 28.0 + 8.0 + rows_h + 8.0 + 1.0 + 8.0 + 28.0 + 12.0).min(f.content.h - 24.0);
+        let panel = match self.reader.tool_rect(Tool::Move) {
+            Some(b) => Rect::new((b.x - 62.0).clamp(f.content.x + 8.0, (f.content.right() - w - 8.0).max(f.content.x + 8.0)), b.bottom() + 5.0, w, h),
+            None => Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h),
+        };
+        let list = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0 + 28.0 + 8.0, panel.w - 24.0, rows_h);
+        let rows = shown.iter().enumerate().map(|(j, i)| (*i, Rect::new(list.x, list.y + j as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
             .filter(|(_, r)| r.bottom() > list.y && r.y < list.bottom()).collect();
-        let ok = Rect::new(panel.right() - 12.0 - 96.0, panel.bottom() - 44.0, 96.0, 32.0);
-        let cancel = Rect::new(ok.x - 8.0 - 96.0, ok.y, 96.0, 32.0);
-        Some(PickerGeo { panel, list, rows, cancel, ok })
+        let ok = Rect::new(panel.right() - 12.0 - 64.0, panel.bottom() - 12.0 - 28.0, 64.0, 28.0);
+        let cancel = Rect::new(ok.x - 8.0 - 76.0, ok.y, 76.0, 28.0);
+        let field = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0, panel.w - 24.0, 28.0);
+        Some(PickerGeo { panel, list, rows, cancel, ok, field })
     }
 
     fn draw_picker(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
@@ -833,22 +961,36 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
-        p.shadow(g.panel, 10.0, pal.dark);
-        p.frame(g.panel, 10.0, pal.popup, pal.line);
+        let _ = (w, h);
+        p.shadow(g.panel, 8.0, pal.dark);
+        p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
         let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
-        p.text(Face::Semibold, m.text_title, g.panel.x + 16.0, g.panel.y + 26.0, &title, pal.text, g.panel.w - 32.0);
+        p.text(Face::Ui, m.text_small, g.panel.x + 12.0, g.panel.y + 12.0 + 8.0, &title, pal.muted, g.panel.w - 24.0);
+        p.fill(Rect::new(g.panel.x + 12.0, g.list.bottom() + 8.0, g.panel.w - 24.0, 1.0), pal.line);
+        // the filter field (always the keyboard's): icon, text, caret
+        p.frame(g.field, 6.0, pal.field, pal.accent);
+        p.fill(Rect::new(g.field.x + 4.0, g.field.bottom() - 2.0, g.field.w - 8.0, 2.0), pal.accent);
+        p.icon(icons::SEARCH, 14.0, g.field.x + 16.0, g.field.cy(), pal.muted);
+        let tx = g.field.x + 32.0;
+        if pk.filter.is_empty() { p.text(Face::Ui, m.text, tx, g.field.cy(), "Find a folder", pal.faint, g.field.w - 44.0); }
+        let fw = if pk.filter.is_empty() { 0.0 } else { p.text(Face::Ui, m.text, tx, g.field.cy(), &pk.filter, pal.text, g.field.w - 44.0) };
+        p.fill(Rect::new(tx + fw + 1.0, g.field.y + 7.0, 1.0, 14.0), pal.text);
         let clip = p.clip(g.list);
-        let sel = pk.outline.selected_index();
+        let sel = pk.chosen().and(pk.outline.selected_index());
         for (i, r) in &g.rows {
             let row = &pk.outline.visible()[*i];
-            if sel == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.selection); }
-            else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
+            if sel == Some(*i) {
+                p.rbox(r.inset(1.0), m.radius, pal.on);
+                p.rbox(Rect::new(r.x + 1.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, pal.accent);
+            } else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
             let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
-            let x = r.x + 10.0 + row.depth as f32 * m.indent;
-            if !icon.is_empty() { p.icon(icon, m.icon, x + 8.0, r.cy(), pal.text); }
-            p.text(Face::Ui, m.text, x + 24.0, r.cy(), &name, pal.text, r.right() - x - 30.0);
+            let flat = !pk.filter.trim().is_empty();
+            let x = r.x + 10.0 + if flat { 0.0 } else { row.depth as f32 * m.indent };
+            // a folder with folders in it has its chevron (a click on it folds)
+            if row.has_children && !flat { p.icon(if row.expanded { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, x + 6.0, r.cy(), pal.muted); }
+            if !icon.is_empty() { p.icon(icon, m.icon, x + 8.0 + 14.0, r.cy(), pal.text); }
+            p.text(Face::Ui, m.text, x + 24.0 + 14.0, r.cy(), &name, pal.text, r.right() - x - 44.0);
         }
         p.restore(clip);
         for (r, label, kind) in [(g.cancel, "Cancel", button::Kind::Secondary), (g.ok, "Move", button::Kind::Primary)] {
@@ -992,21 +1134,28 @@ impl Shell {
             Event::Press { x, y, clicks, .. } => {
                 if !g.panel.contains(*x, *y) || g.cancel.contains(*x, *y) { self.rx.picker = None; }
                 else if g.ok.contains(*x, *y) { self.picker_move(cx); }
-                else if let Some((i, _)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
-                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| r.id.clone()));
-                    if let (Some(p), Some(id)) = (self.rx.picker.as_mut(), id) { p.outline.select(&id); }
+                else if let Some((i, r)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
+                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.trim().is_empty())));
+                    if let (Some(p), Some((id, kids, depth, tree))) = (self.rx.picker.as_mut(), id) {
+                        let chev = r.x + 10.0 + depth as f32 * self.m.indent;
+                        if kids && tree && *x < chev + 14.0 { p.outline.toggle(&id); } else { p.outline.select(&id); }
+                    }
                     if *clicks == 2 { self.picker_move(cx); }
                 }
             }
             Event::Wheel { dy, .. } => {
                 if let Some(p) = self.rx.picker.as_mut() {
-                    let max = (p.outline.visible().len() as f32 * PICK_ROW - g.list.h).max(0.0);
+                    let max = (p.shown().len() as f32 * PICK_ROW - g.list.h).max(0.0);
                     p.scroll = (p.scroll - dy).clamp(0.0, max);
                 }
             }
             Event::Key(k) => match &k.name {
                 Some(KeyName::Escape) => self.rx.picker = None,
                 Some(KeyName::Enter) => self.picker_move(cx),
+                Some(KeyName::Backspace) => { if let Some(p) = self.rx.picker.as_mut() { p.filter.pop(); p.refilter(); } }
+                Some(KeyName::Char(_) | KeyName::Space) if !k.mods.ctrl && k.text.as_deref().is_some_and(|t| !t.chars().any(char::is_control)) => {
+                    if let (Some(p), Some(t)) = (self.rx.picker.as_mut(), k.text.as_deref()) { p.filter.push_str(t); p.refilter(); }
+                }
                 Some(n) => {
                     let key = match n {
                         KeyName::Up => outline::Key::Up, KeyName::Down => outline::Key::Down, KeyName::Home => outline::Key::Home, KeyName::End => outline::Key::End,
@@ -1015,9 +1164,9 @@ impl Shell {
                     };
                     let page = (g.list.h / PICK_ROW) as usize;
                     if let Some(p) = self.rx.picker.as_mut() {
-                        p.outline.key(key, page);
-                        if let Some(i) = p.outline.selected_index() {
-                            let top = i as f32 * PICK_ROW;
+                        p.step(key, page);
+                        if let Some(j) = p.chosen_pos() {
+                            let top = j as f32 * PICK_ROW;
                             if top < p.scroll { p.scroll = top; }
                             if top + PICK_ROW > p.scroll + g.list.h { p.scroll = top + PICK_ROW - g.list.h; }
                         }
@@ -1044,6 +1193,23 @@ impl Shell {
             }
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
+            Part::Star => self.reader_tool(cx, Tool::Star),
+            Part::CardReply => self.reader_tool(cx, Tool::Reply),
+            Part::QuickReply => self.reader_tool(cx, Tool::ReplyAll),
+            Part::CardMore => {
+                let r = self.reader.part_rect(Part::CardMore).unwrap_or_default();
+                self.context_menu(cx, (r.x, r.bottom()), false);
+            }
+            Part::AttMore(i) => {
+                let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
+                let i = i as usize;
+                let items = vec![
+                    Item::new(Pick::Do(Cmd::OpenAtt(i)), "&Open").icon(icons::MORE),
+                    Item::new(Pick::Do(Cmd::SaveAtt(i)), "&Save as...").icon(mdshared_ui::glyph::DOWNLOAD),
+                ];
+                let ids = self.targets(false);
+                self.mail_menu(cx, (r.x, r.bottom()), ids, items);
+            }
             Part::DownloadAll => self.download_all(cx),
             Part::Thread(i) => {
                 if let Some(id) = self.reader.thread.get(i as usize).map(|t| t.id.clone()) {
@@ -1053,6 +1219,10 @@ impl Shell {
             }
             Part::ThreadMore => self.reader.thread_all = true,
             Part::ReplyMenu => self.reply_menu(cx),
+            // the selection summary's buttons do what the selection bar's do
+            Part::Sel(i) => if let Some(a) = super::list_head::SelAct::ALL.get(i as usize) {
+                self.head_part(cx, super::list_head::HeadPart::Sel(*a));
+            },
         }
         cx.request_redraw_all();
     }
@@ -1277,6 +1447,13 @@ impl Shell {
                 format!("ok {}", self.rx.last)
             }
             "reply-menu" => { self.reply_menu(cx); "ok".into() }
+            // ctx at X Y: the open message's context menu at a point (the shots)
+            "ctx" if rest.starts_with("at ") => {
+                let n: Vec<f32> = rest[3..].split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                let [x, y] = n[..] else { return Some("usage: ctx at X Y".into()) };
+                self.context_menu(cx, (x, y), false);
+                "ok".into()
+            }
             "ctx" => {
                 let from_list = rest == "list";
                 let at = if from_list {

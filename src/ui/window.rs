@@ -12,12 +12,14 @@ mod composing;
 mod files_view;
 mod list_head;
 mod reading;
+mod searching;
 mod settings_view;
 mod system;
 mod toasts;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
+use searching::SearchUi;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
@@ -26,7 +28,7 @@ use super::metrics::{dark_from, Colours, Metrics};
 use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
 use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
-use super::{background, demo, icons, post, shot, Msg};
+use super::{background, demo, icons, post, shot, states, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::{self, WinButton};
@@ -105,6 +107,10 @@ enum Target {
     ToastClose(u64),
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
+    /// The empty list's button ("Go to Archive").
+    EmptyAction,
+    /// "Retry now" / "Try again" of the error pane.
+    RetryNow,
 }
 
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
@@ -161,6 +167,8 @@ pub struct Shell {
     saved: layout::Saved,
     search: FramedField,
     search_input: FieldInput,
+    /// The search's dropdown and Filters panel (`searching`).
+    sx: SearchUi,
     over_clear: bool,
     /// The text field the input method is pointed at.
     ime: Option<Fid>,
@@ -188,6 +196,13 @@ pub struct Shell {
     mlist: MessageList,
     reader: Reader,
     pane_off: bool,
+    /// A pane state the automation command `state` forces for the shots (the mockups' empty,
+    /// loading and error panes); `Off` always outside the automation mode.
+    forced: states::Forced,
+    /// The empty list's button, where it was drawn last.
+    empty_btn: Option<Rect>,
+    /// The error pane's "Retry now" and "Try again" buttons, while it is drawn.
+    retry_btns: Vec<Rect>,
     /// The pane is off and a message took the list's place.
     reading: bool,
     toolbar: ToolbarAt,
@@ -309,6 +324,7 @@ impl Shell {
             saved,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: FieldInput::new(),
+            sx: SearchUi::new(),
             over_clear: false,
             ime: None,
             signing_out: false,
@@ -328,6 +344,9 @@ impl Shell {
             mlist: MessageList::new(mail::row_height(&settings::Settings::load()), m.list_head),
             reader: Reader::new(),
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
+            forced: states::Forced::Off,
+            empty_btn: None,
+            retry_btns: Vec::new(),
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
@@ -382,7 +401,8 @@ impl Shell {
     fn list_body(&self, f: &Frame) -> Rect {
         // with the pane off a line at the foot says how a message opens
         let foot = if self.pane_off { HINT_H } else { 0.0 };
-        Rect::new(f.list.x, f.list.y + self.m.pane_head, f.list.w, (f.list.h - self.m.pane_head - foot).max(0.0))
+        let chips = self.chip_row_h();
+        Rect::new(f.list.x, f.list.y + self.m.pane_head + chips, f.list.w, (f.list.h - self.m.pane_head - chips - foot).max(0.0))
     }
 
     /// Whether the list pane is drawn (the mail view, signed in, no message over it).
@@ -828,6 +848,17 @@ impl Shell {
         }
     }
 
+    /// "Retry now" / "Try again": the folders, the list and the storage are asked for again (a
+    /// live session) and the forced picture goes; a demo session has nothing to ask.
+    fn retry_now(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.forced = states::Forced::Off;
+        self.retry_btns.clear();
+        self.reload_folders();
+        self.reload_list();
+        self.status = if matches!(self.session, Session::Live { .. }) { "Trying again\u{2026}".into() } else { "Reloaded.".into() };
+        cx.request_redraw_all();
+    }
+
     fn reload_list(&mut self) {
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
@@ -881,7 +912,7 @@ impl Shell {
 
     /// The search field's debounce ran out (or Enter): the text's results replace the list,
     /// or the folder's own list comes back when the text was emptied.
-    fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
+    pub(super) fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
         self.timers.cancel(Timer::Search);
         match search_step(self.search.text(), self.searching.as_deref()) {
             SearchStep::Nothing => {}
@@ -912,13 +943,43 @@ impl Shell {
     /// mark are dropped.
     fn close_reader(&mut self, _cx: &mut Cx<'_, Msg>) {
         self.reader.clear(self.mlist.selected_count());
+        self.reader.many_from = self.selected_from();
+        self.reader.many_unread = self.sel_unread();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
     }
 
+    /// Whether any selected message is unread (the summary's "Mark as read" or "Mark as unread").
+    fn sel_unread(&self) -> bool {
+        self.targets(true).iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true)
+    }
+
+    /// The selection summary follows the live selection: its count, who, and the read toggle; with
+    /// fewer than two selected it is gone (the list lost them, or a delete took them).
+    fn sync_many(&mut self, cx: &mut Cx<'_, Msg>) {
+        let rp::Shown::Many(n) = self.reader.shown else { return };
+        if self.mlist.selected_count() != n { return self.selection_changed(cx); }
+        self.reader.many_from = self.selected_from();
+        self.reader.many_unread = self.sel_unread();
+    }
+
     /// The list's selection changed: one message opens (with the pane on), several show their
     /// count, none empties the reader.
+    /// Who the selected messages are from: "A, B and C" (the first three kinds, "and N more" after).
+    fn selected_from(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for i in self.mlist.sel.iter() {
+            if let Some(r) = self.mlist.rows.get(i) { if !names.contains(&r.sender.as_str()) { names.push(&r.sender); } }
+        }
+        match names.len() {
+            0 => String::new(),
+            1 => format!("From {}", names[0]),
+            2 | 3 => format!("From {} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+            n => format!("From {}, {} and {} more", names[0], names[1], n - 2),
+        }
+    }
+
     fn selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.pane_off { return; }
         match self.mlist.single().map(|m| m.id.clone()) {
@@ -1129,6 +1190,12 @@ impl Shell {
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
         if let Some(t) = self.toast_at(x, y) { return Some(t); }
+        // the mail view's own buttons: only while that view is what is drawn
+        let mail = self.view == RailItem::Mail && !self.signed_out();
+        if mail && self.forced == states::Forced::Error {
+            return self.retry_btns.iter().any(|r| r.contains(x, y)).then_some(Target::RetryNow);
+        }
+        if mail && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
@@ -1197,7 +1264,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::ToastClose(_) => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -1229,11 +1296,11 @@ impl Shell {
 
     /// The popups open now (`popup`): they own the pointer.
     fn popups(&self) -> Popups {
-        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.rect()),
+            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()),
         }
     }
 
@@ -1286,7 +1353,9 @@ impl Shell {
             Event::Release { x, y, button: Button::Left } => {
                 if m.contains(x, y) {
                     m.pointer(x, y);
-                    if let Some(a) = m.chosen() { self.menu_chose(cx, a); }
+                    if let Some((a, keep)) = m.activate() {
+                        if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
+                    }
                 }
             }
             // over the menu only (the host's wheel event carries no point: the last move's)
@@ -1324,6 +1393,8 @@ impl Shell {
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
             Target::ToastClose(k) => self.close_toast(k),
+            Target::RetryNow => self.retry_now(cx),
+            Target::EmptyAction => { if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); } }
             Target::ListHead(p) => self.head_part(cx, p),
             _ => {}
         }
@@ -1412,9 +1483,16 @@ impl Shell {
             Some(KeyName::Up) => m.step(false),
             Some(KeyName::Escape) | Some(KeyName::Tab) => self.menu = None,
             Some(KeyName::Enter) | Some(KeyName::Space) => {
-                if let Some(a) = m.chosen() { self.menu_chose(cx, a); }
+                if let Some((a, keep)) = m.activate() {
+                    if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
+                }
             }
             Some(KeyName::Char(c)) => {
+                // the tag flyout's number hints: 1 to 9 toggle that tag
+                if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
+                    if self.tag_toggle_at(cx, d as usize - 1) { return; }
+                }
+                let Some(m) = self.menu.as_mut() else { return };
                 if let Some(a) = m.access_key(*c) { self.menu_chose(cx, a); }
             }
             _ => {}
@@ -1678,12 +1756,13 @@ impl Shell {
         let outcome = self.search.on_event(cx, &mut self.search_input, r, focused, event);
         match outcome {
             FieldOutcome::Focus => {
+                self.sx.closed = false;
                 self.focus.focus(Fid::Search);
                 self.focus.pointer_used();
                 self.menu = None;
                 cx.request_redraw_all();
             }
-            FieldOutcome::Edited => { self.timers.arm(Timer::Search, cx.now()); }
+            FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}
         }
         outcome.taken()
@@ -1696,6 +1775,8 @@ impl Shell {
         // what is there)
         let has_search = self.frame(cx).search.is_some();
         self.declare_focus(has_search);
+        self.sx_after(cx);
+        self.sync_many(cx);
         let popups = self.popups();
         if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
         for c in self.timers.take_changes() {
@@ -1799,6 +1880,11 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // state off|empty|loading|error: the mockups' pane states, for the shots (automation only)
+            "state" => match states::Forced::parse(rest.trim()) {
+                Some(f) if crate::automation::enabled() => { self.forced = f; cx.request_redraw_all(); "ok".into() }
+                _ => "usage: state off|empty|loading|error".into(),
+            },
             "resize" => match (num(args.next()), num(args.next())) {
                 (Some(w), Some(h)) => {
                     // winit's resize of a maximized window restores it outside the host's guard
@@ -1857,6 +1943,13 @@ impl Shell {
                 None => "usage: scroll-list DY (px, positive scrolls down)".into(),
             },
             "back" => { self.back_to_list(cx); "ok".into() }
+            "filters" => {
+                match rest.trim() {
+                    "close" => self.close_filters(cx),
+                    _ => self.open_filters(cx),
+                }
+                "ok".into()
+            }
             "search" => {
                 self.search.field_mut().set_text(rest);
                 self.run_search(cx, false);
@@ -2347,6 +2440,9 @@ impl Shell {
     fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool) {
         let pal = self.col.pal;
         let m = self.m;
+        // click areas of the mail view are drawn again by it, or gone
+        self.empty_btn = None;
+        self.retry_btns.clear();
         p.fill(f.content, pal.page);
         let centre = |p: &mut Painter, r: Rect, lines: &[(&str, Face, Rgb)]| {
             let mut y = r.cy() - (lines.len() as f32 - 1.0) * 11.0;
@@ -2366,8 +2462,19 @@ impl Shell {
         }
         if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
+        if self.forced == states::Forced::Error {
+            let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
+            let retry = states::offline_bar(p, &pal, &m, bar);
+            let host = match &self.session { Session::Live { client, .. } => client.base.split("://").last().unwrap_or("").split('/').next().unwrap_or("").to_string(), _ => "mail.example.com".to_string() };
+            let again = states::error_pane(p, &pal, &m, Rect::new(f.content.x, bar.bottom(), f.content.w, f.content.bottom() - bar.bottom()), &host);
+            self.retry_btns = vec![retry, again];
+            return;
+        }
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
-        if self.reader_shown() && meets(damage, f.reader) {
+        if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
+            p.fill(f.reader, pal.page);
+            states::reader_skeleton(p, &pal, &m, f.reader);
+        } else if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
                 toolbar: self.toolbar,
@@ -2376,8 +2483,10 @@ impl Shell {
                 pointer_in: f.reader.contains(px, py),
                 high_contrast: hc,
             };
+            self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
+            if self.forced == states::Forced::Empty { self.reader.clear(0); }
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
         if !self.pane_off && self.composer.is_none() {
@@ -2393,23 +2502,31 @@ impl Shell {
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
+        if !self.selection_bar() { self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0)); }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
         let (px, py) = self.content_pointer();
         let pointer_in = body.contains(px, py);
-        mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in);
-        // over the list's own fill, until the list draws its own empty state (A5)
-        if self.mlist.rows.is_empty() {
-            if mail::list_loading() {
-                p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y + 40.0, body.w, 20.0), "Loading\u{2026}", pal.muted);
-            } else if self.searching.is_some() {
-                super::empty::draw(p, &pal, &m, body, icons::SEARCH, "Nothing found", "No message matches your search.");
+        self.empty_btn = None;
+        let empty = self.mlist.rows.is_empty() || self.forced == states::Forced::Empty;
+        let loading = self.forced == states::Forced::Loading || (self.mlist.rows.is_empty() && mail::list_loading());
+        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in); }
+        // the mockups' loading and empty states (A5)
+        if loading {
+            states::list_skeleton(p, &pal, body);
+        } else if empty {
+            let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
+            let (glyph, heading, text) = if self.searching.is_some() {
+                (icons::SEARCH, "No results".to_string(), "Nothing matches your search.".to_string())
+            } else if folder == "Inbox" {
+                (states::CHECK_CIRCLE, "All done".to_string(), "Nothing left in the Inbox. New mail shows up here.".to_string())
             } else {
-                let inbox = matches!(self.tree.outline.selected(), Some(Key::Folder(id)) if mail::mailbox_role(id) == "inbox");
-                let (head, text) = if inbox { ("All done", "Nothing left in the Inbox. New mail shows up here.") } else { ("No messages", "Nothing in this folder yet.") };
-                super::empty::draw(p, &pal, &m, body, if inbox { icons::CHECK_CIRCLE } else { icons::MAIL }, head, text);
-            }
+                (icons::FOLDER, "Nothing here".to_string(), format!("{} has no messages.", if folder.is_empty() { "This folder".to_string() } else { folder.clone() }))
+            };
+            let go = folder == "Inbox" && self.searching.is_none() && self.tree.archive_id().is_some();
+            let extra = if go { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive" } } else { states::Extra::None };
+            self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, &heading, &text, extra);
             if self.pane_off && self.searching.is_none() { return; }
         }
         if self.pane_off {
@@ -2524,6 +2641,11 @@ impl App for Shell {
             return;
         }
         if !composer_modal && self.menu_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        // the search's dropdown and Filters panel
+        if self.menu.is_none() && !self.modal_open() && self.sx_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -2692,6 +2814,7 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if self.panel_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
             if self.search.on_timer(cx, &mut self.search_input, r, name).taken() { return self.after(cx); }
         }
@@ -2819,7 +2942,9 @@ impl App for Shell {
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() { m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h)); }
+        self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }

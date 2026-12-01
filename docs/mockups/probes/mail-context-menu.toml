@@ -1,0 +1,39 @@
+# B6 context menu (F/mail-context-menu): 240 wide, rows 32, Delete in the error ink, a Find row at the foot.
+mock = "mail-context-menu"
+theme = "dark"
+demo = "mockups"
+steps = ["open 0", "sleep 1.5", "ctx at 421 545", "sleep 0.5"]
+
+[[probe]]
+id = "B6.menu-left"
+pkg = "B6"
+kind = "edge"
+axis = "x"
+line = 420
+from = 400
+to = 440
+token = "--popup"
+ctol = 2
+expect = 421
+tol = 3
+
+[[probe]]
+id = "B6.menu-w"
+pkg = "B6"
+kind = "span"
+axis = "x"
+at = [540, 388]
+on_mock = { at = [540, 353] }
+token = "--popup"
+ctol = 2
+expect = 150
+tol = 4
+
+[[probe]]
+id = "B6.delete-ink"
+pkg = "B6"
+kind = "present"
+rect = [455, 640, 540, 720]
+hex = "#ff99a4"
+ctol = 40
+min = 20

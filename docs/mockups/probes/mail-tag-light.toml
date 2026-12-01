@@ -1,0 +1,53 @@
+# light theme: the popup edge reads at the shadow, so the expects are the mock's own
+# B5 Tag flyout 260 wide, 6 px under the button, rows 32 apart, a separator before Create tag (F/mail-tag).
+mock = "mail-tag"
+theme = "light"
+steps = ["open 0", "sleep 1.5", "tool tag", "sleep 0.5"]
+
+[[probe]]
+id = "B5.flyout-w"
+pkg = "B5"
+kind = "span"
+axis = "x"
+at = [1100, 90]
+token = "--popup"
+ctol = 2
+expect = 260
+tol = 4
+
+[[probe]]
+id = "B5.flyout-top"
+pkg = "B5"
+kind = "edge"
+axis = "y"
+line = 1100
+from = 70
+to = 120
+token = "--popup"
+ctol = 2
+expect = 70
+tol = 2
+
+[[probe]]
+id = "B5.flyout-left"
+pkg = "B5"
+kind = "edge"
+axis = "x"
+line = 300
+from = 940
+to = 1000
+token = "--popup"
+ctol = 2
+expect = 940
+tol = 3
+
+[[probe]]
+id = "B5.row-pitch"
+pkg = "B5"
+kind = "pitch"
+axis = "y"
+band = [1200, 1218]
+from = 90
+to = 300
+expect = 32
+tol = 1

@@ -1,0 +1,51 @@
+# B7 focus layout (F/mail-focus): the list across the pane, the selected row (fill and accent mark), the hint line at the foot.
+mock = "mail-focus"
+theme = "dark"
+demo = "mockups"
+steps = ["pane off", "sleep 1", "select 3", "sleep 0.5"]
+
+[[probe]]
+id = "B7.sel-fill"
+pkg = "B7"
+kind = "color"
+at = [800, 380]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "B7.sel-right"
+pkg = "B7"
+kind = "present"
+rect = [1230, 346, 1270, 414]
+token = "--on"
+ctol = 4
+min = 1900
+
+[[probe]]
+id = "B7.sel-h"
+pkg = "B7"
+kind = "span"
+axis = "y"
+at = [800, 380]
+token = "--on"
+ctol = 4
+expect = 76
+tol = 2
+
+[[probe]]
+id = "B7.sel-mark"
+pkg = "B7"
+kind = "present"
+rect = [288, 340, 296, 425]
+token = "--accent"
+ctol = 12
+min = 150
+
+[[probe]]
+id = "B7.hint-line"
+pkg = "B7"
+kind = "present"
+rect = [290, 772, 720, 796]
+token = "--bar"
+ctol = 3
+min = 3000

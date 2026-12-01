@@ -1,11 +1,7 @@
-# The A1 accept lines of mail-3pane on a demo mail with attachments and no remote-content banner
-# (row 3, Hana Ito: HTML, a read-receipt bar above the body, two attachment cards), not the Digest
-# of row 0 whose banners sit where the mock has its body. The app's body and attachments are lower
-# than the mock's (thread rows and the bar above them), so the y bands are the app's, with the
-# mock's own in on_mock; the x numbers are the plan's.
+# The A1 accept lines of mail-3pane on the mockup demo (BARBICAN_DEMO=mockups): the open message is the mock's own (Ada Fernwood, a quote, three attachment cards, no banner), so the app and the mock share their y bands.
 mock = "mail-3pane"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "open 3", "sleep 1.5"]
+steps = ["settings open", "settings tab appearance", "settings set 13 off", "settings close", "open 0", "sleep 1.5"]
 
 [[probe]]
 id = "A1.page-left"
@@ -28,8 +24,7 @@ id = "A1.body-glyph-x"
 pkg = "A1"
 kind = "edge"
 axis = "x"
-band = [430, 540]
-on_mock = { band = [210, 400] }
+band = [195, 400]
 from = 680
 to = 900
 bg = "--page"
@@ -54,8 +49,7 @@ id = "A1.attachment-x"
 pkg = "A1"
 kind = "edge"
 axis = "x"
-line = 628
-on_mock = { line = 646 }
+line = 640
 from = 680
 to = 900
 bg = "--page"

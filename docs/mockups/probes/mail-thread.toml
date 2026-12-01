@@ -1,8 +1,9 @@
 # A4 thread as cards (F/mail-thread): card fill, collapsed 50 tall (plan 48), gap 8.
 # steps unverified: a demo thread (row 0 may not be one).
 mock = "mail-thread"
+demo = "mockups"   # row 8 is the mockup's six-message conversation
 theme = "dark"
-steps = ["open 0", "sleep 1.5"]
+steps = ["open 8", "sleep 1.5"]
 
 [[probe]]
 id = "A4.card-fill"

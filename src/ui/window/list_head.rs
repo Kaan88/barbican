@@ -2,7 +2,7 @@
 //! refresh and more; with several messages selected, the selection bar (kit `.selbar`) instead.
 
 use super::*;
-use mdshared_ui::controls::{checkbox, ChoiceLook};
+use mdshared_ui::controls::{button, checkbox, ChoiceLook};
 
 /// The list's tab: which of the folder's messages it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -28,7 +28,7 @@ impl Tab {
 pub enum SelAct { Archive, Delete, Read, Move, Tag, Spam }
 
 impl SelAct {
-    const ALL: [SelAct; 6] = [SelAct::Archive, SelAct::Delete, SelAct::Read, SelAct::Move, SelAct::Tag, SelAct::Spam];
+    pub(super) const ALL: [SelAct; 6] = [SelAct::Archive, SelAct::Delete, SelAct::Read, SelAct::Move, SelAct::Tag, SelAct::Spam];
     fn icon(self) -> &'static str {
         match self {
             SelAct::Archive => icons::ARCHIVE, SelAct::Delete => icons::DELETE, SelAct::Read => icons::UNREAD,
@@ -45,7 +45,7 @@ impl SelAct {
 
 /// A part of the list head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear }
+pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(u8), ClearAll }
 
 impl HeadPart {
     /// The tooltip of an icon button.
@@ -55,6 +55,7 @@ impl HeadPart {
             HeadPart::More => "More",
             HeadPart::SelMore => "More actions",
             HeadPart::Check => "Select all",
+            HeadPart::Filters => "Filter the results",
             HeadPart::Sel(a) => a.label(),
             _ => return None,
         })
@@ -75,7 +76,7 @@ impl Shell {
     pub(super) fn selection_bar(&self) -> bool { self.mlist.selected_count() > 1 }
 
     /// Whether the open list has tabs (the scheduled view has none).
-    pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") }
+    pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") && self.searching.is_none() }
 
     /// The search text a list asks for: `text` with the tab's predicate added.
     pub(super) fn with_tab(&self, text: Option<String>) -> Option<String> {
@@ -166,10 +167,13 @@ impl Shell {
             HeadPart::More => {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
                 let all = if mail::has_more() { "Select all loaded" } else { "Select all" };
-                let items = vec![
+                let mut items = Vec::new();
+                // the results' head has no Refresh button (the mockup): it is here
+                if self.searching.is_some() { items.push(Item::new(Pick::Do(reading::Cmd::Refresh), "Refresh").icon(icons::RELOAD)); }
+                items.extend(vec![
                     Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
                     Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD),
-                ];
+                ]);
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
                 self.head_menu = Some(part);
             }
@@ -184,6 +188,8 @@ impl Shell {
                 self.selection_changed(cx);
             }
             HeadPart::Clear => { self.mlist.sel.clear(); self.selection_changed(cx); }
+            HeadPart::Filters => { if self.sx.panel.is_some() { self.close_filters(cx); } else { self.open_filters(cx); } }
+            HeadPart::Chip(_) | HeadPart::ClearAll => self.chip_removed(cx, part),
             HeadPart::Sel(SelAct::Tag) => self.tag_menu(cx, true, (rect.x, rect.bottom())),
             HeadPart::Sel(a) => {
                 let ids = self.targets(true);
@@ -231,6 +237,7 @@ impl Shell {
         if self.selection_bar() { return self.draw_selection_bar(p, head); }
         let pal = self.col.pal;
         let m = self.m;
+        if self.searching.is_some() { return self.draw_results_head(p, head); }
         let name = match &self.searching {
             Some(t) => format!("Results for \u{201c}{t}\u{201d}"),
             None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
@@ -264,6 +271,27 @@ impl Shell {
         }
         self.icon_button(p, refresh, HeadPart::Refresh, icons::RELOAD);
         self.icon_button(p, more, HeadPart::More, icons::MORE);
+    }
+
+    /// The head of a search's results (mockup `mail-search-filters`): "Results", how many were
+    /// found and where, and the Filters button.
+    fn draw_results_head(&mut self, p: &mut Painter, head: Rect) {
+        let (pal, m) = (self.col.pal, self.m);
+        let tw = p.measure(Face::Semibold, m.text_title, "Results");
+        let nr = Rect::new(head.x + PAD_L, head.y, tw, head.h);
+        p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), "Results", pal.text, tw + 1.0);
+        self.head_geo.push((HeadPart::Name, nr));
+        let (total, _) = mail::list_counts();
+        let found = if mail::list_loading() { "Searching\u{2026}".to_string() } else { format!("{} found in All folders", fmt_count(total)) };
+        p.text(Face::Ui, m.text_small, nr.right() + 6.0, head.cy(), &found, pal.muted, head.w - tw - 140.0);
+        let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
+        self.icon_button(p, more, HeadPart::More, icons::MORE);
+        let bw = button::width_with_icon(p, "Filters", button::Kind::Subtle);
+        let r = Rect::new(more.x - GAP - bw, (head.cy() - 28.0 / 2.0).round(), bw, 28.0);
+        let t = Target::ListHead(HeadPart::Filters);
+        let look = button::Look { hovered: self.hover == Some(t), pressed: self.pressed == Some(t), open: self.sx.panel.is_some() || !self.result_chips().is_empty(), ..Default::default() };
+        button::draw_with_icon(p, &pal, r, Some(icons::FILTER), "Filters", button::Kind::Subtle, look);
+        self.head_geo.push((HeadPart::Filters, r));
     }
 
     fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {

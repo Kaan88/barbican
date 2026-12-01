@@ -1,6 +1,7 @@
 # A2 banners (F/mail-reader-banners): x 742, one-line bar 46, no accent-filled buttons.
 mock = "mail-reader-banners"
 theme = "dark"
+demo = "mockups-banners"
 steps = ["open 0", "sleep 1.5"]
 
 [[probe]]

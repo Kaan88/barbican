@@ -194,6 +194,8 @@ pub struct Picker {
     pub scroll: f32,
     /// The messages it moves.
     pub ids: Vec<String>,
+    /// The filter field's text: only the folders whose name has it show.
+    pub filter: String,
 }
 
 impl Picker {
@@ -220,10 +222,61 @@ impl Picker {
         }
         for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
         if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        Picker { outline, names, scroll: 0.0, ids }
+        Picker { outline, names, scroll: 0.0, ids, filter: String::new() }
     }
 
-    pub fn chosen(&self) -> Option<&String> { self.outline.selected() }
+    /// The chosen folder: only one the filter shows (a hidden choice is no choice).
+    pub fn chosen(&self) -> Option<&String> {
+        let i = self.outline.selected_index()?;
+        if self.shown().contains(&i) { self.outline.selected() } else { None }
+    }
+
+    /// An arrow, Home, End or page key: with a filter it walks the rows that show, else the
+    /// outline's own keys (which fold and unfold too).
+    pub fn step(&mut self, key: mdshared_ui::outline::Key, page: usize) {
+        use mdshared_ui::outline::Key as K;
+        if self.filter.trim().is_empty() { self.outline.key(key, page); return; }
+        let shown = self.shown();
+        if shown.is_empty() { return; }
+        let at = self.outline.selected_index().and_then(|i| shown.iter().position(|s| *s == i));
+        let last = shown.len() - 1;
+        let to = match key {
+            K::Up => at.map_or(0, |a| a.saturating_sub(1)),
+            K::Down => at.map_or(0, |a| (a + 1).min(last)),
+            K::Home => 0,
+            K::End => last,
+            K::PageUp => at.map_or(0, |a| a.saturating_sub(page.max(1))),
+            K::PageDown => at.map_or(0, |a| (a + page.max(1)).min(last)),
+            _ => return,
+        };
+        let id = self.outline.visible()[shown[to]].id.clone();
+        self.outline.select(&id);
+    }
+
+    /// The position of the chosen row among the rows that show.
+    pub fn chosen_pos(&self) -> Option<usize> {
+        let i = self.outline.selected_index()?;
+        self.shown().iter().position(|s| *s == i)
+    }
+
+    /// The rows the list shows (indexes into `outline.visible()`): all of them, or those whose
+    /// name has the filter (any case).
+    pub fn shown(&self) -> Vec<usize> {
+        let f = self.filter.trim().to_lowercase();
+        self.outline.visible().iter().enumerate()
+            .filter(|(_, r)| f.is_empty() || self.names.get(&r.id).is_some_and(|(n, _)| n.to_lowercase().contains(&f)))
+            .map(|(i, _)| i).collect()
+    }
+
+    /// The filter changed: the first folder that shows is chosen.
+    pub fn refilter(&mut self) {
+        self.scroll = 0.0;
+        if let Some(i) = self.shown().first().copied() {
+            let id = self.outline.visible()[i].id.clone();
+            self.outline.select(&id);
+        }
+        // nothing shows: whatever was chosen is hidden, and `chosen` says so
+    }
 }
 
 /// The attachment thumbnails' guard (the files view's rules, `files_view::can_thumb`): only with
@@ -467,6 +520,30 @@ mod tests {
         let p = Picker::new(&rows, "proj", vec![]);
         let ids: Vec<String> = p.outline.visible().iter().map(|r| r.id.clone()).collect();
         assert_eq!(ids, vec!["inbox", "venue", "arch"], "the current folder's child stays");
+    }
+
+    #[test]
+    fn the_picker_keys_and_choice_stay_among_the_rows_the_filter_shows() {
+        use mdshared_ui::outline::Key;
+        let rows = vec![
+            ("inbox".to_string(), "Inbox".to_string(), 0, ""), ("arch".to_string(), "Archive".to_string(), 0, ""),
+            ("trash".to_string(), "Trash".to_string(), 0, ""), ("archb".to_string(), "Old archive".to_string(), 0, ""),
+        ];
+        let mut p = Picker::new(&rows, "none", vec!["m".into()]);
+        p.filter = "arch".into();
+        p.refilter();
+        assert_eq!(p.chosen().map(String::as_str), Some("arch"));
+        p.step(Key::Down, 5);
+        p.step(Key::Down, 5);
+        assert_eq!(p.chosen().map(String::as_str), Some("archb"), "Down never lands on the hidden Trash");
+        p.step(Key::Up, 5);
+        p.step(Key::Home, 5);
+        assert_eq!(p.chosen().map(String::as_str), Some("arch"));
+        p.step(Key::End, 5);
+        assert_eq!(p.chosen().map(String::as_str), Some("archb"));
+        p.filter = "zzz".into();
+        p.refilter();
+        assert_eq!(p.chosen(), None, "nothing matches: Enter has nothing to move to");
     }
 
     #[test]

@@ -106,6 +106,9 @@ impl FolderTree {
 
     pub fn folder(&self, id: &str) -> Option<&Folder> { self.folders.get(id) }
 
+    /// The Archive folder (the one with the archive icon), for the empty Inbox's "Go to Archive".
+    pub fn archive_id(&self) -> Option<String> { self.folders.values().find(|f| f.icon == "\u{E7B8}").map(|f| f.id.clone()) }
+
     pub fn tag(&self, id: &str) -> Option<&Tag> { self.tags.get(id) }
 
     /// Selects a folder (opening what is above it). False when it is not in the tree.

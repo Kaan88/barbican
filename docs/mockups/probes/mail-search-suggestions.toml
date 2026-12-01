@@ -1,0 +1,18 @@
+# B9 search suggestions (F/mail-search-suggestions): the dropdown under the search field. The app does not draw
+# the dropdown yet (chip row, People, Recent searches, Advanced search): `search_ui::suggestions` has the data,
+# no window code shows it; these probes are the dropdown's geometry and fail until it is built.
+mock = "mail-search-suggestions"
+theme = "dark"
+demo = "mockups"
+steps = ["open 0", "sleep 1.5", "key /", "type han", "sleep 0.3"]
+
+[[probe]]
+id = "B9.popup-w"
+pkg = "B9"
+kind = "span"
+axis = "x"
+at = [790, 70]
+token = "--popup"
+ctol = 3
+expect = 518
+tol = 4

@@ -493,6 +493,13 @@ fn group_label(t: &DateTime<Local>) -> String {
     }
 }
 
+/// A collapsed conversation row's date: the list's own label, so the date format and the 12 hour
+/// settings apply (the default format is the mockup's: the time today, "Yesterday", the weekday).
+pub fn thread_when(received_at: &Value) -> String {
+    let Some(t) = parse_time(received_at) else { return String::new() };
+    time_label_with(&t, &list_prefs())
+}
+
 fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
     let hm = if lp.h12 { t.format("%-I:%M %p").to_string() } else { t.format("%H:%M").to_string() };
     let days = (Local::now().date_naive() - t.date_naive()).num_days();
@@ -504,7 +511,8 @@ fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
             _ => t.format("%d %b").to_string(),
         },
         "full" => format!("{} {hm}", t.format("%d/%m/%Y")),
-        _ => match days { 0 => hm, 1..=6 => format!("{} {hm}", t.format("%a")), _ => t.format("%d %b").to_string() },
+        // the mockups' list: the time today, "Yesterday", then the weekday, then the date
+        _ => match days { 0 => hm, 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => t.format("%d %b").to_string() },
     }
 }
 
