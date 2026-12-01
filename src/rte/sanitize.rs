@@ -71,12 +71,61 @@ fn decode_once(v: &str) -> String {
 /// The style properties that stay: looks only, nothing that positions, loads or scripts.
 fn property_ok(name: &str) -> bool {
     // no height (text would run over what follows), no text-indent, text-shadow or unicode-bidi
-    // (text pushed away, blurred or reordered), no font shorthand (its size cannot be checked)
+    // (text pushed away, blurred or reordered), no font shorthand (rewritten by `safe_style` into size and family)
     matches!(name, "color" | "background-color" | "width" | "max-width" | "min-width" | "display" | "vertical-align"
         | "line-height" | "direction" | "white-space" | "list-style-type" | "word-break" | "overflow-wrap")
-        || name.starts_with("font-") || (name.starts_with("text-") && !matches!(name, "text-indent" | "text-shadow" | "text-overflow"))
+        || (name.starts_with("font-") && name != "font-size-adjust") || (name.starts_with("text-") && !matches!(name, "text-indent" | "text-shadow" | "text-overflow"))
         || name.starts_with("margin") || name.starts_with("padding")
         || (name.starts_with("border") && !name.contains("image"))
+}
+
+/// A number with an optional unit, plain notation only (no exponent): `(value, unit)`.
+fn number_unit(s: &str) -> Option<(f32, String)> {
+    let s = s.trim();
+    let n: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    if n.is_empty() || n.len() > 8 { return None; }
+    let unit = s[n.len()..].trim().to_string();
+    if !unit.chars().all(|c| c.is_ascii_alphabetic() || c == '%') { return None; }
+    n.parse::<f32>().ok().map(|v| (v, unit))
+}
+
+/// A font size that stays readable: keywords (not `smaller`), px, pt and rem at a floor, and em
+/// or % never below 100% (they compound in nested elements, so a shrinking one could hide text).
+fn font_size_ok(v: &str) -> bool {
+    let l = v.trim().to_ascii_lowercase();
+    if matches!(l.as_str(), "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "larger") { return true; }
+    let Some((n, u)) = number_unit(&l) else { return false };
+    match u.as_str() { "px" => n >= 6.0, "pt" => n >= 4.5, "rem" => n >= 0.8, "em" => n >= 1.0, "%" => n >= 100.0, _ => false }
+}
+
+fn line_height_ok(v: &str) -> bool {
+    let l = v.trim().to_ascii_lowercase();
+    if l == "normal" { return true; }
+    let Some((n, u)) = number_unit(&l) else { return false };
+    match u.as_str() { "" | "em" | "rem" => n >= 0.5, "px" => n >= 6.0, "pt" => n >= 4.5, "%" => n >= 50.0, _ => false }
+}
+
+/// Colours without alpha: 3 or 6 digit hex, names, rgb()/hsl() (and rgba()/hsla()) of exactly
+/// three arguments, comma or space separated, no `/`.
+fn colours_ok(l: &str) -> bool {
+    let b = l.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'#' {
+            let n = b[i + 1..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            if n != 3 && n != 6 { return false; }
+            i += 1 + n;
+        } else { i += 1; }
+    }
+    let mut rest = l;
+    while let Some(p) = rest.find('(') {
+        let Some(e) = rest[p..].find(')') else { return false };
+        let args = &rest[p + 1..p + e];
+        if args.contains('/') { return false; }
+        if args.split(|c: char| c == ',' || c.is_whitespace()).filter(|a| !a.is_empty()).count() != 3 { return false; }
+        rest = &rest[p + e + 1..];
+    }
+    true
 }
 
 /// A style value: no `\`, `&`, `<`, `>`, comment or `@`; parentheses only of colour functions.
@@ -95,32 +144,14 @@ fn style_value_ok(prop: &str, v: &str) -> bool {
     let bytes = l.as_bytes();
     for (i, b) in bytes.iter().enumerate() {
         if *b == b'-' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit() || *n == b'.') && !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) { return false; }
+        // exponent notation (1e-9px): a digit, `e`, then a digit or a sign
+        if *b == b'e' && i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.') && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit() || *n == b'-' || *n == b'+') { return false; }
     }
     if l.contains("transparent") || l.contains("!important") { return false; }
-    let first_num = |s: &str| -> Option<(f32, String)> {
-        let s = s.trim();
-        let n: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        n.parse::<f32>().ok().map(|v| (v, s[n.len()..].trim().to_string()))
-    };
+    if !colours_ok(&l) { return false; }
     match prop {
-        "color" | "background-color" => {
-            // a nearly invisible rgba/hsla
-            if let Some(a) = l.strip_suffix(')').and_then(|x| x.rsplit(',').next()).filter(|_| l.starts_with("rgba(") || l.starts_with("hsla(")) {
-                if first_num(a).is_some_and(|(v, u)| u.is_empty() && v < 0.3) || a.trim().ends_with('%') && first_num(a).is_some_and(|(v, _)| v < 30.0) { return false; }
-            }
-        }
-        "font-size" => {
-            if let Some((v, u)) = first_num(&l) {
-                let min = match u.as_str() { "px" => 6.0, "pt" => 4.5, "em" | "rem" => 0.4, "%" => 40.0, _ => 0.0 };
-                if v < min || (min == 0.0 && v == 0.0) { return false; }
-            }
-        }
-        "line-height" => {
-            if let Some((v, u)) = first_num(&l) {
-                let min = match u.as_str() { "" | "em" | "rem" => 0.5, "px" => 6.0, "pt" => 4.5, "%" => 50.0, _ => 0.0 };
-                if v < min { return false; }
-            }
-        }
+        "font-size" => return font_size_ok(&l),
+        "line-height" => return line_height_ok(&l),
         // keywords only: a length lifts or drops the text over its neighbours
         "vertical-align" => { if l.chars().any(|c| c.is_ascii_digit()) { return false; } }
         _ => {}
@@ -129,17 +160,63 @@ fn style_value_ok(prop: &str, v: &str) -> bool {
     true
 }
 
+/// A `font:` shorthand as the declarations it stands for (style, weight, size, line height,
+/// family), or none when its size or family is not acceptable.
+fn font_shorthand(v: &str) -> Vec<String> {
+    let l = v.trim();
+    if l.is_empty() || l.contains('(') { return vec![]; }
+    let mut out: Vec<String> = vec![];
+    let mut words = l.split_whitespace();
+    let mut size_at = None;
+    for w in words.by_ref() {
+        let first = w.chars().next().unwrap_or(' ');
+        if first.is_ascii_digit() || first == '.' {
+            if w.len() == 3 && w.chars().all(|c| c.is_ascii_digit()) && w.ends_with("00") { out.push(format!("font-weight:{w}")); continue; }
+            size_at = Some(w);
+            break;
+        }
+        match w.to_ascii_lowercase().as_str() {
+            "italic" | "oblique" => out.push(format!("font-style:{}", w.to_ascii_lowercase())),
+            "bold" | "bolder" | "lighter" => out.push(format!("font-weight:{}", w.to_ascii_lowercase())),
+            "normal" | "small-caps" => {}
+            // a size keyword
+            _ => { size_at = Some(w); break; }
+        }
+    }
+    let Some(sz) = size_at else { return vec![] };
+    let rest: Vec<&str> = words.collect();
+    let (size, lh) = match sz.split_once('/') { Some((a, b)) => (a, Some(b)), None => (sz, None) };
+    if !font_size_ok(size) { return vec![]; }
+    out.push(format!("font-size:{size}"));
+    if let Some(lh) = lh {
+        if !line_height_ok(lh) { return vec![]; }
+        out.push(format!("line-height:{lh}"));
+    }
+    let family = rest.join(" ");
+    if !family.is_empty() {
+        if !style_value_ok("font-family", &family) { return vec![]; }
+        out.push(format!("font-family:{family}"));
+    }
+    out
+}
+
 /// A `style` value reduced to the allowed declarations. Entities are decoded first, whatever
 /// is written out is the decoded value; a declaration that still has an escape is dropped.
 pub fn safe_style(v: &str) -> String {
     let d = decode_entities(v);
-    let keep: Vec<&str> = d.split(';').map(str::trim).filter(|x| !x.is_empty()).filter(|x| {
-        let Some((prop, val)) = x.split_once(':') else { return false };
+    let decls: Vec<&str> = d.split(';').map(str::trim).filter(|x| !x.is_empty()).collect();
+    let mut keep: Vec<String> = vec![];
+    for x in &decls {
+        let Some((prop, val)) = x.split_once(':') else { continue };
         let prop = prop.trim().to_ascii_lowercase();
-        property_ok(&prop) && style_value_ok(&prop, val.trim())
-    }).collect();
-    // nothing decoded or dropped: the value stays as it was written
-    if d == v && keep.len() == d.split(';').map(str::trim).filter(|x| !x.is_empty()).count() { return v.trim().to_string(); }
+        if prop == "font" {
+            if !val.contains(['\\', '&', '<', '>', '@', '{', '}']) { keep.extend(font_shorthand(val)); }
+        } else if property_ok(&prop) && style_value_ok(&prop, val.trim()) {
+            keep.push((*x).to_string());
+        }
+    }
+    // nothing decoded, dropped or rewritten: the value stays as it was written
+    if d == v && keep.len() == decls.len() && keep.iter().zip(&decls).all(|(a, b)| a == b) { return v.trim().to_string(); }
     keep.join(";")
 }
 
@@ -460,8 +537,39 @@ mod tests {
             }
         }
         // ordinary looks stay
-        let ok = quoted("<div style=\"font-size:14px;line-height:1.5;color:rgba(0,0,0,.8);margin:4px 0;vertical-align:top;display:block\">d</div>");
-        assert!(ok.contains("font-size:14px") && ok.contains("line-height:1.5") && ok.contains("rgba(0,0,0,.8)") && ok.contains("vertical-align:top") && ok.contains("display:block"), "{ok}");
+        let ok = quoted("<div style=\"font-size:14px;line-height:1.5;color:rgb(0,0,0);margin:4px 0;vertical-align:top;display:block\">d</div>");
+        assert!(ok.contains("font-size:14px") && ok.contains("line-height:1.5") && ok.contains("rgb(0,0,0)") && ok.contains("vertical-align:top") && ok.contains("display:block"), "{ok}");
         assert!(!quoted("<font color=\"transparent\">x</font>").contains("color"));
+    }
+
+    #[test]
+    fn tiny_text_and_invisible_colours_in_any_notation_are_dropped() {
+        for bad in [
+            "font-size:1e-9px", "font-size:1E-3px", "font-size:.0001vw", "font-size:0.01ex", "font-size:0.1ch", "font-size:1Q", "font-size:1mm", "font-size:smaller",
+            "font-size:50%", "font-size:0.5em", "font-size:79%", "font-size:0.79rem", "font-size:5px", "font-size:calc(1px)", "font-size-adjust:0.01", "font-size:1vh",
+            "color:rgba(0 0 0 / 0)", "color:rgb(255,255,255,0)", "color:hsl(0 0% 0% / 0)", "color:#ffffff00", "color:#0000", "color:#fff0", "background-color:#00000000",
+            "color:rgba(255,255,255,0)", "color:hsla(0,0%,100%,0)", "border-color:rgb(0 0 0 / 0)", "border:1px solid #0000",
+            "margin:0 1e3px", "width:1e2px",
+        ] {
+            let c = quoted(&format!("<div style=\"{bad}\">d</div>"));
+            assert!(!c.contains("style="), "{bad} -> {c}");
+        }
+        // ten nested shrinking spans cannot be built: no relative size below 100% passes
+        let nested = format!("{}x{}", "<span style=\"font-size:80%\">".repeat(10), "</span>".repeat(10));
+        assert!(!quoted(&nested).contains("font-size"));
+        for ok in ["font-size:14px", "font-size:1.1em", "font-size:100%", "font-size:12pt", "font-size:large", "color:#fff", "color:#336699", "color:rgb(1,2,3)", "color:rgb(1 2 3)", "color:hsl(10,20%,30%)", "color:red", "color:rgba(1,2,3)"] {
+            assert!(quoted(&format!("<div style=\"{ok}\">d</div>")).contains(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_font_shorthand_becomes_size_and_family_when_both_are_fine() {
+        assert_eq!(quoted("<p style=\"font:12pt Calibri, sans-serif\">t</p>"), "<p style=\"font-size:12pt;font-family:Calibri, sans-serif\">t</p>");
+        assert_eq!(quoted("<p style=\"font:italic bold 14px/1.5 Arial\">t</p>"), "<p style=\"font-style:italic;font-weight:bold;font-size:14px;line-height:1.5;font-family:Arial\">t</p>");
+        assert_eq!(quoted("<p style=\"font:0px Arial;color:red\">t</p>"), "<p style=\"color:red\">t</p>");
+        assert_eq!(quoted("<p style=\"font:1e-9px Arial\">t</p>"), "<p>t</p>");
+        assert_eq!(quoted("<p style=\"font:50% Arial\">t</p>"), "<p>t</p>");
+        assert_eq!(quoted("<p style=\"font:12px/0 Arial\">t</p>"), "<p>t</p>");
+        assert_eq!(quoted("<p style=\"font:12px url(x)\">t</p>"), "<p>t</p>");
     }
 }
