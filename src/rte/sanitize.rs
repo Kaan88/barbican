@@ -17,8 +17,8 @@ const TAGS: &[&str] = &[
 /// Elements dropped with what they hold.
 const DROP_WITH_CONTENT: &[&str] = &["script", "style", "head", "title", "iframe", "frame", "frameset", "object", "embed", "noscript", "template", "svg", "math", "applet", "xml"];
 const VOID: &[&str] = &["br", "hr", "img", "col", "wbr"];
-/// The two comments a draft carries (the composer's own marks); every other comment goes.
-const KEEP_COMMENTS: &[&str] = &["<!--bb-open-->"];
+/// The comments a draft carries (the composer's own marks); every other comment goes.
+const KEEP_COMMENTS: &[&str] = &["<!--bb-open-->", "<!--bb-fwd-->", "<!--/bb-fwd-->"];
 
 fn is_name(c: char) -> bool { c.is_ascii_alphanumeric() || c == '-' || c == ':' || c == '_' }
 

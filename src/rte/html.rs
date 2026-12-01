@@ -702,7 +702,8 @@ pub fn export(doc: &Doc) -> String {
                 if *cite {
                     h.push_str(&quote_wrapper(None, html, *open));
                 } else {
-                    h.push_str(&format!("<div>{html}</div>"));
+                    // a forward's original: marked, so a saved draft opens as a forward again
+                    h.push_str(&format!("{FWD_OPEN}<div>{html}</div>{FWD_CLOSE}"));
                 }
                 i += 1;
             }
@@ -850,7 +851,7 @@ const OLD_QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #d4d4d8;p
 const QUOTE_OPEN: &str = "<blockquote class=\"gmail_quote\" type=\"cite\"";
 
 /// Whether `h` holds the quote the composer writes (the composer opens such a draft).
-pub fn is_own_quote(h: &str) -> bool { h.contains(QUOTE_OPEN) || h.contains(OLD_QUOTE_STYLE) }
+pub fn is_own_quote(h: &str) -> bool { h.contains(QUOTE_OPEN) || h.contains(OLD_QUOTE_STYLE) || h.contains(FWD_OPEN) }
 
 /// Whether `t` is a reply's attribution line: "On <date>, <who> wrote:".
 pub fn is_attribution(t: &str) -> bool {
@@ -914,13 +915,28 @@ pub fn html_text_nested(h: &str) -> String {
 }
 /// Before the blockquote of a quote that was open when the draft was saved.
 const OPEN_MARK: &str = "<!--bb-open-->";
+const FWD_OPEN: &str = "<!--bb-fwd-->";
+const FWD_CLOSE: &str = "<!--/bb-fwd-->";
 
 /// `h` without the marks only a draft carries (a sent message has no use for them).
-pub fn without_marks(h: &str) -> String { h.replace(OPEN_MARK, "") }
+pub fn without_marks(h: &str) -> String { h.replace(OPEN_MARK, "").replace(FWD_OPEN, "").replace(FWD_CLOSE, "") }
 
 /// Import a whole message body (drafts): a top-level `<blockquote type="cite">`
 /// becomes the collapsible quoted block again.
 pub fn import_with_quotes(h: &str) -> Vec<Block> {
+    // a forward's original comes first: it can hold blockquotes of its own
+    if let (Some(a), Some(b)) = (h.find(FWD_OPEN), h.find(FWD_CLOSE)) {
+        if a + FWD_OPEN.len() <= b {
+            let inner = h[a + FWD_OPEN.len()..b].trim();
+            let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
+            let mut blocks = import(&h[..a]);
+            while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
+            blocks.push(Block::new(Kind::Quoted { text: html_text_nested(&inner), html: inner, open: true, cite: false }));
+            let tail = import(&h[b + FWD_CLOSE.len()..]);
+            if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
+            return blocks;
+        }
+    }
     let lower = h.to_ascii_lowercase();
     let first = |p: &str| lower.find(p);
     let a = match (first(QUOTE_OPEN), first("<blockquote type=\"cite\"")) {

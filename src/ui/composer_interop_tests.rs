@@ -418,3 +418,35 @@ fn plain_text_only_sends_replies_and_forwards_as_text_with_the_quote_lines() {
     crate::settings::set_pref("plainTextMode", json!(false));
     assert!(reply_to(&fixture("gmail"), "x", How::Fold).html.is_some());
 }
+
+/// Saves the open composer as a draft would be (the saved form's HTML, marks kept) and opens it again.
+fn reopened(kind: ComposeKind, m: &Value, user: &str) -> (Composer, String) {
+    let o = compose::start(kind, Some(m), "robin@example.com", &["robin@example.com".to_string()]);
+    let mut c = Composer::new("Reply", "m1", &o);
+    if !user.is_empty() { c.body.set_text(user); c.body_dirty = true; c.track_quote(); }
+    c.sync_body();
+    let html = crate::rte::to_html();
+    let mut draft = m.clone();
+    draft["htmlBody"] = json!([{"partId": "h", "type": "text/html"}]);
+    draft["textBody"] = json!([{"partId": "t", "type": "text/plain"}]);
+    draft["bodyValues"] = json!({"h": {"value": html.clone()}, "t": {"value": crate::rte::to_text()}});
+    draft["attachments"] = json!([]);
+    draft["keywords"] = json!({"$draft": true});
+    assert!(compose::composer_draft(&draft), "the composer opens its own draft: {html}");
+    let (o2, _) = compose::start_draft(&draft);
+    (Composer::new("Draft", "", &o2), html)
+}
+
+#[test]
+fn forward_drafts_reopen_in_the_composer_with_their_original() {
+    for name in ["outlook", "gmail", "apple", "html-only"] {
+        let m = fixture(name);
+        let (mut c, html) = reopened(ComposeKind::Forward, &m, "");
+        assert!(html.contains("Forwarded message"), "{name}");
+        c.sync_body();
+        let out = compose::outgoing(&c.form());
+        let h = out.html.expect(name);
+        assert!(h.contains("Forwarded message") && h.contains(&html_of(&m)), "{name}: the original intact after reopen\n{h}");
+        assert!(!crate::rte::html::without_marks(&h).contains("bb-"), "{name}: sending strips the draft marks");
+    }
+}
