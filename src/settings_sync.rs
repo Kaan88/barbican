@@ -134,7 +134,6 @@ fn kinds() -> &'static HashMap<String, Kind> {
             let k = match *t {
                 "bool" => Kind::Bool, "text" => Kind::Text, "days" => Kind::Days, "obj" => Kind::Obj, "arr" => Kind::Arr,
                 "hover" => Kind::List(&["delete", "star", "markRead", "archive", "spam", "tag"]),
-                _ if *key == "theme" => Kind::OneOf(vec![json!("light"), json!("dark"), json!("system")]),
                 _ => crate::settings::option_values(key).map(Kind::OneOf).unwrap_or(Kind::Scalar),
             };
             m.insert(key.to_string(), k);
@@ -945,6 +944,14 @@ mod tests {
         st.activate(owner);
         st.start(&Map::new());
         st
+    }
+
+    #[test]
+    fn warm_and_cool_themes_survive_validate() {
+        let raw = json!({"theme":"warm","accent":"#0f7b5f","accentCustom":"#7a3fbf","cornerRadius":0,"menuShadow":"none"});
+        assert_eq!(Value::Object(validate(raw.as_object().unwrap())), raw);
+        let cool = json!({"theme":"cool"});
+        assert_eq!(Value::Object(validate(cool.as_object().unwrap())), cool);
     }
 
     #[test]

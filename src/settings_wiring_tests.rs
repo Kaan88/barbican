@@ -148,7 +148,7 @@ fn the_accent_and_the_shape_persist_and_reach_the_colours() {
     let mut s = Settings::with_prefs(Map::new());
     let mut cfg = crate::ai::Config::default();
     assert_eq!(shown(&s, "accent"), "Default (brand)");
-    assert_eq!(shown(&s, "cornerRadius"), "Default (8 px)");
+    assert_eq!(shown(&s, "cornerRadius"), "Default");
     assert_eq!(shown(&s, "menuShadow"), "Normal");
     assert!(!s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"), "no colour box until Custom");
     // a swatch

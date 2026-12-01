@@ -419,12 +419,12 @@ pub const ACCENTS: [(&str, &str); 10] = [
     ("theme", "Default (brand)"), ("system", "Windows accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
     ("#c42b1c", "Red"), ("#c8590a", "Orange"), ("#a0287a", "Magenta"), ("#4a5560", "Slate"), ("custom", "Custom colour"),
 ];
-const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "2 px"), (4, "4 px"), (6, "6 px"), (8, "Default (8 px)"), (10, "10 px"), (12, "12 px"), (16, "16 px")];
+const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6, "Soft"), (8, "Default"), (10, "Round"), (12, "Rounder"), (16, "Roundest")];
 
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 16] = [
+pub const NOT_APPLICABLE: [(&str, &str); 19] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -441,6 +441,9 @@ pub const NOT_APPLICABLE: [(&str, &str); 16] = [
     ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
     ("showSharedMailAccounts", "shared mailboxes are not listed in the sidebar yet"),
     ("compactSharedMailboxes", "shared mailboxes are not listed in the sidebar yet"),
+    ("hoverActions", "the message list has no hover buttons yet"),
+    ("hoverActionsMode", "the message list has no hover buttons yet"),
+    ("hoverActionsCorner", "the message list has no hover buttons yet"),
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -875,8 +878,8 @@ impl Settings {
                 };
                 if tab == "appearance" {
                     out.insert(1.min(out.len()), sel_pref("fontSize", "Text size", "Size of text across the app."));
-                    // Colour and shape, under the theme choice (the mockups' Colour and Shape sections)
-                    let at = out.iter().position(|r| r.key == "theme").map_or(out.len(), |i| i + 1);
+                    // Colour and shape come after the schema rows, as the mockup orders the page
+                    let at = out.len();
                     let mut look = vec![row("section", "", "Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.")];
                     look.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
                     if self.str(ACCENT_KEY, "theme") == "custom" {

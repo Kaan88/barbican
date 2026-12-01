@@ -1260,18 +1260,20 @@ impl Shell {
         self.apply_shape();
         cx.request_redraw_all();
         if colours.pal != self.col.pal {
+            let colours_page = colours.pal.page;
             self.col = colours;
-            if crate::set_dark(dark) {
+            let page_changed = !dark && crate::mailview::set_light_page(&format!("#{:02x}{:02x}{:02x}", colours_page[0], colours_page[1], colours_page[2]));
+            if crate::set_dark(dark) || page_changed {
                 // the page carries the theme's colours (main.rs page): the open message is shown
                 // again in the new ones where it was scrolled to, an empty view takes the new page colour
                 match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                     Some((html, script, bg)) => if let Some(w) = self.web.as_mut() {
-                        self.rx.seq = w.reshow(&html, script, bg);
+                        self.rx.seq = w.reshow(&html, script, &bg);
                         self.reader.web_waiting = true;
                         // a still parked under a popup was the old theme: the page shows again
                         if !self.rx.covered { self.reader.show_still = false; }
                     },
-                    None => if let Some(w) = self.web.as_mut() { w.blank(crate::mailview::reader_bg()); },
+                    None => if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); },
                 }
             }
             cx.set_dark(dark);

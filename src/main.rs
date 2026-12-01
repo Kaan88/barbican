@@ -485,7 +485,7 @@ pub(crate) fn current_state() -> Option<(bool, bool, bool, bool)> {
 }
 
 /// The open message's reader page: the document, whether it carries our script, and its colour.
-pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, &'static str)> {
+pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, String)> {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     CUR.with(|c| {
         let c = c.borrow();
@@ -539,7 +539,7 @@ pub fn set_dark(dark: bool) -> bool { DARK.with(|d| d.replace(dark)) != dark }
 /// no colours of its own take the reader's colours; other HTML gets Bulwark's dark conversion
 /// when `recolor` (dark_mail.rs, email_dark.js) and the accessibility colour override is off;
 /// anything else is on white.
-fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y) -> (String, bool, &'static str) {
+fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Snapshot, a: &a11y::A11y) -> (String, bool, String) {
     // no <base>, no meta refresh, no names that shadow `document` (mailview::sanitize_mail_html,
     // already applied on the fetch thread); in a message reported as phishing also no link
     // address (mailview::links_off), applied at render since that state can arrive later
@@ -561,7 +561,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // the accessibility override paints its own page colour (a11y.rs); otherwise the page colour
     // of the theme the mail is shown in (a light mail in the dark app, "Always show emails in light
     // mode", takes the light one), white only under a light mail that brings its own background
-    let bg = if dark && a.override_active() { "#0a0a0a" } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND } else if plain || !html_sets_background(body) { mailview::LIGHT_PAGE } else { "#ffffff" };
+    let bg: String = if dark && a.override_active() { "#0a0a0a".into() } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND.into() } else if plain || !html_sets_background(body) { mailview::light_page() } else { "#ffffff".into() };
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };

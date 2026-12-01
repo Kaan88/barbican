@@ -297,10 +297,10 @@ impl Shell {
             }
             "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
             "desktop.update.restart" => {
-                self.status = match crate::updater::approve_next_start() {
-                    Ok(()) => "The update installs the next time mdmail starts: quit it and start it again.".into(),
-                    Err(e) => e,
-                };
+                match crate::updater::install_now() {
+                    Ok(()) => self.quit(cx),
+                    Err(e) => self.status = e,
+                }
             }
             k if k.starts_with("server.") && self.settings_page.as_ref().is_some_and(|p| p.waits_for_server()) => {
                 self.status = sp::SERVER_WAIT.into();
