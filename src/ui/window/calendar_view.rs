@@ -208,13 +208,15 @@ impl Shell {
     fn cal_sync(&mut self) {
         let note = if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
             else if let Some(e) = self.cal.error.clone().filter(|_| !self.cal.loaded) { Some(format!("Could not load the calendar: {e}")) }
-            else if !self.cal.loaded { Some("Loading the calendar\u{2026}".into()) } else { None };
+            else { None };
+        let loading = !self.cal.no_calendar && !self.cal.loaded && !(self.cal.error.is_some());
         if self.cal.prefs.is_none() || self.cal.loaded { self.cal.prefs = Some(calendar::cal_prefs()); }
         let prefs = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
         let (today, now) = self.cal_today();
         let mock = demo::mockups();
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
+        page.loading = loading;
         page.first_dow = prefs.first_dow;
         page.h12 = prefs.h12;
         page.week_numbers = prefs.week_numbers;

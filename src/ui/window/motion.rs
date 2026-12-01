@@ -21,6 +21,8 @@ use std::hash::{Hash, Hasher};
 struct Keys {
     view: RailItem,
     layout: (bool, bool, bool, bool),
+    /// The Calendar's own view (Day, Week, ...), while it is the screen.
+    cal_view: Option<u8>,
     list: u8,
     ids: u64,
     scroll: u64,
@@ -169,13 +171,14 @@ impl Shell {
         Keys {
             view: self.view,
             layout: (self.folded(), self.pane_off, self.reading, self.composer.is_some()),
+            cal_view: (self.view == RailItem::Calendar).then(|| self.cal.page.as_ref().map(|c| c.view as u8)).flatten(),
             list,
             ids: h.finish(),
             scroll: s.finish(),
             reader_scroll: { let mut s = DefaultHasher::new(); let (x, y) = self.reader.scroll.offset(); x.to_bits().hash(&mut s); y.to_bits().hash(&mut s); s.finish() },
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
             hover: self.hover,
-            overlay: (pops.modal, pops.field_menu, pops.menu.is_some()),
+            overlay: (pops.modal || self.cal_modal(), pops.field_menu, pops.menu.is_some()),
         }
     }
 
@@ -219,6 +222,7 @@ impl Shell {
         let page_on = picker_on || match self.view {
             RailItem::Contacts => self.contacts.page.as_ref().is_some_and(|c| c.loading),
             RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading),
+            RailItem::Calendar => self.cal.page.as_ref().is_some_and(|c| c.loading),
             _ => false,
         };
         let page_due = due(&mut self.fx.page_since, page_on, cx.anim());
@@ -226,6 +230,7 @@ impl Shell {
         self.fx.page_skel = page_due.then_some(phase);
         if let Some(c) = self.contacts.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Contacts); }
         if let Some(c) = self.files.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Files); }
+        if let Some(c) = self.cal.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Calendar); }
         if let Some(c) = self.files.picker.as_mut() { c.skel = self.fx.page_skel; }
         self.fx.list_skel = list_due.then_some(phase);
         self.fx.reader_skel = reader_due.then_some(phase);
@@ -311,7 +316,7 @@ impl Shell {
                 && self.reader.web_slot().is_some_and(|wr| meets(r, wr));
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
-        if last.view != keys.view || last.layout != keys.layout {
+        if last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view {
             let anim = cx.anim();
             self.fx.view.begin(anim, p, body);
             self.fx.list.cancel(anim);
