@@ -1059,3 +1059,10 @@ Checked by reading only: the invitation banner is built (reader.rs `Invite`, rea
 - Left out on purpose: "Schedule" (Calendar is not built) and "Directory" (the principals directory is not wired to the sidebar).
 - Checked: full `cargo test` passes; `live_contact_round_trip` (ignored; local Stalwart, alice) created, edited, grouped, exported and deleted a contact and left alice at 3 cards; mockshot contacts-list-detail 3/3 on the debug exe. Editor and group probes were written but not run.
 - Files sidebar: a stop `Fid::FilesSide` (Tab/F6), arrows, Home/End, Enter/Space, Right/Left fold the tree; ring drawn by the page.
+
+## v27-motion: motion, real skeletons, list preload
+
+- `ui/fx.rs` + `window/motion.rs`: region cross-fades on the toolkit's `PageTransition` (view/layout 170 ms, list 140, reader 130, popups 120, hover 90, ease-out), found by comparing frame keys at the start of a frame; tab underline glides (`anim.value`). Reduce motion (setting or Windows) begins nothing; idle window draws nothing.
+- `ui/skeleton.rs`: `row_geo` is shared by `list::draw_row` and the skeleton, so bars sit on the real lines in all four densities; "Today" heading; pulse; shown after 150 ms (`SHOW_AFTER`); Contacts and Files skeletons; no "Loading" words where a skeleton shows. Calendar and Settings are not covered (other lanes).
+- `listcache.rs` + `window/preload.rs`: first pages LRU (24 entries, 6 MB), startup prefetch (Inbox, unread, pinned, max 6), hover prefetch (80 ms), left list stored, cached page shown at once and refreshed behind. Reader neighbours already prefetched by `msgload`. `MDMAIL_DEMO_LATENCY_MS` slows the demo for shots; automation `cache` reports the list cache.
+- Toolkit asks: a way to take a snapshot of a region from event code (now the start of draw), and a per-row insert/remove slide (now cross-fade).

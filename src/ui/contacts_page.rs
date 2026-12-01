@@ -10,6 +10,7 @@ pub mod editor;
 
 use super::icons;
 use super::layout;
+use super::skeleton;
 use super::list as mlist;
 use super::metrics::{Colours, Metrics};
 use crate::contacts::{self, ContactRow};
@@ -192,6 +193,10 @@ pub struct Page {
     pub confirm: Option<Confirm>,
     /// Shown instead of the list: nothing loaded yet, no contacts.
     pub note: Option<String>,
+    /// The contacts are on their way: the list shows its skeleton (`skel`: its phase once the load
+    /// is due, None before: blank) instead of words.
+    pub loading: bool,
+    pub skel: Option<f32>,
     /// A running job ("Importing...").
     pub busy: Option<String>,
     detail: Option<Detail>,
@@ -231,7 +236,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new(),
             name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new(), suggest_at: 0,
-            confirm: None, note: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            confirm: None, note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -899,6 +904,10 @@ impl Page {
         }
         let area = Rect::new(r.x, head.bottom(), r.w, (r.h - PANE_HEAD).max(0.0));
         self.list_area = area;
+        if self.loading {
+            if let Some(phase) = self.skel { skeleton::contact_rows(p, cols, area, HEAD_H, ROW_H, ROW_PITCH, phase); }
+            return;
+        }
         if let Some(n) = self.note.clone().or_else(|| self.rows.is_empty().then(|| if self.search.text().is_empty() { "No contacts here yet.".to_string() } else { "No contact matches the search.".to_string() })) {
             p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y + 20.0, area.w, 40.0), &n, pal.muted);
             return;
@@ -1010,6 +1019,9 @@ impl Page {
         } else if let Some(d) = self.detail.take() {
             y = self.draw_contact(p, cols, &d, x, y, w, m);
             self.detail = Some(d);
+        } else if self.loading {
+            // the first card's shape, with no words: the real detail takes its place
+            if let Some(phase) = self.skel { skeleton::contact_detail(p, cols, x, y, w, phase); }
         } else {
             p.text_center(Face::Ui, text, Rect::new(r.x, r.y + 60.0, r.w, 40.0), if self.rows.is_empty() { "Add a contact with New contact." } else { "Select a contact." }, pal.muted);
         }

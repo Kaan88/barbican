@@ -42,6 +42,12 @@ pub(super) struct Fx {
     /// The skeletons' phase while they show (the list's, the reader's).
     pub(super) list_skel: Option<f32>,
     pub(super) reader_skel: Option<f32>,
+    /// The tab underline's place while it glides (x, width); None: where its tab is.
+    pub(super) tab_ul: Option<(f32, f32)>,
+    tab_last: Option<Tab>,
+    page_since: Option<Instant>,
+    /// The Contacts and Files pages' skeleton phase while it shows.
+    page_skel: Option<f32>,
     /// Whether the list has date groups (read once as a load starts, not per frame).
     pub(super) list_grouped: bool,
 }
@@ -61,6 +67,10 @@ impl Fx {
             last_menu: None,
             list_skel: None,
             reader_skel: None,
+            tab_ul: None,
+            tab_last: None,
+            page_since: None,
+            page_skel: None,
             list_grouped: true,
         }
     }
@@ -119,11 +129,32 @@ impl Shell {
         };
         let list_due = due(&mut self.fx.list_since, list_on, cx.anim());
         let reader_due = due(&mut self.fx.reader_since, reader_on, cx.anim());
-        let phase = if list_due || reader_due { skeleton::PULSE.phase(cx.anim(), "skel") } else { 0.5 };
+        let page_on = match self.view {
+            RailItem::Contacts => self.contacts.page.as_ref().is_some_and(|c| c.loading),
+            RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading),
+            _ => false,
+        };
+        let page_due = due(&mut self.fx.page_since, page_on, cx.anim());
+        let phase = if list_due || reader_due || page_due { skeleton::PULSE.phase(cx.anim(), "skel") } else { 0.5 };
+        self.fx.page_skel = page_due.then_some(phase);
+        if let Some(c) = self.contacts.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Contacts); }
+        if let Some(c) = self.files.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Files); }
         self.fx.list_skel = list_due.then_some(phase);
         self.fx.reader_skel = reader_due.then_some(phase);
         self.reader.skeleton = self.fx.reader_skel;
 
+        // the tab underline glides to the tab that was picked
+        self.fx.tab_ul = None;
+        if self.list_shown() && self.searching.is_none() {
+            if let Some((x, w)) = self.tab_underline_target() {
+                let anim = cx.anim();
+                let m = mdshared_ui::anim::fluent::MOVE;
+                // only a picked tab glides: a resized pane moves the underline with its tab
+                if self.fx.tab_last != Some(self.tab) { self.fx.tab_last = Some(self.tab); } else if anim.settled("tab-ul-x") && anim.settled("tab-ul-w") { anim.set("tab-ul-x", x); anim.set("tab-ul-w", w); }
+                let (ux, uw) = (anim.value("tab-ul-x", x, m), anim.value("tab-ul-w", w, m));
+                if !anim.settled("tab-ul-x") || !anim.settled("tab-ul-w") { self.fx.tab_ul = Some((ux, uw)); }
+            }
+        }
         let keys = self.motion_keys();
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
         let menu_now = self.popups().menu;
@@ -185,5 +216,7 @@ impl Shell {
         if let Some(r) = self.fx.popup.finish(cx.anim(), p) { cx.animating(r); }
         if self.fx.list_skel.is_some() { cx.animating(self.list_body(f)); }
         if self.fx.reader_skel.is_some() { cx.animating(f.reader); }
+        if self.fx.page_skel.is_some() { cx.animating(f.content); }
+        if self.fx.tab_ul.is_some() { cx.animating(Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head)); }
     }
 }

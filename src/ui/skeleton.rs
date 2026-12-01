@@ -129,6 +129,48 @@ pub fn body(p: &mut Painter, pal: &Palette, x: f32, mut y: f32, w: f32, line: f3
     }
 }
 
+/// The contacts list's skeleton in `area`: a letter heading's bar, then rows at the list's pitch
+/// (a 32 px tile, the name and the address on the two lines of `contacts_page::draw_list`).
+pub fn contact_rows(p: &mut Painter, cols: &Colours, area: Rect, head_h: f32, row_h: f32, pitch: f32, phase: f32) {
+    let c = fill(&cols.pal, phase);
+    let clip = p.clip(area);
+    let mut y = area.y;
+    bar(p, c, area.x + 16.0, y + head_h / 2.0, 14.0, 9.0);
+    y += head_h;
+    let mut i = 0;
+    while y < area.bottom() {
+        let b = Rect::new(area.x + 6.0, y, area.w - 12.0, row_h);
+        let av = Rect::new(b.x + 10.0, b.cy() - 16.0, 32.0, 32.0);
+        p.rbox(av, (av.w * 0.23).round(), c);
+        let tx = av.right() + 10.0;
+        let room = (b.right() - tx - 8.0).max(0.0);
+        bar(p, c, tx, b.cy() - 9.0, room * SENDER[i % 6] * 1.3, 10.0);
+        bar(p, c, tx, b.cy() + 9.0, room * SUBJECT[i % 6], 9.0);
+        y += pitch;
+        i += 1;
+    }
+    p.restore(clip);
+}
+
+/// The contact detail's skeleton from (`x`, `y`), `w` wide: the 80 px tile, the name and the
+/// line under it, the button row and the first cards (`contacts_page::draw_contact`).
+pub fn contact_detail(p: &mut Painter, cols: &Colours, x: f32, y: f32, w: f32, phase: f32) {
+    let c = fill(&cols.pal, phase);
+    let card = mix(cols.pal.text, cols.pal.page, 0.035);
+    let av = Rect::new(x, y, 80.0, 80.0);
+    p.rbox(av, (av.w * 0.23).round(), c);
+    let tx = av.right() + 18.0;
+    bar(p, c, tx, y + 18.0, (x + w - tx) * 0.4, 20.0);
+    bar(p, c, tx, y + 42.0, (x + w - tx) * 0.3, 10.0);
+    let by = av.bottom() + 16.0;
+    p.rbox(Rect::new(x, by, 84.0, 28.0), 6.0, c);
+    p.rbox(Rect::new(x + 92.0, by, 72.0, 28.0), 6.0, c);
+    let cy = by + 28.0 + 16.0;
+    let half = ((w - 16.0) / 2.0).floor();
+    p.rbox(Rect::new(x, cy, half, 120.0), 8.0, card);
+    p.rbox(Rect::new(x + half + 16.0, cy, half, 120.0), 8.0, card);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

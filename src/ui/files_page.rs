@@ -15,6 +15,7 @@
 use super::icons;
 use super::layout;
 use super::metrics::Metrics;
+use super::skeleton;
 use crate::files::{self, FileRow};
 use crate::files_view::{Dir, SortKey};
 use mdshared_ui::check::Tick;
@@ -175,6 +176,10 @@ pub struct Page {
     pub moving: Option<(String, Vec<(String, String)>)>,
     /// Shown instead of the rows: no file storage, loading, a failed load.
     pub note: Option<String>,
+    /// The nodes are on their way: the table shows its skeleton (`skel`: its phase once the load
+    /// is due, None before: blank) instead of words.
+    pub loading: bool,
+    pub skel: Option<f32>,
     /// The quota line, when the server reports one.
     pub quota: Option<String>,
     /// A running job ("Uploading…").
@@ -224,7 +229,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
+            note: None, loading: false, skel: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -726,7 +731,7 @@ impl Page {
             p.text(Face::Semibold, small, date_x + 12.0, cols.cy(), "Modified", pal.muted, date_w);
             let area = Rect::new(inner.x, cols.bottom(), inner.w, (foot.y - cols.bottom()).max(0.0));
             self.list_area = area;
-            if self.rows.is_empty() {
+            if self.rows.is_empty() && !self.loading {
                 let empty = if self.in_trash() { "The trash is empty." } else if self.pick { "No files here." } else { "This folder is empty. Upload files or make a folder." };
                 p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
             }
@@ -916,7 +921,8 @@ impl Page {
         }
         let area = Rect::new(body.x, head.bottom(), body.w, (body.bottom() - head.bottom()).max(0.0));
         self.list_area = area;
-        if self.rows.is_empty() {
+        if self.loading { if let Some(phase) = self.skel { self.skeleton_rows(p, pal, area, phase); } }
+        if self.rows.is_empty() && !self.loading {
             let empty = if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
             p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
         }
@@ -962,6 +968,29 @@ impl Page {
         self.draw_scroll(p, pal, area);
     }
 
+    /// The table's skeleton: rows at the real pitch, a bar where each cell's text goes.
+    fn skeleton_rows(&self, p: &mut Painter, pal: &Palette, area: Rect, phase: f32) {
+        let head = Rect::new(area.x, area.y - table::HEADER_H, area.w, table::HEADER_H);
+        let c = skeleton::fill(pal, phase);
+        let clip = p.clip(area);
+        let mut i = 0usize;
+        while area.y + 4.0 + i as f32 * LIST_PITCH < area.bottom() {
+            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * LIST_PITCH, area.w - 8.0, LIST_ROW_H);
+            let cy = rr.cy() - 1.0;
+            let c1 = self.table.cell(head, 1);
+            p.rbox(Rect::new(c1.x + 10.0, cy - 8.0, 16.0, 16.0), 4.0, c);
+            skeleton::bar(p, c, c1.x + 10.0 + 24.0, cy, ((c1.w - 44.0) * [0.55, 0.4, 0.7, 0.35, 0.6][i % 5]).max(0.0), 10.0);
+            let c2 = self.table.cell(head, 2);
+            skeleton::bar(p, c, c2.x + 10.0, cy, (c2.w - 20.0).max(0.0) * 0.7, 10.0);
+            let c3 = self.table.cell(head, 3);
+            skeleton::bar(p, c, c3.right() - 10.0 - 36.0, cy, 36.0, 10.0);
+            let c4 = self.table.cell(head, 4);
+            skeleton::bar(p, c, c4.x + 10.0, cy, (c4.w - 20.0).max(0.0) * 0.5, 10.0);
+            i += 1;
+        }
+        p.restore(clip);
+    }
+
     /// The thin scroll bar at the right of a list that is longer than its area.
     fn draw_scroll(&self, p: &mut Painter, pal: &Palette, area: Rect) {
         let content = self.content_h();
@@ -979,7 +1008,7 @@ impl Page {
         let usable = (area.w - 32.0).max(0.0);
         self.cols = (((usable + GRID_GAP) / (148.0 + GRID_GAP)).floor() as usize).max(1);
         let tw = (usable - (self.cols as f32 - 1.0) * GRID_GAP) / self.cols as f32;
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && !self.loading {
             let empty = if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
             p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
         }

@@ -87,6 +87,12 @@ impl Shell {
         }
     }
 
+    /// Where the active tab's underline belongs (x, width), from the last frame's tab places.
+    pub(super) fn tab_underline_target(&self) -> Option<(f32, f32)> {
+        let r = self.head_geo.iter().find(|(part, _)| *part == HeadPart::Tab(self.tab)).map(|(_, r)| *r)?;
+        Some((r.x + SWITCH_PAD, r.w - 2.0 * SWITCH_PAD))
+    }
+
     /// The list filter for folder `id` on the current tab (the scheduled view has no tabs).
     pub(super) fn folder_list_filter(&self, id: &str) -> Value {
         match self.tab.predicate() {
@@ -261,7 +267,11 @@ impl Shell {
             self.part_fill(p, r, part);
             let lit = t == self.tab;
             p.text(Face::Semibold, m.text_small, r.x + SWITCH_PAD, r.cy(), t.label(), if lit { pal.text } else { pal.muted }, w);
-            if lit { p.rbox(Rect::new(r.x + SWITCH_PAD, r.bottom() + 2.0, w - 2.0 * SWITCH_PAD, 2.0), 1.0, pal.accent); }
+            if lit {
+                // the underline glides from tab to tab (`fx.tab_ul`, from the animator), standing where the tab is when nothing moves
+                let (ux, uw) = self.fx.tab_ul.unwrap_or((r.x + SWITCH_PAD, w - 2.0 * SWITCH_PAD));
+                p.rbox(Rect::new(ux, r.bottom() + 2.0, uw, 2.0), 1.0, pal.accent);
+            }
             self.head_geo.push((part, r));
             x += w + GAP;
         }

@@ -20,7 +20,7 @@ band = [305, 335]
 delta = 6
 from = 90
 to = 640
-expect = 67
+expect = 78
 tol = 1
 
 [[probe]]
