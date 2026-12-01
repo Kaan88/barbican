@@ -238,8 +238,10 @@ impl Shell {
             notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
             notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
                 (Session::Demo { .. }, Some(i)) => { self.switch_demo(cx, i); self.open_here(cx, r, true); }
-                (Session::Live { .. }, Some(i)) if !self.switching => { self.switch_then = Some(r); self.switch_live(cx, i); }
-                (Session::Live { .. }, Some(_)) => self.status = "Still switching accounts; wait for it to finish.".into(),
+                (Session::Live { .. }, Some(_)) => match self.accounts.iter().position(|a| a.name == user) {
+                    Some(i) => self.switch_live(cx, i, Some(r)),
+                    None => self.status = format!("That message belongs to {user}, which is not signed in here."),
+                },
                 _ => self.status = format!("That message belongs to {user}, which is not signed in here."),
             },
         }
@@ -378,14 +380,16 @@ impl Shell {
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
             self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
-            self.note_centre(notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, "calendar");
+            let target = notices::calendar_target(&self.reminder_owner().unwrap_or_default());
+            self.note_centre(notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
         let owner = self.reminder_owner().unwrap_or_default();
+        let target = notices::calendar_target(&owner);
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
-            self.note_centre(notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), "calendar");
+            self.note_centre(notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
             if let Some(n) = desk::reminder_note(d, &owner, dnd, sound, tone, now) { notify::show(hide(n)); }
         }
         if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }

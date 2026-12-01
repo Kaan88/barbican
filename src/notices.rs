@@ -63,7 +63,8 @@ impl Center {
     /// and subject must not stay for the accounts that remain).
     pub fn drop_accounts(&mut self, accounts: &[&str]) {
         self.entries.retain(|e| {
-            let acc = crate::notify::parse_mail_context(&e.target).and_then(|r| r.account);
+            let acc = crate::notify::parse_mail_context(&e.target).and_then(|r| r.account)
+                .or_else(|| e.target.strip_prefix("calendar:").filter(|a| !a.is_empty()).map(String::from));
             !acc.as_deref().is_some_and(|a| accounts.contains(&a))
         });
     }
@@ -378,6 +379,14 @@ pub fn forget_account(accounts: &[&str]) {
     center(|c| c.drop_accounts(accounts), true);
 }
 
+/// The target of a calendar entry: "calendar", with the account's login when it is known.
+pub fn calendar_target(account: &str) -> String {
+    if account.is_empty() { "calendar".into() } else { format!("calendar:{account}") }
+}
+
+/// Whether a target opens the calendar.
+pub fn is_calendar_target(t: &str) -> bool { t == "calendar" || t.starts_with("calendar:") }
+
 /// The last account signed out: the list goes (Bulwark onFullSignOut), the file with the wipe.
 pub fn forget() {
     *CENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Center::default());
@@ -479,9 +488,11 @@ mod tests {
         c.add_kind(Kind::Mail, Level::Info, "Ann", "Secret subject", &t("m1", "a@x.test"), 1);
         c.add_kind(Kind::Mail, Level::Info, "Bob", "Other", &t("m2", "b@x.test"), 2);
         c.add(Level::Warning, "Server", "down", 3);
+        c.add_kind(Kind::Calendar, Level::Info, "Standup A", "", &calendar_target("a@x.test"), 4);
+        c.add_kind(Kind::Calendar, Level::Info, "Standup B", "", &calendar_target("b@x.test"), 5);
         c.drop_accounts(&["a@x.test"]);
         let titles: Vec<&str> = c.entries.iter().map(|e| e.title.as_str()).collect();
-        assert_eq!(titles, vec!["Server", "Bob"]);
+        assert_eq!(titles, vec!["Standup B", "Server", "Bob"]);
     }
 
     #[test]

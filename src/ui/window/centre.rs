@@ -176,7 +176,7 @@ impl Shell {
             self.ov.centre = None;
             self.go_view(cx, RailItem::Mail);
             self.open_from_toast(cx, r);
-        } else if e.target == "calendar" {
+        } else if notices::is_calendar_target(&e.target) {
             self.ov.centre = None;
             self.go_view(cx, RailItem::Calendar);
         }

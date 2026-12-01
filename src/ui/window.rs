@@ -491,7 +491,7 @@ impl Shell {
     /// Another remembered account (the switcher's row `i`): its saved sign-in connects on a
     /// worker while this session stays up (a failure keeps it), then the folders and the list
     /// are the new account's.
-    fn switch_live(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+    fn switch_live(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
         if self.switching {
             self.status = "Still switching accounts; wait for it to finish.".into();
             return cx.request_redraw_all();
@@ -503,6 +503,7 @@ impl Shell {
         };
         app::before_switch(&self.srv);
         self.switching = true;
+        self.switch_then = then;
         self.status = format!("Switching to {name}\u{2026}");
         let st = self.shared.clone();
         std::thread::spawn(move || switch_worker(&st, v));
@@ -512,6 +513,10 @@ impl Shell {
     /// "Add account": this session is put aside (its account stays signed in) and the form comes
     /// up; Escape goes back to the account that was shown.
     fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
         app::add_account(&self.shared, &self.srv);
         self.sign_in_needed(cx, String::new());
         self.ov.adding = true;
@@ -632,6 +637,10 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
         // whatever ends the session ends its composer (nothing of it may go out through another)
         self.drop_composer();
         match &self.session {
@@ -1612,7 +1621,7 @@ impl Shell {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
                 Session::Demo { .. } => self.switch_demo(cx, i),
-                Session::Live { .. } => self.switch_live(cx, i),
+                Session::Live { .. } => self.switch_live(cx, i, None),
                 _ => {}
             },
             Acct::Add => self.add_account(cx),
@@ -2792,6 +2801,14 @@ fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
     let load = mail::fetch_mailboxes(&session.client, None);
     let names = app::account_names();
     post::hop(move |sh, cx| {
+        let held = sh.shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|x| Arc::ptr_eq(x, &session.client));
+        if !app::is_current(gen) || !held {
+            sh.drop_orphan(&session.client);
+            sh.switching = false;
+            sh.switch_then = None;
+            cx.request_redraw_all();
+            return;
+        }
         sh.switching = false;
         sh.account_left(cx);
         sh.session_up(cx, session, load, names);
