@@ -33,6 +33,10 @@ struct ListState {
     /// Of those, the ones listed now that the server's query did not return: paging and
     /// "more to load" leave them out.
     extra: HashSet<String>,
+    /// Local actions (`revert_for`) made on this list so far.
+    actions: u64,
+    /// A cached first page is shown: (its row count, `actions` then); its refresh checks both.
+    cached: Option<(usize, u64)>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1169,6 +1173,7 @@ pub fn start_list(filter: Value) -> ListLoad {
         l.checked.clear();
         l.kept.clear();
         l.extra.clear();
+        l.cached = None;
         // the rows and states still belong to the previous list: a sync before the first page
         // arrives must not run the new filter against them
         l.sync = None;
@@ -1245,9 +1250,22 @@ pub fn first_page_snapshot() -> Option<(Value, Option<usize>, crate::jmap::ListP
 /// started meanwhile. UI thread; the caller rebuilds the rows keeping the place (`list_changed`).
 pub fn list_refreshed(c: &Client, generation: u64, res: Result<(crate::jmap::ListPage, usize), String>) -> bool {
     // more pages were paged in meanwhile: the first page would cut them off
-    if LIST.with(|l| { let l = l.borrow(); l.generation != generation || l.emails.len() > page_size().max(l.section) }) { return false; }
+    // (compared with the rows the cached page had, not with today's page size)
+    if LIST.with(|l| { let l = l.borrow(); l.generation != generation || l.emails.len() > l.cached.map_or_else(|| page_size().max(l.section), |c| c.0) }) { return false; }
+    // an action taken on the cached rows is newer than this answer, which was asked before it:
+    // the rows stay and the action's own sync brings them up to date
+    if LIST.with(|l| { let l = l.borrow(); l.cached.is_some_and(|c| c.1 != l.actions) }) { return false; }
     if res.is_err() { return false; }
     list_loaded(c, generation, res).is_some()
+}
+
+/// The unread-first section size of the open list (None: not an unread-first list). UI thread.
+pub fn list_unread_first() -> Option<usize> { LIST.with(|l| l.borrow().unread_first) }
+
+/// A cached first page was just shown (`list_loaded`): its refresh may replace it only while
+/// no more rows were paged in and no local action ran since.
+pub fn note_cached_shown(generation: u64) {
+    LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.cached = Some((l.emails.len(), l.actions)); } });
 }
 
 /// The ids of the loaded list.
@@ -1725,7 +1743,7 @@ pub struct Revert {
 /// Before `action` changes `ids` locally (UI thread): what a failure of its write undoes. A mark
 /// or tag is registered as unconfirmed until [`settle`].
 pub fn revert_for(ids: &[String], action: &str) -> Revert {
-    let mut r = Revert { generation: LIST.with(|l| l.borrow().generation), ..Default::default() };
+    let mut r = Revert { generation: LIST.with(|l| { let mut l = l.borrow_mut(); l.actions += 1; l.generation }), ..Default::default() };
     if let Some((kw, on)) = action_keyword(action) {
         UNCONFIRMED.with(|u| {
             let mut u = u.borrow_mut();

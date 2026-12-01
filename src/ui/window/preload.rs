@@ -67,25 +67,27 @@ impl Shell {
                     self.list_landed(cx);
                 } else {
                     let gen = load.generation;
+                    let epoch = listcache::with(|c| c.epoch());
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
                         let page = make();
-                        if cacheable { listcache::with(|c| c.put(key, page.clone(), 0)); }
+                        if cacheable { listcache::with(|c| c.put_if(epoch, key, page.clone(), 0)); }
                         post::hop(move |sh, cx| { if mail::list_landed_local(gen, page).is_some() { sh.list_landed(cx); } });
                     });
                 }
             }
             Session::Live { client, .. } => {
                 let c = client.clone();
+                let epoch = listcache::with(|l| l.epoch());
                 let key = listcache::key(&c.state_key(), &load.filter, load.unread_first);
                 let cached = cacheable.then(|| listcache::with(|l| l.get(&key))).flatten();
                 let shown = cached.is_some();
                 if let Some((page, section)) = cached {
-                    if mail::list_loaded(&c, load.generation, Ok((page, section))).is_some() { self.list_landed(cx); }
+                    if mail::list_loaded(&c, load.generation, Ok((page, section))).is_some() { mail::note_cached_shown(load.generation); self.list_landed(cx); }
                 }
                 std::thread::spawn(move || {
                     let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first);
-                    if cacheable { if let Ok((p, s)) = &res { listcache::with(|l| l.put(key, p.clone(), *s)); } }
+                    if cacheable { if let Ok((p, s)) = &res { listcache::with(|l| l.put_if(epoch, key, p.clone(), *s)); } }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         if shown {
@@ -109,17 +111,19 @@ impl Shell {
 
     /// Fetches the first pages of `ids`, one after the other, `wait` before the first.
     fn prefetch_all(&mut self, ids: Vec<String>, wait: Duration) {
-        let jobs: Vec<(Value, String)> = ids.iter().map(|id| { let f = self.folder_list_filter(id); (f.clone(), f.to_string()) }).collect();
+        // the filter open_folder will use (another folder opens on the All tab), and the unread-first
+        // size, which only the UI thread can read
+        let jobs: Vec<(Value, Option<usize>)> = ids.iter().map(|id| { let f = crate::folder_filter_for(Some(id.to_string()), None); let u = mail::unread_first_size(&f); (f, u) }).collect();
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
+                let page_n = mail::page_size();
                 std::thread::spawn(move || {
                     std::thread::sleep(wait);
-                    for (filter, _) in jobs {
-                        let unread_first = mail::unread_first_size(&filter);
+                    for (filter, unread_first) in jobs {
                         let key = listcache::key(&c.state_key(), &filter, unread_first);
-                        if !listcache::with(|l| l.want(&key)) { continue; }
-                        if let Ok((p, s)) = mail::fetch_list(&c, filter, mail::page_size(), &[], unread_first) { listcache::with(|l| l.put(key.clone(), p, s)); }
+                        let Some(epoch) = listcache::with(|l| l.want(&key).then(|| l.epoch())) else { continue };
+                        if let Ok((p, s)) = mail::fetch_list(&c, filter, page_n, &[], unread_first) { listcache::with(|l| l.put_if(epoch, key.clone(), p, s)); }
                         listcache::with(|l| l.done(&key));
                         std::thread::sleep(Duration::from_millis(120));
                     }
@@ -128,13 +132,14 @@ impl Shell {
             Session::Demo { account } if !demo_latency().is_zero() => {
                 let (account, now, lat, n) = (*account, self.demo_now, demo_latency(), mail::page_size());
                 let list: Vec<(Value, String)> = jobs.into_iter().zip(ids).map(|((f, _), id)| (f, id)).collect();
+                let epoch = listcache::with(|l| l.epoch());
                 std::thread::spawn(move || {
                     std::thread::sleep(wait);
                     for (filter, id) in list {
                         let key = demo_key(account, &filter);
                         if !listcache::with(|l| l.want(&key)) { continue; }
                         std::thread::sleep(lat);
-                        listcache::with(|l| { l.put(key.clone(), demo::page(account, &id, 0, n, now), 0); l.done(&key); });
+                        listcache::with(|l| { l.put_if(epoch, key.clone(), demo::page(account, &id, 0, n, now), 0); l.done(&key); });
                     }
                 });
             }

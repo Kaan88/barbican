@@ -29,6 +29,8 @@ pub struct ListCache {
     misses: u64,
     max_entries: usize,
     max_bytes: usize,
+    /// Bumped by `clear`: a worker that began before a sign-out must not refill the cache.
+    epoch: u64,
 }
 
 /// The cache key of a first page.
@@ -83,7 +85,18 @@ impl ListCache {
 
     pub fn done(&mut self, key: &str) { self.inflight.remove(key); }
 
-    pub fn clear(&mut self) { self.entries.clear(); self.bytes = 0; self.inflight.clear(); }
+    /// The cache's generation: read before a fetch starts, passed to [`put_if`](Self::put_if).
+    pub fn epoch(&self) -> u64 { self.epoch }
+
+    /// As [`put`](Self::put), unless the cache was cleared since `epoch` was read (a fetch that
+    /// began before a sign-out or a "clear cache"). True: kept.
+    pub fn put_if(&mut self, epoch: u64, key: String, page: ListPage, section: usize) -> bool {
+        if epoch != self.epoch { return false; }
+        self.put(key, page, section);
+        true
+    }
+
+    pub fn clear(&mut self) { self.entries.clear(); self.bytes = 0; self.inflight.clear(); self.epoch += 1; }
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn bytes(&self) -> usize { self.bytes }
     pub fn stats(&self) -> (u64, u64) { (self.hits, self.misses) }
@@ -140,6 +153,19 @@ mod tests {
         assert!(!c.want("k"));
         assert_eq!(c.get("k").map(|(_, s)| s), Some(3));
         assert_eq!(c.stats(), (1, 0));
+    }
+
+    #[test]
+    fn a_fetch_begun_before_a_clear_is_dropped() {
+        let mut c = ListCache::new(4, usize::MAX);
+        let ep = c.epoch();
+        assert!(c.want("k"));
+        c.clear();
+        assert!(!c.put_if(ep, "k".into(), page(1), 0));
+        assert_eq!(c.len(), 0);
+        let ep = c.epoch();
+        assert!(c.put_if(ep, "k".into(), page(1), 0));
+        assert_eq!(c.len(), 1);
     }
 
     #[test]

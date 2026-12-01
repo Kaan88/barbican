@@ -2595,7 +2595,7 @@ impl Shell {
         if loading {
             p.fill(body, pal.page);
             if let Some(phase) = self.fx.list_skel {
-                skeleton::list(p, &self.col, &m, body, self.mlist.row_h(), m.list_head, self.fx.list_grouped.then_some("Today"), phase);
+                skeleton::list(p, &self.col, &m, body, self.mlist.row_h(), m.list_head, self.fx.list_grouped.then_some(self.fx.list_head_text), phase);
             }
         } else if empty {
             let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();

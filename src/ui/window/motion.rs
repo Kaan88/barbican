@@ -50,6 +50,8 @@ pub(super) struct Fx {
     page_skel: Option<f32>,
     /// Whether the list has date groups (read once as a load starts, not per frame).
     pub(super) list_grouped: bool,
+    /// The heading's text in the skeleton.
+    pub(super) list_head_text: &'static str,
 }
 
 impl Fx {
@@ -72,9 +74,13 @@ impl Fx {
             page_since: None,
             page_skel: None,
             list_grouped: true,
+            list_head_text: "Today",
         }
     }
 }
+
+/// Whether two rectangles share any area.
+fn meets(a: Rect, b: Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
 
 fn inflate(r: Rect, by: f32) -> Rect { Rect::new(r.x - by, r.y - by, r.w + 2.0 * by, r.h + 2.0 * by) }
 
@@ -118,7 +124,8 @@ impl Shell {
         let (_, loading) = self.list_flags();
         let list_on = loading && self.list_shown();
         let reader_on = self.reader_shown() && (self.reader.shown == rp::Shown::Loading || (self.reader.shown == rp::Shown::Ready && self.reader.web_waiting));
-        if list_on && self.fx.list_since.is_none() { self.fx.list_grouped = crate::settings::Settings::load().bool("groupListByDate", true); }
+        // (an unread-first Inbox always has its heading on the first row)
+        if list_on && self.fx.list_since.is_none() { self.fx.list_grouped = crate::settings::Settings::load().bool("groupListByDate", true) || mail::list_unread_first().is_some(); self.fx.list_head_text = if mail::list_unread_first().is_some() { "Unread" } else { "Today" }; }
         let forced = self.forced == states::Forced::Loading;
         let due = |since: &mut Option<Instant>, on: bool, anim: &mut mdshared_ui::anim::Animator| -> bool {
             if !on { *since = None; return false; }
@@ -131,7 +138,7 @@ impl Shell {
         let reader_due = due(&mut self.fx.reader_since, reader_on, cx.anim());
         let page_on = match self.view {
             RailItem::Contacts => self.contacts.page.as_ref().is_some_and(|c| c.loading),
-            RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading),
+            RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading) || self.files.picker.as_ref().is_some_and(|c| c.loading),
             _ => false,
         };
         let page_due = due(&mut self.fx.page_since, page_on, cx.anim());
@@ -139,6 +146,7 @@ impl Shell {
         self.fx.page_skel = page_due.then_some(phase);
         if let Some(c) = self.contacts.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Contacts); }
         if let Some(c) = self.files.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Files); }
+        if let Some(c) = self.files.picker.as_mut() { c.skel = self.fx.page_skel; }
         self.fx.list_skel = list_due.then_some(phase);
         self.fx.reader_skel = reader_due.then_some(phase);
         self.reader.skeleton = self.fx.reader_skel;
@@ -170,7 +178,12 @@ impl Shell {
                 (true, Some(m)) => inflate(fx::union(m, menu_before.unwrap_or(m)), 14.0),
                 _ => Rect::new(0.0, 0.0, w, h),
             };
-            self.fx.popup.begin(cx.anim(), p, r);
+            // the page of an HTML message is WebView2's, not in the bitmap: a fade from this
+            // frame's pixels would start from a blank reader, so over the page there is none
+            let over_page = self.reader.html && self.reader_shown() && self.view == RailItem::Mail
+                && (self.rx.place == Some(crate::ui::webview::Place::Shown) || self.reader.show_still)
+                && self.reader.web_slot().is_some_and(|wr| meets(r, wr));
+            if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
         if last.view != keys.view || last.layout != keys.layout {
             let anim = cx.anim();
@@ -218,5 +231,19 @@ impl Shell {
         if self.fx.reader_skel.is_some() { cx.animating(f.reader); }
         if self.fx.page_skel.is_some() { cx.animating(f.content); }
         if self.fx.tab_ul.is_some() { cx.animating(Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_popup_meets_the_page_only_where_they_overlap() {
+        let web = Rect::new(100.0, 50.0, 400.0, 300.0);
+        assert!(meets(Rect::new(0.0, 0.0, 1000.0, 700.0), web));
+        assert!(meets(Rect::new(450.0, 300.0, 100.0, 100.0), web));
+        assert!(!meets(Rect::new(0.0, 0.0, 100.0, 700.0), web));
+        assert!(!meets(Rect::new(100.0, 350.0, 50.0, 50.0), web));
     }
 }
