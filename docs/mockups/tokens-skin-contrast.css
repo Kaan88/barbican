@@ -52,8 +52,8 @@
   /* soft shadow strengths on light: elevation.rs DIALOG (.15) and MENU/MID (.15), each x gfx/soft.rs LIGHT_SHADOW (.45) */
   --shadow-k: .07;       /* dialogs */
   --shadow-popup-k: .07; /* menus, popovers, suggestion lists, the sign-in card */
-  /* toasts and tips: toolkit-drawn at full strength (Painter::shadow_with, 1.0); no strength to set yet */
-  --shadow-toast: 0 3px 3px rgba(0,0,0,.035), 0 3px 9px rgba(0,0,0,.045), 0 4px 16px rgba(0,0,0,.04);
+  /* toasts and tips: lowered to the popup step in the mock; the toolkit still draws them at full strength (Painter::shadow_under_frame k=1), toolkit ask */
+  --shadow-toast: var(--shadow-popup);
   /* elevation.rs steps are Painter::soft_shadow (Shade::POPUP) times LIGHT_SHADOW; --shadow-popup is that at MID/MENU */
   --shadow-popup: 0 8px 24px rgba(0,0,0,calc(.55 * var(--shadow-popup-k))), 0 2px 6px rgba(0,0,0,calc(.35 * var(--shadow-popup-k))); /* gfx/soft.rs Shade::POPUP at --shadow-popup-k */
   --shadow-dialog: var(--shadow-soft); /* gfx/soft.rs Shade::POPUP at --shadow-k */
@@ -269,8 +269,8 @@
   --backdrop: rgba(0, 0, 0, .45);
   --shadow-k: .15; /* dark: elevation.rs DIALOG, no light factor */
   --shadow-popup-k: .15; /* dark: elevation.rs MID / MENU */
-  /* toasts and tips: toolkit-drawn at full strength; shadow_with on dark is 2.4 times light */
-  --shadow-toast: 0 3px 3px rgba(0,0,0,.09), 0 3px 9px rgba(0,0,0,.11), 0 4px 16px rgba(0,0,0,.10);
+  /* toasts and tips: lowered to the popup step in the mock; the toolkit still draws them at full strength (Painter::shadow_under_frame k=1), toolkit ask */
+  --shadow-toast: var(--shadow-popup);
   --shadow-popup: 0 8px 24px rgba(0,0,0,calc(.55 * var(--shadow-popup-k))), 0 2px 6px rgba(0,0,0,calc(.35 * var(--shadow-popup-k)));
   --shadow-dialog: var(--shadow-soft);
   --card-fill: var(--page); /* skin: invented */
