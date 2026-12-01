@@ -149,7 +149,11 @@ impl Shell {
             when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
         };
         self.open_composer(cx, kind.label(), &of, o, true);
-        if inline { if let Some(k) = self.composer.as_mut() { k.inline = Some(head); } }
+        if let Some(k) = self.composer.as_mut() {
+            if inline { k.inline = Some(head); }
+            // the people being answered are not flagged as outside on their chips
+            if kind != actions::Kind::Forward { k.quiet = [Fld::To, Fld::Cc].iter().flat_map(|f| k.chips(*f)).map(|c| crate::recipients::split_mailbox(&c.full).1).collect(); }
+        }
     }
 
     /// Where the open composer is drawn: the whole content area, or (an inline reply) the

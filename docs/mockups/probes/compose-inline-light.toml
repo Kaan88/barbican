@@ -1,0 +1,28 @@
+# C5 inline reply (F/compose-inline): the list stays at x 285-665.
+# steps unverified: inline reply placement is C5.
+mock = "compose-inline"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "open 0", "tool reply", "sleep 0.8"]
+
+[[probe]]
+id = "C5.list-split"
+pkg = "C5"
+kind = "edge"
+axis = "x"
+line = 400
+from = 655
+to = 690
+token = "--line"
+ctol = 3
+expect = 665
+tol = 2
+
+# the To chip is the plain contact chip, no accent or warning outline around the avatar and name
+[[probe]]
+id = "C5.chip-no-accent"
+pkg = "C5"
+kind = "absent"
+rect = [758, 192, 930, 218]
+token = "--accent"
+ctol = 6
+max = 0

@@ -122,6 +122,9 @@ pub struct Composer {
     /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
     /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
     pub inline: Option<InlineHead>,
+    /// Addresses a reply opened with (the people being answered): their chips are plain, not
+    /// marked as outside (mockup compose-inline); the send warning still counts them.
+    pub quiet: Vec<String>,
     /// Importance (G-077): 1 high, -1 low, 0 normal.
     pub priority: i8,
     pub mention: Option<MentionList>,
@@ -234,6 +237,7 @@ impl Composer {
         body.set_caret(0);
         Composer {
             inline: None,
+            quiet: Vec::new(),
             priority: 0,
             mention: None,
             title: title.to_string(),
@@ -304,6 +308,7 @@ impl Composer {
     pub fn external(&self, chip: &crate::chips::RChip) -> bool {
         if chip.kind != 0 || self.own_domains.is_empty() { return false; }
         let (_, email) = crate::recipients::split_mailbox(&chip.full);
+        if self.quiet.iter().any(|q| q.eq_ignore_ascii_case(&email)) { return false; }
         let d = email.rsplit_once('@').map(|x| x.1.to_lowercase()).unwrap_or_default();
         !d.is_empty() && !crate::trust::domain_matches(&d, &self.own_domains)
     }
@@ -1119,7 +1124,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     hairline(p, pal, area.x, bar.bottom() - 1.0, area.w);
     // the card: 12 px under the header, 16 at the sides (kit: margin 12 16, line, popup shadow)
     let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
-    p.shadow(card, 8.0, pal.dark);
+    // the mock's --shadow-popup is three faint layers (3px down, 3, 9 and 16 px blur), lighter
+    // than the toolkit's popup shadow at full strength
+    p.shadow_with(card, 8.0, pal.dark, 0.4);
     p.frame(card, 8.0, pal.page, pal.line);
     let clip = p.clip(card.inset(1.0));
     let r = draw_form(p, cols, m, card.inset(1.0), c, look);
@@ -2055,6 +2062,18 @@ mod tests {
         c.cycle_priority();
         assert_ne!(before, compose::content_key(&c.form()));
         assert_ne!(compose::cheap_key(&c.form()), { c.cycle_priority(); compose::cheap_key(&c.form()) });
+    }
+
+    #[test]
+    fn the_people_a_reply_answers_are_plain_chips_and_an_added_outsider_is_marked() {
+        let mut c = Composer::new("Reply", "m1", &opening("Ada <ada@elsewhere.test>", "", "Re: Hi"));
+        c.own_domains = vec!["example.com".into()];
+        let chip = |c: &Composer, i: usize| c.chips(Fld::To)[i].clone();
+        assert!(c.external(&chip(&c, 0)), "marked until the reply says whom it answers");
+        c.quiet = vec!["ada@elsewhere.test".into()];
+        assert!(!c.external(&chip(&c, 0)));
+        c.recip[0] = crate::chips::commit(&c.recip[0], "Ivo <ivo@elsewhere.test>");
+        assert!(c.external(&chip(&c, 1)), "someone the user added is still marked");
     }
 
     #[test]
