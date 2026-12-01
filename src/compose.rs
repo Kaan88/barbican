@@ -828,8 +828,9 @@ thread_local! {
     static HELD: std::cell::Cell<Option<(u64, Intent, Stage)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Forget every confirmed send warning (a new or reset composer).
-fn clear_acks() {
+/// Forget every confirmed send warning (a new or reset composer, and "Back to editing" in the
+/// send warnings dialog: the next Send asks again).
+pub fn clear_acks() {
     HELD.with(|h| h.set(None));
 }
 
