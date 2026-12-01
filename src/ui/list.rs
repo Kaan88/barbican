@@ -236,16 +236,31 @@ impl MessageList {
         (a.entry..self.sections.len()).find_map(|e| self.row_of_entry(e))
     }
 
+    /// The sticky heading in `area`: its group and box (`sticky_at`). None when sticking is off.
+    fn sticky(&self, area: Rect) -> Option<(usize, Rect)> {
+        if !self.sections.sticky_headings { return None; }
+        let flows: Vec<(usize, f64)> = (0..self.groups.len())
+            .filter_map(|g| {
+                let e = self.sections.index(Entry::Heading(g))?;
+                Some((g, self.sections.top(e) + f64::from(self.gap_px.get(&e).copied().unwrap_or(0.0))))
+            })
+            .collect();
+        sticky_at(area, self.sections.clamp_scroll(self.sections.scroll), self.head_h, &flows)
+    }
+
     /// What is under `(x, y)` in the list's `area`.
     pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
         self.tick_at.set(None);
-        let e = self.sections.entry_at(area, x, y)?;
+        if !area.contains(x, y) { return None; }
+        // what is drawn: the sticky heading, else the entry whose box (without its gap) holds the point
+        if let Some((g, r)) = self.sticky(area) {
+            if r.contains(x, y) { return Some(Hit::Heading(g)); }
+        }
+        let e = self.sections.visible().into_iter().find(|&e| self.row_box(area, e).contains(x, y))?;
         match self.sections.entry(e)? {
             Entry::Heading(g) => Some(Hit::Heading(g)),
             Entry::Row { .. } => {
                 let r = self.row_of_entry(e)?;
-                // the gap above a row belongs to nothing
-                if !self.row_box(area, e).contains(x, y) { return None; }
                 // on a shown tick: the click that follows toggles the row (see `click`)
                 if self.selected_count() > 1 && { let t = tick_rect(self.row_box(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
@@ -397,13 +412,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
             None => {}
         }
     }
-    if let Some((e, r)) = list.sections.sticky(area) {
-        if let Some(Entry::Heading(g)) = list.sections.entry(e) {
-            if let Some(r) = sticky_box(area, r, list.row_box(area, e), list.head_h) {
-                let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
-                draw_heading(p, &pal, m, r, &text);
-            }
-        }
+    if let Some((g, r)) = list.sticky(area) {
+        let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
+        draw_heading(p, &pal, m, r, &text);
     }
     p.restore(clip);
     if let Some((track, thumb)) = list.thumb(Rect::new(area.right() - 8.0, area.y, 8.0, area.h)) {
@@ -411,15 +422,15 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     }
 }
 
-/// Where the sticky heading is drawn, at the heading's own height (`head_h`) though its slot may carry
-/// a gap on top. `slot` is the kit's sticky box (slot height, pushed up by the next group), `flow` the
-/// heading's box in the list. While the in-flow heading starts at or below the top it is still on
-/// screen, so nothing sticks; once it is above, the sticky takes over at the top (or pushed up).
-fn sticky_box(area: Rect, slot: Rect, flow: Rect, head_h: f32) -> Option<Rect> {
-    if flow.y >= area.y { return None; }
-    // the next group's heading sits `slot.h` under the slot's top; push by the heading height, not the slot's
-    let next = slot.y - area.y + slot.h;
-    Some(Rect::new(slot.x, area.y + (next - head_h).min(0.0), slot.w, head_h))
+/// The sticky heading for scroll offset `s`: which group's and where it is drawn, at the heading's
+/// own height `head_h`. `flows` are the headings' in-flow tops (after any gap above them) in group
+/// order. The group is the last whose heading is above the top; a gap above a heading belongs to the
+/// group that lost the row, so while `s` is inside it that group's heading stays. The next heading
+/// pushes it up from where that heading is drawn, not from its slot's top.
+fn sticky_at(area: Rect, s: f64, head_h: f32, flows: &[(usize, f64)]) -> Option<(usize, Rect)> {
+    let i = flows.iter().rposition(|&(_, top)| top < s)?;
+    let push = match flows.get(i + 1) { Some(&(_, next)) => ((next - s) as f32 - head_h).min(0.0), None => 0.0 };
+    Some((flows[i].0, Rect::new(area.x, area.y + push, area.w, head_h)))
 }
 
 pub(super) fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
@@ -610,16 +621,21 @@ mod tests {
     #[test]
     fn the_sticky_heading_hands_over_at_its_own_height_despite_a_gap() {
         let area = Rect::new(0.0, 100.0, 300.0, 500.0);
-        let slot = |y: f32, h: f32| Rect::new(0.0, y, 300.0, h);
-        // in-flow heading (gap 30 on top of a 28 slot) still at or under the top: nothing sticks
-        assert_eq!(sticky_box(area, slot(100.0, 58.0), slot(100.0, 28.0), 28.0), None);
-        assert_eq!(sticky_box(area, slot(100.0, 58.0), slot(110.0, 28.0), 28.0), None);
-        // its box went above the top: the sticky is at the top at the base height, not 58
-        let r = sticky_box(area, slot(100.0, 58.0), slot(99.0, 28.0), 28.0).unwrap();
-        assert_eq!((r.y, r.h), (100.0, 28.0));
-        // the next group's heading 20 under the top: the kit pushed the 58 slot up 38, the sticky 28 up by 8
-        let r = sticky_box(area, slot(62.0, 58.0), slot(60.0, 28.0), 28.0).unwrap();
-        assert_eq!((r.y, r.h), (92.0, 28.0));
+        // headings 0 and 1 in flow at 0 and 400; the second carries a 30 gap, so its slot starts at 370
+        let flows = [(0, 0.0), (1, 400.0)];
+        // at the top nothing sticks
+        assert_eq!(sticky_at(area, 0.0, 28.0, &flows), None);
+        // under the first heading: it sticks at the top at its own height
+        let (g, r) = sticky_at(area, 50.0, 28.0, &flows).unwrap();
+        assert_eq!((g, r.y, r.h), (0, 100.0, 28.0));
+        // inside the gap above heading 1 (slot 370..400, heading 28 under the top) the group that lost the row keeps it
+        let (g, r) = sticky_at(area, 372.0, 28.0, &flows).unwrap();
+        assert_eq!((g, r.y), (0, 100.0));
+        // the next heading 20 under the top: pushed up 8, from the heading's drawn top not its slot's
+        let (g, r) = sticky_at(area, 392.0, 28.0, &flows).unwrap();
+        assert_eq!((g, r.y), (0, 92.0));
+        // once heading 1 is above the top it takes over
+        assert_eq!(sticky_at(area, 401.0, 28.0, &flows).map(|(g, r)| (g, r.y)), Some((1, 100.0)));
     }
 
     #[test]
