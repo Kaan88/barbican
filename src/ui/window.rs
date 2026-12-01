@@ -3050,11 +3050,14 @@ impl App for Shell {
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
         if let Some(m) = self.menu.as_mut() {
-            // one elevation for every menu (ui::elevation::menu_strength), whichever code opened it
+            // one elevation for every menu (ui::elevation::menu), whichever code opened it: the
+            // shadow is cast here, the toolkit's own is off
             let mut look = m.look();
-            let want = super::elevation::menu_strength();
-            if look.shadow_strength != want || look.soft_shadow { look.shadow_strength = want; look.soft_shadow = false; m.set_look(look); }
-            m.draw_in(p, &pal, Rect::new(0.0, 0.0, w, h));
+            if look.shadow || look.soft_shadow { look.shadow = false; look.soft_shadow = false; m.set_look(look); }
+            let area = Rect::new(0.0, 0.0, w, h);
+            m.place_in(p, area);
+            super::elevation::menu(p, m.rect(), look.radius, pal.dark);
+            m.draw_in(p, &pal, area);
         }
         self.paint_tag_dots(p);
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));

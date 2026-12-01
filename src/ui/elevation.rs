@@ -28,10 +28,40 @@ pub fn menu_strength() -> f32 { MENU * SHADOW_SCALE }
 /// `TextArea::menu_look`): the rounded menu at the menu shadow, as `Shell.menu` is drawn.
 pub fn menu_look() -> mdshared_ui::menu::Look { let mut l = mdshared_ui::menu::Look::ROUNDED; l.shadow_strength = menu_strength(); l.soft_shadow = false; l }
 
-/// The plain shadow at step `k` of the old strength, times `SHADOW_SCALE`.
-fn cast(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32) {
-    p.shadow_with(r, radius, dark, k * SHADOW_SCALE);
+/// The toolkit's shadow is ten nested boxes, each blended at a whole-number alpha (`a * 256`
+/// truncated) with an integer `>> 8`, so a smaller strength moves in coarse steps: 0.7 of light's
+/// 2/256 is 1/256 (50%), and on a dark page every step darkens by about 1 either way. So the scale
+/// is applied here by drawing a share of the boxes at the old per-box alpha (`SHADOW_SCALE` of the
+/// ten, spread evenly from the outside in), which is linear on any background.
+const BOXES: i32 = 10;
+
+/// Whether box `i` (10 outermost .. 1 innermost) is drawn at `scale`: the running count of drawn
+/// boxes from the outside stays at `round(scale * boxes so far)`.
+fn keeps(i: i32, scale: f32) -> bool {
+    let n = BOXES - i + 1; // boxes counted from the outside, this one included
+    let upto = |n: i32| (scale * n as f32).round() as i32;
+    upto(n) > upto(n - 1)
 }
+
+/// The shadow at step `k` of the old strength, `SHADOW_SCALE` of its boxes: `Painter::shadow_with`
+/// with the box loop drawn here.
+fn cast(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32) { cast_at(p, r, radius, dark, k, SHADOW_SCALE); }
+
+fn cast_at(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32, scale: f32) {
+    let base: f32 = if dark { 0.024 } else { 0.010 };
+    let strength = base * k.min(4.0);
+    if k.is_nan() || k <= 0.0 { return; }
+    for i in (1..=BOXES).rev() {
+        if !keeps(i, scale) { continue; }
+        let d = i as f32 * 1.4;
+        let rr = Rect::new(r.x - d, r.y - d + 3.0, r.w + 2.0 * d, r.h + 2.0 * d);
+        p.rbox_a(rr, radius + d, [0, 0, 0], strength);
+    }
+}
+
+/// A menu's shadow, for the window's menu (drawn with `Look::shadow` off so this one is the
+/// shadow). The toolkit's own menu shadow can only be set by `shadow_strength`, which steps coarsely.
+pub fn menu(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MENU); }
 
 pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, LOW); }
 pub fn mid(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MID); }
@@ -64,5 +94,44 @@ mod tests {
         for k in [LOW, MID, HIGH, CARD, DIALOG, MENU] { assert!(k > 0.0 && k <= 1.0); }
         assert_eq!(menu_look().shadow_strength, MENU * SHADOW_SCALE);
         assert!(!menu_look().soft_shadow);
+    }
+
+    /// Total darkness a shadow adds around a card on `bg`, summed over a bitmap.
+    fn darkness(dark: bool, bg: u8, k: f32, scale: f32) -> i64 {
+        let (w, h) = (160u32, 120u32);
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        bmp.clear([bg, bg, bg]);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            cast_at(&mut p, Rect::new(40.0, 30.0, 80.0, 50.0), 8.0, dark, k, scale);
+        }
+        // the card itself is not drawn: count only pixels outside it
+        let mut sum = 0i64;
+        for y in 0..h as usize { for x in 0..w as usize {
+            if (40..120).contains(&x) && (33..83).contains(&y) { continue; }
+            sum += bg as i64 - bmp.pixels[(y * w as usize + x) * 4 + 1] as i64;
+        } }
+        sum
+    }
+
+    #[test]
+    fn the_scale_comes_out_as_that_share_of_the_old_darkness_on_light_and_dark_backgrounds() {
+        for (dark, bgs) in [(false, [233u8, 250, 255]), (true, [32, 40, 46])] {
+            for bg in bgs {
+                for k in [LOW, CARD] {
+                    let full = darkness(dark, bg, k, 1.0);
+                    let now = darkness(dark, bg, k, SHADOW_SCALE);
+                    assert!(full > 0, "dark {dark} bg {bg} k {k}: no shadow at all");
+                    let ratio = now as f32 / full as f32;
+                    assert!((ratio - SHADOW_SCALE).abs() <= 0.06, "dark {dark} bg {bg} k {k}: ratio {ratio} (full {full}, now {now})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_inline_card_keeps_a_shadow_in_light() {
+        assert!(darkness(false, 251, CARD, SHADOW_SCALE) > 0);
     }
 }
