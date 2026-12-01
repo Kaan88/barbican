@@ -111,8 +111,7 @@ impl Shell {
     /// Fetches the first page of folder `id` into the cache unless it is there or on its way.
     pub(super) fn prefetch_folder(&mut self, id: &str) {
         if self.open.as_deref() == Some(id) && self.searching.is_none() { return; }
-        // a full cache keeps what the start-up preload put in it
-        if listcache::with(|c| c.len() >= listcache::MAX_ENTRIES || c.bytes() >= listcache::MAX_BYTES * 3 / 4) { return; }
+        // (a full cache drops its least recently used page: `ListCache::put` evicts)
         // one request at a time: the newest folder hovered while one is fetched waits its turn
         if HOVER_BUSY.swap(true, Ordering::SeqCst) { if let Ok(mut n) = HOVER_NEXT.lock() { *n = Some(id.to_string()); } return; }
         self.prefetch_all(vec![id.to_string()], Duration::ZERO, true);

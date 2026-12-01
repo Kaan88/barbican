@@ -2649,4 +2649,117 @@ mod tests {
         assert!(!c.unread);
         assert!(!c.time.is_empty());
     }
+
+    // ---- a cached first page and its refresh (`list_refreshed`, `note_cached_shown`) ----
+
+    fn test_client() -> Client { Client::fake("https://mail.example.test", "a", &[], |_| Ok(vec![])) }
+
+    fn lpage(ids: &[&str]) -> crate::jmap::ListPage {
+        crate::jmap::ListPage { emails: ids.iter().map(|i| msg(i, "Alice", "2024-06-15T12:00:00Z")).collect(), total: 10, ..Default::default() }
+    }
+
+    /// A list started and its cached page shown, as `land_first_page` does.
+    fn cached_list(ids: &[&str]) -> u64 {
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
+        let g = start_list(json!({"inMailbox": "mb1"})).generation;
+        list_landed_local(g, lpage(ids)).expect("landed");
+        note_cached_shown(g);
+        g
+    }
+
+    fn shown_ids() -> Vec<String> { list_ids() }
+
+    #[test]
+    fn a_refresh_replaces_the_cached_page() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        assert!(list_refreshed(&c, g, Ok((lpage(&["n", "a", "b", "c"]), 0))));
+        assert_eq!(shown_ids(), ["n", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_local_action() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let _ = revert_for(&["a".to_string()], "read");
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_sync_delta() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let states = SyncStates { account: c.state_key(), query: "q1".into(), email: "e1".into(), thread: "t1".into() };
+        LIST.with(|l| l.borrow_mut().sync = Some(states.clone()));
+        let job = SyncJob { filter: json!({"inMailbox": "mb1"}), states, generation: g };
+        let delta = crate::jmap::ListDelta { query_state: "q2".into(), email_state: "e2".into(), thread_state: "t2".into(), ..Default::default() };
+        sync_landed(&c, job, Ok(Some(delta)));
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_reload() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let job = ReloadJob { filter: json!({"inMailbox": "mb1"}), n: 3, generation: g, loaded: vec![], unread_first: None };
+        reload_landed(&c, &job, Ok((lpage(&["a", "b", "c", "d"]), 0)));
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_load_more() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let m = start_more().expect("a next page");
+        let (landed, _) = more_loaded(&m, Ok(lpage(&["d", "e"])));
+        assert!(matches!(landed, MoreLanded::Append(_)));
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+        assert_eq!(shown_ids().len(), 5);
+    }
+
+    #[test]
+    fn a_refresh_of_another_list_or_an_error_changes_nothing() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        assert!(!list_refreshed(&c, g + 1, Ok((lpage(&["x"]), 0))));
+        assert!(!list_refreshed(&c, g, Err("down".into())));
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_snapshot_is_the_first_page_with_its_states() {
+        let g = cached_list(&["a", "b", "c"]);
+        let _ = g;
+        LIST.with(|l| l.borrow_mut().sync = Some(SyncStates { account: "k".into(), query: "q".into(), email: "e".into(), thread: "t".into() }));
+        let (filter, _, page, section) = first_page_snapshot().expect("a snapshot");
+        assert_eq!(filter, json!({"inMailbox": "mb1"}));
+        assert_eq!((page.emails.len(), section), (3, 0));
+        assert_eq!(page.query_state.as_deref(), Some("q"));
+        assert!(page.can_calculate_changes);
+        // more rows than a page keep only the page (or the unread section when it is larger)
+        LIST.with(|l| { let mut l = l.borrow_mut(); let n = page_size() + 5; l.emails = (0..n).map(|i| msg(&format!("m{i}"), "Bob", "2024-06-15T12:00:00Z")).collect(); });
+        assert_eq!(first_page_snapshot().expect("a snapshot").2.emails.len(), page_size());
+        LIST.with(|l| l.borrow_mut().section = page_size() + 3);
+        assert_eq!(first_page_snapshot().expect("a snapshot").2.emails.len(), page_size() + 3);
+    }
+
+    #[test]
+    fn the_snapshot_is_none_for_what_is_not_cached() {
+        let g = cached_list(&["a", "b", "c"]);
+        mark_uncacheable(g);
+        assert!(first_page_snapshot().is_none());
+        // a text filter (a search) and the unified inbox
+        for f in [json!({"inMailbox": "mb1", "text": "invoice"}), json!({"unified": true})] {
+            cached_list(&["a"]);
+            LIST.with(|l| l.borrow_mut().filter = f);
+            assert!(first_page_snapshot().is_none());
+        }
+        // still loading, and no rows
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
+        start_list(json!({"inMailbox": "mb1"}));
+        assert!(first_page_snapshot().is_none());
+        cached_list(&[]);
+        assert!(first_page_snapshot().is_none());
+    }
 }

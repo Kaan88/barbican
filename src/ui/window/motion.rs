@@ -196,6 +196,12 @@ impl Shell {
             return;
         }
         let scrolled = last.scroll != keys.scroll;
+        if scrolled {
+            // scrolled pixels are new ones: a running blend would ghost the old rows over them
+            let anim = cx.anim();
+            self.fx.list.cancel(anim);
+            for s in self.fx.hover.iter_mut() { s.cancel(anim); }
+        }
         let mut other = false;
         if list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled)) {
             self.fx.list.begin(cx.anim(), p, list_r);
@@ -220,8 +226,16 @@ impl Shell {
     pub(super) fn motion_content(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         let anim = cx.anim();
         let fx = &mut self.fx;
-        let [h0, h1] = &mut fx.hover;
-        let run: Vec<Rect> = [h0, h1, &mut fx.list, &mut fx.reader, &mut fx.view].into_iter().filter_map(|s| s.finish(anim, p)).collect();
+        let run: Vec<Rect> = [&mut fx.list, &mut fx.reader, &mut fx.view].into_iter().filter_map(|s| s.finish(anim, p)).collect();
+        for r in run { cx.animating(r); }
+    }
+
+    /// After the rail, the sidebar and the content: the hover fades (a row of the tree, a rail
+    /// button, a title button sit outside the content, so they finish here every frame).
+    pub(super) fn motion_hover(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
+        let anim = cx.anim();
+        let [h0, h1] = &mut self.fx.hover;
+        let run: Vec<Rect> = [h0, h1].into_iter().filter_map(|s| s.finish(anim, p)).collect();
         for r in run { cx.animating(r); }
     }
 

@@ -731,6 +731,25 @@ impl Page {
             p.text(Face::Semibold, small, date_x + 12.0, cols.cy(), "Modified", pal.muted, date_w);
             let area = Rect::new(inner.x, cols.bottom(), inner.w, (foot.y - cols.bottom()).max(0.0));
             self.list_area = area;
+            if self.loading && self.rows.is_empty() {
+                if let Some(phase) = self.skel {
+                    let c = skeleton::fill(pal, phase);
+                    let clip = p.clip(area);
+                    let mut i = 0usize;
+                    while area.y + i as f32 * ROW_H < area.bottom() {
+                        let rr = Rect::new(area.x, area.y + i as f32 * ROW_H, area.w, ROW_H);
+                        let mut ix = rr.x + 10.0;
+                        if self.pick { p.rbox(Rect::new(ix, rr.cy() - 8.0, 16.0, 16.0), 3.0, c); ix += 28.0; }
+                        p.rbox(Rect::new(ix, rr.cy() - 7.5, 16.0, 15.0), 4.0, c);
+                        let nw = ((size_x - name_x - 8.0).max(0.0)) * [0.55, 0.4, 0.7, 0.35, 0.6][i % 5];
+                        skeleton::bar(p, c, name_x, rr.cy(), nw, 10.0);
+                        skeleton::bar(p, c, size_x + size_w - 36.0, rr.cy(), 36.0, 10.0);
+                        skeleton::bar(p, c, date_x + 12.0, rr.cy(), (date_w - 12.0) * 0.7, 10.0);
+                        i += 1;
+                    }
+                    p.restore(clip);
+                }
+            }
             if self.rows.is_empty() && !self.loading {
                 let empty = if self.in_trash() { "The trash is empty." } else if self.pick { "No files here." } else { "This folder is empty. Upload files or make a folder." };
                 p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
@@ -1014,6 +1033,23 @@ impl Page {
         }
         let fs = crate::files_view::settings();
         let clip = p.clip(area);
+        if self.loading && self.rows.is_empty() {
+            if let Some(phase) = self.skel {
+                let c = skeleton::fill(pal, phase);
+                let mut i = 0usize;
+                loop {
+                    let (col, line) = (i % self.cols, i / self.cols);
+                    let t = Rect::new(area.x + 16.0 + col as f32 * (tw + GRID_GAP), area.y + 12.0 + line as f32 * (TILE_H + GRID_GAP), tw, TILE_H);
+                    if t.y > area.bottom() { break; }
+                    let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, 104.0);
+                    p.rbox(th, 6.0, c);
+                    let ny = th.bottom() + 6.0 + 9.0;
+                    skeleton::bar(p, c, t.x + 9.0, ny, (t.w - 18.0) * [0.7, 0.5, 0.6][i % 3], 10.0);
+                    skeleton::bar(p, c, t.x + 9.0, ny + 9.0 + 6.0 + 8.0, (t.w - 18.0) * 0.45, 8.0);
+                    i += 1;
+                }
+            }
+        }
         for (i, row) in self.rows.iter().enumerate() {
             let (col, line) = (i % self.cols, i / self.cols);
             let t = Rect::new(area.x + 16.0 + col as f32 * (tw + GRID_GAP), area.y + 12.0 + line as f32 * (TILE_H + GRID_GAP) - self.scroll, tw, TILE_H);

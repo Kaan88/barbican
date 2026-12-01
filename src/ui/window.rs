@@ -61,6 +61,12 @@ const HEAD_KEY: &str = "sidebarAccountHead";
 /// The least time between two asks for the mail storage.
 const STORAGE_EVERY: Duration = Duration::from_secs(60);
 
+/// The demo messages opened so far (with the demo's artificial latency, the first open pays it).
+fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
 /// What has the keyboard: the panes F6 moves between (`G*`) and the stops inside them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fid {
@@ -1059,7 +1065,18 @@ impl Shell {
                 let m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
                 let thread = self.listed_thread(id);
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
-                self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
+                let lat = preload::demo_latency();
+                let fresh = !lat.is_zero() && demo_opened().lock().map(|mut s| s.insert(id.to_string())).unwrap_or(false);
+                if fresh {
+                    let id = id.to_string();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(lat);
+                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, hide_inline, None));
+                    });
+                } else {
+                    self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                }
             }
             Session::Live { client, .. } => {
                 let c = client.clone();
@@ -3028,6 +3045,7 @@ impl App for Shell {
                 self.motion_content(cx, p);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
+            self.motion_hover(cx, p);
         }
         // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
         // a second ring around it would double the edge)
