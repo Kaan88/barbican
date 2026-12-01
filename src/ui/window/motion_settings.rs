@@ -7,7 +7,6 @@
 //! (`Form::draw_animated`, `fluent::MOVE`). Reduced motion (the animator's policy) begins nothing.
 use super::*;
 use crate::ui::fx::{self, Slot};
-use mdshared_ui::anim::{fluent, pop};
 
 /// The animator group of what Settings draws (the nav, the form, the status line).
 pub(super) const SETTINGS_GROUP: &str = "settings";
@@ -27,8 +26,6 @@ pub(super) struct SettingsFx {
     tab: Option<String>,
     menu_open: bool,
     colours: Option<[Rgb; 4]>,
-    /// The status line's text while it shows or leaves.
-    status: String,
 }
 
 impl SettingsFx {
@@ -43,7 +40,6 @@ impl SettingsFx {
             tab: None,
             menu_open: false,
             colours: None,
-            status: String::new(),
         }
     }
 }
@@ -94,6 +90,7 @@ impl Shell {
             RailItem::Settings => self.settings_page.as_ref().map_or((0.0, 0.0), |p| p.scroll_key()),
             RailItem::Contacts => (self.contacts.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
             RailItem::Files => (self.files.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
+            RailItem::Calendar => (self.cal.page.as_ref().map_or(0.0, |c| c.scroll_key()), 0.0),
             _ => (0.0, 0.0),
         }
     }
@@ -148,24 +145,5 @@ impl Shell {
     pub(super) fn settings_animating(&self, cx: &mut Cx<'_, Msg>, f: &Frame) {
         let tag = mdshared_ui::anim::Id::new(SETTINGS_GROUP);
         if cx.anim().group_deadlines().iter().any(|&(g, _)| g == tag) { cx.animating(fx::union(f.side, f.content)); }
-    }
-
-    /// The status line over the page, fading and rising in (the shared popup feel: `POPUP_MS`
-    /// is the cross-fade's, this is the animator's `ENTER`/`EXIT`) and going the same way.
-    pub(super) fn draw_status_line(&mut self, p: &mut Painter, anim: &mut mdshared_ui::anim::Animator, content: Rect) {
-        let (pal, m) = (self.col.pal, self.m);
-        if !self.status.is_empty() { self.sfx.status = self.status.clone(); }
-        let shown = !self.status.is_empty();
-        let t = anim.presence("settings-status", shown, fluent::ENTER, fluent::EXIT);
-        if t <= 0.0 || self.sfx.status.is_empty() { return; }
-        let text = self.sfx.status.clone();
-        let w = (p.measure(Face::Ui, m.text_small, &text) + 28.0).min(content.w - 24.0);
-        let r = Rect::new((content.cx() - w / 2.0).round(), content.bottom() - 44.0, w, 30.0);
-        let bounds = Rect::new(r.x - 12.0, r.y - 8.0, r.w + 24.0, r.h + 24.0);
-        pop(p, bounds, t, (0.0, 6.0), |p| {
-            p.shadow(r, 6.0, pal.dark);
-            p.frame(r, 6.0, pal.popup, pal.line);
-            p.text_center(Face::Ui, m.text_small, r, &text, pal.text);
-        });
     }
 }

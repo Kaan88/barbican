@@ -280,9 +280,6 @@ pub struct Page {
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
     deferred: Vec<Act>,
-    /// The dropdown row the user opened and has not closed (the form keeps its menu to itself, so
-    /// this follows the presses and keys that open and close it; only the menu's fade reads it).
-    menu_row: Option<usize>,
 }
 
 impl Page {
@@ -291,7 +288,7 @@ impl Page {
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new(),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![], menu_row: None };
+            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -304,25 +301,8 @@ impl Page {
         self.tabs.iter().position(|t| t.id == "backup")
     }
 
-    /// Whether a dropdown's menu is open (as far as presses and keys say; see `menu_row`).
-    pub fn dropdown_open(&self) -> bool { self.menu_row.is_some() }
-
-    /// The form row of the dropdown (a choice drawn as one) whose control holds (x, y).
-    fn dropdown_at(&self, x: f32, y: f32) -> Option<usize> {
-        let n = self.form.rows().len();
-        (0..n).find(|&i| matches!(self.form.rows()[i], Row::Choice { .. }) && !self.form.is_segmented(i) && self.form.control_rect(i).contains(x, y))
-    }
-
-    /// A key that opens or closes the focused dropdown's menu.
-    fn menu_by_key(&mut self, key: &KeyName) {
-        if self.menu_row.is_some() {
-            if matches!(key, KeyName::Escape | KeyName::Enter | KeyName::Space | KeyName::Tab) { self.menu_row = None; }
-            return;
-        }
-        if !matches!(key, KeyName::Enter | KeyName::Space | KeyName::Down) { return; }
-        self.menu_row = self.form.focus_id().and_then(|id| self.form.rows().iter().position(|r| r.id() == Some(id)))
-            .filter(|&i| matches!(self.form.rows()[i], Row::Choice { .. }) && !self.form.is_segmented(i));
-    }
+    /// Whether a dropdown's menu or a colour picker is open (the form says; only the menu's fade reads it).
+    pub fn dropdown_open(&self) -> bool { self.form.popup_open() }
 
     fn title_of(&self, id: &str) -> String { self.tabs.iter().find(|t| t.id == id).map(|t| t.label.clone()).unwrap_or_default() }
 
@@ -671,7 +651,6 @@ impl Page {
         }
         let was = self.form.focus_id();
         let enter = *key == KeyName::Enter && self.pending.is_some();
-        self.menu_by_key(key);
         let mut o = self.form.key(key, mods, typed);
         // the form's Close button is not shown: Tab goes past it
         if *key == KeyName::Tab && self.form.focus_on_close() { o = self.form.key(key, mods, typed); }
@@ -703,8 +682,6 @@ impl Page {
             if h.more.is_some_and(|m| m.contains(x, y)) { self.more_focus = true; return self.identity_menu(h.row); }
             return Act::Redraw;
         }
-        let was_open = self.menu_row.take().is_some();
-        if !was_open { self.menu_row = self.dropdown_at(x, y); }
         let o = self.form.press(x, y, mods, clicks);
         let a = if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) };
         match self.after_focus() { Act::None => a, b => b }

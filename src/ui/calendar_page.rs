@@ -313,6 +313,9 @@ impl Page {
         self.scroll_reset();
     }
 
+    /// How far the grid or list is scrolled (a scroll cancels a running blend).
+    pub fn scroll_key(&self) -> f32 { self.scroll }
+
     fn scroll_reset(&mut self) {
         self.scroll = match self.view { View::Day | View::Week => FIRST_HOUR as f32 * HOUR, _ => 0.0 };
         self.scroll_set = false;

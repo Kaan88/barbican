@@ -443,8 +443,6 @@ impl Shell {
         if let Some(page) = self.settings_page.as_mut() {
             if side { page.draw_page(p, &pal, f.content, m.text, true, anim); } else { page.draw(p, &pal, f.content, m.text, m.radius, true, anim); }
         }
-        // the status line, as over the mail
-        self.draw_status_line(p, anim, f.content);
         anim.ungroup();
     }
 
