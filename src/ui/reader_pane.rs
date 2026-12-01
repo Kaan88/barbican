@@ -405,6 +405,9 @@ pub struct Reader {
     pub show_still: bool,
     /// The page is not on screen yet (loading): the slot says so.
     pub web_waiting: bool,
+    /// The body's skeleton phase while it shows (`window/motion.rs`: a load shows one only once
+    /// it has run a moment); None draws nothing for a body on its way.
+    pub skeleton: Option<f32>,
 }
 
 impl Default for Reader {
@@ -443,6 +446,7 @@ impl Reader {
             still: None,
             show_still: false,
             web_waiting: false,
+            skeleton: None,
         }
     }
 
@@ -1242,7 +1246,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     match &rd.shown {
         Shown::Ready if web => {
             p.fill(body_r, pal.page);
-            if rd.web_waiting && !rd.show_still { p.text(Face::Ui, m.text, body_r.x + 12.0, body_r.y + 20.0, "Loading\u{2026}", pal.muted, body_r.w - 24.0); }
+            if rd.web_waiting && !rd.show_still {
+                if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_r.y + 2.0, body_w, line, phase); }
+            }
             let sr = to_screen(body_r);
             let (x0, y0) = (sr.x.max(view.x), sr.y.max(view.y));
             let (x1, y1) = (sr.right().min(view.right()), sr.bottom().min(view.bottom()));
@@ -1276,7 +1282,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 }
             }
         }
-        Shown::Loading => super::states::body_skeleton(p, &pal, m, body_x, body_y + 4.0, body_w),
+        Shown::Loading => {
+            if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_y + 2.0, body_w, line, phase); }
+        }
         Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
         _ => {}
     }

@@ -124,44 +124,9 @@ fn bar(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, h: f32, alpha: f3
     p.rbox(Rect::new(x, y, w, h), 4.0_f32.min(h / 2.0), c);
 }
 
-/// The list's skeleton rows (kit `.mrow` with `.skel`: a 32 circle and three bars), under a 2 px
-/// progress line.
-pub fn list_skeleton(p: &mut Painter, pal: &Palette, body: Rect) {
-    p.fill(Rect::new(body.x, body.y, body.w, 2.0), mix(pal.text, pal.line, 0.18));
-    p.fill(Rect::new(body.x + body.w * 0.2, body.y, body.w * 0.3, 2.0), pal.accent);
-    let clip = p.clip(body);
-    let mut y = body.y + 2.0;
-    while y < body.bottom() {
-        let (bx, bw) = (body.x + 6.0 + 14.0 + 32.0 + 12.0, body.w - 6.0 - 14.0 - 32.0 - 12.0 - 12.0 - 6.0);
-        p.rbox(Rect::new(body.x + 20.0, y + 11.0, 32.0, 32.0), 16.0, skel(pal));
-        bar(p, pal, bx, y + 12.0, bw * 0.4, 10.0, 1.0);
-        bar(p, pal, bx + bw - 36.0, y + 12.0, 36.0, 10.0, 1.0);
-        bar(p, pal, bx, y + 29.0, bw * 0.75, 10.0, 1.0);
-        bar(p, pal, bx, y + 46.0, bw * 0.9, 10.0, 0.7);
-        y += 67.0;
-    }
-    p.restore(clip);
-}
-
-/// The reader's body skeleton (bars and the spinner line), from `y` down, `x` to `x + w`.
-pub fn body_skeleton(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, mut y: f32, w: f32) {
-    for f in [0.95, 0.88, 0.92, 0.6, 0.0, 0.9, 0.84, 0.7] {
-        bar(p, pal, x, y, w * f, 10.0, 1.0);
-        y += 24.0;
-    }
-    // the 14 gap under the last bar and 20 more
-    spinner_line(p, pal, m, x, y + 20.0, "Loading the message\u{2026}");
-}
-
-/// A spinner and its line, the 16 px row's left at `x`.
-pub fn spinner_line(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, y: f32, label: &str) {
-    p.icon(SPINNER, 16.0, x + 8.0, y + 8.0, pal.accent);
-    p.text(Face::Ui, m.text_small, x + 24.0, y + 8.0, label, pal.muted, 300.0);
-}
-
 /// The reader's whole skeleton (kit: 24 / 28 padding, 14 apart): the subject bar, the sender's
 /// circle and two bars, the paragraphs and the spinner line.
-pub fn reader_skeleton(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect) {
+pub fn reader_skeleton(p: &mut Painter, pal: &Palette, area: Rect) {
     let (x, w) = (area.x + 28.0, area.w - 56.0);
     let mut y = area.y + 24.0;
     bar(p, pal, x, y, w * 0.6, 22.0, 1.0);
@@ -175,8 +140,6 @@ pub fn reader_skeleton(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect) 
         bar(p, pal, x, y, w * f, 10.0, 1.0);
         y += 24.0;
     }
-    // (the last bar's 14 gap is in the 24 pitch: 10 + 14) the line is 20 further down
-    spinner_line(p, pal, m, x, y + 20.0, "Loading the message\u{2026}");
 }
 
 /// The "Not connected" bar across the top of the content (kit `.noticebar`, the warning colours),

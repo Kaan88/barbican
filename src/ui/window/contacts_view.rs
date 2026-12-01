@@ -71,6 +71,25 @@ impl Shell {
     /// Reads the books and cards (once, or `again`), then shows them.
     pub(super) fn contacts_load(&mut self, again: bool) {
         match &self.session {
+            // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the cards come after it, as a server's would
+            Session::Demo { account } if !self.contacts.loaded && !super::preload::demo_latency().is_zero() => {
+                if !self.contacts.loading {
+                    self.contacts.loading = true;
+                    let (account, lat) = (*account, super::preload::demo_latency());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(lat);
+                        post::hop(move |sh, cx| {
+                            sh.contacts.loading = false;
+                            match demo_contacts(account) {
+                                Some((books, cards)) => { contacts::install(books, cards); sh.contacts.loaded = true; }
+                                None => sh.contacts.none = true,
+                            }
+                            sh.contacts_refresh();
+                            cx.request_redraw_all();
+                        });
+                    });
+                }
+            }
             Session::Demo { account } => {
                 match demo_contacts(*account) {
                     Some((books, cards)) => {
@@ -119,8 +138,10 @@ impl Shell {
             Some("This server has no contacts. Contacts needs JMAP for Contacts (Stalwart 0.15 or newer).".to_string())
         } else if let Some(e) = self.contacts.error.clone().filter(|_| !self.contacts.loaded) {
             Some(format!("Could not load the contacts: {e}"))
-        } else if !self.contacts.loaded { Some("Loading contacts\u{2026}".into()) } else { None };
-        if let Some(p) = self.contacts.page.as_mut() { p.note = note; p.refresh(); }
+        } else { None };
+        // not loaded and nothing to say: the list shows its skeleton, not words
+        let loading = note.is_none() && !self.contacts.loaded;
+        if let Some(p) = self.contacts.page.as_mut() { p.note = note; p.loading = loading; p.refresh(); }
     }
 
     /// A change went through (or failed): the status, then the contacts read again (the demo's are

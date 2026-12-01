@@ -14,6 +14,9 @@ mod contacts_view;
 mod files_view;
 mod calendar_view;
 mod list_head;
+mod motion;
+mod motion_settings;
+mod preload;
 mod overlays;
 mod reading;
 mod searching;
@@ -32,7 +35,7 @@ use super::metrics::{dark_from, Colours, Metrics};
 use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
 use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
-use super::{background, demo, icons, post, shot, states, Msg};
+use super::{background, demo, icons, post, shot, skeleton, states, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::{self, WinButton};
@@ -61,6 +64,12 @@ const HEAD_KEY: &str = "sidebarAccountHead";
 
 /// The least time between two asks for the mail storage.
 const STORAGE_EVERY: Duration = Duration::from_secs(60);
+
+/// The demo messages opened so far (with the demo's artificial latency, the first open pays it).
+fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
 
 /// What has the keyboard: the panes F6 moves between (`G*`) and the stops inside them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -232,6 +241,11 @@ pub struct Shell {
     sel_hidden: Vec<SelAct>,
     /// The demo's clock (fixed at its start, so the dates and pages agree) and its list.
     demo_now: i64,
+    /// The session whose folders the start-up preload has been started for (`window/preload.rs`).
+    preload_for: String,
+    /// What moves between frames (`window/motion.rs`).
+    fx: motion::Fx,
+    sfx: motion_settings::SettingsFx,
     demo_list: Option<DemoList>,
     /// The sign-in form and the server settings a sign-out resets.
     signin: SignIn,
@@ -377,6 +391,9 @@ impl Shell {
             head_menu: None,
             sel_hidden: Vec::new(),
             demo_now: 0,
+            preload_for: String::new(),
+            fx: motion::Fx::new(),
+            sfx: motion_settings::SettingsFx::new(),
             demo_list: None,
             signin: SignIn::default(),
             srv: Default::default(),
@@ -476,6 +493,7 @@ impl Shell {
         self.clear_mail_view();
         self.folders_changed(cx);
         self.open_folder(cx, &demo::inbox(account));
+        self.prefetch_startup();
     }
 
     /// Start-up without the demo: restore the remembered session on a worker, then show its
@@ -774,6 +792,7 @@ impl Shell {
                 if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
                     self.folders_changed(cx);
                     if let Some(id) = inbox { self.open_folder(cx, &id); }
+                    self.prefetch_startup();
                 }
             }
             Err(e) => self.status = format!("Could not load the folders: {e}"),
@@ -840,38 +859,14 @@ impl Shell {
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        self.store_left_list();
         let load = mail::start_list(filter);
+        if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
         self.close_reader(cx);
         self.reading = false;
-        match &self.session {
-            Session::Demo { account } => {
-                let account = *account;
-                let page = match &demo_list {
-                    Some(DemoList::Search(hits)) => demo::search_page(account, hits, 0, load.page, self.demo_now),
-                    Some(DemoList::Folder(id)) => demo::page(account, id, 0, load.page, self.demo_now),
-                    None => demo::page(account, "", 0, 0, self.demo_now),
-                };
-                self.demo_list = demo_list;
-                mail::list_landed_local(load.generation, page);
-                self.list_landed(cx);
-            }
-            Session::Live { client, .. } => {
-                let c = client.clone();
-                std::thread::spawn(move || {
-                    let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        if let Some(r) = mail::list_loaded(&c, load.generation, res) {
-                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}"); }
-                            sh.list_landed(cx);
-                        }
-                    });
-                });
-            }
-            _ => {}
-        }
+        self.land_first_page(cx, load, demo_list);
         cx.request_redraw_all();
     }
 
@@ -1167,7 +1162,18 @@ impl Shell {
                 let m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
                 let thread = self.listed_thread(id);
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
-                self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
+                let lat = preload::demo_latency();
+                let fresh = !lat.is_zero() && demo_opened().lock().map(|mut s| s.insert(id.to_string())).unwrap_or(false);
+                if fresh {
+                    let id = id.to_string();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(lat);
+                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, hide_inline, None));
+                    });
+                } else {
+                    self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                }
             }
             Session::Live { client, .. } => {
                 let c = client.clone();
@@ -2518,7 +2524,7 @@ impl Shell {
         p.fill(f.side, pal.title);
         cx.frost(p, f.side);
         if !self.has_folders() { return; }
-        if self.settings_side() { return self.draw_settings_list(p, f); }
+        if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
         if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() {
@@ -2707,7 +2713,7 @@ impl Shell {
         p.restore(clip);
     }
 
-    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool) {
+    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator) {
         let pal = self.col.pal;
         let m = self.m;
         // click areas of the mail view are drawn again by it, or gone
@@ -2724,7 +2730,7 @@ impl Shell {
         if let Session::Restoring = &self.session {
             return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]);
         }
-        if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
+        if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f, anim); }
         if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
         if self.cal_on() { return self.draw_calendar(p, f, focused); }
         if self.view == RailItem::Contacts && self.contacts.page.is_some() { return self.draw_contacts(p, f, focused); }
@@ -2745,7 +2751,7 @@ impl Shell {
         if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             p.fill(f.reader, pal.page);
-            states::reader_skeleton(p, &pal, &m, f.reader);
+            states::reader_skeleton(p, &pal, f.reader);
         } else if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
@@ -2783,12 +2789,15 @@ impl Shell {
         let (px, py) = self.content_pointer();
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
-        let empty = self.mlist.rows.is_empty() || self.forced == states::Forced::Empty;
-        let loading = self.forced == states::Forced::Loading || (self.mlist.rows.is_empty() && mail::list_loading());
+        let (empty, loading) = self.list_flags();
         if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in); }
-        // the mockups' loading and empty states (A5)
+        // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
+        // is due (before that the page stays blank: a fast load never shows one)
         if loading {
-            states::list_skeleton(p, &pal, body);
+            p.fill(body, pal.page);
+            if let Some(phase) = self.fx.list_skel {
+                skeleton::list(p, &self.col, &m, body, self.mlist.row_h(), m.list_head, &self.fx.list_shape, phase);
+            }
         } else if empty {
             let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
             let (glyph, heading, text) = if self.searching.is_some() {
@@ -3018,6 +3027,8 @@ impl App for Shell {
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
+                    // resting on a folder fetches its list ahead of the click
+                    if matches!(t, Some(Target::TreeRow(_))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
                 }
                 // the scrollbars widen under the pointer
                 let (lx, ly) = self.last_move;
@@ -3167,6 +3178,7 @@ impl App for Shell {
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
+            Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
@@ -3229,6 +3241,9 @@ impl App for Shell {
         cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
         let f = self.frame(cx);
         let pal = self.col.pal;
+        // what changed since the last frame is saved to blend from, before this one draws
+        self.motion_begin(cx, p, &f);
+        self.settings_motion_begin(cx, p, &f);
         p.fill(damage, pal.page);
         // each part is drawn only where the damage reaches it (the painter's clip is the damage)
         if meets(damage, f.title) { self.draw_title(cx, p, &f); }
@@ -3259,9 +3274,13 @@ impl App for Shell {
             }
             if meets(damage, f.content) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
-                self.draw_content(p, &f, damage, focused, hc);
+                self.draw_content(p, &f, damage, focused, hc, cx.anim());
+                self.motion_content(cx, p);
+                self.settings_motion_content(cx, p);
+                if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
+            self.motion_hover(cx, p);
         }
         // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
         // a second ring around it would double the edge)
@@ -3288,6 +3307,8 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        self.settings_motion_end(cx, p);
+        self.motion_end(cx, p, &f);
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }

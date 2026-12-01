@@ -318,6 +318,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     // a chat answer still coming must not write the account's file again
     CHAT_USER.lock().unwrap().clear();
     bodycache::with(|b| b.clear());
+    crate::listcache::with(|l| l.clear());
     unified::clear();
     if last { settings::forget_trusted_senders(); }
     // what was read from the account's address book; the book itself stays on the server

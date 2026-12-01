@@ -192,6 +192,10 @@ pub struct Page {
     pub task_counts: Vec<i32>,
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
+    /// The calendars are on their way (no note): the page keeps its frame, and shows its
+    /// skeleton once `skel` (the pulse's phase) says it is due.
+    pub loading: bool,
+    pub skel: Option<f32>,
     /// A running write ("Saving...").
     pub busy: Option<String>,
     pub sel: Option<String>,
@@ -256,7 +260,7 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, busy: None, sel: None, details: None, editor: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
@@ -308,6 +312,9 @@ impl Page {
         self.ask = None;
         self.scroll_reset();
     }
+
+    /// How far the grid or list is scrolled (a scroll cancels a running blend).
+    pub fn scroll_key(&self) -> f32 { self.scroll }
 
     fn scroll_reset(&mut self) {
         self.scroll = match self.view { View::Day | View::Week => FIRST_HOUR as f32 * HOUR, _ => 0.0 };
@@ -765,7 +772,11 @@ impl Page {
         self.content = r;
         self.draw_head(p, pal, r, m);
         let body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
-        if let Some(n) = self.note.clone() {
+        if self.loading {
+            let clip = p.clip(body);
+            self.draw_loading(p, pal, body);
+            p.restore(clip);
+        } else if let Some(n) = self.note.clone() {
             p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
         } else {
             let clip = p.clip(body);
@@ -1159,6 +1170,93 @@ impl Page {
     }
 
     // ---------------- month ----------------
+
+    /// The page's frame while the calendars load, in the real layout's places: the day heads and
+    /// hour lines, the month's cells, the agenda's rows or the task list; the shapes (events,
+    /// day numbers) come in once `skel` is due.
+    fn draw_loading(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
+        use super::skeleton::{bar, fill};
+        let c = self.skel.map(|ph| fill(pal, ph));
+        let shape = |p: &mut Painter, r: Rect| if let Some(c) = c { p.rbox(r, 4.0, c); };
+        let lbar = |p: &mut Painter, x: f32, cy: f32, w: f32, h: f32| if let Some(c) = c { bar(p, c, x, cy, w, h); };
+        match self.view {
+            View::Day | View::Week => {
+                let (from, to) = self.range();
+                let n = ((to - from).num_days().max(1)) as usize;
+                let colw = ((body.w - GUTTER) / n as f32).floor().max(40.0);
+                let x0 = body.x + GUTTER;
+                p.fill(Rect::new(body.x, body.y + DAYS_H - 1.0, body.w, 1.0), pal.line);
+                let grid = Rect::new(body.x, body.y + DAYS_H + ALLDAY_MIN, body.w, (body.h - DAYS_H - ALLDAY_MIN).max(0.0));
+                p.fill(Rect::new(body.x, grid.y - 1.0, body.w, 1.0), pal.line);
+                for i in 0..n {
+                    let col = Rect::new(x0 + i as f32 * colw, body.y, colw, body.h);
+                    p.fill(Rect::new(col.x, col.y, 1.0, col.h), pal.line);
+                    lbar(p, col.x + 8.0, body.y + 14.0, 28.0, 9.0);
+                    if let Some(c) = c { p.rbox(Rect::new(col.x + 4.0, body.y + 22.0, 34.0, 34.0), 17.0, c); }
+                    let k = (i * 5 + 1) % 3;
+                    for j in 0..=k {
+                        let y = grid.y + 20.0 + (((i * 3 + j * 5) % 7) as f32) * 54.0 + j as f32 * 70.0;
+                        if y + 80.0 < grid.bottom() { shape(p, Rect::new(col.x + 4.0, y, colw - 8.0, 44.0 + ((i + j) % 3) as f32 * 16.0)); }
+                    }
+                }
+                let mut y = grid.y;
+                while y < grid.bottom() { p.fill(Rect::new(x0, y, body.w - GUTTER, 1.0), pal.line); y += HOUR; }
+            }
+            View::Month => {
+                p.fill(Rect::new(body.x, body.y, body.w, 1.0), pal.line);
+                let colw = (body.w / 7.0).floor();
+                let cell_h = ((body.h - MONTH_HEAD) / 6.0).floor().max(40.0);
+                for col in 0..7 {
+                    let x = body.x + col as f32 * colw;
+                    p.fill(Rect::new(x, body.y + 1.0, 1.0, MONTH_HEAD), pal.line);
+                    lbar(p, x + 8.0, body.y + 1.0 + MONTH_HEAD / 2.0, 26.0, 8.0);
+                    for row in 0..6 {
+                        let cell = Rect::new(x, body.y + 1.0 + MONTH_HEAD + row as f32 * cell_h, colw, cell_h);
+                        p.fill(Rect::new(cell.x, cell.y, 1.0, cell.h), pal.line);
+                        p.fill(Rect::new(cell.x, cell.bottom() - 1.0, cell.w, 1.0), pal.line);
+                        lbar(p, cell.x + 10.0, cell.y + 15.0, 12.0, 8.0);
+                        if (col + row * 3) % 3 == 0 { shape(p, Rect::new(cell.x + 4.0, cell.y + 28.0, cell.w - 8.0, CHIP_H)); }
+                        if (col * 2 + row) % 5 == 0 { shape(p, Rect::new(cell.x + 4.0, cell.y + 50.0, (cell.w - 8.0) * 0.7, CHIP_H)); }
+                    }
+                }
+            }
+            View::Agenda => {
+                let w = body.w.min(860.0);
+                let mut y = body.y;
+                let mut i = 0;
+                while y < body.bottom() {
+                    lbar(p, body.x + 20.0, y + 18.0, 120.0, 10.0);
+                    y += 36.0;
+                    for _ in 0..(1 + i % 2) {
+                        let row = Rect::new(body.x + 8.0, y, w - 16.0, 52.0);
+                        lbar(p, row.x + 12.0, row.y + 16.0, 70.0, 9.0);
+                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), 5.0, c); }
+                        lbar(p, row.x + 150.0, row.y + 16.0, (row.w - 190.0) * [0.6, 0.45, 0.75][i % 3], 11.0);
+                        lbar(p, row.x + 150.0, row.y + 36.0, (row.w - 190.0) * 0.3, 9.0);
+                        y += 54.0;
+                    }
+                    i += 1;
+                }
+            }
+            View::Tasks => {
+                let fr = Rect::new(body.x + 16.0, body.y, (body.w - 32.0).max(0.0), 36.0);
+                p.frame(fr, 6.0, pal.page, pal.line);
+                let mut y = body.y + 36.0 + 8.0;
+                let mut i = 0;
+                while y < body.bottom() {
+                    lbar(p, body.x + 20.0, y + 16.0, 60.0, 9.0);
+                    y += 32.0;
+                    for _ in 0..3 {
+                        let row = Rect::new(body.x + 8.0, y, body.w - 16.0, 44.0);
+                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0), 8.0, c); }
+                        lbar(p, row.x + 40.0, row.cy(), (row.w - 120.0) * [0.55, 0.4, 0.7][i % 3], 11.0);
+                        y += 46.0;
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
 
     fn draw_month(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let (from, _) = self.range();

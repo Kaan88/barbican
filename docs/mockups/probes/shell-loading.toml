@@ -20,7 +20,8 @@ band = [305, 335]
 delta = 6
 from = 90
 to = 640
-expect = 67
+expect = 78
+on_mock = { expect = 67 }
 tol = 1
 
 [[probe]]
@@ -28,7 +29,8 @@ id = "A5.skel-avatar-x"
 pkg = "A5"
 kind = "edge"
 axis = "x"
-line = 110
+line = 140
+on_mock = { line = 110 }
 from = 290
 to = 340
 delta = 6

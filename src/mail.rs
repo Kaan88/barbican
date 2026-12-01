@@ -33,6 +33,12 @@ struct ListState {
     /// Of those, the ones listed now that the server's query did not return: paging and
     /// "more to load" leave them out.
     extra: HashSet<String>,
+    /// Local actions (`revert_for`) made on this list so far.
+    actions: u64,
+    /// A cached first page is shown: (its row count, `actions` then); its refresh checks both.
+    cached: Option<(usize, u64)>,
+    /// This list's first page may be kept by the preload (a folder's, never a search's).
+    uncacheable: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -486,6 +492,20 @@ pub fn tint(s: &str) -> Color {
     const P: [u32; 4] = [0xf0577a, 0x60a5fa, 0x34d399, 0xfbbf24];
     let h = s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     rgb(P[(h as usize) % P.len()])
+}
+
+/// The shape a list is expected to have before any page of it is known, from the real grouping
+/// rule: the date headings of the last days in `group_label`'s words with a typical count of
+/// rows under each (an unread-first Inbox: its two sections). The last group is open-ended.
+pub fn default_shape(grouped: bool, unread_first: bool) -> Vec<(Option<String>, usize)> {
+    if unread_first { return vec![(Some("Unread".into()), 3), (Some("Everything else".into()), usize::MAX)]; }
+    if !grouped { return vec![(None, usize::MAX)]; }
+    let now = Local::now();
+    let counts = [4usize, 5, 6, 6, 8];
+    let mut out: Vec<(Option<String>, usize)> = counts.iter().enumerate()
+        .map(|(i, n)| (Some(group_label(&(now - chrono::Duration::days(i as i64)))), *n)).collect();
+    if let Some(l) = out.last_mut() { l.1 = usize::MAX; }
+    out
 }
 
 fn group_label(t: &DateTime<Local>) -> String {
@@ -988,7 +1008,7 @@ fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) 
 
 /// Bulwark's unread-first Inbox (Mountain View layout, mvInboxType "unread-first"): the
 /// newest `mvUnreadSectionSize` unread messages on top, then the read ones. UI thread only.
-fn unread_first_size(filter: &Value) -> Option<usize> {
+pub fn unread_first_size(filter: &Value) -> Option<usize> {
     let p = crate::settings::Settings::load();
     if p.str("interfaceLayout", "default") != "mountain-view" || p.str("mvInboxType", "unread-first") != "unread-first" { return None; }
     let mb = filter["inMailbox"].as_str()?;
@@ -1180,6 +1200,8 @@ pub fn start_list(filter: Value) -> ListLoad {
         l.checked.clear();
         l.kept.clear();
         l.extra.clear();
+        l.cached = None;
+        l.uncacheable = false;
         // the rows and states still belong to the previous list: a sync before the first page
         // arrives must not run the new filter against them
         l.sync = None;
@@ -1230,6 +1252,55 @@ pub fn list_counts() -> (usize, usize) { LIST.with(|l| { let l = l.borrow(); (l.
 
 /// A list is being loaded and its first page has not landed.
 pub fn list_loading() -> bool { LIST.with(|l| l.borrow().loading) }
+
+/// The open list's first page as it is now (marks and syncs applied), for the preload cache
+/// (`listcache`) to show it again at once: its key's filter and unread-first size, the page and
+/// the unread section. None while a page loads, for a list with no rows or a search.
+pub fn first_page_snapshot() -> Option<(Value, Option<usize>, crate::jmap::ListPage, usize)> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        if l.loading || l.uncacheable || l.emails.is_empty() || !l.filter["text"].is_null() || l.filter["unified"] == true { return None; }
+        let n = page_size().max(l.section);
+        let emails: Vec<Value> = l.emails.iter().take(n).cloned().collect();
+        let threads = emails.iter().filter_map(|m| m["threadId"].as_str()).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
+        let s = l.sync.as_ref();
+        let page = crate::jmap::ListPage {
+            total: l.total, threads, emails,
+            query_state: s.map(|s| s.query.clone()), email_state: s.map(|s| s.email.clone()), thread_state: s.map(|s| s.thread.clone()),
+            can_calculate_changes: s.is_some(),
+        };
+        Some((l.filter.clone(), l.unread_first, page, l.section))
+    })
+}
+
+/// A first page that was fetched again behind a cached one (the same list, the generation the
+/// cached page was shown for): its rows replace the cached ones. False when another list was
+/// started meanwhile. UI thread; the caller rebuilds the rows keeping the place (`list_changed`).
+pub fn list_refreshed(c: &Client, generation: u64, res: Result<(crate::jmap::ListPage, usize), String>) -> bool {
+    // more pages were paged in meanwhile: the first page would cut them off
+    // (compared with the rows the cached page had, not with today's page size)
+    if LIST.with(|l| { let l = l.borrow(); l.generation != generation || l.emails.len() > l.cached.map_or_else(|| page_size().max(l.section), |c| c.0) }) { return false; }
+    // an action taken on the cached rows is newer than this answer, which was asked before it:
+    // the rows stay and the action's own sync brings them up to date
+    // (a newer view of the list - a sync, a reload - cleared `cached`: it wins over this answer)
+    if LIST.with(|l| { let l = l.borrow(); l.cached.is_none_or(|c| c.1 != l.actions) }) { return false; }
+    if res.is_err() { return false; }
+    list_loaded(c, generation, res).is_some()
+}
+
+/// The unread-first section size of the open list (None: not an unread-first list). UI thread.
+pub fn list_unread_first() -> Option<usize> { LIST.with(|l| l.borrow().unread_first) }
+
+/// A cached first page was just shown (`list_loaded`): its refresh may replace it only while
+/// no more rows were paged in and no local action ran since.
+/// The list just started is not one to keep in the preload cache (a search). UI thread.
+pub fn mark_uncacheable(generation: u64) {
+    LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.uncacheable = true; } });
+}
+
+pub fn note_cached_shown(generation: u64) {
+    LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.cached = Some((l.emails.len(), l.actions)); } });
+}
 
 /// The ids of the loaded list.
 pub fn list_ids() -> Vec<String> {
@@ -1364,6 +1435,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
         match res {
             Ok(Some(d)) => {
                 let st = &mut *l;
+                st.cached = None;
                 apply_delta_keeping(st, &d);
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
                 crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
@@ -1398,6 +1470,7 @@ pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPa
         let mut l = l.borrow_mut();
         if l.generation != j.generation { return; }
         if let Ok((p, section)) = res {
+            l.cached = None;
             let ids: HashSet<String> = p.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
             l.checked.retain(|i| ids.contains(i));
             l.sync = states_of(c, &p);
@@ -1706,7 +1779,7 @@ pub struct Revert {
 /// Before `action` changes `ids` locally (UI thread): what a failure of its write undoes. A mark
 /// or tag is registered as unconfirmed until [`settle`].
 pub fn revert_for(ids: &[String], action: &str) -> Revert {
-    let mut r = Revert { generation: LIST.with(|l| l.borrow().generation), ..Default::default() };
+    let mut r = Revert { generation: LIST.with(|l| { let mut l = l.borrow_mut(); l.actions += 1; l.generation }), ..Default::default() };
     if let Some((kw, on)) = action_keyword(action) {
         UNCONFIRMED.with(|u| {
             let mut u = u.borrow_mut();
@@ -1958,6 +2031,16 @@ pub fn clean_preview(p: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_default_shape_follows_the_grouping_rule() {
+        let s = super::default_shape(true, false);
+        assert_eq!(s[0].0.as_deref(), Some("Today"));
+        assert_eq!(s[1].0.as_deref(), Some("Yesterday"));
+        assert_eq!(s.last().map(|g| g.1), Some(usize::MAX), "the last group fills the rest");
+        assert_eq!(super::default_shape(false, false), vec![(None, usize::MAX)]);
+        assert_eq!(super::default_shape(true, true)[0].0.as_deref(), Some("Unread"));
+    }
+
     #[test]
     fn ancestors_walk_up_the_tree() {
         let l = vec![json!({"id": "a"}), json!({"id": "b", "parentId": "a"}), json!({"id": "c", "parentId": "b"}),
@@ -2622,5 +2705,118 @@ mod tests {
         assert_eq!(c.code.as_str(), "177945");
         assert!(!c.unread);
         assert!(!c.time.is_empty());
+    }
+
+    // ---- a cached first page and its refresh (`list_refreshed`, `note_cached_shown`) ----
+
+    fn test_client() -> Client { Client::fake("https://mail.example.test", "a", &[], |_| Ok(vec![])) }
+
+    fn lpage(ids: &[&str]) -> crate::jmap::ListPage {
+        crate::jmap::ListPage { emails: ids.iter().map(|i| msg(i, "Alice", "2024-06-15T12:00:00Z")).collect(), total: 10, ..Default::default() }
+    }
+
+    /// A list started and its cached page shown, as `land_first_page` does.
+    fn cached_list(ids: &[&str]) -> u64 {
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
+        let g = start_list(json!({"inMailbox": "mb1"})).generation;
+        list_landed_local(g, lpage(ids)).expect("landed");
+        note_cached_shown(g);
+        g
+    }
+
+    fn shown_ids() -> Vec<String> { list_ids() }
+
+    #[test]
+    fn a_refresh_replaces_the_cached_page() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        assert!(list_refreshed(&c, g, Ok((lpage(&["n", "a", "b", "c"]), 0))));
+        assert_eq!(shown_ids(), ["n", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_local_action() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let _ = revert_for(&["a".to_string()], "read");
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_sync_delta() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let states = SyncStates { account: c.state_key(), query: "q1".into(), email: "e1".into(), thread: "t1".into() };
+        LIST.with(|l| l.borrow_mut().sync = Some(states.clone()));
+        let job = SyncJob { filter: json!({"inMailbox": "mb1"}), states, generation: g };
+        let delta = crate::jmap::ListDelta { query_state: "q2".into(), email_state: "e2".into(), thread_state: "t2".into(), ..Default::default() };
+        sync_landed(&c, job, Ok(Some(delta)));
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_reload() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let job = ReloadJob { filter: json!({"inMailbox": "mb1"}), n: 3, generation: g, loaded: vec![], unread_first: None };
+        reload_landed(&c, &job, Ok((lpage(&["a", "b", "c", "d"]), 0)));
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+    }
+
+    #[test]
+    fn a_refresh_loses_to_a_load_more() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        let m = start_more().expect("a next page");
+        let (landed, _) = more_loaded(&m, Ok(lpage(&["d", "e"])));
+        assert!(matches!(landed, MoreLanded::Append(_)));
+        assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
+        assert_eq!(shown_ids().len(), 5);
+    }
+
+    #[test]
+    fn a_refresh_of_another_list_or_an_error_changes_nothing() {
+        let c = test_client();
+        let g = cached_list(&["a", "b", "c"]);
+        assert!(!list_refreshed(&c, g + 1, Ok((lpage(&["x"]), 0))));
+        assert!(!list_refreshed(&c, g, Err("down".into())));
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_snapshot_is_the_first_page_with_its_states() {
+        let g = cached_list(&["a", "b", "c"]);
+        let _ = g;
+        LIST.with(|l| l.borrow_mut().sync = Some(SyncStates { account: "k".into(), query: "q".into(), email: "e".into(), thread: "t".into() }));
+        let (filter, _, page, section) = first_page_snapshot().expect("a snapshot");
+        assert_eq!(filter, json!({"inMailbox": "mb1"}));
+        assert_eq!((page.emails.len(), section), (3, 0));
+        assert_eq!(page.query_state.as_deref(), Some("q"));
+        assert!(page.can_calculate_changes);
+        // more rows than a page keep only the page (or the unread section when it is larger)
+        LIST.with(|l| { let mut l = l.borrow_mut(); let n = page_size() + 5; l.emails = (0..n).map(|i| msg(&format!("m{i}"), "Bob", "2024-06-15T12:00:00Z")).collect(); });
+        assert_eq!(first_page_snapshot().expect("a snapshot").2.emails.len(), page_size());
+        LIST.with(|l| l.borrow_mut().section = page_size() + 3);
+        assert_eq!(first_page_snapshot().expect("a snapshot").2.emails.len(), page_size() + 3);
+    }
+
+    #[test]
+    fn the_snapshot_is_none_for_what_is_not_cached() {
+        let g = cached_list(&["a", "b", "c"]);
+        mark_uncacheable(g);
+        assert!(first_page_snapshot().is_none());
+        // a text filter (a search) and the unified inbox
+        for f in [json!({"inMailbox": "mb1", "text": "invoice"}), json!({"unified": true})] {
+            cached_list(&["a"]);
+            LIST.with(|l| l.borrow_mut().filter = f);
+            assert!(first_page_snapshot().is_none());
+        }
+        // still loading, and no rows
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
+        start_list(json!({"inMailbox": "mb1"}));
+        assert!(first_page_snapshot().is_none());
+        cached_list(&[]);
+        assert!(first_page_snapshot().is_none());
     }
 }

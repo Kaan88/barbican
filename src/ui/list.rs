@@ -41,6 +41,9 @@ pub enum Hit {
     Heading(usize),
 }
 
+/// The key of a gap above the heading of a row's group (`HEAD` + the row's id).
+pub const HEAD: &str = "\u{0}head:";
+
 pub struct MessageList {
     pub rows: Vec<Mail>,
     sections: Sections,
@@ -54,6 +57,16 @@ pub struct MessageList {
     untick: Option<usize>,
     row_h: f32,
     head_h: f32,
+    /// Gaps left by rows that were just removed (archive, delete), as the row below the gap and
+    /// the gap's height now; they close as the list animates (`set_gaps`).
+    gaps: Vec<(String, f32)>,
+    /// Set by `replace` (another list was put in); the motion code takes it (`take_replaced`).
+    replaced: bool,
+    /// `gaps` resolved to entries.
+    gap_px: HashMap<usize, f32>,
+    /// The heading text of a group that went with its rows, by the `HEAD` gap key it left: drawn as
+    /// the sticky heading until that gap has closed (`set_ghosts`).
+    ghosts: Vec<(String, String)>,
 }
 
 impl MessageList {
@@ -68,7 +81,64 @@ impl MessageList {
             untick: None,
             row_h,
             head_h,
+            gaps: Vec::new(),
+            replaced: false,
+            gap_px: HashMap::new(),
+            ghosts: Vec::new(),
         }
+    }
+
+    /// Lays out the gaps under the rows they sit above: each gap is extra height on its row's
+    /// entry, kept at the top of it (`row_box`), so the rows below sit lower by the gap and
+    /// drawing and hit-testing move together.
+    pub fn set_gaps(&mut self, gaps: Vec<(String, f32)>) {
+        self.gaps = gaps;
+        self.apply_gaps();
+    }
+
+    /// The headings of groups that went with their rows, by the `HEAD` gap key each left; one is
+    /// drawn as the sticky heading while the view's top is inside that gap.
+    pub fn set_ghosts(&mut self, ghosts: Vec<(String, String)>) { self.ghosts = ghosts; }
+
+    fn apply_gaps(&mut self) {
+        for e in self.gap_px.keys().copied().collect::<Vec<_>>() { if e < self.sections.len() { let base = self.base_h(e); self.sections.set_height(e, base); } }
+        self.gap_px.clear();
+        for (key, px) in &self.gaps {
+            let (id, head) = match key.strip_prefix(HEAD) { Some(id) => (id, true), None => (key.as_str(), false) };
+            let Some(r) = self.rows.iter().position(|r| r.id == id) else { continue };
+            let mut e = self.entry_of_row[r];
+            // above the heading of the row's group, when the row is the first under it
+            if head && e > 0 && matches!(self.sections.entry(e - 1), Some(Entry::Heading(_))) { e -= 1; }
+            if *px > 0.0 {
+                let base = self.base_h(e);
+                let total = { let g = self.gap_px.entry(e).or_insert(0.0); *g += *px; *g };
+                self.sections.set_height(e, base + total);
+            }
+        }
+    }
+
+    /// An entry's height without a gap: a heading's, or a row's.
+    fn base_h(&self, e: usize) -> f32 {
+        if matches!(self.sections.entry(e), Some(Entry::Heading(_))) { self.head_h } else { self.row_h }
+    }
+
+    /// The date heading each row sits under.
+    pub fn row_heads(&self) -> Vec<Option<String>> {
+        self.groups.iter().flat_map(|g| std::iter::repeat_n(g.heading.clone(), g.len)).collect()
+    }
+
+    pub fn head_h(&self) -> f32 { self.head_h }
+
+    /// Whether a gap is open.
+    pub fn has_gaps(&self) -> bool { !self.gaps.is_empty() }
+
+    /// Whether `replace` ran since the last call (another list, not rows taken out of this one).
+    pub fn take_replaced(&mut self) -> bool { std::mem::take(&mut self.replaced) }
+
+    /// Entry `e`'s box in `area`: its slot without the gap above it.
+    fn row_box(&self, area: Rect, e: usize) -> Rect {
+        let r = self.sections.rect(area, e);
+        match self.gap_px.get(&e) { Some(&g) => Rect::new(r.x, r.y + g, r.w, (r.h - g).max(0.0)), None => r }
     }
 
     pub fn row_h(&self) -> f32 { self.row_h }
@@ -76,6 +146,7 @@ impl MessageList {
     /// The list's rows are another list's now (a folder, a search): at the top, nothing
     /// selected.
     pub fn replace(&mut self, rows: Vec<Mail>) {
+        self.replaced = true;
         self.sel.reset();
         self.sections.scroll = 0.0;
         self.layout(rows);
@@ -138,6 +209,8 @@ impl MessageList {
         // every row is one height (the density's): measured as such, so nothing moves later
         for &e in &self.entry_of_row { self.sections.set_height(e, self.row_h); }
         self.rows = rows;
+        self.gap_px.clear();
+        self.apply_gaps();
         self.sections.scroll = self.sections.clamp_scroll(scroll);
     }
 
@@ -171,16 +244,39 @@ impl MessageList {
         (a.entry..self.sections.len()).find_map(|e| self.row_of_entry(e))
     }
 
+    /// The sticky heading in `area`: what it shows and its box (`sticky_at`). None when sticking is off.
+    fn sticky(&self, area: Rect) -> Option<(Stuck, Rect)> {
+        if !self.sections.sticky_headings { return None; }
+        let flows: Vec<(usize, f64)> = (0..self.groups.len())
+            .filter_map(|g| {
+                let e = self.sections.index(Entry::Heading(g))?;
+                Some((g, self.sections.top(e) + f64::from(self.gap_px.get(&e).copied().unwrap_or(0.0))))
+            })
+            .collect();
+        // the open gaps of removed headings: from the gap's top to where the heading below it is drawn
+        let ghosts: Vec<(f64, f64)> = self.ghosts.iter().map(|(key, _)| {
+            let id = key.strip_prefix(HEAD).unwrap_or(key);
+            let e = self.rows.iter().position(|r| r.id == id).map(|r| self.entry_of_row[r]).map(|e| if e > 0 && matches!(self.sections.entry(e - 1), Some(Entry::Heading(_))) { e - 1 } else { e });
+            match e { Some(e) => { let top = self.sections.top(e); (top, top + f64::from(self.gap_px.get(&e).copied().unwrap_or(0.0))) } None => (0.0, 0.0) }
+        }).collect();
+        sticky_at(area, self.sections.clamp_scroll(self.sections.scroll), self.head_h, &flows, &ghosts)
+    }
+
     /// What is under `(x, y)` in the list's `area`.
     pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
         self.tick_at.set(None);
-        let e = self.sections.entry_at(area, x, y)?;
+        if !area.contains(x, y) { return None; }
+        // what is drawn: the sticky heading, else the entry whose box (without its gap) holds the point
+        if let Some((g, r)) = self.sticky(area) {
+            if r.contains(x, y) { return match g { Stuck::Group(g) => Some(Hit::Heading(g)), Stuck::Ghost(_) => None }; }
+        }
+        let e = self.sections.visible().into_iter().find(|&e| self.row_box(area, e).contains(x, y))?;
         match self.sections.entry(e)? {
             Entry::Heading(g) => Some(Hit::Heading(g)),
             Entry::Row { .. } => {
                 let r = self.row_of_entry(e)?;
                 // on a shown tick: the click that follows toggles the row (see `click`)
-                if self.selected_count() > 1 && { let t = tick_rect(self.sections.rect(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
+                if self.selected_count() > 1 && { let t = tick_rect(self.row_box(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
             }
         }
@@ -188,7 +284,7 @@ impl MessageList {
 
     /// Where row `r` is drawn in `area` (on screen or not).
     pub fn row_rect(&self, area: Rect, r: usize) -> Option<Rect> {
-        self.entry_of_row.get(r).map(|&e| self.sections.rect(area, e))
+        self.entry_of_row.get(r).map(|&e| self.row_box(area, e))
     }
 
     /// The rows the view shows, first to last.
@@ -261,6 +357,11 @@ impl MessageList {
         true
     }
 
+    /// The groups as laid out: the heading (none without date groups) and the rows under it.
+    pub fn shape(&self) -> Vec<(Option<String>, usize)> {
+        self.groups.iter().map(|g| (g.heading.clone(), g.len)).collect()
+    }
+
     /// The headings as laid out (for the automation channel): text and number of rows.
     pub fn headings(&self) -> Vec<(String, usize)> {
         self.groups.iter().filter_map(|g| g.heading.clone().map(|h| (h, g.len))).collect()
@@ -311,7 +412,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     // the rows show their ticks while more than one is selected
     let multi = list.selected_count() > 1;
     for e in list.sections.visible() {
-        let r = list.sections.rect(area, e);
+        let r = list.row_box(area, e);
         match list.sections.entry(e) {
             Some(Entry::Heading(g)) => draw_heading(p, &pal, m, r, list.groups.get(g).and_then(|g| g.heading.as_deref()).unwrap_or("")),
             Some(Entry::Row { .. }) => {
@@ -325,11 +426,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
             None => {}
         }
     }
-    if let Some((e, r)) = list.sections.sticky(area) {
-        if let Some(Entry::Heading(g)) = list.sections.entry(e) {
-            let text = list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default();
-            draw_heading(p, &pal, m, r, &text);
-        }
+    if let Some((g, r)) = list.sticky(area) {
+        let text = match g { Stuck::Group(g) => list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default(), Stuck::Ghost(k) => list.ghosts[k].1.clone() };
+        draw_heading(p, &pal, m, r, &text);
     }
     p.restore(clip);
     if let Some((track, thumb)) = list.thumb(Rect::new(area.right() - 8.0, area.y, 8.0, area.h)) {
@@ -337,7 +436,28 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     }
 }
 
-fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
+/// The sticky heading for scroll offset `s`: which group's and where it is drawn, at the heading's
+/// own height `head_h`. `flows` are the headings' in-flow tops (after any gap above them) in group
+/// order. The group is the last whose heading is above the top; a gap above a heading belongs to the
+/// group that lost the row, so while `s` is inside it that group's heading stays. The next heading
+/// pushes it up from where that heading is drawn, not from its slot's top.
+fn sticky_at(area: Rect, s: f64, head_h: f32, flows: &[(usize, f64)], ghosts: &[(f64, f64)]) -> Option<(Stuck, Rect)> {
+    // inside the gap of a heading that went with its rows: that removed heading stays until the gap
+    // has closed, pushed up like any heading by the one now drawn below it
+    if let Some(k) = ghosts.iter().position(|&(top, flow)| top < s && s < flow) {
+        let push = ((ghosts[k].1 - s) as f32 - head_h).min(0.0);
+        return Some((Stuck::Ghost(k), Rect::new(area.x, area.y + push, area.w, head_h)));
+    }
+    let i = flows.iter().rposition(|&(_, top)| top < s)?;
+    let push = match flows.get(i + 1) { Some(&(_, next)) => ((next - s) as f32 - head_h).min(0.0), None => 0.0 };
+    Some((Stuck::Group(flows[i].0), Rect::new(area.x, area.y + push, area.w, head_h)))
+}
+
+/// What the sticky heading shows: a group's heading, or a removed one (`MessageList::ghosts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stuck { Group(usize), Ghost(usize) }
+
+pub(super) fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect, text: &str) {
     p.fill(r, pal.page);
     p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() - 1.0, text, pal.muted, r.w - 32.0);
 }
@@ -352,8 +472,8 @@ struct RowState { selected: bool, hot: bool, pressed: bool, cursor: bool, ticks:
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
 fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState) {
     let pal = cols.pal;
-    let dense = r.h < 40.0;
-    let b = Rect::new(r.x + 6.0, r.y, r.w - 14.0, if dense { r.h } else { r.h - 2.0 });
+    let geo = super::skeleton::row_geo(r, m);
+    let (dense, b) = (geo.dense, geo.b);
     // while the rows show ticks the tick says which are selected (kit: no .on fill then)
     let on = st.selected && !st.ticks;
     if on {
@@ -371,7 +491,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
-    let right = b.right() - 10.0;
+    let right = geo.right;
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
         let y = b.cy();
@@ -392,23 +512,17 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         }
         return;
     }
-    let relaxed = r.h >= 84.0;
-    let pad = if relaxed { 13.0 } else { 9.0 };
-    let line = 19.0;
-    let y1 = b.y + pad + line / 2.0;
-    let y2 = y1 + line;
-    let y3 = y2 + line;
+    let [y1, y2, y3] = geo.lines;
     let x = if st.ticks {
         // the tick in place of the avatar (kit .tick: 16 px, top 8)
         let t = tick_rect(r);
         draw_tick(p, &pal, t, st.selected);
         t.right() + 12.0
     } else {
-        let side = if relaxed { 40.0 } else { m.list_avatar };
-        let av = Rect::new(b.x + 14.0, b.y + pad + 2.0, side, side);
+        let av = geo.avatar;
         // the letters of the first two words, as the reader and the switcher draw them
         draw_tile(p, cols, av, &row.sender, &super::reader_pane::initials(&row.sender));
-        av.right() + 12.0
+        geo.text_x
     };
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
@@ -497,6 +611,76 @@ mod tests {
         l.set_view(view);
         l.replace(rows(spec));
         l
+    }
+
+    #[test]
+    fn replace_is_told_apart_from_a_rebuild() {
+        let mut l = list(&[("", 3)], 600.0);
+        assert!(l.take_replaced());
+        assert!(!l.take_replaced());
+        l.rebuild(rows(&[("", 2)]));
+        assert!(!l.take_replaced());
+        l.replace(rows(&[("", 2)]));
+        assert!(l.take_replaced());
+    }
+
+    #[test]
+    fn a_gap_moves_the_rows_below_and_belongs_to_no_row() {
+        let area = Rect::new(0.0, 0.0, 300.0, 600.0);
+        let mut l = list(&[("", 5)], 600.0);
+        l.set_gaps(vec![("-2".into(), 30.0)]);
+        // ids are "-k": row 2 is "-2"; the rows above stay, the ones from it down sit 30 lower
+        assert_eq!(l.row_rect(area, 1).map(|r| r.y), Some(80.0));
+        assert_eq!(l.row_rect(area, 2).map(|r| (r.y, r.h)), Some((190.0, 80.0)));
+        assert_eq!(l.row_rect(area, 3).map(|r| r.y), Some(270.0));
+        assert_eq!(l.hit(area, 10.0, 170.0), None);
+        assert_eq!(l.hit(area, 10.0, 191.0), Some(Hit::Row(2)));
+        assert_eq!(l.hit(area, 10.0, 159.0), Some(Hit::Row(1)));
+        // closed: as before
+        l.set_gaps(Vec::new());
+        assert_eq!(l.row_rect(area, 2).map(|r| (r.y, r.h)), Some((160.0, 80.0)));
+        assert!(!l.has_gaps());
+    }
+
+    #[test]
+    fn the_sticky_heading_hands_over_at_its_own_height_despite_a_gap() {
+        let area = Rect::new(0.0, 100.0, 300.0, 500.0);
+        // headings 0 and 1 in flow at 0 and 400; the second carries a 30 gap, so its slot starts at 370
+        let flows = [(0, 0.0), (1, 400.0)];
+        // at the top nothing sticks
+        assert_eq!(sticky_at(area, 0.0, 28.0, &flows, &[]), None);
+        // under the first heading: it sticks at the top at its own height
+        let (g, r) = sticky_at(area, 50.0, 28.0, &flows, &[]).unwrap();
+        assert_eq!((g, r.y, r.h), (Stuck::Group(0), 100.0, 28.0));
+        // inside the gap above heading 1 (slot 370..400, heading 28 under the top) the group that lost the row keeps it
+        let (g, r) = sticky_at(area, 372.0, 28.0, &flows, &[]).unwrap();
+        assert_eq!((g, r.y), (Stuck::Group(0), 100.0));
+        // the next heading 20 under the top: pushed up 8, from the heading's drawn top not its slot's
+        let (g, r) = sticky_at(area, 380.0, 28.0, &flows, &[]).unwrap();
+        assert_eq!((g, r.y), (Stuck::Group(0), 92.0));
+        // once heading 1 is above the top it takes over
+        assert_eq!(sticky_at(area, 401.0, 28.0, &flows, &[]).map(|(g, r)| (g, r.y)), Some((Stuck::Group(1), 100.0)));
+    }
+
+    #[test]
+    fn a_removed_heading_stays_sticky_through_its_gap() {
+        let area = Rect::new(0.0, 100.0, 300.0, 500.0);
+        // Today (flow 0), then a heading whose slot starts at 200 with a 108 gap (a 28 heading and an 80 row gone)
+        let flows = [(0, 0.0), (1, 308.0)];
+        let ghosts = [(200.0, 308.0)];
+        assert_eq!(sticky_at(area, 150.0, 28.0, &flows, &ghosts).map(|(g, _)| g), Some(Stuck::Group(0)));
+        // in the gap the removed heading stays, not Today
+        assert_eq!(sticky_at(area, 230.0, 28.0, &flows, &ghosts).map(|(g, r)| (g, r.y)), Some((Stuck::Ghost(0), 100.0)));
+        // the heading below nears: it pushes the ghost up
+        assert_eq!(sticky_at(area, 290.0, 28.0, &flows, &ghosts).map(|(g, r)| (g, r.y)), Some((Stuck::Ghost(0), 90.0)));
+        // gap closed: the heading below takes over
+        assert_eq!(sticky_at(area, 310.0, 28.0, &flows, &[(200.0, 200.0)]).map(|(g, _)| g), Some(Stuck::Group(1)));
+    }
+
+    #[test]
+    fn the_shape_is_the_groups_as_laid_out() {
+        let l = list(&[("Today", 3), ("Yesterday", 2)], 400.0);
+        assert_eq!(l.shape(), vec![(Some("Today".into()), 3), (Some("Yesterday".into()), 2)]);
     }
 
     #[test]

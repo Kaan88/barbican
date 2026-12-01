@@ -1,0 +1,199 @@
+//! The preload: the first page of a folder's list is kept in `listcache`, so opening it shows
+//! its rows at once (the server's answer refreshes them behind, keeping the place) and the
+//! skeleton only ever shows for a list nothing was known of.
+//!
+//! What is prefetched, always one request at a time on a low-priority worker and never ahead of
+//! the list the user asked for: at sign-in the Inbox, the folders with unread mail and the pinned
+//! ones (`STARTUP_MAX` of them); a folder the pointer rests on in the tree for `HOVER_MS`; and a
+//! list that is left is stored as it stands, so coming back to it is instant too. The next and
+//! previous message of the reader are prefetched by `msgload` (the body cache).
+//!
+//! `MDMAIL_DEMO_LATENCY_MS` (demo mode only, for the shots and the tests) makes the demo's
+//! pages take that long, as a server would, so the skeleton, the cache and the transitions can
+//! be seen and measured with no server.
+use super::*;
+use crate::listcache;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// A hover prefetch is on its way (one at a time), and the newest folder hovered meanwhile.
+static HOVER_BUSY: AtomicBool = AtomicBool::new(false);
+static HOVER_NEXT: Mutex<Option<String>> = Mutex::new(None);
+
+/// How many folders the start-up preload fetches.
+const STARTUP_MAX: usize = 6;
+/// A folder the pointer rests on this long is fetched (the `Timer::Prefetch` debounce).
+pub(super) const HOVER_MS: u64 = 250;
+
+/// The demo's artificial page delay (`MDMAIL_DEMO_LATENCY_MS`, only with the demo data source).
+pub(super) fn demo_latency() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("MDMAIL_DEMO_LATENCY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if ms > 0 && demo::enabled() { Duration::from_millis(ms.min(10_000)) } else { Duration::ZERO }
+}
+
+fn demo_key(account: usize, filter: &Value) -> String { listcache::key(&format!("demo{account}"), filter, None) }
+
+impl Shell {
+    /// The list left is stored as it stands (marks and syncs applied) under its key, before
+    /// `mail::start_list` takes the state for the next one.
+    pub(super) fn store_left_list(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let Some((filter, unread_first, page, section)) = mail::first_page_snapshot() else { return };
+        let key = listcache::key(&client.state_key(), &filter, unread_first);
+        listcache::with(|c| c.put(key, page, section));
+    }
+
+    /// The first page of a list just started (`mail::start_list`): from the cache at once when
+    /// it is known, else from the demo or the server; a cached page is refreshed behind.
+    pub(super) fn land_first_page(&mut self, cx: &mut Cx<'_, Msg>, load: mail::ListLoad, demo_list: Option<DemoList>) {
+        let cacheable = self.searching.is_none() && load.filter["text"].is_null() && load.filter["scheduled"] != true;
+        match &self.session {
+            Session::Demo { account } => {
+                let account = *account;
+                let now = self.demo_now;
+                let n = load.page;
+                let make = {
+                    let src = demo_list.clone();
+                    move || match &src {
+                        Some(DemoList::Search(hits)) => demo::search_page(account, hits, 0, n, now),
+                        Some(DemoList::Folder(id)) => demo::page(account, id, 0, n, now),
+                        None => demo::page(account, "", 0, 0, now),
+                    }
+                };
+                self.demo_list = demo_list;
+                let lat = demo_latency();
+                let key = demo_key(account, &load.filter);
+                if lat.is_zero() {
+                    mail::list_landed_local(load.generation, make());
+                    self.list_landed(cx);
+                } else if let Some((page, _)) = cacheable.then(|| listcache::with(|c| c.get(&key))).flatten() {
+                    mail::list_landed_local(load.generation, page);
+                    self.list_landed(cx);
+                } else {
+                    let gen = load.generation;
+                    let epoch = listcache::with(|c| c.epoch());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(lat);
+                        let page = make();
+                        if cacheable { listcache::with(|c| c.put_if(epoch, key, page.clone(), 0)); }
+                        post::hop(move |sh, cx| { if mail::list_landed_local(gen, page).is_some() { sh.list_landed(cx); } });
+                    });
+                }
+            }
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                let epoch = listcache::with(|l| l.epoch());
+                let key = listcache::key(&c.state_key(), &load.filter, load.unread_first);
+                let cached = cacheable.then(|| listcache::with(|l| l.get(&key))).flatten();
+                let shown = cached.is_some();
+                if let Some((page, section)) = cached {
+                    if mail::list_loaded(&c, load.generation, Ok((page, section))).is_some() { mail::note_cached_shown(load.generation); self.list_landed(cx); }
+                }
+                std::thread::spawn(move || {
+                    let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first);
+                    if cacheable { if let Ok((p, s)) = &res { listcache::with(|l| l.put_if(epoch, key, p.clone(), *s)); } }
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        if shown {
+                            if mail::list_refreshed(&c, load.generation, res) { sh.list_changed(cx); }
+                        } else if let Some(r) = mail::list_loaded(&c, load.generation, res) {
+                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}"); }
+                            sh.list_landed(cx);
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Fetches the first page of folder `id` into the cache unless it is there or on its way.
+    pub(super) fn prefetch_folder(&mut self, id: &str) {
+        if self.open.as_deref() == Some(id) && self.searching.is_none() { return; }
+        // (a full cache drops its least recently used page: `ListCache::put` evicts)
+        // one request at a time: the newest folder hovered while one is fetched waits its turn
+        if HOVER_BUSY.swap(true, Ordering::SeqCst) { if let Ok(mut n) = HOVER_NEXT.lock() { *n = Some(id.to_string()); } return; }
+        self.prefetch_all(vec![id.to_string()], Duration::ZERO, true);
+    }
+
+    /// Fetches the first pages of `ids`, one after the other, `wait` before the first.
+    fn prefetch_all(&mut self, ids: Vec<String>, wait: Duration, hover: bool) {
+        // the filter open_folder will use (another folder opens on the All tab), and the unread-first
+        // size, which only the UI thread can read
+        // (the hover's busy flag is released, and the folder hovered meanwhile started, when the worker ends)
+        let release = move || {
+            if !hover { return; }
+            HOVER_BUSY.store(false, Ordering::SeqCst);
+            let next = HOVER_NEXT.lock().ok().and_then(|mut n| n.take());
+            if let Some(id) = next { post::hop(move |sh, _| sh.prefetch_folder(&id)); }
+        };
+        let jobs: Vec<(Value, Option<usize>)> = ids.iter().map(|id| { let f = crate::folder_filter_for(Some(id.to_string()), None); let u = mail::unread_first_size(&f); (f, u) }).collect();
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                let page_n = mail::page_size();
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    for (filter, unread_first) in jobs {
+                        let key = listcache::key(&c.state_key(), &filter, unread_first);
+                        let Some(epoch) = listcache::with(|l| l.want(&key).then(|| l.epoch())) else { continue };
+                        if let Ok((p, s)) = mail::fetch_list(&c, filter, page_n, &[], unread_first) { listcache::with(|l| l.put_if(epoch, key.clone(), p, s)); }
+                        listcache::with(|l| l.done(&key));
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    release();
+                });
+            }
+            Session::Demo { account } if !demo_latency().is_zero() => {
+                let (account, now, lat, n) = (*account, self.demo_now, demo_latency(), mail::page_size());
+                let list: Vec<(Value, String)> = jobs.into_iter().zip(ids).map(|((f, _), id)| (f, id)).collect();
+                let epoch = listcache::with(|l| l.epoch());
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    for (filter, id) in list {
+                        let key = demo_key(account, &filter);
+                        if !listcache::with(|l| l.want(&key)) { continue; }
+                        std::thread::sleep(lat);
+                        listcache::with(|l| { l.put_if(epoch, key.clone(), demo::page(account, &id, 0, n, now), 0); l.done(&key); });
+                    }
+                    release();
+                });
+            }
+            _ => release(),
+        }
+    }
+
+    /// The folders of a session came up: the Inbox, the folders with unread mail and the pinned
+    /// ones are prefetched shortly after, once per session.
+    pub(super) fn prefetch_startup(&mut self) {
+        let key = match &self.session { Session::Live { client, .. } => client.state_key(), Session::Demo { account } => format!("demo{account}"), _ => return };
+        if self.preload_for == key { return; }
+        let mut rows: Vec<(String, i32, bool)> = mail::folder_rows().into_iter().filter(|f| !f.id.starts_with("__")).map(|f| (f.id.clone(), f.unread, mail::mailbox_role(&f.id) == "inbox")).collect();
+        if rows.is_empty() { return; }
+        self.preload_for = key;
+        let pinned = crate::folders::decode_pinned(crate::settings::Settings::load().prefs.get(crate::folders::KEY_PINNED));
+        rows.sort_by_key(|(_, unread, inbox)| (!*inbox, -*unread));
+        let mut ids: Vec<String> = Vec::new();
+        for (id, unread, inbox) in &rows {
+            if (*inbox || *unread > 0) && ids.len() < STARTUP_MAX { ids.push(id.clone()); }
+        }
+        for id in rows.iter().map(|r| &r.0).filter(|id| pinned.iter().any(|p| p.ends_with(&format!("/{id}")))) {
+            if ids.len() < STARTUP_MAX && !ids.contains(id) { ids.push(id.clone()); }
+        }
+        let open = self.open.clone();
+        ids.retain(|id| open.as_deref() != Some(id.as_str()));
+        self.prefetch_all(ids, Duration::from_millis(600), false);
+    }
+
+    /// The pointer came to rest on a folder of the tree (`Timer::Prefetch`): its list is fetched.
+    pub(super) fn prefetch_hovered(&mut self) {
+        let Some(Target::TreeRow(i)) = self.hover else { return };
+        if let Some(Key::Folder(id)) = self.tree.outline.visible().get(i).map(|r| r.id.clone()) { self.prefetch_folder(&id); }
+    }
+
+    /// What the preload holds, for the automation channel and the report.
+    pub(super) fn preload_report() -> String {
+        listcache::with(|c| { let (h, m) = c.stats(); format!("lists {} bytes {} hits {h} misses {m}", c.len(), c.bytes()) })
+    }
+}

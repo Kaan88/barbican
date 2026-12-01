@@ -68,6 +68,30 @@ impl Shell {
     /// Reads the file storage (once, or `again`), then shows it.
     fn files_load(&mut self, again: bool) {
         match &self.session {
+            // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the files come after it, as a server's would
+            Session::Demo { account } if !self.files.loaded && !super::preload::demo_latency().is_zero() => {
+                if !self.files.loading {
+                    self.files.loading = true;
+                    let (account, lat) = (*account, super::preload::demo_latency());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(lat);
+                        post::hop(move |sh, cx| {
+                            sh.files.loading = false;
+                            match demo::files(account) {
+                                Some(nodes) => {
+                                    files::install(nodes, &format!("demo{account}"));
+                                    sh.files.loaded = true;
+                                    sh.files.quota = files_page::quota_line(demo::files_quota(account));
+                                    sh.files.quota_raw = demo::files_quota(account);
+                                }
+                                None => sh.files.no_storage = true,
+                            }
+                            sh.files_refresh();
+                            cx.request_redraw_all();
+                        });
+                    });
+                }
+            }
             Session::Demo { account } => {
                 match demo::files(*account) {
                     Some(nodes) => {
@@ -116,13 +140,14 @@ impl Shell {
             Some("This server has no file storage. Files needs a server with JMAP file storage (FileNode), such as Stalwart with it turned on.".to_string())
         } else if let Some(e) = &self.files.error.clone().filter(|_| !self.files.loaded) {
             Some(format!("Could not load the files: {e}"))
-        } else if !self.files.loaded {
-            Some("Loading files\u{2026}".into())
         } else { None };
+        // not loaded and nothing to say: the table shows its skeleton, not words
+        let loading = note.is_none() && !self.files.loaded;
         let quota = self.files.quota.clone();
         let raw = self.files.quota_raw;
         for p in [self.files.page.as_mut(), self.files.picker.as_mut()].into_iter().flatten() {
             p.note = note.clone();
+            p.loading = loading;
             p.quota = quota.clone();
             p.meter = raw;
             p.refresh();
