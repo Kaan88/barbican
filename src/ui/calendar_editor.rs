@@ -759,6 +759,8 @@ impl Editor {
             self.start.set_time(Some(time_of(st)));
             self.end.set_time(Some(time_of(st + Duration::hours(1))));
             if e.date() < s.date() { self.end.set_date(Some(date_of(s.date()))); }
+            // a timed event needs a zone; without one it would save as floating time
+            if self.tz.is_none() { self.tz = Some(crate::agent::local_tz().to_string()); }
         }
         if self.focus == Foc::StartTime { self.focus = Foc::StartDate; }
         if self.focus == Foc::EndTime { self.focus = Foc::EndDate; }
@@ -1132,6 +1134,14 @@ mod tests {
     }
 
     fn dt(s: &str) -> NaiveDateTime { crate::recurrence::parse_local(s).unwrap() }
+
+    #[test]
+    fn an_all_day_event_made_timed_gets_the_local_zone() {
+        let ev = json!({"@type": "Event", "title": "Day", "start": "2026-06-10T00:00:00", "duration": "P1D", "showWithoutTime": true, "calendarIds": {"c1": true}});
+        let mut e = Editor::edit(ev, String::new(), None, &cals(), vec![]);
+        e.set_all_day_on(false);
+        assert_eq!(e.form().tz.as_deref(), Some(crate::agent::local_tz().as_str()));
+    }
 
     #[test]
     fn an_event_in_another_zone_says_so_and_shows_your_time() {
