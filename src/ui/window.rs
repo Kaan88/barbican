@@ -758,6 +758,7 @@ impl Shell {
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
         self.store_left_list();
         let load = mail::start_list(filter);
+        if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
         self.close_reader(cx);

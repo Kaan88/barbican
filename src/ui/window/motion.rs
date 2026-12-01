@@ -136,9 +136,11 @@ impl Shell {
         };
         let list_due = due(&mut self.fx.list_since, list_on, cx.anim());
         let reader_due = due(&mut self.fx.reader_since, reader_on, cx.anim());
-        let page_on = match self.view {
+        // (the composer's Files picker loads over any view)
+        let picker_on = self.files.picker.as_ref().is_some_and(|c| c.loading);
+        let page_on = picker_on || match self.view {
             RailItem::Contacts => self.contacts.page.as_ref().is_some_and(|c| c.loading),
-            RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading) || self.files.picker.as_ref().is_some_and(|c| c.loading),
+            RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading),
             _ => false,
         };
         let page_due = due(&mut self.fx.page_since, page_on, cx.anim());
@@ -229,7 +231,11 @@ impl Shell {
         if let Some(r) = self.fx.popup.finish(cx.anim(), p) { cx.animating(r); }
         if self.fx.list_skel.is_some() { cx.animating(self.list_body(f)); }
         if self.fx.reader_skel.is_some() { cx.animating(f.reader); }
-        if self.fx.page_skel.is_some() { cx.animating(f.content); }
+        if self.fx.page_skel.is_some() {
+            // the picker's dialog can sit outside the content area: the whole window then
+            let picker = self.files.picker.as_ref().is_some_and(|c| c.skel.is_some());
+            cx.animating(if picker { crate::ui::fx::union(f.title, f.content) } else { f.content });
+        }
         if self.fx.tab_ul.is_some() { cx.animating(Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head)); }
     }
 }

@@ -37,6 +37,8 @@ struct ListState {
     actions: u64,
     /// A cached first page is shown: (its row count, `actions` then); its refresh checks both.
     cached: Option<(usize, u64)>,
+    /// This list's first page may be kept by the preload (a folder's, never a search's).
+    uncacheable: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1174,6 +1176,7 @@ pub fn start_list(filter: Value) -> ListLoad {
         l.kept.clear();
         l.extra.clear();
         l.cached = None;
+        l.uncacheable = false;
         // the rows and states still belong to the previous list: a sync before the first page
         // arrives must not run the new filter against them
         l.sync = None;
@@ -1231,7 +1234,7 @@ pub fn list_loading() -> bool { LIST.with(|l| l.borrow().loading) }
 pub fn first_page_snapshot() -> Option<(Value, Option<usize>, crate::jmap::ListPage, usize)> {
     LIST.with(|l| {
         let l = l.borrow();
-        if l.loading || l.emails.is_empty() || !l.filter["text"].is_null() || l.filter["unified"] == true { return None; }
+        if l.loading || l.uncacheable || l.emails.is_empty() || !l.filter["text"].is_null() || l.filter["unified"] == true { return None; }
         let n = page_size().max(l.section);
         let emails: Vec<Value> = l.emails.iter().take(n).cloned().collect();
         let threads = emails.iter().filter_map(|m| m["threadId"].as_str()).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
@@ -1254,7 +1257,8 @@ pub fn list_refreshed(c: &Client, generation: u64, res: Result<(crate::jmap::Lis
     if LIST.with(|l| { let l = l.borrow(); l.generation != generation || l.emails.len() > l.cached.map_or_else(|| page_size().max(l.section), |c| c.0) }) { return false; }
     // an action taken on the cached rows is newer than this answer, which was asked before it:
     // the rows stay and the action's own sync brings them up to date
-    if LIST.with(|l| { let l = l.borrow(); l.cached.is_some_and(|c| c.1 != l.actions) }) { return false; }
+    // (a newer view of the list - a sync, a reload - cleared `cached`: it wins over this answer)
+    if LIST.with(|l| { let l = l.borrow(); l.cached.is_none_or(|c| c.1 != l.actions) }) { return false; }
     if res.is_err() { return false; }
     list_loaded(c, generation, res).is_some()
 }
@@ -1264,6 +1268,11 @@ pub fn list_unread_first() -> Option<usize> { LIST.with(|l| l.borrow().unread_fi
 
 /// A cached first page was just shown (`list_loaded`): its refresh may replace it only while
 /// no more rows were paged in and no local action ran since.
+/// The list just started is not one to keep in the preload cache (a search). UI thread.
+pub fn mark_uncacheable(generation: u64) {
+    LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.uncacheable = true; } });
+}
+
 pub fn note_cached_shown(generation: u64) {
     LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.cached = Some((l.emails.len(), l.actions)); } });
 }
@@ -1401,6 +1410,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
         match res {
             Ok(Some(d)) => {
                 let st = &mut *l;
+                st.cached = None;
                 apply_delta_keeping(st, &d);
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
                 crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
@@ -1435,6 +1445,7 @@ pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPa
         let mut l = l.borrow_mut();
         if l.generation != j.generation { return; }
         if let Ok((p, section)) = res {
+            l.cached = None;
             let ids: HashSet<String> = p.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
             l.checked.retain(|i| ids.contains(i));
             l.sync = states_of(c, &p);

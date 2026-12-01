@@ -13,12 +13,17 @@
 //! be seen and measured with no server.
 use super::*;
 use crate::listcache;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// A hover prefetch is on its way (one at a time), and the newest folder hovered meanwhile.
+static HOVER_BUSY: AtomicBool = AtomicBool::new(false);
+static HOVER_NEXT: Mutex<Option<String>> = Mutex::new(None);
 
 /// How many folders the start-up preload fetches.
 const STARTUP_MAX: usize = 6;
 /// A folder the pointer rests on this long is fetched (the `Timer::Prefetch` debounce).
-pub(super) const HOVER_MS: u64 = 80;
+pub(super) const HOVER_MS: u64 = 250;
 
 /// The demo's artificial page delay (`MDMAIL_DEMO_LATENCY_MS`, only with the demo data source).
 pub(super) fn demo_latency() -> Duration {
@@ -106,13 +111,24 @@ impl Shell {
     /// Fetches the first page of folder `id` into the cache unless it is there or on its way.
     pub(super) fn prefetch_folder(&mut self, id: &str) {
         if self.open.as_deref() == Some(id) && self.searching.is_none() { return; }
-        self.prefetch_all(vec![id.to_string()], Duration::ZERO);
+        // a full cache keeps what the start-up preload put in it
+        if listcache::with(|c| c.len() >= listcache::MAX_ENTRIES || c.bytes() >= listcache::MAX_BYTES * 3 / 4) { return; }
+        // one request at a time: the newest folder hovered while one is fetched waits its turn
+        if HOVER_BUSY.swap(true, Ordering::SeqCst) { if let Ok(mut n) = HOVER_NEXT.lock() { *n = Some(id.to_string()); } return; }
+        self.prefetch_all(vec![id.to_string()], Duration::ZERO, true);
     }
 
     /// Fetches the first pages of `ids`, one after the other, `wait` before the first.
-    fn prefetch_all(&mut self, ids: Vec<String>, wait: Duration) {
+    fn prefetch_all(&mut self, ids: Vec<String>, wait: Duration, hover: bool) {
         // the filter open_folder will use (another folder opens on the All tab), and the unread-first
         // size, which only the UI thread can read
+        // (the hover's busy flag is released, and the folder hovered meanwhile started, when the worker ends)
+        let release = move || {
+            if !hover { return; }
+            HOVER_BUSY.store(false, Ordering::SeqCst);
+            let next = HOVER_NEXT.lock().ok().and_then(|mut n| n.take());
+            if let Some(id) = next { post::hop(move |sh, _| sh.prefetch_folder(&id)); }
+        };
         let jobs: Vec<(Value, Option<usize>)> = ids.iter().map(|id| { let f = crate::folder_filter_for(Some(id.to_string()), None); let u = mail::unread_first_size(&f); (f, u) }).collect();
         match &self.session {
             Session::Live { client, .. } => {
@@ -127,6 +143,7 @@ impl Shell {
                         listcache::with(|l| l.done(&key));
                         std::thread::sleep(Duration::from_millis(120));
                     }
+                    release();
                 });
             }
             Session::Demo { account } if !demo_latency().is_zero() => {
@@ -141,9 +158,10 @@ impl Shell {
                         std::thread::sleep(lat);
                         listcache::with(|l| { l.put_if(epoch, key.clone(), demo::page(account, &id, 0, n, now), 0); l.done(&key); });
                     }
+                    release();
                 });
             }
-            _ => {}
+            _ => release(),
         }
     }
 
@@ -166,7 +184,7 @@ impl Shell {
         }
         let open = self.open.clone();
         ids.retain(|id| open.as_deref() != Some(id.as_str()));
-        self.prefetch_all(ids, Duration::from_millis(600));
+        self.prefetch_all(ids, Duration::from_millis(600), false);
     }
 
     /// The pointer came to rest on a folder of the tree (`Timer::Prefetch`): its list is fetched.

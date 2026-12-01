@@ -107,7 +107,7 @@ impl Timer {
             Timer::Toast => Duration::from_secs(6),
             Timer::SendWait => Duration::from_secs(60),
             Timer::QuitWait => Duration::from_secs(15),
-            Timer::Prefetch => Duration::from_millis(80),
+            Timer::Prefetch => Duration::from_millis(250),
         }
     }
 

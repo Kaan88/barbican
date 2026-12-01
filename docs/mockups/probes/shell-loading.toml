@@ -21,6 +21,7 @@ delta = 6
 from = 90
 to = 640
 expect = 78
+on_mock = { expect = 67 }
 tol = 1
 
 [[probe]]
@@ -29,6 +30,7 @@ pkg = "A5"
 kind = "edge"
 axis = "x"
 line = 140
+on_mock = { line = 110 }
 from = 290
 to = 340
 delta = 6
