@@ -884,7 +884,7 @@ impl Shell {
 
     /// The search field's debounce ran out (or Enter): the text's results replace the list,
     /// or the folder's own list comes back when the text was emptied.
-    fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
+    pub(super) fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
         self.timers.cancel(Timer::Search);
         match search_step(self.search.text(), self.searching.as_deref()) {
             SearchStep::Nothing => {}

@@ -714,21 +714,34 @@ impl Shell {
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
-        let mut items = Vec::new();
+        // the mockup's order (kit mail-context-menu): answer / mark / file / delete, Delete in the error ink
+        let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         if one {
-            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"));
-            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"));
-            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"));
+            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into());
+            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
+            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
         }
-        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").sep());
-        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete"));
-        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO));
-        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG));
-        items.push(Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" }).sep());
-        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S"));
-        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!"));
-        if one && !from_list { items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep()); }
-        self.mail_menu(cx, at, ids, items);
+        let mark_sep = !items.is_empty();
+        let mut mark = Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" });
+        if mark_sep { mark = mark.sep(); }
+        items.push(mark.into());
+        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
+        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
+        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG).into());
+        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").into());
+        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").into());
+        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").danger());
+        if one && !from_list { items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into()); }
+        // "Find emails from <sender>": the search box with from:
+        if let Some(addr) = first["from"][0]["email"].as_str().filter(|_| one) {
+            let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
+            items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
+        }
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
@@ -828,6 +841,10 @@ impl Shell {
         let from_list = ids.len() != 1 || self.reader.guard.current() != ids.first().map(String::as_str);
         match c {
             Cmd::Compose(k) => self.compose(cx, k, from_list),
+            Cmd::Mail(a) if a.starts_with("find-from:") => {
+                self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
+                self.run_search(cx, true);
+            }
             Cmd::Mail(a) => self.act(cx, ids, &a),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
             Cmd::ManageTags => {
@@ -1368,6 +1385,13 @@ impl Shell {
                 format!("ok {}", self.rx.last)
             }
             "reply-menu" => { self.reply_menu(cx); "ok".into() }
+            // ctx at X Y: the open message's context menu at a point (the shots)
+            "ctx" if rest.starts_with("at ") => {
+                let n: Vec<f32> = rest[3..].split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                let [x, y] = n[..] else { return Some("usage: ctx at X Y".into()) };
+                self.context_menu(cx, (x, y), false);
+                "ok".into()
+            }
             "ctx" => {
                 let from_list = rest == "list";
                 let at = if from_list {
