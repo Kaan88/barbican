@@ -1,13 +1,53 @@
-# Calendar tasks view (cal-tasks)
+# Calendar tasks view: the head, the add row, the list and the task panel.
 mock = "cal-tasks"
 demo = "mockups"
 theme = "light"
-steps = ["cal open", "cal view tasks", "sleep 1"]
+steps = ["cal open", "cal view tasks", "cal select t2", "sleep 1"]
 
 [[probe]]
-id = "CAL.tasks-page"
+id = "CAL.head-bottom"
 pkg = "CAL"
-kind = "color"
-at = [900, 790]
-token = "--page"
-tol = 6
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "CAL.add-row-top"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 700
+from = 60
+to = 110
+expect = 93
+tol = 1
+
+[[probe]]
+id = "CAL.add-row-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 700
+from = 110
+to = 150
+expect = 128
+tol = 1
+
+[[probe]]
+id = "CAL.panel-left"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 300
+from = 900
+to = 980
+token = "--line"
+ctol = 3
+expect = 940
+tol = 1

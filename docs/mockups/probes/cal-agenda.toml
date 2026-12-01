@@ -1,13 +1,26 @@
-# Calendar agenda view (cal-agenda)
+# Calendar agenda view: the head and the day sections.
 mock = "cal-agenda"
 demo = "mockups"
 theme = "light"
 steps = ["cal open", "cal view agenda", "sleep 1"]
 
 [[probe]]
-id = "CAL.agenda-page"
+id = "CAL.head-bottom"
 pkg = "CAL"
-kind = "color"
-at = [900, 790]
-token = "--page"
-tol = 6
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "CAL.sel-seg"
+pkg = "CAL"
+kind = "present"
+rect = [1085, 55, 1140, 80]
+token = "--accent"
+min = 100

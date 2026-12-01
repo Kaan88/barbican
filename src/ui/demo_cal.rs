@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 pub fn mock_today() -> NaiveDate { NaiveDate::from_ymd_opt(2026, 11, 25).unwrap() }
 
 /// The mockups' clock on that day (the grid's "now" line).
-pub fn mock_now() -> chrono::NaiveDateTime { mock_today().and_hms_opt(11, 42, 0).unwrap() }
+pub fn mock_now() -> chrono::NaiveDateTime { mock_today().and_hms_opt(10, 42, 0).unwrap() }
 
 /// Whole weeks from the mockups' today to `today`.
 pub fn shift_for(today: NaiveDate) -> i64 { ((today - mock_today()).num_days().div_euclid(7)) * 7 }

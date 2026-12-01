@@ -10,6 +10,7 @@ use crate::ui::calendar_editor::{Editor, Out};
 use crate::ui::calendar_page::{self as cp, Act, CalInfo, Details, Group, Page, SaveReq, View};
 use crate::ui::demo_cal;
 use crate::{cal_editor, cal_extra, calendar, recurrence, writeq};
+use mdshared_ui::textarea::{Area, Outcome as AreaOutcome};
 use chrono::{Local, NaiveDate, NaiveDateTime};
 
 /// The Calendar screen's state: the page, and the data it was built from.
@@ -32,6 +33,8 @@ pub(super) struct CalUi {
     again: bool,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
+    /// The search field says "Search calendar".
+    labelled: bool,
 }
 
 impl CalUi {
@@ -118,6 +121,22 @@ fn day_text(d: NaiveDate) -> String { d.format("%Y-%m-%d").to_string() }
 impl Shell {
     /// The Calendar screen is the view and has its page (it draws its own sidebar).
     pub(super) fn cal_on(&self) -> bool { self.view == RailItem::Calendar && self.cal.page.is_some() && !self.signed_out() }
+
+    /// The title row's search says what it searches on this screen.
+    pub(super) fn cal_search_label(&mut self) {
+        let on = self.cal_on();
+        if on != self.cal.labelled {
+            self.cal.labelled = on;
+            self.search.set_placeholder(if on { "Search calendar" } else { "Search mail" });
+        }
+    }
+
+    /// The search field's text filters the events on screen.
+    pub(super) fn cal_search(&mut self) {
+        let q = self.search.text().to_string();
+        if let Some(p) = self.cal.page.as_mut() { p.query = q; }
+        self.cal_expand();
+    }
 
     /// A dialog of the Calendar screen is up.
     pub(super) fn cal_modal(&self) -> bool { self.cal_on() && self.cal.modal() }
@@ -533,6 +552,19 @@ impl Shell {
         let side = if self.folded() { f.content } else { f.side };
         let area = Rect::new(side.x, f.content.y, f.content.right() - side.x, f.content.h);
         let keys_here = self.focus.focused() == Some(Fid::Calendar);
+        let scale = cx.scale();
+        let Some(page) = self.cal.page.as_mut() else { return false };
+        // the editor's notes: a text area of the toolkit, given every event first
+        let asking = page.has_ask_pub();
+        if let Some(ed) = page.editor.as_mut().filter(|_| !asking) {
+            let area = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
+            let focused = ed.notes_focused() && keys_here;
+            match ed.notes.on_event(cx, area, focused, event) {
+                AreaOutcome::Focus => { ed.focus_notes(); self.focus.focus(Fid::Calendar); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
+                o if o.taken() => { cx.request_redraw_all(); return true; }
+                _ => {}
+            }
+        }
         let Some(page) = self.cal.page.as_mut() else { return false };
         let act = match *event {
             Event::PointerMove { x, y } => {
@@ -588,7 +620,8 @@ impl Shell {
             page.now = clock;
             if day_changed { page.today = clock.date(); }
         }
-        page.draw(p, &pal, side, f.content, f.content, &m, on);
+        let whole = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
+        page.draw(p, &pal, side, f.content, whole, &m, on);
     }
 
     /// `cal open|state|events|view V|goto DATE|today|prev|next|new START END TITLE|edit ID|title T|
@@ -607,7 +640,7 @@ impl Shell {
         let word = |i: usize| arg.split_whitespace().nth(i).unwrap_or("");
         let id_of = |sh: &Shell, s: &str| -> Option<String> {
             let page = sh.cal.page.as_ref()?;
-            match s.parse::<usize>() { Ok(n) if !s.contains('|') && !s.contains(':') && page.occs.iter().all(|o| o.id != s) => page.visible_occs().get(n).map(|o| o.id.clone()), _ => Some(s.to_string()) }
+            match s.parse::<usize>() { Ok(n) if !s.contains('|') && !s.contains(':') && page.occs.iter().all(|o| o.id != s) => page.visible_occs().get(n).map(|o| o.id.clone()), _ => Some(page.occs.iter().find(|o| o.id == s || o.id.starts_with(&format!("{s}|"))).map_or_else(|| s.to_string(), |o| o.id.clone())) }
         };
         if self.cal.page.is_none() { return "error no page".into(); }
         let act = match sub {
@@ -625,6 +658,7 @@ impl Shell {
             "view" => match View::parse(arg) { Some(v) => { self.cal.page.as_mut().unwrap().set_view(v); Act::Range } None => return "usage: cal view day|week|month|agenda|tasks".into() },
             "goto" => match NaiveDate::parse_from_str(arg, "%Y-%m-%d") { Ok(d) => { self.cal.page.as_mut().unwrap().goto(d); Act::Range } Err(_) => return "usage: cal goto YYYY-MM-DD".into() },
             "today" | "prev" | "next" => self.cal.page.as_mut().unwrap().nav(sub),
+            "select" if self.cal.page.as_ref().is_some_and(|p| p.view == View::Tasks) => { self.cal.page.as_mut().unwrap().select_task(Some(arg.to_string())); Act::Redraw }
             "select" => match id_of(self, arg) { Some(id) => { self.cal.page.as_mut().unwrap().sel = Some(id.clone()); Act::Select(id) } None => return "error no such event".into() },
             "click" | "dblclick" => match id_of(self, arg) { Some(id) => self.cal.page.as_mut().unwrap().click_event(&id, if sub == "dblclick" { 2 } else { 1 }), None => return "error no such event".into() },
             "edit" => match id_of(self, arg) { Some(id) => Act::Edit(id), None => return "error no such event".into() },

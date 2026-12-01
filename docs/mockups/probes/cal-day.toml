@@ -1,13 +1,76 @@
-# Calendar day view (cal-day)
+# Calendar day view: one column, the details panel of the selected event.
 mock = "cal-day"
 demo = "mockups"
 theme = "light"
-steps = ["cal open", "cal view day", "sleep 1"]
+steps = ["cal open", "cal view day", "cal goto 2026-11-26", "cal select e-q3", "sleep 1"]
 
 [[probe]]
-id = "CAL.day-page"
+id = "CAL.head-bottom"
 pkg = "CAL"
-kind = "color"
-at = [900, 790]
-token = "--page"
-tol = 6
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "CAL.gutter"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 700
+from = 330
+to = 360
+token = "--line"
+ctol = 3
+expect = 341
+tol = 1
+
+[[probe]]
+id = "CAL.details-left"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 700
+from = 940
+to = 980
+token = "--line"
+ctol = 3
+expect = 960
+tol = 1
+
+[[probe]]
+id = "CAL.allday-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 700
+from = 140
+to = 170
+token = "--line"
+ctol = 3
+expect = 156
+tol = 1
+
+[[probe]]
+id = "CAL.hour-pitch"
+pkg = "CAL"
+kind = "pitch"
+axis = "y"
+band = [760, 761]
+from = 190
+to = 600
+expect = 48
+tol = 1
+
+[[probe]]
+id = "CAL.sel-seg"
+pkg = "CAL"
+kind = "present"
+rect = [900, 55, 945, 80]
+token = "--accent"
+min = 100

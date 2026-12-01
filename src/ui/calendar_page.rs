@@ -32,7 +32,7 @@ const ALLDAY_MIN: f32 = 28.0;
 const CHIP_H: f32 = 20.0;
 const MONTH_HEAD: f32 = 28.0;
 const DETAILS_W: f32 = 320.0;
-const TASKS_DETAILS_W: f32 = 0.0;
+const TASKS_DETAILS_W: f32 = 340.0;
 /// The first hour the time grid shows at the top (the mockups' 07:00).
 pub const FIRST_HOUR: i32 = 7;
 const SNAP_MIN: i64 = 15;
@@ -129,7 +129,7 @@ enum Hit {
     New, Today, Prev, Next, Seg(usize), TasksBtn, More, MiniPrev, MiniNext, MiniDay(NaiveDate),
     Cal(usize), Sec(u8),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
-    Row(String), TaskBox(String), TaskRow(String), TaskAdd,
+    Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
     DetailsEdit, DetailsMore,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
@@ -209,6 +209,10 @@ pub struct Page {
     sections_open: [bool; 3],
     pub task_field: FramedField,
     pub task_focus: bool,
+    /// The title row's search: only the events (and tasks) that match are shown.
+    pub query: String,
+    /// The task whose panel is open in the Tasks view.
+    pub task_sel: Option<String>,
     win: Rect,
     /// The mockups' fixed "now": no clock line moves.
     pub frozen: bool,
@@ -244,7 +248,7 @@ impl Page {
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, busy: None, sel: None, details: None, editor: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true],
-            task_field, task_focus: false, win: Rect::default(), frozen: false,
+            task_field, task_focus: false, query: String::new(), task_sel: None, win: Rect::default(), frozen: false,
         }
     }
 
@@ -332,10 +336,15 @@ impl Page {
 
     /// The occurrences the views draw: calendars shown, in start order.
     fn visible(&self) -> Vec<&Occ> {
-        self.occs.iter().filter(|o| self.cals.iter().find(|c| c.id == o.calendar).is_none_or(|c| c.shown)).collect()
+        let q = self.query.trim().to_lowercase();
+        self.occs.iter().filter(|o| self.cals.iter().find(|c| c.id == o.calendar).is_none_or(|c| c.shown))
+            .filter(|o| q.is_empty() || o.title.to_lowercase().contains(&q) || o.location.to_lowercase().contains(&q)).collect()
     }
 
     /// The occurrences the views show (owned, for the agenda and the automation channel).
+    /// Opens (or closes, `None`) a task's panel.
+    pub fn select_task(&mut self, id: Option<String>) { self.task_sel = id; }
+
     pub fn visible_occs(&self) -> Vec<Occ> { self.visible().into_iter().cloned().collect() }
 
     /// Typed text goes to the page (the editor's fields or the task field).
@@ -434,7 +443,8 @@ impl Page {
                 if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
                 Act::Select(id)
             }
-            Some(Hit::TaskRow(_)) | Some(Hit::TaskBox(_)) | Some(Hit::TaskAdd) => Act::Redraw,
+            Some(Hit::TaskRow(id)) => { self.task_sel = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; Act::Redraw }
+            Some(Hit::TaskBox(_)) | Some(Hit::TaskAdd) => Act::Redraw,
             Some(Hit::Slot(t)) if clicks >= 2 => { self.pressed = None; self.new_at(t) }
             Some(Hit::Cell(d)) if clicks >= 2 => { self.pressed = None; let t = d.and_hms_opt(9, 0, 0).unwrap(); self.new_at(t) }
             Some(Hit::Slot(_)) | Some(Hit::Cell(_)) => { self.sel = None; Act::Select(String::new()) }
@@ -475,6 +485,7 @@ impl Page {
             Hit::Prev => self.nav("prev"),
             Hit::Next => self.nav("next"),
             Hit::Seg(i) => { self.set_view([View::Day, View::Week, View::Month, View::Agenda][i.min(3)]); Act::Range }
+            Hit::TaskClose => { self.task_sel = None; Act::Redraw }
             Hit::TasksBtn => { let v = if self.view == View::Tasks { View::Week } else { View::Tasks }; self.set_view(v); Act::Range }
             Hit::More => {
                 let anchor = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r).unwrap_or_default();
@@ -899,7 +910,7 @@ impl Page {
             let y = grid.y + h as f32 * HOUR - self.scroll;
             if y + HOUR < grid.y || y > grid.bottom() { continue; }
             p.fill(Rect::new(x0, y, main.w - GUTTER, 1.0), pal.line);
-            if h > 0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y, &fmt_hour(h, self.h12), pal.faint); }
+            if h > 0 && y > grid.y + 4.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y, &fmt_hour(h, self.h12), pal.faint); }
         }
         let working = [1u32, 2, 3, 4, 5];
         for (i, d) in days.iter().enumerate() {
@@ -1102,7 +1113,8 @@ impl Page {
     // ---------------- tasks ----------------
 
     fn draw_tasks(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) {
-        let w = body.w - TASKS_DETAILS_W;
+        let panel = self.task_sel.as_ref().and_then(|id| self.tasks.iter().find(|t| &t.id == id)).cloned();
+        let w = body.w - if panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
         let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), 36.0);
         field::draw(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, self.task_focus && focused);
         self.hits.push((Hit::TaskAdd, fr));
@@ -1149,6 +1161,31 @@ impl Page {
         }
         if !any { p.text_center(Face::Ui, m.text, Rect::new(list.x, list.y, list.w, 100.0), "No tasks. Type one above and press Enter.", pal.muted); }
         p.restore(clip);
+        if let Some(t) = panel {
+            // the task's panel (read only here: the list does the checking and the adding)
+            let r = Rect::new(body.right() - TASKS_DETAILS_W, body.y - 1.0, TASKS_DETAILS_W, body.h + 1.0);
+            p.fill(r, pal.page);
+            p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
+            p.text(Face::Semibold, m.text, r.x + 16.0, r.y + 26.0, "Task", pal.text, 120.0);
+            let x = Rect::new(r.right() - 40.0, r.y + 10.0, 32.0, 32.0);
+            p.icon(icons::CROSS, 12.0, x.cx(), x.cy(), pal.muted);
+            self.hits.push((Hit::TaskClose, x));
+            let tr = Rect::new(r.x + 16.0, r.y + 52.0, r.w - 32.0, 32.0);
+            p.frame(tr, 6.0, pal.field, mix(pal.line, pal.text, 0.3));
+            p.text(Face::Ui, m.text, tr.x + 10.0, tr.cy(), &t.title, pal.text, tr.w - 20.0);
+            let mut y = tr.bottom() + 16.0;
+            let prio = ["None", "High", "Normal", "Low"][t.priority.clamp(0, 3) as usize];
+            for (k, v) in [("Due", t.due.clone()), ("Priority", prio.to_string()), ("List", t.list.clone())] {
+                p.text(Face::Ui, m.text_small, r.x + 16.0, y + 16.0, k, pal.muted, 80.0);
+                p.text(Face::Ui, m.text, r.x + 100.0, y + 16.0, &v, pal.text, r.w - 116.0);
+                y += 36.0;
+            }
+            if !t.notes.is_empty() {
+                let nr = Rect::new(r.x + 16.0, y + 8.0, r.w - 32.0, 64.0);
+                p.frame(nr, 6.0, pal.field, mix(pal.line, pal.text, 0.3));
+                p.text(Face::Ui, m.text, nr.x + 10.0, nr.y + 20.0, &t.notes, pal.text, nr.w - 20.0);
+            }
+        }
     }
 
     // ---------------- details ----------------
@@ -1225,6 +1262,7 @@ impl Page {
     }
 
     pub fn has_ask(&self) -> bool { self.ask.is_some() }
+    pub fn has_ask_pub(&self) -> bool { self.ask.is_some() }
 
     pub fn state_json(&self) -> serde_json::Value {
         let (from, to) = self.range();

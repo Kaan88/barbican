@@ -6,8 +6,7 @@
 //!
 //! Not here, for lack of a toolkit piece or of room: the custom repeat editor (an event whose
 //! rule is not daily/weekly/monthly/yearly keeps it and shows "Custom"), guest suggestions from
-//! the contacts, a multi-line notes field (the notes are one line here; a note with line breaks
-//! is kept as it was until it is edited), the time zone picker and "Add video call".
+//! the contacts, the time zone picker and "Add video call".
 
 use super::calendar_page::Act;
 use super::icons;
@@ -17,6 +16,8 @@ use crate::recurrence::Rule;
 use crate::reminders::{self, EdRow, Row};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use mdshared_ui::controls::button;
+use mdshared_ui::controls::checkbox::{self, State};
+use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time};
 use mdshared_ui::focus::draw_ring;
@@ -24,12 +25,14 @@ use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
+use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::toggle::{self, Toggle};
 use serde_json::{Map, Value};
 
 const W: f32 = 760.0;
 const ROW: f32 = 32.0;
-const GAP: f32 = 12.0;
+const GAP: f32 = 16.0;
+const NOTES_H: f32 = 56.0;
 
 const REPEATS: [&str; 5] = ["Does not repeat", "Daily", "Weekly", "Monthly", "Yearly"];
 /// The reminder choices: (amount, unit) as `reminders::Row` reads them.
@@ -65,7 +68,7 @@ enum Foc { Title, StartDate, StartTime, EndDate, EndTime, Location, Guests, Note
 
 #[derive(Clone, Debug, PartialEq)]
 enum EHit {
-    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, Location, Guests, RemoveGuest(usize), Notes,
+    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, Location, Guests, RemoveGuest(usize), Notes, Send,
     Delete, FreeBusy, Cancel, Save, Choice(usize), Backdrop,
 }
 
@@ -75,7 +78,6 @@ enum DropKind { Calendar, Repeat, Reminder(Option<usize>), FreeBusy }
 #[derive(Clone, Debug)]
 struct Pop { kind: DropKind, anchor: Rect, items: Vec<String>, sel: usize }
 
-#[derive(Clone)]
 pub struct Editor {
     event: Option<Value>,
     occ: Option<(String, NaiveDateTime, NaiveDateTime)>,
@@ -83,9 +85,9 @@ pub struct Editor {
     series: bool,
     title: FramedField,
     location: FramedField,
-    notes: FramedField,
-    notes_orig: String,
-    notes_shown: String,
+    pub notes: TextArea,
+    pub notes_rect: Rect,
+    send: bool,
     guest_field: FramedField,
     guests: Vec<Person>,
     organizer: bool,
@@ -144,7 +146,7 @@ impl Editor {
         Editor {
             event: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
-            location: plain("Add a place or a link", ""), notes: plain("Add notes", ""), notes_orig: String::new(), notes_shown: String::new(),
+            location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes"), notes_rect: Rect::default(), send: true,
             guest_field: guest, guests: vec![], organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
             cals: list, cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()),
@@ -189,9 +191,7 @@ impl Editor {
         e.title.field_mut().set_text(event["title"].as_str().unwrap_or(""));
         e.location.field_mut().set_text(&crate::calendar::location_of(&event));
         let notes = ce::description_text(&event);
-        e.notes_shown = notes.replace(['\r', '\n'], " ");
-        e.notes.field_mut().set_text(&e.notes_shown.clone());
-        e.notes_orig = notes;
+        e.notes.set_text(&notes);
         e.tz = event["timeZone"].as_str().filter(|z| !z.is_empty() && !all_day).map(String::from);
         e.set_times(start, if all_day && end > start { end - Duration::days(1) } else { end }, all_day);
         let (rep, custom) = ce::repeat_choice(&event);
@@ -218,10 +218,12 @@ impl Editor {
         e
     }
 
+    pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
+    pub fn notes_focused(&self) -> bool { self.focus == Foc::Notes }
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
-    pub fn set_notes(&mut self, t: &str) { self.notes.field_mut().set_text(t); self.notes_shown = String::new(); }
+    pub fn set_notes(&mut self, t: &str) { self.notes.set_text(t); }
     pub fn add_guest_text(&mut self, t: &str) -> Result<(), String> {
         self.guest_field.field_mut().set_text(t);
         if self.add_guest() { Ok(()) } else { Err(format!("{t} is not an email address")) }
@@ -277,14 +279,13 @@ impl Editor {
 
     /// The form the fields hold.
     pub fn form(&self) -> Form {
-        let notes_text = self.notes.text().to_string();
-        let description = if notes_text == self.notes_shown { self.notes_orig.clone() } else { notes_text };
+        let description = self.notes.text().to_string();
         Form {
             title: self.title.text().to_string(), description, location: self.location.text().to_string(),
             start: self.start_dt(), end: self.end_dt(), all_day: self.all_day.on(), tz: if self.all_day.on() { None } else { self.tz.clone() },
             calendar: self.cals.get(self.cal).map(|c| c.0.clone()).unwrap_or_default(), repeat: self.repeat, custom: self.custom.clone(),
             use_default_alerts: self.use_default, default_alerts: self.default_alerts.clone(), rows: self.rows.clone(), kept: self.kept.clone(),
-            reserved_alert_ids: self.reserved.clone(), attendees: self.guests.clone(), send: true, organizer: self.organizer,
+            reserved_alert_ids: self.reserved.clone(), attendees: self.guests.clone(), send: self.send, organizer: self.organizer,
             freebusy: self.freebusy, privacy: self.privacy, me: self.me.clone(),
         }
     }
@@ -400,6 +401,7 @@ impl Editor {
             EHit::Cancel => return self.finish(EdAct::Close),
             EHit::Save => return self.finish(EdAct::Save),
             EHit::Delete => { if let Some(id) = self.occ_id.clone() { return self.finish(EdAct::Delete(id)); } }
+            EHit::Send => self.send = !self.send,
             EHit::AllDay => { let on = !self.all_day.on(); self.set_all_day(on); }
             EHit::Cal => self.open_drop(DropKind::Calendar),
             EHit::Repeat => self.open_drop(DropKind::Repeat),
@@ -547,7 +549,8 @@ impl Editor {
     }
 
     fn text_key(&mut self, f: Foc, name: &KeyName, mods: Mods, typed: Option<&str>) {
-        let fld = match f { Foc::Title => &mut self.title, Foc::Location => &mut self.location, Foc::Notes => &mut self.notes, _ => &mut self.guest_field };
+        if f == Foc::Notes { return; }
+        let fld = match f { Foc::Title => &mut self.title, Foc::Location => &mut self.location, _ => &mut self.guest_field };
         let _ = fld.key(name, mods, typed, true, false);
         if f == Foc::Guests { self.guest_field.clear_error(); }
     }
@@ -591,12 +594,12 @@ impl Editor {
         let labels = self.labels();
         let td = date_of(today);
         let n_rows = self.rows.len().max(1);
-        let guest_lines = 1 + (self.guests.len() + 2) / 3;
-        let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + ROW + guest_lines.saturating_sub(1) as f32 * 30.0 + GAP + 48.0 + 24.0
+        let guest_lines = 1 + self.guests.len() / 5;
+        let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + ROW + guest_lines.saturating_sub(1) as f32 * (ROW + 4.0) + GAP + NOTES_H + 24.0 + if self.organizer && !self.guests.is_empty() { 30.0 } else { 0.0 }
             + if self.error.is_some() { 24.0 } else { 0.0 };
         p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         let c0 = overlay::dialog_card(W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
-        let card = Rect::new(c0.x + win.x, c0.y + win.y, c0.w, c0.h);
+        let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
         let foot = overlay::draw_dialog_card(p, pal, card);
         let x0 = card.x + overlay::DIALOG_PAD;
         let iw = card.w - 2.0 * overlay::DIALOG_PAD;
@@ -672,16 +675,15 @@ impl Editor {
         // guests
         self.icon_row(p, pal, x0, y, icons::PEOPLE);
         let gr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
-        field::draw(p, pal, gr, &mut self.guest_field, field::Look { focused: self.focus == Foc::Guests, ..Default::default() }, self.focus == Foc::Guests && focused);
-        self.hits.push((EHit::Guests, gr));
-        let mut gy = gr.bottom() + 8.0;
+        // the chips stand in the row, the input after them (a wrapped row when they do not fit)
+        let mut gy = gr.y;
         let mut gx = gr.x;
         for i in 0..self.guests.len() {
             let g = self.guests[i].clone();
             let label = if g.name.is_empty() { g.email.clone() } else { g.name.clone() };
             let w = (p.measure(Face::Ui, 12.0, &label) + 44.0).min(gr.w);
-            if gx + w > gr.right() { gx = gr.x; gy += 30.0; }
-            let chip = Rect::new(gx, gy, w, 24.0);
+            if gx + w > gr.right() - 140.0 && gx > gr.x { gx = gr.x; gy += ROW + 4.0; }
+            let chip = Rect::new(gx, gy + 4.0, w, 24.0);
             p.frame(chip, 12.0, mix(pal.popup, pal.text, 0.05), pal.popup_line);
             p.text(Face::Ui, 12.0, chip.x + 10.0, chip.cy(), &label, pal.text, w - 36.0);
             let xr = Rect::new(chip.right() - 24.0, chip.y, 24.0, 24.0);
@@ -689,11 +691,25 @@ impl Editor {
             self.hits.push((EHit::RemoveGuest(i), xr));
             gx += w + 6.0;
         }
-        y = if self.guests.is_empty() { gr.bottom() } else { gy + 24.0 } + GAP;
+        let fr = Rect::new(gx, gy, (gr.right() - gx).max(120.0), ROW);
+        field::draw(p, pal, fr, &mut self.guest_field, field::Look { focused: self.focus == Foc::Guests, ..Default::default() }, self.focus == Foc::Guests && focused);
+        self.hits.push((EHit::Guests, Rect::new(gr.x, gr.y, gr.w, gy + ROW - gr.y)));
+        y = gy + ROW + GAP;
+        if self.organizer && !self.guests.is_empty() {
+            let rr = checkbox::rect(p, Rect::new(x0 + 28.0, y - 4.0, iw - 28.0, 28.0), "Send invitations to participants");
+            let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), ..Default::default() };
+            checkbox::draw(p, pal, rr, "Send invitations to participants", if self.send { State::Checked } else { State::Unchecked }, cl);
+            self.hits.push((EHit::Send, rr));
+            y += 30.0;
+        }
         // notes
         self.icon_row(p, pal, x0, y, icons::DOC);
-        let nr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
-        field::draw(p, pal, nr, &mut self.notes, field::Look { focused: self.focus == Foc::Notes, ..Default::default() }, self.focus == Foc::Notes && focused);
+        let nr = Rect::new(x0 + 32.0, y, iw - 32.0, NOTES_H);
+        p.frame(nr, 6.0, pal.field, if self.focus == Foc::Notes && focused { pal.accent } else { mix(pal.line, pal.text, 0.3) });
+        self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
+        let colors = AreaColors::from_palette(pal);
+        self.notes.draw(p, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, self.focus == Foc::Notes && focused, true);
+        self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), false);
         self.hits.push((EHit::Notes, nr));
         y = nr.bottom() + GAP;
         if let Some(e) = &self.error {
@@ -819,7 +835,7 @@ mod tests {
         assert!(d.get("alerts").is_none(), "the reminder row left as it was keeps its alert");
         // edited: the new text goes
         let mut e = e;
-        e.notes.field_mut().set_text("New notes");
+        e.notes.set_text("New notes");
         assert_eq!(e.form().description, "New notes");
     }
 

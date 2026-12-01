@@ -1836,6 +1836,7 @@ impl Shell {
                 self.menu = None;
                 cx.request_redraw_all();
             }
+            FieldOutcome::Edited if self.cal_on() => self.cal_search(),
             FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}
         }
@@ -1848,6 +1849,7 @@ impl Shell {
         // the stops follow the state now, not only at the next frame (a key before it lands on
         // what is there)
         let has_search = self.frame(cx).search.is_some();
+        self.cal_search_label();
         self.declare_focus(has_search);
         self.sx_after(cx);
         self.sync_many(cx);
