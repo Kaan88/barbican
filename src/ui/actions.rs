@@ -194,6 +194,8 @@ pub struct Picker {
     pub scroll: f32,
     /// The messages it moves.
     pub ids: Vec<String>,
+    /// The filter field's text: only the folders whose name has it show.
+    pub filter: String,
 }
 
 impl Picker {
@@ -220,10 +222,28 @@ impl Picker {
         }
         for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
         if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        Picker { outline, names, scroll: 0.0, ids }
+        Picker { outline, names, scroll: 0.0, ids, filter: String::new() }
     }
 
     pub fn chosen(&self) -> Option<&String> { self.outline.selected() }
+
+    /// The rows the list shows (indexes into `outline.visible()`): all of them, or those whose
+    /// name has the filter (any case).
+    pub fn shown(&self) -> Vec<usize> {
+        let f = self.filter.trim().to_lowercase();
+        self.outline.visible().iter().enumerate()
+            .filter(|(_, r)| f.is_empty() || self.names.get(&r.id).is_some_and(|(n, _)| n.to_lowercase().contains(&f)))
+            .map(|(i, _)| i).collect()
+    }
+
+    /// The filter changed: the first folder that shows is chosen.
+    pub fn refilter(&mut self) {
+        self.scroll = 0.0;
+        if let Some(i) = self.shown().first().copied() {
+            let id = self.outline.visible()[i].id.clone();
+            self.outline.select(&id);
+        }
+    }
 }
 
 /// The attachment thumbnails' guard (the files view's rules, `files_view::can_thumb`): only with

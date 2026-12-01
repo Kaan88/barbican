@@ -81,7 +81,7 @@ pub struct Rx {
 }
 
 /// Where the picker's parts are.
-struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect }
+struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect, field: Rect }
 
 const PICK_ROW: f32 = 30.0;
 
@@ -899,18 +899,20 @@ impl Shell {
         // a flyout under the toolbar's Move button (the mock: 300 wide, 12 px padding, a small heading,
         // the folders up to 260 px high, a rule and Cancel / Move); without the button it is centred
         let w = 300.0f32.min(f.content.w - 24.0);
-        let rows_h = (p.outline.visible().len() as f32 * PICK_ROW).min(260.0);
-        let h = (12.0 + 16.0 + 8.0 + rows_h + 8.0 + 1.0 + 8.0 + 30.0 + 12.0).min(f.content.h - 24.0);
+        let shown = p.shown();
+        let rows_h = (shown.len() as f32 * PICK_ROW).min(260.0);
+        let h = (12.0 + 16.0 + 8.0 + 28.0 + 8.0 + rows_h + 8.0 + 1.0 + 8.0 + 28.0 + 12.0).min(f.content.h - 24.0);
         let panel = match self.reader.tool_rect(Tool::Move) {
             Some(b) => Rect::new((b.x - 62.0).clamp(f.content.x + 8.0, (f.content.right() - w - 8.0).max(f.content.x + 8.0)), b.bottom() + 5.0, w, h),
             None => Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h),
         };
-        let list = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0, panel.w - 24.0, rows_h);
-        let rows = p.outline.visible().iter().enumerate().map(|(i, _)| (i, Rect::new(list.x, list.y + i as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
+        let list = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0 + 28.0 + 8.0, panel.w - 24.0, rows_h);
+        let rows = shown.iter().enumerate().map(|(j, i)| (*i, Rect::new(list.x, list.y + j as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
             .filter(|(_, r)| r.bottom() > list.y && r.y < list.bottom()).collect();
-        let ok = Rect::new(panel.right() - 12.0 - 64.0, panel.bottom() - 12.0 - 30.0, 64.0, 30.0);
-        let cancel = Rect::new(ok.x - 8.0 - 76.0, ok.y, 76.0, 30.0);
-        Some(PickerGeo { panel, list, rows, cancel, ok })
+        let ok = Rect::new(panel.right() - 12.0 - 64.0, panel.bottom() - 12.0 - 28.0, 64.0, 28.0);
+        let cancel = Rect::new(ok.x - 8.0 - 76.0, ok.y, 76.0, 28.0);
+        let field = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0, panel.w - 24.0, 28.0);
+        Some(PickerGeo { panel, list, rows, cancel, ok, field })
     }
 
     fn draw_picker(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
@@ -926,16 +928,29 @@ impl Shell {
         let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
         p.text(Face::Ui, m.text_small, g.panel.x + 12.0, g.panel.y + 12.0 + 8.0, &title, pal.muted, g.panel.w - 24.0);
         p.fill(Rect::new(g.panel.x + 12.0, g.list.bottom() + 8.0, g.panel.w - 24.0, 1.0), pal.line);
+        // the filter field (always the keyboard's): icon, text, caret
+        p.frame(g.field, 6.0, pal.field, pal.accent);
+        p.fill(Rect::new(g.field.x + 4.0, g.field.bottom() - 2.0, g.field.w - 8.0, 2.0), pal.accent);
+        p.icon(icons::SEARCH, 14.0, g.field.x + 16.0, g.field.cy(), pal.muted);
+        let tx = g.field.x + 32.0;
+        if pk.filter.is_empty() { p.text(Face::Ui, m.text, tx, g.field.cy(), "Find a folder", pal.faint, g.field.w - 44.0); }
+        let fw = if pk.filter.is_empty() { 0.0 } else { p.text(Face::Ui, m.text, tx, g.field.cy(), &pk.filter, pal.text, g.field.w - 44.0) };
+        p.fill(Rect::new(tx + fw + 1.0, g.field.y + 7.0, 1.0, 14.0), pal.text);
         let clip = p.clip(g.list);
         let sel = pk.outline.selected_index();
         for (i, r) in &g.rows {
             let row = &pk.outline.visible()[*i];
-            if sel == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.on); }
-            else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
+            if sel == Some(*i) {
+                p.rbox(r.inset(1.0), m.radius, pal.on);
+                p.rbox(Rect::new(r.x + 1.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, pal.accent);
+            } else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
             let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
-            let x = r.x + 10.0 + row.depth as f32 * m.indent;
-            if !icon.is_empty() { p.icon(icon, m.icon, x + 8.0, r.cy(), pal.text); }
-            p.text(Face::Ui, m.text, x + 24.0, r.cy(), &name, pal.text, r.right() - x - 30.0);
+            let flat = !pk.filter.trim().is_empty();
+            let x = r.x + 10.0 + if flat { 0.0 } else { row.depth as f32 * m.indent };
+            // a folder with folders in it has its chevron (a click on it folds)
+            if row.has_children && !flat { p.icon(if row.expanded { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, x + 6.0, r.cy(), pal.muted); }
+            if !icon.is_empty() { p.icon(icon, m.icon, x + 8.0 + 14.0, r.cy(), pal.text); }
+            p.text(Face::Ui, m.text, x + 24.0 + 14.0, r.cy(), &name, pal.text, r.right() - x - 44.0);
         }
         p.restore(clip);
         for (r, label, kind) in [(g.cancel, "Cancel", button::Kind::Secondary), (g.ok, "Move", button::Kind::Primary)] {
@@ -1079,21 +1094,28 @@ impl Shell {
             Event::Press { x, y, clicks, .. } => {
                 if !g.panel.contains(*x, *y) || g.cancel.contains(*x, *y) { self.rx.picker = None; }
                 else if g.ok.contains(*x, *y) { self.picker_move(cx); }
-                else if let Some((i, _)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
-                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| r.id.clone()));
-                    if let (Some(p), Some(id)) = (self.rx.picker.as_mut(), id) { p.outline.select(&id); }
+                else if let Some((i, r)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
+                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.trim().is_empty())));
+                    if let (Some(p), Some((id, kids, depth, tree))) = (self.rx.picker.as_mut(), id) {
+                        let chev = r.x + 10.0 + depth as f32 * self.m.indent;
+                        if kids && tree && *x < chev + 14.0 { p.outline.toggle(&id); } else { p.outline.select(&id); }
+                    }
                     if *clicks == 2 { self.picker_move(cx); }
                 }
             }
             Event::Wheel { dy, .. } => {
                 if let Some(p) = self.rx.picker.as_mut() {
-                    let max = (p.outline.visible().len() as f32 * PICK_ROW - g.list.h).max(0.0);
+                    let max = (p.shown().len() as f32 * PICK_ROW - g.list.h).max(0.0);
                     p.scroll = (p.scroll - dy).clamp(0.0, max);
                 }
             }
             Event::Key(k) => match &k.name {
                 Some(KeyName::Escape) => self.rx.picker = None,
                 Some(KeyName::Enter) => self.picker_move(cx),
+                Some(KeyName::Backspace) => { if let Some(p) = self.rx.picker.as_mut() { p.filter.pop(); p.refilter(); } }
+                Some(KeyName::Char(_) | KeyName::Space) if !k.mods.ctrl && k.text.as_deref().is_some_and(|t| !t.chars().any(char::is_control)) => {
+                    if let (Some(p), Some(t)) = (self.rx.picker.as_mut(), k.text.as_deref()) { p.filter.push_str(t); p.refilter(); }
+                }
                 Some(n) => {
                     let key = match n {
                         KeyName::Up => outline::Key::Up, KeyName::Down => outline::Key::Down, KeyName::Home => outline::Key::Home, KeyName::End => outline::Key::End,
