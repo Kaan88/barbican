@@ -355,7 +355,11 @@ impl Page {
         }
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
         if let Some(id) = id_of(&self.rows, "theme") {
-            let (l, d) = (ThemePreview::of(&LIGHT), ThemePreview::of(&DARK));
+            // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
+            let (mut light, mut dark) = (LIGHT, DARK);
+            light.bar = [243, 243, 243];
+            dark.bar = [38, 38, 38];
+            let (l, d) = (ThemePreview::of(&light), ThemePreview::of(&dark));
             // options: Light, Dark, System (light and dark side by side)
             self.form.show_as_theme_cards(id, vec![ThemeCard::new("Light", l), ThemeCard::new("Dark", d), ThemeCard::split("System", l, d)]);
         }

@@ -51,3 +51,14 @@ kind = "ink-height"
 rect = [313, 58, 335, 96]
 expect = 20
 tol = 0
+
+[[probe]]
+id = "S.title-x"
+pkg = "S"
+kind = "edge"
+axis = "x"
+line = 77
+from = 290
+to = 500
+expect = 313
+tol = 1
