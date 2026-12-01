@@ -409,7 +409,7 @@ impl Shell {
     }
 
     /// Whether the list pane is drawn (the mail view, signed in, no message over it).
-    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && self.composer.is_none() }
+    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && !self.comp_full() }
 
     /// Whether the reader is drawn.
     fn reader_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading) && self.composer.is_none() }
@@ -2531,7 +2531,7 @@ impl Shell {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
-        if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
+        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         if self.forced == states::Forced::Error {
             let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
@@ -2560,7 +2560,7 @@ impl Shell {
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
-        if !self.pane_off && self.composer.is_none() {
+        if !self.pane_off && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
             splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
         }

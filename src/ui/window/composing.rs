@@ -115,8 +115,28 @@ impl Shell {
         let o = compose::start(kind.compose(), Some(m), &me, &self.me());
         let of = m["id"].as_str().unwrap_or("").to_string();
         self.rx.last = format!("compose {} to={} cc={} subject={}", kind.label(), o.to, o.cc, o.subject);
+        // Bulwark replyUnderMessage: under the message in the reading pane (not with the pane
+        // off, or the message opened over the list, which leave no room beside the list)
+        let inline = compose::should_dock(settings::bool_pref("replyUnderMessage", true), false, true, m["keywords"]["$draft"].as_bool() == Some(true))
+            && self.view == RailItem::Mail && self.has_folders() && !self.pane_off && !self.reading;
+        let head = composer::InlineHead {
+            name: crate::mail::sender(m),
+            preview: m["preview"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
+            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%d %b %H:%M").to_string()).unwrap_or_default(),
+        };
         self.open_composer(cx, kind.label(), &of, o, true);
+        if inline { if let Some(k) = self.composer.as_mut() { k.inline = Some(head); } }
     }
+
+    /// Where the open composer is drawn: the whole content area, or (an inline reply) the
+    /// reading pane's place.
+    pub(super) fn comp_area(&self, f: &Frame) -> Rect {
+        if self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { f.reader } else { f.content }
+    }
+
+    /// A composer that takes the list's place too (everything but an inline reply).
+    pub(super) fn comp_full(&self) -> bool { self.composer.as_ref().is_some_and(|k| k.inline.is_none()) }
+
 
     /// A saved draft opened from Drafts goes into the composer (Bulwark opens drafts there), with
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
@@ -345,7 +365,15 @@ impl Shell {
     /// the composer's.
     pub(super) fn composer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.composer.is_none() { return false; }
-        let content = self.frame(cx).content;
+        let fr = self.frame(cx);
+        let content = self.comp_area(&fr);
+        let inline = self.composer.as_ref().is_some_and(|k| k.inline.is_some());
+        // the list beside an inline reply stays; a press in it waits for the reply to be closed
+        if inline && matches!(event, Event::Press { x, y, .. } if fr.list.contains(*x, *y) && !fr.list_grip.contains(*x, *y)) && !self.composer.as_ref().is_some_and(composer::modal_open) {
+            self.status = "Send or close the reply first.".into();
+            cx.request_redraw_all();
+            return true;
+        }
         {
             let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
             let k = self.composer.as_mut().unwrap();
@@ -422,7 +450,12 @@ impl Shell {
             };
             if !on_pill { match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
-                AreaOutcome::Edited => { k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None; return true; }
+                AreaOutcome::Edited => {
+                    k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
+                    let contacts = if settings::str_pref("mentionAddsRecipientTo", "to") == "off" { vec![] } else { src.as_deref().map(|s| s.contacts.iter().chain(s.recent.iter()).cloned().collect()).unwrap_or_default() };
+                    k.mention_refresh(settings::bool_pref("recipientMentionsEnabled", true), &contacts);
+                    return true;
+                }
                 AreaOutcome::Find => {
                     k.open_find();
                     self.focus.focus(Fid::Comp(CPart::Find));
@@ -449,7 +482,7 @@ impl Shell {
                 // where it is (moving it would commit what is typed before the pick)
                 let to = match part {
                     Some(CPart::Chip(f, _) | CPart::ChipX(f, _)) => Some(CPart::Field(f)),
-                    Some(CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext) => None,
+                    Some(CPart::Sugg(_) | CPart::Mention(_) | CPart::FindPrev | CPart::FindNext) => None,
                     p => p,
                 };
                 if let Some(p) = to { self.focus.focus(Fid::Comp(p)); self.focus.pointer_used(); }
@@ -526,7 +559,19 @@ impl Shell {
         if kp.mods.ctrl || kp.mods.alt { return false; }
         let src = self.comp.rcpt.clone();
         let Some(k) = self.composer.as_mut() else { return false };
+        if k.mention.is_some() && !k.mention_current() { k.mention = None; }
         let done = match (focused, name) {
+            (Some(CPart::Body), name) if k.mention.is_some() => match name {
+                KeyName::Down => { k.mention_step(true); true }
+                KeyName::Up => { k.mention_step(false); true }
+                KeyName::Escape => { k.mention = None; true }
+                KeyName::Enter | KeyName::Tab if !kp.mods.shift => {
+                    let i = k.mention.as_ref().map_or(0, |m| m.hl);
+                    k.mention_take(i, settings::str_pref("mentionAddsRecipientTo", "to") == "cc");
+                    true
+                }
+                _ => false,
+            },
             (Some(CPart::Find), KeyName::Enter) => { k.find_step(!kp.mods.shift); true }
             (Some(CPart::OverName | CPart::OverAddr), KeyName::Enter) => {
                 let ok = k.commit_override();
@@ -614,6 +659,16 @@ impl Shell {
             }
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
+            CPart::PopOut => {
+                if let Some(k) = self.composer.as_mut() { k.pop_out(); }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
+            CPart::Mention(i) => {
+                let cc = settings::str_pref("mentionAddsRecipientTo", "to") == "cc";
+                if let Some(k) = self.composer.as_mut() { k.mention_take(i as usize, cc); }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
             CPart::FromFiles => self.open_file_picker(cx),
             CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
             CPart::CcBcc | CPart::BccLink => {
