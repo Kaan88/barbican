@@ -160,6 +160,10 @@ pub struct Shell {
     background: bool,
     session: Session,
     accounts: Vec<Account>,
+    /// A switch to another live account is running on its worker (a second one waits), and the
+    /// message to open once it lands.
+    switching: bool,
+    switch_then: Option<crate::notify::MailRef>,
     active: usize,
     shared: crate::Shared,
     tree: FolderTree,
@@ -324,6 +328,8 @@ impl Shell {
             background: background::wanted(),
             session: Session::Restoring,
             accounts: Vec::new(),
+            switching: false,
+            switch_then: None,
             active: 0,
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
@@ -486,12 +492,17 @@ impl Shell {
     /// worker while this session stays up (a failure keeps it), then the folders and the list
     /// are the new account's.
     fn switch_live(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        if self.switching {
+            self.status = "Still switching accounts; wait for it to finish.".into();
+            return cx.request_redraw_all();
+        }
         let Some(name) = self.accounts.get(i).map(|a| a.name.clone()) else { return };
         let Some(v) = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(name.as_str())) else {
             self.status = format!("{name} is not signed in here any more; add it again.");
             return;
         };
         app::before_switch(&self.srv);
+        self.switching = true;
         self.status = format!("Switching to {name}\u{2026}");
         let st = self.shared.clone();
         std::thread::spawn(move || switch_worker(&st, v));
@@ -2764,26 +2775,27 @@ fn folder_icon(code: &str) -> &'static str {
     }
 }
 
-/// Restores a remembered session (blocking: a worker thread) and brings it up, or shows the form
-/// with why not, and "Try again" when the server was only not reached.
 /// Switches to another remembered account (blocking: a worker thread): as a restore, but a
 /// failure only says so and the session in use stays.
 fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
     let gen = app::session_gen();
-    let Some((res, v)) = app::restore_connect(v, true, None, gen) else { return };
+    let ended = || post::hop(|sh, cx| { sh.switching = false; sh.switch_then = None; cx.request_redraw_all(); });
+    let Some((res, v)) = app::restore_connect(v, true, None, gen) else { ended(); return };
     let c = match res {
         Ok(c) => c,
-        Err((msg, _)) => { post::hop(move |sh, cx| { sh.status = msg; cx.request_redraw_all(); }); return; }
+        Err((msg, _)) => { post::hop(move |sh, cx| { sh.switching = false; sh.switch_then = None; sh.status = msg; cx.request_redraw_all(); }); return; }
     };
     let server = v["server"].as_str().unwrap_or("").to_string();
     let user = v["user"].as_str().unwrap_or("").to_string();
     let (remember, origin) = app::restored_remember(&v);
-    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { return };
+    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { ended(); return };
     let load = mail::fetch_mailboxes(&session.client, None);
     let names = app::account_names();
     post::hop(move |sh, cx| {
+        sh.switching = false;
         sh.account_left(cx);
         sh.session_up(cx, session, load, names);
+        if let Some(r) = sh.switch_then.take() { sh.open_here(cx, r, true); }
     });
 }
 

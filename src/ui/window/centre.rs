@@ -29,6 +29,8 @@ pub(super) struct Centre {
     scroll: f32,
     hits: Vec<(CHit, Rect)>,
     hover: Option<CHit>,
+    /// The entry the keyboard is on (Tab, arrows; Enter or Space presses it).
+    kfocus: Option<CHit>,
     rect: Rect,
     list: Rect,
     content_h: f32,
@@ -153,7 +155,7 @@ impl Shell {
         if self.ov.centre.is_some() { self.ov.centre = None; return cx.request_redraw_all(); }
         if self.signed_out() || self.ov.modal() { return; }
         self.menu = None;
-        self.ov.centre = Some(Centre { filter: 0, scroll: 0.0, hits: vec![], hover: None, rect: Rect::default(), list: Rect::default(), content_h: 0.0 });
+        self.ov.centre = Some(Centre { filter: 0, scroll: 0.0, hits: vec![], hover: None, kfocus: None, rect: Rect::default(), list: Rect::default(), content_h: 0.0 });
         cx.request_redraw_all();
     }
 
@@ -200,15 +202,73 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// What a press (or Enter on the focused entry) does.
+    fn centre_hit(&mut self, cx: &mut Cx<'_, Msg>, h: CHit) {
+        let save = !matches!(self.session, Session::Demo { .. });
+        let Some(c) = self.ov.centre.as_mut() else { return };
+        match h {
+            CHit::Filter(i) => { c.filter = i; c.scroll = 0.0; c.kfocus = Some(CHit::Filter(i)); }
+            CHit::MarkAll => { notices::center(|c| c.mark_all_read(), save); }
+            CHit::More => {
+                let r = c.hits.iter().find(|(h, _)| *h == CHit::More).map(|(_, r)| *r).unwrap_or_default();
+                self.centre_menu(cx, r);
+            }
+            CHit::Item(id) => self.centre_open(cx, &id),
+            CHit::Dnd => {
+                let on = settings::bool_pref("doNotDisturb", false);
+                settings::Settings::put("doNotDisturb", Some(serde_json::Value::Bool(!on)));
+            }
+            CHit::Settings => {
+                self.ov.centre = None;
+                self.go_view(cx, RailItem::Settings);
+                if let Some(p) = self.settings_page.as_mut() { p.open_id("notifications"); }
+                self.settings_server_load();
+            }
+        }
+    }
+
+    /// The tab order of the centre's controls: the head, the filter, the entries, the foot.
+    fn centre_order(hits: &[(CHit, Rect)]) -> Vec<CHit> {
+        let rank = |h: &CHit| match h { CHit::More => 0, CHit::MarkAll => 1, CHit::Filter(_) => 2, CHit::Item(_) => 3, CHit::Dnd => 4, CHit::Settings => 5 };
+        let mut v: Vec<CHit> = hits.iter().map(|(h, _)| h.clone()).collect();
+        v.sort_by_key(|h| rank(h));
+        v.dedup();
+        v
+    }
+
+    /// Tab / Down (or Shift+Tab / Up) to the next control; past the last visible entry the list
+    /// scrolls first.
+    fn centre_step(c: &mut Centre, back: bool) {
+        let order = Self::centre_order(&c.hits);
+        if order.is_empty() { return; }
+        let at = c.kfocus.as_ref().and_then(|f| order.iter().position(|h| h == f));
+        let max = (c.content_h - c.list.h).max(0.0);
+        let items: Vec<usize> = order.iter().enumerate().filter(|(_, h)| matches!(h, CHit::Item(_))).map(|(i, _)| i).collect();
+        if let (Some(a), Some(&first), Some(&last)) = (at, items.first(), items.last()) {
+            if !back && a == last && c.scroll < max { c.scroll = (c.scroll + 40.0).min(max); return; }
+            if back && a == first && c.scroll > 0.0 { c.scroll = (c.scroll - 40.0).max(0.0); return; }
+        }
+        let n = order.len();
+        let i = match at { None => if back { n - 1 } else { 0 }, Some(a) => if back { (a + n - 1) % n } else { (a + 1) % n } };
+        c.kfocus = Some(order[i].clone());
+    }
+
     /// The centre's events. True: taken.
     pub(super) fn centre_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(c) = self.ov.centre.as_mut() else { return false };
-        let save = !matches!(self.session, Session::Demo { .. });
         let at = |hits: &[(CHit, Rect)], x: f32, y: f32| hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         match event {
             Event::Key(k) => match k.name {
                 Some(KeyName::Escape) => { self.ov.centre = None; }
                 Some(KeyName::Char('k' | 'K')) if k.mods.ctrl => { self.ov.centre = None; return false; }
+                Some(KeyName::Tab | KeyName::Up | KeyName::Down) if !k.mods.ctrl && !k.mods.alt => {
+                    let back = matches!(k.name, Some(KeyName::Up)) || (matches!(k.name, Some(KeyName::Tab)) && k.mods.shift);
+                    Self::centre_step(c, back);
+                }
+                Some(KeyName::Enter | KeyName::Space) if !k.mods.ctrl && !k.mods.alt && c.kfocus.is_some() && !k.repeat => {
+                    let h = c.kfocus.clone().unwrap_or(CHit::More);
+                    self.centre_hit(cx, h);
+                }
                 // the keys of the rest of the window are not the centre's
                 _ => return false,
             },
@@ -224,25 +284,9 @@ impl Shell {
                     cx.request_redraw_all();
                     return true;
                 }
-                match at(&c.hits, *x, *y) {
-                    Some(CHit::Filter(i)) => { c.filter = i; c.scroll = 0.0; }
-                    Some(CHit::MarkAll) => { notices::center(|c| c.mark_all_read(), save); }
-                    Some(CHit::More) => {
-                        let r = c.hits.iter().find(|(h, _)| *h == CHit::More).map(|(_, r)| *r).unwrap_or_default();
-                        self.centre_menu(cx, r);
-                    }
-                    Some(CHit::Item(id)) => self.centre_open(cx, &id),
-                    Some(CHit::Dnd) => {
-                        let on = settings::bool_pref("doNotDisturb", false);
-                        settings::Settings::put("doNotDisturb", Some(serde_json::Value::Bool(!on)));
-                    }
-                    Some(CHit::Settings) => {
-                        self.ov.centre = None;
-                        self.go_view(cx, RailItem::Settings);
-                        if let Some(p) = self.settings_page.as_mut() { p.open_id("notifications"); }
-                        self.settings_server_load();
-                    }
-                    None => {}
+                if let Some(h) = at(&c.hits, *x, *y) {
+                    c.kfocus = None;
+                    self.centre_hit(cx, h);
                 }
             }
             Event::Press { x, y, .. } => return c.rect.contains(*x, *y),
@@ -385,12 +429,18 @@ impl Shell {
                     for (li, l) in lines.iter().enumerate() {
                         p.text(Face::Ui, m.text_small, tx, ir.y + 10.0 + 18.0 + 2.0 + 8.0 + li as f32 * 16.0, l, pal.muted, text_w);
                     }
-                    c.hits.push((hit, ir));
+                    // only the part inside the list takes a press: the foot and the filter are
+                    // not under a row that is cut off
+                    let (top, bot) = (ir.y.max(list.y), ir.bottom().min(list.bottom()));
+                    if bot > top { c.hits.push((hit, Rect::new(ir.x, top, ir.w, bot - top))); }
                 }
             }
             y += h;
         }
         p.restore(old);
         let _ = ptr;
+        if let Some(r) = c.kfocus.as_ref().and_then(|f| c.hits.iter().find(|(h, _)| h == f).map(|(_, r)| *r)) {
+            p.outline(r.inset(1.0), m.radius, pal.accent);
+        }
     }
 }

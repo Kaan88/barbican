@@ -325,7 +325,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     livesync::forget_all();
     // the notification centre goes with the last account (Bulwark onFullSignOut), before the wipe
     // removes its file
-    if last { crate::notices::forget(); }
+    if last { crate::notices::forget(); } else { crate::notices::forget_account(&[login.as_str(), account]); }
     // the account's files on disk; synchronously: the wipe's thread retries locked files and may
     // not finish before the program quits
     signout::wipe(signout::Who { user: account.to_string(), owner, last, webview_live: platform::other_of_profile_running() });

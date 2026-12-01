@@ -238,7 +238,9 @@ impl Shell {
             notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
             notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
                 (Session::Demo { .. }, Some(i)) => { self.switch_demo(cx, i); self.open_here(cx, r, true); }
-                _ => self.status = format!("That message belongs to {user}; switching accounts is not built yet (U8)."),
+                (Session::Live { .. }, Some(i)) if !self.switching => { self.switch_then = Some(r); self.switch_live(cx, i); }
+                (Session::Live { .. }, Some(_)) => self.status = "Still switching accounts; wait for it to finish.".into(),
+                _ => self.status = format!("That message belongs to {user}, which is not signed in here."),
             },
         }
     }
@@ -264,7 +266,7 @@ impl Shell {
 
     /// Where the message is now comes from the list or from the server (it may have moved since
     /// the notification, or be gone). `fresh`: the account was switched to just now.
-    fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
+    pub(super) fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
         self.leave_settings();
         self.view = RailItem::Mail;
         self.menu = None;

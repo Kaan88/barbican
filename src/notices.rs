@@ -59,6 +59,14 @@ pub struct Entry {
 pub struct Center { pub entries: Vec<Entry>, next: u64 }
 
 impl Center {
+    /// Takes out the entries of mail that belongs to one of the logins `accounts` (their sender
+    /// and subject must not stay for the accounts that remain).
+    pub fn drop_accounts(&mut self, accounts: &[&str]) {
+        self.entries.retain(|e| {
+            let acc = crate::notify::parse_mail_context(&e.target).and_then(|r| r.account);
+            !acc.as_deref().is_some_and(|a| accounts.contains(&a))
+        });
+    }
     /// Newest first, the last [`MAX_ENTRIES`] kept.
     pub fn add(&mut self, level: Level, title: &str, body: &str, time: i64) -> String {
         self.add_kind(Kind::System, level, title, body, "", time)
@@ -365,6 +373,11 @@ pub fn record_kind(kind: Kind, level: Level, title: &str, body: &str, target: &s
     crate::ui::post::hop(|_, cx| cx.request_redraw_all());
 }
 
+/// One of several accounts signed out: its mail entries go, the others stay.
+pub fn forget_account(accounts: &[&str]) {
+    center(|c| c.drop_accounts(accounts), true);
+}
+
 /// The last account signed out: the list goes (Bulwark onFullSignOut), the file with the wipe.
 pub fn forget() {
     *CENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Center::default());
@@ -458,6 +471,18 @@ mod tests {
 
     fn lt(v: Vec<Toast>) -> Vec<(Level, String)> { v.into_iter().map(|t| (t.level, t.text)).collect() }
     fn lte(v: Vec<Toast>) -> Vec<(Level, String, String)> { v.into_iter().map(|t| (t.level, t.text, t.body)).collect() }
+
+    #[test]
+    fn signing_one_account_out_drops_only_its_mail_entries() {
+        let mut c = Center::default();
+        let t = |id: &str, acc: &str| crate::notify::mail_context(id, "inbox", acc);
+        c.add_kind(Kind::Mail, Level::Info, "Ann", "Secret subject", &t("m1", "a@x.test"), 1);
+        c.add_kind(Kind::Mail, Level::Info, "Bob", "Other", &t("m2", "b@x.test"), 2);
+        c.add(Level::Warning, "Server", "down", 3);
+        c.drop_accounts(&["a@x.test"]);
+        let titles: Vec<&str> = c.entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, vec!["Server", "Bob"]);
+    }
 
     #[test]
     fn share_toasts_carry_the_ids_they_show() {

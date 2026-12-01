@@ -308,26 +308,11 @@ pub const MAIL_HELP: &[Section] = &[
     ]),
 ];
 
+/// The calendar has no keys yet (the view is not built): the tab says so rather than list keys
+/// nothing handles. Fill it in, and add the tab to `every_help_key_is_a_real_binding`, with the view.
 pub const CALENDAR_HELP: &[Section] = &[
-    Section("Navigation", &[
-        Entry("←", "Previous day, week or month"),
-        Entry("→", "Next day, week or month"),
-        Entry("t", "Go to today"),
-    ]),
-    Section("Views", &[
-        Entry("d", "Day view"),
-        Entry("w", "Week view"),
-        Entry("m", "Month view"),
-    ]),
-    Section("Actions", &[
-        Entry("/", "Search events"),
-        Entry("n / c", "New event"),
-        Entry("e", "Edit event"),
-        Entry("Ctrl + Enter", "Save"),
-        Entry("Esc", "Close"),
-    ]),
-    Section("Global", &[
-        Entry("F5 / Ctrl + R", "Refresh"),
+    Section("Calendar", &[
+        Entry("", "The calendar is not available yet."),
     ]),
 ];
 
@@ -604,7 +589,7 @@ mod tests {
         // handled by the list, the reader or the composer with the key itself, not by `resolve`
         let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2"];
         let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
-        for (tab, place) in [(0, Place::Mail), (2, Place::Contacts), (3, Place::Files)] {
+        for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
             for (head, _label, alts) in help_rows(tab) {
                 if !head.is_empty() { continue; }
                 for alt in alts {

@@ -44,6 +44,8 @@ pub(super) struct Sheet {
     hover: Option<SheetHit>,
     /// The body's visible rectangle (the wheel's).
     body: Rect,
+    /// The card as last drawn (a press outside it closes the sheet).
+    card: Rect,
     content_h: f32,
 }
 
@@ -343,6 +345,11 @@ impl Shell {
             keys::Action::Compose if mail => { self.palette_command(cx, "compose"); }
             keys::Action::Refresh if mail => self.head_part(cx, super::list_head::HeadPart::Refresh),
             keys::Action::FocusSearch if mail => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            // Mark as read / unread: the plain action, never the toggle
+            keys::Action::Mail(a @ ("read!" | "unread!")) if mail && k.mods.ctrl => {
+                let ids = self.targets(false);
+                self.act(cx, ids, a);
+            }
             keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
                 "reply" => self.reader_tool(cx, Tool::Reply),
                 "reply-all" => self.reader_tool(cx, Tool::ReplyAll),
@@ -374,7 +381,7 @@ impl Shell {
         if self.signed_out() || self.menu.is_some() { return; }
         self.ov.pal = None;
         self.ov.centre = None;
-        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: TextField::new(), scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), content_h: 0.0 });
+        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: TextField::new(), scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
         cx.request_redraw_all();
     }
 
@@ -409,7 +416,7 @@ impl Shell {
                     Some(SheetHit::Close) => close = true,
                     Some(SheetHit::Field) => {}
                     // a press beside the card closes the sheet (Bulwark's backdrop)
-                    None => if !s.body.contains(*x, *y) && !sheet_card(cx.size()).contains(*x, *y) { close = true; }
+                    None => if !s.body.contains(*x, *y) && !s.card.contains(*x, *y) { close = true; }
                 }
             }
             Event::Wheel { dy, .. } => { s.scroll = (s.scroll - *dy).clamp(0.0, (s.content_h - s.body.h).max(0.0)); }
@@ -462,6 +469,7 @@ impl Shell {
         let content = hs.iter().cloned().fold(0.0f32, f32::max);
         let want_h = 24.0 + 32.0 + 16.0 + content.max(80.0) + 24.0 + overlay::DIALOG_FOOTER;
         let card = overlay::dialog_card(860.0, want_h, w, h);
+        s.card = card;
         overlay::draw_backdrop(p, &pal, w, h);
         let footer = overlay::draw_dialog_card(p, &pal, card);
         s.hits.clear();
@@ -533,9 +541,6 @@ impl Shell {
         s.hits.push((SheetHit::Close, b));
     }
 }
-
-/// The sheet's card in a window of `size` (its width 860, shrunk to fit).
-fn sheet_card(size: (f32, f32)) -> Rect { overlay::dialog_card(860.0, size.1, size.0, size.1) }
 
 /// The keycaps of a row: alternatives ("Ctrl + R", "g \u{2192} i") as parts.
 fn cap_parts(alt: &str) -> Vec<String> {
