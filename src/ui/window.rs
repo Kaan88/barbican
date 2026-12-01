@@ -330,7 +330,7 @@ impl Shell {
             list,
             saved,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
-            search_input: FieldInput::new(),
+            search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
             sx: SearchUi::new(),
             over_clear: false,
             ime: None,

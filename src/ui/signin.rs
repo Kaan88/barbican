@@ -102,7 +102,7 @@ pub fn server_for(server: &str, email: &str) -> Option<String> {
 impl SignIn {
     /// A form with the last server and user filled in (`login.txt`, as the old form had).
     pub fn new(server: &str, user: &str) -> SignIn {
-        let mk = |ph: &str| (FramedField::new().with_placeholder(ph), FieldInput::new());
+        let mk = |ph: &str| (FramedField::new().with_placeholder(ph), FieldInput::new().menu_look(crate::ui::elevation::menu_look()));
         let mut fields = [mk("you@example.com"), mk("Found from your email"), mk("Password"), mk("6-digit code")];
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);

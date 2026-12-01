@@ -49,13 +49,13 @@
   --dialog-footer-fill: color-mix(in srgb, var(--bar) 70%, var(--popup));
   /* backdrop behind a dialog: overlay.rs draw_backdrop, black at 0.28 on light */
   --backdrop: rgba(0, 0, 0, .28);
-  /* shadow strength on a light palette: gfx/soft.rs LIGHT_SHADOW */
-  --shadow-k: .22;
+  /* soft dialog shadow strength: elevation.rs DIALOG (.25) x gfx/soft.rs LIGHT_SHADOW (.45) on light */
+  --shadow-k: .11;
   /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
      A CSS approximation of that stepped shadow; not pixel-exact.
      Strengths are src/ui/elevation.rs (mid .45, dark x.8), roughly half the old full shadow. */
   --shadow-popup: 0 3px 3px rgba(0,0,0,.016), 0 3px 9px rgba(0,0,0,.02), 0 4px 16px rgba(0,0,0,.018);
-  --shadow-dialog: var(--shadow-popup);
+  --shadow-dialog: var(--shadow-soft); /* gfx/soft.rs Shade::POPUP at --shadow-k */
   /* gfx/soft.rs Shade::POPUP: 0 8px 24px 55%, 0 2px 6px 35%, times LIGHT_SHADOW (opt-in) */
   --shadow-soft: 0 8px 24px rgba(0,0,0,calc(.55 * var(--shadow-k))), 0 2px 6px rgba(0,0,0,calc(.35 * var(--shadow-k)));
   /* gfx/soft.rs Shade::TAB: the control a joined menu hangs from */
@@ -266,10 +266,10 @@
 
   --dialog-footer-fill: color-mix(in srgb, #000 22%, var(--popup)); /* overlay.rs, dark */
   --backdrop: rgba(0, 0, 0, .45);
-  --shadow-k: .5;
+  --shadow-k: .25; /* dark: elevation.rs DIALOG, no light factor */
   /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
   --shadow-popup: 0 3px 3px rgba(0,0,0,.035), 0 3px 9px rgba(0,0,0,.043), 0 4px 16px rgba(0,0,0,.04);
-  --shadow-dialog: 0 3px 3px rgba(0,0,0,.06), 0 3px 9px rgba(0,0,0,.075), 0 4px 18px rgba(0,0,0,.07);
+  --shadow-dialog: var(--shadow-soft);
   --card-fill: var(--bar);      /* purge_mockup.rs card(): bar on dark */
 
   --tag-yellow: #d9a400;        /* invented: reads on the dark page */

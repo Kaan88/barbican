@@ -12,11 +12,16 @@ pub const MID: f32 = 0.45;
 pub const HIGH: f32 = 0.55;
 /// A dialog card (`overlay::draw_dialog_card_with`: the soft popup shadow, times the toolkit's
 /// own light-palette factor).
-pub const DIALOG: f32 = 0.5;
-/// A menu (`menu::Look::shadow_strength`).
+pub const DIALOG: f32 = 0.25;
+/// A menu (`menu::Look::shadow_strength`). Menus and dialogs are exempt from `DARK`: they are
+/// built (the text-field menus) before the palette is known, so one value serves both.
 pub const MENU: f32 = 0.5;
 /// What a dark palette scales a step by.
 pub const DARK: f32 = 0.8;
+
+/// The look of a text field's or text area's right-click menu (`FieldInput::menu_look`,
+/// `TextArea::menu_look`): the rounded menu at the `MENU` shadow, as `Shell.menu` is drawn.
+pub fn menu_look() -> mdshared_ui::menu::Look { let mut l = mdshared_ui::menu::Look::ROUNDED; l.shadow_strength = MENU; l }
 
 fn k(step: f32, dark: bool) -> f32 { if dark { step * DARK } else { step } }
 
