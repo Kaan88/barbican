@@ -139,8 +139,23 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
     }
 }
 
+/// "A", "A and B", "A, B and C": the sender and the other recipients (never "me"), once each.
+pub fn reply_names(from: &str, to: &str, cc: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for n in std::iter::once(from).chain(to.split(", ")).chain(cc.split(", ")) {
+        let n = n.trim();
+        if !n.is_empty() && n != "me" && !names.contains(&n) { names.push(n); }
+    }
+    match names.as_slice() {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// The tags a message carries, as the list's chips show them.
-fn tag_chips(m: &Value) -> Vec<(Rgb, String)> {
+pub fn tag_chips(m: &Value) -> Vec<(Rgb, String)> {
     let defs = crate::tags::defs();
     let Some(kw) = m["keywords"].as_object() else { return Vec::new() };
     let mut out: Vec<(Rgb, String)> = defs.iter().filter(|d| kw.contains_key(&format!("$label:{}", d.id))).map(|d| {
@@ -363,6 +378,10 @@ pub struct Reader {
     pub hover_part: Option<Part>,
     /// "Ada Fernwood, Hana Ito and Elio Brandt": who the selected messages are from.
     pub many_from: String,
+    /// Some selected message is unread (the summary offers "Mark as read", else "Mark as unread").
+    pub many_unread: bool,
+    /// The signed-in account's display name (the quick reply bar's avatar).
+    pub me_name: String,
     pub selecting: bool,
     /// The body shows in the HTML view (else as text).
     pub html: bool,
@@ -399,6 +418,8 @@ impl Reader {
             hover: None,
             hover_part: None,
             many_from: String::new(),
+            many_unread: true,
+            me_name: String::new(),
             selecting: false,
             html: false,
             banners: Vec::new(),
@@ -652,8 +673,9 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let pal = cols.pal;
     let gap = 14.0;
     // the buttons: (icon, label, a chevron after it); wrapped at 420 px with 8 px between
+    let read_label = if rd.many_unread { "Mark as read" } else { "Mark as unread" };
     let acts: [(&str, &str, bool); 5] = [(icons::ARCHIVE, "Archive", false), (icons::DELETE, "Delete", false),
-        (icons::UNREAD, "Mark as read", false), (icons::MOVE_TO, "Move to", true), (icons::TAG, "Tag", true)];
+        (icons::UNREAD, read_label, false), (icons::MOVE_TO, "Move to", true), (icons::TAG, "Tag", true)];
     let (bh, bgap, maxw) = (32.0, 8.0, 420.0);
     let widths: Vec<f32> = acts.iter().map(|(_, l, chev)| 41.0 + 16.0 + 8.0 + p.measure(Face::Ui, m.text, l) + if *chev { 21.0 } else { 0.0 }).collect();
     let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
@@ -975,11 +997,14 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         let r = Rect::new(pad, reply_y, w - 2.0 * pad, 62.0);
         p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
         let me = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
-        draw_tile(p, cols, me, "Robin Ashgrove", "RA");
+        let mine = if rd.me_name.is_empty() { "?" } else { rd.me_name.as_str() };
+        draw_tile(p, cols, me, mine, &initials(mine));
         let btn = Rect::new(r.right() - 15.0 - 32.0, r.cy() - 16.0, 32.0, 32.0);
         let field = Rect::new(me.right() + 10.0, r.cy() - 18.0, (btn.x - 10.0 - me.right() - 10.0).max(40.0), 36.0);
         p.frame(field, m.radius, pal.field, pal.line);
-        let who = if head.from.is_empty() { String::new() } else { format!(" {}", head.from) };
+        // the bar does Reply all: it names everyone the answer goes to
+        let who = reply_names(&head.from, &head.to, &head.cc);
+        let who = if who.is_empty() { String::new() } else { format!(" {who}") };
         p.text(Face::Ui, m.text, field.x + 12.0, field.cy(), &format!("Reply to{who}\u{2026}"), pal.faint, field.w - 24.0);
         if rd.hover_part == Some(Part::QuickReply) { p.rbox(btn, m.radius, pal.hover); }
         p.icon(icons::REPLY_ALL, 16.0, btn.cx(), btn.cy(), pal.muted);
@@ -1120,6 +1145,14 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_quick_reply_names_everyone_it_answers() {
+        assert_eq!(reply_names("Lena Sorrel", "me, Corin Vale", ""), "Lena Sorrel and Corin Vale");
+        assert_eq!(reply_names("Ada", "me", ""), "Ada");
+        assert_eq!(reply_names("Ada", "me, Bo", "Cy, Ada"), "Ada, Bo and Cy");
+        assert_eq!(reply_names("", "me", ""), "");
+    }
 
     #[test]
     fn a_late_load_never_shows_under_another_message() {

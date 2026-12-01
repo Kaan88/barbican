@@ -35,6 +35,8 @@ pub enum Cmd {
     SelectAll,
     /// Mark all of the list read (on the server, past the loaded rows).
     MarkAllRead,
+    /// The list's Refresh (the results head has it in its More menu).
+    Refresh,
 }
 
 /// Why the page's own picture was asked for.
@@ -84,6 +86,21 @@ pub struct Rx {
 struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect, field: Rect }
 
 const PICK_ROW: f32 = 30.0;
+
+/// Runs a server write after the ones before it: quick toggles (two tags in a row, a star then a
+/// move) reach the server in the order they were made.
+fn remote_queue(job: Box<dyn FnOnce() + Send>) {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    static Q: OnceLock<Mutex<mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+    let q = Q.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || {
+            for j in rx { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = q.lock() { let _ = tx.send(job); }
+}
 
 impl Shell {
     // ---------------- the HTML view ----------------
@@ -570,7 +587,7 @@ impl Shell {
         self.after_local(cx, &p.plan, open);
         if let Session::Live { client, .. } = &self.session {
             let (c, deltas, plan) = (client.clone(), p.deltas, p.plan);
-            std::thread::spawn(move || {
+            remote_queue(Box::new(move || {
                 let res = mail::apply_remote(&c, &plan);
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
@@ -587,7 +604,7 @@ impl Shell {
                     }
                     cx.request_redraw_all();
                 });
-            });
+            }));
         }
         cx.request_redraw_all();
     }
@@ -603,7 +620,10 @@ impl Shell {
             }
         } else if let Some(m) = (!open.is_empty()).then(|| mail::email(open)).flatten() {
             // the header follows a star; the banners a spam move
-            if let Some(h) = self.reader.head.as_mut() { h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true); }
+            if let Some(h) = self.reader.head.as_mut() {
+                h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
+                h.tags = rp::tag_chips(&m);
+            }
         }
     }
 
@@ -820,6 +840,23 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open; false when
+    /// the open menu has no such tag row.
+    pub(super) fn tag_toggle_at(&mut self, cx: &mut Cx<'_, Msg>, n: usize) -> bool {
+        let ids = self.rx.menu_for.clone();
+        let Some(m) = self.menu.as_mut() else { return false };
+        let Some(it) = m.items.get_mut(n) else { return false };
+        let Pick::Do(Cmd::Mail(a)) = it.id.clone() else { return false };
+        let Some((verb, tag)) = a.split_once(':') else { return false };
+        if verb != "tag" && verb != "untag" { return false; }
+        // the row's id is what to do now; the next press does the opposite
+        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if verb == "tag" { "untag" } else { "tag" })));
+        it.checked = verb == "tag";
+        self.act(cx, ids, &a);
+        cx.request_redraw_all();
+        true
+    }
+
     /// The tag flyout's colour dots, over the ring each tag row has as its icon.
     pub(super) fn paint_tag_dots(&self, p: &mut Painter) {
         let Some(m) = self.menu.as_ref() else { return };
@@ -860,6 +897,7 @@ impl Shell {
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),
+            Cmd::Refresh => self.head_part(cx, super::list_head::HeadPart::Refresh),
             Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
         }
         cx.request_redraw_all();
@@ -888,6 +926,8 @@ impl Shell {
 
     /// The picker's choice: the messages move there.
     fn picker_move(&mut self, cx: &mut Cx<'_, Msg>) {
+        // nothing chosen (the filter matches nothing): the picker stays and nothing moves
+        if self.rx.picker.as_ref().is_none_or(|p| p.chosen().is_none()) { return; }
         let Some(p) = self.rx.picker.take() else { return };
         if let Some(to) = p.chosen().cloned() { self.act(cx, p.ids, &format!("move:{to}")); }
         cx.request_redraw_all();
@@ -937,7 +977,7 @@ impl Shell {
         let fw = if pk.filter.is_empty() { 0.0 } else { p.text(Face::Ui, m.text, tx, g.field.cy(), &pk.filter, pal.text, g.field.w - 44.0) };
         p.fill(Rect::new(tx + fw + 1.0, g.field.y + 7.0, 1.0, 14.0), pal.text);
         let clip = p.clip(g.list);
-        let sel = pk.outline.selected_index();
+        let sel = pk.chosen().and(pk.outline.selected_index());
         for (i, r) in &g.rows {
             let row = &pk.outline.visible()[*i];
             if sel == Some(*i) {
@@ -1124,9 +1164,9 @@ impl Shell {
                     };
                     let page = (g.list.h / PICK_ROW) as usize;
                     if let Some(p) = self.rx.picker.as_mut() {
-                        p.outline.key(key, page);
-                        if let Some(i) = p.outline.selected_index() {
-                            let top = i as f32 * PICK_ROW;
+                        p.step(key, page);
+                        if let Some(j) = p.chosen_pos() {
+                            let top = j as f32 * PICK_ROW;
                             if top < p.scroll { p.scroll = top; }
                             if top + PICK_ROW > p.scroll + g.list.h { p.scroll = top + PICK_ROW - g.list.h; }
                         }

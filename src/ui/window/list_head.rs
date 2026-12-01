@@ -167,10 +167,13 @@ impl Shell {
             HeadPart::More => {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
                 let all = if mail::has_more() { "Select all loaded" } else { "Select all" };
-                let items = vec![
+                let mut items = Vec::new();
+                // the results' head has no Refresh button (the mockup): it is here
+                if self.searching.is_some() { items.push(Item::new(Pick::Do(reading::Cmd::Refresh), "Refresh").icon(icons::RELOAD)); }
+                items.extend(vec![
                     Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
                     Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD),
-                ];
+                ]);
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
                 self.head_menu = Some(part);
             }
@@ -281,8 +284,10 @@ impl Shell {
         let (total, _) = mail::list_counts();
         let found = if mail::list_loading() { "Searching\u{2026}".to_string() } else { format!("{} found in All folders", fmt_count(total)) };
         p.text(Face::Ui, m.text_small, nr.right() + 6.0, head.cy(), &found, pal.muted, head.w - tw - 140.0);
+        let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
+        self.icon_button(p, more, HeadPart::More, icons::MORE);
         let bw = button::width_with_icon(p, "Filters", button::Kind::Subtle);
-        let r = Rect::new(head.right() - PAD_R - bw, (head.cy() - 28.0 / 2.0).round(), bw, 28.0);
+        let r = Rect::new(more.x - GAP - bw, (head.cy() - 28.0 / 2.0).round(), bw, 28.0);
         let t = Target::ListHead(HeadPart::Filters);
         let look = button::Look { hovered: self.hover == Some(t), pressed: self.pressed == Some(t), open: self.sx.panel.is_some() || !self.result_chips().is_empty(), ..Default::default() };
         button::draw_with_icon(p, &pal, r, Some(icons::FILTER), "Filters", button::Kind::Subtle, look);

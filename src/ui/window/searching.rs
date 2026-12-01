@@ -59,8 +59,9 @@ pub(super) struct Panel {
     read: u8,
     attach: bool,
     starred: bool,
-    /// The operators the panel leaves alone (`to:`, `subject:`, `before:`, `in:`), as typed.
-    keep: Vec<String>,
+    /// The search text the panel opened on, and what its controls said then.
+    raw: String,
+    init: Controls,
     pub rect: Rect,
     geo: Vec<(PHit, Rect)>,
     hover: Option<PHit>,
@@ -74,6 +75,8 @@ pub(super) struct SearchUi {
     pub closed: bool,
     /// The highlighted row (an index into `PopGeo::nav`; -1 none).
     pub active: i32,
+    /// The row under the pointer: lit, but never the Enter target (only the arrow keys make one).
+    hover: Option<PopItem>,
     rows: Vec<Suggestion>,
     rows_for: Option<String>,
     pub geo: Option<PopGeo>,
@@ -98,23 +101,155 @@ impl SearchUi {
 
 fn quoted(v: &str) -> String { if v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v.to_string() } }
 
+/// What a term of the search text is to the Filters panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind { Keep, Words, From, After, Attach, Read, Star }
+
+/// The panel's controls as values.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Controls { from: String, words: String, after: Option<String>, read: u8, starred: bool, attach: bool }
+
+const OPERATOR_KEYS: [&str; 9] = ["in", "account", "from", "to", "subject", "has", "is", "after", "before"];
+
+fn classify(t: &gsearch::Token) -> Kind {
+    let v = t.value.trim().to_lowercase();
+    match t.key.as_deref() {
+        None => Kind::Words,
+        Some("from") if !v.is_empty() => Kind::From,
+        Some("after") if gsearch::valid_date(t.value.trim()) => Kind::After,
+        Some("has") if matches!(v.as_str(), "attachment" | "attachments" | "file") => Kind::Attach,
+        Some("is") => match v.as_str() { "unread" | "read" => Kind::Read, "starred" | "flagged" => Kind::Star, _ => Kind::Keep },
+        Some(k) if !OPERATOR_KEYS.contains(&k) => Kind::Words,
+        _ => Kind::Keep,
+    }
+}
+
+impl Controls {
+    /// The controls for the search text `raw`.
+    fn of(raw: &str) -> Controls {
+        let mut c = Controls::default();
+        let mut words: Vec<String> = Vec::new();
+        for t in gsearch::tokenize(raw) {
+            match classify(&t) {
+                Kind::Words => words.push(t.original.clone()),
+                Kind::From if c.from.is_empty() => c.from = t.value.trim().to_string(),
+                Kind::After if c.after.is_none() => c.after = Some(t.value.trim().to_string()),
+                Kind::Read if c.read == 0 => c.read = if t.value.trim().eq_ignore_ascii_case("unread") { 1 } else { 2 },
+                Kind::Star => c.starred = true,
+                Kind::Attach => c.attach = true,
+                _ => {}
+            }
+        }
+        c.words = words.join(" ");
+        c
+    }
+}
+
+/// `raw` with the terms the panel owns (words, `from:`, `after:`, `has:attachment`, `is:unread|read`,
+/// `is:starred`) replaced where `cur` differs from `init`, removed when emptied, added at the end
+/// when there was none; every other term stays exactly once, in place.
+fn compose(raw: &str, init: &Controls, cur: &Controls) -> String {
+    let changed = |k: Kind| match k {
+        Kind::Keep => false,
+        Kind::Words => cur.words.trim() != init.words.trim(),
+        Kind::From => cur.from.trim() != init.from.trim(),
+        Kind::After => cur.after != init.after,
+        Kind::Read => cur.read != init.read,
+        Kind::Star => cur.starred != init.starred,
+        Kind::Attach => cur.attach != init.attach,
+    };
+    let want = |k: Kind| -> Option<String> {
+        match k {
+            Kind::Words => Some(cur.words.trim().to_string()).filter(|w| !w.is_empty()),
+            Kind::From => Some(cur.from.trim()).filter(|f| !f.is_empty()).map(|f| format!("from:{}", quoted(f))),
+            Kind::After => cur.after.as_ref().map(|a| format!("after:{a}")),
+            Kind::Read => match cur.read { 1 => Some("is:unread".to_string()), 2 => Some("is:read".to_string()), _ => None },
+            Kind::Star => cur.starred.then(|| "is:starred".to_string()),
+            Kind::Attach => cur.attach.then(|| "has:attachment".to_string()),
+            Kind::Keep => None,
+        }
+    };
+    const ALL: [Kind; 6] = [Kind::Words, Kind::From, Kind::After, Kind::Read, Kind::Star, Kind::Attach];
+    let mut done = [false; 6];
+    let mut out: Vec<String> = Vec::new();
+    for t in gsearch::tokenize(raw) {
+        let k = classify(&t);
+        match ALL.iter().position(|x| *x == k) {
+            Some(s) if changed(k) => {
+                if !done[s] { done[s] = true; if let Some(w) = want(k) { out.push(w); } }
+            }
+            _ => out.push(t.original),
+        }
+    }
+    for (s, k) in ALL.iter().enumerate() {
+        if !done[s] && changed(*k) { if let Some(w) = want(*k) { out.push(w); } }
+    }
+    out.join(" ")
+}
+
+/// The search text with operator chip `chip` added, or None when the text already has that term.
+fn chip_added(text: &str, chip: &str) -> Option<String> {
+    let (key, val) = chip.split_once(':').unwrap_or((chip, ""));
+    let has = gsearch::tokenize(text).iter().any(|t| t.key.as_deref() == Some(key)
+        && (val.is_empty() || t.value.trim().eq_ignore_ascii_case(val)));
+    if has { return None; }
+    let t = text.trim_end();
+    Some(if t.is_empty() { chip.to_string() } else { format!("{t} {chip}") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(raw: &str) -> String { let c = Controls::of(raw); compose(raw, &c, &c) }
+
+    #[test]
+    fn the_panel_keeps_terms_it_does_not_own_once_and_in_place() {
+        let raw = "in:projects is:unstarred is:anything to: invoice";
+        assert_eq!(roundtrip(raw), raw);
+        for raw in ["from:ada after:2026-11-01 has:attachment is:unread contract", "subject:\"q3 plan\" foo:bar from: x after:soon", ""] {
+            assert_eq!(roundtrip(raw), raw);
+        }
+    }
+
+    #[test]
+    fn the_panel_changes_only_its_own_terms() {
+        let raw = "in:projects from:ada to: invoice is:anything";
+        let init = Controls::of(raw);
+        let mut cur = init.clone();
+        cur.from = "Hana Ito".into();
+        cur.attach = true;
+        cur.read = 1;
+        assert_eq!(compose(raw, &init, &cur), "in:projects from:\"Hana Ito\" to: invoice is:anything is:unread has:attachment");
+        cur.from.clear();
+        cur.words = "budget".into();
+        assert_eq!(compose(raw, &init, &cur), "in:projects to: budget is:anything is:unread has:attachment");
+    }
+
+    #[test]
+    fn a_chip_does_not_add_a_term_that_is_there() {
+        assert_eq!(chip_added("invoice", "is:unread").as_deref(), Some("invoice is:unread"));
+        assert_eq!(chip_added("is:unread invoice", "is:unread"), None);
+        assert_eq!(chip_added("from:ada", "from:"), None);
+        assert_eq!(chip_added("", "has:attachment").as_deref(), Some("has:attachment"));
+    }
+}
+
 impl Panel {
     /// The panel for the search text `raw`: its terms fill the controls.
     fn new(raw: &str) -> Panel {
         let p = gsearch::parse(raw);
+        let init = Controls::of(raw);
         let mut from = FramedField::new().with_placeholder("Name or address");
-        from.field_mut().set_text(p.mail.from.as_deref().unwrap_or(""));
+        from.field_mut().set_text(&init.from);
         let mut words = FramedField::new().with_placeholder("Words in the message");
-        words.field_mut().set_text(&p.text);
-        let keep = gsearch::tokenize(raw).into_iter()
-            .filter(|t| t.key.as_deref().is_some_and(|k| matches!(k, "to" | "subject" | "before" | "in" | "account")))
-            .map(|t| t.original).collect();
+        words.field_mut().set_text(&init.words);
         Panel {
             from, from_in: FieldInput::new(), words, words_in: FieldInput::new(), focus: Some(1),
             date: 0, custom_after: p.mail.after.clone(),
             read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
             attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true),
-            keep, rect: Rect::default(), geo: Vec::new(), hover: None, ring: false,
+            raw: raw.to_string(), init, rect: Rect::default(), geo: Vec::new(), hover: None, ring: false,
         }
     }
 
@@ -126,35 +261,23 @@ impl Panel {
         }
     }
 
-    /// The search text the controls ask for (`now`: seconds since the epoch).
-    fn query(&self, now: i64) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let words = self.words.text().trim();
-        if !words.is_empty() { parts.push(words.to_string()); }
-        let from = self.from.text().trim();
-        if !from.is_empty() { parts.push(format!("from:{}", quoted(from))); }
+    /// What the controls say now (`now`: seconds since the epoch).
+    fn controls(&self, now: i64) -> Controls {
         let days = match self.date { 1 => Some(7), 2 => Some(30), 3 => Some(365), _ => None };
-        match (days, &self.custom_after) {
-            (Some(d), _) => {
-                if let Some(t) = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0) {
-                    parts.push(format!("after:{}", (t.date_naive() - chrono::Duration::days(d)).format("%Y-%m-%d")));
-                }
-            }
-            (None, Some(a)) => parts.push(format!("after:{a}")),
-            _ => {}
-        }
-        match self.read { 1 => parts.push("is:unread".into()), 2 => parts.push("is:read".into()), _ => {} }
-        if self.starred { parts.push("is:starred".into()); }
-        if self.attach { parts.push("has:attachment".into()); }
-        parts.extend(self.keep.iter().cloned());
-        parts.join(" ")
+        let after = match days {
+            Some(d) => chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0).map(|t| (t.date_naive() - chrono::Duration::days(d)).format("%Y-%m-%d").to_string()),
+            None => self.custom_after.clone(),
+        };
+        Controls { from: self.from.text().trim().to_string(), words: self.words.text().trim().to_string(), after, read: self.read, starred: self.starred, attach: self.attach }
     }
+
+    /// The search text for the controls: the terms they own are changed in place, all others stay.
+    fn query(&self, now: i64) -> String { compose(&self.raw, &self.init, &self.controls(now)) }
 
     fn clear(&mut self) {
         self.from.field_mut().set_text("");
         self.words.field_mut().set_text("");
         self.date = 0; self.custom_after = None; self.read = 0; self.attach = false; self.starred = false;
-        self.keep.clear();
     }
 
     fn focused_field(&mut self) -> Option<(&mut FramedField, &mut FieldInput, Rect)> {
@@ -254,14 +377,15 @@ impl Shell {
             p.frame(c.r, 10.0, pal.page, pal.popup_line);
             p.text_center(Face::Ui, 11.5, c.r, c.text, pal.muted);
         }
-        let hot = if self.sx.active >= 0 { nav.get(self.sx.active as usize).copied() } else { None };
+        let keyed = if self.sx.active >= 0 { nav.get(self.sx.active as usize).copied() } else { None };
+        let pointed = self.sx.hover.filter(|h| rect.contains(self.pointer.0, self.pointer.1) && nav.contains(h));
         for l in &lay {
             match l {
                 Layout::Sep(sy) => p.fill(Rect::new(ix, (sy + SEP / 2.0).floor(), iw, 1.0), pal.popup_line),
                 Layout::Head(t, hy) => { p.text(Face::Semibold, m.text_label, ix + 14.0, hy + HEAD / 2.0, t, pal.muted, iw - 28.0); }
                 Layout::Row(row) => {
                     let r = row.r;
-                    if hot == Some(row.item) { p.rbox(r, 5.0, pal.hover); }
+                    if keyed == Some(row.item) || pointed == Some(row.item) { p.rbox(r, 5.0, pal.hover); }
                     let lead = Rect::new(r.x, r.y, LEAD, r.h);
                     let (mut tx, cy) = (r.x + LEAD, r.cy());
                     let mut hint = String::new();
@@ -336,10 +460,7 @@ impl Shell {
             }
             Event::PointerMove { x, y } => {
                 if !geo.rect.contains(*x, *y) { return false; }
-                if let Some((it, _)) = geo.items.iter().find(|(_, r)| r.contains(*x, *y)) {
-                    let at = geo.nav.iter().position(|n| n == it);
-                    self.sx.active = at.map_or(if matches!(it, PopItem::Remove(_)) { self.sx.active } else { -1 }, |a| a as i32);
-                }
+                self.sx.hover = geo.items.iter().find(|(_, r)| r.contains(*x, *y)).map(|(it, _)| *it).filter(|it| !matches!(it, PopItem::Remove(_) | PopItem::Chip(_)));
                 cx.set_cursor(Cursor::Default);
                 self.drop_hover(cx);
                 cx.request_redraw_all();
@@ -362,8 +483,8 @@ impl Shell {
     fn pop_pick(&mut self, cx: &mut Cx<'_, Msg>, item: PopItem) {
         match item {
             PopItem::Chip(i) => {
-                let text = self.search.text().trim_end().to_string();
-                let new = if text.is_empty() { CHIPS[i].to_string() } else { format!("{text} {}", CHIPS[i]) };
+                // a term the text has already is not added twice
+                let Some(new) = chip_added(self.search.text(), CHIPS[i]) else { return };
                 self.search.field_mut().set_text(&new);
                 self.sx.stale();
                 // a whole term runs at once; a half one waits for its value

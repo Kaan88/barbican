@@ -938,9 +938,24 @@ impl Shell {
     fn close_reader(&mut self, _cx: &mut Cx<'_, Msg>) {
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
+        self.reader.many_unread = self.sel_unread();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
+    }
+
+    /// Whether any selected message is unread (the summary's "Mark as read" or "Mark as unread").
+    fn sel_unread(&self) -> bool {
+        self.targets(true).iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true)
+    }
+
+    /// The selection summary follows the live selection: its count, who, and the read toggle; with
+    /// fewer than two selected it is gone (the list lost them, or a delete took them).
+    fn sync_many(&mut self, cx: &mut Cx<'_, Msg>) {
+        let rp::Shown::Many(n) = self.reader.shown else { return };
+        if self.mlist.selected_count() != n { return self.selection_changed(cx); }
+        self.reader.many_from = self.selected_from();
+        self.reader.many_unread = self.sel_unread();
     }
 
     /// The list's selection changed: one message opens (with the pane on), several show their
@@ -1169,8 +1184,12 @@ impl Shell {
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
         if self.undo_offered() && self.comp.undo_link.is_some_and(|r| r.contains(x, y)) { return Some(Target::Undo); }
-        if self.retry_btns.iter().any(|r| r.contains(x, y)) { return Some(Target::RetryNow); }
-        if self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
+        // the mail view's own buttons: only while that view is what is drawn
+        let mail = self.view == RailItem::Mail && !self.signed_out();
+        if mail && self.forced == states::Forced::Error {
+            return self.retry_btns.iter().any(|r| r.contains(x, y)).then_some(Target::RetryNow);
+        }
+        if mail && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
@@ -1451,6 +1470,11 @@ impl Shell {
                 }
             }
             Some(KeyName::Char(c)) => {
+                // the tag flyout's number hints: 1 to 9 toggle that tag
+                if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
+                    if self.tag_toggle_at(cx, d as usize - 1) { return; }
+                }
+                let Some(m) = self.menu.as_mut() else { return };
                 if let Some(a) = m.access_key(*c) { self.menu_chose(cx, a); }
             }
             _ => {}
@@ -1731,6 +1755,7 @@ impl Shell {
         let has_search = self.frame(cx).search.is_some();
         self.declare_focus(has_search);
         self.sx_after(cx);
+        self.sync_many(cx);
         let popups = self.popups();
         if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
         for c in self.timers.take_changes() {
@@ -2334,6 +2359,9 @@ impl Shell {
     fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool) {
         let pal = self.col.pal;
         let m = self.m;
+        // click areas of the mail view are drawn again by it, or gone
+        self.empty_btn = None;
+        self.retry_btns.clear();
         p.fill(f.content, pal.page);
         p.fill(Rect::new(f.content.x, f.content.y - layout::CONTENT_TOP, f.content.w, layout::CONTENT_TOP), pal.line);
         let centre = |p: &mut Painter, r: Rect, lines: &[(&str, Face, Rgb)]| {
@@ -2354,7 +2382,6 @@ impl Shell {
         }
         if self.composer.is_some() { self.comp_caret = self.draw_composer(p, f.content, focused, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
-        self.retry_btns.clear();
         if self.forced == states::Forced::Error {
             let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
             let retry = states::offline_bar(p, &pal, &m, bar);
@@ -2376,6 +2403,7 @@ impl Shell {
                 pointer_in: f.reader.contains(px, py),
                 high_contrast: hc,
             };
+            self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
