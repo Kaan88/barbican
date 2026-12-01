@@ -10,6 +10,7 @@
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod composing;
 mod files_view;
+mod calendar_view;
 mod list_head;
 mod reading;
 mod searching;
@@ -69,6 +70,8 @@ pub enum Fid {
     Comp(super::composer::Part),
     /// The Files view, or the composer's Files picker over it.
     Files,
+    /// The Calendar screen.
+    Calendar,
     /// The settings page (U8).
     Settings,
     /// A part of the list's head or selection bar.
@@ -237,6 +240,7 @@ pub struct Shell {
     settings_page: Option<super::settings_page::Page>,
     /// The Files view and the composer's Files picker (v21).
     files: files_view::FilesUi,
+    cal: calendar_view::CalUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
     /// from the rail's avatar, as the mockups' mail-3pane).
     show_head: bool,
@@ -368,6 +372,7 @@ impl Shell {
             composer: None,
             settings_page: None,
             files: Default::default(),
+            cal: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
             storage_at: None,
@@ -492,6 +497,7 @@ impl Shell {
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         self.files_reset();
+        self.cal_reset();
         crate::compose::clear_identities();
         self.undo = None;
         self.comp.rcpt = None;
@@ -1442,6 +1448,7 @@ impl Shell {
             }
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
+            Target::Rail(RailItem::Calendar) => self.open_calendar(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
@@ -1886,6 +1893,7 @@ impl Shell {
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
+        if cmd == "cal" { return Some(self.cal_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -2150,7 +2158,8 @@ impl Shell {
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
-        let files_side = self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() && !folded;
+        let files_side = ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() && !folded;
+        let cal_on = self.cal_on();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -2176,6 +2185,7 @@ impl Shell {
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
         if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
+        if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
         f.end_frame();
     }
 
@@ -2322,7 +2332,7 @@ impl Shell {
         if !self.has_folders() { return; }
         if self.settings_side() { return self.draw_settings_list(p, f); }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
-        if self.view == RailItem::Files && self.files.page.is_some() && !self.signed_out() {
+        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() {
             if !self.folded() { return; }
             let s = layout::strip_parts(f.side, &m);
             self.button_fill(p, s.unfold, Target::Fold, false);
@@ -2527,6 +2537,7 @@ impl Shell {
         }
         if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f); }
         if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
+        if self.cal_on() { return self.draw_calendar(p, f, focused); }
         if self.view != RailItem::Mail {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
@@ -2726,6 +2737,10 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
             self.after(cx);
             return;
         }
