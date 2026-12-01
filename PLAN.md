@@ -1028,3 +1028,12 @@ Not done / left:
 - The idle list banner is gone. A quiet muted "Unsubscribe" link sits after the sender address in the reader header (accent on hover, tooltip names the method). Click: the confirm banner (unchanged), then a toast "Unsubscribed from <sender>." (no Undo: an unsubscribe cannot be taken back). Dismiss is gone; Failed keeps its banner with Dismiss.
 - New mock `mail-reader-list` with probes (dark, light); `MDMAIL_DEMO=mockups` row 2 (The Example Digest) now carries List-Unsubscribe, and the demo invitation no longer attaches to that row in the mockup set.
 - Open: every toolkit Info bar draws its border in the palette accent (terracotta, red-ish) on a fixed blue fill (`severity_colors_in` in mdshared-ui infobar.rs): the read receipt and invitation banners still look like the old red-on-blue. A toolkit fix (accent-derived or blue Info ink), not an mdmail one-liner. Not verified: the hover colour and tooltip by eye (pointer cannot be driven in the background).
+
+## v27-compose: inline reply, priority, @mentions
+
+- Inline reply: `Composer.inline` (an `InlineHead`) makes the same composer draw in the reader's rect under a compact header, as a card (`composer::draw` wraps `draw_form`). Opened from `compose_answer` when `compose::should_dock(replyUnderMessage)` and the pane is on and no message is open over the list. Window hooks (outside the brief's files, minimal): `list_shown`, the splitter and `draw_composer`'s area in window.rs (`comp_area`, `comp_full`). Nothing in reader_pane.rs or reading.rs. Pop out = `Composer::pop_out`.
+- While an inline reply is open a press in the list is refused with "Send or close the reply first." (no silent draft save, no second composer). Open: switching messages with the list keys is not guarded beyond that.
+- Priority (G-077): `Outgoing.priority` (jmap.rs, one field and the two headers). Footer flag cycles Normal, High, Low. Not done: restoring the priority of a re-opened draft, and classification labels.
+- @mentions (G-075): logic in compose.rs (port of recipient-mentions.ts), list over the body. Body is plain text, so the sent text has "@Name" but no mailto link or chip. Not done: mentions of the directory.
+- G-079 (link to a file from Files) skipped: no share-link API in the code, and the owner decided public links wait for the plugin system.
+- Probe compose-inline passes (665 vs 666). Shots: barbican-wt/review/img/v27-compose. Not verified by eye: light theme, hover and the @ list in the running app.
