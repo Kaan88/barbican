@@ -19,6 +19,7 @@ enum CHit {
     MarkAll,
     More,
     Item(String),
+    Dismiss(String),
     Dnd,
     Settings,
 }
@@ -177,6 +178,10 @@ impl Shell {
             self.go_view(cx, RailItem::Mail);
             self.open_from_toast(cx, r);
         } else if notices::is_calendar_target(&e.target) {
+            if let Some(login) = notices::notice_login(&e.id).filter(|u| u != &crate::unified::active_user()) {
+                self.status = format!("Switch to {login} to open its calendar.");
+                return;
+            }
             self.ov.centre = None;
             self.go_view(cx, RailItem::Calendar);
         }
@@ -197,9 +202,39 @@ impl Shell {
         let save = !matches!(self.session, Session::Demo { .. });
         match a {
             CAct::MarkAll => notices::center(|c| c.mark_all_read(), save),
-            CAct::Clear => notices::center(|c| c.clear(), save),
+            CAct::Clear => self.centre_dismiss(notices::center(|c| c.entries.iter().map(|e| e.id.clone()).collect(), false)),
         }
         cx.request_redraw_all();
+    }
+
+    fn centre_dismiss(&mut self, ids: Vec<String>) {
+        let save = !matches!(self.session, Session::Demo { .. });
+        let (server, local): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| notices::notice_login(id).is_some());
+        notices::center(|c| { for id in local { c.remove(&id); } }, save);
+        if server.is_empty() { return; }
+        std::thread::spawn(move || {
+            let results: Vec<_> = server.into_iter().map(|id| {
+                let result = notices::dismiss_server_notice(&id);
+                (id, result)
+            }).collect();
+            post::hop(move |sh, cx| {
+                let mut error = None;
+                notices::center(|c| {
+                    for (id, result) in results {
+                        match result {
+                            Ok(()) => c.remove(&id),
+                            Err(e) if c.entries.iter().any(|n| n.id == id) => error = Some(e),
+                            Err(_) => {}
+                        }
+                    }
+                }, true);
+                if let Some(e) = error {
+                    sh.status = e;
+                    sh.ov.centre = None;
+                }
+                cx.request_redraw_all();
+            });
+        });
     }
 
     /// What a press (or Enter on the focused entry) does.
@@ -214,6 +249,7 @@ impl Shell {
                 self.centre_menu(cx, r);
             }
             CHit::Item(id) => self.centre_open(cx, &id),
+            CHit::Dismiss(id) => self.centre_dismiss(vec![id]),
             CHit::Dnd => {
                 let on = settings::bool_pref("doNotDisturb", false);
                 settings::Settings::put("doNotDisturb", Some(serde_json::Value::Bool(!on)));
@@ -229,7 +265,7 @@ impl Shell {
 
     /// The tab order of the centre's controls: the head, the filter, the entries, the foot.
     fn centre_order(hits: &[(CHit, Rect)]) -> Vec<CHit> {
-        let rank = |h: &CHit| match h { CHit::More => 0, CHit::MarkAll => 1, CHit::Filter(_) => 2, CHit::Item(_) => 3, CHit::Dnd => 4, CHit::Settings => 5 };
+        let rank = |h: &CHit| match h { CHit::More => 0, CHit::MarkAll => 1, CHit::Filter(_) => 2, CHit::Item(_) | CHit::Dismiss(_) => 3, CHit::Dnd => 4, CHit::Settings => 5 };
         let mut v: Vec<CHit> = hits.iter().map(|(h, _)| h.clone()).collect();
         v.sort_by_key(|h| rank(h));
         v.dedup();
@@ -243,7 +279,7 @@ impl Shell {
         if order.is_empty() { return; }
         let at = c.kfocus.as_ref().and_then(|f| order.iter().position(|h| h == f));
         let max = (c.content_h - c.list.h).max(0.0);
-        let items: Vec<usize> = order.iter().enumerate().filter(|(_, h)| matches!(h, CHit::Item(_))).map(|(i, _)| i).collect();
+        let items: Vec<usize> = order.iter().enumerate().filter(|(_, h)| matches!(h, CHit::Item(_) | CHit::Dismiss(_))).map(|(i, _)| i).collect();
         if let (Some(a), Some(&first), Some(&last)) = (at, items.first(), items.last()) {
             if !back && a == last && c.scroll < max { c.scroll = (c.scroll + 40.0).min(max); return; }
             if back && a == first && c.scroll > 0.0 { c.scroll = (c.scroll - 40.0).max(0.0); return; }
@@ -265,9 +301,13 @@ impl Shell {
                     let back = matches!(k.name, Some(KeyName::Up)) || (matches!(k.name, Some(KeyName::Tab)) && k.mods.shift);
                     Self::centre_step(c, back);
                 }
-                Some(KeyName::Enter | KeyName::Space) if !k.mods.ctrl && !k.mods.alt && c.kfocus.is_some() && !k.repeat => {
-                    let h = c.kfocus.clone().unwrap_or(CHit::More);
-                    self.centre_hit(cx, h);
+                Some(KeyName::Enter | KeyName::Space) if !k.mods.ctrl && !k.mods.alt && c.kfocus.is_some() => {
+                    if let Some(h) = c.kfocus.clone().filter(|_| !k.repeat) { self.centre_hit(cx, h); }
+                }
+                Some(KeyName::Delete) => {
+                    if let Some(CHit::Item(id) | CHit::Dismiss(id)) = c.kfocus.clone().filter(|_| !k.repeat) {
+                        self.centre_dismiss(vec![id]);
+                    }
                 }
                 // the keys of the rest of the window are not the centre's
                 _ => return false,
@@ -403,8 +443,11 @@ impl Shell {
                 Row::Item(e) => {
                     let ir = Rect::new(list.x, y, list.w, *h - 2.0);
                     let id = e.id.clone();
-                    let hit = CHit::Item(id);
-                    if hov(c, &hit) { p.rbox(ir, m.radius, pal.hover); }
+                    let hit = CHit::Item(id.clone());
+                    let dismiss = CHit::Dismiss(id);
+                    let row_hovered = hov(c, &hit) || hov(c, &dismiss);
+                    let show_dismiss = row_hovered || c.kfocus.as_ref() == Some(&dismiss);
+                    if row_hovered { p.rbox(ir, m.radius, pal.hover); }
                     if !e.read { p.rbox(Rect::new(ir.x + 3.0, ir.y + 15.0, 6.0, 6.0), 3.0, pal.accent); }
                     // the tile: an avatar for mail, an icon for the rest
                     let t = Rect::new(ir.x + 12.0, ir.y + 10.0, 32.0, 32.0);
@@ -424,8 +467,15 @@ impl Shell {
                     let tx = ir.x + text_x;
                     let when = time_label(now, e.time);
                     let ww = p.measure(Face::Ui, 11.5, &when);
-                    p.text_right(Face::Ui, 11.5, ir.right() - 12.0, ir.y + 19.0, &when, pal.muted);
-                    p.text(Face::Semibold, m.text, tx, ir.y + 19.0, &e.title, pal.text, text_w - ww - 8.0);
+                    let close = Rect::new(ir.right() - 30.0, ir.y + 5.0, 26.0, 26.0);
+                    let right = if show_dismiss { close.x - 4.0 } else { ir.right() - 12.0 };
+                    p.text_right(Face::Ui, 11.5, right, ir.y + 19.0, &when, pal.muted);
+                    p.text(Face::Semibold, m.text, tx, ir.y + 19.0, &e.title, pal.text,
+                        (right - tx - ww - 8.0).max(0.0));
+                    if show_dismiss {
+                        if hov(c, &dismiss) { p.rbox(close, m.radius, pal.on); }
+                        p.icon(icons::CROSS, 13.0, close.cx(), close.cy(), pal.muted);
+                    }
                     for (li, l) in lines.iter().enumerate() {
                         p.text(Face::Ui, m.text_small, tx, ir.y + 10.0 + 18.0 + 2.0 + 8.0 + li as f32 * 16.0, l, pal.muted, text_w);
                     }
@@ -433,6 +483,8 @@ impl Shell {
                     // not under a row that is cut off
                     let (top, bot) = (ir.y.max(list.y), ir.bottom().min(list.bottom()));
                     if bot > top { c.hits.push((hit, Rect::new(ir.x, top, ir.w, bot - top))); }
+                    let (top, bot) = (close.y.max(list.y), close.bottom().min(list.bottom()));
+                    if bot > top { c.hits.push((dismiss, Rect::new(close.x, top, close.w, bot - top))); }
                 }
             }
             y += h;

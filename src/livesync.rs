@@ -289,6 +289,8 @@ pub fn load_failed(view: View, owner: &str, gen: u64) {
 /// for the rest of the session, so every visit loads it in full.
 pub fn unfollow(view: View) { with(|l| l.unfollow_for_the_session(view)) }
 
+pub fn push_supported(view: View) -> bool { with(|l| !l.unfollowable.contains(&view)) }
+
 /// A login came up (sign-in, account switch): it takes the views over — the recorded states are
 /// the login that left's, so nothing of them is reused. Called only once the attempt succeeded, so
 /// a failed switch (B unreachable, a changed password) leaves the session that is still signed in,
@@ -357,7 +359,11 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
     if let Some(all) = change["changed"].as_object() {
         for (acc, types) in all {
             if acc == account { continue; }
-            if let Some(t) = types.as_object() { out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned()); }
+            if let Some(t) = types.as_object() {
+                out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned());
+                if t.contains_key("Mailbox") { out.insert("SharedMailbox".into()); }
+                if t.contains_key("Email") || t.contains_key("Thread") { out.insert("SharedEmail".into()); }
+            }
         }
     }
     out
@@ -502,7 +508,10 @@ pub fn set_settings_cache(srv: crate::server_settings::Shared) { let _ = SETTING
 pub fn load_identities(c: &Client) -> Result<(Vec<Value>, Option<String>), String> {
     let acc = crate::identities::account(c);
     let r = c.call(json!([["Identity/get", {"accountId": acc, "ids": null}, "i"]]))?;
-    Ok((r[0][1]["list"].as_array().cloned().unwrap_or_default(), r[0][1]["state"].as_str().map(String::from)))
+    let value = &r[0][1];
+    if r[0][0] != "Identity/get" { return Err(crate::jmap::method_error(value)); }
+    let list = value["list"].as_array().cloned().ok_or("Invalid Identity/get response")?;
+    Ok((list, value["state"].as_str().map(String::from)))
 }
 
 /// Identities read for `c` landed (UI thread): kept and recorded, unless the session is no
@@ -965,7 +974,7 @@ mod tests {
             "C": {"ShareNotification": "n1", "Mailbox": "m"}}});
         let mut got: Vec<String> = pushed_types(&ch, "A").into_iter().collect();
         got.sort();
-        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification"]);
+        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification", "SharedEmail", "SharedMailbox"]);
         assert!(pushed_types(&json!({"changed": {}}), "A").is_empty());
     }
 

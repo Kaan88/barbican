@@ -127,28 +127,39 @@ impl Shell {
         }
     }
 
+    pub(super) fn mark_query_read(&mut self, cx: &mut Cx<'_, Msg>, account: Option<&str>, filter: Value) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let session = client.clone();
+        let account_is_shared = account.is_some();
+        let scoped = account.map(|a| Arc::new(client.scoped(a)));
+        let writer = scoped.as_ref().unwrap_or(client);
+        self.status = "Marking as read\u{2026}".into();
+        crate::writeq::other(crate::writeq::global(), writer, move |c| crate::ctxmenu::mark_read_by_query(c, filter), move |res| {
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&session) { return; }
+                sh.status = match res {
+                    Ok(n) => marked_note(n),
+                    Err(e) => format!("Could not mark them as read: {e}"),
+                };
+                if account_is_shared { sh.shared_refresh(false); }
+                sh.reload_folders_from(false);
+                sh.reload_list();
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
+    }
+
     /// Everything the list's filter finds is marked read (on the server, past the loaded rows),
     /// then the list and the counts are fetched again.
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
         let filter = mail::list_filter();
         let virtual_list = filter["unified"] == true || filter["scheduled"] == true;
         match &self.session {
-            Session::Live { client, .. } if !virtual_list => {
-                let c = client.clone();
-                self.status = "Marking as read\u{2026}".into();
-                // in the account's write lane, in order with the marks made before and after it
-                crate::writeq::other(crate::writeq::global(), client, move |c| crate::ctxmenu::mark_read_by_query(c, filter), move |res| {
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.status = match res {
-                            Ok(n) => marked_note(n),
-                            Err(e) => format!("Could not mark them as read: {e}"),
-                        };
-                        sh.reload_folders();
-                        sh.reload_list();
-                        cx.request_redraw_all();
-                    });
-                });
+            Session::Live { .. } if !virtual_list => {
+                if let Some(account) = filter["__sharedAccount"].as_str() {
+                    self.mark_query_read(cx, Some(account), filter["filter"].clone());
+                } else { self.mark_query_read(cx, None, filter); }
             }
             // the demo, and the virtual lists (no one query finds them): the loaded rows
             _ => {

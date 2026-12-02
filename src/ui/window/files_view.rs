@@ -48,7 +48,7 @@ impl Shell {
         self.status.clear();
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
         if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
-        self.files_load(false);
+        self.files_load(!crate::livesync::push_supported(crate::livesync::View::Files));
         self.focus.focus(Fid::Files);
     }
 
@@ -83,6 +83,13 @@ impl Shell {
             self.focus.focus(Fid::Files);
         }
         cx.request_redraw_all();
+    }
+
+    /// Refresh a loaded tree (also used by search), or queue one refresh behind its first read.
+    pub(super) fn files_pushed(&mut self) {
+        if self.files.loaded || self.files.loading || self.view == RailItem::Files || self.files.picker.is_some() {
+            self.files_load(true);
+        }
     }
 
     /// Reads the file storage (once, or `again`), then shows it.

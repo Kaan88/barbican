@@ -647,6 +647,26 @@ impl Shell {
                 return false;
             }
         }
+        let shared = mail::shared_account(&ids[0]);
+        if ids.iter().any(|id| mail::shared_account(id) != shared) {
+            self.status = "Select messages from one mailbox account to change them together.".into();
+            cx.request_redraw_all();
+            return false;
+        }
+        let requested_action = action;
+        let action = if let Some(target) = action.strip_prefix("move:") {
+            match crate::shared_mail::folder_ref(target) {
+                Some((_, account, raw)) if shared.as_deref() == Some(account)
+                    && crate::shared_mail::folder(target).is_some_and(|f| f["myRights"]["mayAddItems"] != false) => format!("move:{raw}"),
+                None if shared.is_none() => action.into(),
+                _ => {
+                    self.status = "Choose a writable folder in the message’s account.".into();
+                    cx.request_redraw_all();
+                    return false;
+                }
+            }
+        } else { action.into() };
+        let action = action.as_str();
         let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
@@ -656,7 +676,7 @@ impl Shell {
         let permanent: Vec<_> = groups.iter().filter(|(role, _)| action == "delete" && mail::delete_destroys(role))
             .flat_map(|(_, ids)| ids.iter().cloned()).collect();
         if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: action.into(), generation: mail::list_generation(), card: folder == mail::CONV, permanent });
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: requested_action.into(), generation: mail::list_generation(), card: folder == mail::CONV, permanent });
             cx.request_redraw_all();
             return false;
         }
@@ -706,7 +726,8 @@ impl Shell {
             // in order after the account's earlier writes (`writeq`): quick toggles reach the
             // server as they were made
             let (c, deltas, revert, group) = (client.clone(), p.deltas, p.revert, ids.to_vec());
-            crate::writeq::mail(crate::writeq::global(), client, p.plan, false, move |plan, res| {
+            let scoped = p.plan.shared.as_deref().map(|account| Arc::new(client.scoped(account)));
+            crate::writeq::mail(crate::writeq::global(), scoped.as_ref().unwrap_or(client), p.plan, false, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
@@ -1108,7 +1129,16 @@ impl Shell {
 
     pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
         if ids.is_empty() { return; }
-        let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
+        let rows = if let Some(account) = ids.first().and_then(|id| mail::shared_account(id)) {
+            if ids.iter().any(|id| mail::shared_account(id).as_ref() != Some(&account)) {
+                self.status = "Select messages from one mailbox account to move them together.".into();
+                return cx.request_redraw_all();
+            }
+            crate::shared_mail::destinations(&account).into_iter()
+                .filter(|f| crate::shared_mail::folder(&f.id).is_some_and(|b| b["myRights"]["mayAddItems"] != false)).collect()
+        } else { mail::folder_rows() };
+        let rows: Vec<_> = rows.iter().filter(|f| !mail::is_virtual_folder(&f.id))
+            .map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
         let current = self.open.clone().unwrap_or_default();
         self.rx.hover_pick = None;
         self.fm.moving_folder = None;

@@ -15,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 
 /// A section heading in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Section { Folders, Tags }
+pub enum Section { Folders, Tags, Shared }
 
 impl Section {
     pub fn label(self) -> &'static str {
-        match self { Section::Folders => "Folders", Section::Tags => "Tags" }
+        match self { Section::Folders => "Folders", Section::Tags => "Tags", Section::Shared => "Shared" }
     }
 }
 
@@ -58,6 +58,7 @@ impl FolderTree {
         let mut order: Vec<Key> = Vec::new();
         let mut roots: Vec<Key> = Vec::new();
         let mut user: Vec<Key> = Vec::new();
+        let mut shared = Vec::new();
         for f in rows {
             let d = f.depth.max(0) as usize;
             stack.truncate(d);
@@ -65,6 +66,7 @@ impl FolderTree {
             match stack.last() {
                 // a row deeper than one below the last is a gap in the list: under the last row
                 Some(p) => kids.entry(Some(Key::Folder(p.clone()))).or_default().push(key.clone()),
+                None if crate::shared_mail::is_shared(&f.id) => shared.push(key.clone()),
                 None if system(f) => roots.push(key.clone()),
                 None => user.push(key.clone()),
             }
@@ -78,6 +80,11 @@ impl FolderTree {
         if !tags.is_empty() {
             roots.push(Key::Section(Section::Tags));
             kids.insert(Some(Key::Section(Section::Tags)), tags.iter().map(|t| Key::Tag(t.id.clone())).collect());
+        }
+        if !shared.is_empty() {
+            let key = Key::Section(Section::Shared);
+            roots.push(key.clone());
+            kids.insert(Some(key), shared);
         }
         self.folders = rows.iter().map(|f| (f.id.clone(), f.clone())).collect();
         self.tags = tags.iter().map(|t| (t.id.clone(), t.clone())).collect();

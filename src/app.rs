@@ -383,7 +383,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
                 let types: std::collections::HashSet<String> = match ev {
-                    jmap::PushEvent::Open => types_wanted.iter().map(|t| t.to_string()).collect(),
+                    jmap::PushEvent::Open => types_wanted.iter().copied().chain(["SharedMailbox", "SharedEmail"]).map(String::from).collect(),
                     jmap::PushEvent::State(v) => livesync::pushed_types(&v, &c.account),
                     _ => Default::default(),
                 };

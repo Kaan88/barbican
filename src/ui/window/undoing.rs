@@ -143,20 +143,20 @@ impl Shell {
         }).collect();
         // nothing to send: the rows put back are not on the server either
         if patches.is_empty() { mail::unkeep(&u.ids()); self.mlist.rebuild(mail::list_rows()); return; }
-        let account = u.shared.clone();
+        let scoped = u.shared.as_deref().map(|account| Arc::new(client.scoped(account)));
         let restored = u.ids();
         let kept_before = u.kept.clone();
-        crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| {
-            let acct = account.unwrap_or_else(|| c.account.clone());
+        crate::writeq::other(crate::writeq::global(), scoped.as_ref().unwrap_or(client), move |c: &jmap::Client| {
+            let acct = &c.account;
             if phish {
                 let junk = c.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
                 let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
-                let current = c.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
+                let current = c.get_all("Email/get", acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
                 if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
                     return Err("A reported message is no longer in Junk.".into());
                 }
             }
-            let (_, bad) = c.update("Email/set", &acct, patches)?;
+            let (_, bad) = c.update("Email/set", acct, patches)?;
             if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
         }, move |res| {
             post::hop(move |sh, cx| {

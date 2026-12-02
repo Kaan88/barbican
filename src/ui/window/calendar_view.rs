@@ -19,7 +19,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime};
 pub(super) struct CalUi {
     pub page: Option<Page>,
     /// Calendars and events as `calendar::fetch_all` (or the demo) hold them.
-    cals: Vec<Value>,
+    pub(super) cals: Vec<Value>,
     events: Vec<Value>,
     /// The subscription calendars' ids.
     subs: Vec<String>,
