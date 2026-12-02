@@ -125,8 +125,10 @@ impl Shell {
             let p = if u.shared.is_some() { undo::restore_patch(m, &u.action, u.read_after) } else { undo::restore_patch_in(m, &u.action, u.read_after, &loaded, inbox.as_deref())? };
             p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
         }).collect();
-        if patches.is_empty() { return; }
+        // nothing to send: the rows put back are not on the server either
+        if patches.is_empty() { mail::unkeep(&u.ids()); self.mlist.rebuild(mail::list_rows()); return; }
         let account = u.shared.clone();
+        let restored = u.ids();
         crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| {
             let acct = account.unwrap_or_else(|| c.account.clone());
             let (_, bad) = c.update("Email/set", &acct, patches)?;
@@ -135,10 +137,17 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 match res {
-                    Ok(()) => { sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
+                    Ok(()) => {
+                        // kept until a sync begun from now on lands, then the server's list decides
+                        mail::release_kept_after(&restored);
+                        sh.writes_ok(); sh.reload_folders(); sh.sync_list();
+                    }
                     Err(e) => {
                         // the server's own state is read again: the list and folders show what is true
-                        sh.status = format!("Could not undo: {e}");
+                        sh.status = undo_error(&e);
+                        // the rows put back are not on the server: they go with the reload
+                        mail::unkeep(&restored);
+                        sh.mlist.rebuild(mail::list_rows());
                         sh.writes_stale.failed();
                         sh.folders_changed(cx);
                         if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
@@ -164,6 +173,17 @@ impl Shell {
     }
 }
 
+/// The status line for an undo the server refused: the server's reasons without the message ids
+/// it names ("x1: It no longer exists." for each), one of each.
+fn undo_error(e: &str) -> String {
+    let mut why: Vec<&str> = Vec::new();
+    for part in e.split("; ") {
+        let r = part.split_once(": ").map_or(part, |(_, r)| r).trim();
+        if !why.contains(&r) { why.push(r); }
+    }
+    format!("Could not undo: {}", why.join("; "))
+}
+
 /// Whether Ctrl+Z walks the mail undo stack: in Mail, with the keyboard in the list, its head,
 /// the reader or the folder tree (or nowhere), and no rename field open. In a text field (the
 /// composer's, search, Settings, Calendar, Contacts, a rename) it does not: there only a held
@@ -176,6 +196,13 @@ pub(super) fn mail_undo_here(view: RailItem, focused: Option<Fid>, renaming: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_undo_names_no_ids() {
+        assert_eq!(undo_error("guuaaabvf: It no longer exists."), "Could not undo: It no longer exists.");
+        assert_eq!(undo_error("a1: It no longer exists.; b2: It no longer exists."), "Could not undo: It no longer exists.");
+        assert_eq!(undo_error("The request timed out."), "Could not undo: The request timed out.");
+    }
 
     #[test]
     fn ctrl_z_undoes_mail_only_where_mail_has_the_keyboard() {
