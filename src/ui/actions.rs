@@ -64,6 +64,8 @@ pub fn key_do(text: &str) -> Option<Do> {
         "reply" => Do::Compose(Kind::Reply),
         "reply-all" => Do::Compose(Kind::ReplyAll),
         "forward" => Do::Compose(Kind::Forward),
+        // z undoes (the window's undo stack), not a mail action
+        "undo" => return None,
         a => Do::Mail(a.to_string()),
     })
 }
@@ -74,6 +76,8 @@ pub struct Planned {
     pub deltas: Vec<(String, i64, i64)>,
     /// What a failure of the server write puts back in the list (`mail::settle`).
     pub revert: mail::Revert,
+    /// How to undo it (None: a delete for good, or nothing that can be undone).
+    pub undo: Option<crate::undo::MailUndo>,
 }
 
 /// Runs `action` on `ids` locally (UI thread): asks first where the settings want it (Err: the
@@ -104,9 +108,12 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let read_after = action == "delete" && delete_how == "trash-and-read";
     let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
     mail::adjust_counts(&deltas);
+    // what each message was, before the change (an undo puts it back)
+    let undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
+        ids.first().and_then(|i| mail::shared_account(i)), permanent, read_after);
     let revert = mail::revert_for(ids, &action);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
-    Planned { plan, deltas, revert }
+    Planned { plan, deltas, revert, undo }
 }
 
 /// A selection split by folder role (`mail::role_groups`) as the actions each group gets:
@@ -378,6 +385,67 @@ mod tests {
         let ids = vec!["un1".to_string()];
         assert_eq!(run_confirmed(&ids, "unread!", "in", "un1", &ids).plan.action, "unread");
         assert_ne!(mail::email("un1").unwrap()["keywords"]["$seen"], true);
+    }
+
+    #[test]
+    fn an_archive_undone_puts_the_rows_back_where_they_were() {
+        use serde_json::json;
+        mail::install_mailboxes("acc", "acc", vec![
+            json!({"id": "in", "role": "inbox", "name": "Inbox", "totalEmails": 3, "unreadEmails": 1}),
+            json!({"id": "ar", "role": "archive", "name": "Archive", "totalEmails": 0, "unreadEmails": 0})]);
+        let load = mail::start_list(json!({"inMailbox": "in"}));
+        let emails = vec![
+            json!({"id": "u1", "threadId": "u1", "mailboxIds": {"in": true}, "keywords": {"$seen": true}}),
+            json!({"id": "u2", "threadId": "u2", "mailboxIds": {"in": true}, "keywords": {}}),
+            json!({"id": "u3", "threadId": "u3", "mailboxIds": {"in": true}, "keywords": {"$seen": true}}),
+        ];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 3, ..Default::default() });
+        let ids = vec!["u1".to_string(), "u3".to_string()];
+        let p = run_confirmed(&ids, "archive", "in", "", &ids);
+        assert_eq!(mail::list_ids(), ["u2"]);
+        let u = p.undo.expect("an archive can be undone");
+        assert_eq!(u.text, "2 messages archived");
+        assert_eq!(u.ids(), ["u1", "u3"]);
+        let inbox = || mail::mailboxes().into_iter().find(|m| m["id"] == "in").unwrap()["totalEmails"].as_i64();
+        assert_eq!(inbox(), Some(1));
+        // the window's undo of a move: rows and counts back, then the server patch
+        assert!(mail::restore_rows(u.generation, &u.rows));
+        undo_counts(&u.deltas);
+        assert_eq!(mail::list_ids(), ["u1", "u2", "u3"], "back in their places");
+        assert_eq!(inbox(), Some(3));
+        assert_eq!(crate::undo::restore_patch(&u.rows[0].1, &u.action, u.read_after), json!({"mailboxIds": {"in": true}}));
+        // a second undo of the same rows changes nothing
+        assert!(!mail::restore_rows(u.generation, &u.rows));
+        // another list since: nothing goes back locally (the sync after the write brings them)
+        let p = run_confirmed(&["u2".to_string()], "archive", "in", "", &["u2".to_string()]);
+        let u = p.undo.unwrap();
+        let load = mail::start_list(json!({"inMailbox": "ar"}));
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails: vec![], total: 0, ..Default::default() });
+        assert!(!mail::restore_rows(u.generation, &u.rows));
+        assert!(mail::list_ids().is_empty());
+    }
+
+    #[test]
+    fn a_star_undone_unstars_only_what_it_starred_and_a_delete_for_good_has_no_undo() {
+        use serde_json::json;
+        mail::install_mailboxes("acc", "acc", vec![json!({"id": "tr", "role": "trash", "name": "Trash"}), json!({"id": "in", "role": "inbox", "name": "Inbox"})]);
+        let load = mail::start_list(json!({"inMailbox": "in"}));
+        let emails = vec![
+            json!({"id": "s1", "threadId": "s1", "mailboxIds": {"in": true}, "keywords": {}}),
+            json!({"id": "s2", "threadId": "s2", "mailboxIds": {"in": true}, "keywords": {"$flagged": true}}),
+        ];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 2, ..Default::default() });
+        let ids = vec!["s1".to_string(), "s2".to_string()];
+        let u = run_resolved(&ids, "star", "in", "", &ids).undo.unwrap();
+        let back = crate::undo::keyword_undo(&u);
+        assert_eq!(back, vec![("unstar".to_string(), vec!["s1".to_string()])]);
+        for (a, g) in back { run_resolved(&g, &a, "in", "", &g); }
+        assert_ne!(mail::email("s1").unwrap()["keywords"]["$flagged"], true);
+        assert_eq!(mail::email("s2").unwrap()["keywords"]["$flagged"], true, "it was starred before");
+        // in Trash a delete is for good: nothing to undo
+        let load = mail::start_list(json!({"inMailbox": "tr"}));
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails: vec![json!({"id": "t1", "threadId": "t1", "mailboxIds": {"tr": true}, "keywords": {}})], total: 1, ..Default::default() });
+        assert!(run_resolved(&["t1".to_string()], "delete", "tr", "", &["t1".to_string()]).undo.is_none());
     }
 
     #[test]

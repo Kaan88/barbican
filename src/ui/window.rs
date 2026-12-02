@@ -23,6 +23,8 @@ mod searching;
 mod settings_view;
 mod system;
 mod toasts;
+mod undoing;
+mod folder_menu;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
@@ -120,6 +122,8 @@ enum Target {
     Comp(super::composer::Part),
     /// The status line's Undo link (undo send).
     Undo,
+    /// The Undo link of a mail action's toast (its entry on the undo stack).
+    UndoMail(u64),
     /// The close button of a toast (its key).
     ToastClose(u64),
     /// A part of the list's head or selection bar.
@@ -281,6 +285,8 @@ pub struct Shell {
     comp_caret: Option<Rect>,
     /// The message just sent, held for undo.
     undo: Option<composing::Sent>,
+    /// What Ctrl+Z walks back: mail actions and the held send, newest last (`window/undoing.rs`).
+    undo_stack: crate::undo::Stack,
     /// The demo's outbox (nothing goes out).
     demo_out: composing::DemoOut,
     /// What the composer keeps between composers (suggestion sources, quitting, the Undo link).
@@ -413,6 +419,7 @@ impl Shell {
             go_live: None,
             comp_caret: None,
             undo: None,
+            undo_stack: Default::default(),
             demo_out: composing::DemoOut::default(),
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
@@ -583,6 +590,8 @@ impl Shell {
         self.contacts_reset();
         crate::compose::clear_identities();
         self.undo = None;
+        // nothing of one account is undone through another
+        self.undo_stack.clear();
         self.comp.rcpt = None;
         self.comp.ids_pending = None;
         self.comp.quitting = false;
@@ -1469,7 +1478,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -1600,6 +1609,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => { if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); } }
@@ -1744,7 +1754,8 @@ impl Shell {
             KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
-            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
+            // and the last mail actions (one stack, newest first)
+            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.can_undo() && focused != Some(Fid::Search) => { self.undo_last(cx); }
             // Escape on the form that "Add account" opened: back to the account that was shown
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
@@ -2131,6 +2142,8 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
+            "undo" => self.undo_command(cx, rest),
             // palette, sheet, centre: open (or close) the overlays, for the shots
             "palette" => { self.palette_toggle(cx); "ok".into() }
             "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }

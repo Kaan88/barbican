@@ -1827,25 +1827,51 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
         ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in &r.rows { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
     }
     if !ok && !r.rows.is_empty() {
-        LIST.with(|l| {
-            let mut l = l.borrow_mut();
-            if l.generation != r.generation { return; }
-            for (i, m) in &r.rows {
-                if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
-                let at = (*i).min(l.emails.len());
-                if at < l.section { l.section += 1; }
-                let mut m = m.clone();
-                // marks or tags that failed while the row was out: the server's values
-                if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
-                    for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
-                }
-                l.emails.insert(at, m);
-                l.total += 1;
-                changed = true;
-            }
-        });
+        changed |= insert_rows(r.generation, &r.rows, false);
     }
     changed
+}
+
+/// Puts rows a move or delete took out back into the list of `generation`, where they were
+/// (`rows`: (index, message), ascending), unless the list was replaced since or the row is back
+/// already. `undo`: an undo put them back (a local action of its own: a refresh begun before it
+/// loses). True when the list changed.
+fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation { return false; }
+        if undo { l.actions += 1; }
+        let mut changed = false;
+        for (i, m) in rows {
+            if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
+            let at = (*i).min(l.emails.len());
+            if at < l.section { l.section += 1; }
+            let mut m = m.clone();
+            // marks or tags that failed while the row was out: the server's values
+            if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
+                for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
+            }
+            l.emails.insert(at, m);
+            l.total += 1;
+            changed = true;
+        }
+        changed
+    })
+}
+
+/// Undo of a move or delete (UI thread): the rows go back into the list they left, where they
+/// were, when it is still the same list (`generation`); else the sync after the undo's write
+/// brings them. True when the list changed.
+pub fn restore_rows(generation: u64, rows: &[(usize, Value)]) -> bool { insert_rows(generation, rows, true) }
+
+/// The list's generation now (a new list, a reload: a new one).
+pub fn list_generation() -> u64 { LIST.with(|l| l.borrow().generation) }
+
+/// Where each of `ids` sits in the list now, with its message as listed: (index, message),
+/// ascending. The rows an action is about to move away (what an undo puts back).
+pub fn listed_rows(ids: &[String]) -> Vec<(usize, Value)> {
+    LIST.with(|l| l.borrow().emails.iter().enumerate()
+        .filter(|(_, m)| ids.iter().any(|i| m["id"] == i.as_str())).map(|(i, m)| (i, m.clone())).collect())
 }
 
 /// Send an applied action to the server (blocking: a worker thread). After a failure the

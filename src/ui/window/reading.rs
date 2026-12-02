@@ -581,21 +581,32 @@ impl Shell {
                 return cx.request_redraw_all();
             }
             self.status.clear();
+            let mut planned: Vec<(actions::Planned, Vec<String>)> = Vec::new();
+            let mut undo: Option<crate::undo::MailUndo> = None;
             for (_, g) in groups {
-                let p = actions::run_resolved(&g, action, &folder, &open, &ids);
-                self.applied(cx, p, &g, &open);
+                let mut p = actions::run_resolved(&g, action, &folder, &open, &ids);
+                if let Some(u) = p.undo.take() { match undo.as_mut() { Some(all) => all.merge(u), None => undo = Some(u) } }
+                planned.push((p, g));
             }
+            // one undo (and one toast) for the whole selection
+            let seq = self.record_undo(undo);
+            for (p, g) in planned { self.applied(cx, p, &g, &open, seq); }
             return cx.request_redraw_all();
         }
         match actions::run_local(&ids, action, &folder, &open, &ids) {
             Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
-            Ok(p) => { self.status.clear(); self.applied(cx, p, &ids, &open); }
+            Ok(mut p) => {
+                self.status.clear();
+                let seq = self.record_undo(p.undo.take());
+                self.applied(cx, p, &ids, &open, seq);
+            }
         }
         cx.request_redraw_all();
     }
 
-    /// An action done locally: the list and reader follow, then the server is told.
-    fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str) {
+    /// An action done locally: the list and reader follow, then the server is told. `seq`: its
+    /// entry on the undo stack, forgotten when the write fails (the rows are back already).
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan, open);
         if let Session::Live { client, .. } = &self.session {
@@ -608,6 +619,7 @@ impl Shell {
                     match res {
                         Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
                         Err(e) => {
+                            if let Some(seq) = seq { sh.undo_failed_action(seq); }
                             sh.write_failed(cx, &deltas, &revert, &e);
                             sh.status = format!("Could not {}: {e}", plan.action);
                             sh.rx.last = format!("{} failed: {e}", plan.action);
@@ -700,6 +712,7 @@ impl Shell {
                 return true;
             }
             Some("move-menu") => { self.open_picker(cx, from_list); return true; }
+            Some("undo") => { self.undo_last(cx); return true; }
             _ => {}
         }
         match actions::key_do(&text) {
