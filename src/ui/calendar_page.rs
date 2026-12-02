@@ -15,7 +15,7 @@ use super::metrics::Metrics;
 use super::task_panel::{TAct, TaskPanel};
 use crate::cal_extra::{AgendaRow, TaskItem};
 use crate::cal_fmt::DateFmt;
-use crate::calendar::Occ;
+use crate::calendar::{CalPrefs, Occ};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
@@ -39,6 +39,8 @@ const DETAILS_W: f32 = 320.0;
 const TASKS_DETAILS_W: f32 = 340.0;
 /// The first hour the time grid shows at the top (the mockups' 07:00).
 pub const FIRST_HOUR: i32 = 7;
+/// What a free scroll moves per step: a wheel's notch (`mdshared_ui::host::WHEEL_LINE`).
+const FREE_STEP: f32 = 48.0;
 const SNAP_MIN: i64 = 15;
 const DRAG_PX: f32 = 4.0;
 
@@ -180,6 +182,9 @@ enum Hit {
     DetailsEdit, DetailsMore, Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
+    /// A day's marker of the events above (true) or below the shown hours; the gutter's switch
+    /// between the set hours and the whole day.
+    Hidden(NaiveDate, bool), AllHours,
 }
 
 /// A question the page asks before it acts on a series or deletes.
@@ -289,6 +294,41 @@ pub struct Page {
     pub rsvp_focus: bool,
     /// The event the note field was filled for.
     rsvp_for: String,
+    // ---- Settings > Calendar > Views (`apply_prefs`) ----
+    /// The hours the Day and Week grids draw (Limit visible hours, Day starts at, Day ends at);
+    /// 0..24 when not limited.
+    pub hour_from: i32,
+    pub hour_to: i32,
+    /// Day starts at: a whole-day grid opens an hour above it.
+    pub day_start: i32,
+    /// The whole day shown over a limited range (the gutter's switch, a day's marker).
+    pub all_hours: bool,
+    /// The drawn height of an hour row: rows grow to fill a pane taller than the hours.
+    hour_h: f32,
+    /// The weekdays (0 Sunday) the Week view keeps (Hide non-working days); None: all seven.
+    pub shown_days: Option<Vec<u32>>,
+    /// Working days: the others are shaded in the Week view.
+    pub working: Vec<u32>,
+    /// Light event colours: a tint and a bar; off: solid blocks.
+    pub tinted: bool,
+    /// Timed events in month view: 0 bar, 1 coloured text, 2 dot and text.
+    pub month_style: i32,
+    /// Free scrolling: the wheel moves the month a week at a time, a sideways scroll the Day and
+    /// Week views a day at a time, and the agenda grows at its end.
+    pub free_scroll: bool,
+    /// The first day of the Month or Week grid a free scroll moved it to.
+    free_start: Option<NaiveDate>,
+    /// Wheel movement not yet turned into a step.
+    wheel_acc: f32,
+    /// How many days the agenda holds (free scrolling adds to it).
+    agenda_days: i64,
+    /// Event hover preview: the delay in ms, 0 at once, -1 off.
+    pub hover_delay: i32,
+    /// The event the pointer rests on while the delay runs; the event previewed; whether the
+    /// window has a timer to arm for the delay.
+    peek_wait: Option<String>,
+    pub peek: Option<String>,
+    peek_arm: bool,
 }
 
 /// The view switcher's segments, in `View` order.
@@ -330,6 +370,28 @@ fn lane_rect(x: f32, w: f32, l: crate::calendar::Lane) -> (f32, f32) {
     (x + 2.0 + l.col as f32 * cw, cw * l.span as f32 - 2.0)
 }
 
+/// The time grid's geometry as last drawn, for a drop: its body, scroll, hour height, hours.
+#[derive(Clone, Copy)]
+struct Geo { body: Rect, scroll: f32, hour_h: f32, hours: (i32, i32) }
+
+/// The height of an hour row: `min`, or more when the hours would leave the pane's bottom empty
+/// (Bulwark fillHourHeight, hooks/use-display-hours.ts:30). Whole pixels.
+fn fill_hour(min: f32, avail: f32, hours: i32) -> f32 {
+    if hours <= 0 || avail <= 0.0 { return min; }
+    let fit = (avail / hours as f32).floor();
+    if fit >= (min * 0.9).ceil() { fit } else { min }
+}
+
+/// A timed event the grid draws in day `d`'s column (it starts that day, under a day long).
+fn timed_on(o: &Occ, d: NaiveDate) -> bool { !o.all_day && o.end - o.start < Duration::days(1) && o.start.date() == d }
+
+/// An occurrence's start and end in minutes from its day's midnight (a zero-length one takes
+/// its minute).
+fn span_mins(o: &Occ) -> (i64, i64) {
+    let s = (o.start.hour() * 60 + o.start.minute()) as i64;
+    (s, (s + (o.end - o.start).num_minutes()).max(s + 1))
+}
+
 impl Page {
     pub fn new(today: NaiveDate, now: NaiveDateTime) -> Page {
         let mut task_field = FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a task, e.g. \u{201c}Call the venue tomorrow 10:00\u{201d}");
@@ -342,6 +404,52 @@ impl Page {
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
+            hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
+            tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS,
+            hover_delay: 500, peek_wait: None, peek: None, peek_arm: false,
+        }
+    }
+
+    /// Takes the calendar settings (`calendar::cal_prefs`); `mock`: the mockups' demo, whose
+    /// month shows the times. A change of the hours opens the grid where the new hours say.
+    pub fn apply_prefs(&mut self, cp: &CalPrefs, mock: bool) {
+        self.first_dow = cp.first_dow;
+        self.h12 = cp.h12;
+        self.week_numbers = cp.week_numbers;
+        self.month_time = cp.time_in_month || mock;
+        let hours = (cp.hour_from, cp.hour_to, cp.day_start);
+        if hours != (self.hour_from, self.hour_to, self.day_start) {
+            (self.hour_from, self.hour_to, self.day_start) = hours;
+            self.all_hours = false;
+            self.scroll_reset();
+        }
+        self.shown_days = cp.shown_weekdays();
+        self.working = cp.working.clone();
+        self.tinted = cp.tinted;
+        self.month_style = cp.month_timed;
+        if self.free_scroll != cp.free_scroll {
+            self.free_scroll = cp.free_scroll;
+            self.free_start = None;
+            self.agenda_days = crate::calendar::AGENDA_DAYS;
+        }
+        self.hover_delay = cp.hover_delay;
+        if self.hover_delay < 0 { self.unpeek(); }
+    }
+
+    /// The hours the time grid draws: the set range, or the whole day.
+    pub fn grid_hours(&self) -> (i32, i32) { if self.all_hours { (0, 24) } else { (self.hour_from, self.hour_to) } }
+
+    /// The visible hours are limited to a part of the day.
+    fn limited(&self) -> bool { (self.hour_from, self.hour_to) != (0, 24) }
+
+    /// The day columns of the Day and Week grids: the range's days, the Week view without the
+    /// hidden non-working days (Bulwark calendar-week-view.tsx:147).
+    pub fn grid_days(&self) -> Vec<NaiveDate> {
+        let (from, to) = self.range();
+        let all = (0..(to - from).num_days()).map(|i| from + Duration::days(i));
+        match (&self.shown_days, self.view) {
+            (Some(keep), View::Week) => all.filter(|d| keep.contains(&d.weekday().num_days_from_sunday())).collect(),
+            _ => all.collect(),
         }
     }
 
@@ -352,9 +460,12 @@ impl Page {
         let a = self.anchor;
         match self.view {
             View::Day => (a, a + Duration::days(1)),
-            View::Week => { let s = week_start(a, self.first_dow); (s, s + Duration::days(7)) }
-            View::Agenda => (a, a + Duration::days(crate::calendar::AGENDA_DAYS)),
-            View::Month | View::Tasks => { let s = week_start(a.with_day(1).unwrap_or(a), self.first_dow); (s, s + Duration::days(42)) }
+            View::Week => { let s = self.free_start.unwrap_or_else(|| week_start(a, self.first_dow)); (s, s + Duration::days(7)) }
+            View::Agenda => (a, a + Duration::days(self.agenda_days)),
+            View::Month | View::Tasks => {
+                let s = self.free_start.filter(|_| self.view == View::Month).unwrap_or_else(|| week_start(a.with_day(1).unwrap_or(a), self.first_dow));
+                (s, s + Duration::days(42))
+            }
         }
     }
 
@@ -364,7 +475,10 @@ impl Page {
         let (from, to) = self.range();
         match self.view {
             View::Day => self.fmt.long_day_year(self.anchor),
-            View::Week => self.fmt.day_range(from, to - Duration::days(1)),
+            View::Week => {
+                let days = self.grid_days();
+                self.fmt.day_range(days.first().copied().unwrap_or(from), days.last().copied().unwrap_or(to - Duration::days(1)))
+            }
             View::Month => self.fmt.month_year(self.anchor),
             View::Agenda => "Agenda: from today".to_string().replace("today", if self.anchor == self.today { "today" } else { "here" }),
             View::Tasks => self.tasks_title(),
@@ -374,6 +488,9 @@ impl Page {
     pub fn goto(&mut self, d: NaiveDate) {
         self.anchor = d;
         self.mini = d.with_day(1).unwrap_or(d);
+        self.free_start = None;
+        self.wheel_acc = 0.0;
+        self.agenda_days = crate::calendar::AGENDA_DAYS;
         self.scroll_reset();
     }
 
@@ -386,14 +503,24 @@ impl Page {
         self.ask = None;
         self.ctx = None;
         self.rsvp_focus = false;
+        self.free_start = None;
+        self.wheel_acc = 0.0;
+        self.agenda_days = crate::calendar::AGENDA_DAYS;
+        self.unpeek();
         self.scroll_reset();
     }
 
     /// How far the grid or list is scrolled (a scroll cancels a running blend).
     pub fn scroll_key(&self) -> f32 { self.scroll }
 
+    /// The grid opens at the top of limited hours, else an hour above Day starts at (07:00 for
+    /// the default 08:00, as the mockups); the lists at their top.
     fn scroll_reset(&mut self) {
-        self.scroll = match self.view { View::Day | View::Week => FIRST_HOUR as f32 * HOUR, _ => 0.0 };
+        self.scroll = match self.view {
+            View::Day | View::Week if self.limited() && !self.all_hours => 0.0,
+            View::Day | View::Week => (self.day_start - 1).max(0) as f32 * HOUR,
+            _ => 0.0,
+        };
         self.scroll_set = false;
     }
 
@@ -583,6 +710,13 @@ impl Page {
             Hit::DetailsEdit => "Edit the event".into(),
             Hit::DetailsMore => "Delete the event".into(),
             Hit::TaskClose => "Close".into(),
+            // Bulwark AllHoursToggle and HiddenEventsIndicator (display-hours-controls.tsx)
+            Hit::AllHours if self.all_hours => format!("Show {}\u{2013}{} only", fmt_hour(self.hour_from, self.h12), fmt_hour(self.hour_to, self.h12)),
+            Hit::AllHours => "Show all hours".into(),
+            Hit::Hidden(d, before) => {
+                let n = self.hidden_of(*d, *before).0;
+                format!("{n} {} {}", if n == 1 { "event" } else { "events" }, if *before { "earlier" } else { "later" })
+            }
             _ => return None,
         };
         Some((format!("{h:?}"), text, r))
@@ -598,11 +732,13 @@ impl Page {
                 if inside { let was = self.hover.take().is_some(); return c || was; }
             }
         }
+        let geo = Geo { body: self.grid_body, scroll: self.scroll, hour_h: self.hour_h, hours: self.grid_hours() };
         if let Some(d) = self.drag.as_mut() {
             if !d.moved && ((x - d.from.0).abs() > DRAG_PX || (y - d.from.1).abs() > DRAG_PX) { d.moved = true; }
             if d.moved {
-                let target = Self::drop_at(&self.view, &self.cols, self.grid_body, self.scroll, d, x, y);
+                let target = Self::drop_at(&self.view, &self.cols, geo, d, x, y);
                 d.to = target;
+                self.unpeek();
                 return true;
             }
             return false;
@@ -610,23 +746,100 @@ impl Page {
         let h = self.hit(x, y);
         let changed = h != self.hover;
         self.hover = h;
-        changed
+        let peeked = self.peek_follow();
+        changed || peeked
+    }
+
+    // ---------------- the hover preview (Event hover preview) ----------------
+
+    /// The preview follows the pointer (Bulwark calendar-app.tsx:1016 handleHoverEvent): off
+    /// shows none; Instant shows the event under the pointer at once; a delay waits for the
+    /// window's timer (`take_peek_arm`, `peek_fire`). None over a dialog, a menu or a drag, nor for
+    /// the event whose details are open. True when the drawn preview changed.
+    fn peek_follow(&mut self) -> bool {
+        let quiet = self.hover_delay < 0 || self.modal() || self.ctx.is_some() || self.menu.is_some() || self.drag.as_ref().is_some_and(|d| d.moved);
+        let ev = match &self.hover { Some(Hit::Event(id)) if !quiet => Some(id.clone()), _ => None }
+            .filter(|id| !(self.details.is_some() && self.sel.as_deref() == Some(id.as_str())));
+        if ev == self.peek { self.peek_wait = None; return false; }
+        if ev.is_none() { return self.unpeek(); }
+        if self.hover_delay == 0 { self.peek = ev; self.peek_wait = None; return true; }
+        if self.peek_wait != ev { self.peek_wait = ev; self.peek_arm = true; }
+        let had = self.peek.take().is_some();
+        had
+    }
+
+    /// No preview, and none waiting. True when one was drawn.
+    fn unpeek(&mut self) -> bool {
+        self.peek_wait = None;
+        self.peek_arm = false;
+        self.peek.take().is_some()
+    }
+
+    /// The delay to wait before the preview, once for each event the pointer comes to rest on:
+    /// the window arms its timer with it and calls [`Page::peek_fire`].
+    pub fn take_peek_arm(&mut self) -> Option<u64> {
+        if !std::mem::take(&mut self.peek_arm) || self.peek_wait.is_none() { return None; }
+        Some(self.hover_delay.max(0) as u64)
+    }
+
+    /// The delay is over: the event the pointer still rests on is previewed. True when it shows.
+    pub fn peek_fire(&mut self) -> bool {
+        let Some(id) = self.peek_wait.take() else { return false };
+        if self.hover != Some(Hit::Event(id.clone())) || self.hover_delay < 0 || self.modal() || self.ctx.is_some() || self.menu.is_some() { return false; }
+        self.peek = Some(id);
+        true
     }
 
     /// Where an event dragged to the pointer lands: its new start, snapped.
-    fn drop_at(view: &View, cols: &[(NaiveDate, Rect)], body: Rect, scroll: f32, d: &Drag, x: f32, y: f32) -> Option<NaiveDateTime> {
+    fn drop_at(view: &View, cols: &[(NaiveDate, Rect)], g: Geo, d: &Drag, x: f32, y: f32) -> Option<NaiveDateTime> {
         let col = cols.iter().find(|(_, r)| x >= r.x && x < r.right())?;
         match view {
             View::Month => Some(col.0.and_time(d.start.time())),
             _ if d.all_day => Some(col.0.and_hms_opt(0, 0, 0)?),
             // a timed event dropped on the all-day strip keeps its time
-            _ if y < body.y => Some(col.0.and_time(d.start.time())),
+            _ if y < g.body.y => Some(col.0.and_time(d.start.time())),
             _ => {
-                let mins = (((y - d.grab_dy - body.y + scroll) / HOUR * 60.0).round() as i64).clamp(0, 24 * 60 - SNAP_MIN);
+                let (h0, h1) = (g.hours.0 as i64 * 60, g.hours.1 as i64 * 60);
+                let mins = (((y - d.grab_dy - g.body.y + g.scroll) / g.hour_h * 60.0).round() as i64 + h0).clamp(h0, h1 - SNAP_MIN);
                 let mins = (mins / SNAP_MIN) * SNAP_MIN;
                 Some(col.0.and_hms_opt(0, 0, 0)? + Duration::minutes(mins))
             }
         }
+    }
+
+    /// The timed events of day `d` wholly above (`before`) or below the shown hours: how many,
+    /// and the start (minutes) of the earliest (Bulwark partitionByDisplayHours,
+    /// lib/calendar-display-range.ts:65).
+    fn hidden_of(&self, d: NaiveDate, before: bool) -> (usize, Option<i64>) {
+        if !self.limited() || self.all_hours { return (0, None); }
+        let (m0, m1) = (self.hour_from as i64 * 60, self.hour_to as i64 * 60);
+        let mut n = 0;
+        let mut first: Option<i64> = None;
+        for o in self.visible().into_iter().filter(|o| timed_on(o, d)) {
+            let (s, e) = span_mins(o);
+            if (before && e <= m0) || (!before && s >= m1) {
+                n += 1;
+                first = Some(first.map_or(s, |f| f.min(s)));
+            }
+        }
+        (n, first)
+    }
+
+    /// Shows the whole day and scrolls to `mins` (Bulwark revealMinutes).
+    fn reveal(&mut self, mins: i64) {
+        self.all_hours = true;
+        self.scroll = ((mins as f32 / 60.0 - 0.5) * HOUR).max(0.0);
+        self.scroll_set = true;
+    }
+
+    /// The gutter's switch: the whole day or the set hours, the time at the top kept in place.
+    fn toggle_all_hours(&mut self) {
+        let (h0, _) = self.grid_hours();
+        let top = h0 as f32 * 60.0 + self.scroll / self.hour_h.max(1.0) * 60.0;
+        self.all_hours = !self.all_hours;
+        let (n0, _) = self.grid_hours();
+        self.scroll = ((top - n0 as f32 * 60.0) / 60.0 * HOUR).max(0.0);
+        self.scroll_set = true;
     }
 
     pub fn press(&mut self, x: f32, y: f32, clicks: u8) -> Act {
@@ -660,6 +873,7 @@ impl Page {
     }
 
     fn press_page(&mut self, x: f32, y: f32, clicks: u8) -> Act {
+        self.unpeek();
         let h = self.hit(x, y);
         self.pressed = h.clone();
         self.task_focus = matches!(h, Some(Hit::TaskAdd));
@@ -745,6 +959,12 @@ impl Page {
                 }
             }
             Hit::Rsvp(i) => self.rsvp_answer(i),
+            Hit::AllHours => { self.toggle_all_hours(); Act::Redraw }
+            Hit::Hidden(d, before) => {
+                let first = self.hidden_of(d, before).1.unwrap_or(if before { 0 } else { self.hour_to as i64 * 60 });
+                self.reveal(first);
+                Act::Redraw
+            }
             Hit::MiniPrev => { self.mini_step(-1); Act::Redraw }
             Hit::MiniNext => { self.mini_step(1); Act::Redraw }
             Hit::MiniDay(d) => { self.goto(d); if self.view == View::Month { self.view = View::Day; } Act::Range }
@@ -822,22 +1042,68 @@ impl Page {
         }
     }
 
-    pub fn wheel(&mut self, dy: f32) -> bool {
-        if self.editor.is_some() || self.ask.is_some() { return false; }
+    /// The wheel or a touchpad: `dy` down, `dx` forward (later dates), px. The lists and the
+    /// hours scroll; with Free scrolling on (Bulwark calendarFreeScroll, calendar-app.tsx:525) the
+    /// month moves a week at a time, a sideways scroll moves the Day and Week views a day at a
+    /// time, and the agenda grows by 30 days at its end. Off, they move only with the arrows.
+    pub fn wheel(&mut self, dx: f32, dy: f32) -> Act {
+        if self.editor.is_some() || self.ask.is_some() { return Act::None; }
+        let peeked = self.unpeek();
         if self.view == View::Tasks {
-            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return tp.wheel(dy); }
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return if tp.wheel(dy) { Act::Redraw } else { Act::None }; }
         }
+        let sideways = dx.abs() > dy.abs();
+        if self.free_scroll && (self.view == View::Month && !sideways || matches!(self.view, View::Day | View::Week) && sideways) {
+            self.wheel_acc += if sideways { dx } else { dy };
+            let steps = (self.wheel_acc / FREE_STEP).trunc() as i64;
+            if steps == 0 { return if peeked { Act::Redraw } else { Act::None }; }
+            self.wheel_acc -= steps as f32 * FREE_STEP;
+            self.free_step(steps);
+            return Act::Range;
+        }
+        if sideways { return if peeked { Act::Redraw } else { Act::None }; }
         let max = match self.view {
-            View::Day | View::Week => 24.0 * HOUR - self.grid_body.h.max(0.0),
+            View::Day | View::Week => { let (h0, h1) = self.grid_hours(); (h1 - h0) as f32 * self.hour_h - self.grid_body.h.max(0.0) }
             View::Agenda => (self.agenda.len() as f32 * 54.0 + 40.0 - self.content.h + HEAD_H).max(0.0),
             View::Tasks => (self.tasks.len() as f32 * 46.0 + 200.0 - self.content.h).max(0.0),
             View::Month => 0.0,
         };
+        // the agenda's end: free scrolling reads the next 30 days
+        if self.free_scroll && self.view == View::Agenda && dy > 0.0 && self.scroll >= max.max(0.0) - 0.5 && self.agenda_days < 366 {
+            self.agenda_days += crate::calendar::AGENDA_DAYS;
+            return Act::Range;
+        }
         let s = (self.scroll + dy).clamp(0.0, max.max(0.0));
         let changed = s != self.scroll;
         self.scroll = s;
         self.scroll_set = true;
-        changed
+        if changed || peeked { Act::Redraw } else { Act::None }
+    }
+
+    /// A free scroll of `n` steps: a week of the month grid, a day of the Day or Week view.
+    fn free_step(&mut self, n: i64) {
+        match self.view {
+            View::Month => {
+                let s = self.range().0 + Duration::days(7 * n);
+                self.free_start = Some(s);
+                // the month the grid mostly shows: its third row
+                self.anchor = s + Duration::days(17);
+                self.mini = self.anchor.with_day(1).unwrap_or(self.anchor);
+            }
+            View::Week => {
+                let s = self.range().0 + Duration::days(n);
+                self.free_start = Some(s);
+                self.anchor = s;
+                self.mini = s.with_day(1).unwrap_or(s);
+            }
+            _ => {
+                let d = self.anchor + Duration::days(n);
+                self.anchor = d;
+                self.mini = d.with_day(1).unwrap_or(d);
+            }
+        }
+        self.sel = None;
+        self.details = None;
     }
 
     // ---------------- keys ----------------
@@ -953,10 +1219,37 @@ impl Page {
             p.frame(br, 6.0, pal.popup, pal.line);
             p.text_center(Face::Ui, m.text_small, br, b, pal.text);
         }
+        self.draw_peek(p, pal, m);
         self.draw_menu(p, pal, m);
         if let Some(menu) = self.ctx.as_mut() { menu.draw_in(p, pal, win); }
         if let Some(ed) = self.editor.as_mut() { ed.draw(p, pal, win, m, focused, self.today); }
         self.draw_ask(p, pal, m);
+    }
+
+    /// The hover preview of an event (Event hover preview): a card beside it with its title,
+    /// when, place and calendar (Bulwark's detail popover on hover). Gone when the event is.
+    fn draw_peek(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
+        let Some(id) = self.peek.clone() else { return };
+        let (Some(o), Some(at)) = (self.occ(&id).cloned(), self.hits.iter().find(|(h, _)| *h == Hit::Event(id.clone())).map(|(_, r)| *r)) else { self.peek = None; return };
+        let cal = self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.clone()).unwrap_or_default();
+        let w = 280.0;
+        let lines = 2 + usize::from(!o.location.is_empty()) + usize::from(!cal.is_empty());
+        let h = 20.0 + 22.0 + (lines - 1) as f32 * 20.0;
+        let area = self.content;
+        let x = if at.right() + 8.0 + w <= area.right() - 8.0 { at.right() + 8.0 } else { (at.x - 8.0 - w).max(area.x + 8.0) };
+        let y = at.y.clamp(area.y + HEAD_H, (area.bottom() - h - 8.0).max(area.y + HEAD_H));
+        let r = Rect::new(x.round(), y.round(), w, h);
+        crate::ui::elevation::mid(p, r, 8.0, pal.dark);
+        p.frame(r, 8.0, pal.popup, pal.line);
+        let c = self.color_of_occ(&o);
+        p.rbox(Rect::new(r.x + 14.0, r.y + 16.0, 10.0, 10.0), 5.0, c);
+        let tx = r.x + 32.0;
+        let tw = r.right() - tx - 12.0;
+        p.text(Face::Semibold, m.text, tx, r.y + 21.0, &o.title, pal.text, tw);
+        let mut y = r.y + 21.0 + 22.0;
+        p.text(Face::Ui, m.text_small, tx, y, &self.fmt.when(&o), pal.muted, tw);
+        if !o.location.is_empty() { y += 20.0; p.text(Face::Ui, m.text_small, tx, y, &o.location, pal.muted, tw); }
+        if !cal.is_empty() { y += 20.0; p.text(Face::Ui, m.text_small, tx, y, &cal, pal.muted, tw); }
     }
 
     fn icon_btn(&mut self, p: &mut Painter, pal: &Palette, r: Rect, icon: &str, hit: Hit, on: bool) {
@@ -1082,9 +1375,20 @@ impl Page {
         let pv = Rect::new(nx.x - 28.0, head.y, 28.0, 28.0);
         self.icon_btn(p, pal, pv, icons::CHEV_LEFT, Hit::MiniPrev, false);
         self.icon_btn(p, pal, nx, icons::CHEV_RIGHT, Hit::MiniNext, false);
-        // the mini month: weekday letters, six weeks
-        let grid = Rect::new(area.x + 8.0, head.bottom() + 4.0, (area.w - 16.0).max(0.0), 0.0);
+        // the mini month: weekday letters, six weeks; Show week numbers adds a narrow column of
+        // them before the days (Bulwark mini-calendar.tsx:232)
+        let full = Rect::new(area.x + 8.0, head.bottom() + 4.0, (area.w - 16.0).max(0.0), 0.0);
+        let wn_w = if self.week_numbers { 22.0 } else { 0.0 };
+        let grid = Rect::new(full.x + wn_w, full.y, (full.w - wn_w).max(0.0), 0.0);
         let cw = grid.w / 7.0;
+        if self.week_numbers {
+            let first = week_start(self.mini, self.first_dow);
+            for row in 0..6 {
+                // the ISO week the row's Thursday-side days belong to
+                let wk = (first + Duration::days(row * 7 + 3)).iso_week().week();
+                p.text_center(Face::Ui, 10.5, Rect::new(full.x, grid.y + 24.0 + row as f32 * 30.0, wn_w, 28.0), &wk.to_string(), pal.faint);
+            }
+        }
         let letters = ["S", "M", "T", "W", "T", "F", "S"];
         for c in 0..7 {
             let l = letters[((self.first_dow as usize) + c) % 7];
@@ -1167,8 +1471,7 @@ impl Page {
     // ---------------- the time grid (Day and Week) ----------------
 
     fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, keyed: bool) {
-        let (from, to) = self.range();
-        let days: Vec<NaiveDate> = (0..(to - from).num_days()).map(|i| from + Duration::days(i)).collect();
+        let days = self.grid_days();
         let n = days.len().max(1);
         let det_w = if self.view == View::Day && self.details.is_some() && body.w > 820.0 { DETAILS_W } else { 0.0 };
         let main = Rect::new(body.x, body.y, body.w - det_w, body.h);
@@ -1189,6 +1492,11 @@ impl Page {
             p.text_center(if today { Face::Semibold } else { Face::Ui }, 22.0, dd, &d.day().to_string(), if today { pal.on_accent } else { pal.text });
             self.hits.push((Hit::DayHead(*d), Rect::new(cell.x, cell.y, cell.w, cell.h)));
         }
+        // limited hours: the gutter's switch between them and the whole day (Bulwark AllHoursToggle)
+        if self.limited() {
+            let b = Rect::new(main.x + ((GUTTER - 28.0) / 2.0).floor(), head.bottom() - 34.0, 28.0, 28.0);
+            self.icon_btn(p, pal, b, if self.all_hours { icons::FOLD_V } else { icons::UNFOLD_V }, Hit::AllHours, self.all_hours);
+        }
         // the all-day row: chips stacked per day
         let ad_rows = days.iter().map(|d| vis.iter().filter(|o| (o.all_day || o.end - o.start >= Duration::days(1)) && o.start.date() <= *d && crate::calendar::covers_last(o) >= *d).count()).max().unwrap_or(0);
         let ad_h = (ad_rows as f32 * (CHIP_H + 2.0) + 6.0).max(ALLDAY_MIN);
@@ -1202,57 +1510,88 @@ impl Page {
             let mut y = cell.y + 3.0;
             for o in vis.iter().filter(|o| (o.all_day || o.end - o.start >= Duration::days(1)) && o.start.date() <= *d && crate::calendar::covers_last(o) >= *d) {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                self.draw_chip(p, pal, r, o, m);
+                self.draw_chip(p, pal, r, o, m, false);
                 y += CHIP_H + 2.0;
             }
         }
-        // the hours
+        // the hours: the set range (or the whole day), rows grown to fill a taller pane
         let grid = Rect::new(main.x, ad.bottom(), main.w, (main.bottom() - ad.bottom()).max(0.0));
         self.grid_body = grid;
-        let max = (24.0 * HOUR - grid.h).max(0.0);
+        let (h0, h1) = self.grid_hours();
+        let hh = fill_hour(HOUR, grid.h, h1 - h0);
+        self.hour_h = hh;
+        let (m0, m1) = (h0 as i64 * 60, h1 as i64 * 60);
+        let max = ((h1 - h0) as f32 * hh - grid.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
+        let scroll = self.scroll;
+        let y_at = |mins: i64| grid.y + (mins - m0) as f32 / 60.0 * hh - scroll;
         let clip = p.clip(grid);
-        for h in 0..24 {
-            let y = grid.y + h as f32 * HOUR - self.scroll;
-            if y + HOUR < grid.y || y > grid.bottom() { continue; }
+        for h in h0..h1 {
+            let y = y_at(h as i64 * 60);
+            if y + hh < grid.y || y > grid.bottom() { continue; }
             p.fill(Rect::new(x0, y, main.w - GUTTER, 1.0), pal.line);
-            if h > 0 && y > grid.y + 4.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y, &fmt_hour(h, self.h12), pal.faint); }
+            if h > h0 && y > grid.y + 4.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y, &fmt_hour(h, self.h12), pal.faint); }
+            // limited hours: their first hour is named under its line, so the grid says where it starts
+            else if h == h0 && h0 > 0 && (y - grid.y).abs() < 1.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y + 9.0, &fmt_hour(h, self.h12), pal.faint); }
         }
-        let working = [1u32, 2, 3, 4, 5];
+        let end_y = y_at(m1);
+        if h1 < 24 && end_y < grid.bottom() { p.fill(Rect::new(x0, end_y, main.w - GUTTER, 1.0), pal.line); }
+        let working = self.working.clone();
+        let cut = self.limited() && !self.all_hours;
         for (i, d) in days.iter().enumerate() {
             let col = Rect::new(x0 + i as f32 * colw, grid.y, colw, grid.h);
             p.fill(Rect::new(col.x, col.y, 1.0, col.h), pal.line);
+            // the days outside Working days are shaded (the week; one day has nothing to tell apart)
             let dow = d.weekday().num_days_from_sunday();
             if !working.contains(&dow) && n > 1 { p.fill_a(col, pal.text, 0.025); }
             self.cols.push((*d, Rect::new(col.x, grid.y, col.w, grid.h)));
             // empty slots take a double click (a new event on that hour)
-            let slot_hits = (0..24).map(|h| (Hit::Slot(d.and_hms_opt(h, 0, 0).unwrap()), Rect::new(col.x, grid.y + h as f32 * HOUR - self.scroll, col.w, HOUR))).collect::<Vec<_>>();
+            let slot_hits = (h0..h1).map(|h| (Hit::Slot(d.and_hms_opt(h as u32, 0, 0).unwrap()), Rect::new(col.x, y_at(h as i64 * 60), col.w, hh))).collect::<Vec<_>>();
             for (h, r) in slot_hits { if r.bottom() > grid.y && r.y < grid.bottom() { self.hits.push((h, r)); } }
-            // timed events: side by side only inside a group of events that overlap
-            let day: Vec<&Occ> = vis.iter().filter(|o| !o.all_day && o.end - o.start < Duration::days(1) && o.start.date() == *d).collect();
+            // timed events: side by side only inside a group of events that overlap; with limited
+            // hours what lies wholly outside them is counted by a marker, the rest clipped
+            let day: Vec<&Occ> = vis.iter().filter(|o| timed_on(o, *d))
+                .filter(|o| { let (s, e) = span_mins(o); !cut || (e > m0 && s < m1) }).collect();
             let lanes = crate::calendar::overlap_layout(&day);
             for (k, o) in day.iter().enumerate() {
-                let mins = (o.start.hour() * 60 + o.start.minute()) as f32;
-                let dur = ((o.end - o.start).num_minutes() as f32).max(15.0);
-                let top = grid.y + mins / 60.0 * HOUR - self.scroll;
-                let h = (dur / 60.0 * HOUR - 2.0).max(18.0);
+                let (s, _) = span_mins(o);
+                let e = s + ((o.end - o.start).num_minutes()).max(15);
+                let (cs, ce) = if cut { (s.max(m0), e.min(m1)) } else { (s, e) };
+                let top = y_at(cs);
+                let h = (((ce - cs).max(15)) as f32 / 60.0 * hh - 2.0).max(18.0);
                 let (lx, lw) = lane_rect(col.x, col.w, lanes[k]);
                 let r = Rect::new(lx, top, lw, h);
                 if r.bottom() < grid.y || r.y > grid.bottom() { continue; }
                 self.draw_block(p, pal, r, o, m);
             }
+            for before in [true, false] {
+                let (count, _) = self.hidden_of(*d, before);
+                if count == 0 { continue; }
+                let label = count.to_string();
+                let w = (p.measure(Face::Semibold, 10.5, &label) + 26.0).min(col.w - 6.0);
+                let y = if before { y_at(m0) + 3.0 } else { end_y - 21.0 };
+                let r = Rect::new((col.cx() - w / 2.0).round(), y, w, 18.0);
+                let hot = self.hover == Some(Hit::Hidden(*d, before));
+                p.rbox(r, 9.0, if hot { pal.hover } else { mix(pal.page, pal.text, 0.08) });
+                p.icon(if before { icons::UP } else { icons::DOWN }, 12.0, r.x + 12.0, r.cy(), if hot { pal.text } else { pal.muted });
+                p.text(Face::Semibold, 10.5, r.x + 20.0, r.cy(), &label, if hot { pal.text } else { pal.muted }, r.right() - r.x - 22.0);
+                self.hits.push((Hit::Hidden(*d, before), r));
+            }
             if *d == self.today {
-                let y = grid.y + (self.now.hour() * 60 + self.now.minute()) as f32 / 60.0 * HOUR - self.scroll;
-                p.fill(Rect::new(col.x, y - 1.0, col.w, 2.0), pal.danger);
-                p.rbox(Rect::new(col.x - 5.0, y - 5.0, 10.0, 10.0), 5.0, pal.danger);
+                let nm = (self.now.hour() * 60 + self.now.minute()) as i64;
+                if nm >= m0 && nm <= m1 {
+                    let y = y_at(nm);
+                    p.fill(Rect::new(col.x, y - 1.0, col.w, 2.0), pal.danger);
+                    p.rbox(Rect::new(col.x - 5.0, y - 5.0, 10.0, 10.0), 5.0, pal.danger);
+                }
             }
         }
         // a drag's landing
         if let Some(d) = self.drag.as_ref().filter(|d| d.moved) {
             if let Some(to) = d.to {
                 if let Some((_, col)) = self.cols.iter().find(|(day, _)| *day == to.date()) {
-                    let mins = (to.hour() * 60 + to.minute()) as f32;
-                    let r = if d.all_day { Rect::new(col.x + 4.0, ad.y + 3.0, col.w - 8.0, CHIP_H) } else { Rect::new(col.x + 2.0, grid.y + mins / 60.0 * HOUR - self.scroll, col.w - 6.0, (d.dur.num_minutes() as f32 / 60.0 * HOUR - 2.0).max(18.0)) };
+                    let mins = (to.hour() * 60 + to.minute()) as i64;
+                    let r = if d.all_day { Rect::new(col.x + 4.0, ad.y + 3.0, col.w - 8.0, CHIP_H) } else { Rect::new(col.x + 2.0, y_at(mins), col.w - 6.0, (d.dur.num_minutes() as f32 / 60.0 * hh - 2.0).max(18.0)) };
                     p.frame(r, 4.0, mix(pal.page, pal.accent, 0.25), pal.accent);
                 }
             }
@@ -1261,12 +1600,15 @@ impl Page {
         if det_w > 0.0 { self.draw_details(p, pal, Rect::new(body.right() - det_w, body.y, det_w, body.h), m, keyed); }
     }
 
+    /// An event's fill and its bar or text ink: the tint and the calendar colour (Light event
+    /// colors, the mockups' `.ev`), or the colour itself with readable text on it (`.ev.solid`;
+    /// Bulwark eventFillStyle, event-card.tsx:93).
     fn event_ink(&self, pal: &Palette, c: Rgb) -> (Rgb, Rgb) {
-        let _ = pal;
-        (mix(pal.page, c, 0.16), c)
+        if self.tinted { (mix(pal.page, c, 0.16), c) } else { (c, on_color(c)) }
     }
 
-    /// An event of the time grid: tinted, a bar on its left, its title and time.
+    /// An event of the time grid: tinted, a bar on its left, its title and time (solid when
+    /// Light event colors is off: no bar, the text on the colour).
     /// Whether event `id` is a right-click menu's target just now.
     fn ctx_target(&self, id: &str) -> bool { self.ctx.is_some() && self.ctx_for.as_deref() == Some(id) }
 
@@ -1274,21 +1616,26 @@ impl Page {
         let c = self.color_of_occ(o);
         let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == o.id);
-        let (bg, bar) = self.event_ink(pal, c);
+        let (bg, ink) = self.event_ink(pal, c);
         if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
         p.rbox(r, 4.0, if dragging { mix(pal.page, c, 0.06) } else { bg });
-        p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, bar);
-        if sel { p.frame(r, 4.0, bg, c); p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, bar); }
+        if self.tinted {
+            p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, ink);
+            if sel { p.frame(r, 4.0, bg, c); p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, ink); }
+        } else if sel {
+            p.frame(r, 4.0, bg, mix(c, pal.text, 0.45));
+        }
+        let (title_ink, sub_ink) = if self.tinted || dragging { (pal.text, pal.muted) } else { (ink, mix(c, ink, 0.85)) };
         let clip = p.clip(r);
         let tx = r.x + 8.0;
         let mut ty = r.y + 11.0;
         let w = r.w - 12.0;
-        p.text(Face::Semibold, m.text_small, tx, ty, &o.title, pal.text, w);
+        p.text(Face::Semibold, m.text_small, tx, ty, &o.title, title_ink, w);
         if r.h >= 34.0 {
             ty += 15.0;
             let range = self.fmt.time_range(o.start, o.end);
             let sub = if o.location.is_empty() { range } else { format!("{range} \u{b7} {}", o.location) };
-            p.text(Face::Ui, 11.5, tx, ty, &sub, pal.muted, w);
+            p.text(Face::Ui, 11.5, tx, ty, &sub, sub_ink, w);
         }
         p.restore(clip);
         self.hits.push((Hit::Event(o.id.clone()), r));
@@ -1302,30 +1649,51 @@ impl Page {
 
     /// A chip of the month grid or the all-day row: the calendar's colour at the tint the timed
     /// blocks use, the text in the page's ink (readable in light and dark). An all-day event
-    /// carries the blocks' bar on its left, a timed one a dot (and its time).
-    fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics) {
+    /// carries the blocks' bar on its left, a timed one a dot (and its time). Light event colors
+    /// off: the colour itself, the text on it. `month`: a chip of the month grid, where Timed
+    /// events in month view may draw a one-day timed event as coloured text or a dot and text,
+    /// with no fill (Bulwark EventCard "span", event-card.tsx:363).
+    fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics, month: bool) {
         let c = self.color_of_occ(o);
         let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
-        let (bg, bar) = self.event_ink(pal, c);
-        p.rbox(r, 4.0, bg);
-        if sel { p.frame(r, 4.0, bg, c); }
-        let mut x = r.x + 6.0;
-        if o.all_day {
-            p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, bar);
-            x = r.x + 9.0;
-            if o.kind == 2 {
-                p.icon(icons::USER, 12.0, x + 6.0, r.cy(), c);
-                x += 18.0;
-            }
-        } else {
-            p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c);
-            x += 12.0;
-            if self.month_time {
+        let one_day_timed = !o.all_day && o.kind == 0 && o.end - o.start < Duration::days(1) && (o.end - Duration::seconds(1)).date() <= o.start.date();
+        let style = if month && one_day_timed { self.month_style } else { 0 };
+        if style != 0 {
+            // no fill: the hover's, the selection's ring
+            if sel { p.frame(r, 4.0, pal.page, c); }
+            else if self.hover == Some(Hit::Event(o.id.clone())) { p.rbox(r, 4.0, pal.hover); }
+            let mut x = r.x + 6.0;
+            if style == 2 { p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), 4.0, c); x += 13.0; }
+            // the time where there is room for it (Bulwark @min-[5.5rem])
+            if r.w >= 88.0 {
                 let t = self.fmt.time(o.start);
                 x += p.text(Face::Ui, 11.5, x, r.cy(), &t, pal.muted, r.right() - x) + 5.0;
             }
+            let ink = if style == 1 { mix(pal.text, c, 0.55) } else { pal.text };
+            p.text(Face::Semibold, 11.5, x, r.cy(), &o.title, ink, (r.right() - x - 4.0).max(0.0));
+            self.hits.push((Hit::Event(o.id.clone()), r));
+            return;
         }
-        p.text(Face::Ui, 11.5, x, r.cy(), &o.title, pal.text, (r.right() - x - 4.0).max(0.0));
+        let (bg, ink) = self.event_ink(pal, c);
+        let text_ink = if self.tinted { pal.text } else { ink };
+        p.rbox(r, 4.0, bg);
+        if sel { p.frame(r, 4.0, bg, if self.tinted { c } else { mix(c, pal.text, 0.45) }); }
+        let mut x = r.x + 6.0;
+        if o.all_day {
+            if self.tinted { p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, ink); }
+            x = r.x + 9.0;
+            if o.kind == 2 {
+                p.icon(icons::USER, 12.0, x + 6.0, r.cy(), if self.tinted { c } else { ink });
+                x += 18.0;
+            }
+        } else {
+            if self.tinted { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c); x += 12.0; }
+            if self.month_time {
+                let t = self.fmt.time(o.start);
+                x += p.text(Face::Ui, 11.5, x, r.cy(), &t, if self.tinted { pal.muted } else { mix(c, ink, 0.85) }, r.right() - x) + 5.0;
+            }
+        }
+        p.text(Face::Ui, 11.5, x, r.cy(), &o.title, text_ink, (r.right() - x - 4.0).max(0.0));
         self.hits.push((Hit::Event(o.id.clone()), r));
         let _ = m;
     }
@@ -1342,8 +1710,7 @@ impl Page {
         let lbar = |p: &mut Painter, x: f32, cy: f32, w: f32, h: f32| if let Some(c) = c { bar(p, c, x, cy, w, h); };
         match self.view {
             View::Day | View::Week => {
-                let (from, to) = self.range();
-                let n = ((to - from).num_days().max(1)) as usize;
+                let n = self.grid_days().len().max(1);
                 let colw = ((body.w - GUTTER) / n as f32).floor().max(40.0);
                 let x0 = body.x + GUTTER;
                 p.fill(Rect::new(body.x, body.y + DAYS_H - 1.0, body.w, 1.0), pal.line);
@@ -1456,7 +1823,7 @@ impl Page {
             let mut y = cell.y + 4.0 + 24.0;
             for o in day.iter().take(k) {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                self.draw_chip(p, pal, r, o, m);
+                self.draw_chip(p, pal, r, o, m, true);
                 y += CHIP_H + 2.0;
             }
             if day.len() > k {
@@ -1811,6 +2178,9 @@ impl Page {
             "occurrences": self.occs.len(), "visible": self.visible().len(), "selected": self.sel,
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
             "tasks": self.tasks.len(), "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
+            "hours": [self.grid_hours().0, self.grid_hours().1], "all_hours": self.all_hours, "days": self.grid_days().iter().map(|d| d.to_string()).collect::<Vec<_>>(),
+            "tinted": self.tinted, "month_style": self.month_style, "free_scroll": self.free_scroll, "hover_delay": self.hover_delay, "peek": self.peek,
+            "scroll": self.scroll,
         })
     }
 }
@@ -1915,10 +2285,15 @@ mod tests {
         let d = Drag { id: "e".into(), start: day.and_hms_opt(9, 0, 0).unwrap(), dur: Duration::hours(1), all_day: false, grab_dy: 0.0, from: (0.0, 0.0), moved: true, to: None };
         // 10:07 at the pointer with the grid scrolled to 07:00: (y - 100 + 336) / 48 h
         let y = 100.0 + 3.0 * HOUR + 3.5 * 4.0 - FIRST_HOUR as f32 * HOUR + FIRST_HOUR as f32 * HOUR;
-        let t = Page::drop_at(&View::Week, &cols, body, FIRST_HOUR as f32 * HOUR, &d, 80.0, y).unwrap();
+        let geo = |scroll: f32| Geo { body, scroll, hour_h: HOUR, hours: (0, 24) };
+        let t = Page::drop_at(&View::Week, &cols, geo(FIRST_HOUR as f32 * HOUR), &d, 80.0, y).unwrap();
         assert_eq!(t.date(), day);
         assert_eq!(t.minute() % 15, 0);
-        assert!(Page::drop_at(&View::Week, &cols, body, 0.0, &d, 20.0, y).is_none(), "off the columns");
+        assert!(Page::drop_at(&View::Week, &cols, geo(0.0), &d, 20.0, y).is_none(), "off the columns");
+        // limited hours 08-20 in 50 px rows: the grid's top is 08:00, and a drop stays inside them
+        let lim = Geo { body, scroll: 0.0, hour_h: 50.0, hours: (8, 20) };
+        assert_eq!(Page::drop_at(&View::Week, &cols, lim, &d, 80.0, 100.0 + 2.0 * 50.0).unwrap(), day.and_hms_opt(10, 0, 0).unwrap());
+        assert_eq!(Page::drop_at(&View::Week, &cols, lim, &d, 80.0, 99.0 + 40.0 * 50.0).unwrap(), day.and_hms_opt(19, 45, 0).unwrap());
     }
 
     #[test]
@@ -1927,7 +2302,7 @@ mod tests {
         let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
         let cols = vec![(day, Rect::new(56.0, 100.0, 100.0, 500.0))];
         let d = Drag { id: "e".into(), start: day.and_hms_opt(9, 30, 0).unwrap(), dur: Duration::hours(1), all_day: false, grab_dy: 0.0, from: (0.0, 0.0), moved: true, to: None };
-        let t = Page::drop_at(&View::Week, &cols, body, 0.0, &d, 80.0, 90.0).unwrap();
+        let t = Page::drop_at(&View::Week, &cols, Geo { body, scroll: 0.0, hour_h: HOUR, hours: (0, 24) }, &d, 80.0, 90.0).unwrap();
         assert_eq!(t, day.and_hms_opt(9, 30, 0).unwrap());
     }
 
@@ -2111,5 +2486,179 @@ mod tests {
         assert_eq!(tp.summary()["list"], "B~c5", "a primary calendar is not offered");
         tp.set_list("B~c6");
         assert_eq!(tp.summary()["list"], "B~c6");
+    }
+
+    // ---------------- Settings > Calendar on the page ----------------
+
+    fn ev(id: &str, day: NaiveDate, h: u32, m: u32, mins: i64) -> Occ {
+        let start = day.and_hms_opt(h, m, 0).unwrap();
+        Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start, end: start + Duration::minutes(mins), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false }
+    }
+
+    fn prefs() -> CalPrefs {
+        CalPrefs { first_dow: 1, week_numbers: false, hour_from: 0, hour_to: 24, day_start: 8, hide_non_working: false, working: vec![1, 2, 3, 4, 5],
+            time_in_month: false, tinted: true, h12: false, month_timed: 0, free_scroll: true, hover_delay: 500, narrow_all_days: false,
+            tasks: true, tasks_on_calendar: true, birthdays: false }
+    }
+
+    /// Draws the page as the window would (1200 x 800, a 260 px sidebar): its hits are current.
+    fn drawn(p: &mut Page) {
+        let mut bmp = mdshared_text::Bitmap::new(1200, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        p.draw(&mut painter, &pal, Rect::new(0.0, 40.0, 260.0, 760.0), Rect::new(260.0, 40.0, 940.0, 760.0), Rect::new(0.0, 0.0, 1200.0, 800.0), &Metrics::DEFAULT, false);
+    }
+
+    #[test]
+    fn limited_hours_count_what_lies_outside_and_a_marker_shows_the_whole_day() {
+        let mut p = page();
+        let day = p.today;
+        p.occs = vec![ev("early", day, 6, 0, 60), ev("dawn", day, 5, 30, 30), ev("work", day, 9, 0, 60), ev("edge", day, 19, 30, 60), ev("late", day, 21, 0, 30)];
+        p.cals = vec![CalInfo { id: "a".into(), name: "A".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        p.apply_prefs(&CalPrefs { hour_from: 8, hour_to: 20, ..prefs() }, false);
+        assert_eq!(p.grid_hours(), (8, 20));
+        // Bulwark partitionByDisplayHours: wholly before or after is counted, an overlap is drawn
+        assert_eq!(p.hidden_of(day, true), (2, Some(5 * 60 + 30)));
+        assert_eq!(p.hidden_of(day, false), (1, Some(21 * 60)));
+        drawn(&mut p);
+        assert!(p.rect_of_event("work").is_some() && p.rect_of_event("edge").is_some(), "inside or reaching into the hours: drawn");
+        assert!(p.rect_of_event("early").is_none() && p.rect_of_event("late").is_none(), "outside: only counted");
+        // 12 hours fill the pane: rows taller than the minimum, no scrolling
+        assert!(p.hour_h > HOUR);
+        assert_eq!(p.scroll, 0.0);
+        // the marker above: the whole day, scrolled to the earliest hidden event
+        let r = p.hits.iter().find(|(h, _)| *h == Hit::Hidden(day, true)).map(|(_, r)| *r).expect("a marker above");
+        assert!(matches!(p.press(r.cx(), r.cy(), 1), Act::Redraw));
+        p.release(r.cx(), r.cy());
+        assert!(p.all_hours);
+        assert_eq!(p.grid_hours(), (0, 24));
+        assert_eq!(p.scroll, 5.0 * HOUR);
+        drawn(&mut p);
+        assert!(p.rect_of_event("early").is_some());
+        // the gutter's switch goes back to the set hours
+        let b = p.hits.iter().find(|(h, _)| *h == Hit::AllHours).map(|(_, r)| *r).expect("the switch");
+        p.press(b.cx(), b.cy(), 1);
+        p.release(b.cx(), b.cy());
+        assert!(!p.all_hours);
+        // not limited: no switch, no markers, and the grid opens an hour above Day starts at
+        let mut q = page();
+        q.apply_prefs(&CalPrefs { day_start: 10, ..prefs() }, false);
+        assert_eq!(q.scroll, 9.0 * HOUR);
+        q.occs = p.occs.clone();
+        q.cals = p.cals.clone();
+        drawn(&mut q);
+        assert!(!q.hits.iter().any(|(h, _)| matches!(h, Hit::AllHours | Hit::Hidden(..))));
+    }
+
+    #[test]
+    fn hidden_non_working_days_leave_the_week_and_only_the_week() {
+        let mut p = page();
+        p.apply_prefs(&CalPrefs { hide_non_working: true, working: vec![1, 2, 3], ..prefs() }, false);
+        let days: Vec<u32> = p.grid_days().iter().map(|d| d.weekday().num_days_from_sunday()).collect();
+        assert_eq!(days, vec![1, 2, 3]);
+        assert_eq!(p.title(), p.fmt.day_range(NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(), NaiveDate::from_ymd_opt(2026, 11, 25).unwrap()));
+        assert_eq!(p.range().1 - p.range().0, Duration::days(7), "the week's events are still read");
+        p.set_view(View::Day);
+        assert_eq!(p.grid_days().len(), 1);
+        // Bulwark resolveWorkingDays: none chosen, or all seven, keeps every day
+        assert_eq!(CalPrefs { hide_non_working: true, working: vec![], ..prefs() }.shown_weekdays(), None);
+        assert_eq!(CalPrefs { hide_non_working: true, working: (0..7).collect(), ..prefs() }.shown_weekdays(), None);
+        assert_eq!(CalPrefs { hide_non_working: false, working: vec![1], ..prefs() }.shown_weekdays(), None);
+    }
+
+    #[test]
+    fn free_scrolling_moves_the_month_by_weeks_and_the_week_by_days() {
+        let mut p = page();
+        p.apply_prefs(&prefs(), false);
+        p.set_view(View::Month);
+        let (from, _) = p.range();
+        assert!(matches!(p.wheel(0.0, FREE_STEP), Act::Range));
+        assert_eq!(p.range().0, from + Duration::days(7));
+        // two notches up: a week before where it began
+        p.wheel(0.0, -2.0 * FREE_STEP);
+        assert_eq!(p.range().0, from - Duration::days(7));
+        assert_eq!(p.title(), p.fmt.month_year(p.anchor));
+        // the arrows snap back to whole months
+        p.nav("today");
+        assert_eq!(p.range().0, from);
+        // the week: a sideways scroll moves a day; the wheel still scrolls the hours
+        p.set_view(View::Week);
+        let (wf, _) = p.range();
+        assert!(matches!(p.wheel(FREE_STEP, 0.0), Act::Range));
+        assert_eq!(p.range().0, wf + Duration::days(1));
+        assert!(!matches!(p.wheel(0.0, 10.0), Act::Range));
+        // the agenda reads 30 more days at its end
+        p.set_view(View::Agenda);
+        drawn(&mut p);
+        let (a0, a1) = p.range();
+        assert!(matches!(p.wheel(0.0, 10.0), Act::Range));
+        assert_eq!(p.range(), (a0, a1 + Duration::days(crate::calendar::AGENDA_DAYS)));
+        // off: none of it
+        let mut q = page();
+        q.apply_prefs(&CalPrefs { free_scroll: false, ..prefs() }, false);
+        q.set_view(View::Month);
+        let r = q.range();
+        assert!(matches!(q.wheel(0.0, FREE_STEP), Act::None));
+        assert_eq!(q.range(), r);
+        q.set_view(View::Week);
+        let r = q.range();
+        assert!(matches!(q.wheel(FREE_STEP, 0.0), Act::None));
+        assert_eq!(q.range(), r);
+        q.set_view(View::Agenda);
+        drawn(&mut q);
+        let r = q.range();
+        q.wheel(0.0, 10.0);
+        assert_eq!(q.range(), r);
+    }
+
+    #[test]
+    fn the_hover_preview_waits_its_delay_shows_at_once_or_never() {
+        let setup = |delay: i32| {
+            let mut p = page();
+            p.cals = vec![CalInfo { id: "a".into(), name: "A".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+            p.occs = vec![ev("e", p.today, 9, 0, 60)];
+            p.apply_prefs(&CalPrefs { hover_delay: delay, ..prefs() }, false);
+            drawn(&mut p);
+            let r = p.rect_of_event("e").unwrap();
+            (p, r)
+        };
+        // delay-2s: the window's timer gets 2 s, then the preview shows
+        let (mut p, r) = setup(2000);
+        p.pointer_move(r.cx(), r.cy());
+        assert_eq!(p.peek, None);
+        assert_eq!(p.take_peek_arm(), Some(2000));
+        assert_eq!(p.take_peek_arm(), None, "armed once per rest");
+        assert!(p.peek_fire());
+        assert_eq!(p.peek.as_deref(), Some("e"));
+        // leaving the event takes it away; a timer that fires late shows nothing
+        p.pointer_move(5.0, 5.0);
+        assert_eq!(p.peek, None);
+        assert!(!p.peek_fire());
+        // Instant: at once, no timer
+        let (mut p, r) = setup(0);
+        p.pointer_move(r.cx(), r.cy());
+        assert_eq!(p.peek.as_deref(), Some("e"));
+        assert_eq!(p.take_peek_arm(), None);
+        // a press takes it away
+        p.press(r.cx(), r.cy(), 1);
+        assert_eq!(p.peek, None);
+        // Disabled: never
+        let (mut p, r) = setup(-1);
+        p.pointer_move(r.cx(), r.cy());
+        assert_eq!(p.take_peek_arm(), None);
+        assert!(!p.peek_fire());
+        assert_eq!(p.peek, None);
+    }
+
+    #[test]
+    fn light_colours_tint_and_solid_colours_fill() {
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let mut p = page();
+        let c = [0x1d, 0x4e, 0xd8];
+        assert_eq!(p.event_ink(&pal, c), (mix(pal.page, c, 0.16), c));
+        p.apply_prefs(&CalPrefs { tinted: false, ..prefs() }, false);
+        assert_eq!(p.event_ink(&pal, c), (c, [255, 255, 255]));
+        assert_eq!(p.event_ink(&pal, [0xfa, 0xe0, 0x60]).1, [20, 20, 20], "dark text on a light colour");
     }
 }

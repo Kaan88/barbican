@@ -161,6 +161,8 @@ impl Shell {
         self.status.clear();
         if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }
         self.cal_load(false);
+        // the calendar settings may have changed while away (Settings is a view of its own)
+        self.cal_sync();
         self.focus.focus(Fid::Calendar);
     }
 
@@ -240,11 +242,8 @@ impl Shell {
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
         page.loading = loading;
-        page.first_dow = prefs.first_dow;
-        page.h12 = prefs.h12;
+        page.apply_prefs(&prefs, mock);
         page.fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&crate::settings::date_locale()), prefs.h12);
-        page.week_numbers = prefs.week_numbers;
-        page.month_time = prefs.time_in_month || mock;
         if page.frozen { page.today = today; page.now = now; }
         let mut cals: Vec<CalInfo> = self.cal.cals.iter().map(|c| {
             let id = c["id"].as_str().unwrap_or("").to_string();
@@ -700,6 +699,9 @@ impl Shell {
         let act = match *event {
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw_all(); }
+                // Event hover preview: the delay runs on a timer (`peek_fire` when it is over)
+                if let Some(ms) = page.take_peek_arm() { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }
+                let Some(page) = self.cal.page.as_ref() else { return false };
                 return (page.modal() || page.ctx_open()) && area.contains(x, y);
             }
             // the right-click menu of an event, an empty slot or a day
@@ -722,10 +724,12 @@ impl Shell {
                 if matches!(a, Act::None) && !area.contains(x, y) { return false; }
                 a
             }
-            Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
-                if page.wheel(-dy) { cx.request_redraw_all(); }
-                return true;
-            }
+            // winit's sign: positive moves the content down or right; the page takes later dates
+            // and lower hours as positive
+            Event::Wheel { dx, dy, .. } if area.contains(self.pointer.0, self.pointer.1) => match page.wheel(-dx, -dy) {
+                Act::None => return true,
+                a => a,
+            },
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }
@@ -875,6 +879,11 @@ impl Shell {
                 });
                 match r { Some(a) => a, None => return "error no task panel is open (cal select ID in the Tasks view)".into() }
             }
+            // `cal rect ID`: where the event is drawn (x y w h), for hovering it
+            "rect" => return match id_of(self, word(0)).and_then(|id| self.cal.page.as_ref().and_then(|p| p.rect_of_event(&id))) {
+                Some(r) => format!("{} {} {} {}", r.x, r.y, r.w, r.h),
+                None => "error no such event on screen".into(),
+            },
             // the right-click menu: `cal ctx ID` (an event) or `cal ctx X Y`; `cal ctxpick LABEL`
             "ctx" => {
                 let at = match (word(0).parse::<f32>(), word(1).parse::<f32>()) {

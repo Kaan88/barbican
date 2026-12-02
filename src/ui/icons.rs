@@ -82,6 +82,10 @@ pub const UNREAD: &str = "M2.5 4.5h7M2.5 8h11M2.5 11.5h11M11.5 4.5a1.5 1.5 0 1 0
 pub const UP: &str = "M3.5 10.2L8 5.7l4.5 4.5";
 /// toolkit glyph.rs
 pub const DOWN: &str = "M3.5 5.8L8 10.3l4.5-4.5";
+/// The whole day shown (lucide unfold-vertical): arrows out from a dashed middle line.
+pub const UNFOLD_V: &str = "M8 14.5v-4M8 5.5v-4M1.5 8h1.5M6.5 8h-1M10.5 8h-1M14.5 8h-1.5M10 12.5l-2 2-2-2M10 3.5l-2-2-2 2";
+/// Back to the set hours (lucide fold-vertical): arrows in towards the middle line.
+pub const FOLD_V: &str = "M8 14.5v-4M8 5.5v-4M1.5 8h1.5M6.5 8h-1M10.5 8h-1M14.5 8h-1.5M10 12.5l-2-2-2 2M10 3.5l-2 2-2-2";
 /// invented
 pub const PDF: &str = "M8 14.5H4a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5h5L12.5 5v9a.5 .5 0 0 1-.5 .5zM9 1.5V5h3.5M5.5 11.5c1.5-.8 3.3-3.6 3-5.3-.2-1-1.3-.8-1.2 .2.2 1.6 1.7 3.4 3.4 3.6 1 .1 1-.9 0-1-1.6-.2-4.2 1-5.2 2.5";
 /// invented

@@ -424,7 +424,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 24] = [
+pub const NOT_APPLICABLE: [(&str, &str); 25] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -450,6 +450,9 @@ pub const NOT_APPLICABLE: [(&str, &str); 24] = [
     ("focusRing", "the focus outline is the toolkit's, shown while the keyboard is used; it has no setting yet"),
     ("largeTargets", "control sizes are fixed by the toolkit; there is no larger set yet"),
     ("showRowActionButton", "message rows have no actions button yet"),
+    // v30-calset: Tasks is the calendar's fifth view (key L) since v28-cal, and Bulwark 1.21.2
+    // has no such setting any more (no showTasksApp in its source)
+    ("showTasksApp", "Tasks is a view of the Calendar (Day, Week, Month, Agenda, Tasks); there is no separate Tasks app to put on the rail"),
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -616,8 +619,8 @@ const COMPOSING: [Group; 4] = [
 ];
 const CALENDAR: [Group; 3] = [
     ("Views", "", &["calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
-    ("Working days", "The days the week view keeps when non-working days are hidden.", &["workday:"]),
-    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar", "showTasksApp"]),
+    ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
+    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
 
 fn layout(tab: &str) -> Option<&'static [Group]> {
@@ -1147,7 +1150,15 @@ impl Settings {
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 if tab == "calendar" {
-                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views open."));
+                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "The first hour of the day and week views while Limit visible hours is on; otherwise they open an hour above it."));
+                    // Bulwark's "Visible hours" is the start and end pair; the start is the row above
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "calendarDayEndHour") {
+                        r.label = "Day ends at".into();
+                        r.desc = "The last hour of the day and week views while Limit visible hours is on.".into();
+                    }
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "calendarFreeScroll") {
+                        r.desc = "The wheel moves the month a week at a time, Shift+wheel the day and week a day; the agenda reads on at its end.".into();
+                    }
                 }
                 // Desktop app page, and Updates under About (src/desktop.rs)
                 out.extend(crate::desktop::settings_rows(tab, self));
