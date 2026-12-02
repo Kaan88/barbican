@@ -73,8 +73,9 @@ const SWITCH_PAD: f32 = 8.0;
 const TICK: f32 = 16.0;
 
 impl Shell {
-    /// Whether the head is the selection bar.
-    pub(super) fn selection_bar(&self) -> bool { self.mlist.selected_count() > 1 }
+    /// Whether the head is the selection bar: in check mode (an avatar, x, Space) or with several
+    /// selected. It takes the head's place at the head's height, so the rows never move.
+    pub(super) fn selection_bar(&self) -> bool { self.mlist.checks() }
 
     /// Whether the open list has tabs (the scheduled view has none).
     pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") && self.searching.is_none() }
@@ -191,10 +192,12 @@ impl Shell {
                 self.head_menu = Some(part);
             }
             HeadPart::Check => {
-                if self.mlist.selected_count() >= self.mlist.rows.len() { self.mlist.sel.clear(); } else { self.mlist.select_all(); }
-                self.selection_changed(cx);
+                if self.mlist.selected_count() >= self.mlist.rows.len() { self.leave_checks(cx); } else {
+                    self.mlist.select_all();
+                    self.selection_changed(cx);
+                }
             }
-            HeadPart::Clear => { self.mlist.sel.clear(); self.selection_changed(cx); }
+            HeadPart::Clear => self.leave_checks(cx),
             HeadPart::Filters => { if self.sx.panel.is_some() { self.close_filters(cx); } else { self.open_filters(cx); } }
             HeadPart::Chip(_) | HeadPart::ClearAll => self.chip_removed(cx, part),
             HeadPart::Sel(SelAct::Tag) => self.tag_menu(cx, true, (rect.x, rect.bottom())),

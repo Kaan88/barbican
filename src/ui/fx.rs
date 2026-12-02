@@ -23,6 +23,12 @@ pub const READER_MS: u64 = 130;
 pub const VIEW_MS: u64 = 170;
 /// A popup, menu or dialog coming or going.
 pub const POPUP_MS: u64 = 120;
+/// A list row's avatar turning into its check (check mode) and its tint, and back.
+pub const CHECK_MS: u64 = 160;
+/// The list's head swapping to the selection bar and back (a cross-fade in place).
+pub const HEAD_MS: u64 = 120;
+/// New mail sliding in above a list that sat at its top.
+pub const SLIDE_MS: u64 = 220;
 
 /// Ease-out: fast at first, settling (the Fluent "decelerate" curve).
 pub const EASE_OUT: Easing = fluent::DECELERATE;

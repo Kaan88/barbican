@@ -212,6 +212,13 @@ pub struct Shell {
     pointer: (f32, f32),
     /// Where the last pointer move was (a scrollbar widens as the pointer comes in).
     last_move: (f32, f32),
+    /// The list row whose avatar the pointer is on (it shows its check affordance).
+    avatar_over: Option<usize>,
+    /// How many messages the demo's `arrive` made (their ids).
+    arrived: usize,
+    /// The message the reader showed when check mode took it over (several checked: the summary);
+    /// leaving check mode opens it again, so Escape goes back to where the user was.
+    checks_return: Option<String>,
     menu: Option<Menu<Pick>>,
     /// Notices a popup opening (`popup`): the hover under it goes.
     popup_watch: popup::Watch,
@@ -387,6 +394,9 @@ impl Shell {
             pressed: None,
             pointer: (0.0, 0.0),
             last_move: (-1.0, -1.0),
+            avatar_over: None,
+            arrived: 0,
+            checks_return: None,
             menu: None,
             popup_watch: Default::default(),
             timers: Timers::new(),
@@ -1174,6 +1184,18 @@ impl Shell {
 
     fn selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.pane_off { return; }
+        // check mode (an avatar, x, Space): one checked row does not open; the reader keeps the
+        // message it shows (Bulwark), several show their summary as before
+        if self.mlist.checking() && self.mlist.selected_count() == 1 {
+            if matches!(self.reader.shown, rp::Shown::Many(_)) { self.close_reader(cx); }
+            return;
+        }
+        // several checked: the summary takes the reader; the message it showed is remembered
+        if self.mlist.checks() {
+            if let Some(id) = self.reader.guard.current() { self.checks_return = Some(id.to_string()); }
+        } else if self.mlist.selected_count() == 1 {
+            self.checks_return = None;
+        }
         match self.mlist.single().map(|m| m.id.clone()) {
             Some(id) if self.reader.guard.is_open(&id) => {}
             Some(id) => self.open_message(cx, &id),
@@ -1594,6 +1616,15 @@ impl Shell {
             Event::Press { x, y, button: Button::Left, .. } => {
                 if !m.contains(x, y) { self.menu = None; cx.request_redraw_all(); }
             }
+            // a right press outside closes it and goes on to what is under it (another row's,
+            // folder's or the page's menu opens there at once, as in Bulwark)
+            Event::Press { x, y, button: Button::Right, .. } if !m.contains(x, y) => {
+                self.menu = None;
+                self.mlist.set_ctx(None);
+                if let Some(c) = self.contacts.page.as_mut() { c.set_ctx(None); }
+                cx.request_redraw_all();
+                return false;
+            }
             Event::Release { x, y, button: Button::Left } => {
                 if m.contains(x, y) {
                     m.pointer(x, y);
@@ -1803,11 +1834,8 @@ impl Shell {
                 if self.search.text().is_empty() && self.searching.is_none() { self.focus.focus(Fid::List); } else { self.clear_search(cx); }
             }
             KeyName::Escape if self.reading => self.back_to_list(cx),
-            // Escape leaves a selection of several (the selection bar's Clear)
-            KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.selected_count() > 1 => {
-                self.mlist.sel.clear();
-                self.selection_changed(cx);
-            }
+            // Escape leaves check mode / a selection of several (the selection bar's Clear)
+            KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.checks() => self.leave_checks(cx),
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
             KeyName::Escape if focused == Some(Fid::List) && self.searching.is_some() => self.clear_search(cx),
             KeyName::Escape => {}
@@ -1899,6 +1927,9 @@ impl Shell {
                 self.mlist.select_all();
                 return self.selection_changed(cx);
             }
+            // Bulwark's x (and Space in the list): the cursor's row checked, in check mode
+            KeyName::Char('x') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && !self.pane_off => return self.toggle_check(cx),
+            KeyName::Space if mods == Mods::default() && !self.pane_off => return self.toggle_check(cx),
             // Bulwark's j and k move the cursor, o opens (single keys: off with singleKeyShortcuts)
             KeyName::Char('j') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Down,
             KeyName::Char('k') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Up,
@@ -1914,11 +1945,42 @@ impl Shell {
             }
             _ => return,
         };
+        // in check mode the arrows move the cursor and leave the checks (x / Space check its row)
+        if self.mlist.checks() && !mods.shift {
+            if self.mlist.key_cursor(nav).is_some() { self.more_if_near_end(cx); }
+            return;
+        }
         if self.mlist.key(nav, mods.shift).is_some() {
             // holding an arrow key passes many rows: the message opens when the cursor rests
             self.timers.arm(Timer::Open, cx.now());
             self.more_if_near_end(cx);
         }
+    }
+
+    /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
+    fn toggle_check(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.mlist.toggle_check() {
+            if !self.mlist.checks() { self.restore_open_row(); }
+            self.selection_changed(cx);
+        }
+    }
+
+    /// Check mode ends (Clear, Escape): the checks go and the list's selection is the message the
+    /// reader shows again, if it shows one.
+    pub(super) fn leave_checks(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.mlist.sel.clear();
+        self.mlist.end_checks();
+        self.restore_open_row();
+        self.selection_changed(cx);
+    }
+
+    /// Nothing checked any more: the row of the message the reader still shows is selected (not
+    /// opened again, not scrolled to).
+    fn restore_open_row(&mut self) {
+        let back = self.checks_return.take();
+        if !self.mlist.sel.is_empty() { return; }
+        let Some(r) = self.reader.guard.current().or(back.as_deref()).and_then(|id| self.mlist.index_of(id)) else { return };
+        self.mlist.sel.select_only(r);
     }
 
     /// Keys in the reader: Ctrl+C copies the selected text, Ctrl+A selects it all, the
@@ -2051,6 +2113,11 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a context menu's target lasts as long as its menu (and the flyouts it opens)
+        if self.menu.is_none() {
+            if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
+            if let Some(c) = self.contacts.page.as_mut() { if c.set_ctx(None) { cx.request_redraw_all(); } }
+        }
         // the stops follow the state now, not only at the next frame (a key before it lands on
         // what is there)
         let has_search = self.frame(cx).search.is_some();
@@ -2253,6 +2320,28 @@ impl Shell {
                 None => "usage: scroll-list DY (px, positive scrolls down)".into(),
             },
             "back" => { self.back_to_list(cx); "ok".into() }
+            // the demo: N new messages arrive at the top of the list (as a push's sync brings them)
+            "arrive" if self.demo => {
+                let n = rest.parse::<usize>().unwrap_or(1).clamp(1, 9);
+                let Some(first) = self.mlist.rows.first().and_then(|r| mail::email(&r.id)) else { return Some("no rows".into()) };
+                let generation = mail::list_generation();
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let rows: Vec<(usize, Value)> = (0..n).map(|k| {
+                    let mut m = first.clone();
+                    self.arrived += 1;
+                    m["id"] = json!(format!("arrived-{}", self.arrived));
+                    m["threadId"] = json!(format!("arrived-t{}", self.arrived));
+                    m["subject"] = json!(format!("New message {}", self.arrived));
+                    m["from"] = json!([{ "name": "Nadia Arrows", "email": "nadia@example.test" }]);
+                    m["preview"] = json!("Just arrived: this row slides in at the top.");
+                    m["receivedAt"] = json!(now.clone());
+                    m["keywords"] = json!({});
+                    (k, m)
+                }).collect();
+                mail::restore_rows(generation, &rows);
+                self.list_changed(cx);
+                format!("ok {}", self.mlist.rows.len())
+            }
             "filters" => {
                 match rest.trim() {
                     "close" => self.close_filters(cx),
@@ -2848,8 +2937,10 @@ impl Shell {
         if !self.selection_bar() { self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0)); }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
-        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List) };
         let (px, py) = self.content_pointer();
+        self.mlist.set_avatar(m.list_avatar);
+        let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
+        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
@@ -3103,6 +3194,12 @@ impl App for Shell {
                 // a selection being dragged out in the reader's body
                 if self.reader.selecting && self.reader.drag(x, y) { cx.request_redraw(f.reader); }
                 let t = self.target(cx, x, y);
+                // the pointer onto or off an avatar (same row): its check affordance comes or goes
+                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_avatar(self.list_body(&f), r, x, y) => Some(r), _ => None };
+                if av != self.avatar_over {
+                    for r in [self.avatar_over, av].into_iter().flatten() { if let Some(rr) = self.mlist.row_rect(self.list_body(&f), r) { cx.request_redraw(rr); } }
+                    self.avatar_over = av;
+                }
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
@@ -3123,6 +3220,7 @@ impl App for Shell {
                 cx.set_cursor(if grip { Cursor::ResizeEw } else if text { Cursor::Text } else { Cursor::Default });
             }
             Event::PointerLeave => {
+                self.avatar_over = None;
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
             }
@@ -3172,11 +3270,15 @@ impl App for Shell {
             Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
                     Some(Target::TreeRow(i)) => self.tree_menu(cx, i, (x, y)),
+                    // the row is targeted for the menu (alone, when it is not in the selection):
+                    // the selection and the reader stay as they are
                     Some(Target::ListRow(r)) => {
                         self.mlist.forget_tick();
-                        if !self.mlist.sel.contains(r) { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
+                        self.mlist.context_press(r);
                         self.focus.focus(Fid::List);
                         self.context_menu(cx, (x, y), true);
+                        if self.menu.is_none() { self.mlist.set_ctx(None); }
+                        cx.request_redraw_all();
                     }
                     _ if self.reader_shown() && f.reader.contains(x, y) && self.reader.is_ready() => {
                         self.focus.focus(Fid::Reader);
@@ -3196,8 +3298,9 @@ impl App for Shell {
                     cx.request_redraw_all();
                 }
                 if self.reader.release() { cx.request_redraw(f.reader); }
-                // a ticked row's tick released where it was pressed: the row leaves the selection
-                if self.mlist.release_tick(self.list_body(&f), x, y) { self.selection_changed(cx); cx.request_redraw_all(); }
+                // a checked row's avatar released where it was pressed: the row is unchecked (the
+                // last one ends check mode, the open message's row selected again)
+                if self.mlist.release_tick(self.list_body(&f), x, y) { self.restore_open_row(); self.selection_changed(cx); cx.request_redraw_all(); }
                 if let Some(t) = self.pressed.take() {
                     if self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
                     cx.request_redraw_all();

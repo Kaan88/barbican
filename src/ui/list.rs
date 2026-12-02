@@ -67,6 +67,22 @@ pub struct MessageList {
     /// The heading text of a group that went with its rows, by the `HEAD` gap key it left: drawn as
     /// the sticky heading until that gap has closed (`set_ghosts`).
     ghosts: Vec<(String, String)>,
+    /// Check mode (Bulwark's selection mode): entered by a click on an avatar, `x` or Space; the
+    /// rows show checks in their avatars even with one row checked, the reader keeps what it shows
+    /// and arrows move the cursor without changing the checks. More than one selected is check
+    /// mode too (`checks`).
+    checking: bool,
+    /// The row a context menu is open for when it is not part of the selection (by message id):
+    /// drawn as targeted, the menu acts on it alone, and the selection and the reader stay.
+    ctx: Option<String>,
+    /// The avatar's side in a Regular or Compact row (Metrics::list_avatar; 40 in a Comfortable row).
+    avatar: f32,
+    /// A slide the motion code animates (`take_slide`): new rows came in above the top of a list
+    /// that sat at its top, and the view was kept on the rows it showed; the scroll it starts from.
+    slide: Option<f64>,
+    /// The motion code is running a slide (`set_sliding`): a rebuild meanwhile counts as at the
+    /// top, so a second arrival slides too instead of hiding above the view.
+    sliding: bool,
 }
 
 impl MessageList {
@@ -85,7 +101,64 @@ impl MessageList {
             replaced: false,
             gap_px: HashMap::new(),
             ghosts: Vec::new(),
+            checking: false,
+            ctx: None,
+            avatar: 32.0,
+            slide: None,
+            sliding: false,
         }
+    }
+
+    /// The motion code started (true) or ended (false) a slide.
+    pub fn set_sliding(&mut self, on: bool) { self.sliding = on; }
+
+    /// The avatar's side in a Regular or Compact row (the metrics').
+    pub fn set_avatar(&mut self, side: f32) { self.avatar = side; }
+
+    /// Whether the rows show checks: check mode with something checked, or several selected.
+    pub fn checks(&self) -> bool { (self.checking && !self.sel.is_empty()) || self.sel.len() > 1 }
+
+    /// Check mode was entered by an avatar, `x` or Space (one checked row keeps it).
+    pub fn checking(&self) -> bool { self.checking && !self.sel.is_empty() }
+
+    /// Leaves check mode (the checks stay as a plain selection; the caller clears it).
+    pub fn end_checks(&mut self) { self.checking = false; }
+
+    /// `x` or Space: the cursor's row checked or unchecked. Outside check mode it enters it with
+    /// that row alone checked. False: no row to act on.
+    pub fn toggle_check(&mut self) -> bool {
+        let Some(r) = self.sel.cursor().filter(|&r| r < self.rows.len()).or_else(|| self.visible_rows().first().copied()) else { return false };
+        if self.checks() { self.sel.toggle(r); } else { self.sel.select_only(r); }
+        self.checking = !self.sel.is_empty();
+        true
+    }
+
+    /// The row a context menu targets outside the selection (none: the selection is the target).
+    pub fn set_ctx(&mut self, id: Option<String>) { self.ctx = id; }
+    pub fn ctx_row(&self) -> Option<usize> { self.ctx.as_deref().and_then(|id| self.index_of(id)) }
+
+    /// A right press on row `r`: a row of the selection targets the selection (the cursor goes to
+    /// it); any other row is targeted alone and the selection stays as it is (nothing opens).
+    pub fn context_press(&mut self, r: usize) {
+        if r >= self.rows.len() { return; }
+        if self.sel.contains(r) { self.ctx = None; self.sel.set_cursor(r); } else { self.ctx = Some(self.rows[r].id.clone()); }
+    }
+
+    /// The slide to animate, once: the scroll it starts from (it ends at the top).
+    pub fn take_slide(&mut self) -> Option<f64> { self.slide.take() }
+
+    /// Where the avatar is in row box `r` (none in the one-line densities, which have none).
+    fn avatar_rect(&self, r: Rect) -> Option<Rect> {
+        if r.h < 40.0 { return None; }
+        let relaxed = r.h >= 84.0;
+        let pad = if relaxed { 13.0 } else { 9.0 };
+        let side = if relaxed { 40.0 } else { self.avatar };
+        Some(Rect::new(r.x + 6.0 + 14.0, r.y + pad + 2.0, side, side))
+    }
+
+    /// The avatar of row `r` in `area` holds `(x, y)` (with 4 px around it): where a click checks.
+    pub fn on_avatar(&self, area: Rect, r: usize, x: f32, y: f32) -> bool {
+        self.row_rect(area, r).and_then(|b| self.avatar_rect(b)).is_some_and(|a| a.inset(-4.0).contains(x, y))
     }
 
     /// Lays out the gaps under the rows they sit above: each gap is extra height on its row's
@@ -148,6 +221,10 @@ impl MessageList {
     pub fn replace(&mut self, rows: Vec<Mail>) {
         self.replaced = true;
         self.sel.reset();
+        self.checking = false;
+        self.ctx = None;
+        self.slide = None;
+        self.sliding = false;
         self.sections.scroll = 0.0;
         self.layout(rows);
     }
@@ -160,14 +237,24 @@ impl MessageList {
             let e = self.entry_of_row[r];
             (self.rows[r].id.clone(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
         });
+        // at the top, or on the way there (a slide pending or running): new mail slides in
+        let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 || self.slide.is_some() || self.sliding;
         let old_ids: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
         self.layout(rows);
         let new_of: HashMap<&str, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
         self.sel.remap(|i| old_ids.get(i).and_then(|id| new_of.get(id.as_str()).copied()));
+        if self.sel.is_empty() { self.checking = false; }
         if let Some((id, off)) = place {
             if let Some(&r) = new_of.get(id.as_str()) {
                 let to = self.sections.top(self.entry_of_row[r]) + off;
                 self.sections.scroll = self.sections.clamp_scroll(to);
+                // new mail above a list that sat at its top: the view stays on what it showed for
+                // this frame and slides down to the top (`take_slide`), so the new rows come in
+                // from above instead of hiding above the view
+                // (new rows ahead of the old first row: during a slide the row at the top of the
+                // view is not the first one)
+                let fresh = old_ids.first().is_some_and(|first| slid_in(&old_ids, &self.rows, first));
+                if at_top && self.sections.scroll > 0.0 && fresh { self.slide = Some(self.sections.scroll); }
             }
         }
     }
@@ -224,6 +311,8 @@ impl MessageList {
 
     /// Moves the view by `dy` px (a wheel's positive `dy` scrolls up). True when it moved.
     pub fn scroll_by(&mut self, dy: f32) -> bool {
+        self.slide = None;
+        self.sliding = false;
         let before = self.scroll();
         self.sections.scroll = self.sections.clamp_scroll(before - f64::from(dy));
         self.scroll() != before
@@ -275,8 +364,8 @@ impl MessageList {
             Entry::Heading(g) => Some(Hit::Heading(g)),
             Entry::Row { .. } => {
                 let r = self.row_of_entry(e)?;
-                // on a shown tick: the click that follows toggles the row (see `click`)
-                if self.selected_count() > 1 && { let t = tick_rect(self.row_box(area, e)); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) } { self.tick_at.set(Some(r)); }
+                // on the avatar (Bulwark's check): the click that follows checks the row (see `click`)
+                if self.avatar_rect(self.row_box(area, e)).is_some_and(|a| a.inset(-4.0).contains(x, y)) { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
             }
         }
@@ -313,6 +402,8 @@ impl MessageList {
     /// shown. Answers the row.
     pub fn key(&mut self, nav: Nav, extend: bool) -> Option<usize> {
         let r = self.nav(nav)?;
+        // a plain move selects that row alone: no longer check mode (Shift extends the checks)
+        if !extend { self.checking = false; }
         self.sel.move_to(r, extend);
         self.reveal(r);
         Some(r)
@@ -320,20 +411,38 @@ impl MessageList {
 
     /// A click on row `r` with these modifiers: alone, Ctrl adds or removes, Shift a run.
     pub fn click(&mut self, r: usize, mods: Mods) {
-        // a plain press on a row's tick adds that row (as Ctrl+click); on a ticked row it waits for
-        // the release (`release_tick`), so a drag that starts there keeps the row
+        self.ctx = None;
+        // a plain press on a row's avatar checks it: outside check mode it enters it with that row
+        // alone checked (the reader keeps what it shows); inside, it adds the row. On a checked row
+        // it waits for the release (`release_tick`), so a drag that starts there keeps the row
         let tick = self.tick_at.take() == Some(r) && !mods.shift && !mods.ctrl;
-        if tick && self.sel.contains(r) { self.untick = Some(r); return; }
-        let mods = if tick { Mods { ctrl: true, ..mods } } else { mods };
-        if r < self.rows.len() { self.sel.click(r, mods); }
+        if r >= self.rows.len() { return; }
+        if tick {
+            if self.checks() && self.sel.contains(r) { self.untick = Some(r); return; }
+            if self.checks() { self.sel.toggle(r); } else { self.sel.select_only(r); }
+            self.checking = true;
+            return;
+        }
+        self.sel.click(r, mods);
+        // a plain click on a row leaves check mode (that row opens); Ctrl and Shift keep it
+        if !(mods.ctrl || mods.shift) || self.sel.is_empty() { self.checking = false; }
+    }
+
+    /// An arrow in check mode: the cursor moves, the checks stay (`x` / Space check its row).
+    pub fn key_cursor(&mut self, nav: Nav) -> Option<usize> {
+        let r = self.nav(nav)?;
+        self.sel.set_cursor(r);
+        self.reveal(r);
+        Some(r)
     }
 
     /// The release after a press on a ticked row's tick: still on that tick (no drag away), the row
     /// leaves the selection. True when the selection changed.
     pub fn release_tick(&mut self, area: Rect, x: f32, y: f32) -> bool {
         let Some(r) = self.untick.take() else { return false };
-        let on = self.row_rect(area, r).is_some_and(|rr| { let t = tick_rect(rr); Rect::new(t.x - 4.0, t.y - 4.0, t.w + 8.0, t.h + 8.0).contains(x, y) });
-        if on && self.sel.contains(r) { self.sel.click(r, Mods { ctrl: true, ..Mods::default() }); }
+        let on = self.on_avatar(area, r, x, y);
+        if on && self.sel.contains(r) { self.sel.toggle(r); }
+        if self.sel.is_empty() { self.checking = false; }
         on
     }
 
@@ -355,6 +464,7 @@ impl MessageList {
     /// Selects the row of message `id` alone and shows it.
     pub fn select_id(&mut self, id: &str) -> bool {
         let Some(r) = self.index_of(id) else { return false };
+        self.checking = false;
         self.sel.select_only(r);
         self.reveal(r);
         true
@@ -371,6 +481,13 @@ impl MessageList {
     }
 
     pub fn thumb(&self, area: Rect) -> Option<(Rect, Rect)> { self.sections.thumb(area) }
+}
+
+/// Whether the rows above `top` in `rows` are all new (none of `old`): new mail came in above the
+/// row that was at the top, rather than rows moving about.
+fn slid_in(old: &[String], rows: &[Mail], top: &str) -> bool {
+    let Some(at) = rows.iter().position(|r| r.id == top) else { return false };
+    at > 0 && rows[..at].iter().all(|r| !old.iter().any(|o| *o == r.id))
 }
 
 /// The rows' groups: a new group at every row with a heading. Rows before the first heading
@@ -395,6 +512,18 @@ pub struct Look {
     pub pressed: bool,
     /// The list has the keyboard (the cursor row gets a ring when the keyboard was used last).
     pub ring: bool,
+    /// How far each row's avatar has turned into its check (0 the avatar, 1 the accent check), for
+    /// the rows on their way or checked; a row not here is 0 or 1 by the selection (`check_of`).
+    pub checks: Vec<(usize, f32)>,
+    /// The row whose avatar is under the pointer (it shows the check it would get).
+    pub avatar_hot: Option<usize>,
+}
+
+impl Look {
+    /// Row `i`'s check progress: animated when it is in `checks`, else what the selection says.
+    fn check_of(&self, i: usize, checked: bool) -> f32 {
+        self.checks.iter().find(|(r, _)| *r == i).map(|(_, t)| *t).unwrap_or(if checked { 1.0 } else { 0.0 })
+    }
 }
 
 fn col(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
@@ -412,8 +541,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     list.set_view(area.h);
     let clip = p.clip(area);
     p.fill(area, pal.page);
-    // the rows show their ticks while more than one is selected
-    let multi = list.selected_count() > 1;
+    // check mode: the checked rows' avatars are checks and the rows a soft tint, in place
+    let checks = list.checks();
+    let ctx = list.ctx_row();
     for e in list.sections.visible() {
         let r = list.row_box(area, e);
         match list.sections.entry(e) {
@@ -423,7 +553,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let selected = list.sel.contains(i);
                 let hot = look.hover == Some(i);
                 let cursor = look.ring && list.sel.cursor() == Some(i);
-                let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, ticks: multi };
+                let check = look.check_of(i, checks && selected);
+                let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
                 draw_row(p, cols, m, r, &list.rows[i], st);
             }
             None => {}
@@ -465,10 +596,42 @@ pub(super) fn draw_heading(p: &mut Painter, pal: &Palette, m: &Metrics, r: Rect,
     p.text(Face::Semibold, m.text_label, r.x + 16.0, r.cy() - 1.0, text, pal.muted, r.w - 32.0);
 }
 
-/// How a row is drawn: selected, under the pointer (pressed), the keyboard's, and whether the
-/// rows show their ticks (more than one selected).
+/// How a row is drawn: selected, under the pointer (pressed), the keyboard's; whether the list is
+/// in check mode and how far this row's avatar has turned into its check; the row a context menu
+/// targets; the pointer on its avatar.
 #[derive(Clone, Copy, Debug, Default)]
-struct RowState { selected: bool, hot: bool, pressed: bool, cursor: bool, ticks: bool }
+struct RowState { selected: bool, hot: bool, pressed: bool, cursor: bool, checks: bool, check: f32, ctx: bool, avatar_hot: bool }
+
+/// A checked row's soft tint (Bulwark's): the selected-row colour, without the open row's bar.
+fn check_tint(pal: &Palette) -> Rgb { pal.on }
+
+/// The avatar of a row turning into its check (Bulwark's selection): the same box, the sender's
+/// colour cross-fading to the accent, the letters fading out as the white check fades in, with a
+/// small dip in size half way (a flip's feel without moving anything). `t` 0 is the avatar, 1 the
+/// check. `hot`: the pointer is on an unchecked avatar, which shows the check it would get.
+fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, letters: &str, t: f32, hot: bool) {
+    let pal = cols.pal;
+    let t = t.clamp(0.0, 1.0);
+    let radius = (av.w * 0.23).round();
+    if t <= 0.0 && hot {
+        // the affordance: the check it would get, outlined on the page
+        p.frame(av, radius, mix(pal.page, pal.accent, 0.08), mix(pal.page, pal.accent, 0.55));
+        p.icon(icons::CHECK, (av.w * 0.5).round(), av.cx(), av.cy(), mix(pal.page, pal.accent, 0.75));
+        return;
+    }
+    if t <= 0.0 { return draw_tile(p, cols, av, name, letters); }
+    let dip = 1.0 - 0.14 * (t * std::f32::consts::PI).sin();
+    let side = (av.w * dip).round();
+    let r = Rect::new((av.cx() - side / 2.0).round(), (av.cy() - side / 2.0).round(), side, side);
+    let fill = mix(cols.tile(name), pal.accent, t);
+    p.rbox(r, (r.w * 0.23).round(), fill);
+    if t < 0.5 {
+        let size = (av.w * 0.47).round().max(10.0);
+        p.text_center(Face::Semibold, size, r, letters, mix([255, 255, 255], fill, t * 2.0));
+    } else {
+        p.icon(icons::CHECK, (av.w * 0.5).round(), r.cx(), r.cy(), mix(fill, pal.on_accent, (t - 0.5) * 2.0));
+    }
+}
 
 /// A row as the kit's `.mrow`: a box inset 6 at the sides with a 2 px gap under it, padding 9
 /// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
@@ -477,20 +640,28 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let pal = cols.pal;
     let geo = super::skeleton::row_geo(r, m);
     let (dense, b) = (geo.dense, geo.b);
-    // while the rows show ticks the tick says which are selected (kit: no .on fill then)
-    let on = st.selected && !st.ticks;
+    // the open row: the selected fill and the accent bar; in check mode the checked rows get the
+    // soft tint (fading in with their check) and no bar, and nothing moves
+    let on = st.selected && !st.checks;
+    let base = if st.hot { if st.pressed { pal.press } else { pal.hover } }
+        else if row.row_tint.alpha() > 0 { mix(pal.page, col(row.row_tint), row.row_tint.alpha() as f32 / 255.0) }
+        else { pal.page };
+    let fill = if on { pal.on }
+        else if st.check > 0.0 { mix(base, if st.hot { mix(check_tint(&pal), pal.hover, 0.35) } else { check_tint(&pal) }, st.check) }
+        else if st.ctx { pal.hover }
+        else { base };
+    // the row a context menu is open for (outside the selection): outlined, the reader untouched
+    if st.ctx { p.frame(b, m.radius, fill, mix(pal.page, pal.accent, 0.6)); } else if fill != pal.page { p.rbox(b, m.radius, fill); }
     if on {
-        p.rbox(b, m.radius, pal.on);
         let inset = if dense { (b.h / 2.0 - 6.0).max(4.0) } else { 10.0 };
         p.rbox(Rect::new(b.x, b.y + inset, 3.0, b.h - 2.0 * inset), 1.5, pal.accent);
-    } else if st.hot {
-        p.rbox(b, m.radius, if st.pressed { pal.press } else { pal.hover });
-    } else if row.row_tint.alpha() > 0 {
-        p.rbox(b, m.radius, mix(pal.page, col(row.row_tint), row.row_tint.alpha() as f32 / 255.0));
     }
     if st.cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
-    // the unread dot, left 4 at the middle of the row (the open row keeps it too)
-    if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    // the unread dot, left 4 at the middle of the row (the open row keeps it too); a checked
+    // one-line row (no avatar to turn) shows a small check there instead
+    if dense && st.check > 0.0 {
+        p.icon(icons::CHECK, 10.0, b.x + 7.0, b.cy(), mix(base, pal.accent, st.check));
+    } else if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
@@ -498,7 +669,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
         let y = b.cy();
-        let x = if st.ticks { draw_tick(p, &pal, tick_rect(r), st.selected); tick_rect(r).right() + 10.0 } else { b.x + 14.0 };
+        let x = b.x + 14.0;
         let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
         // the kit's `.mrow.dense` is a flex row with a 12 px gap: the clip, the star and the time sit 12 apart
         let mx = marks(p, &pal, row, right - tw - 12.0, y, 25.0);
@@ -516,17 +687,10 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         return;
     }
     let [y1, y2, y3] = geo.lines;
-    let x = if st.ticks {
-        // the tick in place of the avatar (kit .tick: 16 px, top 8)
-        let t = tick_rect(r);
-        draw_tick(p, &pal, t, st.selected);
-        t.right() + 12.0
-    } else {
-        let av = geo.avatar;
-        // the letters of the first two words, as the reader and the switcher draw them
-        draw_tile(p, cols, av, &row.sender, &super::reader_pane::initials(&row.sender));
-        geo.text_x
-    };
+    // the avatar, or its check (kit `.av.check`) in the same place: the text never moves
+    let x = geo.text_x;
+    // the letters of the first two words, as the reader and the switcher draw them
+    draw_avatar_check(p, cols, geo.avatar, &row.sender, &super::reader_pane::initials(&row.sender), st.check, st.avatar_hot && st.check <= 0.0);
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
@@ -564,23 +728,6 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     p.text(Face::Ui, 12.5, x, y3, &row.preview, pal.muted, px - x);
 }
 
-/// Where a row's tick is (kit .tick: 16 px at left 14, top 8 under the padding; centred in a
-/// one-line row): drawn while more than one row is selected, and a click there toggles the row.
-fn tick_rect(r: Rect) -> Rect {
-    let x = r.x + 6.0 + 14.0;
-    if r.h < 40.0 { return Rect::new(x, r.y + (r.h / 2.0 - 8.0).round(), 16.0, 16.0); }
-    let pad = if r.h >= 84.0 { 13.0 } else { 9.0 };
-    Rect::new(x, r.y + pad + 8.0, 16.0, 16.0)
-}
-
-fn draw_tick(p: &mut Painter, pal: &Palette, t: Rect, on: bool) {
-    if on {
-        p.rbox(t, 4.0, pal.accent);
-        p.icon(icons::CHECK, 12.0, t.cx(), t.cy(), pal.on_accent);
-    } else {
-        p.frame(t, 4.0, pal.field, pal.muted);
-    }
-}
 
 /// The star and the clip, right to left from `mx`; answers where they end.
 fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: f32) -> f32 {
@@ -734,48 +881,193 @@ mod tests {
         assert!(r >= 2, "{r}");
     }
 
+    /// The centre of row `r`'s avatar in `area`.
+    fn avatar_at(l: &MessageList, area: Rect, r: usize) -> (f32, f32) {
+        let a = l.avatar_rect(l.row_rect(area, r).unwrap()).unwrap();
+        (a.cx(), a.cy())
+    }
+
     #[test]
-    fn a_click_on_a_shown_tick_toggles_its_row() {
+    fn a_click_on_an_avatar_checks_its_row_in_place() {
         let mut l = list(&[("", 6)], 600.0);
         let area = Rect::new(0.0, 0.0, 300.0, 600.0);
         l.click(0, Mods::default());
-        // one selected: no ticks, a click there selects that row alone
-        let t = tick_rect(l.row_rect(area, 2).unwrap());
-        assert!(matches!(l.hit(area, t.cx(), t.cy()), Some(Hit::Row(2))));
+        assert!(!l.checks(), "one row open is not check mode");
+        // the avatar of another row: check mode with that row alone checked (Bulwark), the open
+        // row is not added
+        let (x, y) = avatar_at(&l, area, 2);
+        assert!(matches!(l.hit(area, x, y), Some(Hit::Row(2))));
         l.click(2, Mods::default());
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2]);
-        l.click(3, Mods { ctrl: true, ..Mods::default() });
-        // two selected: the ticks show, and a plain click on one adds or takes away its row
-        let t = tick_rect(l.row_rect(area, 4).unwrap());
-        l.hit(area, t.cx(), t.cy());
+        assert!(l.checks() && l.checking(), "one checked row keeps check mode");
+        // more avatars add their rows
+        let (x, y) = avatar_at(&l, area, 4);
+        l.hit(area, x, y);
         l.click(4, Mods::default());
-        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
-        // a ticked row: the press keeps it (a drag may start there), the release on the tick drops it
-        let t = tick_rect(l.row_rect(area, 3).unwrap());
-        l.hit(area, t.cx(), t.cy());
-        l.click(3, Mods::default());
-        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
-        assert!(l.release_tick(area, t.cx(), t.cy()));
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 4]);
+        // a checked avatar: the press keeps it (a drag may start there), the release drops it
+        let (x, y) = avatar_at(&l, area, 4);
+        l.hit(area, x, y);
+        l.click(4, Mods::default());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 4]);
+        assert!(l.release_tick(area, x, y));
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2]);
+        assert!(l.checks(), "still in check mode with one checked");
         // released elsewhere (dragged away): it stays
-        let t = tick_rect(l.row_rect(area, 2).unwrap());
-        l.hit(area, t.cx(), t.cy());
+        let (x, y) = avatar_at(&l, area, 2);
+        l.hit(area, x, y);
         l.click(2, Mods::default());
-        assert!(!l.release_tick(area, t.cx() + 200.0, t.cy() + 100.0));
-        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2, 4]);
-        // a right press on a tick is a press on the row
-        let t = tick_rect(l.row_rect(area, 1).unwrap());
-        l.hit(area, t.cx(), t.cy());
+        assert!(!l.release_tick(area, x + 200.0, y + 100.0));
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![2]);
+        // the last one unchecked leaves check mode
+        l.hit(area, x, y);
+        l.click(2, Mods::default());
+        assert!(l.release_tick(area, x, y));
+        assert!(l.sel.is_empty() && !l.checks());
+        // a right press on an avatar is a press on the row
+        let (x, y) = avatar_at(&l, area, 1);
+        l.hit(area, x, y);
         l.forget_tick();
         l.click(1, Mods::default());
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1]);
-        l.click(2, Mods { ctrl: true, ..Mods::default() });
-        l.click(4, Mods { ctrl: true, ..Mods::default() });
-        // off the tick a plain click selects the row alone
+        assert!(!l.checks());
+        // in check mode a plain click beside the avatar opens that row alone and leaves check mode
+        let (x, y) = avatar_at(&l, area, 3);
+        l.hit(area, x, y);
+        l.click(3, Mods::default());
+        assert!(l.checks());
         let r = l.row_rect(area, 5).unwrap();
         l.hit(area, r.right() - 20.0, r.cy());
         l.click(5, Mods::default());
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![5]);
+        assert!(!l.checks());
+    }
+
+    #[test]
+    fn rows_without_an_avatar_have_no_check_target() {
+        // the one-line densities: no avatar, so a press anywhere is a press on the row
+        let mut l = MessageList::new(32.0, 28.0);
+        l.set_view(400.0);
+        l.replace(rows(&[("", 5)]));
+        let area = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let r = l.row_rect(area, 1).unwrap();
+        assert!(!l.on_avatar(area, 1, r.x + 26.0, r.cy()));
+        l.hit(area, r.x + 26.0, r.cy());
+        l.click(1, Mods::default());
+        assert!(!l.checks());
+        // the avatar's place follows the density: 40 px in a Comfortable row
+        let mut c = MessageList::new(96.0, 28.0);
+        c.set_view(400.0);
+        c.replace(rows(&[("", 3)]));
+        let a = c.avatar_rect(c.row_rect(area, 0).unwrap()).unwrap();
+        assert_eq!((a.x, a.y, a.w), (20.0, 15.0, 40.0));
+    }
+
+    #[test]
+    fn x_and_space_check_the_cursor_row_and_arrows_keep_the_checks() {
+        let mut l = list(&[("Today", 6)], 600.0);
+        l.click(1, Mods::default());
+        // x on the open row: check mode with it checked
+        assert!(l.toggle_check());
+        assert!(l.checks());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1]);
+        // the arrows move the cursor only; x checks the row it is on
+        assert_eq!(l.key_cursor(Nav::Down), Some(2));
+        assert_eq!(l.key_cursor(Nav::Down), Some(3));
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1]);
+        l.toggle_check();
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1, 3]);
+        l.key_cursor(Nav::Up);
+        l.key_cursor(Nav::Up);
+        l.toggle_check();
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![3]);
+        l.key_cursor(Nav::Down);
+        l.key_cursor(Nav::Down);
+        l.toggle_check();
+        assert!(l.sel.is_empty() && !l.checks(), "the last check gone: check mode ends");
+        // nothing selected and no cursor: the first row shown
+        let mut l = list(&[("Today", 3)], 600.0);
+        assert!(l.toggle_check());
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn a_right_press_targets_its_row_and_leaves_the_selection() {
+        let mut l = list(&[("", 6)], 600.0);
+        l.click(1, Mods::default());
+        // another row: targeted alone, the selection (the open message) stays
+        l.context_press(4);
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(l.ctx_row(), Some(4));
+        // the next right press retargets
+        l.context_press(2);
+        assert_eq!(l.ctx_row(), Some(2));
+        // a row of the selection targets the selection
+        l.click(3, Mods { ctrl: true, ..Mods::default() });
+        l.context_press(3);
+        assert_eq!(l.ctx_row(), None);
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(l.sel.cursor(), Some(3));
+        // the target follows its message through a rebuild, and goes with a new list
+        l.context_press(5);
+        let mut fresh = rows(&[("", 6)]);
+        fresh.remove(0);
+        l.rebuild(fresh);
+        assert_eq!(l.ctx_row(), Some(4));
+        l.replace(rows(&[("", 2)]));
+        assert_eq!(l.ctx_row(), None);
+    }
+
+    #[test]
+    fn new_mail_above_a_list_at_its_top_slides_in() {
+        let mut l = list(&[("Today", 10)], 400.0);
+        assert_eq!(l.scroll(), 0.0);
+        let mut fresh = rows(&[("Today", 2)]);
+        for m in &mut fresh { m.id = format!("new-{}", m.id); }
+        let mut more = rows(&[("Today", 10)]);
+        more[0].header.clear();
+        fresh.extend(more);
+        l.rebuild(fresh.clone());
+        // this frame still shows the rows it showed; the slide starts there and ends at the top
+        assert_eq!(l.scroll(), 160.0);
+        assert_eq!(l.take_slide(), Some(160.0));
+        assert_eq!(l.take_slide(), None);
+        // scrolled away from the top: the view stays on its rows, no slide
+        let mut l = list(&[("Today", 30)], 400.0);
+        l.set_scroll(300.0);
+        let mut fresh2 = rows(&[("Today", 2)]);
+        for m in &mut fresh2 { m.id = format!("new-{}", m.id); }
+        let mut more = rows(&[("Today", 30)]);
+        more[0].header.clear();
+        fresh2.extend(more);
+        l.rebuild(fresh2);
+        assert_eq!(l.scroll(), 460.0);
+        assert_eq!(l.take_slide(), None);
+        // rows that moved about (not new ones) do not slide
+        let mut l = list(&[("Today", 10)], 400.0);
+        let mut moved = rows(&[("Today", 10)]);
+        moved.swap(0, 3);
+        l.rebuild(moved);
+        assert_eq!(l.take_slide(), None);
+        // two quick arrivals: the second lands while the first slides; it slides too, from where
+        // the view is, so no new row is left above the view
+        let mut l = list(&[("Today", 10)], 400.0);
+        let with_new = |n: usize, base: &[Mail]| { let mut v: Vec<Mail> = (0..n).map(|k| Mail { id: format!("n{}-{k}", base.len()), header: if k == 0 { "Today".into() } else { String::new() }, sender: "Ada".into(), ..Default::default() }).collect(); let mut b = base.to_vec(); b[0].header.clear(); v.extend(b); v };
+        let first = with_new(1, &l.rows);
+        l.rebuild(first);
+        assert_eq!(l.take_slide(), Some(80.0));
+        l.set_sliding(true);
+        l.set_scroll(30.0);
+        let second = with_new(1, &l.rows);
+        l.rebuild(second);
+        let s = l.take_slide().expect("the second arrival slides");
+        assert_eq!(s, l.scroll());
+        assert_eq!(s, 110.0, "the view kept: 30 into the slide plus the new row");
+        // a wheel during the slide takes it over
+        let mut l = list(&[("Today", 10)], 400.0);
+        l.rebuild(fresh);
+        l.scroll_by(-10.0);
+        assert_eq!(l.take_slide(), None);
     }
 
     #[test]
