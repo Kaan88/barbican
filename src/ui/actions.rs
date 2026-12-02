@@ -525,6 +525,17 @@ mod tests {
         let both = format!("{} {}", all.to, all.cc);
         assert!(both.contains("ada@example.com") && both.contains("basil@example.org") && both.contains("delia@example.org"), "{all:?}");
         assert!(!both.contains("robin@example.com"), "never to myself: {all:?}");
+        // an alias identity (not the login) and the address the mail was delivered to are mine too
+        let m2 = json!({"id": "m2", "subject": "Venue",
+            "from": [{"name": "Ada", "email": "ada@example.com"}],
+            "to": [{"name": "Me alias", "email": "Alias@Example.com"}, {"name": "Basil", "email": "basil@example.org"}],
+            "cc": [{"name": "Fwd", "email": "fwd@relay.example"}],
+            "headers": [{"name": "Delivered-To", "value": "fwd@relay.example"}]});
+        let mine2 = vec!["robin@example.com".to_string(), "alias@example.com".to_string()];
+        let all2 = draft_for(Kind::ReplyAll, &m2, "robin@example.com", &mine2);
+        let both2 = format!("{} {}", all2.to, all2.cc).to_lowercase();
+        assert!(both2.contains("ada@example.com") && both2.contains("basil@example.org"), "{all2:?}");
+        assert!(!both2.contains("alias@example.com") && !both2.contains("fwd@relay.example"), "no own alias or delivery address: {all2:?}");
         let f = draft_for(Kind::Forward, &m, "robin@example.com", &mine);
         assert!(f.to.is_empty() && f.cc.is_empty());
         assert!(f.subject.to_lowercase().starts_with("fwd:"), "{}", f.subject);
