@@ -353,3 +353,128 @@ fn a_bulwark_import_turns_the_unread_first_inbox_on_only_when_it_was_chosen() {
     s.import(&json!({"app": "mdmail", "settings": {"mvInboxType": "unread-first"}})).unwrap();
     assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
 }
+
+// ---------------- the calendar page takes Settings > Calendar ----------------
+
+/// What a user does on the calendar page before it is looked at.
+#[derive(Clone, Copy, Debug)]
+enum CalDo {
+    Nothing,
+    /// The pointer comes to rest on a timed event (and the preview's delay runs out, if `wait`).
+    Hover { wait: bool },
+    /// The wheel: across (`dx`, later dates) and down.
+    Wheel(f32, f32),
+}
+
+/// The calendar page with the mockups' demo calendars, given settings `s` the way the window
+/// gives them (`calendar::cal_prefs_of` into `Page::apply_prefs`), in `view`, after `act`, drawn
+/// into a picture: its pixels and the page's state.
+fn cal_picture(s: &Settings, view: crate::ui::calendar_page::View, act: CalDo) -> (Vec<u8>, Value) {
+    use crate::ui::calendar_page::{self as cp, CalInfo, Group, Page};
+    use mdshared_ui::gfx::{Painter, Rect};
+    let today = crate::ui::demo_cal::mock_today();
+    let data = crate::ui::demo_cal::data(0, today).expect("the demo's calendars");
+    let mut prefs = crate::calendar::cal_prefs_of(s);
+    let mut page = Page::new(today, today.and_hms_opt(10, 42, 0).unwrap());
+    page.frozen = true;
+    page.apply_prefs(&prefs, false);
+    page.set_view(view);
+    page.cals = data.cals.iter().map(|c| {
+        let id = c["id"].as_str().unwrap_or("").to_string();
+        CalInfo { name: c["name"].as_str().unwrap_or("").into(), color: cp::color_of(&data.cals, &id), shown: c["isVisible"] != false, writable: true, group: Group::Mine, tasks: false, id }
+    }).collect();
+    // the grid shows events only (as the mockups' demo does)
+    prefs.tasks_on_calendar = false;
+    prefs.birthdays = false;
+    let expand = |page: &mut Page| { let (f, t) = page.range(); page.occs = crate::calendar::expand(&data.events, &[], &prefs, f, t); };
+    expand(&mut page);
+    let (w, h) = (1300u32, 820u32);
+    let pal = crate::ui::metrics::Colours::new(false);
+    let m = crate::ui::metrics::Metrics::DEFAULT;
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut draw = |page: &mut Page| {
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        bmp.clear([255, 255, 255]);
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            page.draw(&mut p, &pal, Rect::new(0.0, 40.0, 260.0, h as f32 - 40.0), Rect::new(260.0, 40.0, w as f32 - 260.0, h as f32 - 40.0), Rect::new(0.0, 0.0, w as f32, h as f32), &m, false);
+        }
+        bmp.pixels
+    };
+    draw(&mut page);
+    match act {
+        CalDo::Nothing => {}
+        CalDo::Hover { wait } => {
+            let id = page.visible_occs().into_iter().find(|o| !o.all_day && page.rect_of_event(&o.id).is_some()).map(|o| o.id).expect("a timed event on screen");
+            let r = page.rect_of_event(&id).unwrap();
+            page.pointer_move(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            if page.take_peek_arm().is_some() && wait { page.peek_fire(); }
+        }
+        CalDo::Wheel(dx, dy) => { page.wheel(dx, dy); }
+    }
+    expand(&mut page);
+    let px = draw(&mut page);
+    (px, page.state_json())
+}
+
+/// Every row of Settings > Calendar's Views and Working days changes what the calendar page
+/// shows: the page is drawn with the row as a fresh profile has it and with the row changed (by
+/// the row's own setter), and the two pictures must differ. A row that is read but never used by
+/// the page (the old dead rows: Limit visible hours, Light event colors, Free scrolling...) fails
+/// here, and so does a new row nobody has given a case.
+#[test]
+fn every_calendar_view_row_changes_the_calendar_page() {
+    use crate::ui::calendar_page::View;
+    // the row, its changed value, other rows it needs (set on both sides), the view, the doing
+    let cases: Vec<(&str, Value, Vec<(&str, Value)>, View, CalDo)> = vec![
+        ("calendarDayStartHour", json!(10), vec![], View::Week, CalDo::Nothing),
+        ("calendarDayStartHour", json!(10), vec![("calendarLimitHours", json!(true))], View::Day, CalDo::Nothing),
+        ("calendarLimitHours", json!(true), vec![], View::Week, CalDo::Nothing),
+        ("calendarDayEndHour", json!(15), vec![("calendarLimitHours", json!(true))], View::Week, CalDo::Nothing),
+        ("calendarHideNonWorkingDays", json!(true), vec![], View::Week, CalDo::Nothing),
+        ("showWeekNumbers", json!(true), vec![], View::Week, CalDo::Nothing),
+        ("showTimeInMonthView", json!(true), vec![], View::Month, CalDo::Nothing),
+        ("calendarMonthTimedEvents", json!("text"), vec![], View::Month, CalDo::Nothing),
+        ("calendarMonthTimedEvents", json!("dot"), vec![], View::Month, CalDo::Nothing),
+        ("calendarTintedEvents", json!(false), vec![], View::Week, CalDo::Nothing),
+        ("calendarTintedEvents", json!(false), vec![], View::Month, CalDo::Nothing),
+        ("calendarFreeScroll", json!(false), vec![], View::Month, CalDo::Wheel(0.0, 48.0)),
+        ("calendarFreeScroll", json!(false), vec![], View::Week, CalDo::Wheel(48.0, 0.0)),
+        ("calendarHoverPreview", json!("off"), vec![], View::Week, CalDo::Hover { wait: true }),
+        ("calendarHoverPreview", json!("instant"), vec![], View::Week, CalDo::Hover { wait: false }),
+    ];
+    let _scope = settings::CacheScope::new();
+    let mut cfg = crate::ai::Config::default();
+    let fresh = Settings::with_prefs(Map::new());
+    // the rows of the two groups the calendar page draws from
+    let mut rows = vec![];
+    let mut group = String::new();
+    for r in page_rows(&fresh, "calendar") {
+        if r.kind == "section" { group = r.label.clone(); continue; }
+        if (group == "Views" || group == "Working days") && !r.key.is_empty() { rows.push(r); }
+    }
+    for want in ["calendarLimitHours", "calendarDayStartHour", "calendarDayEndHour", "calendarHideNonWorkingDays", "calendarTintedEvents", "calendarMonthTimedEvents", "calendarFreeScroll", "calendarHoverPreview", "workday:1"] {
+        assert!(rows.iter().any(|r| r.key == want), "{want} is not shown under Calendar > Views / Working days");
+    }
+    let mut dead = vec![];
+    for r in &rows {
+        // a working day: its switch flipped, with non-working days hidden and without
+        let mine: Vec<(Value, Vec<(&str, Value)>, View, CalDo)> = if r.key.starts_with("workday:") {
+            vec![(json!(!r.on), vec![("calendarHideNonWorkingDays", json!(true))], View::Week, CalDo::Nothing),
+                 (json!(!r.on), vec![], View::Week, CalDo::Nothing)]
+        } else {
+            cases.iter().filter(|c| c.0 == r.key).map(|c| (c.1.clone(), c.2.clone(), c.3, c.4)).collect()
+        };
+        if mine.is_empty() { dead.push(format!("{} ({}): no case; give it one that shows its effect on the page", r.key, r.label)); continue; }
+        for (value, needs, view, act) in mine {
+            let mut base = Settings::with_prefs(Map::new());
+            for (k, v) in &needs { base.set(k, v.clone(), &mut cfg); }
+            let mut changed = Settings::with_prefs(base.prefs.clone());
+            changed.set(&r.key, value.clone(), &mut cfg);
+            let (a, sa) = cal_picture(&base, view, act);
+            let (b, sb) = cal_picture(&changed, view, act);
+            if a == b { dead.push(format!("{} = {value} with {needs:?} in {view:?} after {act:?}: the page looks the same\n  before {sa}\n  after  {sb}", r.key)); }
+        }
+    }
+    assert!(dead.is_empty(), "Settings > Calendar rows that do not change the calendar page:\n{}", dead.join("\n"));
+}

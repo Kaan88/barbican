@@ -2359,6 +2359,16 @@ impl Shell {
                 }
                 _ => format!("usage: {cmd} X Y"),
             },
+            // `wheel X Y DX DY`: the pointer to X Y, then a wheel of DX DY px (winit's sign: positive
+            // DY scrolls up, positive DX moves the content right)
+            "wheel" => match (num(args.next()), num(args.next()), num(args.next()), num(args.next())) {
+                (Some(x), Some(y), Some(dx), Some(dy)) => {
+                    self.event(cx, Event::PointerMove { x, y });
+                    self.event(cx, Event::Wheel { dx, dy, precise: false });
+                    "ok".into()
+                }
+                _ => "usage: wheel X Y DX DY".into(),
+            },
             "key" => match mdshared_ui::keys::parse(rest) {
                 Some(chord) => {
                     let text = match &chord.key { KeyName::Char(c) => Some(c.to_string()), _ => None };
@@ -3564,6 +3574,12 @@ impl App for Shell {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
+            // the preview's wait or its grace ran out; a grace may hand over to another event's wait
+            Some(Timer::CalPeek) => {
+                let (changed, arm) = match self.cal.page.as_mut() { Some(p) => (p.peek_fire(), p.take_peek_arm()), None => (false, None) };
+                if let Some(ms) = arm { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }
+                if changed { cx.request_redraw_all(); }
+            }
             Some(Timer::Tip) => self.tip_tick(cx),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),

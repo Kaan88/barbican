@@ -2295,13 +2295,6 @@
      "default": true
     },
     {
-     "kind": "toggle",
-     "label": "Tasks as their own app",
-     "desc": "Give tasks their own icon in the app bar instead of a view in the calendar",
-     "key": "showTasksApp",
-     "default": false
-    },
-    {
      "kind": "section",
      "label": "Calendar management",
      "desc": "Create, rename and customise your calendars."

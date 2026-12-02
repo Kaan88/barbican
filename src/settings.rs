@@ -621,8 +621,8 @@ const COMPOSING: [Group; 4] = [
 ];
 const CALENDAR: [Group; 3] = [
     ("Views", "", &["calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
-    ("Working days", "The days the week view keeps when non-working days are hidden.", &["workday:"]),
-    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar", "showTasksApp"]),
+    ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
+    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
 
 fn layout(tab: &str) -> Option<&'static [Group]> {
@@ -1155,7 +1155,15 @@ impl Settings {
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 if tab == "calendar" {
-                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views open."));
+                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "The first hour of the day and week views while Limit visible hours is on; otherwise they open an hour above it."));
+                    // Bulwark's "Visible hours" is the start and end pair; the start is the row above
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "calendarDayEndHour") {
+                        r.label = "Day ends at".into();
+                        r.desc = "The last hour of the day and week views while Limit visible hours is on.".into();
+                    }
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "calendarFreeScroll") {
+                        r.desc = "The wheel moves the month a week at a time, Shift+wheel the day and week a day; the agenda reads on at its end.".into();
+                    }
                 }
                 // Desktop app page, and Updates under About (src/desktop.rs)
                 out.extend(crate::desktop::settings_rows(tab, self));
