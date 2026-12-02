@@ -1077,6 +1077,27 @@ fn starred_filter() -> Value {
 /// Whether a folder id is a view over several mailboxes (Starred, Scheduled, All inboxes).
 pub fn is_virtual_folder(id: &str) -> bool { id.starts_with("__") || id == crate::unified::FOLDER_ID }
 
+/// The "folder" a conversation card's action runs from (v29-thread): none of its own, so every
+/// message acts from the role of its own mailboxes (`message_role`), never from the folder the
+/// conversation was opened in (a card from the Inbox in a thread opened from Trash moves to
+/// Trash; it is not deleted for good).
+pub const CONV: &str = "__conv";
+
+thread_local! {
+    /// The open conversation's messages (the thread list: ids and mailboxes), for the roles of
+    /// cards that are not rows of the list.
+    static CONV_MSGS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The reader opened (or refreshed) a conversation: its messages, for `message_role`.
+pub fn set_conv_messages(v: Vec<Value>) { CONV_MSGS.with(|c| *c.borrow_mut() = v); }
+
+/// A message of the open conversation by id (a list row or not).
+pub fn conv_message(id: &str) -> Option<Value> {
+    let real = crate::unified::real_id(id);
+    CONV_MSGS.with(|c| c.borrow().iter().find(|m| m["id"] == id || m["id"] == real).cloned())
+}
+
 /// The role an action on `ids` acts from: the open folder's, or in a view over several
 /// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
 pub fn acting_role(folder: &str, ids: &[String]) -> String {
@@ -1089,7 +1110,7 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// The role a message acts from: "trash" or "junk" only when that is the one mailbox it is in,
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
-    let Some(m) = email(id) else { return String::new() };
+    let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
     let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default();
     roles_role(&roles)
 }
@@ -1116,7 +1137,35 @@ pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod role_tests {
-    use super::{confirm_groups, roles_role, CONFIRM_BULK, CONFIRM_PAUSE};
+    use super::{acting_role, confirm_groups, delete_destroys, role_groups, roles_role, set_conv_messages, BOXES, CONFIRM_BULK, CONFIRM_PAUSE, CONV};
+    use serde_json::json;
+
+    /// The Opus review's data-loss case: a conversation opened from Trash, Delete on its Inbox
+    /// card. The card acts from its own mailbox: it goes to Trash, it is not destroyed.
+    #[test]
+    fn a_card_acts_from_its_own_mailbox_not_the_folder_shown() {
+        BOXES.with(|b| b.borrow_mut().list = vec![json!({"id": "mb-in", "role": "inbox"}), json!({"id": "mb-tr", "role": "trash"}), json!({"id": "mb-jk", "role": "junk"})]);
+        set_conv_messages(vec![
+            json!({"id": "c-in", "mailboxIds": {"mb-in": true}}),
+            json!({"id": "c-tr", "mailboxIds": {"mb-tr": true}}),
+            json!({"id": "c-jk", "mailboxIds": {"mb-jk": true}}),
+        ]);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(acting_role(CONV, &ids(&["c-in"])), "inbox");
+        assert!(!delete_destroys(&acting_role(CONV, &ids(&["c-in"]))));
+        // a card that is in Trash is deleted for good, as in Trash itself; one in Junk acts from Junk
+        assert_eq!(acting_role(CONV, &ids(&["c-tr"])), "trash");
+        assert!(delete_destroys(&acting_role(CONV, &ids(&["c-tr"]))));
+        assert_eq!(acting_role(CONV, &ids(&["c-jk"])), "junk");
+        assert_eq!(role_groups(CONV, &ids(&["c-in", "c-tr", "c-jk"])).len(), 3);
+        // the folder shown never decides: Trash's role is not the card's
+        assert_eq!(acting_role("mb-tr", &ids(&["c-in"])), "trash");
+        // a card the conversation does not know acts as from a folder of the user's own (never destroyed)
+        assert_eq!(acting_role(CONV, &ids(&["nope"])), "");
+        set_conv_messages(Vec::new());
+        BOXES.with(|b| b.borrow_mut().list.clear());
+    }
+
     fn g(role: &str, ids: &[&str]) -> (String, Vec<String>) { (role.into(), ids.iter().map(|s| s.to_string()).collect()) }
 
     fn after_double_click_pause() {

@@ -49,7 +49,7 @@ pub enum Ask {
     Recovered(Vec<String>),
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
     SettingsReset,
-    Mail { ids: Vec<String>, action: String, generation: u64 },
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool },
 }
 
 impl Ask {
@@ -452,13 +452,13 @@ impl Shell {
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
             Ask::SettingsReset => self.settings_reset(cx),
-            Ask::Mail { ids, action, generation } => {
+            Ask::Mail { ids, action, generation, card } => {
                 let ids = (generation == mail::list_generation())
-                    .then(|| reading::still_here(&ids, |id| mail::email(id).is_some())).flatten();
-                if let Some(ids) = ids {
-                    self.act_with_confirm(cx, ids, &action, true);
-                } else {
-                    self.status = "The list changed. Check the selection and try again.".into();
+                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
+                match ids {
+                    Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
+                    Some(ids) => self.act_with_confirm(cx, ids, &action, true),
+                    None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
             Ask::Draft(_) => {}

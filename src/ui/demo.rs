@@ -312,11 +312,13 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)].0.split(' ').next().unwrap_or("").to_string();
     let paras: Vec<&str> = (0..2 + (r % 3) as usize).map(|i| PARAGRAPHS[((r / 3) as usize + i) % PARAGRAPHS.len()]).collect();
     let preview = m["preview"].as_str().unwrap_or("").to_string();
+    // Give the two-message Trash thread an HTML card for the mockups' reader tests.
+    let trash_html_card = mockups() && mailbox == "a1-trash" && k == 15;
     if let Some(html) = special_html(&m, k, &me) {
         m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
         m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
         m["bodyValues"] = json!({"1": {"value": html}});
-    } else if r % 6 == 0 {
+    } else if r % 6 == 0 || trash_html_card {
         let mut html = format!("<html><head><style>p{{margin:0 0 12px}}</style></head><body><p>Hi {me},</p><p>{preview}</p>");
         for p in &paras { html.push_str(&format!("<p>{p}</p>")); }
         html.push_str(&format!("<p>Thanks,<br>{from}</p></body></html>"));

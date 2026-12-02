@@ -70,6 +70,8 @@ pub struct Ctx {
     pub settings_tab: String,
     pub settings_tabs: Vec<(String, String)>,
     pub has_mail: bool,
+    /// The open message is a conversation (Expand all, Collapse all).
+    pub conversation: bool,
     pub mail_unread: bool,
     pub mail_flagged: bool,
     pub in_junk: bool,
@@ -110,6 +112,10 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
                 else { v.push(cmd("mail:unread", g, I_MAIL, "Mark as unread", &k("u"))); }
                 v.push(cmd("mail:star", g, I_STAR, if x.mail_flagged { "Unstar" } else { "Star" }, &k("s")));
                 v.push(cmd("mail:spam", g, I_SPAM, if x.in_junk { "Not spam" } else { "Report spam" }, &k("!")));
+                if x.conversation {
+                    v.push(cmd("mail:expand-all", g, I_MAIL, "Expand all messages", &k(";")));
+                    v.push(cmd("mail:collapse-all", g, I_MAIL, "Collapse all messages", &k(":")));
+                }
             }
             1 => {
                 let g = "Calendar";

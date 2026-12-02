@@ -47,6 +47,7 @@ pub mod metrics;
 pub mod popup;
 pub mod post;
 pub mod reader_pane;
+pub mod thread_view;
 pub mod shot;
 pub mod settings_page;
 pub mod signin;

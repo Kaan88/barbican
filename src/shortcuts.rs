@@ -296,6 +296,14 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("g \u{2192} d", "Go to Drafts"),
         Entry("g \u{2192} a", "Go to Archive"),
     ]),
+    // the reader's own keys while it shows a conversation (`window/thread_web.rs`)
+    Section("Conversation", &[
+        Entry("n", "Next message"),
+        Entry("p", "Previous message"),
+        Entry("Enter / o", "Expand or collapse"),
+        Entry(";", "Expand all"),
+        Entry(":", "Collapse all"),
+    ]),
     Section("Email Actions", &[
         Entry("Ctrl + R / r", "Reply"),
         Entry("Ctrl + Shift + R / Shift + R", "Reply all"),
@@ -677,7 +685,8 @@ mod tests {
     #[test]
     fn every_help_key_is_a_real_binding() {
         // handled by the list, the reader or the composer with the key itself, not by `resolve`
-        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp", "Space"];
+        // (n, p, ; and : are the reader's own while it shows a conversation)
+        let elsewhere = ["n", "p", ";", ":", "\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp", "Space"];
         let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
         for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
             for (head, _label, alts) in help_rows(tab) {
