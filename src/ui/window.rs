@@ -577,7 +577,7 @@ impl Shell {
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
         let Some(a) = demo::accounts().into_iter().nth(account) else { return };
-        self.drop_composer();
+        self.drop_composer(cx);
         self.session = Session::Demo { account };
         self.active = account;
         crate::set_own_addresses(vec![a.email.clone()]);
@@ -674,13 +674,13 @@ impl Shell {
 
     /// The session's composer and held message go with the session (nothing of one account
     /// may be saved or sent through another).
-    fn drop_composer(&mut self) {
+    fn drop_composer(&mut self, cx: &mut Cx<'_, Msg>) {
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         // parked drafts are this account's (on its server: a switch waits until they are saved)
         self.dock = dock::Dock::default();
-        self.files_reset();
+        self.files_reset(cx);
         self.cal_reset();
         self.contacts_reset();
         crate::avatars::forget_memory();
@@ -700,7 +700,7 @@ impl Shell {
     }
 
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
-        self.drop_composer();
+        self.drop_composer(cx);
         // the list of the session that ended, and every page of it still on its way
         mail::forget_list();
         self.timers.cancel(Timer::Push);
@@ -726,7 +726,7 @@ impl Shell {
 
     /// What the account that was shown leaves behind when another takes over.
     fn account_left(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.drop_composer();
+        self.drop_composer(cx);
         mail::forget_list();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
@@ -779,7 +779,7 @@ impl Shell {
         // whatever ends the session ends its composer (nothing of it may go out through another);
         // signing out on purpose also forgets the account's recovered drafts (`crate::recovery`)
         crate::recovery::forget_account(&self.compose_login().0);
-        self.drop_composer();
+        self.drop_composer(cx);
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
             Session::Live { user, .. } => {
@@ -889,7 +889,7 @@ impl Shell {
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
     fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: Result<mail::MailboxLoad, String>, names: Vec<String>) {
-        self.drop_composer();
+        self.drop_composer(cx);
         let client = s.client.clone();
         self.accounts = names.iter().map(|n| Account { name: n.clone(), email: n.clone(), unread: 0 }).collect();
         self.active = names.iter().position(|n| *n == s.user).unwrap_or_else(|| {
@@ -3400,6 +3400,7 @@ impl App for Shell {
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
+        if self.files_overlay_event(cx, &event) { self.after(cx); return; }
         // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
         if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
@@ -3776,6 +3777,7 @@ impl App for Shell {
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
         self.web_before_draw(cx);
+        self.files_before_draw(cx);
         let (w, h) = cx.size();
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
@@ -3896,6 +3898,7 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
+        self.files_place_preview(cx);
     }
 }
 

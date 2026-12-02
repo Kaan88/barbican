@@ -403,7 +403,7 @@ pub const THUMB_EDGE: u32 = 192;
 pub enum Plan {
     /// shown in the app: the kind and whether it is within its cap
     Preview(Kind, bool),
-    /// PDF, audio, video and everything else: the default app (D-M5-15)
+    /// Audio, video and unsupported formats open in their default app.
     External(Kind),
 }
 
@@ -423,7 +423,8 @@ pub fn plan(name: &str, mime: &str, size: u64) -> Plan {
         Kind::Text | Kind::Markdown => MAX_TEXT_BYTES,
         Kind::Html => MAX_HTML_BYTES,
         Kind::Eml => MAX_EML_BYTES,
-        Kind::Pdf | Kind::Audio | Kind::Video | Kind::Unsupported => return Plan::External(k),
+        Kind::Pdf => MAX_IMAGE_BYTES,
+        Kind::Audio | Kind::Video | Kind::Unsupported => return Plan::External(k),
     };
     Plan::Preview(k, size <= cap)
 }
@@ -715,6 +716,7 @@ pub fn details(key: &str, n: &Value, owner: Option<&str>) -> Details {
 /// What the preview shows once its load is done.
 pub enum Shown {
     Image(Raster),
+    Pdf(Vec<u8>),
     Text(String, bool),
     /// an .eml's or HTML file's page (doc_page) and its body as it came (the text shown when
     /// there is no web view)
@@ -741,10 +743,14 @@ fn no_bidi(s: &str) -> String { s.chars().filter(|c| !crate::attachments::is_bid
 /// remote content blocked and no script (`script-src 'none'`: a file's own scripts, handlers and
 /// `javascript:` links never run; a policy of its own can only narrow this one), on white.
 pub fn doc_page(body: &str) -> String {
+    doc_page_with_remote(body, false)
+}
+
+fn doc_page_with_remote(body: &str, allow: bool) -> String {
     format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\">{}<base target=_blank><style>html,body{{background:{};color:#1f2328}}\
         body{{margin:18px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;line-height:1.45;overflow-wrap:anywhere}}\
         img{{max-width:100%;height:auto}}pre{{white-space:pre-wrap;font-family:Consolas,'Cascadia Mono',monospace;font-size:13px;margin:0}}</style></head><body>{}</body></html>",
-        crate::csp_with(false, None), crate::mailview::FILE_BG, crate::mailview::sanitize_mail_html_opts(body, false))
+        crate::csp_with(allow, None), crate::mailview::FILE_BG, crate::mailview::sanitize_mail_html_opts(body, false))
 }
 
 /// The text of a file's page when there is no web view to show it in: an .eml's header, then
@@ -767,7 +773,7 @@ pub fn doc_text(body: &str, head: Option<&EmlHead>) -> String {
 /// the message shown instead (Bulwark FilePreviewModal / ImagePreviewModal).
 pub fn preview_start(name: &str, decl: &str, size: u64) -> Result<Kind, &'static str> {
     match plan(name, decl, size) {
-        Plan::External(Kind::Pdf | Kind::Audio | Kind::Video | Kind::Svg) => Err("This file opens in another app."),
+        Plan::External(Kind::Audio | Kind::Video | Kind::Svg) => Err("This file opens in another app."),
         Plan::External(_) => Err("There is no preview for this file."),
         Plan::Preview(_, false) => Err("This file is too large to preview."),
         Plan::Preview(k, true) => Ok(k),
@@ -784,7 +790,7 @@ pub const CUT_NOTE: &str = "Only the beginning of the file is shown. Download it
 
 /// Load the preview of a file of kind `kind` (blocking). An .eml is parsed by the server
 /// (Email/parse); everything else is downloaded and decoded here.
-pub fn load_preview(c: &Client, acc: &str, blob: &str, name: &str, mime: &str, kind: Kind) -> Shown {
+pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -> Shown {
     (|| -> Result<Shown, String> {
         if kind == Kind::Eml {
             let m = crate::reader::parse_eml_in(c, acc, blob)?;
@@ -796,18 +802,38 @@ pub fn load_preview(c: &Client, acc: &str, blob: &str, name: &str, mime: &str, k
                 subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
             };
             let body = crate::body_html(&m);
-            return Ok(Shown::Doc { page: doc_page(&body), body, head: Some(head) });
+            // The header of an imported message can claim any sender. Only the reader's
+            // global allow policy applies to a file whose sender has not been authenticated.
+            let allow = crate::trust::loads_on_open(crate::trust::policy(&crate::settings::snapshot(), false), false);
+            return Ok(Shown::Doc { page: doc_page_with_remote(&body, allow), body, head: Some(head) });
         }
-        let bytes = c.download_from(acc, blob, name, mime)?;
-        Ok(match kind {
-            Kind::Image => Shown::Image(decode_image(&bytes, SHOW_EDGE)?),
-            Kind::Html => {
-                let (t, _) = decode_text(&bytes, mime, MAX_HTML_BYTES as usize);
-                Shown::Doc { page: doc_page(&t), body: t, head: None }
-            }
-            _ => { let (t, cut) = decode_text(&bytes, mime, TEXT_SHOW_BYTES); Shown::Text(t, cut) }
-        })
+        let cap = match kind {
+            Kind::Image | Kind::Pdf => MAX_IMAGE_BYTES,
+            Kind::Html => MAX_HTML_BYTES,
+            _ => MAX_TEXT_BYTES,
+        };
+        let bytes = c.download_capped(acc, blob, mime, cap as usize)?;
+        Ok(preview_bytes(&bytes, mime, kind))
     })().unwrap_or_else(Shown::Error)
+}
+
+pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
+    match kind {
+        Kind::Image => decode_image(bytes, SHOW_EDGE).map(Shown::Image).unwrap_or_else(Shown::Error),
+        Kind::Pdf if bytes.starts_with(b"%PDF-") => Shown::Pdf(bytes.to_vec()),
+        Kind::Pdf => Shown::Error("This file does not have a PDF header.".into()),
+        Kind::Html => {
+            let (body, _) = decode_text(bytes, mime, MAX_HTML_BYTES as usize);
+            Shown::Doc { page: doc_page(&body), body, head: None }
+        }
+        Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
+        _ => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Text(text, cut) }
+    }
+}
+
+pub fn thumb_key(node: &Value) -> Option<String> {
+    let blob = node["blobId"].as_str().filter(|b| !b.is_empty())?;
+    Some(format!("{}:{blob}", crate::files::acc_of(node)))
 }
 
 /// Whether opening the file shows it in the app (images, text, .eml); else the default app.
@@ -990,7 +1016,7 @@ Attachments: a.pdf (1 KB)
     }
 
     #[test]
-    fn previews_have_caps_and_pdf_opens_outside() {
+    fn previews_have_caps_and_pdf_opens_in_app() {
         assert_eq!(plan("a.png", "image/png", 1000), Plan::Preview(Kind::Image, true));
         assert_eq!(plan("a.png", "", MAX_IMAGE_BYTES + 1), Plan::Preview(Kind::Image, false));
         assert_eq!(plan("a.avif", "image/avif", 10), Plan::External(Kind::Image));
@@ -1000,7 +1026,7 @@ Attachments: a.pdf (1 KB)
         assert_eq!(plan("a.txt", "", MAX_TEXT_BYTES + 1), Plan::Preview(Kind::Text, false));
         assert_eq!(plan("a.eml", "", 10), Plan::Preview(Kind::Eml, true));
         assert_eq!(plan("a.html", "", MAX_HTML_BYTES + 1), Plan::Preview(Kind::Html, false));
-        assert_eq!(plan("a.pdf", "application/pdf", 10), Plan::External(Kind::Pdf));
+        assert_eq!(plan("a.pdf", "application/pdf", 10), Plan::Preview(Kind::Pdf, true));
         assert_eq!(plan("a.mp4", "", 10), Plan::External(Kind::Video));
         assert_eq!(plan("a.zip", "", 10), Plan::External(Kind::Unsupported));
         // thumbnails: image files with a blob, up to 15 MB, when the setting is on

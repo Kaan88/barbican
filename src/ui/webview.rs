@@ -67,9 +67,13 @@ pub fn parse_wheel(spec: &str) -> Option<f32> {
     spec.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(-5000.0, 5000.0))
 }
 
+#[cfg(windows)]
+const FILES_TAG: u32 = u32::MAX;
+
 /// What the view tells the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebEvent {
+    PdfFailed,
     /// The shell page loaded: the navigation lock holds from now on.
     Shell,
     /// The message frame of show `n` is laid out (reveal it).
@@ -207,7 +211,7 @@ pub use imp::MailWeb;
 
 #[cfg(windows)]
 mod imp {
-    use super::WebEvent;
+    use super::{FILES_TAG, WebEvent};
     use crate::ui::{post, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
@@ -219,22 +223,25 @@ mod imp {
         ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
     };
-    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationStartingEventHandler};
+    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, WebResourceRequestedEventHandler};
     use windows::core::{Interface, PWSTR};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
     use winit::raw_window_handle::{RawWindowHandle, Win32WindowHandle};
     use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-    use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
+    use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
     /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
     /// page has its own number (`window/thread_web.rs`).
     fn send_from(tag: u32, ev: WebEvent) {
-        if tag == 0 { post::hop(move |sh, cx| sh.web_event(cx, ev)); } else { post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)); }
+        match tag {
+            0 => post::hop(move |sh, cx| sh.web_event(cx, ev)),
+            FILES_TAG => post::hop(move |sh, cx| sh.files_web_event(cx, ev)),
+            _ => post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)),
+        };
     }
 
-    fn send(ev: WebEvent) { send_from(0, ev); }
 
     /// The host's bounds and visibility, passed on to wry so the WebView2 controller follows its
     /// container (the example's adapter).
@@ -308,20 +315,47 @@ mod imp {
 
     impl MailWeb {
         /// Makes the view, hidden, as a child of the window, and registers it with the host.
-        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> { Self::create_with(cx, 0) }
+        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> { Self::create_with(cx, 0, None) }
 
         /// A conversation card's page (v29-thread): the same locked-down view, its events tagged
         /// `tag` (never 0) and its height its own (`WebEvent::Height`).
-        pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> { Self::create_with(cx, tag.max(1)) }
+        pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> { Self::create_with(cx, tag.max(1), None) }
 
-        fn create_with(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
+        pub fn create_file(cx: &mut Cx<'_, Msg>, pdf: Option<Vec<u8>>) -> Result<MailWeb, String> {
+            Self::create_with(cx, FILES_TAG, pdf)
+        }
+
+        fn create_with(cx: &mut Cx<'_, Msg>, tag: u32, pdf: Option<Vec<u8>>) -> Result<MailWeb, String> {
             let locked = Rc::new(Cell::new(false));
             let links_off = Rc::new(Cell::new(false));
             let card_off = links_off.clone();
             let lock = locked.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
-            let view = WebViewBuilder::new_with_web_context(&mut ctx)
-                .with_html(crate::mailview::shell_html())
+            const PDF_PATH: &str = "https://mdmail-file.localhost/preview.pdf";
+            let pdf = pdf.map(std::sync::Arc::new);
+            let is_pdf = pdf.is_some();
+            let builder = WebViewBuilder::new_with_web_context(&mut ctx);
+            let builder = if let Some(bytes) = pdf {
+                builder.with_https_scheme(true)
+                    .with_custom_protocol("mdmail-file".into(), move |_, request| {
+                        use std::borrow::Cow;
+                        use wry::http::Response;
+                        if request.uri().path() != "/preview.pdf" || request.method() != wry::http::Method::GET {
+                            return Response::builder().status(404).body(Cow::Borrowed(&[] as &[u8])).unwrap();
+                        }
+                        const POLICY: &str = "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'";
+                        Response::builder().status(200)
+                            .header("Content-Type", "application/pdf")
+                            .header("Content-Disposition", "inline")
+                            .header("Content-Length", bytes.len())
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Cache-Control", "no-store")
+                            .header("Content-Security-Policy", POLICY)
+                            .body(Cow::Owned(bytes.as_ref().clone())).unwrap()
+                    })
+                    .with_url("about:blank")
+            } else { builder.with_html(crate::mailview::shell_html()) };
+            let view = builder
                 .with_visible(false)
                 .with_focused(false)
                 .with_devtools(false)
@@ -347,21 +381,22 @@ mod imp {
                 })
                 .with_navigation_handler(move |url| {
                     // a card's page has its own message's switch (reported as phishing), not the open one's
+                    if is_pdf { return url == PDF_PATH || url == "about:blank"; }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
-                    if let Some(u) = link { send(WebEvent::Link(u)); }
+                    if let Some(u) = link { send_from(if tag == FILES_TAG { tag } else { 0 }, WebEvent::Link(u)); }
                     allow
                 })
-                .with_new_window_req_handler(|url, _| {
+                .with_new_window_req_handler(move |url, _| {
                     // never a window of ours: the window applies the click-time policy
-                    send(WebEvent::Link(url));
+                    if !is_pdf { send_from(if tag == FILES_TAG { tag } else { 0 }, WebEvent::Link(url)); }
                     NewWindowResponse::Deny
                 })
                 .build_as_child(cx.window())
                 .map_err(|e| e.to_string())?;
             let view = Rc::new(view);
             // the window's shortcuts while the page has the keyboard
-            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
                 let mut vk = 0u32;
@@ -375,7 +410,7 @@ mod imp {
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
-                    send(WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                    send_from(if tag == FILES_TAG { tag } else { 0 }, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
@@ -385,6 +420,43 @@ mod imp {
             // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
             unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
             lock_down(&view).map_err(refused)?;
+            if is_pdf {
+                // This child serves one PDF from memory. Block external resources even if
+                // a PDF contains an action the runtime interprets outside the document CSP.
+                // SAFETY: COM calls on the child-owning UI thread.
+                unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                    use windows::core::{w, BOOL};
+                    let core = view.controller().CoreWebView2().map_err(refused)?;
+                    core.Settings().and_then(|s| s.SetIsScriptEnabled(false)).map_err(refused)?;
+                    let environment = view.environment();
+                    let resources = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        args.Request()?.Uri(&mut uri)?;
+                        if take_pwstr(uri) != PDF_PATH {
+                            let response = environment.CreateWebResourceResponse(None, 403, w!("Forbidden"), w!("Content-Length: 0"))?;
+                            args.SetResponse(&response)?;
+                        }
+                        Ok(())
+                    }));
+                    let mut token = 0;
+                    for filter in [w!("http://*"), w!("https://*")] {
+                        core.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL).map_err(refused)?;
+                    }
+                    core.add_WebResourceRequested(&resources, &mut token).map_err(refused)?;
+                    let complete = NavigationCompletedEventHandler::create(Box::new(|_, args| {
+                        if let Some(args) = args {
+                            let mut ok = BOOL(0);
+                            args.IsSuccess(&mut ok)?;
+                            if !ok.as_bool() { send_from(FILES_TAG, WebEvent::PdfFailed); }
+                        }
+                        Ok(())
+                    }));
+                    core.add_NavigationCompleted(&complete, &mut token).map_err(refused)?;
+                }
+            }
+            if is_pdf { view.load_url(PDF_PATH).map_err(|e| e.to_string())?; }
             let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view) });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
@@ -529,6 +601,7 @@ pub struct MailWeb;
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _pdf: Option<Vec<u8>>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
     pub fn set_links_off(&self, _on: bool) {}

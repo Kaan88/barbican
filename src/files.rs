@@ -659,15 +659,21 @@ pub fn deletes_permanently(id: &str) -> bool {
 /// Move `item` (raw id, in `acc`, from folder `parent`) to the trash: into a batch folder of its
 /// own inside the trash folder (`trash`, made first when there is none). A failed move removes
 /// the batch again.
-pub fn trash_item(c: &Client, draft: bool, acc: &str, trash: Option<String>, parent: Option<&str>, item: &str) -> Result<(), String> {
+pub fn trash_item(c: &Client, draft: bool, acc: &str, trash: Option<String>, parent: Option<&str>, item: &str) -> Result<String, String> {
     let trash = match trash { Some(t) => t, None => create_in(c, draft, acc, None, TRASH_NAME, None)? };
     let batch = create_in(c, draft, acc, Some(&trash), &trash_batch_name(parent, chrono::Utc::now().timestamp_millis()), None)?;
     let r = c.call(json!([["FileNode/set", {"accountId": acc, "update": {item: {"parentId": batch}}}, "s"]]))?;
-    if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) {
-        let _ = c.call(json!([["FileNode/set", {"accountId": acc, "destroy": [batch]}, "d"]]));
-        return Err(crate::jmap::set_error(e));
+    let failure = if r[0][0] == "error" {
+        Some(crate::jmap::method_error(&r[0][1]))
+    } else {
+        r[0][1]["notUpdated"].get(item).map(crate::jmap::set_error)
+    };
+    if let Some(error) = failure {
+        let _ = node_set(c, acc, json!({"destroy": [batch]}));
+        return Err(error);
     }
-    Ok(())
+    if r[0][1]["updated"].get(item).is_none() { return Err("The server did not confirm the move to Trash.".into()); }
+    Ok(batch)
 }
 
 /// How a node is deleted, decided on the UI thread from the loaded tree ([`delete_op`]) and run
@@ -694,10 +700,10 @@ pub fn delete_op(id: &str) -> Option<DeleteOp> {
 }
 
 /// Run a [`delete_op`] (blocking).
-pub fn delete(c: &Client, op: &DeleteOp) -> Result<(), String> {
+pub fn delete(c: &Client, op: &DeleteOp) -> Result<Option<String>, String> {
     match op {
-        DeleteOp::Destroy { acc, args } => node_set(c, acc, args.clone()),
-        DeleteOp::Trash { draft, acc, trash, parent, item } => trash_item(c, *draft, acc, trash.clone(), parent.as_deref(), item),
+        DeleteOp::Destroy { acc, args } => node_set(c, acc, args.clone()).map(|()| None),
+        DeleteOp::Trash { draft, acc, trash, parent, item } => trash_item(c, *draft, acc, trash.clone(), parent.as_deref(), item).map(Some),
     }
 }
 
@@ -777,8 +783,45 @@ pub fn move_targets(k: &str) -> Vec<(String, String)> {
     })
 }
 
+pub fn can_move(key: &str, dest: &str) -> bool {
+    let Some(source) = node(key) else { return false };
+    if is_trashed(key) || parent_key(&source) == dest { return false; }
+    if dest.is_empty() { return !shared(&source); }
+    let Some(target) = node(dest) else { return false };
+    if !is_dir(&target) || is_trashed(dest) || acc_of(&target) != acc_of(&source)
+        || (!shared(&target) && parent_key(&target).is_empty() && target["name"] == TRASH_NAME) {
+        return false;
+    }
+    let mut next = Some(dest.to_string());
+    let mut seen = HashSet::new();
+    while let Some(id) = next {
+        if id == key || !seen.insert(id.clone()) { return false; }
+        next = parent_of(&id);
+    }
+    true
+}
+
+pub fn top_level_selection(keys: &[String]) -> Vec<String> {
+    let selected: HashSet<_> = keys.iter().collect();
+    keys.iter().filter(|key| {
+        let mut parent = parent_of(key);
+        let mut seen = HashSet::new();
+        while let Some(id) = parent {
+            if selected.contains(&id) || !seen.insert(id.clone()) { return false; }
+            parent = parent_of(&id);
+        }
+        true
+    }).cloned().collect()
+}
+
+pub fn common_move_targets(keys: &[String]) -> Vec<(String, String)> {
+    let Some(first) = keys.first() else { return Vec::new() };
+    move_targets(first).into_iter().filter(|(to, _)| keys.iter().all(|key| can_move(key, to))).collect()
+}
+
 /// Moving a node into folder `dest` ("" = the root): the account and the FileNode/set arguments.
 pub fn move_plan(k: &str, dest: &str) -> Option<(String, Value)> {
+    if !can_move(k, dest) { return None; }
     let n = node(k)?;
     // a target that went away is no move (never the root by surprise)
     let parent = if dest.is_empty() { Value::Null } else { json!(raw_id(&node(dest)?)) };
