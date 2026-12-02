@@ -166,7 +166,7 @@ pub fn pick_sub(section: &str, current: &str) -> String {
 /// Fetch an admin section (accounts, domains, queue, logs, reports, tasks, cluster, actions; anything
 /// else gives the overview tiles) with its sub-page (see `pick_sub`). Blocking: call off the UI thread.
 pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Result<AdminPage, String> {
-    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → Admin.".to_string())?;
+    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → About & backup → Stalwart admin.".to_string())?;
     let mut note = String::new();
     let mut raw: Option<Vec<Value>> = None;
     let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {
@@ -261,13 +261,9 @@ pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Resul
                  l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), node_row(x))).collect(), vec![])
             }
             "actions" => {
-                note = "Server management actions (x:Action). Each one asks before it runs.".into();
-                (vec!["Action".into(), "Group".into(), "Input".into(), "".into()],
-                 ACTIONS.iter().map(|(k, label, _)| {
-                     let (g, n) = split_label(label);
-                     let how = if form_fields(k).is_empty() { "" } else { "Asks for input" };
-                     row(k, [n.to_string(), g.to_string(), how.to_string(), String::new()])
-                 }).collect(), vec![])
+                let p = actions_page();
+                note = p.note;
+                (p.cols, p.rows, vec![])
             }
             _ => {
                 let mut tiles = vec![];
@@ -387,6 +383,27 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("InvalidateNegativeCaches", "Cache: Invalidate negative caches", "Clears the caches of failed lookups."),
     ("PauseMtaQueue", "MTA: Pause queue processing", "Stops delivering queued messages until the queue is resumed."),
     ("ResumeMtaQueue", "MTA: Resume queue processing", "Resumes delivering queued messages."),
+];
+
+/// The Actions page: every action with its group and whether it asks for input (nothing is
+/// read from the server: the list is the schema's).
+pub fn actions_page() -> AdminPage {
+    AdminPage {
+        cols: vec!["Action".into(), "Group".into(), "Input".into(), "".into()],
+        rows: ACTIONS.iter().map(|(k, label, _)| {
+            let (g, n) = split_label(label);
+            let how = if form_fields(k).is_empty() { "" } else { "Asks for input" };
+            row(k, [n.to_string(), g.to_string(), how.to_string(), String::new()])
+        }).collect(),
+        tiles: vec![],
+        note: "Server management actions (x:Action). Each one asks before it runs.".into(),
+    }
+}
+
+/// The admin's management pages (the sidebar's second group): id and label.
+pub const SECTIONS: [(&str, &str); 8] = [
+    ("accounts", "Accounts"), ("domains", "Domains"), ("queue", "Delivery queue"), ("reports", "DMARC reports"),
+    ("logs", "Logs"), ("tasks", "Tasks"), ("cluster", "Cluster"), ("actions", "Actions"),
 ];
 
 /// Input fields of an action with a form: (property, label, kind: text | multiline | set | bool).

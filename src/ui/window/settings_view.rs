@@ -79,6 +79,9 @@ impl Shell {
             }
         }
         self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
+        // the admin key may have been entered or removed (Settings > About & backup): the rail's
+        // Admin follows it
+        self.admin_recheck();
     }
 
     /// A server row's change: written by `server_settings::edit` on the job worker, or kept in

@@ -23,6 +23,8 @@ struct Keys {
     layout: (bool, bool, bool, bool),
     /// The Calendar's own view (Day, Week, ...), while it is the screen.
     cal_view: Option<u8>,
+    /// The admin view's page and sub-page, while it is the screen.
+    admin_page: Option<u16>,
     list: u8,
     ids: u64,
     scroll: u64,
@@ -218,6 +220,7 @@ impl Shell {
             view: self.view,
             layout: (self.folded(), self.pane_off, self.reading, self.composer.is_some()),
             cal_view: (self.view == RailItem::Calendar).then(|| self.cal.page.as_ref().map(|c| c.view as u8)).flatten(),
+            admin_page: (self.view == RailItem::Admin).then(|| self.admin.page.as_ref().map(|p| p.motion_key())).flatten(),
             list,
             ids: h.finish(),
             scroll: s.finish(),
@@ -269,6 +272,7 @@ impl Shell {
             RailItem::Contacts => self.contacts.page.as_ref().is_some_and(|c| c.loading),
             RailItem::Files => self.files.page.as_ref().is_some_and(|c| c.loading),
             RailItem::Calendar => self.cal.page.as_ref().is_some_and(|c| c.loading),
+            RailItem::Admin => self.admin.page.as_ref().is_some_and(|c| c.loading),
             _ => false,
         };
         let page_due = due(&mut self.fx.page_since, page_on, cx.anim());
@@ -277,6 +281,7 @@ impl Shell {
         if let Some(c) = self.contacts.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Contacts); }
         if let Some(c) = self.files.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Files); }
         if let Some(c) = self.cal.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Calendar); }
+        if let Some(c) = self.admin.page.as_mut() { c.skel = self.fx.page_skel.filter(|_| self.view == RailItem::Admin); }
         if let Some(c) = self.files.picker.as_mut() { c.skel = self.fx.page_skel; }
         self.fx.list_skel = list_due.then_some(phase);
         self.fx.reader_skel = reader_due.then_some(phase);
@@ -369,7 +374,7 @@ impl Shell {
                 && self.reader.web_slot().is_some_and(|wr| meets(r, wr));
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
-        if last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view {
+        if last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view || last.admin_page != keys.admin_page {
             let anim = cx.anim();
             self.fx.view.begin(anim, p, body);
             self.fx.list.cancel(anim);
