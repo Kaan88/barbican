@@ -1694,7 +1694,7 @@ impl Shell {
                 self.context_menu(cx, at, from_list);
                 "ok".into()
             }
-            "menu-pick" if matches!(self.menu, Some(WinMenu::Tree(_))) => {
+            "menu-pick" if matches!(self.menu, Some(WinMenu::Tree(..))) => {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
                 match m.pick_label(rest, std::time::Instant::now()) {
                     Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }

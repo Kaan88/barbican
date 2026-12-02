@@ -23,7 +23,20 @@ pub(super) const TIMER: &str = "mdmail.menu.cascade";
 
 pub(super) enum WinMenu {
     Flat(Menu<Pick>),
-    Tree(Box<Cascade<Pick>>),
+    /// A cascade; for one opened at a point, what it was made of until its first draw (see
+    /// [`Refit`]).
+    Tree(Box<Cascade<Pick>>, Option<Box<Refit>>),
+}
+
+/// A cascade opened at a point is placed by the toolkit around that point: where it does not fit
+/// below, it opens wholly above. The window's menus have always slid up just enough to fit,
+/// their top at the point otherwise (the mockups' context menu): on its first draw, a cascade
+/// that would open above is made again at the point that slides it up so.
+pub(super) struct Refit {
+    nodes: Vec<MarkedNode<Pick>>,
+    at: (f32, f32),
+    min_width: f32,
+    high_contrast: bool,
 }
 
 /// What a key did to the open menu.
@@ -44,7 +57,11 @@ impl WinMenu {
     /// A cascade of `nodes` at the point `at` (a right click's place), its root at least
     /// `min_width` wide, with access keys, in high contrast or not.
     pub fn tree(nodes: Vec<MarkedNode<Pick>>, at: (f32, f32), min_width: f32, high_contrast: bool) -> WinMenu {
-        WinMenu::tree_around(nodes, Rect::new(at.0, at.1, 0.0, 0.0), min_width, high_contrast)
+        let refit = Refit { nodes: nodes.clone(), at, min_width, high_contrast };
+        match WinMenu::tree_around(nodes, Rect::new(at.0, at.1, 0.0, 0.0), min_width, high_contrast) {
+            WinMenu::Tree(c, _) => WinMenu::Tree(c, Some(Box::new(refit))),
+            m => m,
+        }
     }
 
     /// [`tree`](Self::tree) hanging from `anchor` (a button), kept on screen.
@@ -55,14 +72,14 @@ impl WinMenu {
             *root = taken.min_width(min_width);
             root.set_high_contrast(high_contrast);
         }
-        WinMenu::Tree(Box::new(c))
+        WinMenu::Tree(Box::new(c), None)
     }
 
     /// The first level: the menu that was opened.
     pub fn root(&self) -> &Menu<Pick> {
         match self {
             WinMenu::Flat(m) => m,
-            WinMenu::Tree(c) => c.menu(0).expect("a cascade has its root"),
+            WinMenu::Tree(c, _) => c.menu(0).expect("a cascade has its root"),
         }
     }
 
@@ -70,14 +87,14 @@ impl WinMenu {
     pub fn bounds(&self) -> Rect {
         match self {
             WinMenu::Flat(m) => m.rect(),
-            WinMenu::Tree(c) => (0..c.depth()).filter_map(|k| c.menu(k)).map(|m| m.rect()).reduce(union).unwrap_or_default(),
+            WinMenu::Tree(c, _) => (0..c.depth()).filter_map(|k| c.menu(k)).map(|m| m.rect()).reduce(union).unwrap_or_default(),
         }
     }
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
         match self {
             WinMenu::Flat(m) => m.contains(x, y),
-            WinMenu::Tree(c) => c.contains(x, y),
+            WinMenu::Tree(c, _) => c.contains(x, y),
         }
     }
 
@@ -85,14 +102,14 @@ impl WinMenu {
     pub fn route_pointer(&mut self, x: f32, y: f32, now: Instant) -> PointerOutcome {
         match self {
             WinMenu::Flat(m) => m.route_pointer(x, y),
-            WinMenu::Tree(c) => c.route_pointer(x, y, now),
+            WinMenu::Tree(c, _) => c.route_pointer(x, y, now),
         }
     }
 
     pub fn route_wheel(&mut self, x: f32, y: f32, dy: f32) -> PointerOutcome {
         match self {
             WinMenu::Flat(m) => m.route_wheel(x, y, dy),
-            WinMenu::Tree(c) => c.route_wheel(x, y, dy),
+            WinMenu::Tree(c, _) => c.route_wheel(x, y, dy),
         }
     }
 
@@ -101,7 +118,7 @@ impl WinMenu {
     pub fn release(&mut self, x: f32, y: f32) -> Option<(Pick, bool)> {
         match self {
             WinMenu::Flat(m) => { m.pointer(x, y); m.activate() }
-            WinMenu::Tree(c) => match c.click(x, y) {
+            WinMenu::Tree(c, _) => match c.click(x, y) {
                 Outcome::Chosen(p) => Some((p, c.keeps_open())),
                 _ => None,
             },
@@ -119,7 +136,7 @@ impl WinMenu {
                 KeyName::Char(ch) => match m.access_key(*ch) { Some(p) => KeyOut::Chose(p, false), None => KeyOut::Taken },
                 _ => KeyOut::Taken,
             },
-            WinMenu::Tree(c) => {
+            WinMenu::Tree(c, _) => {
                 if *name == KeyName::Tab { return KeyOut::Close; }
                 match c.key(name) {
                     Outcome::Chosen(p) => KeyOut::Chose(p, c.keeps_open()),
@@ -132,17 +149,17 @@ impl WinMenu {
 
     /// How many menus are open (a submenu makes two).
     pub fn depth_open(&self) -> usize {
-        match self { WinMenu::Flat(_) => 1, WinMenu::Tree(c) => c.depth() }
+        match self { WinMenu::Flat(_) => 1, WinMenu::Tree(c, _) => c.depth() }
     }
 
     /// When a cascade's waiting change is due (`TIMER`).
     pub fn deadline(&self) -> Option<Instant> {
-        match self { WinMenu::Flat(_) => None, WinMenu::Tree(c) => c.deadline() }
+        match self { WinMenu::Flat(_) => None, WinMenu::Tree(c, _) => c.deadline() }
     }
 
     /// The hover delay ran out: the submenu opens or closes. True: draw again.
     pub fn tick(&mut self, now: Instant) -> bool {
-        match self { WinMenu::Flat(_) => false, WinMenu::Tree(c) => c.tick(now) }
+        match self { WinMenu::Flat(_) => false, WinMenu::Tree(c, _) => c.tick(now) }
     }
 
     /// Every open level in `look` (the window's menu look and shadow), in high contrast or not,
@@ -150,7 +167,15 @@ impl WinMenu {
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, look: Look, high_contrast: bool) {
         match self {
             WinMenu::Flat(m) => { m.set_look(look); m.draw_in(p, pal, area); }
-            WinMenu::Tree(c) => {
+            WinMenu::Tree(c, refit) => {
+                if let Some(r) = refit.take() {
+                    c.place_in(p, area);
+                    let root = c.menu(0).map(|m| m.rect()).unwrap_or_default();
+                    if root.y < r.at.1 - 0.5 && root.h > 0.0 {
+                        let y = (area.bottom() - 4.0 - root.h).max(area.y + 4.0).min(r.at.1);
+                        if let WinMenu::Tree(again, _) = WinMenu::tree_around(r.nodes, Rect::new(r.at.0, y, 0.0, 0.0), r.min_width, r.high_contrast) { *c = again; }
+                    }
+                }
                 for k in 0..c.depth() {
                     if let Some(m) = c.menu_mut(k) { m.set_look(look); m.set_high_contrast(high_contrast); }
                 }
@@ -164,7 +189,7 @@ impl WinMenu {
     /// opens a submenu is rested on until it opens (`None`, and the submenu is open); any other
     /// row is the choice.
     pub fn pick_label(&mut self, label: &str, now: Instant) -> Option<Pick> {
-        let WinMenu::Tree(c) = self else { return None };
+        let WinMenu::Tree(c, _) = self else { return None };
         let want = label.trim().to_lowercase();
         let found = (0..c.depth()).rev().find_map(|k| {
             let m = c.menu(k)?;
@@ -184,7 +209,7 @@ impl Deref for WinMenu {
     fn deref(&self) -> &Menu<Pick> {
         match self {
             WinMenu::Flat(m) => m,
-            WinMenu::Tree(c) => c.menu(c.focus()).or_else(|| c.menu(0)).expect("a cascade has its root"),
+            WinMenu::Tree(c, _) => c.menu(c.focus()).or_else(|| c.menu(0)).expect("a cascade has its root"),
         }
     }
 }
@@ -193,7 +218,7 @@ impl DerefMut for WinMenu {
     fn deref_mut(&mut self) -> &mut Menu<Pick> {
         match self {
             WinMenu::Flat(m) => m,
-            WinMenu::Tree(c) => {
+            WinMenu::Tree(c, _) => {
                 let k = if c.menu(c.focus()).is_some() { c.focus() } else { 0 };
                 c.menu_mut(k).expect("a cascade has its root")
             }
