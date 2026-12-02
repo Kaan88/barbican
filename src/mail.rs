@@ -1857,6 +1857,9 @@ fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
             if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
                 for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
             }
+            // an undo's rows stay listed through a sync that was begun before the undo's own
+            // write (it still has them in the other folder); the next one lists them for real
+            if undo { if let Some(id) = m["id"].as_str() { l.kept.insert(id.to_string()); } }
             l.emails.insert(at, m);
             l.total += 1;
             changed = true;
@@ -2757,6 +2760,21 @@ mod tests {
     }
 
     fn shown_ids() -> Vec<String> { list_ids() }
+
+    #[test]
+    fn rows_an_undo_put_back_survive_a_late_delta() {
+        let gen = cached_list(&["a", "c"]);
+        let b = json!({"id": "b", "threadId": "b", "mailboxIds": {"in": true}, "keywords": {}});
+        assert!(restore_rows(gen, &[(1, b)]));
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+        // a sync begun before the undo's write says b left the folder: it stays (kept)
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            let d = crate::jmap::ListDelta { removed: vec!["b".into()], ..Default::default() };
+            apply_delta_keeping(st, &d);
+        });
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+    }
 
     #[test]
     fn a_refresh_replaces_the_cached_page() {

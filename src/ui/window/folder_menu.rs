@@ -348,6 +348,8 @@ impl Shell {
         let parent = (!target.is_empty()).then(|| target.to_string());
         mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id) { m["parentId"] = json!(parent); } });
         self.folders_changed(cx);
+        // the folder shows where it went: its new parent opens
+        if let Some(p) = &parent { self.tree.outline.reveal(&Key::Folder(p.clone())); self.tree.outline.expand(&Key::Folder(p.clone())); }
         let where_ = if target.is_empty() { "the top level".to_string() } else { self.tree.label(&Key::Folder(target.to_string())) };
         let id2 = id.to_string();
         self.folder_write(move |c| c.move_mailbox(&id2, parent.as_deref()), format!("{name} moved to {where_}"));
