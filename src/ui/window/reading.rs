@@ -56,6 +56,8 @@ pub enum Cmd {
     /// A conversation card's answer (its index), and Expand all (true) / Collapse all.
     CardAnswer(usize, Kind),
     Thread(bool),
+    /// A mail action from a conversation card's menu (acts from the card's own mailbox).
+    CardMail(String),
 }
 
 /// Why the page's own picture was asked for.
@@ -575,8 +577,15 @@ impl Shell {
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
     pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
-        if ids.is_empty() { return; }
         let folder = self.open.clone().unwrap_or_default();
+        self.act_in(cx, ids, action, &folder);
+    }
+
+    /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
+    /// message from its own mailbox, never from the folder the conversation was opened in).
+    pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str) {
+        if ids.is_empty() { return; }
+        let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam)
@@ -971,6 +980,7 @@ impl Shell {
             Cmd::Refresh => self.head_part(cx, super::list_head::HeadPart::Refresh),
             Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
             Cmd::CardAnswer(i, k) => self.card_answer(cx, k, i),
+            Cmd::CardMail(a) => self.card_act(cx, ids, &a),
             Cmd::Thread(open) => self.conv_all(cx, open),
         }
         cx.request_redraw_all();

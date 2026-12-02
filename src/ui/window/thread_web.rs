@@ -92,8 +92,10 @@ impl Shell {
     /// the newest (with the open message and the unread ones) expanded, the rest collapsed and the
     /// long runs folded; the first layout goes to the newest (or first unread) card.
     pub(super) fn conv_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str, thread: &[Value]) {
-        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); return; }
+        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); mail::set_conv_messages(Vec::new()); return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
+        // each card acts from its own mailbox (`mail::CONV`), so the thread's mailboxes are kept
+        mail::set_conv_messages(thread.to_vec());
         let (cards, main) = cards_of(id, thread);
         let conv = Conv::new(cards, &main);
         // the cards start where their state says, not where an earlier visit left them
@@ -281,20 +283,27 @@ impl Shell {
         let m = self.card_message(&id).unwrap_or_default();
         let unread = m["keywords"]["$seen"].as_bool() != Some(true);
         let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
+        let junk = mail::message_role(&id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
         let items = vec![
             Item::new(d(Cmd::CardAnswer(i, Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
             Item::new(d(Cmd::CardAnswer(i, Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
             Item::new(d(Cmd::CardAnswer(i, Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
-            Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).sep(),
-            Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR),
+            Item::new(d(Cmd::CardMail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).sep(),
+            Item::new(d(Cmd::CardMail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR),
             Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep(),
-            Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE),
-            Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE),
+            Item::new(d(Cmd::CardMail("archive".into())), "Arc&hive").icon(icons::ARCHIVE),
+            Item::new(d(Cmd::CardMail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM),
+            Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE),
             Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep(),
             Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"),
         ];
         self.mail_menu(cx, (r.x, r.bottom()), vec![id], items);
+    }
+
+    /// A mail action from a card's menu: from the card's own mailbox, never the folder shown.
+    pub(super) fn card_act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
+        self.act_in(cx, ids, action, mail::CONV);
     }
 
     /// A card's "Show quoted text".
