@@ -1887,6 +1887,17 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Shift+F10 or the Menu key with the keyboard on the message list: the menu of the cursor's
+    /// row (the selection's, as a right click on a selected row opens), beside the row. A held key
+    /// opens it once. True: taken.
+    fn list_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        if !is_shift_f10(k) || k.repeat || self.focus.focused() != Some(Fid::List) || self.modal_open() { return false; }
+        let f = self.frame(cx);
+        let Some(row) = self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&f), r)) else { return false };
+        self.context_menu(cx, (row.x + 80.0, row.cy()), true);
+        true
+    }
+
     /// Keys that no field took.
     fn key(&mut self, cx: &mut Cx<'_, Msg>, k: KeyPress) {
         // a pending `g` lasts one key: the very next one (in the list or the reader) or nothing
@@ -1895,6 +1906,8 @@ impl Shell {
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         // Shift+F10 on the message body: its own menu (`window/body_ctx.rs`)
         if self.body_menu_key(cx, &k) { return; }
+        // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
+        if self.list_menu_key(cx, &k) { return; }
         let Some(name) = k.name.clone() else { return };
         if self.view == RailItem::Mail {
             match name {
@@ -2390,6 +2403,8 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // the keyboard's Menu key (`menukey`, or `menukey held` for a repeat of a held key)
+            "menukey" => { self.event(cx, Event::MenuKey { mods: Mods::default(), repeat: rest == "held" }); format!("ok menu {}", self.menu.is_some()) }
             // the text box with the keyboard: text, caret, selection, frame, edit menu
             "textbox" => self.textbox_state(cx),
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
@@ -3296,6 +3311,9 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
+        // message body's and a conversation card's menus, a text box's edit menu
+        let event = menu_key_as_shift_f10(event);
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a key, typed text or a press: the caret is solid from here and blinks again later
@@ -3779,6 +3797,18 @@ impl App for Shell {
 }
 
 /// The hex of the light page for these colours (a dark theme uses Light's).
+/// The keyboard's Menu key (`Event::MenuKey`, toolkit #192) as the Shift+F10 it stands for: every
+/// keyboard menu mdmail opens on Shift+F10 opens on it too, held keys alike (`repeat` is kept).
+fn menu_key_as_shift_f10(event: Event) -> Event {
+    match event {
+        Event::MenuKey { repeat, .. } => Event::Key(KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat }),
+        e => e,
+    }
+}
+
+/// Shift+F10 with neither Ctrl nor Alt: the keyboard's context-menu key.
+pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
+
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
     format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
@@ -3806,6 +3836,22 @@ mod light_page_tests {
 mod tests {
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
+
+    /// The Menu key is Shift+F10 (toolkit #192), with or without other keys held, and a held
+    /// Menu key stays a repeat (the menus open on the first press only).
+    #[test]
+    fn the_menu_key_is_shift_f10() {
+        use super::{is_shift_f10, menu_key_as_shift_f10, Event, KeyName, KeyPress, Mods};
+        for repeat in [false, true] {
+            let Event::Key(k) = menu_key_as_shift_f10(Event::MenuKey { mods: Mods { ctrl: true, ..Mods::default() }, repeat }) else { panic!("not a key") };
+            assert!(is_shift_f10(&k) && k.repeat == repeat && k.text.is_none(), "{k:?}");
+        }
+        // every other event goes through as it was
+        let a = Event::Key(KeyPress { name: Some(KeyName::F(10)), mods: Mods::default(), text: None, repeat: false });
+        assert!(matches!(menu_key_as_shift_f10(a), Event::Key(k) if !is_shift_f10(&k)));
+        assert!(matches!(menu_key_as_shift_f10(Event::Text("x".into())), Event::Text(t) if t == "x"));
+        assert!(!is_shift_f10(&KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, alt: true, ..Mods::default() }, text: None, repeat: false }));
+    }
 
     #[test]
     fn the_reduce_motion_setting_picks_the_animators_policy() {

@@ -249,11 +249,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Shift+F10 with the keyboard on the message: its menu at the selection (the page's, or the
-    /// text body's caret). True: taken. (The Menu key reaches the page as its own `contextmenu`.)
+    /// Shift+F10 (or the Menu key, `Event::MenuKey` made Shift+F10 by the window) with the keyboard
+    /// on the message: its menu at the selection (the page's, or the text body's caret). True:
+    /// taken. (With the page's own focus the Menu key reaches it as its `contextmenu`.)
     pub(super) fn body_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         // a held key repeats: the menu opens once (consist's key-repeat rule)
-        let shift_f10 = k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt && !k.repeat;
+        let shift_f10 = super::is_shift_f10(k) && !k.repeat;
         if !shift_f10 || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
         // the key came from a card's page: that page's menu
         if let Some(id) = self.body.key_card.clone() {
