@@ -26,6 +26,8 @@ pub struct Card {
     pub draft: bool,
     /// `receivedAt` (RFC 3339): the order.
     pub received: String,
+    /// The message is only in Trash or Junk: the reply box does not answer it.
+    pub away: bool,
 }
 
 /// What a line of the conversation is: a card, or the divider standing for `n` folded cards
@@ -79,7 +81,7 @@ impl Conv {
         let n = cards.len();
         let main = cards.iter().position(|c| c.id == main_id).unwrap_or(n.saturating_sub(1));
         let mut open = vec![false; n];
-        let newest = cards.iter().rposition(|c| !c.draft);
+        let newest = cards.iter().rposition(|c| !c.draft && !c.away).or_else(|| cards.iter().rposition(|c| !c.draft));
         if let Some(i) = newest { open[i] = true; }
         if !cards.get(main).is_some_and(|c| c.draft) { if let Some(o) = open.get_mut(main) { *o = true; } }
         for (i, c) in cards.iter().enumerate() { if c.unread && !c.draft { open[i] = true; } }
@@ -99,7 +101,7 @@ impl Conv {
     pub fn index_of(&self, id: &str) -> Option<usize> { self.cards.iter().position(|c| c.id == id) }
 
     /// The newest message that is not a draft (what the reply box at the bottom answers).
-    pub fn newest(&self) -> Option<usize> { self.cards.iter().rposition(|c| !c.draft) }
+    pub fn newest(&self) -> Option<usize> { self.cards.iter().rposition(|c| !c.draft && !c.away).or_else(|| self.cards.iter().rposition(|c| !c.draft)) }
 
     /// The expanded cards, oldest first.
     pub fn opened(&self) -> Vec<usize> { (0..self.len()).filter(|&i| self.is_open(i)).collect() }
@@ -361,6 +363,18 @@ mod tests {
         // forward again over the unfolded cards
         assert!(c.step(true));
         assert_eq!(c.focus_entry(), Entry::Card(1));
+    }
+
+    #[test]
+    fn the_reply_box_skips_what_is_in_trash_or_junk() {
+        let mut cards: Vec<Card> = (0..3).map(|i| card(&format!("m{i}"), &format!("2026-11-0{}T10:00:00Z", i + 1), false)).collect();
+        cards[2].away = true;
+        let c = Conv::new(cards.clone(), "m0");
+        assert_eq!(c.newest(), Some(1));
+        assert_eq!(c.opened(), [0, 1]);
+        // all of it in Trash (opened from there): the newest is still the newest
+        for k in cards.iter_mut() { k.away = true; }
+        assert_eq!(Conv::new(cards, "m0").newest(), Some(2));
     }
 
     #[test]

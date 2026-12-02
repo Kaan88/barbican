@@ -89,6 +89,10 @@ pub(super) fn cards_of(open_id: &str, thread: &[Value]) -> (Vec<Card>, String) {
             email: m["from"][0]["email"].as_str().unwrap_or("").to_string(),
             draft: m["keywords"]["$draft"].as_bool() == Some(true),
             received: m["receivedAt"].as_str().unwrap_or("").to_string(),
+            away: {
+                let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+                !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk")
+            },
             id: t.id, sender: t.sender, date: t.date, preview: t.preview, unread: t.unread && !t.current,
         }
     }).collect();
