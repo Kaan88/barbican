@@ -1906,9 +1906,13 @@ mod tests {
         p.cals = vec![CalInfo { id: "a".into(), name: "A".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
         let mk = |id: &str, rid: Option<&str>| Occ { id: id.into(), base: "e".into(), rid: rid.map(String::from), title: "T".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false };
         p.occs = vec![mk("e", None), mk("s|2026-11-25T11:42:00", Some("2026-11-25T11:42:00"))];
-        // a plain event: one question, then the delete for all
+        // A plain event defaults to Cancel. Moving to Delete confirms the one event.
         assert!(matches!(p.ask_delete("e".into()), Act::Redraw));
         assert!(p.has_ask());
+        assert!(matches!(p.key(&KeyName::Enter, Mods::default(), None), Act::Redraw));
+        assert!(!p.has_ask());
+        assert!(matches!(p.ask_delete("e".into()), Act::Redraw));
+        assert!(matches!(p.key(&KeyName::Right, Mods::default(), None), Act::Redraw));
         assert!(matches!(p.key(&KeyName::Enter, Mods::default(), None), Act::Delete(id, 2) if id == "e"));
         // a series: three answers
         assert!(matches!(p.ask_delete("s|2026-11-25T11:42:00".into()), Act::Redraw));
