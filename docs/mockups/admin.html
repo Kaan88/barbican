@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin: Stalwart server administration</title>
+<!--
+  mdmail mockup: Admin (the Stalwart admin area back from the Slint UI, read-mostly)
+  Opens from the rail's Admin button (shield, after Files), shown only when an admin API key is
+  kept for this server and account (Settings > About & backup > Stalwart admin), as the Slint
+  app had it. The sidebar is the admin's own: the server, the dashboard's eleven metric pages
+  and the management pages. Pages (the query picks one: admin.html?admin-queue#dark):
+    overview / network / security  the dashboard: stat cards, charts, ranked bars, ratios
+    accounts / domains / queue / reports / logs / tasks / tasks-failed / tasks-index /
+    cluster / cluster-roles / actions  the tables
+    queue-confirm      Delete on a queued message: "Press Delete again to confirm." (a toast)
+    action-confirm     Run... on an action without input: the confirm dialog
+    action-form        Run... on an action with input (Classify a message)
+    action-result      what the action answered
+    loading / table-loading  the skeletons, shaped like what loads
+  Writes are only the Slint version's: deleting a queued message and running an x:Action.
+
+  Toolkit widgets (mdshared-ui modules) this screen needs:
+    - chrome, pane (rows, row fill, head), table (header), segments, scroll, expander, glyph,
+      dropdown (range), overlay (dialog), controls::field (the action form), check, tooltip
+    - gfx::Path fill_path / stroke_path for the charts (no chart widget: the app draws them)
+  Series colours: brand first, then the dataviz reference blue, aqua, violet, yellow
+  (validated: light #af553b #257de0 #00b894 #6a4ce2 #f2a600; dark #dc7b53 #338ced #00a888 #9887ef #d28e05).
+  All people, addresses and data are made up (example.org).
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+/* admin layout from the kit's tokens only: cards are .set-card, tables .thead/.trow */
+.adm { --s1:#af553b; --s2:#257de0; --s3:#00b894; --s4:#6a4ce2; --s5:#f2a600; }
+[data-theme=dark] .adm { --s1:#dc7b53; --s2:#338ced; --s3:#00a888; --s4:#9887ef; --s5:#d28e05; }
+.adm-body { flex: 1; min-height: 0; overflow: hidden; padding: 0 16px 16px; display: flex; flex-direction: column; gap: 12px; }
+.adm-row { display: flex; gap: 12px; flex: none; }
+.adm-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.adm-card { position: relative; padding: 12px 14px; min-width: 0; overflow: hidden; display: flex; flex-direction: column; }
+.adm-card .ct { display: flex; align-items: center; gap: 6px; height: 16px; font-size: var(--sizes-text-small); color: var(--muted); white-space: nowrap; }
+.adm-card .ct .ic { color: var(--muted); }
+.adm-card .cv { font-size: 24px; font-weight: var(--weight-semibold); line-height: 30px; margin-top: 8px; white-space: nowrap; }
+.adm-card .cc { margin-top: 6px; }
+.adm-card .spark { position: absolute; right: 14px; bottom: 14px; width: 96px; height: 30px; }
+.adm-card .ch { display: flex; align-items: center; gap: 12px; height: 16px; }
+.adm-card .ch b { font-size: var(--sizes-text); font-weight: var(--weight-semibold); }
+.adm-card .lg { display: flex; align-items: center; gap: 5px; font-size: var(--sizes-text-small); color: var(--muted); }
+.adm-card .lg i { width: 8px; height: 8px; border-radius: 4px; display: block; }
+.adm-plot { position: relative; flex: 1; margin-top: 10px; }
+.adm-plot svg { position: absolute; left: 44px; right: 0; top: 0; bottom: 20px; width: calc(100% - 44px); height: calc(100% - 20px); overflow: visible; }
+.adm-plot .yl { position: absolute; left: 0; width: 38px; text-align: right; font-size: 11px; color: var(--muted); transform: translateY(-50%); }
+.adm-plot .xl { position: absolute; bottom: 0; font-size: 11px; color: var(--muted); transform: translateX(-50%); white-space: nowrap; }
+.adm-bars { display: flex; flex-direction: column; gap: 0; margin-top: 10px; }
+.adm-bar { display: flex; align-items: center; gap: 8px; height: 24px; font-size: var(--sizes-text-small); }
+.adm-bar .l { width: 104px; flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.adm-bar .t { flex: 1; height: 6px; border-radius: 3px; background: var(--track); position: relative; overflow: hidden; }
+.adm-bar .t i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; }
+.adm-bar .v { width: 44px; flex: none; text-align: right; color: var(--muted); }
+.adm-cell-chip { display: flex; align-items: center; }
+.trow .num { text-align: right; }
+.adm .calhead .when { margin-left: 0; }
+.adm .note { font-size: var(--sizes-text-small); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.adm-kvbox { background: var(--pane); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 10px 12px; }
+.adm-kvbox .kv { grid-template-columns: 150px 1fr; }
+.mk select { margin-left: 8px; font: inherit; }
+</style>
+</head>
+<body>
+<div class="mk"><a href="index.html">&larr; All mockups</a><span class="mk-t">Admin: Stalwart server administration</span><span class="mk-n">The admin area from the Slint UI: dashboard, accounts, domains, delivery queue, reports, logs, tasks, cluster and actions. Shown only with an admin API key.</span><select id="mk-page"></select><button id="mk-theme" aria-pressed="false">Dark</button></div>
+<div class="stage"><div class="win adm" id="win"></div></div>
+<script>
+(function(){
+var PAGES=['overview','network','security','accounts','domains','queue','queue-confirm','reports','logs','tasks','tasks-failed','tasks-index','cluster','cluster-roles','actions','action-confirm','action-form','action-result','loading','table-loading'];
+var q=(location.search||'').replace(/^\?/,'');
+var page=PAGES.filter(function(p){return q==='admin-'+p||q===p||q.indexOf('admin-'+p+'-')===0;}).sort(function(a,b){return b.length-a.length})[0]||'overview';
+// probe jobs are named admin-<page>[-light|-dark]
+var ic=function(n,c){return '<i class="ic ic-'+n+(c?' '+c:'')+'"></i>'};
+var esc=function(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')};
+
+// ---------------------------------------------------------------- shell
+var DASH=[['overview','Overview','grid'],['network','Network','monitor'],['delivery','Delivery','send'],['security','Security','shield'],['auth','Message authentication','verified'],['encryption','Encryption','lock'],['performance','Performance','lightning'],['storage','Storage','archive'],['search','Search index','search'],['taskm','Task manager','task'],['cache','Cache','box']];
+var MGMT=[['accounts','Accounts','people'],['domains','Domains','globe'],['queue','Delivery queue','clock'],['reports','DMARC reports','doc'],['logs','Logs','list'],['tasks','Tasks','recent'],['cluster','Cluster','building'],['actions','Actions','play']];
+var section=page.replace(/-.*$/,'');
+if(page==='loading')section='overview';
+if(page==='table-loading')section='accounts';
+if(page.indexOf('action')===0)section='actions';
+function sidebar(){
+  var h='<aside class="sidebar"><div class="pane-head" style="padding:0 6px 0 10px;gap:6px"><span class="title">Server</span><span class="muted small ell">mail.example.org</span></div><div class="scroll" style="margin-top:2px">';
+  h+='<div class="exp-head">'+ic('down','s12')+'<span>Dashboard</span></div>';
+  DASH.forEach(function(d){h+='<div class="row'+(d[0]===section?' on':'')+'">'+ic(d[2])+'<span class="grow ell">'+d[1]+'</span></div>'});
+  h+='<div class="exp-head" style="margin-top:6px">'+ic('down','s12')+'<span>Management</span></div>';
+  MGMT.forEach(function(d){h+='<div class="row'+(d[0]===section?' on':'')+'">'+ic(d[2])+'<span class="grow ell">'+d[1]+'</span>'+(d[0]==='queue'?'<span class="count">3</span>':'')+'</div>'});
+  return h+'</div></aside>';
+}
+function shell(main,over){
+  return '<header class="titlebar"><span class="appmark">'+ic('mail')+'mdmail</span><span class="field search ">'+ic('search')+'<span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span><span class="capbtns"><span class="capbtn">'+ic('win-min','s10')+'</span><span class="capbtn">'+ic('win-max','s10')+'</span><span class="capbtn close">'+ic('win-close','s10')+'</span></span></header>'+
+  '<div class="winbody"><nav class="rail"><span class="rail-btn" title="Mail">'+ic('mail','s20')+'<span class="badge">12</span></span><span class="rail-btn" title="Calendar">'+ic('calendar','s20')+'</span><span class="rail-btn" title="Contacts">'+ic('contacts','s20')+'</span><span class="rail-btn" title="Files">'+ic('folder','s20')+'</span><span class="rail-btn on" title="Admin">'+ic('shield','s20')+'</span><span class="spacer"></span><span class="rail-btn" title="Notifications">'+ic('bell','s20')+'</span><span class="rail-btn" title="Settings">'+ic('gear','s20')+'</span><span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28 ">RA</span></span></nav>'+
+  sidebar()+'<main class="content"><div class="pane fill">'+main+'</div>'+(over||'')+'</main></div>'+(over&&over.indexOf('backdrop')>=0?'':'');
+}
+
+// ---------------------------------------------------------------- dashboard
+var N=48;
+function ser(seed,base,amp,trend){var o=[];for(var i=0;i<N;i++){var v=base+amp*(Math.sin(i/4+seed)*.5+Math.sin(i/9+seed*2)*.35+Math.sin(i*1.7+seed)*.15)+(trend||0)*i;o.push(Math.max(0,v));}return o;}
+function nice(m){if(m<=0)return 4;var raw=m/4,p=Math.pow(10,Math.floor(Math.log10(raw)));var fs=[1,2,2.5,3,4,5,6,8,10];for(var k=0;k<fs.length;k++)if(fs[k]*p>=raw-1e-9)return 4*fs[k]*p;return 40*p;}
+function fmt(v,u){if(u==='b'){var us=['B','KB','MB','GB'];for(var i=3;i>=0;i--){var x=v/Math.pow(1024,i);if(x>=1||i===0)return (x<9.95&&i>0?x.toFixed(1):Math.round(x))+' '+us[i];}}if(u==='ms')return Math.round(v)+' ms';if(v>=1000)return (v/1000).toFixed(1).replace('.0','')+'K';return String(Math.round(v));}
+function path(vals,max,w,h){var d='';vals.forEach(function(v,i){var x=i*w/(vals.length-1),y=h-(v/max)*h;d+=(i?' L ':'M ')+x.toFixed(1)+' '+y.toFixed(1);});return d;}
+function chart(title,series,u,h,style,weight){
+  // series: [[name, vals]]; style 'area' (stacked when several), 'bars', 'lines'
+  var W=1000,H=100,stack=style!=='lines'&&series.length>1||style==='bars';
+  var tops=[],acc=new Array(N).fill(0);
+  series.forEach(function(s){acc=acc.map(function(a,i){return a+s[1][i]});tops.push(acc.slice());});
+  var peak=stack?Math.max.apply(null,tops[tops.length-1]):Math.max.apply(null,series.map(function(s){return Math.max.apply(null,s[1])}));
+  var max=nice(peak),svg='<svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none">';
+  for(var g=0;g<5;g++)svg+='<line x1="0" x2="'+W+'" y1="'+(g*H/4)+'" y2="'+(g*H/4)+'" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"/>';
+  series.forEach(function(s,k){
+    var c='var(--s'+(k+1)+')';
+    if(style==='bars'){var bw=W/N,base=k?tops[k-1]:new Array(N).fill(0);for(var i=0;i<N;i++){var y0=H-base[i]/max*H,y1=H-tops[k][i]/max*H;if(y0-y1>.2)svg+='<rect x="'+(i*bw+bw*.18)+'" width="'+(bw*.64)+'" y="'+y1+'" height="'+(y0-y1)+'" fill="'+c+'"/>';}}
+    else{var top=stack?tops[k]:s[1],line=path(top,max,W,H);
+      if(style==='area'){var base2=stack&&k?tops[k-1]:new Array(N).fill(0),back='';for(var j=N-1;j>=0;j--)back+=' L '+(j*W/(N-1)).toFixed(1)+' '+(H-base2[j]/max*H).toFixed(1);svg+='<path d="'+line+back+' Z" fill="'+c+'" fill-opacity="'+(stack?.35:.14)+'"/>';}
+      svg+='<path d="'+line+'" fill="none" stroke="'+c+'" stroke-width="2" vector-effect="non-scaling-stroke"/>';}
+  });
+  svg+='</svg>';
+  var yl='';for(var t=0;t<5;t++)yl+='<span class="yl" style="top:calc((100% - 20px) * '+(t/4)+')">'+fmt(max*(4-t)/4,u)+'</span>';
+  var xl='';['00:00','04:00','08:00','12:00','16:00','20:00'].forEach(function(x,i){xl+='<span class="xl" style="left:calc(44px + (100% - 44px) * '+((i*8+.5)/N)+')">'+x+'</span>'});
+  var lg='';if(series.length>1)series.forEach(function(s,k){lg+='<span class="lg"><i style="background:var(--s'+(k+1)+')"></i>'+s[0]+'</span>'});
+  return '<div class="set-card adm-card" style="height:'+h+'px;flex:'+(weight||1)+' 1 0"><div class="ch"><b>'+title+'</b><span class="grow"></span>'+lg+'</div><div class="adm-plot">'+svg+yl+xl+'</div></div>';
+}
+function card(title,icon,val,chg,good,spark,h){
+  var chip=chg?'<span class="chip '+(chg==='0%'?'outline':good?'success':'error')+'">'+chg+'</span>':'';
+  var sp='';if(spark){var mx=Math.max.apply(null,spark)*1.1;sp='<svg class="spark" viewBox="0 0 96 30" preserveAspectRatio="none"><path d="'+path(spark.filter(function(_,i){return i%2===0}),mx,96,30)+'" fill="none" stroke="var(--s1)" stroke-width="1.5"/></svg>';}
+  return '<div class="set-card adm-card" style="height:'+(h||110)+'px;flex:1 1 0"><div class="ct">'+ic(icon,'s14')+'<span>'+title+'</span>'+ic('info','s12')+'</div><div class="cv">'+val+'</div><div class="cc">'+chip+'</div>'+sp+'</div>';
+}
+function ratio(title,icon,pct,note,h){
+  return '<div class="set-card adm-card" style="height:'+(h||112)+'px;flex:none"><div class="ct">'+ic(icon,'s14')+'<span>'+title+'</span>'+ic('info','s12')+'</div><div class="cv">'+pct+'</div><span class="progress" style="margin-top:8px;height:6px;border-radius:3px"><i style="width:'+pct+';border-radius:3px"></i></span>'+(note&&(h||112)>=130?'<div class="note" style="margin-top:8px;white-space:normal">'+note+'</div>':'')+'</div>';
+}
+function hbars(title,icon,items,h,flex){
+  var tot=items.reduce(function(a,b){return a+b[1]},0),mx=Math.max.apply(null,items.map(function(i){return i[1]}));
+  var r='';items.sort(function(a,b){return b[1]-a[1]}).forEach(function(it,k){r+='<div class="adm-bar"><span class="l">'+it[0]+'</span><span class="t"><i style="width:'+(it[1]/mx*100)+'%;background:var(--s'+(k%5+1)+')"></i></span><span class="v">'+fmt(it[1])+'</span></div>'});
+  return '<div class="set-card adm-card" style="height:'+h+'px;'+(flex?'flex:1 1 0':'flex:none')+'"><div class="ct">'+ic(icon,'s14')+'<span>'+title+'</span></div><div class="adm-bars">'+r+'</div></div>';
+}
+function dashHead(title,status){
+  return '<div class="calhead"><span class="when">'+title+'</span><span class="grow"></span><span class="note">'+(status||'Updated 14:32')+'</span><span class="dropdown" style="min-width:156px;gap:6px">'+ic('clock','s14')+'<span>Last 24 hours</span></span><span class="btn subtle icon" title="Refresh">'+ic('reload')+'</span></div>';
+}
+function overview(){
+  var rec=ser(1,40,30),sent=ser(2,22,14),mem=ser(3,300e6,60e6,1e6);
+  return dashHead('Overview')+'<div class="adm-body">'+
+  '<div class="adm-row">'+card('Received messages','inbox','1.8K','↑ 12.4%',true,rec)+card('Sent messages','send','1.1K','↓ 3.1%',false,sent)+card('Pending messages','clock','3','0%',true,ser(4,3,2))+card('Server memory','monitor','318 MB','',true,mem)+'</div>'+
+  '<div class="adm-row">'+chart('Messages',[['received',rec],['sent',sent]],'',306,'area',2.3)+'<div class="adm-col" style="flex:1 1 0">'+ratio('Clean mail','shield','96.2%','Share of inbound messages classified as ham during the period.')+hbars('Rejections','spam',[['Blocked IPs',212],['Failed logins',87],['Spam',69],['Unknown recipient',41],['Relay denied',12],['Rate limited',5]],182)+'</div></div>'+
+  '<div class="adm-row"><div class="adm-col" style="flex:1 1 0">'+card('Total users','people','128','',true,null,115)+card('Total domains','globe','4','',true,null,115)+'</div>'+chart('Memory usage',[['memory',mem]],'b',242,'area',1.5)+'</div>'+
+  '</div>';
+}
+function network(){
+  var n=[['smtp',ser(1,30,20)],['imap',ser(2,50,25)],['http',ser(3,80,30)],['pop3',ser(4,4,3)],['sieve',ser(5,2,2)]];
+  return dashHead('Network')+'<div class="adm-body"><div class="adm-row">'+card('SMTP connections','send','14','',true,n[0][1])+card('IMAP connections','inbox','37','',true,n[1][1])+card('HTTP connections','globe','52','',true,n[2][1])+card('POP3 connections','download','1','',true,n[3][1])+'</div>'+
+  '<div class="adm-row">'+chart('New connections',n,'',300,'area')+'</div><div class="adm-row">'+chart('Active connections',n.map(function(s,k){return [s[0],s[1].map(function(v){return v/3})]}),'',260,'lines')+'</div></div>';
+}
+function security(){
+  var s=[['auth',ser(1,3,3)],['brute',ser(2,2,2)],['loiter',ser(3,1,1)],['blocked',ser(4,5,4)]];
+  return dashHead('Security')+'<div class="adm-body"><div class="adm-row">'+card('Threats blocked','shield','212','↓ 8%',true,s[3][1])+card('IPs banned','spam','31','↑ 4.2%',false,s[0][1])+card('Auth failures','lock','87','↓ 15%',true,s[1][1])+card('Spam blocked','spam','69','0%',true,s[2][1])+'</div>'+
+  '<div class="adm-row">'+chart('Fail-to-ban',s,'',300,'bars',2)+hbars('Breakdown','spam',[['Blocked IPs',212],['Auth bans',18],['Abuse bans',7],['Scan bans',4],['Loiter bans',2],['Unauthorized',23],['Failed logins',87]],300,true)+'</div></div>';
+}
+function dashSkeleton(){
+  var sk=function(w,h,extra){return '<span class="skel" style="width:'+w+';height:'+(h||10)+'px;'+(extra||'')+'"></span>'};
+  var c=function(h,f){return '<div class="set-card adm-card" style="height:'+h+'px;flex:'+(f||1)+' 1 0;gap:12px">'+sk('45%')+sk('35%',20)+sk('20%',14,'margin-top:4px')+'</div>'};
+  return dashHead('Overview','Loading…')+'<div class="adm-body"><div class="adm-row">'+c(110)+c(110)+c(110)+c(110)+'</div><div class="adm-row">'+c(306,2.3)+'<div class="adm-col" style="flex:1 1 0">'+c(112)+c(182)+'</div></div><div class="adm-row"><div class="adm-col" style="flex:1 1 0">'+c(115)+c(115)+'</div>'+c(242,1.5)+'</div></div>';
+}
+
+// ---------------------------------------------------------------- tables
+function chip(t,k){return '<span class="chip '+k+'">'+t+'</span>'}
+var TABLES={
+  accounts:{title:'Accounts',cols:[['Name','grow'],['Domain',200],['Type',120],['Quota',110,'num']],rows:[
+    ['ada.fernwood@example.org','example.org','Individual','5 GB'],['admin@example.org','example.org','Individual','—'],['billing@example.org','example.org','Group','—'],['delia.marsh@example.org','example.org','Individual','10 GB'],['ellis.quarry@example.net','example.net','Individual','5 GB'],['finance@example.org','example.org','List','—'],['hal.brook@example.org','example.org','Individual','5 GB'],['info@example.net','example.net','Group','—'],['jun.okada@example.org','example.org','Individual','20 GB'],['lena.voss@example.com','example.com','Individual','5 GB'],['marta.ilves@example.org','example.org','Individual','5 GB'],['noreply@example.org','example.org','Individual','1 GB'],['ops@example.org','example.org','Group','—'],['paz.rivera@example.com','example.com','Individual','10 GB'],['robin.ashgrove@example.org','example.org','Individual','10 GB'],['sales@example.com','example.com','List','—'],['support@example.org','example.org','Group','—'],['tomas.reed@example.net','example.net','Individual','5 GB'],['una.grey@example.org','example.org','Individual','5 GB'],['wren.hale@example.org','example.org','Individual','5 GB']],count:'128'},
+  domains:{title:'Domains',cols:[['Domain',280],['Description','grow']],rows:[['example.org','Main domain'],['example.net','Support and legacy addresses'],['example.com','Sales'],['lists.example.org','Mailing lists']]},
+  queue:{title:'Delivery queue',cols:[['Recipients','grow'],['From',230],['Next retry',150],['Size',80,'num'],['',44]],rows:[
+    ['ops@partner.example.net','robin.ashgrove@example.org','2 Dec 2026 14:40','48 KB'],['events@venue.example.com, bookings@venue.example.com','delia.marsh@example.org','2 Dec 2026 14:55','1.2 MB'],['archive@legacy.example.net','noreply@example.org','2 Dec 2026 16:10','12 KB']],del:true},
+  reports:{title:'DMARC reports',cols:[['Reporter','grow'],['Received',150],['Period',270],['Expires',150]],rows:[
+    ['dmarc-reports@mail.example.com','2 Dec 2026 06:12','1 Dec 2026 00:00 – 1 Dec 2026 23:59','1 Jan 2027 06:12'],['noreply-dmarc@example.net','2 Dec 2026 04:40','1 Dec 2026 00:00 – 1 Dec 2026 23:59','1 Jan 2027 04:40'],['reports@mx.example.com','1 Dec 2026 07:02','30 Nov 2026 00:00 – 30 Nov 2026 23:59','31 Dec 2026 07:02'],['dmarc@relay.example.org','1 Dec 2026 05:18','30 Nov 2026 00:00 – 30 Nov 2026 23:59','31 Dec 2026 05:18']]},
+  logs:{title:'Logs',cols:[['Time',150],['Level',80],['Event',210],['Details','grow']],rows:[
+    ['2 Dec 2026 14:32','info','smtp.connection-start','remoteIp = 192.0.2.14, listenerId = smtp'],['2 Dec 2026 14:31','warn','auth.failed','accountName = admin, remoteIp = 198.51.100.7'],['2 Dec 2026 14:31','info','delivery.delivered','to = ops@partner.example.net'],['2 Dec 2026 14:30','error','delivery.attempt-failed','reason = connection refused, host = mx.legacy.example.net'],['2 Dec 2026 14:29','info','imap.connection-start','remoteIp = 203.0.113.40'],['2 Dec 2026 14:28','info','message-ingest.ham','accountId = ada.fernwood'],['2 Dec 2026 14:27','warn','security.ip-blocked','remoteIp = 198.51.100.7'],['2 Dec 2026 14:25','info','queue.message-queued','from = delia.marsh@example.org'],['2 Dec 2026 14:24','info','http.connection-start','remoteIp = 203.0.113.40'],['2 Dec 2026 14:22','info','store.blob-write','size = 48231']],level:1},
+  tasks:{title:'Tasks',subs:['Scheduled','Failed','Index queue'],sub:0,note:'Background tasks scheduled for execution, soonest first.',cols:[['Task type','grow'],['Due',150],['Status',110],['Details',220]],rows:[
+    ['Store maintenance','2 Dec 2026 15:00','Pending',''],['DKIM key rotation · example.org','2 Dec 2026 18:00','Pending',''],['Build DMARC aggregate reports','3 Dec 2026 00:00','Pending',''],['Send DMARC report · example.net','3 Dec 2026 00:05','Retry #2','dns lookup timed out'],['Account maintenance · ada.fernwood','3 Dec 2026 03:00','Pending',''],['ACME certificate renewal · example.com','9 Dec 2026 03:00','Pending','']],status:2},
+  'tasks-failed':{title:'Tasks',subs:['Scheduled','Failed','Index queue'],sub:1,note:'Background tasks that failed permanently and need operator action.',cols:[['Task type','grow'],['Due',150],['Status',110],['Details',220]],rows:[
+    ['Send TLS report · example.net','1 Dec 2026 00:05','Failed','After 5 attempts: connection refused']],status:2},
+  'tasks-index':{title:'Tasks',subs:['Scheduled','Failed','Index queue'],sub:2,note:'Search index processing per account and index.',cols:[['Index',160],['Partition',120],['Queued (updates / deletions)','grow'],['Status',120]],rows:[['Email','0','12 / 0','Running'],['Calendar','0','0 / 0','Running'],['Contacts','0','3 / 1','Running'],['File','0','0 / 0','Running']],status:3},
+  cluster:{title:'Cluster',subs:['Nodes','Roles'],sub:0,note:'Coordinator: in-memory store. Nodes with their last lease renewal and status.',cols:[['Node ID',100],['Hostname','grow'],['Last renewal',170],['Status',110]],rows:[['1','mx1.example.org','2 Dec 2026 14:32','Active'],['2','mx2.example.org','2 Dec 2026 14:32','Active'],['3','mx3.example.org','2 Dec 2026 13:58','Stale']],status:3},
+  'cluster-roles':{title:'Cluster',subs:['Nodes','Roles'],sub:1,note:'Cluster node roles with their enabled tasks and listeners.',cols:[['Name',160],['Description','grow'],['Tasks',200],['Listeners',160]],rows:[['primary','Runs the scheduled tasks','acme, dkim, reports +4','smtp, imap, http'],['edge','Inbound mail only','All','smtp']]},
+  actions:{title:'Actions',note:'Server management actions (x:Action). Each one asks before it runs.',cols:[['Action','grow'],['Group',190],['Input',130],['',86]],rows:[
+    ['Server settings','Reload',''],['TLS certificates','Reload',''],['Lookup stores','Reload',''],['Blocked IPs list','Reload',''],['Update applications','Application Management',''],['Troubleshooting','DMARC','Asks for input'],['Classify a message','Spam Filter','Asks for input'],['Invalidate all caches','Cache',''],['Invalidate negative caches','Cache',''],['Pause queue processing','MTA',''],['Resume queue processing','MTA','']],run:true}
+};
+function statusChip(t){if(/^(Active|Running)$/.test(t))return chip(t,'success');if(/^(Stale|Retry)/.test(t))return chip(t,'warning');if(/^(Failed|Inactive)/.test(t))return chip(t,'error');return chip(t,'outline');}
+function table(key,opts){
+  var T=TABLES[key];opts=opts||{};
+  var seg=T.subs?'<span class="seg neutral" style="margin-left:8px">'+T.subs.map(function(s,i){return '<span class="'+(i===T.sub?'on':'')+'">'+s+'</span>'}).join('')+'</span>':'';
+  var h='<div class="calhead"><span class="when">'+T.title+'</span>'+(T.subs?'':'<span class="badge quiet">'+(T.count||T.rows.length)+'</span>')+seg+'<span class="grow"></span><span class="note" style="max-width:360px">'+(opts.loading?'Loading…':(T.note||''))+'</span><span class="btn subtle lbl">'+ic('reload')+'<span>Refresh</span></span></div>';
+  var w=function(c){return c[1]==='grow'?'class="grow"':'style="width:'+c[1]+'px;flex:none'+(c[2]==='num'?';justify-content:flex-end':'')+'"'};
+  h+='<div class="thead" style="margin:0">'+T.cols.map(function(c){return '<span '+w(c)+'>'+c[0]+'</span>'}).join('')+'</div><div class="mlist" style="padding-top:4px">';
+  if(opts.loading){for(var s=0;s<12;s++)h+='<div class="trow">'+T.cols.map(function(c,k){return '<span '+(c[1]==='grow'?'class="grow"':'style="width:'+c[1]+'px;flex:none"')+'>'+(c[0]?'<span class="skel" style="width:'+[70,55,40,30][k%4]+'%"></span>':'')+'</span>'}).join('')+'</div>';return h+'</div>';}
+  T.rows.forEach(function(r,i){
+    var on=opts.sel===i;
+    h+='<div class="trow'+(on?' on':'')+'">';
+    T.cols.forEach(function(c,k){
+      var st=c[1]==='grow'?'class="grow'+(k===0?'':' muted')+'"':'style="width:'+c[1]+'px;flex:none'+(c[2]==='num'?';text-align:right':'')+'"'+(k>0?' class="muted"':'');
+      var v=r[k]===undefined?'':r[k];
+      if(T.del&&k===T.cols.length-1)v='<span class="btn subtle xs icon" title="Delete">'+ic('delete','s14')+'</span>';
+      else if(T.run&&k===T.cols.length-1)v='<span class="btn std xs"><span>Run…</span></span>';
+      else if(T.status===k)v=statusChip(v);
+      else if(T.level===k)v=v==='error'?chip('error','error'):v==='warn'?chip('warn','warning'):'<span class="muted">'+v+'</span>';
+      else v=esc(v);
+      h+='<span '+st+(k===0?' style="font-weight:var(--weight-semibold)'+(c[1]==='grow'?'':';width:'+c[1]+'px;flex:none')+'"':'')+'>'+v+'</span>';
+    });
+    h+='</div>';
+  });
+  return h+'</div>';
+}
+
+// ---------------------------------------------------------------- dialogs
+function dialog(w,body,foot){return '<div class="backdrop"><div class="dialog" style="width:'+w+'px"><div class="dlg-body">'+body+'</div><div class="dlg-foot">'+foot+'</div></div></div>';}
+var confirmDlg=dialog(460,'<h2 class="dlg-title">Run this action?</h2><p class="dlg-text"><b>Reload: TLS certificates</b></p><p class="dlg-text muted" style="margin-top:-6px">Reloads all TLS certificates.</p>','<span class="btn std"><span>Cancel</span></span><span class="btn accent"><span>Run</span></span>');
+var fld=function(l,v,ph){return '<div style="display:flex;flex-direction:column;gap:4px"><span class="flabel">'+l+'</span><span class="field'+(v?'':'')+'">'+(v?'<span>'+v+'</span>':'<span class="ph">'+(ph||'')+'</span>')+'</span></div>'};
+var formDlg=dialog(560,'<h2 class="dlg-title">Spam Filter: Classify a message</h2><p class="dlg-text muted">Runs the spam filter on a message and shows its score and tags.</p>'+
+  '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px 12px">'+fld('Remote IP address','192.0.2.14')+fld('EHLO domain','mx.example.net')+fld('Authenticated as (optional)','')+fld('MAIL FROM address','news@example.net')+'</div>'+
+  fld('RCPT TO addresses (comma separated)','ada.fernwood@example.org')+'<div class="choice"><span class="tick on"></span><span>Connection uses TLS</span></div>'+
+  '<div style="display:flex;flex-direction:column;gap:4px"><span class="flabel">Raw message</span><span class="field multi" style="height:84px;align-items:flex-start;padding-top:6px"><span class="mono small">Subject: Weekly offers<br>From: news@example.net<br>…</span></span></div>',
+  '<span class="btn std"><span>Cancel</span></span><span class="btn accent"><span>Run</span></span>');
+var resultDlg=dialog(560,'<h2 class="dlg-title">Spam Filter: Classify a message</h2><p class="dlg-text">'+ic('check-circle')+' The action completed:</p><div class="adm-kvbox"><div class="kv"><span>score</span><span>4.2</span><span>result</span><span>ham</span><span>tags.BAYES_HAM.score</span><span>-1.5</span><span>tags.DMARC_POLICY_ALLOW.score</span><span>-0.5</span><span>tags.MID_RHS_MATCH_FROM.score</span><span>0.1</span><span>warnings</span><span>—</span></div></div>','<span class="btn accent"><span>Done</span></span>');
+var toast='<div class="toasts"><div class="toast">'+ic('delete')+'<span>Delete the message to ops@partner.example.net for good? Press Delete again to confirm.</span></div></div>';
+
+// ---------------------------------------------------------------- page
+var main,over='';
+switch(page){
+  case 'overview':main=overview();break;
+  case 'network':main=network();break;
+  case 'security':main=security();break;
+  case 'loading':main=dashSkeleton();break;
+  case 'table-loading':main=table('accounts',{loading:true});break;
+  case 'queue-confirm':main=table('queue',{sel:0});over=toast;break;
+  case 'action-confirm':main=table('actions',{sel:1});over=confirmDlg;break;
+  case 'action-form':main=table('actions',{sel:6});over=formDlg;break;
+  case 'action-result':main=table('actions',{sel:6});over=resultDlg;break;
+  default:main=table(page);
+}
+var html=shell(main,over.indexOf('backdrop')<0?over:'');
+document.getElementById('win').innerHTML=html+(over.indexOf('backdrop')>=0?over:'');
+
+var sel=document.getElementById('mk-page');
+PAGES.forEach(function(p){var o=document.createElement('option');o.value=p;o.textContent=p;if(p===page)o.selected=true;sel.appendChild(o);});
+sel.onchange=function(){location.search='?admin-'+sel.value;};
+})();
+(function(){var h=document.documentElement,q=location.hash;
+function rd(k){try{return localStorage.getItem(k)}catch(e){return null}}function wr(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+var t=/dark/.test(q)?'dark':(/light/.test(q)?'light':(rd('bb-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));
+h.dataset.theme=t;var tb=document.getElementById('mk-theme');tb.setAttribute('aria-pressed',t==='dark');
+tb.onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=t;wr('bb-theme',t);tb.setAttribute('aria-pressed',t==='dark')};
+})();
+</script>
+</body>
+</html>
