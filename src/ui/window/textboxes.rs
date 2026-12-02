@@ -36,6 +36,12 @@ impl Shell {
             if textin::timer(cx, page, name) { return true; }
         }
         if self.settings_timer(cx, name) { return true; }
+        if let Some(page) = self.admin.page.as_mut() {
+            if textin::timer(cx, page, name) { return true; }
+            if let Some((ta, r, _)) = page.message_area() {
+                if ta.on_timer(cx, Area::new(r, Face::Ui, 13.0, scale), name).taken() { return true; }
+            }
+        }
         let text = self.m.text;
         if let Some(page) = self.contacts.page.as_mut() {
             if page.timer(cx, name, text) { return true; }
@@ -73,6 +79,12 @@ impl Shell {
             if let Some(page) = self.files.page.as_mut() { textin::draw_menus(page, p, &pal, win); }
         }
         if let Some(page) = self.files.picker.as_mut() { textin::draw_menus(page, p, &pal, win); }
+        if self.admin_view() {
+            if let Some(page) = self.admin.page.as_mut() {
+                textin::draw_menus(page, p, &pal, win);
+                if let Some((ta, _, _)) = page.message_area() { crate::ui::elevation::draw_area_menu(ta, p, &pal, win); }
+            }
+        }
         if self.view == RailItem::Settings {
             if let Some(page) = self.settings_page.as_mut() {
                 crate::ui::elevation::draw_field_menu(&mut page.find_input, p, &pal, win);
@@ -101,6 +113,7 @@ impl Shell {
         }
         let v = if let Some(s) = self.ov.sheet.as_mut() { focused(s) }
             else if self.cal_on() { self.cal.page.as_mut().and_then(focused) }
+            else if self.admin_view() { self.admin.page.as_mut().and_then(focused) }
             else if self.view == RailItem::Files { self.files.picker.as_mut().and_then(focused).or_else(|| self.files.page.as_mut().and_then(focused)) }
             else if self.view == RailItem::Settings && self.settings_page.as_ref().is_some_and(|p| p.find_focus) {
                 self.settings_page.as_mut().map(|p| { let r = p.find_rect; one(&textin::Slot { key: (), field: textin::Field::Framed(&mut p.find), input: &mut p.find_input, r }) })
@@ -118,5 +131,6 @@ impl Shell {
             || self.files.picker.as_ref().is_some_and(|p| p.text_menu_open())
             || self.contacts.page.as_ref().is_some_and(|p| p.text_menu_open())
             || self.settings_page.as_ref().is_some_and(|p| p.find_input.menu_open())
+            || self.admin.page.as_ref().is_some_and(|p| p.text_menu_open())
     }
 }
