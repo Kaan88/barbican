@@ -337,6 +337,9 @@ impl MessageList {
         on
     }
 
+    /// Whether the press now on row `r` is on its tick (the click acts on the tick, not the row).
+    pub fn tick_armed(&self, r: usize) -> bool { self.tick_at.get() == Some(r) }
+
     /// A press that is not a left click (the context menu): the tick under it means nothing.
     pub fn forget_tick(&self) { self.tick_at.set(None); }
 

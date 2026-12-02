@@ -31,6 +31,8 @@ pub enum Pick {
     Ident(String, bool),
     /// An entry of the notification centre's menu.
     Centre(super::centre::CAct),
+    /// An entry of a sidebar menu (a folder, a tag).
+    Folder(super::folder_menu::FCmd),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -947,6 +949,7 @@ impl Shell {
         let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
         let current = self.open.clone().unwrap_or_default();
         self.rx.hover_pick = None;
+        self.fm.moving_folder = None;
         self.rx.picker = Some(Picker::new(&rows, &current, ids));
         cx.request_redraw_all();
     }
@@ -956,6 +959,11 @@ impl Shell {
         // nothing chosen (the filter matches nothing): the picker stays and nothing moves
         if self.rx.picker.as_ref().is_none_or(|p| p.chosen().is_none()) { return; }
         let Some(p) = self.rx.picker.take() else { return };
+        // a folder moved (the sidebar's Move to), or messages
+        if let Some(id) = self.fm.moving_folder.take() {
+            if let Some(to) = p.chosen().cloned() { self.move_folder(cx, &id, &to); }
+            return cx.request_redraw_all();
+        }
         if let Some(to) = p.chosen().cloned() { self.act(cx, p.ids, &format!("move:{to}")); }
         cx.request_redraw_all();
     }
@@ -992,7 +1000,11 @@ impl Shell {
         crate::ui::elevation::mid(p, g.panel, 8.0, pal.dark);
         p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
-        let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
+        let title = match &self.fm.moving_folder {
+            Some(id) => format!("Move \u{201c}{}\u{201d} to", self.tree.label(&Key::Folder(id.clone()))),
+            None if n == 1 => "Move 1 message to".to_string(),
+            None => format!("Move {n} messages to"),
+        };
         p.text(Face::Ui, m.text_small, g.panel.x + 12.0, g.panel.y + 12.0 + 8.0, &title, pal.muted, g.panel.w - 24.0);
         p.fill(Rect::new(g.panel.x + 12.0, g.list.bottom() + 8.0, g.panel.w - 24.0, 1.0), pal.line);
         // the filter field (always the keyboard's): icon, text, caret

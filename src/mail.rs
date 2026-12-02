@@ -425,6 +425,12 @@ pub fn install_mailboxes(account: &str, scope: &str, list: Vec<Value>) {
     set_tag_counts(HashMap::new());
 }
 
+/// Changes the loaded folders in place (a rename, a move or a new folder shown before the server
+/// answers, or in the demo); the next folder load replaces them with the server's. UI thread.
+pub fn patch_mailboxes(f: impl FnOnce(&mut Vec<Value>)) {
+    BOXES.with(|b| f(&mut b.borrow_mut().list));
+}
+
 // ---------------- tags ----------------
 
 fn tag_counts(c: &Client) -> HashMap<String, usize> {
