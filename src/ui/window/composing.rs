@@ -946,6 +946,8 @@ impl Shell {
                         snap.submission = s;
                         snap.until = Instant::now() + Duration::from_secs(delay);
                         self.undo = Some(snap);
+                        // its place in the order Ctrl+Z walks back (mail actions and sends)
+                        self.undo_stack.push(crate::undo::Entry::Send, Instant::now());
                         self.status = SENT_LINE.into();
                         self.timers.arm(Timer::Undo, cx.now());
                     }

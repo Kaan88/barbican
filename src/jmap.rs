@@ -732,6 +732,38 @@ impl Client {
         }
     }
 
+    /// Move a folder under another (None: to the top level).
+    pub fn move_mailbox(&self, id: &str, parent: Option<&str>) -> R<()> {
+        let (_, bad) = self.update("Mailbox/set", &self.account, vec![(id.into(), json!({"parentId": parent}))])?;
+        self.roles.lock().unwrap().take();
+        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+    }
+
+    /// Delete folder `id` and its subfolders without destroying a message: those only in them go
+    /// to Trash, the others just leave them (`folders::delete_plan`); then the folders, deepest
+    /// first. Returns how many messages went to Trash.
+    pub fn delete_folder_tree(&self, list: &[Value], id: &str) -> R<usize> {
+        // never a system folder (Inbox, Sent, Archive...), here or nested inside
+        if crate::folders::subtree_has_role(list, id) { return Err("It holds a system folder (Inbox, Sent, Archive...), which is not deleted.".into()); }
+        let trash = self.role_ids()?.get("trash").cloned().ok_or("This account has no Trash folder.")?;
+        let mut emails: Vec<(String, Value)> = vec![];
+        for f in crate::folders::subtree(list, id) {
+            let ids = self.query_all("Email/query", &self.account, json!({"filter": {"inMailbox": f}}))?;
+            let got = self.get_all("Email/get", &self.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+            for m in got {
+                let Some(eid) = m["id"].as_str() else { continue };
+                if emails.iter().any(|(e, _)| e == eid) { continue; }
+                emails.push((eid.to_string(), m["mailboxIds"].clone()));
+            }
+        }
+        let (updates, order) = crate::folders::delete_plan(list, id, &emails, &trash);
+        let to_trash = updates.iter().filter(|(_, p)| p["mailboxIds"].get(&trash).is_some()).count();
+        let (_, bad) = self.update("Email/set", &self.account, updates)?;
+        if !bad.is_empty() { return Err(bad.join("; ")); }
+        for f in order { self.delete_mailbox(&f)?; }
+        Ok(to_trash)
+    }
+
     /// Subscribe or unsubscribe a folder (Mailbox isSubscribed, RFC 8621 2).
     pub fn set_mailbox_subscribed(&self, id: &str, on: bool) -> R<()> {
         let (_, bad) = self.update("Mailbox/set", &self.account, vec![(id.into(), json!({"isSubscribed": on}))])?;

@@ -183,6 +183,8 @@ pub fn mail_key_action(t: &str) -> Option<&'static str> {
         "#" | "\u{7f}" => "delete", "u" => "unread!", "I" => "read!", "!" => "spam",
         // the mockups' shortcut sheet: l tags, v moves (menus, not mail actions)
         "l" => "tag-menu", "v" => "move-menu",
+        // Bulwark's z: undo the last action (as Ctrl+Z)
+        "z" => "undo",
         _ => return None,
     })
 }
@@ -293,7 +295,7 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("!", "Report spam / Not spam"),
         Entry("v", "Move to"),
         Entry("l", "Tag"),
-        Entry("Ctrl + Z", "Undo send"),
+        Entry("Ctrl + Z / z", "Undo"),
     ]),
     Section("Global", &[
         Entry("Ctrl + N / Ctrl + Shift + M / c", "Compose new email"),

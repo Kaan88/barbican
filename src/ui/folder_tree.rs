@@ -38,7 +38,13 @@ pub struct FolderTree {
     tags: HashMap<String, Tag>,
     /// Every node seen so far: a node seen for the first time is opened.
     seen: HashSet<Key>,
+    /// A new folder being named in place (the sidebar's "New subfolder"): the parent (a
+    /// folder, or the Folders section for a top-level one) of the row that stands for it.
+    pending: Option<Key>,
 }
+
+/// The id of the row that stands for a folder being created (`FolderTree::add_pending`).
+pub const PENDING: &str = "\u{1}new-folder";
 
 impl FolderTree {
     pub fn new() -> FolderTree { FolderTree::default() }
@@ -90,14 +96,65 @@ impl FolderTree {
         for k in all {
             if self.seen.insert(k.clone()) && self.outline.has_children(&k) { self.outline.expand(&k); }
         }
+        // a folder being named keeps its row through a reload
+        if let Some(p) = self.pending.clone() { self.place_pending(&p); }
         // a selection that went away (the folder was deleted) leaves nothing selected
         if let Some(sel) = self.outline.selected().cloned() {
             if !self.outline.contains(&sel) { self.outline.deselect(); }
         }
     }
 
+    /// A row for a new folder, named in place, as the last child of `parent` (a folder, or None
+    /// for the top level), which opens. Its index in `outline.visible()`.
+    pub fn add_pending(&mut self, parent: Option<&str>) -> Option<usize> {
+        self.drop_pending();
+        let p = match parent { Some(id) => Key::Folder(id.to_string()), None => Key::Section(Section::Folders) };
+        self.pending = Some(p.clone());
+        self.place_pending(&p);
+        self.pending_row()
+    }
+
+    fn place_pending(&mut self, p: &Key) {
+        let k = Key::Folder(PENDING.to_string());
+        if matches!(p, Key::Section(_)) && !self.outline.contains(p) {
+            // no folders of the user's yet: the section comes with the first
+            let mut roots = self.outline.children(None).to_vec();
+            let at = roots.iter().position(|r| matches!(r, Key::Section(Section::Tags))).unwrap_or(roots.len());
+            roots.insert(at, p.clone());
+            self.outline.set_children(None, roots.into_iter().map(Node::leaf));
+        }
+        if !self.outline.contains(p) { self.pending = None; return; }
+        let mut kids: Vec<Key> = self.outline.children(Some(p)).to_vec();
+        if !kids.contains(&k) { kids.push(k); }
+        self.outline.set_children(Some(p), kids.into_iter().map(Node::leaf));
+        self.outline.reveal(p);
+        self.outline.expand(p);
+    }
+
+    /// The new folder's row, while one is being named.
+    pub fn pending_row(&self) -> Option<usize> {
+        self.pending.as_ref()?;
+        let k = Key::Folder(PENDING.to_string());
+        self.outline.visible().iter().position(|r| r.id == k)
+    }
+
+    /// The parent the new folder is made in (None: the top level), while one is being named.
+    pub fn pending_parent(&self) -> Option<Option<String>> {
+        self.pending.as_ref().map(|p| match p { Key::Folder(id) => Some(id.clone()), _ => None })
+    }
+
+    /// The new folder's row goes (named or given up).
+    pub fn drop_pending(&mut self) {
+        let Some(p) = self.pending.take() else { return };
+        let k = Key::Folder(PENDING.to_string());
+        if !self.outline.contains(&p) { return; }
+        let kids: Vec<Key> = self.outline.children(Some(&p)).iter().filter(|c| **c != k).cloned().collect();
+        self.outline.set_children(Some(&p), kids.into_iter().map(Node::leaf));
+    }
+
     /// Forgets everything (sign-out, another account).
     pub fn clear(&mut self) {
+        self.pending = None;
         self.outline.clear();
         self.folders.clear();
         self.tags.clear();
@@ -194,6 +251,25 @@ mod tests {
     fn rows() -> Vec<Folder> {
         vec![f("inbox", 0, 3), f("team", 1, 1), f("sent", 0, 0), f("__scheduled", 0, 0), f("trash", 0, 0),
              f("projects", 0, 2), f("q3", 1, 0), f("offsite", 1, 4), f("venue", 2, 1), f("receipts", 0, 0)]
+    }
+
+    #[test]
+    fn a_new_folder_row_stands_under_its_parent_until_it_is_named() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        let at = t.add_pending(Some("projects")).expect("a row for it");
+        assert_eq!(t.outline.visible()[at].id, Key::Folder(PENDING.into()));
+        assert_eq!(t.pending_parent(), Some(Some("projects".to_string())));
+        // a reload keeps it
+        t.sync(&rows(), &[], system);
+        assert!(t.pending_row().is_some());
+        t.drop_pending();
+        assert!(t.pending_row().is_none());
+        assert!(!t.outline.contains(&Key::Folder(PENDING.into())));
+        // a top-level one: under the Folders section
+        let at = t.add_pending(None).unwrap();
+        assert_eq!(t.outline.visible()[at].depth, 1);
+        assert_eq!(t.pending_parent(), Some(None));
     }
 
     #[test]

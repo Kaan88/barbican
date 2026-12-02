@@ -23,6 +23,8 @@ mod searching;
 mod settings_view;
 mod system;
 mod toasts;
+mod undoing;
+mod folder_menu;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
@@ -120,6 +122,8 @@ enum Target {
     Comp(super::composer::Part),
     /// The status line's Undo link (undo send).
     Undo,
+    /// The Undo link of a mail action's toast (its entry on the undo stack).
+    UndoMail(u64),
     /// The close button of a toast (its key).
     ToastClose(u64),
     /// A part of the list's head or selection bar.
@@ -281,6 +285,10 @@ pub struct Shell {
     comp_caret: Option<Rect>,
     /// The message just sent, held for undo.
     undo: Option<composing::Sent>,
+    /// What Ctrl+Z walks back: mail actions and the held send, newest last (`window/undoing.rs`).
+    undo_stack: crate::undo::Stack,
+    /// The sidebar's menus, rename field, confirm dialog and mail drags (`window/folder_menu.rs`).
+    fm: folder_menu::FolderUi,
     /// The demo's outbox (nothing goes out).
     demo_out: composing::DemoOut,
     /// What the composer keeps between composers (suggestion sources, quitting, the Undo link).
@@ -413,6 +421,8 @@ impl Shell {
             go_live: None,
             comp_caret: None,
             undo: None,
+            undo_stack: Default::default(),
+            fm: Default::default(),
             demo_out: composing::DemoOut::default(),
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
@@ -583,6 +593,8 @@ impl Shell {
         self.contacts_reset();
         crate::compose::clear_identities();
         self.undo = None;
+        // nothing of one account is undone through another
+        self.undo_stack.clear();
         self.comp.rcpt = None;
         self.comp.ids_pending = None;
         self.comp.quitting = false;
@@ -1469,7 +1481,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -1503,7 +1515,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.ov.modal(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -1600,6 +1612,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => { if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); } }
@@ -1665,6 +1678,7 @@ impl Shell {
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
+            Pick::Folder(c) => return self.folder_cmd(cx, c),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
@@ -1744,7 +1758,9 @@ impl Shell {
             KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
-            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.undo.is_some() && focused != Some(Fid::Search) => { self.undo_send(cx); }
+            // and the last mail actions (one stack, newest first)
+            // (`ctrl_z`: the mail stack only where mail has the keyboard, else a held send)
+            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat => { self.ctrl_z(cx, focused); }
             // Escape on the form that "Add account" opened: back to the account that was shown
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
@@ -1805,6 +1821,7 @@ impl Shell {
             KeyName::Left => outline::Key::Left,
             KeyName::Right => outline::Key::Right,
             KeyName::Char('*') => outline::Key::ExpandAll,
+            KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
                     Some(Key::Folder(id)) => self.open_folder(cx, &id),
@@ -2131,6 +2148,10 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
+            "undo" => self.undo_command(cx, rest),
+            // the sidebar: its rows and rects, the confirm dialog's answer, the drag's state
+            "tree" | "list-rows" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
             // palette, sheet, centre: open (or close) the overlays, for the shots
             "palette" => { self.palette_toggle(cx); "ok".into() }
             "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
@@ -2569,6 +2590,12 @@ impl Shell {
             } else {
                 pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
             }
+            // carried mail over it: the drop target lights up (the toolkit's fade)
+            let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
+            if lit > 0.0 {
+                mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
+                p.rbox_a(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
+            }
             let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as
             // the mockups: their icons line up, and one with subfolders has its chevron at the
@@ -2647,7 +2674,7 @@ impl Shell {
         }
     }
 
-    fn draw_strip(&mut self, _cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+    fn draw_strip(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         let s = layout::strip_parts(f.side, &m);
@@ -2663,6 +2690,9 @@ impl Shell {
             }
             let selected = self.tree.outline.selected() == Some(k);
             self.button_fill(p, r, Target::Strip(i), selected);
+            // carried mail over it: the drop target lights up, as in the tree
+            let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
+            if lit > 0.0 { mdshared_ui::dnd::draw_lit(p, &pal, r, lit); }
             if selected {
                 p.rbox(Rect::new(r.x, r.y + 7.0, m.mark_bar_w, r.h - 14.0), 1.5, pal.accent);
             }
@@ -2964,6 +2994,11 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // the sidebar's confirm dialog and rename field, and mail carried onto the sidebar
+        if self.menu.is_none() && self.folder_ui_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         // the composer's send warnings dialog is modal: every key and press is its, wherever the
         // keyboard was and whatever view is shown; what it leaves (a resize, the theme, closing
         // the window) goes past every other handler to the window's own below
@@ -3065,8 +3100,14 @@ impl App for Shell {
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::ListRow(r)) => {
                         self.focus.focus(Fid::List);
-                        self.mlist.click(r, cx.mods());
-                        if clicks == 2 && self.pane_off && self.mlist.single().is_some() { self.open_full(cx); } else { self.selection_changed(cx); }
+                        // a drag may start here; on a row of a selection of several the click
+                        // waits for the release (a drag takes the whole selection)
+                        let row = self.mlist.row_rect(self.list_body(&f), r).unwrap_or_default();
+                        if clicks == 1 && self.drag_press(x, y, r, cx.mods(), row) {
+                        } else {
+                            self.mlist.click(r, cx.mods());
+                            if clicks == 2 && self.pane_off && self.mlist.single().is_some() { self.open_full(cx); } else { self.selection_changed(cx); }
+                        }
                     }
                     Some(Target::SideGrip) if clicks == 2 => { self.side.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
                     Some(Target::SideGrip) => { self.side.press(body, Axis::Horizontal, x, y); }
@@ -3090,6 +3131,7 @@ impl App for Shell {
             // the context menu of a list row (the selection) or of the open message
             Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
+                    Some(Target::TreeRow(i)) => self.tree_menu(cx, i, (x, y)),
                     Some(Target::ListRow(r)) => {
                         self.mlist.forget_tick();
                         if !self.mlist.sel.contains(r) { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
@@ -3162,6 +3204,7 @@ impl App for Shell {
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         if self.panel_timer(cx, name) { return self.after(cx); }
+        if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
             if self.search.on_timer(cx, &mut self.search_input, r, name).taken() { return self.after(cx); }
         }
@@ -3301,6 +3344,8 @@ impl App for Shell {
         self.sync_toasts(cx);
         self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
         self.draw_modals(cx, p);
+        self.draw_folder_rename(cx, p);
+        self.draw_folder_ui(cx, p);
         self.draw_centre(cx, p);
         self.draw_overlays(cx, p);
         if let Some(m) = self.menu.as_mut() {
@@ -3316,6 +3361,7 @@ impl App for Shell {
             m.draw_in(p, &pal, area);
         }
         self.paint_tag_dots(p);
+        self.paint_colour_dots(p);
         crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }

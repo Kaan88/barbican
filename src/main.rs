@@ -62,6 +62,7 @@ mod mailview;
 mod msgload;
 mod rte;
 mod mail;
+mod undo;
 mod unified;
 mod oauth;
 mod profile;

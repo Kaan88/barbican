@@ -18,6 +18,43 @@ pub fn already_in(m: &Value, f: &str) -> bool {
     m["mailboxIds"].as_object().is_some_and(|o| o.len() == 1 && o.contains_key(f))
 }
 
+// ---------------- mail onto the sidebar (mail-app / sidebar drop targets) ----------------
+
+/// Where dragged mail lands in the sidebar: a folder (the messages move there) or a tag (they
+/// get it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailDrop { Folder(String), Tag(String) }
+
+/// The drop target of a sidebar row: a folder that holds messages (not a view such as Starred
+/// or the unified inbox, and not the folder the list shows, where they are already), or a tag.
+/// `open`: the folder the list shows; `is_view`: whether a folder id is a view.
+pub fn mail_drop_target(folder: Option<&str>, tag: Option<&str>, open: &str, is_view: impl Fn(&str) -> bool) -> Option<MailDrop> {
+    if let Some(t) = tag { return Some(MailDrop::Tag(t.to_string())); }
+    let f = folder?;
+    if is_view(f) || f == open { return None; }
+    Some(MailDrop::Folder(f.to_string()))
+}
+
+/// The mail action a drop makes, for the messages `msgs` (as listed): a move leaves out those
+/// already only in that folder (from a view over several folders) and is None when that is all
+/// of them; a tag is added (`tag:`), or taken off (`untag:`) when every one of them has it
+/// already (a second drop undoes the first, as the tag menu's tick does).
+pub fn mail_drop_action(t: &MailDrop, msgs: &[Value]) -> Option<(String, Vec<String>)> {
+    let id = |m: &Value| m["id"].as_str().map(String::from);
+    match t {
+        MailDrop::Folder(f) => {
+            let ids: Vec<String> = msgs.iter().filter(|m| !already_in(m, f)).filter_map(id).collect();
+            (!ids.is_empty()).then(|| (format!("move:{f}"), ids))
+        }
+        MailDrop::Tag(tag) => {
+            let kw = format!("$label:{tag}");
+            let all = !msgs.is_empty() && msgs.iter().all(|m| m["keywords"][kw.as_str()] == true);
+            let ids: Vec<String> = msgs.iter().filter_map(id).collect();
+            (!ids.is_empty()).then(|| (format!("{}:{tag}", if all { "untag" } else { "tag" }), ids))
+        }
+    }
+}
+
 // ---------------- folder tree (folder-tree-dnd.ts) ----------------
 
 fn parent(m: &Value) -> String { m["parentId"].as_str().unwrap_or("").to_string() }
@@ -148,6 +185,31 @@ pub fn save_panes(side: f32, list: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_drops_on_real_folders_and_tags() {
+        let view = |f: &str| f.starts_with("__");
+        assert_eq!(mail_drop_target(Some("work"), None, "in", view), Some(MailDrop::Folder("work".into())));
+        assert_eq!(mail_drop_target(Some("in"), None, "in", view), None, "the folder shown: they are there");
+        assert_eq!(mail_drop_target(Some("__starred"), None, "in", view), None, "a view holds nothing");
+        assert_eq!(mail_drop_target(None, Some("red"), "in", view), Some(MailDrop::Tag("red".into())));
+        assert_eq!(mail_drop_target(None, None, "in", view), None, "a section heading");
+        // from Starred, a drop on Inbox moves only what is not in the Inbox alone
+        assert_eq!(mail_drop_target(Some("in"), None, "__starred", view), Some(MailDrop::Folder("in".into())));
+    }
+
+    #[test]
+    fn a_drop_moves_what_is_elsewhere_and_toggles_a_tag() {
+        let a = json!({"id": "a", "mailboxIds": {"in": true}, "keywords": {}});
+        let b = json!({"id": "b", "mailboxIds": {"work": true}, "keywords": {"$label:red": true}});
+        let to = |f: &str| MailDrop::Folder(f.into());
+        assert_eq!(mail_drop_action(&to("work"), &[a.clone(), b.clone()]), Some(("move:work".into(), vec!["a".into()])));
+        assert_eq!(mail_drop_action(&to("work"), &[b.clone()]), None, "all there already");
+        let red = MailDrop::Tag("red".into());
+        assert_eq!(mail_drop_action(&red, &[a.clone(), b.clone()]), Some(("tag:red".into(), vec!["a".into(), "b".into()])));
+        assert_eq!(mail_drop_action(&red, &[b]), Some(("untag:red".into(), vec!["b".into()])), "all have it: off");
+        assert_eq!(mail_drop_action(&red, &[]), None);
+    }
     use chrono::NaiveDate;
 
     #[test]

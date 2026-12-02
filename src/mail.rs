@@ -39,6 +39,11 @@ struct ListState {
     cached: Option<(usize, u64)>,
     /// This list's first page may be kept by the preload (a folder's, never a search's).
     uncacheable: bool,
+    /// Syncs and reloads of this list begun so far (each job carries its number).
+    syncs: u64,
+    /// Rows an undo put back and keeps listed, released once a sync begun after `.1` (the
+    /// `syncs` count when the undo's write was answered) lands ([`release_kept_after`]).
+    release: Vec<(String, u64)>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -423,6 +428,12 @@ pub fn install_mailboxes(account: &str, scope: &str, list: Vec<Value>) {
         b.collapsed.clear();
     });
     set_tag_counts(HashMap::new());
+}
+
+/// Changes the loaded folders in place (a rename, a move or a new folder shown before the server
+/// answers, or in the demo); the next folder load replaces them with the server's. UI thread.
+pub fn patch_mailboxes(f: impl FnOnce(&mut Vec<Value>)) {
+    BOXES.with(|b| f(&mut b.borrow_mut().list));
 }
 
 // ---------------- tags ----------------
@@ -1200,6 +1211,7 @@ pub fn start_list(filter: Value) -> ListLoad {
         l.checked.clear();
         l.kept.clear();
         l.extra.clear();
+        l.release.clear();
         l.cached = None;
         l.uncacheable = false;
         // the rows and states still belong to the previous list: a sync before the first page
@@ -1400,7 +1412,7 @@ pub enum SyncStart {
     Delta(SyncJob),
 }
 
-pub struct SyncJob { filter: Value, states: SyncStates, generation: u64 }
+pub struct SyncJob { filter: Value, states: SyncStates, generation: u64, seq: u64 }
 
 /// Bring the loaded list up to date (after push or an action): only what changed
 /// (Email/queryChanges, Email/changes, Thread/changes) when the states allow it, else a reload.
@@ -1411,7 +1423,11 @@ pub fn start_sync(c: &Client) -> SyncStart {
         if l.filter.is_null() { return SyncStart::Skip; }
         if l.syncing { l.sync_again = true; return SyncStart::Skip; }
         match l.sync.clone() {
-            Some(s) if s.account == c.state_key() && !is_virtual(&l.filter) => { l.syncing = true; SyncStart::Delta(SyncJob { filter: l.filter.clone(), states: s, generation: l.generation }) }
+            Some(s) if s.account == c.state_key() && !is_virtual(&l.filter) => {
+                l.syncing = true;
+                l.syncs += 1;
+                SyncStart::Delta(SyncJob { filter: l.filter.clone(), states: s, generation: l.generation, seq: l.syncs })
+            }
             _ => SyncStart::Full,
         }
     })
@@ -1442,6 +1458,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
                 let ids: HashSet<String> = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
                 st.checked.retain(|i| ids.contains(i));
                 st.sync = Some(SyncStates { account: s.account.clone(), query: d.query_state, email: d.email_state, thread: d.thread_state });
+                release_due(st, j.seq);
                 (false, again)
             }
             _ => (true, false),
@@ -1450,17 +1467,18 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
 }
 
 /// A reload of what is loaded (see [`start_reload`]).
-pub struct ReloadJob { pub filter: Value, pub n: usize, generation: u64, pub loaded: Vec<Value>, pub unread_first: Option<usize> }
+pub struct ReloadJob { pub filter: Value, pub n: usize, generation: u64, pub loaded: Vec<Value>, pub unread_first: Option<usize>, seq: u64 }
 
 /// Re-fetch what is loaded, keeping the scroll depth: None when nothing is loaded. UI thread;
 /// then [`fetch_list`] with the job's fields on a worker and [`reload_landed`].
 pub fn start_reload() -> Option<ReloadJob> {
     LIST.with(|l| {
-        let l = l.borrow();
+        let mut l = l.borrow_mut();
         if l.filter.is_null() { return None; }
         let loaded = if l.filter["unified"] == true { l.emails.clone() } else { vec![] };
         let n = l.emails.len().saturating_sub(l.section).max(PAGE);
-        Some(ReloadJob { filter: l.filter.clone(), n, generation: l.generation, loaded, unread_first: l.unread_first })
+        l.syncs += 1;
+        Some(ReloadJob { filter: l.filter.clone(), n, generation: l.generation, loaded, unread_first: l.unread_first, seq: l.syncs })
     })
 }
 
@@ -1479,8 +1497,60 @@ pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPa
             l.total = p.total; l.threads = p.threads; l.section = section;
             let st = &mut *l;
             restore_kept(st, before, &fresh);
+            release_due(st, j.seq);
         }
     });
+}
+
+/// Rows an undo put back are no longer kept: they stay only where the server's own answer lists
+/// them (an undo whose write failed; a row only kept now leaves the list at once). UI thread.
+pub fn unkeep(ids: &[String]) {
+    LIST.with(|l| {
+        let st = &mut *l.borrow_mut();
+        st.release.retain(|(i, _)| !ids.contains(i));
+        unkeep_in(st, ids);
+    });
+}
+
+/// The undo's write went through: its rows stay kept until a sync or reload begun from now on
+/// lands (one begun earlier may still list them elsewhere), then only the server's list decides
+/// (another device may move or delete them later). UI thread.
+pub fn release_kept_after(ids: &[String]) {
+    LIST.with(|l| {
+        let st = &mut *l.borrow_mut();
+        let after = st.syncs;
+        for id in ids.iter().filter(|i| st.kept.contains(*i)) { st.release.push((id.clone(), after)); }
+    });
+}
+
+/// Of `ids`, those the list keeps listed now (see [`keep_listed`]).
+pub fn kept_among(ids: &[String]) -> Vec<String> {
+    LIST.with(|l| { let l = l.borrow(); ids.iter().filter(|i| l.kept.contains(*i)).cloned().collect() })
+}
+
+/// An undo's write went through: its rows ([`restore_rows`] keeps them) are released after the
+/// next sync ([`release_kept_after`]), except those the list kept listed before the action
+/// (`kept_before`): they stay kept for the rest of the list's life, as they were.
+pub fn undo_written(ids: &[String], kept_before: &[String]) {
+    let release: Vec<String> = ids.iter().filter(|i| !kept_before.contains(*i)).cloned().collect();
+    release_kept_after(&release);
+}
+
+/// A sync or reload numbered `seq` landed: the rows waiting for one begun after their undo's
+/// write are released.
+fn release_due(st: &mut ListState, seq: u64) {
+    if st.release.is_empty() { return; }
+    let due: Vec<String> = st.release.iter().filter(|(_, after)| seq > *after).map(|(i, _)| i.clone()).collect();
+    st.release.retain(|(_, after)| seq <= *after);
+    unkeep_in(st, &due);
+}
+
+fn unkeep_in(st: &mut ListState, ids: &[String]) {
+    for id in ids {
+        st.kept.remove(id);
+        // listed only because it was kept (the server's list no longer has it): it goes
+        if st.extra.remove(id) { st.emails.retain(|m| m["id"] != id.as_str()); }
+    }
 }
 
 /// Toggle one message's checkbox (and its row in `rows`).
@@ -1827,25 +1897,54 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
         ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in &r.rows { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
     }
     if !ok && !r.rows.is_empty() {
-        LIST.with(|l| {
-            let mut l = l.borrow_mut();
-            if l.generation != r.generation { return; }
-            for (i, m) in &r.rows {
-                if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
-                let at = (*i).min(l.emails.len());
-                if at < l.section { l.section += 1; }
-                let mut m = m.clone();
-                // marks or tags that failed while the row was out: the server's values
-                if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
-                    for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
-                }
-                l.emails.insert(at, m);
-                l.total += 1;
-                changed = true;
-            }
-        });
+        changed |= insert_rows(r.generation, &r.rows, false);
     }
     changed
+}
+
+/// Puts rows a move or delete took out back into the list of `generation`, where they were
+/// (`rows`: (index, message), ascending), unless the list was replaced since or the row is back
+/// already. `undo`: an undo put them back (a local action of its own: a refresh begun before it
+/// loses). True when the list changed.
+fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation { return false; }
+        if undo { l.actions += 1; }
+        let mut changed = false;
+        for (i, m) in rows {
+            if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
+            let at = (*i).min(l.emails.len());
+            if at < l.section { l.section += 1; }
+            let mut m = m.clone();
+            // marks or tags that failed while the row was out: the server's values
+            if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
+                for (kw, on) in back { set_keyword_value(&mut m, &kw, on); }
+            }
+            // an undo's rows stay listed through a sync that was begun before the undo's own
+            // write (it still has them in the other folder); the next one lists them for real
+            if undo { if let Some(id) = m["id"].as_str() { l.kept.insert(id.to_string()); } }
+            l.emails.insert(at, m);
+            l.total += 1;
+            changed = true;
+        }
+        changed
+    })
+}
+
+/// Undo of a move or delete (UI thread): the rows go back into the list they left, where they
+/// were, when it is still the same list (`generation`); else the sync after the undo's write
+/// brings them. True when the list changed.
+pub fn restore_rows(generation: u64, rows: &[(usize, Value)]) -> bool { insert_rows(generation, rows, true) }
+
+/// The list's generation now (a new list, a reload: a new one).
+pub fn list_generation() -> u64 { LIST.with(|l| l.borrow().generation) }
+
+/// Where each of `ids` sits in the list now, with its message as listed: (index, message),
+/// ascending. The rows an action is about to move away (what an undo puts back).
+pub fn listed_rows(ids: &[String]) -> Vec<(usize, Value)> {
+    LIST.with(|l| l.borrow().emails.iter().enumerate()
+        .filter(|(_, m)| ids.iter().any(|i| m["id"] == i.as_str())).map(|(i, m)| (i, m.clone())).collect())
 }
 
 /// Send an applied action to the server (blocking: a worker thread). After a failure the
@@ -2727,6 +2826,94 @@ mod tests {
     fn shown_ids() -> Vec<String> { list_ids() }
 
     #[test]
+    fn rows_an_undo_put_back_survive_a_late_delta() {
+        let gen = cached_list(&["a", "c"]);
+        let b = json!({"id": "b", "threadId": "b", "mailboxIds": {"in": true}, "keywords": {}});
+        assert!(restore_rows(gen, &[(1, b)]));
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+        // a sync begun before the undo's write says b left the folder: it stays (kept)
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            let d = crate::jmap::ListDelta { removed: vec!["b".into()], ..Default::default() };
+            apply_delta_keeping(st, &d);
+        });
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_undone_row_is_released_by_a_sync_begun_after_the_undo_write() {
+        let gen = cached_list(&["a", "c"]);
+        let b = json!({"id": "b", "threadId": "b", "mailboxIds": {"in": true}, "keywords": {}});
+        assert!(restore_rows(gen, &[(1, b)]));
+        let removed = crate::jmap::ListDelta { removed: vec!["b".into()], ..Default::default() };
+        // a sync begun before the undo's write answered: b stays (it may still be elsewhere there)
+        let early = LIST.with(|l| { let mut l = l.borrow_mut(); l.syncs += 1; l.syncs });
+        release_kept_after(&["b".to_string()]);
+        LIST.with(|l| { let st = &mut *l.borrow_mut(); apply_delta_keeping(st, &removed); release_due(st, early); });
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+        // another device then deletes it: a sync begun after the undo's write removes it for good
+        let late = LIST.with(|l| { let mut l = l.borrow_mut(); l.syncs += 1; l.syncs });
+        LIST.with(|l| { let st = &mut *l.borrow_mut(); apply_delta_keeping(st, &removed); release_due(st, late); });
+        assert_eq!(shown_ids(), ["a", "c"]);
+        // and no later delta or reload brings it back
+        LIST.with(|l| { let st = &mut *l.borrow_mut(); let before = st.emails.clone(); restore_kept(st, before, &[]); });
+        assert_eq!(shown_ids(), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_row_kept_on_a_tab_stays_kept_after_its_undo() {
+        // the Unread tab: b was opened (read since) and is listed only because it is kept
+        let gen = cached_list(&["a", "b", "c"]);
+        keep_listed("b");
+        let ids = vec!["b".to_string(), "c".to_string()];
+        let kept_before = kept_among(&ids);
+        assert_eq!(kept_before, ["b"]);
+        let rows = listed_rows(&ids);
+        remove_local(&ids);
+        assert!(restore_rows(gen, &rows));
+        undo_written(&ids, &kept_before);
+        // the next sync's query no longer has b (read) nor c (gone elsewhere): b stays, c goes
+        let late = LIST.with(|l| { let mut l = l.borrow_mut(); l.syncs += 1; l.syncs });
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            apply_delta_keeping(st, &crate::jmap::ListDelta { removed: vec!["b".into(), "c".into()], ..Default::default() });
+            release_due(st, late);
+        });
+        assert_eq!(shown_ids(), ["a", "b"]);
+        // and through a later reload too
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            let fresh = vec![json!({"id": "a", "threadId": "a"})];
+            let before = std::mem::replace(&mut st.emails, fresh.clone());
+            restore_kept(st, before, &fresh);
+        });
+        assert_eq!(shown_ids(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_failed_undo_leaves_no_ghost_row() {
+        let gen = cached_list(&["a", "c"]);
+        let b = json!({"id": "b", "threadId": "b", "mailboxIds": {"in": true}, "keywords": {}});
+        assert!(restore_rows(gen, &[(1, b)]));
+        // the server refused the restore: unkept, then the reload without b replaces the rows
+        unkeep(&["b".to_string()]);
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            let fresh = vec![json!({"id": "a", "threadId": "a"}), json!({"id": "c", "threadId": "c"})];
+            let before = std::mem::replace(&mut st.emails, fresh.clone());
+            restore_kept(st, before, &fresh);
+        });
+        assert_eq!(shown_ids(), ["a", "c"]);
+        // a row already only kept (a delta took it out) leaves at once
+        let gen = cached_list(&["a", "c"]);
+        assert!(restore_rows(gen, &[(1, json!({"id": "b", "threadId": "b"}))]));
+        LIST.with(|l| { let st = &mut *l.borrow_mut(); apply_delta_keeping(st, &crate::jmap::ListDelta { removed: vec!["b".into()], ..Default::default() }); });
+        assert_eq!(shown_ids(), ["a", "b", "c"]);
+        unkeep(&["b".to_string()]);
+        assert_eq!(shown_ids(), ["a", "c"]);
+    }
+
+    #[test]
     fn a_refresh_replaces_the_cached_page() {
         let c = test_client();
         let g = cached_list(&["a", "b", "c"]);
@@ -2749,7 +2936,7 @@ mod tests {
         let g = cached_list(&["a", "b", "c"]);
         let states = SyncStates { account: c.state_key(), query: "q1".into(), email: "e1".into(), thread: "t1".into() };
         LIST.with(|l| l.borrow_mut().sync = Some(states.clone()));
-        let job = SyncJob { filter: json!({"inMailbox": "mb1"}), states, generation: g };
+        let job = SyncJob { filter: json!({"inMailbox": "mb1"}), states, generation: g, seq: 0 };
         let delta = crate::jmap::ListDelta { query_state: "q2".into(), email_state: "e2".into(), thread_state: "t2".into(), ..Default::default() };
         sync_landed(&c, job, Ok(Some(delta)));
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
@@ -2759,7 +2946,7 @@ mod tests {
     fn a_refresh_loses_to_a_reload() {
         let c = test_client();
         let g = cached_list(&["a", "b", "c"]);
-        let job = ReloadJob { filter: json!({"inMailbox": "mb1"}), n: 3, generation: g, loaded: vec![], unread_first: None };
+        let job = ReloadJob { filter: json!({"inMailbox": "mb1"}), n: 3, generation: g, loaded: vec![], unread_first: None, seq: 0 };
         reload_landed(&c, &job, Ok((lpage(&["a", "b", "c", "d"]), 0)));
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
     }

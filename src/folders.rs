@@ -240,6 +240,39 @@ pub fn subtree(list: &[Value], id: &str) -> Vec<String> {
     out
 }
 
+/// Deleting folder `id` with its subfolders (the sidebar's "Delete folder"): the messages in
+/// them are not destroyed. `emails`: (message id, its `mailboxIds`) of every message in the
+/// subtree. A message also in a folder outside it just leaves the subtree's folders; one in no
+/// other folder goes to `trash`. Returns the `Email/set` updates and the folders to destroy,
+/// deepest first (a server refuses to destroy a folder that still has children).
+pub fn delete_plan(list: &[Value], id: &str, emails: &[(String, Value)], trash: &str) -> (Vec<(String, Value)>, Vec<String>) {
+    let gone: HashSet<String> = subtree(list, id).into_iter().collect();
+    let updates = emails.iter().map(|(eid, boxes)| {
+        let mut keep: serde_json::Map<String, Value> = boxes.as_object().map(|o| o.iter()
+            .filter(|(k, v)| **v == true && !gone.contains(*k)).map(|(k, _)| (k.clone(), json!(true))).collect()).unwrap_or_default();
+        if keep.is_empty() { keep.insert(trash.to_string(), json!(true)); }
+        (eid.clone(), json!({"mailboxIds": keep}))
+    }).collect();
+    let mut order = subtree(list, id);
+    order.reverse();
+    (updates, order)
+}
+
+/// Whether folder `id` or a folder inside it has a role (Inbox, Sent, Drafts, Trash, Junk,
+/// Archive...): such a tree is not deleted from the sidebar.
+pub fn subtree_has_role(list: &[Value], id: &str) -> bool {
+    let ids = subtree(list, id);
+    list.iter().any(|m| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)) && m["role"].as_str().is_some_and(|r| !r.is_empty()))
+}
+
+/// Whether folder `target` can take folder `id` as a child ("" is the top level): not itself,
+/// not one of its own subfolders, and not where it already is.
+pub fn can_move_folder(list: &[Value], id: &str, target: &str) -> bool {
+    if target == id || (!target.is_empty() && subtree(list, id).iter().any(|s| s == target)) { return false; }
+    let parent = list.iter().find(|m| m["id"] == id).and_then(|m| m["parentId"].as_str()).unwrap_or("");
+    parent != target
+}
+
 /// Whether any folder has `id` as its parent.
 pub fn has_children(list: &[Value], id: &str) -> bool { list.iter().any(|m| m["parentId"].as_str() == Some(id)) }
 
@@ -263,6 +296,48 @@ pub fn role_patches(list: &[Value], id: &str, role: Option<&str>) -> Vec<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_folder_keeps_its_messages() {
+        let list = vec![
+            json!({"id": "in", "role": "inbox"}), json!({"id": "tr", "role": "trash"}),
+            json!({"id": "p", "name": "Projects"}), json!({"id": "c", "name": "Q3", "parentId": "p"}), json!({"id": "o", "name": "Other"}),
+        ];
+        let emails = vec![
+            ("only".to_string(), json!({"p": true})),
+            ("deep".to_string(), json!({"c": true})),
+            ("also".to_string(), json!({"c": true, "in": true})),
+        ];
+        let (upd, order) = delete_plan(&list, "p", &emails, "tr");
+        assert_eq!(upd, vec![
+            ("only".to_string(), json!({"mailboxIds": {"tr": true}})),
+            ("deep".to_string(), json!({"mailboxIds": {"tr": true}})),
+            ("also".to_string(), json!({"mailboxIds": {"in": true}})),
+        ], "only-here messages go to Trash, the rest stay where else they are");
+        assert_eq!(order, ["c", "p"], "children first");
+    }
+
+    #[test]
+    fn a_tree_holding_a_system_folder_is_not_deleted() {
+        let list = vec![
+            json!({"id": "p", "name": "P"}), json!({"id": "arch", "name": "Archive", "role": "archive", "parentId": "p"}),
+            json!({"id": "o", "name": "O"}), json!({"id": "oc", "name": "C", "parentId": "o", "role": null}),
+        ];
+        assert!(subtree_has_role(&list, "p"));
+        assert!(subtree_has_role(&list, "arch"));
+        assert!(!subtree_has_role(&list, "o"));
+    }
+
+    #[test]
+    fn a_folder_moves_only_somewhere_new_and_never_into_itself() {
+        let list = vec![json!({"id": "p", "name": "P"}), json!({"id": "c", "name": "C", "parentId": "p"}), json!({"id": "o", "name": "O"})];
+        assert!(can_move_folder(&list, "c", "o"));
+        assert!(can_move_folder(&list, "c", ""), "to the top level");
+        assert!(!can_move_folder(&list, "c", "p"), "already there");
+        assert!(!can_move_folder(&list, "p", "c"), "not into its own subfolder");
+        assert!(!can_move_folder(&list, "p", "p"));
+        assert!(!can_move_folder(&list, "p", ""), "already at the top");
+    }
 
     fn boxes() -> Vec<Value> {
         vec![

@@ -31,6 +31,8 @@ pub enum Pick {
     Ident(String, bool),
     /// An entry of the notification centre's menu.
     Centre(super::centre::CAct),
+    /// An entry of a sidebar menu (a folder, a tag).
+    Folder(super::folder_menu::FCmd),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -581,33 +583,53 @@ impl Shell {
                 return cx.request_redraw_all();
             }
             self.status.clear();
+            // where every row sits before any group moves (each group's own capture sees the
+            // list after the groups before it took their rows out)
+            let (before, generation) = (mail::listed_rows(&ids), mail::list_generation());
+            let mut planned: Vec<(actions::Planned, Vec<String>)> = Vec::new();
+            let mut undo: Option<crate::undo::MailUndo> = None;
             for (_, g) in groups {
-                let p = actions::run_resolved(&g, action, &folder, &open, &ids);
-                self.applied(cx, p, &g, &open);
+                let mut p = actions::run_resolved(&g, action, &folder, &open, &ids);
+                if let Some(u) = p.undo.take() { match undo.as_mut() { Some(all) => all.merge(u), None => undo = Some(u) } }
+                planned.push((p, g));
             }
+            if let Some(u) = undo.as_mut() {
+                let keep = u.ids();
+                u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| keep.iter().any(|k| k == i))).collect();
+                u.generation = generation;
+            }
+            // one undo (and one toast) for the whole selection
+            let seq = self.record_undo(undo);
+            for (p, g) in planned { self.applied(cx, p, &g, &open, seq); }
             return cx.request_redraw_all();
         }
         match actions::run_local(&ids, action, &folder, &open, &ids) {
             Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
-            Ok(p) => { self.status.clear(); self.applied(cx, p, &ids, &open); }
+            Ok(mut p) => {
+                self.status.clear();
+                let seq = self.record_undo(p.undo.take());
+                self.applied(cx, p, &ids, &open, seq);
+            }
         }
         cx.request_redraw_all();
     }
 
-    /// An action done locally: the list and reader follow, then the server is told.
-    fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str) {
+    /// An action done locally: the list and reader follow, then the server is told. `seq`: its
+    /// entry on the undo stack, forgotten when the write fails (the rows are back already).
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan, open);
         if let Session::Live { client, .. } = &self.session {
             // in order after the account's earlier writes (`writeq`): quick toggles reach the
             // server as they were made
-            let (c, deltas, revert) = (client.clone(), p.deltas, p.revert);
+            let (c, deltas, revert, group) = (client.clone(), p.deltas, p.revert, ids.to_vec());
             crate::writeq::mail(crate::writeq::global(), client, p.plan, false, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
                         Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
                         Err(e) => {
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
                             sh.write_failed(cx, &deltas, &revert, &e);
                             sh.status = format!("Could not {}: {e}", plan.action);
                             sh.rx.last = format!("{} failed: {e}", plan.action);
@@ -700,6 +722,7 @@ impl Shell {
                 return true;
             }
             Some("move-menu") => { self.open_picker(cx, from_list); return true; }
+            Some("undo") => { self.undo_last(cx); return true; }
             _ => {}
         }
         match actions::key_do(&text) {
@@ -934,6 +957,7 @@ impl Shell {
         let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
         let current = self.open.clone().unwrap_or_default();
         self.rx.hover_pick = None;
+        self.fm.moving_folder = None;
         self.rx.picker = Some(Picker::new(&rows, &current, ids));
         cx.request_redraw_all();
     }
@@ -943,6 +967,11 @@ impl Shell {
         // nothing chosen (the filter matches nothing): the picker stays and nothing moves
         if self.rx.picker.as_ref().is_none_or(|p| p.chosen().is_none()) { return; }
         let Some(p) = self.rx.picker.take() else { return };
+        // a folder moved (the sidebar's Move to), or messages
+        if let Some(id) = self.fm.moving_folder.take() {
+            if let Some(to) = p.chosen().cloned() { self.move_folder(cx, &id, &to); }
+            return cx.request_redraw_all();
+        }
         if let Some(to) = p.chosen().cloned() { self.act(cx, p.ids, &format!("move:{to}")); }
         cx.request_redraw_all();
     }
@@ -979,7 +1008,11 @@ impl Shell {
         crate::ui::elevation::mid(p, g.panel, 8.0, pal.dark);
         p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
-        let title = if n == 1 { "Move 1 message to".to_string() } else { format!("Move {n} messages to") };
+        let title = match &self.fm.moving_folder {
+            Some(id) => format!("Move \u{201c}{}\u{201d} to", self.tree.label(&Key::Folder(id.clone()))),
+            None if n == 1 => "Move 1 message to".to_string(),
+            None => format!("Move {n} messages to"),
+        };
         p.text(Face::Ui, m.text_small, g.panel.x + 12.0, g.panel.y + 12.0 + 8.0, &title, pal.muted, g.panel.w - 24.0);
         p.fill(Rect::new(g.panel.x + 12.0, g.list.bottom() + 8.0, g.panel.w - 24.0, 1.0), pal.line);
         // the filter field (always the keyboard's): icon, text, caret
