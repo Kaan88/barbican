@@ -44,6 +44,7 @@ pub struct Entry {
     pub attachments: Vec<(String, String, String, usize)>,
     pub draft_id: Option<String>,
     pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     /// When it was written (Unix ms).
     pub at: i64,
 }
@@ -57,7 +58,7 @@ impl Entry {
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
-            draft_id: o.replaces_draft.clone(), priority: o.priority,
+            draft_id: o.replaces_draft.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
         }
     }
@@ -75,7 +76,7 @@ impl Entry {
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
             subject: self.subject.clone(), text: self.text.clone(), attachments: self.attachments(),
             in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: self.answering.clone(),
-            forwarding: self.forwarding, replaces_draft: self.draft_id.clone(), priority: self.priority,
+            forwarding: self.forwarding, replaces_draft: self.draft_id.clone(), priority: self.priority, classification: self.classification,
             from_override: self.from_override.clone(),
             identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
             ..Default::default()
@@ -91,6 +92,7 @@ impl Entry {
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
             "draftId": self.draft_id, "priority": self.priority, "at": self.at,
+            "classification": self.classification.map(crate::classification::Label::name),
         })
     }
 
@@ -112,6 +114,7 @@ impl Entry {
             }).collect()).unwrap_or_default(),
             draft_id: v["draftId"].as_str().map(String::from),
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
+            classification: v["classification"].as_str().and_then(crate::classification::Label::from_name),
             at: v["at"].as_i64().unwrap_or(0),
         })
     }

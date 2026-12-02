@@ -42,6 +42,7 @@ mod feed_guard;
 mod recurrence;
 mod reminders;
 mod compose;
+mod classification;
 mod contacts;
 mod contacts_x;
 mod filters_x;

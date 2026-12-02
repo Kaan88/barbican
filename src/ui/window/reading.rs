@@ -21,7 +21,8 @@ pub enum Pick {
     Acct(Acct),
     Do(Cmd),
     From(usize),
-    Schedule(i64),
+    Classification(Option<crate::classification::Label>),
+    Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
     File(crate::ui::files_page::Tool),
     /// An entry of a Contacts menu (an index into the page's menu).
     Contact(u32),

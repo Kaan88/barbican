@@ -24,6 +24,7 @@ pub mod admin_page;
 pub mod background;
 pub mod body_menu;
 pub mod composer;
+mod composer_dialog;
 mod confirm;
 pub mod contacts_page;
 pub mod files_page;

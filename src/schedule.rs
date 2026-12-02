@@ -29,13 +29,17 @@ pub fn presets(now: DateTime<Local>) -> Vec<(&'static str, DateTime<Local>)> {
     v
 }
 
+pub fn parse_date(date: &str) -> Option<NaiveDate> {
+    let date = date.trim();
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+        .or_else(|| NaiveDate::parse_from_str(date, "%d.%m.%Y").ok())
+        .or_else(|| NaiveDate::parse_from_str(date, "%d/%m/%Y").ok())
+}
+
 /// Parse the dialog's date ("2026-11-17", also "17.11.2026" / "17/11/2026") and time
 /// ("08:00", "8:00 pm", "20.15") as local time.
 pub fn parse_local(date: &str, time: &str) -> Option<DateTime<Local>> {
-    let date = date.trim();
-    let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
-        .or_else(|| NaiveDate::parse_from_str(date, "%d.%m.%Y").ok())
-        .or_else(|| NaiveDate::parse_from_str(date, "%d/%m/%Y").ok())?;
+    let d = parse_date(date)?;
     let t = time.trim().to_lowercase().replace('.', ":");
     let (clock, pm, am) = match (t.strip_suffix("pm"), t.strip_suffix("am")) {
         (Some(c), _) => (c.trim().to_string(), true, false),

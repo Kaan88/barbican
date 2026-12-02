@@ -270,6 +270,8 @@ impl Shell {
         self.menu = None;
         self.rx.draft = None;
         self.load_recipients();
+        self.load_mention_directory();
+        self.load_inline_previews();
         // parked before its identities came (or recovered): read them again; a From the user
         // picked stays (`identities_loaded` keeps a chosen one)
         if matches!(self.session, Session::Live { .. } | Session::Demo { .. }) && compose::from_list().is_empty() {
@@ -423,6 +425,7 @@ impl Shell {
             let mut comp = Composer::new(&e.title, &e.of, &o);
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
+            comp.classification = e.classification;
             comp.from_index = e.from_index;
             comp.from_override = e.from_override.clone();
             // the identity is found again by its address when the list is read (not its place)

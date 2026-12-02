@@ -1,0 +1,13 @@
+mock = "compose-new"
+theme = "light"
+demo = "mockups"
+steps = ["composer new Ada Fernwood <ada.fernwood@example.com>", "composer set subject Draft agenda", "composer set body Hi Ada,\\n\\nWe recieved the hirring plan.", "sleep 0.3"]
+
+[[probe]]
+id = "C2.spelling-squiggles"
+pkg = "C2"
+kind = "present"
+rect = [306, 210, 1100, 460]
+token = "--danger"
+ctol = 12
+min = 6

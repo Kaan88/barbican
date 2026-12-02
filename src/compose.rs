@@ -43,6 +43,7 @@ pub struct Fields {
     pub read_receipt: bool,
     /// Importance (G-077): 1 high, -1 low, 0 normal (no header).
     pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     /// Bulwark "Edit sender…": From typed as a name and an address.
     pub from_custom: bool,
     pub from_name: String,
@@ -720,7 +721,9 @@ pub fn is_plain_draft(m: &Value) -> bool {
 /// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
 /// out of the text, and the text it shows is the rest).
 pub fn composer_draft(m: &Value) -> bool {
-    is_plain_draft(m) || rte::html::is_own_quote(&cid_html(m))
+    if is_plain_draft(m) { return true; }
+    let html = cid_html(m);
+    rte::html::is_own_quote(&html) || !inline_parts(m, &html).is_empty()
 }
 
 fn draft_body(m: &Value) -> DraftBody {
@@ -755,6 +758,23 @@ fn outgoing_inline(images: Vec<(String, Option<String>, String, String, usize)>,
         .chain(quoted.iter().cloned()).collect()
 }
 
+/// Importance takes precedence when a producer sets both headers (Outlook and mdmail).
+pub fn draft_priority(m: &Value) -> i8 {
+    let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    match crate::reader::header(headers, "Importance").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("high") => return 1,
+        Some("low") => return -1,
+        Some("normal") => return 0,
+        _ => {}
+    }
+    let p = crate::reader::header(headers, "X-Priority");
+    match p.as_deref().map(str::trim).and_then(|v| v.as_bytes().first()) {
+        Some(b'1' | b'2') => 1,
+        Some(b'4' | b'5') => -1,
+        _ => 0,
+    }
+}
+
 /// Re-open a saved draft for editing: resets the composer and puts the draft into it. Returns the
 /// fields and the inline images whose bytes are still to be downloaded for display
 /// (`rte::set_image_bytes`).
@@ -774,9 +794,20 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     };
     let plan = draft_body(m);
     let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
-    let doc = Doc { blocks };
-    // parts only the quoted original refers to are not editor images: keep them for the next save
+    let mut doc = Doc { blocks };
+    // The HTML importer flattens cells. Keep the inline part even when its exact
+    // position in a rich structure cannot be edited with the plain-text area.
     let quoted = quoted_inline_of(&doc, &plan.inline);
+    for (cid, att) in &plan.inline {
+        if quoted.iter().any(|(q, _)| q == cid) || doc.blocks.iter().any(|block| {
+            matches!(&block.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid))
+        }) { continue; }
+        doc.blocks.push(Block::new(Kind::Image(rte::model::ImageData {
+            src: format!("cid:{cid}"), cid: Some(cid.clone()), blob_id: Some(att.blob_id.clone()),
+            name: att.name.clone(), mime: att.mime.clone(), ..Default::default()
+        })));
+    }
+    // Parts only the quoted original refers to stay in the original, with their own blobs.
     rte::set_doc(doc);
     // inline images stay in the body under their own cid (Bulwark email-composer.tsx:1245 keeps the
     // cid parts of a re-opened draft, cid and all); the bytes are fetched for display
@@ -824,6 +855,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             send_at: None,
             read_receipt: f.read_receipt,
             priority: f.priority.clamp(-1, 1),
+            classification: f.classification,
             // the composer's tag menu lists the sidebar's tags, in that order
             keywords: f.tag_ids.iter().zip(&f.tag_on).filter(|(_, on)| **on).map(|(id, _)| format!("$label:{id}")).collect(),
             from_override: (f.from_custom && f.from_email.contains('@'))
@@ -844,7 +876,7 @@ pub fn cheap_key(f: &Fields) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rte::with(|e| e.version).hash(&mut h);
     (&f.to, &f.cc, &f.bcc, &f.subject).hash(&mut h);
-    (f.from_index, f.plain, f.read_receipt, f.priority).hash(&mut h);
+    (f.from_index, f.plain, f.read_receipt, f.priority, f.classification).hash(&mut h);
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
     ST.with(|s| s.borrow().sub_tag.clone()).hash(&mut h);
     f.tag_on.hash(&mut h);
@@ -861,7 +893,7 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
-    (&o.keywords, o.read_receipt, o.priority).hash(&mut h);
+    (&o.keywords, o.read_receipt, o.priority, o.classification).hash(&mut h);
     h.finish()
 }
 

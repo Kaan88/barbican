@@ -692,6 +692,8 @@ impl Shell {
         // nothing of one account is undone through another
         self.undo_stack.clear();
         self.comp.rcpt = None;
+        self.comp.mention_directory = None;
+        self.comp.mention_directory_loading = false;
         self.comp.ids_pending = None;
         self.comp.quitting = false;
         self.timers.cancel(Timer::QuitWait);
@@ -1871,7 +1873,8 @@ impl Shell {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
-            Pick::Schedule(at) => return self.compose_send(cx, Some(at)),
+            Pick::Classification(label) => return self.composer_classify(cx, label),
+            Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),

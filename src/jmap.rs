@@ -1450,7 +1450,8 @@ impl Client {
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?.clone();
         let sent = roles.get("sent").ok_or("No Sent folder.")?.clone();
-        let email = self.build_email(o, &ident, &drafts, true)?;
+        let mut email = self.build_email(o, &ident, &drafts, true)?;
+        if let Some(label) = o.classification { label.write(&mut email, &o.subject, false); }
         let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
         let rcpts: Vec<String> = parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).iter().filter_map(|a| a["email"].as_str().map(String::from)).collect();
         // HOLDFOR: a scheduled time (Schedule send), else the undo-send delay (RFC 4865 FUTURERELEASE)
@@ -1747,6 +1748,7 @@ pub struct Outgoing {
     pub read_receipt: bool,
     /// Importance (G-077): 1 high, -1 low, 0 normal (no header at all, as Bulwark).
     pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     /// Extra keywords (tags) to set on the message.
     pub keywords: Vec<String>,
     /// Bulwark's From override ("Edit sender…", or the catch-all reply rewrite): the header
@@ -1781,6 +1783,7 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
     // both headers, as Bulwark: Outlook reads Importance (RFC 4021), most others X-Priority
     match o.priority { 1.. => { email["header:X-Priority:asText"] = json!("1 (Highest)"); email["header:Importance:asText"] = json!("high"); } ..=-1 => { email["header:X-Priority:asText"] = json!("5 (Lowest)"); email["header:Importance:asText"] = json!("low"); } 0 => {} }
+    if let Some(label) = o.classification { label.write(&mut email, &o.subject, draft); }
     let mut values = json!({"t": {"value": o.text}});
     let text_part = json!({"partId": "t", "type": "text/plain"});
     let body = if let Some(html) = &o.html {

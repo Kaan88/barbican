@@ -10,8 +10,20 @@ use crate::recipients::Sources;
 use crate::ui::composer::{self, Composer, Fld, Part as CPart};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 use crate::ui::actions;
+use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
 use std::rc::Rc;
 use std::time::Instant;
+
+fn inline_thumbnail(bytes: &[u8]) -> Option<crate::ui_types::Raster> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let bitmap = reader.decode().ok()?.thumbnail(256, 160).to_rgba8();
+    Some(Arc::new(bitmap))
+}
 
 /// After a draft save failed or took too long at quit, a second quit within this quits anyway
 /// (old desktop.rs:156-186).
@@ -72,6 +84,8 @@ pub struct Sent {
     pub fields: [String; 4],
     pub doc: crate::rte::model::Doc,
     pub from_index: usize,
+    pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     pub from_override: Option<(String, String)>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
     pub state: compose::Snapshot,
@@ -90,6 +104,7 @@ pub(super) fn learn_style(s: &Sent) {
 pub struct DemoOut {
     pub sent: Vec<String>,
     pub drafts: u32,
+    templates: Vec<serde_json::Value>,
     /// Replies the demo sent into a conversation (as the server's Sent copies), and the
     /// messages deleted from a conversation card.
     pub thread: Vec<serde_json::Value>,
@@ -103,6 +118,9 @@ pub struct DemoOut {
 pub struct CompState {
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
+    pub(super) mention_directory: Option<Vec<(String, String)>>,
+    pub(super) mention_directory_loading: bool,
+    template_request: u64,
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
     pub ids_pending: Option<compose::ReplyFrom>,
@@ -265,9 +283,11 @@ impl Shell {
         if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d)) { return self.resume(cx, id); }
         if self.composer.as_ref().is_some_and(|_| compose::snapshot().draft_id() == m["id"].as_str()) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
-        let (o, _inline) = compose::start_draft(m);
+        let (o, _) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
-        if let Some(k) = self.composer.as_ref() {
+        if let Some(k) = self.composer.as_mut() {
+            k.priority = compose::draft_priority(m);
+            k.classification = crate::classification::Label::from_draft(m);
             let f = k.saved_form();
             crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
         }
@@ -294,11 +314,36 @@ impl Shell {
             self.load_identities(reply);
         }
         self.load_recipients();
+        self.load_mention_directory();
+        self.load_inline_previews();
         self.load_masked(None);
         self.compose_baseline();
         self.focus.focus(Fid::Comp(first));
         self.timers.arm(Timer::Autosave, cx.now());
         cx.request_redraw_all();
+    }
+
+    pub(super) fn load_inline_previews(&self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let Some(k) = self.composer.as_ref() else { return };
+        let images = k.inline_previews();
+        if images.is_empty() { return; }
+        let gen = k.gen;
+        let c = client.clone();
+        std::thread::spawn(move || {
+            for (cid, blob, mime) in images {
+                let Ok(bytes) = c.download_capped(&c.account, &blob, &mime, 12 * 1024 * 1024) else { continue };
+                let Some(bitmap) = inline_thumbnail(&bytes) else { continue };
+                let client = c.clone();
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&client) { return; }
+                    if let Some(k) = sh.composer.as_mut().filter(|k| k.gen == gen) {
+                        k.set_inline_preview(&cid, bitmap);
+                        cx.request_redraw_all();
+                    }
+                });
+            }
+        });
     }
 
     /// What the composer holds now counts as unedited (autosave's baseline).
@@ -397,6 +442,48 @@ impl Shell {
             Session::Demo { .. } => self.comp.rcpt = Some(Rc::new(demo::recipients())),
             _ => {}
         }
+    }
+
+    pub(super) fn load_mention_directory(&mut self) {
+        if self.comp.mention_directory.is_some() || self.comp.mention_directory_loading
+            || !settings::bool_pref("recipientMentionsEnabled", true)
+            || settings::str_pref("mentionAddsRecipientTo", "to") == "off" { return; }
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                self.comp.mention_directory_loading = true;
+                std::thread::spawn(move || {
+                    let result = crate::contacts_x::load_directory(&c).map(|(rows, _)| {
+                        rows.into_iter().filter_map(|row| {
+                            let email = row["email"].as_str().filter(|e| crate::recipients::is_valid_email(e))?;
+                            Some((row["name"].as_str().unwrap_or("").to_string(), email.to_string()))
+                        }).collect()
+                    });
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        sh.comp.mention_directory_loading = false;
+                        sh.comp.mention_directory = result.ok();
+                        if sh.composer.as_ref().is_some_and(|k| k.mention.is_some()) {
+                            sh.refresh_composer_mentions();
+                            cx.request_redraw_all();
+                        }
+                    });
+                });
+            }
+            Session::Demo { .. } => self.comp.mention_directory = Some(vec![("Rowan Fielding".into(), "rowan@example.org".into())]),
+            _ => {}
+        }
+    }
+
+    fn refresh_composer_mentions(&mut self) {
+        let Some(k) = self.composer.as_mut() else { return };
+        let enabled = settings::bool_pref("recipientMentionsEnabled", true);
+        let allow_add = settings::str_pref("mentionAddsRecipientTo", "to") != "off";
+        let contacts: Vec<_> = if enabled && allow_add && compose::mention_query(k.body.text(), k.body.caret().0).is_some() {
+            self.comp.rcpt.iter().flat_map(|s| s.contacts.iter())
+                .chain(self.comp.mention_directory.iter().flatten()).cloned().collect()
+        } else { Vec::new() };
+        k.mention_refresh(enabled, &contacts);
     }
 
     /// The identities of the account (the From list), then the From the message calls for and
@@ -525,6 +612,10 @@ impl Shell {
         if let Event::Key(kp) = event {
             if !busy && self.composer_field_key(cx, focused, kp) { return true; }
         }
+        if let Event::Press { x, y, button: Button::Right, .. } = *event {
+            if !busy && self.composer.as_ref().is_some_and(|c| !c.any_menu_open())
+                && self.composer_spell_menu(cx, x, y) { return true; }
+        }
         // a pointer over the open suggestion list is the list's, not the field or body under it
         let over_sugg = match *event {
             Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } =>
@@ -585,8 +676,7 @@ impl Shell {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
                     k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
-                    let contacts = if settings::str_pref("mentionAddsRecipientTo", "to") == "off" { vec![] } else { src.as_deref().map(|s| s.contacts.iter().chain(s.recent.iter()).cloned().collect()).unwrap_or_default() };
-                    k.mention_refresh(settings::bool_pref("recipientMentionsEnabled", true), &contacts);
+                    self.refresh_composer_mentions();
                     self.ghost_refresh();
                     return true;
                 }
@@ -659,6 +749,13 @@ impl Shell {
         if self.menu.take().is_some() { cx.request_redraw_all(); }
         self.go_armed = None;
         let Some(k) = self.composer.as_mut() else { return false };
+        if let Some(dialog) = k.dialog.as_mut() {
+            if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
+            let action = dialog.event(cx, event);
+            self.composer_dialog_action(cx, action);
+            cx.request_redraw_all();
+            return true;
+        }
         let out = k.warn_event(event);
         if let Event::Key(_) = event {
             // the keyboard is the dialog's: wherever it was (the list, the rail), it comes into
@@ -714,6 +811,7 @@ impl Shell {
                 // Enter after just "@" and a letter is a new line; Tab or a click picks
                 KeyName::Enter if !k.mention_enter_picks() => false,
                 KeyName::Enter | KeyName::Tab if !kp.mods.shift => {
+                    if kp.repeat { return true; }
                     let i = k.mention.as_ref().map_or(0, |m| m.hl);
                     k.mention_take(i, settings::str_pref("mentionAddsRecipientTo", "to") == "cc");
                     true
@@ -813,6 +911,26 @@ impl Shell {
                 if let Some(k) = self.composer.as_mut() { k.pop_out(); }
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
+            CPart::Templates => self.composer_templates(cx),
+            CPart::Proofread => if let Some(k) = self.composer.as_mut() { k.proofreading = !k.proofreading; },
+            CPart::SpellingPrev | CPart::SpellingNext => {
+                if let Some(k) = self.composer.as_mut() { k.spelling_step(part == CPart::SpellingNext); }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            CPart::ImagePrev | CPart::ImageNext => if let Some(k) = self.composer.as_mut() {
+                k.step_inline_image(part == CPart::ImageNext);
+            },
+            CPart::Classification => {
+                if let Some((r, current)) = self.composer.as_ref().and_then(|k| k.rect(part).map(|r| (r, k.classification))) {
+                    let items: Vec<MarkedItem<Pick>> = std::iter::once(None)
+                        .chain(crate::classification::Label::ALL.into_iter().map(Some))
+                        .map(|label| Item::new(Pick::Classification(label), label.map_or("No label", |l| l.name()))
+                            .radio(label == current).into()).collect();
+                    let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(200.0);
+                    m.set_high_contrast(cx.high_contrast());
+                    self.menu = Some(m);
+                }
+            }
             CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
             CPart::Mention(i) => {
                 let cc = settings::str_pref("mentionAddsRecipientTo", "to") == "cc";
@@ -857,15 +975,18 @@ impl Shell {
                 }
             }
             CPart::Schedule => {
-                // Bulwark's schedule presets; the chosen time is the confirmation
-                let h12 = settings::str_pref("timeFormat", "24h") == "12h";
-                let items: Vec<MarkedItem<Pick>> = crate::schedule::preset_rows(chrono::Local::now(), h12).into_iter()
-                    .map(|(name, label, when)| Item::new(Pick::Schedule(when.timestamp_millis()), menu::escape_access(&format!("{name}: {label}"))).icon(icons::CLOCK).into())
-                    .collect();
-                if let Some(r) = self.composer.as_ref().and_then(|k| k.rect(CPart::Schedule)) {
-                    let mut m = Menu::new_marked(items, r.x, r.y, false).around(r).min_width(240.0);
-                    m.set_high_contrast(cx.high_contrast());
-                    self.menu = Some(m);
+                let max = match &self.session {
+                    Session::Live { client, .. } => client.max_delayed_send(),
+                    Session::Demo { .. } => 7 * 86400,
+                    _ => 0,
+                };
+                if let Some(k) = self.composer.as_mut() {
+                    if max == 0 {
+                        k.note = "Scheduled send is not supported for this account.".into();
+                        k.note_error = true;
+                    } else {
+                        k.dialog = Some(Dialog::schedule(chrono::Local::now(), max));
+                    }
                 }
             }
             CPart::AttRemove(i) => {
@@ -885,6 +1006,167 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
             CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn composer_classify(&mut self, cx: &mut Cx<'_, Msg>, label: Option<crate::classification::Label>) {
+        if let Some(k) = self.composer.as_mut().filter(|k| k.busy.is_none()) {
+            k.classification = label;
+            k.note.clear();
+        }
+        cx.request_redraw_all();
+    }
+
+    fn composer_templates(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(k) = self.composer.as_mut() else { return };
+        k.dialog = Some(Dialog::templates());
+        let gen = k.gen;
+        self.comp.template_request += 1;
+        let request = self.comp.template_request;
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let result = if crate::templates::supported(&c) { crate::templates::list(&c) }
+                        else { Err("This server cannot store templates.".into()) };
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) || sh.comp.template_request != request { return; }
+                        if let Some(dialog) = sh.composer.as_mut().filter(|c| c.gen == gen).and_then(|c| c.dialog.as_mut()) {
+                            dialog.templates_loaded(result);
+                            cx.request_redraw_all();
+                        }
+                    });
+                });
+            }
+            Session::Demo { .. } => {
+                let mut rows = self.demo_out.templates.clone();
+                rows.push(serde_json::json!({
+                    "name": "Meeting follow-up", "subject": "Following up with {{name}}",
+                    "body": "Hi {{name}},\n\nThanks for meeting on {{date}}.",
+                }));
+                if let Some(d) = k.dialog.as_mut() { d.templates_loaded(Ok(rows)); }
+            }
+            _ => if let Some(d) = k.dialog.as_mut() { d.templates_loaded(Err("Connect to use templates.".into())); },
+        }
+        cx.request_redraw_all();
+    }
+
+    fn composer_dialog_action(&mut self, cx: &mut Cx<'_, Msg>, action: DialogAction) {
+        let Some(k) = self.composer.as_mut() else { return };
+        match action {
+            DialogAction::Stay => {}
+            DialogAction::Cancel => k.dialog = None,
+            DialogAction::SendAt(at) => {
+                k.dialog = None;
+                self.compose_send(cx, Some(at));
+            }
+            DialogAction::PickTemplate(template) => {
+                let sender = compose::sender_name(&k.form());
+                let (names, values) = crate::tplflow::fill_values(&template, &sender);
+                if names.is_empty() {
+                    self.composer_dialog_action(cx, DialogAction::Insert(template, values));
+                } else {
+                    k.dialog = Some(Dialog::fill(template, names, values));
+                }
+            }
+            DialogAction::Insert(template, values) => {
+                k.dialog = None;
+                let content = crate::tplflow::render(&template, &values, true);
+                let fields = crate::tplflow::applied(&template, &content, k.input(Fld::Subject).trim().is_empty());
+                k.body_dirty |= k.body.insert(&content.body);
+                k.track_quote();
+                k.mention = None;
+                k.note.clear();
+                if let Some(subject) = fields.subject { k.set_text(Fld::Subject, &subject); }
+                for (field, addrs) in [(Fld::To, fields.to), (Fld::Cc, fields.cc), (Fld::Bcc, fields.bcc)] {
+                    if let Some(addrs) = addrs {
+                        let i = field as usize;
+                        k.recip[i] = crate::chips::commit(&k.recip[i], &addrs);
+                        if field != Fld::To { k.show_cc = true; }
+                    }
+                }
+                if let Some(index) = fields.identity.as_deref().and_then(compose::choose_identity) {
+                    self.compose_from(cx, index);
+                }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            DialogAction::Save(name) if name.is_empty() => k.dialog = Some(Dialog::save(k.input(Fld::Subject))),
+            DialogAction::Save(name) => self.save_composer_template(cx, &name),
+        }
+    }
+
+    fn save_composer_template(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some(k) = self.composer.as_mut() else { return };
+        k.sync_body();
+        let (fields, dropped) = crate::tplflow::draft_fields(true, k.input(Fld::Subject), name);
+        let preview = crate::templates::build(None, &fields, "1970-01-01T00:00:00.000Z", || "demo-template".into());
+        let entry = match preview {
+            Ok(entry) => entry,
+            Err(error) => {
+                if let Some(d) = k.dialog.as_mut() { d.failed(error); }
+                return;
+            }
+        };
+        let gen = k.gen;
+        k.dialog = None;
+        let success = if dropped { "Saved as template (inline images omitted)" } else { "Saved as template" };
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                let guard = c.clone();
+                k.note = "Saving template…".into();
+                k.note_error = false;
+                crate::writeq::other(crate::writeq::global(), &c,
+                    move |c| crate::tplflow::save_fields(c, &fields, dropped),
+                    move |result| { post::hop(move |sh, cx| {
+                        if !sh.is_live(&guard) { return; }
+                        if let Some(k) = sh.composer.as_mut().filter(|k| k.gen == gen) {
+                            k.note_error = result.is_err();
+                            k.note = result.unwrap_or_else(|e| e);
+                        } else {
+                            sh.status = result.unwrap_or_else(|e| e);
+                        }
+                        cx.request_redraw_all();
+                    }); });
+            }
+            Session::Demo { .. } => {
+                self.demo_out.templates.insert(0, entry);
+                k.note = success.into();
+                k.note_error = false;
+            }
+            _ => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    fn composer_spell_menu(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
+        use composer::SpellAction;
+        let Some((range, word)) = self.composer.as_ref().and_then(|c| c.spelling_at(x, y)) else { return false };
+        let item = |action, label: &str| Item::new(Pick::Spelling(range.clone(), word.clone(), action), menu::escape_access(label)).into();
+        let mut items: Vec<MarkedItem<Pick>> = crate::rte::spell::suggestions(&word).into_iter()
+            .take(6).map(|s| item(SpellAction::Replace(s.clone()), &s)).collect();
+        items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
+        let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(m);
+        self.focus.focus(Fid::Comp(CPart::Body));
+        cx.request_redraw_all();
+        true
+    }
+
+    pub(super) fn composer_spelling(&mut self, cx: &mut Cx<'_, Msg>, range: std::ops::Range<usize>, word: &str, action: composer::SpellAction) {
+        use composer::SpellAction;
+        let Some(c) = self.composer.as_mut() else { return };
+        if c.busy.is_some() || c.body.text().get(range.clone()) != Some(word) { return; }
+        match action {
+            SpellAction::Replace(text) => {
+                c.body_dirty |= c.body.replace_range(range, &text);
+                c.track_quote();
+                c.note.clear();
+            }
+            SpellAction::Add => crate::rte::spell::add(word),
+            SpellAction::Ignore => crate::rte::spell::ignore(word),
         }
         cx.request_redraw_all();
     }
@@ -1022,6 +1304,8 @@ impl Shell {
                     // the whole message: a folded quote is not in the text area
                     doc: crate::rte::doc(),
                     from_index: k.from_index,
+                    priority: k.priority,
+                    classification: k.classification,
                     from_override: k.from_override.clone(),
                     state: compose::snapshot(),
                     style,
@@ -1201,6 +1485,8 @@ impl Shell {
                 self.open_composer(cx, &u.title, &u.of, o, false);
                 if let Some(k) = self.composer.as_mut() {
                     k.from_index = u.from_index;
+                    k.priority = u.priority;
+                    k.classification = u.classification;
                     k.from_override = u.from_override;
                     k.from_chosen = true;
                     k.from_addr = compose::from_address(u.from_index as i32);
@@ -1488,6 +1774,9 @@ impl Shell {
                     "selection": k.body.selected_text(),
                     "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
+                    "dialog": k.dialog.as_ref().map(Dialog::title), "priority": k.priority,
+                    "classification": k.classification.map(crate::classification::Label::name),
+                    "mentions": k.mention.as_ref().map(|m| m.list.iter().map(|x| &x.label).collect::<Vec<_>>()),
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                     "draft_saved": crate::autosave::is_saved(compose::content_key(&k.saved_form())),
@@ -1519,6 +1808,7 @@ impl Shell {
                     // trims), the greeting or sign-off suggestion made again
                     if k.body.insert(&text.replace("\\s", " ").replace("\\n", "\n")) { k.body_dirty = true; k.track_quote(); }
                     self.focus.focus(Fid::Comp(CPart::Body));
+                    self.refresh_composer_mentions();
                     self.ghost_refresh();
                     cx.request_redraw_all();
                     return "ok".into();
@@ -1564,6 +1854,13 @@ impl Shell {
                     }
                 }
                 cx.request_redraw_all();
+                "ok".into()
+            }
+            "schedule-dialog" => { self.composer_act(cx, CPart::Schedule); "ok".into() }
+            "templates" => { self.composer_act(cx, CPart::Templates); "ok".into() }
+            "proofread" => {
+                let part = match arg { "next" => CPart::SpellingNext, "prev" => CPart::SpellingPrev, _ => CPart::Proofread };
+                self.composer_act(cx, part);
                 "ok".into()
             }
             // schedule send: the preset `arg` (its index in the menu)
