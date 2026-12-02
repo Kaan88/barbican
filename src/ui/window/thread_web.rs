@@ -596,7 +596,9 @@ impl Shell {
                 }
                 self.card_shots_flush(cx);
             }
-            ev @ (WebEvent::Key(..) | WebEvent::Link(_)) => self.web_event(cx, ev),
+            // a card page's link follows that message's own state (reported as phishing: off)
+            WebEvent::Link(url) => { let off = w.web.links_off(); self.follow_link_with(cx, &url, off); }
+            ev @ WebEvent::Key(..) => self.web_event(cx, ev),
         }
     }
 
@@ -638,6 +640,7 @@ impl Shell {
             let images = self.rx.cards.images.contains(&id);
             let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &settings::snapshot());
             let w = &mut self.rx.cards.webs[at];
+            w.web.set_links_off(crate::ui::actions::links_off_at_open(&m, false));
             w.seq = w.web.show(&html, script, &page_bg);
             w.owner = Some(id.clone());
             w.bg = bg.clone();

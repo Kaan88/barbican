@@ -132,6 +132,14 @@ pub fn page_key(spec: &str) -> Option<(KeyName, Mods)> {
         "Delete" => KeyName::Delete,
         "F5" => KeyName::F(5),
         "F9" => KeyName::F(9),
+        // a conversation's page passes its scroll keys on (the reader scrolls it)
+        "ArrowUp" => KeyName::Up,
+        "ArrowDown" => KeyName::Down,
+        "PageUp" => KeyName::PageUp,
+        "PageDown" => KeyName::PageDown,
+        "Home" => KeyName::Home,
+        "End" => KeyName::End,
+        " " => KeyName::Space,
         k if k.chars().count() == 1 => KeyName::Char(k.chars().next()?),
         _ => return None,
     };
@@ -244,6 +252,8 @@ mod imp {
         previews: u64,
         /// 0 for the reader's own view, else the conversation card's number.
         tag: u32,
+        /// A card page's links are off (its message was reported as phishing).
+        links_off: Rc<Cell<bool>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -289,6 +299,8 @@ mod imp {
 
         fn create_with(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
             let locked = Rc::new(Cell::new(false));
+            let links_off = Rc::new(Cell::new(false));
+            let card_off = links_off.clone();
             let lock = locked.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
             let view = WebViewBuilder::new_with_web_context(&mut ctx)
@@ -315,7 +327,9 @@ mod imp {
                     if let Some(ev) = ev { send_from(tag, ev); }
                 })
                 .with_navigation_handler(move |url| {
-                    let (allow, link) = super::navigation(&url, lock.get(), crate::mailview::links_off());
+                    // a card's page has its own message's switch (reported as phishing), not the open one's
+                    let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
+                    let (allow, link) = super::navigation(&url, lock.get(), off);
                     if let Some(u) = link { send(WebEvent::Link(u)); }
                     allow
                 })
@@ -355,7 +369,7 @@ mod imp {
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off })
         }
 
         fn run(&mut self, js: String) {
@@ -375,6 +389,12 @@ mod imp {
         /// In a conversation (v29-thread) the page is as tall as itself: it passes the wheel on and
         /// shows no scrollbar of its own; the reader scrolls it with [`Self::at`].
         pub fn conv(&mut self, on: bool) { self.run(format!("window.__bb.conv({on})")); }
+
+        /// A card page's links are off (its own message was reported as phishing).
+        pub fn set_links_off(&self, on: bool) { self.links_off.set(on); }
+
+        /// Whether a card page's links are off.
+        pub fn links_off(&self) -> bool { self.links_off.get() }
 
         /// Scrolls the page to `y` CSS px (the part of a conversation's page the view shows).
         pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
@@ -486,6 +506,8 @@ impl MailWeb {
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
+    pub fn set_links_off(&self, _on: bool) {}
+    pub fn links_off(&self) -> bool { false }
     pub fn at(&mut self, _y: f32) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
@@ -544,6 +566,8 @@ mod tests {
         assert_eq!(page_key("|Escape"), Some((KeyName::Escape, Mods::default())));
         assert_eq!(page_key("|Delete"), Some((KeyName::Delete, Mods::default())));
         assert_eq!(page_key("|ArrowLeft"), None);
+        assert_eq!(page_key("|PageDown"), Some((KeyName::PageDown, Mods::default())));
+        assert_eq!(page_key("s| "), Some((KeyName::Space, Mods { shift: true, ..Mods::default() })));
         assert_eq!(page_key("nonsense"), None);
         // accelerators: F6 leaves the view, Ctrl shortcuts reach the window, editing keys stay
         assert_eq!(accel_key(0x75, false, false, false), Some((KeyName::F(6), Mods::default())));

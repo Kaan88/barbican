@@ -179,7 +179,13 @@ impl Shell {
 
     /// The click-time link policy: the browser, the composer, or nothing (links off).
     fn follow_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str) {
-        match webview::link_action(url, crate::mailview::links_off()) {
+        self.follow_link_with(cx, url, crate::mailview::links_off());
+    }
+
+    /// [`Self::follow_link`] for a page whose links are `off` or not (a conversation card's page
+    /// has its own message's state).
+    pub(super) fn follow_link_with(&mut self, cx: &mut Cx<'_, Msg>, url: &str, off: bool) {
+        match webview::link_action(url, off) {
             LinkAct::Browser(u) if self.demo => {
                 self.rx.links.push(format!("browser {u}"));
                 self.status = format!("Demo: this would open in the browser: {u}");
@@ -192,7 +198,7 @@ impl Shell {
             }
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
-                if crate::mailview::links_off() { self.status = "The links of this message are turned off.".into(); }
+                if off { self.status = "The links of this message are turned off.".into(); }
             }
         }
         cx.request_redraw_all();

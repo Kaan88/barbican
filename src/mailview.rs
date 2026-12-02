@@ -31,10 +31,18 @@ if(t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,fw=false;
 if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0}
 else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k==='F9'||arrows&&(k==='ArrowLeft'||k==='ArrowRight')}
+// in a conversation the page does not scroll itself: its scroll keys go to the reader, unless a
+// scrolling area inside the message can still move that way
+if(!fw&&conv&&!c&&!a&&SK.indexOf(k)>=0&&!inner(t,(k==='ArrowUp'||k==='PageUp'||k==='Home'||k===' '&&e.shiftKey)?-1:1))fw=true;
 if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
 document.addEventListener('keydown',kd,true);
 // in a conversation the reader scrolls: a vertical wheel over the page goes to it
-function wh(e){try{if(!conv||Math.abs(e.deltaY)<=Math.abs(e.deltaX))return;e.preventDefault();
+var SK=['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '];
+// an element of the message that scrolls (overflow auto or scroll) and can still move by `dy`:
+// the wheel or key is its own then (read through saved getters: a message can name its fields)
+function inner(t,dy){try{for(var el=t;el&&gNT.call(el)===1;el=gPE.call(el)){var tn=gTN.call(el);if(tn==='HTML'||tn==='BODY')return false;
+var oy=gCS(el).overflowY;if((oy==='auto'||oy==='scroll')&&gSH.call(el)>gCH.call(el)+1){var st=gST.call(el);if(dy<0?st>0:st+gCH.call(el)<gSH.call(el)-1)return true}}}catch(x){}return false}
+function wh(e){try{if(!conv||Math.abs(e.deltaY)<=Math.abs(e.deltaX)||inner(e.target,e.deltaY))return;e.preventDefault();
 var k=e.deltaMode===1?40:e.deltaMode===2?400:1;post('wheel:'+Math.round(e.deltaY*k))}catch(x){}}
 document.addEventListener('wheel',wh,{passive:false,capture:true});
 // A message can name its own elements (<img name="URL">, <form><input name="setAttribute">):
@@ -65,7 +73,9 @@ function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='
 var gCS=window.getComputedStyle,mkEl=DP.createElement,addC=Node.prototype.appendChild,gBCR=EP.getBoundingClientRect,
 gST=Object.getOwnPropertyDescriptor(EP,'scrollTop').get,sST=Object.getOwnPropertyDescriptor(EP,'scrollTop').set,
 gSW=Object.getOwnPropertyDescriptor(EP,'scrollWidth').get,gCW=Object.getOwnPropertyDescriptor(EP,'clientWidth').get,
-gCH=Object.getOwnPropertyDescriptor(EP,'clientHeight').get,gSH=Object.getOwnPropertyDescriptor(EP,'scrollHeight').get;
+gCH=Object.getOwnPropertyDescriptor(EP,'clientHeight').get,gSH=Object.getOwnPropertyDescriptor(EP,'scrollHeight').get,
+gPE=Object.getOwnPropertyDescriptor(Node.prototype,'parentElement').get,gNT=Object.getOwnPropertyDescriptor(Node.prototype,'nodeType').get,
+gTN=Object.getOwnPropertyDescriptor(EP,'tagName').get;
 function height(f,asked,content){try{var d=f.contentDocument,b=gBody.call(d),top=gST.call(gDE.call(d))||0;
 if(!f._sent){var x=mkEl.call(d,'div');x.style.cssText='clear:both;display:block;height:1px;margin:0;padding:0;border:0;visibility:hidden';addC.call(b,x);f._sent=x}
 var cs=gCS(b),h=gBCR.call(f._sent).bottom+top+(parseFloat(cs.paddingBottom)||0)+(parseFloat(cs.borderBottomWidth)||0)+(parseFloat(cs.marginBottom)||0);
@@ -432,6 +442,16 @@ mod tests {
 
     /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a
     /// ReferenceError its try/catch would swallow, and the feature behind it silently never runs.
+    /// In a conversation the page passes the wheel and its scroll keys to the reader, except
+    /// where a scrolling area inside the message can still move (`inner`).
+    #[test]
+    fn a_conversation_page_leaves_inner_scrolling_areas_alone() {
+        let js = super::SHELL_JS;
+        assert!(js.contains("Math.abs(e.deltaX)||inner(e.target,e.deltaY))return;e.preventDefault()"));
+        assert!(js.contains("SK.indexOf(k)>=0&&!inner(t,"));
+        for g in ["gPE=", "gNT=", "gTN="] { assert!(js.contains(g), "{g}"); }
+    }
+
     #[test]
     fn the_shell_defines_every_prototype_it_calls() {
         let js = super::SHELL_JS;
