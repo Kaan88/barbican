@@ -13,9 +13,12 @@
 //! revealed, and the reader still shows the message it was opened on; a command checks that
 //! again, so a menu of message A never acts with message B's state.
 //!
-//! Pages: [`BodyPage::Reader`] is the reader's page; [`BodyPage::Card`] is for the conversation
-//! view's per-message pages (v29-thread), which wire their slot, show, script and focus here
-//! (`body_page_*`, the `Card` arms).
+//! Pages: [`BodyPage::Reader`] is the reader's page (and its text body); [`BodyPage::Card`] is
+//! an expanded conversation card's (v29-thread): its own page (`thread_web::card_page`: its slot,
+//! its latest show, its links), or its text drawn by the pane. A card's menu acts on that card's
+//! message from its own mailbox (`Cmd::CardAnswer`, `Cmd::CardMail`, the card menu's commands:
+//! Delete and Archive through the shared question), its labels read from that message, and its
+//! Report phishing asks and reports that message (`BodyCmd::CardPhish`).
 //!
 //! Links go the way a click goes (`WebEvent::Link`: `webview::link_action`, nothing while the
 //! message's links are off; the rows say so). A remote picture is fetched only when the
@@ -24,6 +27,7 @@ use super::*;
 use crate::ui::actions::Kind;
 use crate::ui::body_menu::{self as bm, BodyCmd, BodyPage, Hit, ImgSrc, Link};
 use crate::ui::webview::{Place, WebEvent};
+use super::reading::Cmd;
 
 /// The status while a remote picture is fetched for Copy image or Save image as.
 const FETCHING: &str = "Getting the picture\u{2026}";
@@ -60,8 +64,11 @@ impl Shell {
                 let on = self.view == RailItem::Mail && self.reader_shown() && self.reader.html && self.rx.place == Some(Place::Shown);
                 if on { self.reader.web_slot() } else { None }
             }
-            // v29-thread: the card's page slot
-            BodyPage::Card(_) => None,
+            // the card's page, placed on screen with its latest show
+            BodyPage::Card(id) => {
+                let on = self.view == RailItem::Mail && self.reader_shown() && self.card_is_here(id) && self.card_page(id).is_some_and(|p| p.0.is_some() && p.1);
+                if on { self.reader.card_slots.iter().find(|s| &s.id == id).map(|s| s.slot) } else { None }
+            }
         }
     }
 
@@ -75,8 +82,9 @@ impl Shell {
                 let same = self.rx.msg.as_ref().and_then(|m| m["id"].as_str()) == self.reader.guard.current();
                 (same && report_current(self.rx.seq, self.rx.seq, self.rx.revealed, view)).then_some(self.rx.seq)
             }
-            // v29-thread: the card's latest show, once revealed
-            BodyPage::Card(_) => None,
+            // the card page's latest show (not the last revealed: a page being replaced is not it)
+            // (placed or parked under the menu: the show is what counts)
+            BodyPage::Card(id) => self.card_page(id).filter(|_| self.card_is_here(id)).and_then(|p| p.0),
         }
     }
 
@@ -84,7 +92,7 @@ impl Shell {
     fn body_page_msg(&self, page: &BodyPage) -> Option<Value> {
         match page {
             BodyPage::Reader => self.rx.msg.as_ref().map(|m| m.as_ref().clone()),
-            BodyPage::Card(id) => mail::email(id),
+            BodyPage::Card(id) => self.card_message(id),
         }
     }
 
@@ -96,8 +104,11 @@ impl Shell {
     fn body_page_links_off(&self, page: &BodyPage) -> bool {
         match page {
             BodyPage::Reader => crate::mailview::links_off(),
-            // v29-thread: the card's own state
-            BodyPage::Card(_) => true,
+            // the card's own state (its page's switch; a card with no page: from its message)
+            BodyPage::Card(id) => match self.card_page(id) {
+                Some(p) => p.2,
+                None => self.card_message(id).is_none_or(|m| crate::ui::actions::links_off_at_open(&m, false)),
+            },
         }
     }
 
@@ -105,8 +116,8 @@ impl Shell {
     fn body_page_remote(&self, page: &BodyPage) -> bool {
         match page {
             BodyPage::Reader => crate::current_state().is_some_and(|s| s.2),
-            // v29-thread: the card's own state
-            BodyPage::Card(_) => false,
+            // the card's own: its page shows its remote content unless the card offers Show images
+            BodyPage::Card(id) => self.reader.cards.get(id).is_some_and(|b| b.html && !b.images_blocked),
         }
     }
 
@@ -114,8 +125,7 @@ impl Shell {
     fn body_page_js(&self, page: &BodyPage, js: &str) {
         match page {
             BodyPage::Reader => if let Some(w) = &self.web { w.script(js); },
-            // v29-thread: the card's view
-            BodyPage::Card(_) => {}
+            BodyPage::Card(id) => if let Some(w) = self.card_page_web(id) { w.script(js); },
         }
     }
 
@@ -123,8 +133,37 @@ impl Shell {
     fn body_page_focus(&self, page: &BodyPage, into: bool) {
         match page {
             BodyPage::Reader => if let Some(w) = &self.web { w.focus(into); },
-            BodyPage::Card(_) => {}
+            BodyPage::Card(id) => if let Some(w) = self.card_page_web(id) { w.focus(into); },
         }
+    }
+
+    /// The message's own actions for the menu's rows under Select all: the message menu's for the
+    /// reader's message; for a card, the card menu's commands on that card's message (its own
+    /// mailbox, its own labels), Report phishing for it and Find emails from its sender.
+    fn body_message_items(&self, page: &BodyPage, ids: &[String]) -> Option<Vec<MarkedItem<Pick>>> {
+        let BodyPage::Card(id) = page else { return self.message_menu_items(ids, false) };
+        let m = self.card_message(id)?;
+        let unread = m["keywords"]["$seen"].as_bool() != Some(true);
+        let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
+        let junk = mail::message_role(id) == "junk";
+        let d = |c: Cmd| Pick::Do(c);
+        let mut items: Vec<MarkedItem<Pick>> = vec![
+            Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into(),
+            Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into(),
+            Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).into(),
+            Item::new(d(Cmd::CardMail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).sep().into(),
+            Item::new(d(Cmd::CardMail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).into(),
+            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into(),
+            Item::new(d(Cmd::CardMail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).into(),
+            Item::new(d(Cmd::CardMail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).into(),
+            Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).danger(),
+            Item::new(Pick::Body(BodyCmd::CardPhish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into(),
+        ];
+        if let Some(addr) = m["from"][0]["email"].as_str() {
+            let who = m["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
+            items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
+        }
+        Some(items)
     }
 
     /// The menu's page still shows what it was opened on (the same show and message; a text body:
@@ -152,11 +191,17 @@ impl Shell {
 
     /// The text of a plain-text message (drawn by the reader, not in a page): its menu.
     pub(super) fn body_text_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), keyboard: bool) {
+        self.body_text_menu_of(cx, BodyPage::Reader, at, keyboard);
+    }
+
+    /// The text of the reader's message or of an expanded card drawn as text: its menu.
+    pub(super) fn body_text_menu_of(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, at: (f32, f32), keyboard: bool) {
         if self.menu.is_some() { return; }
-        let hit = Hit::text(self.reader.body.selected_text(), keyboard);
+        let selected = match &page { BodyPage::Reader => self.reader.body.selected_text().to_string(), BodyPage::Card(id) => self.reader.card_selected_text(id) };
+        let hit = Hit::text(&selected, keyboard);
         self.body.seen = Some(hit.clone());
-        let ctx = bm::Ctx { remote_allowed: false, can_answer: self.rx.msg.is_some(), links_off: crate::mailview::links_off() };
-        self.body_open(cx, BodyPage::Reader, hit, at, ctx, true, false, 0);
+        let ctx = bm::Ctx { remote_allowed: false, can_answer: self.body_page_msg(&page).is_some(), links_off: self.body_page_links_off(&page) };
+        self.body_open(cx, page, hit, at, ctx, true, false, 0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -174,7 +219,7 @@ impl Shell {
         let ids: Vec<String> = if id.is_empty() { Vec::new() } else { vec![id.clone()] };
         let first_msg = items.len();
         if bm::plain(&hit) && !ids.is_empty() {
-            if let Some(more) = self.message_menu_items(&ids, false) { items.extend(more); }
+            if let Some(more) = self.body_message_items(&page, &ids) { items.extend(more); }
         }
         let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
         if let Some(it) = m.items.get_mut(first_msg) { it.separator_before = true; }
@@ -196,8 +241,16 @@ impl Shell {
     /// Shift+F10 with the keyboard on the message: its menu at the selection (the page's, or the
     /// text body's caret). True: taken. (The Menu key reaches the page as its own `contextmenu`.)
     pub(super) fn body_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
-        let shift_f10 = k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt;
+        // a held key repeats: the menu opens once (consist's key-repeat rule)
+        let shift_f10 = k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt && !k.repeat;
         if !shift_f10 || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
+        // the key came from a card's page: that page's menu
+        if let Some(id) = self.body.key_card.clone() {
+            let page = BodyPage::Card(id);
+            if self.body_page_slot(&page).is_none() { return false; }
+            self.body_page_js(&page, "window.__bb.menuKey()");
+            return true;
+        }
         if self.reader.html {
             if self.body_page_slot(&BodyPage::Reader).is_none() { return false; }
             self.body_page_js(&BodyPage::Reader, "window.__bb.menuKey()");
@@ -269,7 +322,11 @@ impl Shell {
                 }
             }
             BodyCmd::SelectAll => {
-                if native { self.reader.body.select_all(); } else { self.body_page_js(&page, "window.__bb.selectAll()"); }
+                match (&page, native) {
+                    (BodyPage::Reader, true) => self.reader.body.select_all(),
+                    (BodyPage::Card(id), true) => self.reader.card_select_all(id),
+                    _ => self.body_page_js(&page, "window.__bb.selectAll()"),
+                }
                 self.body.last = "select all".into();
             }
             // the way a click goes: the browser, the composer, or nothing while links are off
@@ -300,6 +357,8 @@ impl Shell {
             BodyCmd::CopyImageAddress => if let Some(ImgSrc::Remote(u)) = hit.image.as_ref().map(|i| &i.src) { self.body_copy(u, None); },
             BodyCmd::CopyImage | BodyCmd::SaveImage => self.body_image(&page, &hit, c == BodyCmd::SaveImage),
             BodyCmd::Dismiss => self.body.last = "cancelled".into(),
+            BodyCmd::CardPhish => { self.body_ask_phish(cx, page, hit.clone(), at); return; }
+            BodyCmd::CardPhishGo => if let BodyPage::Card(id) = &page { self.card_report_phish(cx, id.clone()); },
         }
         if refocus && self.body_page_slot(&page).is_some() { self.body_page_focus(&page, true); }
         cx.request_redraw_all();
@@ -321,6 +380,52 @@ impl Shell {
         self.body.refocus = false;
         self.body.last = "ask: a contact is being edited".into();
         cx.request_redraw_all();
+    }
+
+    /// "Report this message as phishing?" for a card: Report and move to Junk, or Cancel.
+    fn body_ask_phish(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: Option<(u64, String)>) {
+        let (x, y) = self.pointer;
+        let items: Vec<MarkedItem<Pick>> = vec![
+            Item::new(Pick::Body(BodyCmd::Dismiss), "Report this message as phishing?").heading(),
+            Item::new(Pick::Body(BodyCmd::CardPhishGo), "&Report and move to Junk").icon(icons::SHIELD).danger(),
+            Item::new(Pick::Body(BodyCmd::Dismiss), "Cancel").icon(icons::CROSS).hint("Esc").into(),
+        ];
+        let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(260.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(m);
+        self.body.open = Some((page, hit));
+        self.body.at = at;
+        self.body.refocus = false;
+        self.body.last = "ask: report phishing".into();
+        cx.request_redraw_all();
+    }
+
+    /// Reports card `id`'s message as phishing (the banner's report, for that message): sent and
+    /// moved to Junk; its page's links go off. The demo sends nothing.
+    fn card_report_phish(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
+        let Some(m) = self.card_message(&id) else { return };
+        self.card_links_off(&id);
+        let Session::Live { client, .. } = &self.session else {
+            mail::mark_phishing_local(&id);
+            self.status = "Reported as phishing. (Demo: nothing was sent.)".into();
+            self.body.last = format!("phish {id} (demo)");
+            return cx.request_redraw_all();
+        };
+        let Some(setup) = crate::phish::setup_from_settings() else { self.status = "Phishing reports are not set up (Settings > Mail).".into(); return };
+        let c = client.clone();
+        self.status = "Reporting\u{2026}".into();
+        self.body.last = format!("phish {id}");
+        std::thread::spawn(move || {
+            let r = crate::phish::report(&c, &m, &setup).map_err(|e| match e { crate::phish::Failure::NotReported(e) | crate::phish::Failure::NotMoved(e) => e });
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match r {
+                    Ok(()) => { mail::mark_phishing_local(&id); sh.status = "Reported as phishing.".into(); }
+                    Err(e) => sh.status = format!("The message could not be reported: {e}"),
+                }
+                cx.request_redraw_all();
+            });
+        });
     }
 
     fn body_copy(&mut self, text: &str, note: Option<String>) {
@@ -416,6 +521,39 @@ impl Shell {
                 self.body_page_js(&BodyPage::Reader, &format!("window.__bb.ctxAt({},{})", x - slot.x, y - slot.y));
                 "ok".into()
             }
+            // a conversation card's page: `cardat ID X Y` (a window point), `cardselect ID TEXT`, `cardkey ID`
+            "cardat" => {
+                let mut it = arg.split_whitespace();
+                let (Some(id), Some(x), Some(y)) = (it.next(), it.next().and_then(|v| v.parse::<f32>().ok()), it.next().and_then(|v| v.parse::<f32>().ok())) else { return "usage: body cardat ID X Y".into() };
+                let page = BodyPage::Card(id.to_string());
+                let Some(slot) = self.body_page_slot(&page) else { return "no page on screen for that card".into() };
+                self.body_page_js(&page, &format!("window.__bb.ctxAt({},{})", x - slot.x, y - slot.y));
+                "ok".into()
+            }
+            // the reading pane scrolled by the wheel (`body scroll DY`, wheel steps: negative is down)
+            "scroll" => match arg.trim().parse::<f32>() {
+                Ok(dy) => { let moved = self.reader.wheel(0.0, dy); cx.request_redraw_all(); format!("ok {moved}") }
+                Err(_) => "usage: body scroll DY".into(),
+            },
+            // the card page's selection collapsed (nothing selected)
+            "cardclear" => { self.body_page_js(&BodyPage::Card(arg.trim().to_string()), "window.__bb.selectText('')"); "ok".into() }
+            "cardselect" => {
+                let Some((id, text)) = arg.split_once(' ') else { return "usage: body cardselect ID TEXT".into() };
+                self.body_page_js(&BodyPage::Card(id.to_string()), &format!("window.__bb.selectText({})", Value::from(text)));
+                "ok".into()
+            }
+            "cardkey" => {
+                // as Shift+F10 forwarded from that card's page
+                let k = KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat: false };
+                self.focus.focus(Fid::Reader);
+                self.body.key_card = Some(arg.trim().to_string());
+                let taken = self.body_menu_key(cx, &k);
+                // a held key: the menu opens once
+                let held = KeyPress { repeat: true, ..k };
+                let again = self.menu.is_none() && self.body_menu_key(cx, &held);
+                self.body.key_card = None;
+                if taken && !again { "ok".into() } else { format!("taken {taken}, repeat taken {again}") }
+            }
             "select" if !arg.is_empty() => {
                 self.body_page_js(&BodyPage::Reader, &format!("window.__bb.selectText({})", Value::from(arg)));
                 "ok".into()
@@ -470,6 +608,11 @@ impl Shell {
             "seq": self.rx.seq,
             "revealed": self.rx.revealed,
             "slot": self.body_page_slot(&BodyPage::Reader).map(|r| [r.x, r.y, r.w, r.h]),
+            "page": self.body.open.as_ref().map(|(p, _)| match p { BodyPage::Reader => "reader".to_string(), BodyPage::Card(id) => format!("card {id}") }),
+            "menu_for": self.rx.menu_for,
+            "cards": self.reader.card_slots.iter().map(|s| json!({"id": s.id, "slot": [s.slot.x, s.slot.y, s.slot.w, s.slot.h],
+                "page": self.card_page(&s.id).map(|p| json!({"seq": p.0, "placed": p.1, "links_off": p.2})),
+                "on_screen": self.body_page_slot(&BodyPage::Card(s.id.clone())).is_some()})).collect::<Vec<_>>(),
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
         })
     }

@@ -753,6 +753,17 @@ impl Reader {
         self.in_body(x, y).is_some_and(|(bx, by)| bx >= -8.0 && by >= -8.0 && bx <= self.geo.body.w + 8.0 && by <= self.geo.body.h + 8.0)
     }
 
+    /// The expanded card whose text (a card drawn as text, not in a page) is under a point.
+    pub fn card_text_at(&self, x: f32, y: f32) -> Option<String> {
+        let (cx, cy) = self.scroll.to_content(self.geo.view, x, y)?;
+        let (id, _) = self.geo.card_bodies.iter().find(|(_, r)| r.contains(cx as f32, cy as f32))?;
+        self.cards.get(id).filter(|b| !b.lines.is_empty()).map(|_| id.clone())
+    }
+
+    /// An expanded card's selected text, and Select all on it.
+    pub fn card_selected_text(&self, id: &str) -> String { self.cards.get(id).map(|b| b.text.selected_text().to_string()).unwrap_or_default() }
+    pub fn card_select_all(&mut self, id: &str) { if let Some(b) = self.cards.get_mut(id) { b.text.select_all(); } }
+
     /// Where a menu from the keyboard opens on the text body: under the caret's line, on screen
     /// (the view's top left when that line is scrolled out).
     pub fn text_caret_point(&self) -> Option<(f32, f32)> {

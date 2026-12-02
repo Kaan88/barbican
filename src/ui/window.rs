@@ -3405,6 +3405,11 @@ impl App for Shell {
                         cx.request_redraw_all();
                     }
                     // the text of a plain-text message (drawn here, not in the page): the body's menu
+                    // an expanded conversation card's text: the body's menu for that card
+                    _ if self.reader_shown() && self.reader.card_text_at(x, y).is_some() => {
+                        self.focus.focus(Fid::Reader);
+                        if let Some(id) = self.reader.card_text_at(x, y) { self.body_text_menu_of(cx, crate::ui::body_menu::BodyPage::Card(id), (x, y), false); }
+                    }
                     _ if self.reader_shown() && self.reader.on_text(x, y) => {
                         self.focus.focus(Fid::Reader);
                         self.body_text_menu(cx, (x, y), false);

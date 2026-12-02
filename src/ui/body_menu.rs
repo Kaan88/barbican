@@ -351,6 +351,10 @@ pub enum BodyCmd {
     CopyImageAddress,
     /// A question's Cancel: nothing.
     Dismiss,
+    /// Report phishing for a conversation card's message: asks first.
+    CardPhish,
+    /// The question's answer: report that message and move it to Junk.
+    CardPhishGo,
 }
 
 impl BodyCmd {
@@ -627,6 +631,8 @@ pub struct BodyUi {
     pub refocus: bool,
     /// The menu is the native text body's (a plain-text message the reader draws).
     pub native: bool,
+    /// The conversation card whose page sent the key being handled (Shift+F10 opens that page's menu).
+    pub key_card: Option<String>,
     /// A remote picture being fetched: its number and the message it is of (a result for an
     /// older fetch, or after the user moved to another message, is dropped).
     pub fetch: Option<(u64, String)>,
@@ -886,6 +892,8 @@ mod tests {
     fn only_the_copies_keep_the_keyboard_in_the_body() {
         assert!(BodyCmd::Copy.stays() && BodyCmd::SelectAll.stays() && BodyCmd::CopyLink.stays());
         assert!(!BodyCmd::OpenLink.stays() && !BodyCmd::ReplyQuote.stays() && !BodyCmd::Search.stays() && !BodyCmd::ComposeTo.stays() && !BodyCmd::AddContact.stays());
+        // a card's report asks first, then leaves the keyboard where its answer takes it
+        assert!(!BodyCmd::CardPhish.stays() && !BodyCmd::CardPhishGo.stays());
     }
 
     /// Every saved prototype the script calls (`name.call(`) is defined in it (as the shell's own

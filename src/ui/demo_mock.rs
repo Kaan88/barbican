@@ -209,7 +209,10 @@ pub fn thread_body(id: &str, now: i64) -> Option<Value> {
     let mut m = thread_extra(&format!("{mailbox}-t8"), now).into_iter().nth(k - 100)?;
     let first = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
     let preview = m["preview"].as_str().unwrap_or("").to_string();
-    if k == 104 {
+    if k == 104 && crate::ui::demo::mockup_html() {
+        // the body menu's shots: the digest's page (a link, a mail link, pictures, a quote)
+        digest_html(&mut m);
+    } else if k == 104 {
         let html = format!("<html><body style=\"font-family:Segoe UI,sans-serif\"><p>Hi Robin,</p><p>{preview}</p><p>The restore log is on the shared drive. Next I will check that the whole mail spool came across, then we can turn the old box off.</p><p>Thanks,<br>{first}</p></body></html>");
         m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
         m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
