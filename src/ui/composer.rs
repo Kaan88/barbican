@@ -1758,7 +1758,8 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &
     let hidden = p.clip(Rect::new(inner.x, inner.y, 0.0, 0.0));
     let at = probe.draw(p, Area::new(Rect::new(inner.x, 0.0, inner.w, tall(lines)), Face::Ui, size, p.scale), colors, true, false);
     p.restore(hidden);
-    let Some(at) = at else { return };
+    // the toolkit's caret is 1.25em centred on its line (K-caret): the line it stands in
+    let Some(at) = at.map(|c| super::caret::area_line(&probe, c, size)) else { return };
     let para_top = top - at.y;
     let ink = AreaColors { text: colors.placeholder, ..*colors };
     let full = format!("{prefix}{shown}");
