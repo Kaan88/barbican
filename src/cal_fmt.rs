@@ -1,0 +1,151 @@
+//! How the calendar writes dates and times: one formatter for the head's titles, the agenda's day
+//! headings, the details, the month cells and the task chips, so one screen never mixes
+//! "Thursday 26 November" with "Friday, November 27". It follows General > Date format region
+//! (`dateLocale`: the short forms are `settings::date_pattern`'s, the reader's and Files', with
+//! no leading zero on the day, as a calendar writes it) and the time format (`timeFormat`).
+//! Ranges take an en dash.
+use crate::calendar::Occ;
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
+
+/// The date region: day before month (en-GB, also "auto"), month first (en-US), or ISO numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Region { #[default] Gb, Us, Iso }
+
+impl Region {
+    pub fn of(locale: &str) -> Region { match locale { "en-US" => Region::Us, "iso" => Region::Iso, _ => Region::Gb } }
+    fn locale(self) -> &'static str { match self { Region::Gb => "en-GB", Region::Us => "en-US", Region::Iso => "iso" } }
+
+    /// `settings::date_pattern` of this region, the day without a leading zero (ISO keeps it:
+    /// "2026-11-03" is the format).
+    fn pattern(self, year: bool, weekday: bool) -> String {
+        let p = crate::settings::date_pattern(self.locale(), year, weekday);
+        if self == Region::Iso { p } else { p.replace("%d", "%-d") }
+    }
+}
+
+/// The en dash a range is written with, spaced.
+pub const DASH: &str = " \u{2013} ";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DateFmt { pub region: Region, pub h12: bool }
+
+impl DateFmt {
+    pub fn new(region: Region, h12: bool) -> DateFmt { DateFmt { region, h12 } }
+
+    /// As the settings say now.
+    pub fn current() -> DateFmt { DateFmt { region: Region::of(&crate::settings::date_locale()), h12: crate::calendar::h12() } }
+
+    pub fn time(&self, t: NaiveDateTime) -> String { crate::calendar::fmt_time(t, self.h12) }
+
+    /// "10:00 – 11:30".
+    pub fn time_range(&self, a: NaiveDateTime, b: NaiveDateTime) -> String { format!("{}{DASH}{}", self.time(a), self.time(b)) }
+
+    /// "Thu 26 Nov", "Thu Nov 26", "Thu 11-26".
+    pub fn day(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(false, true)).to_string() }
+
+    /// "26 Nov", "Nov 26", "11-26".
+    pub fn day_month(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(false, false)).to_string() }
+
+    /// "26 Nov 2026", "Nov 26, 2026", "2026-11-26".
+    pub fn date(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(true, false)).to_string() }
+
+    /// A date without its year when it is in `this_year`: "26 Nov", else "26 Nov 2027".
+    pub fn date_near(&self, d: NaiveDate, this_year: i32) -> String { if d.year() == this_year { self.day_month(d) } else { self.date(d) } }
+
+    /// "Thursday 26 November", "Thursday, November 26", "Thursday 2026-11-26".
+    pub fn long_day(&self, d: NaiveDate) -> String {
+        match self.region { Region::Gb => d.format("%A %-d %B"), Region::Us => d.format("%A, %B %-d"), Region::Iso => d.format("%A %Y-%m-%d") }.to_string()
+    }
+
+    /// "Thursday 26 November 2026", "Thursday, November 26, 2026", "Thursday 2026-11-26".
+    pub fn long_day_year(&self, d: NaiveDate) -> String {
+        match self.region { Region::Gb => d.format("%A %-d %B %Y"), Region::Us => d.format("%A, %B %-d, %Y"), Region::Iso => d.format("%A %Y-%m-%d") }.to_string()
+    }
+
+    /// "November 2026".
+    pub fn month_year(&self, d: NaiveDate) -> String { d.format("%B %Y").to_string() }
+
+    /// A week (or any run of days, `last` included): "23–29 November 2026", "30 November –
+    /// 6 December 2026", "November 23–29, 2026", "2026-11-23 – 2026-11-29".
+    pub fn day_range(&self, from: NaiveDate, last: NaiveDate) -> String {
+        let same_y = from.year() == last.year();
+        let same_m = same_y && from.month() == last.month();
+        match self.region {
+            Region::Iso => format!("{}{DASH}{}", from.format("%Y-%m-%d"), last.format("%Y-%m-%d")),
+            Region::Gb if same_m => format!("{}\u{2013}{} {}", from.day(), last.day(), last.format("%B %Y")),
+            Region::Gb if same_y => format!("{} {}{DASH}{} {}", from.day(), from.format("%B"), last.day(), last.format("%B %Y")),
+            Region::Gb => format!("{}{DASH}{}", from.format("%-d %B %Y"), last.format("%-d %B %Y")),
+            Region::Us if same_m => format!("{} {}\u{2013}{}, {}", from.format("%B"), from.day(), last.day(), last.year()),
+            Region::Us if same_y => format!("{}{DASH}{}, {}", from.format("%B %-d"), last.format("%B %-d"), last.year()),
+            Region::Us => format!("{}{DASH}{}", from.format("%B %-d, %Y"), last.format("%B %-d, %Y")),
+        }
+    }
+
+    /// When an occurrence is, for its details: "Thu 26 Nov · 10:00 – 11:30", "Mon 23 Nov –
+    /// Tue 24 Nov · all day", "Thu 26 Nov 22:00 – Fri 27 Nov 07:30".
+    pub fn when(&self, o: &Occ) -> String {
+        if o.all_day {
+            let last = crate::calendar::covers_last(o);
+            return if last > o.start.date() { format!("{}{DASH}{} \u{b7} all day", self.day(o.start.date()), self.day(last)) } else { format!("{} \u{b7} all day", self.day(o.start.date())) };
+        }
+        let ends_at_midnight = o.end.date() == o.start.date() + Duration::days(1) && o.end.time() == chrono::NaiveTime::MIN;
+        if o.end.date() > o.start.date() && !ends_at_midnight {
+            return format!("{} {}{DASH}{} {}", self.day(o.start.date()), self.time(o.start), self.day(o.end.date()), self.time(o.end));
+        }
+        format!("{} \u{b7} {}", self.day(o.start.date()), self.time_range(o.start, o.end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate { NaiveDate::from_ymd_opt(y, m, day).unwrap() }
+
+    #[test]
+    fn one_region_writes_every_kind_of_date_the_same_way() {
+        let gb = DateFmt::new(Region::Gb, false);
+        let us = DateFmt::new(Region::Us, true);
+        let iso = DateFmt::new(Region::Iso, false);
+        let thu = d(2026, 11, 26);
+        assert_eq!((gb.long_day(thu), us.long_day(thu), iso.long_day(thu)), ("Thursday 26 November".into(), "Thursday, November 26".into(), "Thursday 2026-11-26".into()));
+        assert_eq!((gb.long_day_year(thu), us.long_day_year(thu)), ("Thursday 26 November 2026".into(), "Thursday, November 26, 2026".into()));
+        assert_eq!((gb.day(thu), us.day(thu), iso.day(thu)), ("Thu 26 Nov".into(), "Thu Nov 26".into(), "Thu 11-26".into()));
+        assert_eq!((gb.day_month(d(2026, 11, 3)), us.day_month(d(2026, 11, 3))), ("3 Nov".into(), "Nov 3".into()));
+        assert_eq!((gb.date_near(d(2027, 1, 4), 2026), gb.date_near(d(2026, 1, 4), 2026)), ("4 Jan 2027".into(), "4 Jan".into()));
+        // ISO keeps its zeros on single-digit days and months
+        let nov3 = d(2026, 11, 3);
+        assert_eq!((iso.day(nov3), iso.day_month(nov3), iso.date(nov3), iso.date(d(2026, 1, 4))), ("Tue 11-03".into(), "11-03".into(), "2026-11-03".into(), "2026-01-04".into()));
+        assert_eq!(iso.day_range(nov3, d(2026, 11, 9)), "2026-11-03 \u{2013} 2026-11-09");
+        assert_eq!(iso.long_day(nov3), "Tuesday 2026-11-03");
+        let (a, b) = (thu.and_hms_opt(10, 0, 0).unwrap(), thu.and_hms_opt(13, 30, 0).unwrap());
+        assert_eq!(gb.time_range(a, b), "10:00 \u{2013} 13:30");
+        assert_eq!(us.time_range(a, b), format!("{}{DASH}{}", crate::calendar::fmt_time(a, true), crate::calendar::fmt_time(b, true)));
+    }
+
+    #[test]
+    fn weeks_are_written_with_an_en_dash() {
+        let gb = DateFmt::new(Region::Gb, false);
+        let us = DateFmt::new(Region::Us, false);
+        assert_eq!(gb.day_range(d(2026, 11, 23), d(2026, 11, 29)), "23\u{2013}29 November 2026");
+        assert_eq!(gb.day_range(d(2026, 11, 30), d(2026, 12, 6)), "30 November \u{2013} 6 December 2026");
+        assert_eq!(gb.day_range(d(2026, 12, 28), d(2027, 1, 3)), "28 December 2026 \u{2013} 3 January 2027");
+        assert_eq!(us.day_range(d(2026, 11, 23), d(2026, 11, 29)), "November 23\u{2013}29, 2026");
+        assert_eq!(us.day_range(d(2026, 11, 30), d(2026, 12, 6)), "November 30 \u{2013} December 6, 2026");
+        assert_eq!(DateFmt::new(Region::Iso, false).day_range(d(2026, 11, 23), d(2026, 11, 29)), "2026-11-23 \u{2013} 2026-11-29");
+        assert_eq!((Region::of("auto"), Region::of("en-US"), Region::of("iso")), (Region::Gb, Region::Us, Region::Iso));
+    }
+
+    #[test]
+    fn the_details_say_when_in_the_same_words() {
+        let gb = DateFmt::new(Region::Gb, false);
+        let s = d(2026, 11, 26).and_hms_opt(10, 0, 0).unwrap();
+        let o = |start: NaiveDateTime, mins: i64, all_day: bool| Occ { id: "e".into(), base: "e".into(), rid: None, title: "T".into(), start, end: start + Duration::minutes(mins), all_day, calendar: "c".into(), location: String::new(), kind: 0, done: false };
+        assert_eq!(gb.when(&o(s, 90, false)), "Thu 26 Nov \u{b7} 10:00 \u{2013} 11:30");
+        let day = d(2026, 11, 23).and_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(gb.when(&o(day, 24 * 60, true)), "Mon 23 Nov \u{b7} all day");
+        assert_eq!(gb.when(&o(day, 2 * 24 * 60, true)), "Mon 23 Nov \u{2013} Tue 24 Nov \u{b7} all day");
+        let late = d(2026, 11, 26).and_hms_opt(22, 0, 0).unwrap();
+        assert_eq!(gb.when(&o(late, 9 * 60 + 30, false)), "Thu 26 Nov 22:00 \u{2013} Fri 27 Nov 07:30");
+    }
+}

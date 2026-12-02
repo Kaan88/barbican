@@ -76,7 +76,8 @@ fn snap(c: Color) -> Color {
     let d = mx - mn;
     let h = if mx == r { 60.0 * (((g - b) / d).rem_euclid(6.0)) } else if mx == g { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) };
     let hex = match h as i32 {
-        0..=14 | 320..=360 => 0xf0577a,
+        // rose beside the terracotta brand (the old crimson #f0577a is gone from the palette)
+        0..=14 | 320..=360 => 0xe5677c,
         15..=69 => 0xfbbf24,
         70..=189 => 0x34d399,
         190..=254 => 0x60a5fa,
@@ -90,6 +91,11 @@ pub fn hex_color(s: &str) -> Option<Color> {
     let s = if s.len() == 3 { s.chars().flat_map(|c| [c, c]).collect::<String>() } else { s.to_string() };
     (s.len() == 6).then(|| u32::from_str_radix(&s, 16).ok()).flatten().map(|v| Color::from_argb_encoded(0xff000000 | v))
 }
+
+/// An event's colour of its own (JSCalendar `color`, as `#rrggbb`), drawn as the user picked it
+/// (not snapped to the meaning tints, which would make several picks look the same); None: its
+/// calendar's colour.
+pub fn event_color(e: &Value) -> Option<Color> { e["color"].as_str().and_then(hex_color) }
 
 /// Bulwark sharedCalendarColorKey: `${localAccount}|${account}|${id}`.
 pub fn shared_color_key(user: &str, account: &str, id: &str) -> String { format!("{user}|{account}|{id}") }
@@ -514,17 +520,53 @@ pub fn bucket_by_day(occ: &[Occ], from: NaiveDate, to: NaiveDate) -> HashMap<Nai
     m
 }
 
-/// Overlap columns of one day's timed occurrences (in start order): each one's lane, and how many
-/// lanes the day needs.
-pub fn place_lanes(day: &[&Occ]) -> (Vec<usize>, usize) {
-    let mut lanes: Vec<NaiveDateTime> = vec![];
-    let mut placed = vec![];
-    for o in day {
-        let lane = lanes.iter().position(|end| *end <= o.start).unwrap_or_else(|| { lanes.push(o.start); lanes.len() - 1 });
-        lanes[lane] = o.end;
-        placed.push(lane);
+/// Where one timed occurrence sits across its day column: its column, how many columns it spans
+/// (to the right, where nothing it overlaps stands) and how many columns its overlap group has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lane { pub col: usize, pub span: usize, pub cols: usize }
+
+/// The shortest an event is drawn (the grid's least block height), so two short events drawn on
+/// top of each other count as overlapping.
+const LANE_MIN: i64 = 23;
+
+/// The columns of one day's timed occurrences, in the order given. Only events that overlap share
+/// the width: each group of events that overlap one another (directly or through others) gets as
+/// many columns as it needs at its busiest, and an event that overlaps nothing keeps the whole
+/// width. Inside a group an event takes the first free column and then widens into the columns
+/// to its right while nothing it overlaps stands there.
+pub fn overlap_layout(day: &[&Occ]) -> Vec<Lane> {
+    let end_of = |o: &Occ| o.end.max(o.start + Duration::minutes(LANE_MIN));
+    let mut order: Vec<usize> = (0..day.len()).collect();
+    order.sort_by_key(|&i| (day[i].start, std::cmp::Reverse(end_of(day[i]))));
+    let mut out = vec![Lane { col: 0, span: 1, cols: 1 }; day.len()];
+    let mut group: Vec<usize> = vec![];
+    let mut group_end: Option<NaiveDateTime> = None;
+    let mut col_ends: Vec<NaiveDateTime> = vec![];
+    let close = |group: &mut Vec<usize>, col_ends: &mut Vec<NaiveDateTime>, out: &mut Vec<Lane>| {
+        let cols = col_ends.len().max(1);
+        for &i in group.iter() {
+            let (s, e) = (day[i].start, end_of(day[i]));
+            let mut span = 1;
+            while out[i].col + span < cols && !group.iter().any(|&j| j != i && out[j].col == out[i].col + span && day[j].start < e && end_of(day[j]) > s) { span += 1; }
+            out[i].span = span;
+            out[i].cols = cols;
+        }
+        group.clear();
+        col_ends.clear();
+    };
+    for i in order {
+        let (s, e) = (day[i].start, end_of(day[i]));
+        if group_end.is_some_and(|g| s >= g) { close(&mut group, &mut col_ends, &mut out); group_end = None; }
+        let col = match col_ends.iter().position(|end| *end <= s) {
+            Some(c) => { col_ends[c] = e; c }
+            None => { col_ends.push(e); col_ends.len() - 1 }
+        };
+        out[i].col = col;
+        group.push(i);
+        group_end = Some(group_end.map_or(e, |g| g.max(e)));
     }
-    (placed, lanes.len().max(1))
+    close(&mut group, &mut col_ends, &mut out);
+    out
 }
 
 /// Where a timed occurrence sits in the day grid: (top, height) in pixels, the day starting at
@@ -902,22 +944,62 @@ pub fn participant_email(p: &Value) -> String {
 
 /// Answer an invitation in the loaded copy of the events (`events`, the view's raw events), so
 /// the answer shows at once; then send it with [`rsvp`]. False when the event is not loaded.
-pub fn rsvp_local(events: &mut [Value], id: &str, pid: &str, status: &str) -> bool {
+pub fn rsvp_local(events: &mut [Value], id: &str, pid: &str, status: &str, comment: Option<&str>) -> bool {
     let id = base_id(id);
     match events.iter_mut().find(|e| e["id"] == id) {
-        Some(e) => { e["participants"][pid]["participationStatus"] = json!(status); true }
+        Some(e) => {
+            let p = &mut e["participants"][pid];
+            p["participationStatus"] = json!(status);
+            match comment.map(str::trim) {
+                Some("") => { if let Some(o) = p.as_object_mut() { o.remove("participationComment"); } }
+                Some(c) => p["participationComment"] = json!(c),
+                None => {}
+            }
+            true
+        }
         None => false,
     }
 }
 
+/// The update that answers as participant `pid`: its participationStatus, and its note to the
+/// organizer (`Some("")` takes an old note away, `None` leaves it as it is).
+pub fn rsvp_update(pid: &str, status: &str, comment: Option<&str>) -> Value {
+    let mut p = crate::invite::rsvp_patch(pid, status);
+    if let (Some(c), Some(o)) = (comment.map(str::trim), p.as_object_mut()) {
+        let esc = pid.replace('~', "~0").replace('/', "~1");
+        o.insert(format!("participants/{esc}/participationComment"), if c.is_empty() { Value::Null } else { json!(c) });
+    }
+    p
+}
+
+/// Whether the user may answer invitations in calendar `cal`: not a webcal subscription (a
+/// refresh would undo it, and nobody is told), and the calendar grants `mayRSVP` or writing.
+/// An unknown calendar may not.
+pub fn may_rsvp(cal: Option<&Value>, subscription: bool) -> bool {
+    !subscription && cal.is_some_and(|c| c["myRights"]["mayRSVP"] == true || crate::cal_editor::writable(c, false))
+}
+
+/// The user's answer to an invitation in `e`, when they may give one there ([`may_rsvp`] of the
+/// event's calendar, `subs` the subscription calendars' ids): (participant id, status, note).
+pub fn rsvp_in(e: &Value, cals: &[Value], subs: &[String], mine: &[String]) -> Option<(String, String, String)> {
+    let cal = first_calendar(e);
+    if !may_rsvp(cals.iter().find(|c| c["id"] == cal.as_str()), subs.contains(&cal)) { return None; }
+    my_rsvp(e, mine)
+}
+
+/// The user's answer to an invitation as the event holds it: (participant id, status, note).
+/// None when the user is not a guest of it (or only organizes it).
+pub fn my_rsvp(e: &Value, mine: &[String]) -> Option<(String, String, String)> {
+    let (pid, st) = participation_in(e, mine)?;
+    let note = e["participants"][&pid]["participationComment"].as_str().unwrap_or("").to_string();
+    Some((pid, st, note))
+}
+
 /// Answer an invitation: patch the participant's participationStatus and let the server send the
 /// iTIP REPLY (blocking). The loaded copy is patched first with [`rsvp_local`].
-pub fn rsvp(c: &Client, id: &str, pid: &str, status: &str) -> Result<(), String> {
+pub fn rsvp(c: &Client, id: &str, pid: &str, status: &str, comment: Option<&str>) -> Result<(), String> {
     let id = base_id(id).to_string();
-    let esc = pid.replace('~', "~0").replace('/', "~1");
-    let mut patch = serde_json::Map::new();
-    patch.insert(format!("participants/{esc}/participationStatus"), json!(status));
-    set_call(c, "CalendarEvent/set", json!({"update": {id: Value::Object(patch)}, "sendSchedulingMessages": true}))
+    set_call(c, "CalendarEvent/set", json!({"update": {id: rsvp_update(pid, status, comment)}, "sendSchedulingMessages": true}))
 }
 
 fn ics_escape(s: &str) -> String {
@@ -1067,11 +1149,6 @@ pub fn dur_text(mins: i64) -> String {
 
 pub fn plural(n: usize, one: &str, many: &str) -> String { if n == 1 { format!("1 {one}") } else { format!("{n} {many}") } }
 
-pub fn when_text(o: &Occ, h12: bool) -> String {
-    let day = o.start.format("%a %-d %b").to_string();
-    if o.all_day { format!("{day} · all day") } else { format!("{day} · {} – {}", fmt_time(o.start, h12), fmt_time(o.end, h12)) }
-}
-
 /// The range summary the tiles and the Nordic line show: how many events (not tasks or birthdays —
 /// a due date or a birthday is not an event) are visible in the range, and how many minutes of them
 /// are timed. Pure, so the counting is tested directly.
@@ -1115,8 +1192,86 @@ mod glance_tests {
         assert_eq!(glance_tasks(&[], false), None);
         assert_eq!(glance_tasks(&[], true), Some((0, String::new())));
         let mut evs = vec![json!({"id": "e1", "participants": {"p1": {"participationStatus": "needs-action"}}})];
-        assert!(rsvp_local(&mut evs, "e1|2026-11-20", "p1", "accepted"));
+        assert!(rsvp_local(&mut evs, "e1|2026-11-20", "p1", "accepted", None));
         assert_eq!(evs[0]["participants"]["p1"]["participationStatus"], "accepted");
-        assert!(!rsvp_local(&mut evs, "e2", "p1", "accepted"));
+        assert!(!rsvp_local(&mut evs, "e2", "p1", "accepted", None));
+    }
+
+    fn occ(h: u32, m: u32, mins: i64) -> Occ {
+        let s = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap().and_hms_opt(h, m, 0).unwrap();
+        Occ { id: format!("{h}:{m}"), base: String::new(), rid: None, title: String::new(), start: s, end: s + Duration::minutes(mins), all_day: false, calendar: String::new(), location: String::new(), kind: 0, done: false }
+    }
+
+    fn lanes(list: &[Occ]) -> Vec<(usize, usize, usize)> {
+        let refs: Vec<&Occ> = list.iter().collect();
+        overlap_layout(&refs).into_iter().map(|l| (l.col, l.span, l.cols)).collect()
+    }
+
+    #[test]
+    fn events_that_overlap_nothing_keep_the_whole_width() {
+        // the review's Wednesday: Lunch 12:30, Hiring 14:00, Call 14:30, Dentist 16:00
+        let day = [occ(12, 30, 60), occ(14, 0, 60), occ(14, 30, 60), occ(16, 0, 60)];
+        assert_eq!(lanes(&day), [(0, 1, 1), (0, 1, 2), (1, 1, 2), (0, 1, 1)]);
+        // back to back is not an overlap
+        assert_eq!(lanes(&[occ(9, 0, 60), occ(10, 0, 60)]), [(0, 1, 1), (0, 1, 1)]);
+        assert!(overlap_layout(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_group_takes_the_columns_of_its_busiest_moment_and_free_columns_are_taken_up() {
+        // A 9-12 under B 9-10 and C 9-10, then D 10-11: three columns; D has B's and C's columns
+        let day = [occ(9, 0, 180), occ(9, 0, 60), occ(9, 0, 60), occ(10, 0, 60)];
+        assert_eq!(lanes(&day), [(0, 1, 3), (1, 1, 3), (2, 1, 3), (1, 2, 3)]);
+        // a chain: A 9-10, B 9:30-10:30, C 10-11 (C reuses A's column) is one group of two
+        assert_eq!(lanes(&[occ(9, 0, 60), occ(9, 30, 60), occ(10, 0, 60)]), [(0, 1, 2), (1, 1, 2), (0, 1, 2)]);
+        // given out of order: the answer follows the input's order
+        assert_eq!(lanes(&[occ(14, 30, 60), occ(14, 0, 60)]), [(1, 1, 2), (0, 1, 2)]);
+    }
+
+    #[test]
+    fn short_events_drawn_over_each_other_count_as_overlapping() {
+        // 10 minutes each, 15 minutes apart: drawn 23 minutes tall, so side by side
+        assert_eq!(lanes(&[occ(9, 0, 10), occ(9, 15, 10)]), [(0, 1, 2), (1, 1, 2)]);
+        assert_eq!(lanes(&[occ(9, 0, 10), occ(9, 30, 10)]), [(0, 1, 1), (0, 1, 1)]);
+    }
+
+    #[test]
+    fn an_answer_carries_its_note_and_a_cleared_note_goes() {
+        let u = rsvp_update("p/1", "tentative", Some(" Late by 10 "));
+        assert_eq!(u["participants/p~11/participationStatus"], "tentative");
+        assert_eq!(u["participants/p~11/participationComment"], "Late by 10");
+        assert!(rsvp_update("p1", "accepted", Some("")).as_object().unwrap()["participants/p1/participationComment"].is_null());
+        assert!(rsvp_update("p1", "accepted", None).get("participants/p1/participationComment").is_none());
+        let mine = vec!["me@x.org".to_string()];
+        let mut evs = vec![json!({"id": "e1", "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}, "participationStatus": "accepted"},
+            "m": {"calendarAddress": "mailto:Me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}})];
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "needs-action".into(), String::new())));
+        assert!(rsvp_local(&mut evs, "e1", "m", "declined", Some("Away")));
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "declined".into(), "Away".into())));
+        assert!(rsvp_local(&mut evs, "e1", "m", "accepted", Some("")));
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "accepted".into(), String::new())));
+        // the organizer has no answer to give
+        assert_eq!(my_rsvp(&evs[0], &["org@x.org".to_string()]), None);
+    }
+
+    #[test]
+    fn no_answers_in_subscriptions_or_calendars_without_the_right() {
+        let mine = vec!["me@x.org".to_string()];
+        let cals = vec![
+            json!({"id": "own", "myRights": {"mayWriteAll": true}}),
+            json!({"id": "B~ro", "myRights": {"mayReadItems": true}}),
+            json!({"id": "B~rsvp", "myRights": {"mayReadItems": true, "mayRSVP": true}}),
+            json!({"id": "sub", "myRights": {"mayWriteAll": true}}),
+        ];
+        let subs = vec!["sub".to_string()];
+        let ev = |cal: &str| json!({"id": "e", "calendarIds": {cal: true}, "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}},
+            "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}});
+        assert!(rsvp_in(&ev("own"), &cals, &subs, &mine).is_some());
+        assert!(rsvp_in(&ev("B~rsvp"), &cals, &subs, &mine).is_some(), "mayRSVP is enough");
+        assert!(rsvp_in(&ev("B~ro"), &cals, &subs, &mine).is_none(), "read-only");
+        assert!(rsvp_in(&ev("sub"), &cals, &subs, &mine).is_none(), "a webcal subscription");
+        assert!(rsvp_in(&ev("gone"), &cals, &subs, &mine).is_none(), "an unknown calendar");
     }
 }

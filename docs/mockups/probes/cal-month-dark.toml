@@ -89,3 +89,15 @@ kind = "present"
 rect = [1015, 55, 1065, 80]
 token = "--accent"
 min = 100
+
+# v28-cal: all-day chips are tinted with the calendar colour and a bar, as the timed ones (the
+# review: solid saturated chips were off the palette). The mock still draws them solid, so on the
+# mock this looks at an empty cell (Saturday 21); the probe is the app's.
+[[probe]]
+id = "CAL.allday-tint"
+pkg = "CAL"
+kind = "absent"
+rect = [1010, 380, 1126, 393]
+saturated = 80
+min_run = 20
+on_mock = { rect = [1010, 495, 1126, 560] }

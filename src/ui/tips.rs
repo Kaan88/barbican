@@ -34,17 +34,20 @@ pub enum Cmd {
     /// Ctrl+1..4: the rail's apps.
     GoApp(usize),
     CalNew, CalToday, CalNext, CalPrev, CalRefresh,
+    /// d / w / m / a / l: the calendar's view segments (Day, Week, Month, Agenda, Tasks).
+    CalView(usize),
     ContactNew, ContactRefresh,
     FileRename, FileDelete, FileRefresh, FileUp,
 }
 
 impl Cmd {
     /// Every command, for the test that holds each to a row of the sheet.
-    pub const ALL: [Cmd; 34] = [
+    pub const ALL: [Cmd; 39] = [
         Cmd::Reply, Cmd::ReplyAll, Cmd::Forward, Cmd::Archive, Cmd::Delete, Cmd::Spam, Cmd::Move, Cmd::Tag, Cmd::Unread, Cmd::Read, Cmd::Star,
         Cmd::Compose, Cmd::Refresh, Cmd::Search, Cmd::Palette, Cmd::Help, Cmd::Send, Cmd::CloseComposer, Cmd::Find,
         Cmd::GoApp(0), Cmd::GoApp(1), Cmd::GoApp(2), Cmd::GoApp(3),
         Cmd::CalNew, Cmd::CalToday, Cmd::CalNext, Cmd::CalPrev, Cmd::CalRefresh,
+        Cmd::CalView(0), Cmd::CalView(1), Cmd::CalView(2), Cmd::CalView(3), Cmd::CalView(4),
         Cmd::ContactNew, Cmd::ContactRefresh,
         Cmd::FileRename, Cmd::FileDelete, Cmd::FileRefresh, Cmd::FileUp,
     ];
@@ -77,6 +80,7 @@ impl Cmd {
             Cmd::CalNext => (1, "Next period", None),
             Cmd::CalPrev => (1, "Previous period", None),
             Cmd::CalRefresh => (1, "Refresh", None),
+            Cmd::CalView(i) => (1, "Day, week, month, agenda or tasks view", Some(i)),
             Cmd::ContactNew => (2, "New contact", None),
             Cmd::ContactRefresh => (2, "Refresh", None),
             Cmd::FileRename => (3, "Rename", None),
@@ -205,6 +209,9 @@ mod tests {
         assert_eq!(Cmd::Archive.key_with(true).as_deref(), Some("E"));
         assert_eq!(Cmd::GoApp(1).key_with(true).as_deref(), Some("Ctrl+2"));
         assert_eq!(Cmd::Send.key_with(true).as_deref(), Some("Ctrl+Enter"));
+        // the calendar's view segments, Tasks on l
+        assert_eq!(Cmd::CalView(0).key_with(true).as_deref(), Some("D"));
+        assert_eq!(Cmd::CalView(4).key_with(true).as_deref(), Some("L"));
         // single keys off: a single-key command has no key to name
         assert_eq!(Cmd::Archive.key_with(false), None);
         assert_eq!(Cmd::Reply.key_with(false).as_deref(), Some("Ctrl+R"));
