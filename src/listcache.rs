@@ -98,6 +98,11 @@ impl ListCache {
 
     pub fn clear(&mut self) { self.entries.clear(); self.bytes = 0; self.inflight.clear(); self.epoch += 1; }
     pub fn len(&self) -> usize { self.entries.len() }
+
+    /// Every row of every cached page (the composer's style table reads the previews).
+    pub fn each_row(&self, mut f: impl FnMut(&Value)) {
+        for e in &self.entries { for r in &e.page.emails { f(r); } }
+    }
     pub fn bytes(&self) -> usize { self.bytes }
     pub fn stats(&self) -> (u64, u64) { (self.hits, self.misses) }
 }

@@ -1,0 +1,66 @@
+# v29-smart: the suggested sign-off after the caret (compose-suggest), light: "Ki" typed after the
+# text, "nd regards," and the sender's name on the next line in the placeholder ink (--muted),
+# nothing in the accent. The demo's text differs from the mock's, so the probes look at areas.
+mock = "compose-suggest"
+theme = "light"
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "composer new Ada Fernwood <ada.fernwood@example.com>", "sleep 1.5", "composer set subject Lunch on Wednesday, and the venue", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Two small things: could we give the hiring plan twenty minutes instead of fifteen? Delia has a lot to cover.\\n\\n", "key ctrl+end", "type K", "type i", "composer state ?? nd regards", "sleep 0.8"]
+
+[[probe]]
+id = "G1.body-page"
+pkg = "G1"
+kind = "color"
+at = [800, 500]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "G1.no-accent-body"
+pkg = "G1"
+kind = "absent"
+rect = [300, 210, 1260, 600]
+token = "--accent"
+ctol = 4
+max = 0
+
+# the ghost: "nd regards," after the caret on the typed line, in --muted
+[[probe]]
+id = "G1.ghost-after-caret"
+pkg = "G1"
+kind = "present"
+rect = [318, 314, 420, 334]
+token = "--muted"
+ctol = 10
+min = 15
+
+# the sender's name on the next line, from the body's left edge
+[[probe]]
+id = "G1.ghost-name-line"
+pkg = "G1"
+kind = "present"
+rect = [300, 336, 420, 358]
+token = "--muted"
+ctol = 10
+min = 20
+
+[[probe]]
+id = "G1.ghost-name-left"
+pkg = "G1"
+kind = "edge"
+axis = "x"
+band = [340, 353]
+from = 296
+to = 330
+expect = 307
+tol = 1
+token = "--muted"
+ctol = 10
+
+# none of the suggestion is in the text's ink
+[[probe]]
+id = "G1.ghost-not-text"
+pkg = "G1"
+kind = "absent"
+rect = [318, 314, 420, 358]
+token = "--text"
+ctol = 10
+max = 0

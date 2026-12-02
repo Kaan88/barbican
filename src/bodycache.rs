@@ -258,6 +258,13 @@ impl BodyCache {
     }
 
     pub fn len(&self) -> usize { self.bodies.len() }
+
+    /// Every cached message with its prepared body, if any (the composer's style table reads the
+    /// user's own sent mail from here; nothing is fetched for it).
+    pub fn each(&self, mut f: impl FnMut(&str, &str, &Value, Option<&Arc<crate::Prepared>>)) {
+        for (k, (v, _)) in &self.bodies { f(&k.0, &k.1, v, self.prepared.get(k)); }
+    }
+
     pub fn bytes(&self) -> usize { self.bytes }
 }
 
