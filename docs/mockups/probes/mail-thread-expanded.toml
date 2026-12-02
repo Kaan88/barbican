@@ -1,0 +1,28 @@
+# v29-thread: a click on the collapsed message above the newest expands it in place (the mock's
+# Corin Vale card); the newest stays open below it. Its page sits on the card's fill (no darker box).
+mock = "mail-thread-expanded"
+demo = "mockups"
+theme = "dark"
+steps = ["open 8", "sleep 1.5", "thread 4", "sleep 1.5"]
+
+[[probe]]
+id = "T.page-on-card"
+pkg = "T"
+kind = "color"
+at = [740, 330]
+token = "--card-fill"
+tol = 3
+
+# the expanded card stays where its row was: its top border right under "3 more messages"
+[[probe]]
+id = "T.card-top"
+pkg = "T"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 200
+to = 260
+token = "--card-fill"
+ctol = 3
+expect = 227
+tol = 1

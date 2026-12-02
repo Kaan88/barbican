@@ -36,6 +36,8 @@ pub enum Timer {
     MarkRead,
     /// A keyboard move in the list paused: the message under the cursor opens.
     Open,
+    /// The first delayed read mark of a conversation's cards is due (`window/thread_web.rs`).
+    ConvMark,
     /// A screenshot the automation channel asked for that no whole frame has answered yet.
     Shot,
     /// The question about a risky attachment goes away (`actions::RISKY_TTL`).
@@ -64,7 +66,7 @@ pub enum Timer {
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 19] = [Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 20] = [Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -78,6 +80,7 @@ impl Timer {
             Timer::Reminders => "mdmail.reminders",
             Timer::Notices => "mdmail.notices",
             Timer::MarkRead => "mdmail.mark-read",
+            Timer::ConvMark => "mdmail.conv-mark",
             Timer::Open => "mdmail.open",
             Timer::Shot => "mdmail.shot",
             Timer::Risky => "mdmail.risky",
@@ -105,6 +108,8 @@ impl Timer {
             Timer::Notices => Duration::from_secs(1),
             // the caller names the delay (the setting); this is the "after 3 seconds" choice
             Timer::MarkRead => Duration::from_secs(3),
+            // the caller names the delay (the first mark due)
+            Timer::ConvMark => Duration::from_secs(3),
             Timer::Open => Duration::from_millis(120),
             Timer::Shot => Duration::from_secs(5),
             Timer::Risky => crate::ui::actions::RISKY_TTL,
@@ -127,7 +132,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::Tip | Timer::CalPeek => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::Tip | Timer::CalPeek => Policy::Once,
         }
     }
 }

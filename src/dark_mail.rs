@@ -18,10 +18,14 @@ const ALWAYS: &str = "(min-width: 0px)";
 const NEVER: &str = "(max-width: 0.001px)";
 
 /// The fallback colours and the pending rules (Bulwark emailDarkModeCss).
-pub fn css() -> String {
-    format!("html{{background:{BACKGROUND}}}body{{color:{TEXT};background:{BACKGROUND}}}a{{color:{LINK}}}\
+pub fn css() -> String { css_on(BACKGROUND) }
+
+/// The same on another canvas (a conversation's card fill, v29-thread); the page hands the same
+/// colour to the script as `data-canvas`.
+pub fn css_on(canvas: &str) -> String {
+    format!("html{{background:{canvas}}}body{{color:{TEXT};background:{canvas}}}a{{color:{LINK}}}\
 @keyframes mdmail-dark-reveal{{to{{visibility:visible}}}}\
-html.{PENDING_CLASS}{{background-color:{BACKGROUND}!important}}\
+html.{PENDING_CLASS}{{background-color:{canvas}!important}}\
 html.{PENDING_CLASS} body{{visibility:hidden;animation:mdmail-dark-reveal 0s 1.5s forwards}}")
 }
 
