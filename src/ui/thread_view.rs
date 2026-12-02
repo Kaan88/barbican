@@ -196,22 +196,23 @@ impl Conv {
     /// The conversation as the server has it now (a reply sent, a message arrived, one deleted or
     /// moved elsewhere): the cards that stay keep their place, state and fold; a card that is gone
     /// leaves (never the list's own message, whose body the reader shows); a new one comes in at
-    /// its date, expanded unless it is a draft. Answers the ids that came in.
-    pub fn merge(&mut self, fresh: Vec<Card>) -> Vec<String> {
+    /// its date, expanded unless it is a draft (and `open_new`: the reader is seen; else it
+    /// waits collapsed). Each card takes the server's read state. Answers the ids that came in.
+    pub fn merge(&mut self, fresh: Vec<Card>, open_new: bool) -> Vec<String> {
         let main_id = self.cards.get(self.main).map(|c| c.id.clone()).unwrap_or_default();
         let focus_id = self.cards.get(self.focus).map(|c| c.id.clone()).unwrap_or_default();
         let mut keep: Vec<(Card, bool, bool)> = Vec::new();
         for (i, c) in self.cards.iter().enumerate() {
             match fresh.iter().find(|f| f.id == c.id) {
-                // what the server says now; a mark made here (read) stays until it says so too
+                // what the server says now (read or unread, from here or elsewhere)
                 // (a held send shows as a draft first: once it went, it opens like a new message)
-                Some(f) => keep.push((Card { unread: f.unread && c.unread, ..f.clone() }, self.open[i] || (c.draft && !f.draft), self.folded[i])),
+                Some(f) => keep.push((f.clone(), self.open[i] || (c.draft && !f.draft && open_new), self.folded[i])),
                 None if c.id == main_id => keep.push((c.clone(), self.open[i], self.folded[i])),
                 None => {}
             }
         }
         let added: Vec<String> = fresh.iter().filter(|f| !self.cards.iter().any(|c| c.id == f.id)).map(|f| f.id.clone()).collect();
-        for f in fresh.into_iter().filter(|f| added.contains(&f.id)) { let open = !f.draft; keep.push((f, open, false)); }
+        for f in fresh.into_iter().filter(|f| added.contains(&f.id)) { let open = !f.draft && open_new; keep.push((f, open, false)); }
         // date order; a card that stays keeps its place among equal times
         keep.sort_by(|a, b| a.0.received.cmp(&b.0.received));
         self.cards = keep.iter().map(|k| k.0.clone()).collect();
@@ -448,7 +449,7 @@ mod tests {
         let before = c.entries();
         let mut fresh: Vec<Card> = (0..5).map(|i| card(&format!("m{i}"), &format!("2026-11-{:02}T10:00:00Z", i + 1), false)).collect();
         fresh.push(card("sent", "2026-11-09T10:00:00Z", false));
-        assert_eq!(c.merge(fresh), ["sent"]);
+        assert_eq!(c.merge(fresh, true), ["sent"]);
         assert_eq!(ids(&c), ["m0", "m1", "m2", "m3", "m4", "sent"]);
         assert_eq!(c.opened(), [2, 4, 5]);
         assert_eq!(&c.entries()[..before.len()], &before[..]);
@@ -457,16 +458,30 @@ mod tests {
         // a held send came in as a draft card; once sent it opens
         let mut fresh = c.cards.clone();
         fresh.push(Card { draft: true, ..card("held", "2026-11-10T10:00:00Z", false) });
-        assert_eq!(c.merge(fresh.clone()), ["held"]);
+        assert_eq!(c.merge(fresh.clone(), true), ["held"]);
         assert!(!c.is_open(6));
         fresh[6].draft = false;
-        assert!(c.merge(fresh).is_empty());
+        assert!(c.merge(fresh, true).is_empty());
         assert!(c.is_open(6));
         c.toggle(6);
         // the same list again changes nothing
         let again: Vec<Card> = c.cards.clone();
-        assert!(c.merge(again).is_empty());
+        assert!(c.merge(again, true).is_empty());
         assert_eq!(c.opened(), [2, 4, 5]);
+    }
+
+    #[test]
+    fn new_mail_waits_collapsed_while_the_reader_is_not_seen_and_read_state_is_the_servers() {
+        let mut c = conv(3, &[], 2);
+        let mut fresh: Vec<Card> = c.cards.clone();
+        fresh.push(card("new", "2026-11-09T10:00:00Z", true));
+        assert_eq!(c.merge(fresh.clone(), false), ["new"]);
+        assert!(!c.is_open(3));
+        assert!(c.cards[3].unread);
+        // Mark as unread from a card (or elsewhere): the server's state comes through
+        fresh[0].unread = true;
+        assert!(c.merge(fresh, false).is_empty());
+        assert!(c.cards[0].unread);
     }
 
     #[test]
@@ -474,7 +489,7 @@ mod tests {
         let mut c = conv(6, &[], 5);
         // m2 deleted from another client; the list's own message (m5) is never taken out
         let fresh: Vec<Card> = [0, 1, 3, 4].iter().map(|&i| card(&format!("m{i}"), &format!("2026-11-{:02}T10:00:00Z", i + 1), false)).collect();
-        assert!(c.merge(fresh).is_empty());
+        assert!(c.merge(fresh, true).is_empty());
         assert_eq!(ids(&c), ["m0", "m1", "m3", "m4", "m5"]);
         assert_eq!(c.main, 4);
         assert_eq!(c.opened(), [4]);

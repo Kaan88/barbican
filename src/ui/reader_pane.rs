@@ -366,6 +366,8 @@ pub enum Part {
     CardQuote(u16),
     CardAtt(u16, u16),
     CardImages(u16),
+    /// The "N messages in Trash" line: shows the messages the conversation leaves out.
+    ConvHidden,
     /// The "•••" pill under a text body: shows or folds the quoted history.
     Quote,
 }
@@ -507,6 +509,9 @@ pub struct Reader {
     pub kb_focus: bool,
     /// Who the reply bar answers: the people Reply all to the newest message goes to.
     pub quick_who: String,
+    /// What the conversation leaves out (only in Trash or Junk), as its line says it: "2 messages
+    /// in Trash"; empty when nothing is left out.
+    pub conv_hidden: String,
     /// In a conversation the open message's page is as tall as itself: how far its top is
     /// scrolled out above the view.
     pub page_top: f32,
@@ -571,6 +576,7 @@ impl Reader {
             open_scroll: false,
             kb_focus: false,
             quick_who: String::new(),
+            conv_hidden: String::new(),
             page_top: 0.0,
             card_slots: Vec::new(),
             card_stills: false,
@@ -613,6 +619,7 @@ impl Reader {
         self.open_scroll = false;
         self.kb_focus = false;
         self.quick_who.clear();
+        self.conv_hidden.clear();
         self.page_top = 0.0;
         self.card_slots.clear();
         self.card_stills = false;
@@ -792,6 +799,8 @@ impl Reader {
 
     /// The wheel scrolls the pane; a held card lets go.
     pub fn wheel(&mut self, dx: f32, dy: f32) -> bool {
+        // the keyboard's ring does not follow a wheel: the action keys go back to the open message
+        self.kb_focus = false;
         self.anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
@@ -840,6 +849,19 @@ impl Reader {
         let off = tv::reveal(top - 8.0, head + 8.0, oy, self.geo.view.h, self.geo.content_h);
         self.scroll.set_offset((0.0, f64::from(off)));
         self.anchor = Some((i, top - off));
+    }
+
+    /// The view is at (or near) the end of the conversation: new mail coming in may scroll to it.
+    pub fn near_bottom(&self) -> bool {
+        let oy = self.scroll.offset().1 as f32;
+        self.geo.content_h - (oy + self.geo.view.h) <= 120.0
+    }
+
+    /// The first card that reaches into the view, and how far under the view's top it starts
+    /// (holding it keeps the view still while a card above it goes).
+    pub fn first_visible(&self) -> Option<(usize, f32)> {
+        let oy = self.scroll.offset().1 as f32;
+        self.geo.cards.iter().find(|(_, _, _, bottom)| *bottom > oy).map(|&(i, top, ..)| (i, top - oy))
     }
 
     /// The ids of the expanded cards other than the open message's.
@@ -1348,6 +1370,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         places[k] = (ya, h);
         ya += h + 8.0 * rd.row(e.first());
     }
+    // the line about what the conversation leaves out (Trash, Spam), under the cards
+    let hidden_y = ya;
+    if conv && !rd.conv_hidden.is_empty() { ya += 20.0 + 8.0; }
     let reply_y = ya;
     let quick = conv && look.quick_reply;
     let content_h = if quick { reply_y + 62.0 + 20.0 } else if conv { reply_y + 12.0 } else { y + 16.0 };
@@ -1568,6 +1593,14 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     // the cards under it
     for k in main_at + 1..entries.len() { if seen(places[k]) { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); } }
+    if conv && !rd.conv_hidden.is_empty() {
+        let label = format!("{}  \u{00b7}  Show", rd.conv_hidden);
+        let lw = p.measure(Face::Ui, m.text_small, &label) + 16.0;
+        let r = Rect::new(w / 2.0 - lw / 2.0, hidden_y, lw, 20.0);
+        if rd.hover_part == Some(Part::ConvHidden) { p.rbox(r, m.radius, pal.hover); }
+        p.text_center(Face::Ui, m.text_small, r, &label, pal.muted);
+        rd.geo.parts.push((Part::ConvHidden, to_screen(r)));
+    }
     // the quick reply bar under the conversation (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
     if quick {
         let r = Rect::new(pad, reply_y, w - 2.0 * pad, 62.0);

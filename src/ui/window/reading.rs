@@ -54,7 +54,7 @@ pub enum Cmd {
     /// The list's Refresh (the results head has it in its More menu).
     Refresh,
     /// A conversation card's answer (its index), and Expand all (true) / Collapse all.
-    CardAnswer(usize, Kind),
+    CardAnswer(String, Kind),
     Thread(bool),
     /// A mail action from a conversation card's menu (acts from the card's own mailbox).
     CardMail(String),
@@ -718,8 +718,6 @@ impl Shell {
 
     /// A toolbar button.
     pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
-        // while the keyboard's ring is on a conversation card, the answers and actions are its
-        if self.ring_tool(cx, t) { return; }
         let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
@@ -882,7 +880,7 @@ impl Shell {
     }
 
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
-    fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
+    pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
         let first = ids.first().and_then(|i| mail::email(i));
         let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
@@ -990,7 +988,7 @@ impl Shell {
             Cmd::MarkAllRead => self.mark_all_read(cx),
             Cmd::Refresh => self.head_part(cx, super::list_head::HeadPart::Refresh),
             Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
-            Cmd::CardAnswer(i, k) => self.card_answer(cx, k, i),
+            Cmd::CardAnswer(id, k) => self.card_answer_id(cx, k, &id),
             Cmd::CardMail(a) => self.card_act(cx, ids, &a),
             Cmd::Thread(open) => self.conv_all(cx, open),
         }
@@ -1006,7 +1004,7 @@ impl Shell {
         self.open_picker_for(cx, ids);
     }
 
-    fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+    pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
         if ids.is_empty() { return; }
         let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
         let current = self.open.clone().unwrap_or_default();
@@ -1315,6 +1313,7 @@ impl Shell {
             Part::CardQuote(i) => self.card_quote(cx, i as usize),
             Part::CardAtt(i, k) => self.card_att(cx, i as usize, k as usize),
             Part::CardImages(i) => self.card_images(cx, i as usize),
+            Part::ConvHidden => self.conv_show_hidden(cx),
             Part::AttMore(i) => {
                 let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
                 let i = i as usize;

@@ -69,14 +69,32 @@ pub struct Pool {
     then: Option<(String, Kind)>,
     /// A draft card's body on its way (it opens the composer when it lands).
     draft: Option<String>,
-    /// Card bodies waiting to be fetched, and how many are on their way.
+    /// Card bodies waiting to be fetched, and those on their way.
     queue: Vec<String>,
-    in_flight: usize,
+    flying: HashSet<String>,
+    /// New mail that came in while the reader was not seen (opens once it is).
+    unseen: Vec<String>,
+    /// The conversation whose Trash and Spam messages were asked for ("Show"), and a merge that
+    /// brings them in collapsed and without scrolling.
+    away_for: Option<String>,
+    quiet_merge: bool,
     /// Delayed read marks: (card, when).
     marks: Vec<(String, std::time::Instant)>,
     /// The conversation is being fetched again (live), and another refresh was asked meanwhile.
     refreshing: bool,
     refresh_again: bool,
+}
+
+/// Threading is on (Settings > Reading): only then does a message show as a conversation.
+fn threading_on() -> bool { crate::msgload::threading(&settings::snapshot()) }
+
+/// The line about what a conversation leaves out: "1 message in Trash", "3 messages in Trash
+/// or Spam"; empty for none.
+pub(super) fn hidden_line(trash: usize, junk: usize) -> String {
+    let n = trash + junk;
+    if n == 0 { return String::new(); }
+    let place = match (trash > 0, junk > 0) { (true, true) => "Trash or Spam", (false, true) => "Spam", _ => "Trash" };
+    format!("{n} {} in {place}", if n == 1 { "message" } else { "messages" })
 }
 
 /// The names Reply all to a message goes to, as the reply bar says them: "A, B and C".
@@ -117,7 +135,10 @@ impl Shell {
     /// the newest (with the open message and the unread ones) expanded, the rest collapsed and the
     /// long runs folded; the first layout goes to the newest (or first unread) card.
     pub(super) fn conv_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str, thread: &[Value]) {
-        let shown = self.conv_visible(id, thread);
+        // what Trash and Spam hold of another conversation stays out until asked for
+        if self.rx.cards.away_for.as_deref() != Some(id) { self.rx.cards.away_for = None; }
+        let (shown, hidden) = self.conv_visible(id, thread);
+        self.reader.conv_hidden = hidden;
         let thread = shown.as_slice();
         if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); mail::set_conv_messages(Vec::new()); return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
@@ -156,15 +177,30 @@ impl Shell {
     /// The messages a conversation shows (Gmail): outside Trash and Junk, those only in Trash or
     /// Junk are left out (a card deleted from its menu does not come back with the next sync);
     /// opened from Trash or Junk, all of them. The list's own message always shows.
-    fn conv_visible(&self, open: &str, thread: &[Value]) -> Vec<Value> {
+    /// Answers the messages shown and the line about the rest ("2 messages in Trash"; empty when
+    /// nothing is left out). "Show" on that line (`ConvHidden`) shows them for this conversation.
+    fn conv_visible(&self, open: &str, thread: &[Value]) -> (Vec<Value>, String) {
         let viewing = mail::mailbox_role(self.open.as_deref().unwrap_or(""));
-        if viewing == "trash" || viewing == "junk" { return thread.to_vec(); }
+        if viewing == "trash" || viewing == "junk" || self.rx.cards.away_for.as_deref() == Some(open) { return (thread.to_vec(), String::new()); }
         let real = crate::unified::real_id(open);
-        thread.iter().filter(|m| {
+        let (mut trash, mut junk) = (0usize, 0usize);
+        let shown = thread.iter().filter(|m| {
             if m["id"] == real || m["id"] == open { return true; }
             let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
-            roles.is_empty() || !roles.iter().all(|r| r == "trash" || r == "junk")
-        }).cloned().collect()
+            let away = !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk");
+            if away { if roles.iter().any(|r| r == "junk") { junk += 1; } else { trash += 1; } }
+            !away
+        }).cloned().collect();
+        (shown, hidden_line(trash, junk))
+    }
+
+    /// "Show" on the line about what the conversation leaves out: those messages come in,
+    /// collapsed, for this conversation.
+    pub(super) fn conv_show_hidden(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(open) = self.reader.guard.current().map(String::from) else { return };
+        self.rx.cards.away_for = Some(open);
+        self.rx.cards.quiet_merge = true;
+        self.conv_refresh(cx);
     }
 
     /// Who the reply bar answers: the people Reply all to the newest message goes to, worked out
@@ -227,9 +263,13 @@ impl Shell {
         let Some(c) = self.reader.conv.as_ref() else { return };
         let Some(card) = c.cards.get(i).cloned() else { return };
         let main = i == c.main;
-        if !main && !self.reader.cards.contains_key(&card.id) {
+        // a body still on its way that nothing fetches any more (dropped while the card was
+        // closed) is asked for again
+        let stalled = self.reader.cards.get(&card.id).is_some_and(|b| b.state == rp::Shown::Loading)
+            && !self.rx.cards.queue.contains(&card.id) && !self.rx.cards.flying.contains(&card.id);
+        if !main && (!self.reader.cards.contains_key(&card.id) || stalled) {
             let head = Head { from: card.sender.clone(), email: card.email.clone(), initials: card.initials.clone(), date: card.date.clone(), ..Head::default() };
-            self.reader.cards.insert(card.id.clone(), CardBody::loading(head));
+            self.reader.cards.entry(card.id.clone()).or_insert_with(|| CardBody::loading(head));
             self.load_card(cx, &card.id);
         }
         if card.unread && !main {
@@ -301,7 +341,9 @@ impl Shell {
     }
 
     /// The card the keyboard's ring is on, when it is not the list's own message: the action keys
-    /// (r, Shift+R, f, e, #, u, s, !) and the toolbar act on it while the ring shows.
+    /// (r, Shift+R, f, e, #, u, s, !, v, l) act on it while the ring shows; the mouse (toolbar,
+    /// palette) always acts on the open message. A wheel, a press or the keyboard leaving the
+    /// reader takes the ring away.
     pub(super) fn ring_card(&self) -> Option<(usize, String)> {
         let c = self.reader.conv.as_ref().filter(|_| self.reader.kb_focus)?;
         let crate::ui::thread_view::Entry::Card(i) = c.focus_entry() else { return None };
@@ -314,6 +356,16 @@ impl Shell {
         if mods.ctrl || mods.alt || !settings::bool_pref("singleKeyShortcuts", true) { return false; }
         let Some((i, id)) = self.ring_card() else { return false };
         let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
+        // the menus the keys open (v moves, l tags) are the ring card's too, as its actions are
+        match crate::shortcuts::mail_key_action(&text) {
+            Some("move-menu") => { self.open_picker_for(cx, vec![id]); return true; }
+            Some("tag-menu") => {
+                let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default();
+                self.tag_menu_ids(cx, vec![id], false, (r.x, r.bottom()));
+                return true;
+            }
+            _ => {}
+        }
         match crate::ui::actions::key_do(&text) {
             Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
             Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
@@ -323,24 +375,15 @@ impl Shell {
         true
     }
 
-    /// A toolbar button while the ring is on a card: that message's. True: taken.
-    pub(super) fn ring_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) -> bool {
-        let Some((i, id)) = self.ring_card() else { return false };
-        let m = self.card_message(&id).unwrap_or_default();
-        let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
-        let unread = m["keywords"]["$seen"].as_bool() != Some(true);
-        let junk = mail::message_role(&id) == "junk";
-        match crate::ui::actions::tool_action(t, flagged, unread, junk) {
-            Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
-            Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
-            None => return false,
-        }
-        true
-    }
-
     /// Reply (or another answer) to card `i`'s message; one not loaded yet is fetched first.
     pub(super) fn card_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, i: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| k.id.clone()) else { return };
+        self.card_answer_id(cx, kind, &id);
+    }
+
+    /// The same for message `id` (a menu keeps the id: the cards' places can change while it is up).
+    pub(super) fn card_answer_id(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: &str) {
+        let id = id.to_string();
         let loaded = self.reader.guard.current() == Some(id.as_str()) || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
         match (loaded, self.card_message(&id)) {
             (true, Some(m)) => self.compose_answer(cx, kind, &m),
@@ -367,9 +410,9 @@ impl Shell {
         let junk = mail::message_role(&id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
         let items = vec![
-            Item::new(d(Cmd::CardAnswer(i, Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
-            Item::new(d(Cmd::CardAnswer(i, Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
-            Item::new(d(Cmd::CardAnswer(i, Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
+            Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
+            Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
+            Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
             Item::new(d(Cmd::CardMail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).sep(),
             Item::new(d(Cmd::CardMail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR),
             Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep(),
@@ -400,10 +443,12 @@ impl Shell {
     /// Card `id` leaves the conversation where it is shown: its body and page go, the reply box
     /// answers the newest message left.
     fn conv_drop(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let anchor_id = self.anchor_id();
+        let anchor_id = self.view_anchor_id(Some(id));
         let Some(c) = self.reader.conv.as_mut() else { return };
         if !c.remove(id) { return; }
         self.reader.cards.remove(id);
+        // the ring was on it (or its place changed): the action keys go back to the open message
+        self.reader.kb_focus = false;
         self.after_conv_change(anchor_id);
         cx.request_redraw_all();
     }
@@ -412,6 +457,18 @@ impl Shell {
     fn anchor_id(&self) -> Option<(String, f32)> {
         let (i, y) = self.reader.anchor?;
         Some((self.reader.conv.as_ref()?.cards.get(i)?.id.clone(), y))
+    }
+
+    /// The card to hold still while cards come or go: the held one, else the first card in view
+    /// (not `going`, the one leaving), so what is on screen does not move when a card above it goes.
+    fn view_anchor_id(&self, going: Option<&str>) -> Option<(String, f32)> {
+        if let Some(a) = self.anchor_id() { return Some(a); }
+        let c = self.reader.conv.as_ref()?;
+        let (first, y) = self.reader.first_visible()?;
+        // the first card in view that stays (the leaving one's place goes to the next)
+        let i = (first..c.len()).find(|&i| Some(c.cards[i].id.as_str()) != going)?;
+        let dy = self.reader.card_screen(i).zip(self.reader.card_screen(first)).map(|((a, _), (b, _))| a - b).unwrap_or(0.0);
+        Some((c.cards[i].id.clone(), y + dy))
     }
 
     /// After cards came or went: the per-index motion starts again from the state, the held
@@ -427,7 +484,8 @@ impl Shell {
     /// written): `conv_merged` brings the change in place. One fetch at a time; a refresh asked
     /// meanwhile runs once more when it lands.
     pub(super) fn conv_refresh(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(open) = self.reader.guard.current().map(String::from).filter(|_| self.reader.conv.is_some()) else { return };
+        // (a single message too: an answer to it makes it a conversation, in place)
+        let Some(open) = self.reader.guard.current().map(String::from).filter(|_| self.reader.is_ready() && threading_on()) else { return };
         match &self.session {
             Session::Demo { .. } => { let t = self.listed_thread(&open); self.conv_merged(cx, &open, t); }
             Session::Live { client, .. } => {
@@ -459,38 +517,105 @@ impl Shell {
     /// The conversation of `open` as the server (or the demo) has it now, brought in place:
     /// new cards grow in at their date, expanded, and come into view; gone ones leave.
     pub(super) fn conv_merged(&mut self, cx: &mut Cx<'_, Msg>, open: &str, thread: Vec<Value>) {
-        // still the same conversation on screen
-        if self.reader.guard.current() != Some(open) || self.reader.conv.is_none() || thread.is_empty() { return; }
-        let thread = self.conv_visible(open, &thread);
+        // still the same message on screen
+        if self.reader.guard.current() != Some(open) || thread.is_empty() { return; }
+        let quiet = std::mem::take(&mut self.rx.cards.quiet_merge);
+        if self.reader.conv.is_none() { return self.conv_grew(cx, open, &thread); }
+        let (thread, hidden) = self.conv_visible(open, &thread);
+        self.reader.conv_hidden = hidden;
         let (cards, _) = cards_of(open, &thread);
         mail::set_conv_messages(thread);
-        let anchor_id = self.anchor_id();
+        let seen = self.conv_seen(cx);
+        let near_bottom = self.reader.near_bottom();
+        let anchor_id = self.view_anchor_id(None);
         let Some(c) = self.reader.conv.as_mut() else { return };
-        let added = c.merge(cards);
+        let was_open: HashSet<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
+        let added = c.merge(cards, seen && !quiet);
+        let now_open: Vec<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
         let ids: HashSet<String> = c.cards.iter().map(|k| k.id.clone()).collect();
+        let added_cards: Vec<Card> = added.iter().filter_map(|id| c.index_of(id).map(|i| c.cards[i].clone())).collect();
         self.reader.cards.retain(|k, _| ids.contains(k));
         let anim = cx.anim();
         for id in &added { anim.set(("thread-card", id.as_str()), 0.0f32); anim.set(("thread-row", id.as_str()), 0.0f32); }
+        // new mail while the reader is not seen waits collapsed; it opens (and is marked read by
+        // the setting) once the reader shows (`conv_seen_now`)
+        if !seen && !quiet { self.rx.cards.unseen.extend(added_cards.iter().filter(|k| !k.draft).map(|k| k.id.clone())); }
         self.after_conv_change(anchor_id);
-        let opened: Vec<usize> = added.iter().filter_map(|id| self.reader.conv.as_ref()?.index_of(id)).filter(|&i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i))).collect();
-        for i in opened { self.card_opened(cx, i); }
-        // the newest that came in is brought into view (gliding, no jump)
-        if let Some(last) = added.last() { self.reader.reveal_new = Some(last.clone()); }
+        // every card that opened now gets its body and its mark: new ones, a held send that went
+        for id in now_open.iter().filter(|id| !was_open.contains(*id)) {
+            if let Some(i) = self.reader.conv.as_ref().and_then(|c| c.index_of(id)) { self.card_opened(cx, i); }
+        }
+        // what comes into view (gliding, no jump): never a draft (an autosaved reply), always a
+        // message of one's own (a reply sent), new mail only when the view is at the bottom
+        if !quiet {
+            let me = self.me();
+            let mine = |k: &Card| me.iter().any(|a| a.eq_ignore_ascii_case(&k.email));
+            if let Some(k) = added_cards.iter().rev().find(|k| !k.draft && (mine(k) || (near_bottom && seen))) { self.reader.reveal_new = Some(k.id.clone()); }
+        }
         cx.request_redraw_all();
+    }
+
+    /// The open single message got an answer (one's own reply, or one that arrived): it becomes
+    /// a conversation in place, the message where it was and the others growing in.
+    fn conv_grew(&mut self, cx: &mut Cx<'_, Msg>, open: &str, thread: &[Value]) {
+        if self.conv_visible(open, thread).0.len() < 2 { return; }
+        self.conv_open(cx, open, thread);
+        let seen = self.conv_seen(cx);
+        let me = self.me();
+        let Some(c) = self.reader.conv.as_ref() else { return };
+        let main = c.main;
+        let others: Vec<Card> = c.cards.iter().enumerate().filter(|(i, _)| *i != main).map(|(_, k)| k.clone()).collect();
+        let anim = cx.anim();
+        for k in &others { anim.set(("thread-card", k.id.as_str()), 0.0f32); anim.set(("thread-row", k.id.as_str()), 0.0f32); }
+        self.reader.open_scroll = false;
+        if let Some(k) = others.iter().rev().find(|k| !k.draft && (seen || me.iter().any(|a| a.eq_ignore_ascii_case(&k.email)))) { self.reader.reveal_new = Some(k.id.clone()); }
+        cx.request_redraw_all();
+    }
+
+    /// Whether the reader is seen: the mail view shows it and the window is on screen (not in
+    /// the tray, not minimized).
+    fn conv_seen(&self, cx: &mut Cx<'_, Msg>) -> bool {
+        self.reader_shown() && self.view == RailItem::Mail && !cx.hidden() && cx.window().is_minimized() != Some(true)
+    }
+
+    /// The reader is seen again: new mail that came in meanwhile opens (and is marked read by
+    /// the setting) where it is.
+    fn conv_seen_now(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.rx.cards.unseen.is_empty() || !self.conv_seen(cx) { return; }
+        for id in std::mem::take(&mut self.rx.cards.unseen) {
+            let Some(i) = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)) else { continue };
+            if let Some(c) = self.reader.conv.as_mut() { c.set_open(i, true); }
+            self.card_opened(cx, i);
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Whether a sync delta touches the open conversation (or the open message's thread): its
+    /// thread changed or went, or one of its messages changed. Nothing else is fetched again.
+    pub(super) fn conv_touched(&self, d: &crate::jmap::ListDelta) -> bool {
+        let tid = self.rx.msg.as_ref().and_then(|m| m["threadId"].as_str().map(String::from));
+        let Some(tid) = tid else { return false };
+        if d.threads.contains_key(&tid) || d.destroyed_threads.contains(&tid) { return true; }
+        let real = |i: &str| crate::unified::real_id(i).to_string();
+        let ids: Vec<String> = self.reader.conv.as_ref().map(|c| c.cards.iter().map(|k| real(&k.id)).collect()).unwrap_or_default();
+        d.emails.iter().any(|(id, m)| ids.contains(id) || m["threadId"] == tid.as_str())
     }
 
     /// A reply went out (or a send was taken back): the open conversation follows. The demo
     /// has its sent message in its own thread list (`DemoOut::thread`).
     pub(super) fn conv_after_send(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.reader.conv.is_some() { self.conv_refresh(cx); }
+        // a single message answered becomes a conversation in place (`conv_grew`)
+        self.conv_refresh(cx);
     }
 
     /// The demo sent `o`: when it answers a message of the open conversation, it joins that
     /// conversation (as the server's Sent copy would).
     pub(super) fn conv_demo_sent(&mut self, o: &crate::jmap::Outgoing) {
         let Some(answering) = o.answering.as_deref() else { return };
-        let Some(c) = self.reader.conv.as_ref() else { return };
-        if c.index_of(answering).is_none() && !c.cards.iter().any(|k| crate::unified::real_id(&k.id) == answering) { return; }
+        // an answer to the open message, or to one of its conversation
+        let open = self.reader.guard.current().is_some_and(|c| c == answering || crate::unified::real_id(c) == answering);
+        let in_conv = self.reader.conv.as_ref().is_some_and(|c| c.index_of(answering).is_some() || c.cards.iter().any(|k| crate::unified::real_id(&k.id) == answering));
+        if !open && !in_conv { return; }
         let Some(tid) = self.rx.msg.as_ref().and_then(|m| m["threadId"].as_str().map(String::from)) else { return };
         let n = self.demo_out.thread.len() + 1;
         let (name, email) = crate::recipients::split_mailbox(&o.from);
@@ -508,8 +633,6 @@ impl Shell {
             "bodyValues": {"1": {"value": text}},
         }));
     }
-
-    /// A card's "Show quoted text".
 
     /// A card's "Show quoted text".
     pub(super) fn card_quote(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
@@ -552,8 +675,11 @@ impl Shell {
                 self.card_landed(cx, id, res, hide_inline);
             }
             Session::Live { .. } => {
-                // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the rest)
-                if !self.rx.cards.queue.iter().any(|q| q == id) { self.rx.cards.queue.push(id.to_string()); }
+                // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the
+                // rest); what the user asked for (an answer, a draft) goes first
+                let asked = self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) || self.rx.cards.draft.as_deref() == Some(id);
+                self.rx.cards.queue.retain(|q| q != id);
+                if asked { self.rx.cards.queue.insert(0, id.to_string()); } else { self.rx.cards.queue.push(id.to_string()); }
                 self.pump_loads();
             }
             _ => {}
@@ -565,17 +691,22 @@ impl Shell {
     fn pump_loads(&mut self) {
         let Session::Live { client, .. } = &self.session else { return };
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
-        while self.rx.cards.in_flight < LOADS_MAX && !self.rx.cards.queue.is_empty() {
+        while self.rx.cards.flying.len() < LOADS_MAX && !self.rx.cards.queue.is_empty() {
             let id = self.rx.cards.queue.remove(0);
             let wanted = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)).is_some_and(|i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i)))
                 || self.rx.cards.then.as_ref().is_some_and(|(t, _)| *t == id) || self.rx.cards.draft.as_deref() == Some(id.as_str());
-            if !wanted { continue; }
-            self.rx.cards.in_flight += 1;
+            if !wanted {
+                // the card closed before its turn: its waiting body goes (it is asked for again
+                // when the card opens)
+                if self.reader.cards.get(&id).is_some_and(|b| b.state == rp::Shown::Loading) { self.reader.cards.remove(&id); }
+                continue;
+            }
+            self.rx.cards.flying.insert(id.clone());
             let c = client.clone();
             std::thread::spawn(move || {
                 let res = crate::msgload::fetch_for_open(&c, &id, false).map(|(m, _)| { let p = crate::msgload::prepared_body(&c, &id, &m); (m, p) });
                 post::hop(move |sh, cx| {
-                    sh.rx.cards.in_flight = sh.rx.cards.in_flight.saturating_sub(1);
+                    sh.rx.cards.flying.remove(&id);
                     if sh.is_live(&c) { sh.card_landed(cx, &id, res, hide_inline); sh.pump_loads(); }
                 });
             });
@@ -733,7 +864,7 @@ impl Shell {
     /// message's page told whether it is in a conversation and how far it is scrolled.
     pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool) {
         let conv = self.reader.conv.is_some();
-        if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); }
+        if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); self.rx.cards.unseen.clear(); } else { self.conv_seen_now(cx); }
         // the pages take the card's fill: a theme change shows the open page again in the new one
         if crate::mailview::set_conv_bg(conv.then(|| self.card_bg())) && conv && self.reader.html && self.reader.is_ready() { self.show_page(); }
         if let Some(w) = self.web.as_mut() {
@@ -895,6 +1026,14 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_about_what_is_left_out() {
+        assert_eq!(hidden_line(0, 0), "");
+        assert_eq!(hidden_line(1, 0), "1 message in Trash");
+        assert_eq!(hidden_line(0, 2), "2 messages in Spam");
+        assert_eq!(hidden_line(2, 1), "3 messages in Trash or Spam");
+    }
 
     #[test]
     fn the_reply_bar_says_names_as_a_sentence() {

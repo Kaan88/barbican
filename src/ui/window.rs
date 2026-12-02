@@ -984,10 +984,12 @@ impl Shell {
                     let res = mail::fetch_delta(&c, &job);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        // the open conversation follows (a reply sent elsewhere, a message gone),
+                        // fetched again only when the delta touches it
+                        let touched = match &res { Ok(Some(d)) => sh.conv_touched(d), _ => true };
                         let (full, again) = mail::sync_landed(&c, job, res);
                         sh.list_changed(cx);
-                        // the open conversation follows (a reply sent elsewhere, a message gone)
-                        sh.conv_refresh(cx);
+                        if touched { sh.conv_refresh(cx); }
                         if full { sh.reload_list(); } else if again { sh.sync_list(); }
                     });
                 });
@@ -2931,6 +2933,8 @@ impl Shell {
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
             // how far each card of a conversation is open (`window/thread_web.rs`)
+            // the keyboard left the reader: the ring goes (the action keys are the open message's)
+            if !self.focus.is_focused(Fid::Reader) { self.reader.kb_focus = false; }
             self.conv_motion(anim);
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
@@ -3268,10 +3272,13 @@ impl App for Shell {
                         if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
                         if let Target::Part(_) = t { self.focus.focus(Fid::Reader); }
+                        // a pointer press takes the keyboard's ring away from the conversation's cards
+                        self.reader.kb_focus = false;
                         self.pressed = Some(t);
                     }
                     None => {
                         if self.reader_shown() && f.reader.contains(x, y) {
+                            self.reader.kb_focus = false;
                             self.focus.focus(Fid::Reader);
                             self.reader.press(x, y, cx.mods(), clicks);
                         } else if self.list_shown() && f.list.contains(x, y) { self.focus.focus(Fid::List); }
