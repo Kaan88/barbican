@@ -462,6 +462,4 @@ fn every_calendar_view_row_changes_the_calendar_page() {
         }
     }
     assert!(dead.is_empty(), "Settings > Calendar rows that do not change the calendar page:\n{}", dead.join("\n"));
-    // the row that is not built is not shown
-    assert!(!shown_keys().iter().any(|k| k.1 == "showTasksApp"), "Tasks as their own app is shown but there is no Tasks app");
 }

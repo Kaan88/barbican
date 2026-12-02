@@ -424,7 +424,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 25] = [
+pub const NOT_APPLICABLE: [(&str, &str); 24] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -450,9 +450,6 @@ pub const NOT_APPLICABLE: [(&str, &str); 25] = [
     ("focusRing", "the focus outline is the toolkit's, shown while the keyboard is used; it has no setting yet"),
     ("largeTargets", "control sizes are fixed by the toolkit; there is no larger set yet"),
     ("showRowActionButton", "message rows have no actions button yet"),
-    // v30-calset: Tasks is the calendar's fifth view (key L) since v28-cal, and Bulwark 1.21.2
-    // has no such setting any more (no showTasksApp in its source)
-    ("showTasksApp", "Tasks is a view of the Calendar (Day, Week, Month, Agenda, Tasks); there is no separate Tasks app to put on the rail"),
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).

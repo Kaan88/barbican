@@ -41,6 +41,8 @@ const TASKS_DETAILS_W: f32 = 340.0;
 pub const FIRST_HOUR: i32 = 7;
 /// What a free scroll moves per step: a wheel's notch (`mdshared_ui::host::WHEEL_LINE`).
 const FREE_STEP: f32 = 48.0;
+/// The strip above or below limited hours that holds the days' markers of what lies outside.
+const MARK_H: f32 = 24.0;
 const SNAP_MIN: i64 = 15;
 const DRAG_PX: f32 = 4.0;
 
@@ -328,8 +330,19 @@ pub struct Page {
     /// window has a timer to arm for the delay.
     peek_wait: Option<String>,
     pub peek: Option<String>,
-    peek_arm: bool,
+    /// A delay for the window's timer: the preview's wait, or the grace after the pointer left.
+    peek_arm: Option<u64>,
+    /// The preview's card as last drawn (the pointer may move onto it), and whether the pointer
+    /// has left the event and the card waits out its grace.
+    peek_rect: Option<Rect>,
+    peek_leave: bool,
+    /// The pointer as last seen.
+    ptr: (f32, f32),
 }
+
+/// How long the preview stays after the pointer leaves its event, so it can reach the card
+/// (Bulwark handleHoverLeave, calendar-app.tsx:1038: 300 ms).
+pub const PEEK_GRACE_MS: u64 = 300;
 
 /// The view switcher's segments, in `View` order.
 const SEGMENTS: [&str; 5] = ["Day", "Week", "Month", "Agenda", "Tasks"];
@@ -350,8 +363,43 @@ fn on_color(c: Rgb) -> Rgb {
     if l > 160.0 { [20, 20, 20] } else { [255, 255, 255] }
 }
 
+/// An hour as the grid writes it; the end of the day is 24:00 on the 24-hour clock (Bulwark
+/// formatDisplayHour, calendar-display-range.ts:31), 12 AM on the 12-hour one.
 fn fmt_hour(h: i32, h12: bool) -> String {
-    if h12 { let (n, s) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 || h == 24 { "AM" } else { "PM" }); format!("{n} {s}") } else { format!("{:02}:00", h % 24) }
+    if h12 { let (n, s) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 || h == 24 { "AM" } else { "PM" }); format!("{n} {s}") }
+    else if h == 24 { "24:00".into() } else { format!("{:02}:00", h % 24) }
+}
+
+/// Whether the week shades the days outside `working`: only for a real choice (none chosen or
+/// all seven has nothing to tell apart, as Bulwark resolveWorkingDays).
+fn shades_days_off(working: &[u32]) -> bool {
+    let mut w: Vec<u32> = working.iter().copied().filter(|d| *d < 7).collect();
+    w.sort_unstable();
+    w.dedup();
+    !w.is_empty() && w.len() < 7
+}
+
+/// WCAG relative luminance of a colour.
+fn luminance(c: Rgb) -> f32 {
+    let f = |v: u8| { let s = v as f32 / 255.0; if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) } };
+    0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+}
+
+/// WCAG contrast ratio of two colours (1 to 21).
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Text in an event's colour that still reads: Bulwark's mix (55 % colour into the ink,
+/// eventTextColor), moved further towards the ink until it reaches 4.5:1 on every one of `bgs`.
+pub fn readable_tint(c: Rgb, ink: Rgb, bgs: &[Rgb]) -> Rgb {
+    let mut t = 0.55f32;
+    loop {
+        let out = mix(ink, c, t);
+        if t <= 0.0 || bgs.iter().all(|b| contrast(out, *b) >= 4.5) { return out; }
+        t = (t - 0.05).max(0.0);
+    }
 }
 
 fn upper(s: &str) -> String { s.to_uppercase() }
@@ -406,7 +454,7 @@ impl Page {
             rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS,
-            hover_delay: 500, peek_wait: None, peek: None, peek_arm: false,
+            hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, ptr: (-1.0, -1.0),
         }
     }
 
@@ -436,6 +484,31 @@ impl Page {
         if self.hover_delay < 0 { self.unpeek(); }
     }
 
+    /// Whether the Week view leaves day `d` out (Hide non-working days; never today).
+    fn hides(&self, d: NaiveDate) -> bool {
+        d != self.today && self.shown_days.as_ref().is_some_and(|k| !k.contains(&d.weekday().num_days_from_sunday()))
+    }
+
+    /// A day the view shows for a new event: `d`, or in the Week view with `d` hidden the next
+    /// shown day of the week (the first when none follows).
+    fn shown_day(&self, d: NaiveDate) -> NaiveDate {
+        if self.view != View::Week || !self.hides(d) { return d; }
+        let days = self.grid_days();
+        days.iter().copied().find(|x| *x > d).or_else(|| days.first().copied()).unwrap_or(d)
+    }
+
+    /// The Week view's note beside the title when days are hidden: "Weekends hidden", or the
+    /// hidden days ("Fri, Sat, Sun hidden").
+    pub fn hidden_hint(&self) -> Option<String> {
+        if self.view != View::Week { return None; }
+        let keep = self.shown_days.as_ref()?;
+        let gone: Vec<u32> = (0..7).map(|i| (self.first_dow + i) % 7).filter(|d| !keep.contains(d)).collect();
+        if gone.is_empty() { return None; }
+        if { let mut g = gone.clone(); g.sort_unstable(); g == [0, 6] } { return Some("Weekends hidden".into()); }
+        let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        Some(format!("{} hidden", gone.iter().map(|d| names[*d as usize]).collect::<Vec<_>>().join(", ")))
+    }
+
     /// The hours the time grid draws: the set range, or the whole day.
     pub fn grid_hours(&self) -> (i32, i32) { if self.all_hours { (0, 24) } else { (self.hour_from, self.hour_to) } }
 
@@ -448,7 +521,8 @@ impl Page {
         let (from, to) = self.range();
         let all = (0..(to - from).num_days()).map(|i| from + Duration::days(i));
         match (&self.shown_days, self.view) {
-            (Some(keep), View::Week) => all.filter(|d| keep.contains(&d.weekday().num_days_from_sunday())).collect(),
+            // today stays, even on a day off: the now line and Today have somewhere to go
+            (Some(keep), View::Week) => all.filter(|d| *d == self.today || keep.contains(&d.weekday().num_days_from_sunday())).collect(),
             _ => all.collect(),
         }
     }
@@ -743,11 +817,20 @@ impl Page {
             }
             return false;
         }
+        self.ptr = (x, y);
         let h = self.hit(x, y);
         let changed = h != self.hover;
         self.hover = h;
         let peeked = self.peek_follow();
         changed || peeked
+    }
+
+    /// The pointer left the window or the window lost the keyboard: no hover, no preview. True
+    /// when something drawn changed.
+    pub fn leave(&mut self) -> bool {
+        self.ptr = (-1.0, -1.0);
+        let had = self.hover.take().is_some();
+        self.unpeek() || had
     }
 
     // ---------------- the hover preview (Event hover preview) ----------------
@@ -757,35 +840,71 @@ impl Page {
     /// window's timer (`take_peek_arm`, `peek_fire`). None over a dialog, a menu or a drag, nor for
     /// the event whose details are open. True when the drawn preview changed.
     fn peek_follow(&mut self) -> bool {
-        let quiet = self.hover_delay < 0 || self.modal() || self.ctx.is_some() || self.menu.is_some() || self.drag.as_ref().is_some_and(|d| d.moved);
-        let ev = match &self.hover { Some(Hit::Event(id)) if !quiet => Some(id.clone()), _ => None }
-            .filter(|id| !(self.details.is_some() && self.sel.as_deref() == Some(id.as_str())));
-        if ev == self.peek { self.peek_wait = None; return false; }
-        if ev.is_none() { return self.unpeek(); }
+        if self.peek_quiet() { return self.unpeek(); }
+        let ev = self.peek_target();
+        // on the card itself: it stays while the pointer reads it
+        if self.peek.is_some() && self.on_card() { self.peek_leave = false; self.peek_wait = None; return false; }
+        if ev == self.peek {
+            if ev.is_some() { self.peek_leave = false; }
+            self.peek_wait = None;
+            return false;
+        }
+        if ev.is_none() {
+            // left its event: the card waits a moment for the pointer to reach it
+            if self.peek.is_some() {
+                if !self.peek_leave { self.peek_leave = true; self.peek_arm = Some(PEEK_GRACE_MS); }
+                self.peek_wait = None;
+                return false;
+            }
+            return self.unpeek();
+        }
+        self.peek_leave = false;
         if self.hover_delay == 0 { self.peek = ev; self.peek_wait = None; return true; }
-        if self.peek_wait != ev { self.peek_wait = ev; self.peek_arm = true; }
-        let had = self.peek.take().is_some();
-        had
-    }
-
-    /// No preview, and none waiting. True when one was drawn.
-    fn unpeek(&mut self) -> bool {
-        self.peek_wait = None;
-        self.peek_arm = false;
+        if self.peek_wait != ev { self.peek_wait = ev; self.peek_arm = Some(self.hover_delay as u64); }
         self.peek.take().is_some()
     }
 
-    /// The delay to wait before the preview, once for each event the pointer comes to rest on:
-    /// the window arms its timer with it and calls [`Page::peek_fire`].
-    pub fn take_peek_arm(&mut self) -> Option<u64> {
-        if !std::mem::take(&mut self.peek_arm) || self.peek_wait.is_none() { return None; }
-        Some(self.hover_delay.max(0) as u64)
+    /// No preview now: off, a dialog, a menu or a drag.
+    fn peek_quiet(&self) -> bool {
+        self.hover_delay < 0 || self.modal() || self.ctx.is_some() || self.menu.is_some() || self.drag.as_ref().is_some_and(|d| d.moved)
     }
 
-    /// The delay is over: the event the pointer still rests on is previewed. True when it shows.
+    /// The event (a grid block, a chip, an agenda row) under the pointer that may be previewed:
+    /// not the one whose details are open.
+    fn peek_target(&self) -> Option<String> {
+        match &self.hover { Some(Hit::Event(id)) | Some(Hit::Row(id)) => Some(id.clone()), _ => None }
+            .filter(|id| !(self.details.is_some() && self.sel.as_deref() == Some(id.as_str())))
+    }
+
+    fn on_card(&self) -> bool { self.peek_rect.is_some_and(|r| r.contains(self.ptr.0, self.ptr.1)) }
+
+    /// No preview, and none waiting. True when one was drawn.
+    pub fn unpeek(&mut self) -> bool {
+        self.peek_wait = None;
+        self.peek_arm = None;
+        self.peek_leave = false;
+        self.peek_rect = None;
+        self.peek.take().is_some()
+    }
+
+    /// A delay for the window's timer (the preview's wait, or the grace after the pointer left),
+    /// once each: the window arms `Timer::CalPeek` with it and calls [`Page::peek_fire`].
+    pub fn take_peek_arm(&mut self) -> Option<u64> { self.peek_arm.take() }
+
+    /// The timer ran out: the event the pointer still rests on is previewed, or after the grace
+    /// the card goes unless the pointer reached it or came back. True when the drawing changed.
     pub fn peek_fire(&mut self) -> bool {
+        if self.peek_quiet() { return self.unpeek(); }
+        if self.peek_leave {
+            self.peek_leave = false;
+            if self.on_card() || (self.peek.is_some() && self.peek_target() == self.peek) { return false; }
+            let had = self.unpeek();
+            // resting on another event now: its own wait starts
+            self.peek_follow();
+            return had;
+        }
         let Some(id) = self.peek_wait.take() else { return false };
-        if self.hover != Some(Hit::Event(id.clone())) || self.hover_delay < 0 || self.modal() || self.ctx.is_some() || self.menu.is_some() { return false; }
+        if self.peek_target().as_deref() != Some(id.as_str()) { return false; }
         self.peek = Some(id);
         true
     }
@@ -799,8 +918,12 @@ impl Page {
             // a timed event dropped on the all-day strip keeps its time
             _ if y < g.body.y => Some(col.0.and_time(d.start.time())),
             _ => {
-                let (h0, h1) = (g.hours.0 as i64 * 60, g.hours.1 as i64 * 60);
-                let mins = (((y - d.grab_dy - g.body.y + g.scroll) / g.hour_h * 60.0).round() as i64 + h0).clamp(h0, h1 - SNAP_MIN);
+                // the pointer's time, inside the shown hours, less the grab (measured from the
+                // event's real start, so one that begins above limited hours keeps its minutes
+                // when moved sideways)
+                let (h0, h1) = (g.hours.0 as f32 * 60.0, g.hours.1 as f32 * 60.0);
+                let at = ((y - g.body.y + g.scroll) / g.hour_h * 60.0 + h0).clamp(h0, h1 - SNAP_MIN as f32);
+                let mins = ((at - d.grab_dy / g.hour_h * 60.0).round() as i64).clamp(0, 24 * 60 - SNAP_MIN);
                 let mins = (mins / SNAP_MIN) * SNAP_MIN;
                 Some(col.0.and_hms_opt(0, 0, 0)? + Duration::minutes(mins))
             }
@@ -873,6 +996,12 @@ impl Page {
     }
 
     fn press_page(&mut self, x: f32, y: f32, clicks: u8) -> Act {
+        if let Some(id) = self.peek.clone().filter(|_| self.peek_rect.is_some_and(|r| r.contains(x, y))) {
+            self.unpeek();
+            self.pressed = None;
+            self.sel = Some(id.clone());
+            return Act::Select(id);
+        }
         self.unpeek();
         let h = self.hit(x, y);
         self.pressed = h.clone();
@@ -884,7 +1013,7 @@ impl Page {
                 self.sel = Some(id.clone());
                 if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
                 if let Some(o) = self.occ(&id).cloned().filter(|_| moved_ok) {
-                    let top = self.event_top(&o).unwrap_or(y);
+                    let top = self.grab_top(&o).unwrap_or(y);
                     self.drag = Some(Drag { id: id.clone(), start: o.start, dur: o.end - o.start, all_day: o.all_day, grab_dy: (y - top).max(0.0), from: (x, y), moved: false, to: None });
                 }
                 Act::Select(id)
@@ -915,6 +1044,17 @@ impl Page {
         self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(id) if *id == o.id)).map(|(_, r)| r.y)
     }
 
+    /// Where a drag measures its grab from: in the time grid the y of the event's real start,
+    /// even when limited hours draw it clipped (it may lie above the grid), so a drop keeps the
+    /// minutes the pointer did not move; elsewhere the drawn top.
+    fn grab_top(&self, o: &Occ) -> Option<f32> {
+        if matches!(self.view, View::Day | View::Week) && timed_on(o, o.start.date()) {
+            let (s, _) = span_mins(o);
+            return Some(self.grid_body.y + (s - self.grid_hours().0 as i64 * 60) as f32 / 60.0 * self.hour_h - self.scroll);
+        }
+        self.event_top(o)
+    }
+
     pub fn release(&mut self, x: f32, y: f32) -> Act {
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.release(x, y); return self.editor_act(a); } }
         if let Some(m) = self.ctx.as_mut() {
@@ -937,7 +1077,7 @@ impl Page {
         match p {
             Hit::New if self.view == View::Tasks => Act::NewTaskButton,
             Hit::New => {
-                let t = if self.anchor == self.today { (self.now + Duration::hours(1)).date().and_hms_opt((self.now.hour() + 1).min(23), 0, 0).unwrap_or(self.now) } else { self.anchor.and_hms_opt(9, 0, 0).unwrap() };
+                let t = if self.anchor == self.today { (self.now + Duration::hours(1)).date().and_hms_opt((self.now.hour() + 1).min(23), 0, 0).unwrap_or(self.now) } else { self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap() };
                 Act::New(t, t + Duration::hours(1), false)
             }
             Hit::Today => self.nav("today"),
@@ -967,7 +1107,13 @@ impl Page {
             }
             Hit::MiniPrev => { self.mini_step(-1); Act::Redraw }
             Hit::MiniNext => { self.mini_step(1); Act::Redraw }
-            Hit::MiniDay(d) => { self.goto(d); if self.view == View::Month { self.view = View::Day; } Act::Range }
+            Hit::MiniDay(d) => {
+                // a day the Week view hides (or the month's) opens as a Day
+                let hidden = self.view == View::Week && self.hides(d);
+                self.goto(d);
+                if self.view == View::Month || hidden { self.view = View::Day; }
+                Act::Range
+            }
             Hit::Cal(i) => self.toggle_cal(i),
             Hit::TaskList(i) => {
                 let id = self.task_lists.get(i).map(|l| l.0.clone());
@@ -1064,7 +1210,7 @@ impl Page {
         if sideways { return if peeked { Act::Redraw } else { Act::None }; }
         let max = match self.view {
             View::Day | View::Week => { let (h0, h1) = self.grid_hours(); (h1 - h0) as f32 * self.hour_h - self.grid_body.h.max(0.0) }
-            View::Agenda => (self.agenda.len() as f32 * 54.0 + 40.0 - self.content.h + HEAD_H).max(0.0),
+            View::Agenda => self.agenda_max(),
             View::Tasks => (self.tasks.len() as f32 * 46.0 + 200.0 - self.content.h).max(0.0),
             View::Month => 0.0,
         };
@@ -1091,7 +1237,12 @@ impl Page {
                 self.mini = self.anchor.with_day(1).unwrap_or(self.anchor);
             }
             View::Week => {
-                let s = self.range().0 + Duration::days(n);
+                // a day at a time over the shown days: the first column is always one of them
+                let mut s = self.range().0;
+                for _ in 0..n.abs() {
+                    s += Duration::days(n.signum());
+                    for _ in 0..7 { if self.hides(s) { s += Duration::days(n.signum()); } else { break; } }
+                }
                 self.free_start = Some(s);
                 self.anchor = s;
                 self.mini = s.with_day(1).unwrap_or(s);
@@ -1170,7 +1321,7 @@ impl Page {
                 'm' => { self.set_view(View::Month); Act::Range }
                 'a' => { self.set_view(View::Agenda); Act::Range }
                 'l' => { self.set_view(View::Tasks); Act::Range }
-                'c' => { let t = self.anchor.and_hms_opt(9, 0, 0).unwrap(); Act::New(t, t + Duration::hours(1), false) }
+                'c' => { let t = self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap(); Act::New(t, t + Duration::hours(1), false) }
                 _ => Act::Unused,
             },
             KeyName::Enter => match self.sel.clone() { Some(id) => Act::Edit(id), None => Act::Unused },
@@ -1229,16 +1380,25 @@ impl Page {
     /// The hover preview of an event (Event hover preview): a card beside it with its title,
     /// when, place and calendar (Bulwark's detail popover on hover). Gone when the event is.
     fn draw_peek(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
-        let Some(id) = self.peek.clone() else { return };
-        let (Some(o), Some(at)) = (self.occ(&id).cloned(), self.hits.iter().find(|(h, _)| *h == Hit::Event(id.clone())).map(|(_, r)| *r)) else { self.peek = None; return };
+        let Some(id) = self.peek.clone() else { self.peek_rect = None; return };
+        let at = self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(i) | Hit::Row(i) if *i == id)).map(|(_, r)| *r);
+        let (Some(o), Some(at)) = (self.occ(&id).cloned(), at) else { self.unpeek(); return };
         let cal = self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.clone()).unwrap_or_default();
         let w = 280.0;
         let lines = 2 + usize::from(!o.location.is_empty()) + usize::from(!cal.is_empty());
         let h = 20.0 + 22.0 + (lines - 1) as f32 * 20.0;
         let area = self.content;
-        let x = if at.right() + 8.0 + w <= area.right() - 8.0 { at.right() + 8.0 } else { (at.x - 8.0 - w).max(area.x + 8.0) };
-        let y = at.y.clamp(area.y + HEAD_H, (area.bottom() - h - 8.0).max(area.y + HEAD_H));
+        let (x, y) = if at.w > 400.0 {
+            // an agenda row: under it, at its title, or over it near the bottom
+            let x = (at.x + 140.0).min(area.right() - w - 8.0);
+            let y = if at.bottom() + 4.0 + h <= area.bottom() - 8.0 { at.bottom() + 4.0 } else { at.y - 4.0 - h };
+            (x, y)
+        } else {
+            let x = if at.right() + 8.0 + w <= area.right() - 8.0 { at.right() + 8.0 } else { (at.x - 8.0 - w).max(area.x + 8.0) };
+            (x, at.y.clamp(area.y + HEAD_H, (area.bottom() - h - 8.0).max(area.y + HEAD_H)))
+        };
         let r = Rect::new(x.round(), y.round(), w, h);
+        self.peek_rect = Some(r);
         crate::ui::elevation::mid(p, r, 8.0, pal.dark);
         p.frame(r, 8.0, pal.popup, pal.line);
         let c = self.color_of_occ(&o);
@@ -1291,7 +1451,11 @@ impl Page {
             self.icon_btn(p, pal, next, icons::CHEV_RIGHT, Hit::Next, false);
             let title = self.title();
             let tx = next.right() + 16.0;
-            p.text(Face::Semibold, 20.0, tx, cy, &title, pal.text, (seg.x - 16.0 - tx).max(0.0));
+            let tw = p.text(Face::Semibold, 20.0, tx, cy, &title, pal.text, (seg.x - 16.0 - tx).max(0.0));
+            if let Some(h) = self.hidden_hint() {
+                let hx = tx + tw + 12.0;
+                if hx < seg.x - 40.0 { p.text(Face::Ui, m.text_small, hx, cy + 1.0, &h, pal.muted, seg.x - 16.0 - hx); }
+            }
         }
     }
 
@@ -1396,13 +1560,15 @@ impl Page {
         }
         let first = week_start(self.mini, self.first_dow);
         let (rf, rt) = self.range();
+        let week_shows = self.grid_days();
         for i in 0..42 {
             let d = first + Duration::days(i);
             let (col, row) = ((i % 7) as f32, (i / 7) as f32);
             let cell = Rect::new(grid.x + col * cw + 2.0, grid.y + 24.0 + row * 30.0, (cw - 4.0).max(0.0), 28.0);
             let out = d.month() != self.mini.month();
             let today = d == self.today;
-            let in_range = self.view != View::Month && self.view != View::Tasks && d >= rf && d < rt || (self.view == View::Month && d == self.anchor);
+            // the days on screen (the Week view's hidden days are not)
+            let in_range = self.view != View::Month && self.view != View::Tasks && d >= rf && d < rt && (self.view != View::Week || week_shows.contains(&d)) || (self.view == View::Month && d == self.anchor);
             let hot = self.hover == Some(Hit::MiniDay(d));
             if today { p.rbox(cell, 14.0, pal.accent); } else if in_range { p.rbox(cell, 14.0, pal.on); } else if hot { p.rbox(cell, 14.0, pal.hover); }
             let ink = if today { pal.on_accent } else if out { pal.faint } else { pal.text };
@@ -1515,7 +1681,13 @@ impl Page {
             }
         }
         // the hours: the set range (or the whole day), rows grown to fill a taller pane
-        let grid = Rect::new(main.x, ad.bottom(), main.w, (main.bottom() - ad.bottom()).max(0.0));
+        let outer = Rect::new(main.x, ad.bottom(), main.w, (main.bottom() - ad.bottom()).max(0.0));
+        // limited hours: the days' markers of events above or below them sit in strips of their
+        // own, never over an event (a press on an event is the event's)
+        let cut = self.limited() && !self.all_hours;
+        let strip = |before: bool| if cut && days.iter().any(|d| self.hidden_of(*d, before).0 > 0) { MARK_H } else { 0.0 };
+        let (pad_t, pad_b) = (strip(true), strip(false));
+        let grid = Rect::new(outer.x, outer.y + pad_t, outer.w, (outer.h - pad_t - pad_b).max(0.0));
         self.grid_body = grid;
         let (h0, h1) = self.grid_hours();
         let hh = fill_hour(HOUR, grid.h, h1 - h0);
@@ -1525,25 +1697,27 @@ impl Page {
         self.scroll = self.scroll.clamp(0.0, max);
         let scroll = self.scroll;
         let y_at = |mins: i64| grid.y + (mins - m0) as f32 / 60.0 * hh - scroll;
-        let clip = p.clip(grid);
+        let clip = p.clip(outer);
+        if pad_t > 0.0 { p.fill(Rect::new(x0, grid.y, main.w - GUTTER, 1.0), pal.line); }
         for h in h0..h1 {
             let y = y_at(h as i64 * 60);
-            if y + hh < grid.y || y > grid.bottom() { continue; }
+            if y < grid.y - 0.5 || y > grid.bottom() { continue; }
             p.fill(Rect::new(x0, y, main.w - GUTTER, 1.0), pal.line);
             if h > h0 && y > grid.y + 4.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y, &fmt_hour(h, self.h12), pal.faint); }
             // limited hours: their first hour is named under its line, so the grid says where it starts
             else if h == h0 && h0 > 0 && (y - grid.y).abs() < 1.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y + 9.0, &fmt_hour(h, self.h12), pal.faint); }
         }
         let end_y = y_at(m1);
-        if h1 < 24 && end_y < grid.bottom() { p.fill(Rect::new(x0, end_y, main.w - GUTTER, 1.0), pal.line); }
+        if h1 < 24 && end_y <= grid.bottom() + 0.5 { p.fill(Rect::new(x0, end_y.min(grid.bottom()), main.w - GUTTER, 1.0), pal.line); }
         let working = self.working.clone();
-        let cut = self.limited() && !self.all_hours;
+        // none chosen or all seven: nothing to tell apart (as resolveWorkingDays)
+        let shade = shades_days_off(&working);
         for (i, d) in days.iter().enumerate() {
-            let col = Rect::new(x0 + i as f32 * colw, grid.y, colw, grid.h);
+            let col = Rect::new(x0 + i as f32 * colw, outer.y, colw, outer.h);
             p.fill(Rect::new(col.x, col.y, 1.0, col.h), pal.line);
             // the days outside Working days are shaded (the week; one day has nothing to tell apart)
             let dow = d.weekday().num_days_from_sunday();
-            if !working.contains(&dow) && n > 1 { p.fill_a(col, pal.text, 0.025); }
+            if shade && !working.contains(&dow) && n > 1 { p.fill_a(col, pal.text, 0.025); }
             self.cols.push((*d, Rect::new(col.x, grid.y, col.w, grid.h)));
             // empty slots take a double click (a new event on that hour)
             let slot_hits = (h0..h1).map(|h| (Hit::Slot(d.and_hms_opt(h as u32, 0, 0).unwrap()), Rect::new(col.x, y_at(h as i64 * 60), col.w, hh))).collect::<Vec<_>>();
@@ -1553,6 +1727,7 @@ impl Page {
             let day: Vec<&Occ> = vis.iter().filter(|o| timed_on(o, *d))
                 .filter(|o| { let (s, e) = span_mins(o); !cut || (e > m0 && s < m1) }).collect();
             let lanes = crate::calendar::overlap_layout(&day);
+            let inner = p.clip(grid);
             for (k, o) in day.iter().enumerate() {
                 let (s, _) = span_mins(o);
                 let e = s + ((o.end - o.start).num_minutes()).max(15);
@@ -1564,12 +1739,13 @@ impl Page {
                 if r.bottom() < grid.y || r.y > grid.bottom() { continue; }
                 self.draw_block(p, pal, r, o, m);
             }
+            p.restore(inner);
             for before in [true, false] {
                 let (count, _) = self.hidden_of(*d, before);
                 if count == 0 { continue; }
                 let label = count.to_string();
                 let w = (p.measure(Face::Semibold, 10.5, &label) + 26.0).min(col.w - 6.0);
-                let y = if before { y_at(m0) + 3.0 } else { end_y - 21.0 };
+                let y = if before { outer.y + (MARK_H - 18.0) / 2.0 } else { grid.bottom() + (MARK_H - 18.0) / 2.0 };
                 let r = Rect::new((col.cx() - w / 2.0).round(), y, w, 18.0);
                 let hot = self.hover == Some(Hit::Hidden(*d, before));
                 p.rbox(r, 9.0, if hot { pal.hover } else { mix(pal.page, pal.text, 0.08) });
@@ -1591,7 +1767,8 @@ impl Page {
             if let Some(to) = d.to {
                 if let Some((_, col)) = self.cols.iter().find(|(day, _)| *day == to.date()) {
                     let mins = (to.hour() * 60 + to.minute()) as i64;
-                    let r = if d.all_day { Rect::new(col.x + 4.0, ad.y + 3.0, col.w - 8.0, CHIP_H) } else { Rect::new(col.x + 2.0, y_at(mins), col.w - 6.0, (d.dur.num_minutes() as f32 / 60.0 * hh - 2.0).max(18.0)) };
+                    let (s, e) = if cut { (mins.max(m0), (mins + d.dur.num_minutes()).min(m1).max(mins.max(m0))) } else { (mins, mins + d.dur.num_minutes()) };
+                    let r = if d.all_day { Rect::new(col.x + 4.0, ad.y + 3.0, col.w - 8.0, CHIP_H) } else { Rect::new(col.x + 2.0, y_at(s), col.w - 6.0, ((e - s) as f32 / 60.0 * hh - 2.0).max(18.0)) };
                     p.frame(r, 4.0, mix(pal.page, pal.accent, 0.25), pal.accent);
                 }
             }
@@ -1669,7 +1846,7 @@ impl Page {
                 let t = self.fmt.time(o.start);
                 x += p.text(Face::Ui, 11.5, x, r.cy(), &t, pal.muted, r.right() - x) + 5.0;
             }
-            let ink = if style == 1 { mix(pal.text, c, 0.55) } else { pal.text };
+            let ink = if style == 1 { readable_tint(c, pal.text, &[pal.page, mix(pal.page, pal.text, 0.03), pal.hover]) } else { pal.text };
             p.text(Face::Semibold, 11.5, x, r.cy(), &o.title, ink, (r.right() - x - 4.0).max(0.0));
             self.hits.push((Hit::Event(o.id.clone()), r));
             return;
@@ -1838,12 +2015,23 @@ impl Page {
 
     // ---------------- agenda ----------------
 
+    /// The agenda's drawn height: a 36 px heading per day, a 54 px pitch per event.
+    fn agenda_height(&self) -> f32 {
+        self.agenda.iter().map(|r| (if r.header.is_empty() { 0.0 } else { 36.0 }) + if r.empty { 0.0 } else { 54.0 }).sum()
+    }
+
+    /// How far the agenda scrolls: its height and a margin past the content under the head.
+    fn agenda_max(&self) -> f32 { (self.agenda_height() + 8.0 - (self.content.h - HEAD_H).max(0.0)).max(0.0) }
+
     fn draw_agenda(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let w = body.w.min(860.0);
         let area = Rect::new(body.x, body.y, w, body.h);
-        let total: f32 = self.agenda.iter().map(|r| (if r.header.is_empty() { 0.0 } else { 36.0 }) + if r.empty { 0.0 } else { 54.0 }).sum();
-        self.scroll = self.scroll.clamp(0.0, (total + 8.0 - area.h).max(0.0));
-        if self.agenda.is_empty() { p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y, area.w, 120.0), "Nothing planned in the next 30 days.", pal.muted); return; }
+        self.scroll = self.scroll.clamp(0.0, self.agenda_max());
+        if self.agenda.is_empty() {
+            let t = format!("Nothing planned in the next {} days.", self.agenda_days);
+            p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y, area.w, 120.0), &t, pal.muted);
+            return;
+        }
         let mut y = area.y - self.scroll;
         for r in self.agenda.clone() {
             if !r.header.is_empty() {
@@ -2044,6 +2232,7 @@ impl Page {
     /// as they are (a right click opens nothing).
     pub fn context(&mut self, x: f32, y: f32) -> Act {
         if self.modal() { return Act::None; }
+        self.unpeek();
         self.menu = None;
         self.ctx = None;
         self.ctx_for = None;
@@ -2524,8 +2713,9 @@ mod tests {
         drawn(&mut p);
         assert!(p.rect_of_event("work").is_some() && p.rect_of_event("edge").is_some(), "inside or reaching into the hours: drawn");
         assert!(p.rect_of_event("early").is_none() && p.rect_of_event("late").is_none(), "outside: only counted");
-        // 12 hours fill the pane: rows taller than the minimum, no scrolling
-        assert!(p.hour_h > HOUR);
+        // 12 hours fill the pane between the markers' strips: no scrolling
+        assert!(p.hour_h >= (HOUR * 0.9).ceil());
+        assert!((12.0 * p.hour_h - p.grid_body.h).abs() < 12.0, "{} rows of {} in {}", 12, p.hour_h, p.grid_body.h);
         assert_eq!(p.scroll, 0.0);
         // the marker above: the whole day, scrolled to the earliest hidden event
         let r = p.hits.iter().find(|(h, _)| *h == Hit::Hidden(day, true)).map(|(_, r)| *r).expect("a marker above");
@@ -2631,8 +2821,11 @@ mod tests {
         assert_eq!(p.take_peek_arm(), None, "armed once per rest");
         assert!(p.peek_fire());
         assert_eq!(p.peek.as_deref(), Some("e"));
-        // leaving the event takes it away; a timer that fires late shows nothing
+        // leaving the event: the card waits out its grace, then goes; a late timer shows nothing
         p.pointer_move(5.0, 5.0);
+        assert_eq!(p.peek.as_deref(), Some("e"));
+        assert_eq!(p.take_peek_arm(), Some(PEEK_GRACE_MS));
+        assert!(p.peek_fire());
         assert_eq!(p.peek, None);
         assert!(!p.peek_fire());
         // Instant: at once, no timer
@@ -2660,5 +2853,240 @@ mod tests {
         p.apply_prefs(&CalPrefs { tinted: false, ..prefs() }, false);
         assert_eq!(p.event_ink(&pal, c), (c, [255, 255, 255]));
         assert_eq!(p.event_ink(&pal, [0xfa, 0xe0, 0x60]).1, [20, 20, 20], "dark text on a light colour");
+    }
+
+    // ---------------- the v30-calset review ----------------
+
+    fn overlaps(a: Rect, b: Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
+
+    fn cal_a() -> Vec<CalInfo> { vec![CalInfo { id: "a".into(), name: "A".into(), color: [0x1d, 0x4e, 0xd8], shown: true, writable: true, group: Group::Mine, tasks: false }] }
+
+    /// The grid column of day `d` as last drawn (not its all-day cell).
+    fn grid_col(p: &Page, d: NaiveDate) -> Rect {
+        p.cols.iter().find(|(day, r)| *day == d && r.y >= p.grid_body.y - 1.0).map(|(_, r)| *r).expect("the day's column")
+    }
+
+    /// Presses event `id` near its top, moves to (x, y) and lets go: the move the page asks for.
+    fn drag_to(p: &mut Page, id: &str, x: f32, y: f32) -> Act {
+        drawn(p);
+        let r = p.rect_of_event(id).unwrap();
+        p.press(r.cx(), r.y + 6.0, 1);
+        p.pointer_move(x, y);
+        p.release(x, y)
+    }
+
+    #[test]
+    fn a_drag_of_an_event_that_starts_above_limited_hours_keeps_its_start() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        p.occs = vec![ev("early", day, 7, 30, 90)];
+        p.apply_prefs(&CalPrefs { hour_from: 8, hour_to: 20, ..prefs() }, false);
+        drawn(&mut p);
+        let r = p.rect_of_event("early").unwrap();
+        assert!((r.y - p.grid_body.y).abs() < 1.0, "drawn clipped at 08:00");
+        // sideways to the next day at the same height: still 07:30
+        let next = grid_col(&p, day + Duration::days(1));
+        match drag_to(&mut p, "early", next.cx(), r.y + 6.0) {
+            Act::Move(id, to, false, _) => { assert_eq!(id, "early"); assert_eq!(to, (day + Duration::days(1)).and_hms_opt(7, 30, 0).unwrap()); }
+            a => panic!("not a move: {a:?}"),
+        }
+        // and a quarter of an hour lower: 07:45
+        let q = p.hour_h / 4.0;
+        match drag_to(&mut p, "early", next.cx(), r.y + 6.0 + q) {
+            Act::Move(_, to, false, _) => assert_eq!(to, (day + Duration::days(1)).and_hms_opt(7, 45, 0).unwrap()),
+            a => panic!("not a move: {a:?}"),
+        }
+    }
+
+    #[test]
+    fn the_hidden_events_markers_never_take_a_press_meant_for_an_event() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        // one event wholly above the hours, one at their very top; one wholly below, one ending at their end
+        p.occs = vec![ev("dawn", day, 6, 0, 30), ev("first", day, 8, 0, 60), ev("night", day, 21, 0, 30), ev("last", day, 19, 0, 60)];
+        p.apply_prefs(&CalPrefs { hour_from: 8, hour_to: 20, ..prefs() }, false);
+        drawn(&mut p);
+        let first = p.rect_of_event("first").unwrap();
+        let last = p.rect_of_event("last").unwrap();
+        let up = p.hits.iter().find(|(h, _)| *h == Hit::Hidden(day, true)).map(|(_, r)| *r).expect("a marker above");
+        let down = p.hits.iter().find(|(h, _)| *h == Hit::Hidden(day, false)).map(|(_, r)| *r).expect("a marker below");
+        // the markers sit in their own strips, outside the hours and the events
+        assert!(up.bottom() <= p.grid_body.y && down.y >= p.grid_body.bottom(), "markers {up:?} {down:?} grid {:?}", p.grid_body);
+        assert!(!overlaps(up, first) && !overlaps(down, last));
+        // a press at the top of the first event and the bottom of the last one is theirs
+        assert!(matches!(p.press(first.cx(), first.y + 2.0, 1), Act::Select(id) if id == "first"));
+        p.release(first.cx(), first.y + 2.0);
+        assert!(matches!(p.press(last.cx(), last.bottom() - 2.0, 1), Act::Select(id) if id == "last"));
+        p.release(last.cx(), last.bottom() - 2.0);
+        // no strips when nothing lies outside
+        p.occs = vec![ev("first", day, 8, 0, 60)];
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Hidden(..))));
+        assert_eq!(p.rect_of_event("first").unwrap().y.round(), p.grid_body.y.round() + 0.0);
+    }
+
+    fn agenda_rows(days: usize) -> Vec<AgendaRow> {
+        (0..days).flat_map(|i| [
+            AgendaRow { header: format!("Day {i}"), id: format!("h{i}"), title: format!("E{i}"), ..Default::default() },
+            AgendaRow { id: format!("x{i}"), title: format!("X{i}"), ..Default::default() },
+        ]).collect()
+    }
+
+    #[test]
+    fn the_agenda_scrolls_to_its_drawn_end_and_reads_on_only_there() {
+        let mut p = page();
+        p.apply_prefs(&prefs(), false);
+        p.set_view(View::Agenda);
+        // 20 days of two events, the first under its day's heading: 20 x (36 + 2 x 54)
+        p.agenda = agenda_rows(20);
+        drawn(&mut p);
+        let drawn_h = 20.0 * (36.0 + 2.0 * 54.0);
+        let max = drawn_h + 8.0 - (p.content.h - HEAD_H);
+        assert!((p.agenda_max() - max).abs() < 0.5, "{} vs {max}", p.agenda_max());
+        // the wheel stops at the drawn end (the headings counted) ...
+        assert!(matches!(p.wheel(0.0, 100_000.0), Act::Redraw));
+        assert!((p.scroll - max).abs() < 0.5);
+        // ... and only there free scrolling reads the next 30 days
+        assert!(matches!(p.wheel(0.0, 10.0), Act::Range));
+        assert_eq!(p.range().1 - p.range().0, Duration::days(2 * crate::calendar::AGENDA_DAYS));
+        // a short list: at its end at once
+        let mut q = page();
+        q.apply_prefs(&prefs(), false);
+        q.set_view(View::Agenda);
+        q.agenda = agenda_rows(1);
+        drawn(&mut q);
+        assert_eq!(q.agenda_max(), 0.0);
+    }
+
+    #[test]
+    fn the_preview_goes_with_the_pointer_and_waits_a_moment_for_it() {
+        let setup = || {
+            let mut p = page();
+            p.cals = cal_a();
+            p.occs = vec![ev("e", p.today, 9, 0, 60), ev("f", p.today, 14, 0, 60)];
+            p.apply_prefs(&CalPrefs { hover_delay: 0, ..prefs() }, false);
+            drawn(&mut p);
+            p
+        };
+        // leaving the window or losing the keyboard (the window calls leave for both)
+        let mut p = setup();
+        let r = p.rect_of_event("e").unwrap();
+        p.pointer_move(r.cx(), r.cy());
+        assert_eq!(p.peek.as_deref(), Some("e"));
+        assert!(p.leave());
+        assert_eq!(p.peek, None);
+        // a right-click
+        p.pointer_move(r.cx(), r.cy());
+        assert!(p.peek.is_some());
+        p.context(r.cx(), r.cy());
+        assert_eq!(p.peek, None);
+        p.close_ctx();
+        // off the event: the card stays for the grace, and stays while the pointer is on it
+        let mut p = setup();
+        p.pointer_move(r.cx(), r.cy());
+        drawn(&mut p);
+        let card = p.peek_rect.expect("the card");
+        let gap = (r.right() + card.x) / 2.0;
+        p.pointer_move(gap, card.cy());
+        assert_eq!(p.peek.as_deref(), Some("e"), "kept while the pointer crosses to the card");
+        assert_eq!(p.take_peek_arm(), Some(PEEK_GRACE_MS));
+        p.pointer_move(card.cx(), card.cy());
+        assert!(!p.peek_fire(), "on the card when the grace ends: it stays");
+        assert_eq!(p.peek.as_deref(), Some("e"));
+        // a press on the card selects its event
+        assert!(matches!(p.press(card.cx(), card.cy(), 1), Act::Select(id) if id == "e"));
+        assert_eq!(p.peek, None);
+        // off the card and away: gone when the grace ends
+        let mut p = setup();
+        p.pointer_move(r.cx(), r.cy());
+        drawn(&mut p);
+        p.pointer_move(5.0, 5.0);
+        assert_eq!(p.take_peek_arm(), Some(PEEK_GRACE_MS));
+        assert!(p.peek_fire());
+        assert_eq!(p.peek, None);
+        // agenda rows have the preview too
+        let mut p = page();
+        p.cals = cal_a();
+        p.apply_prefs(&CalPrefs { hover_delay: 0, ..prefs() }, false);
+        p.set_view(View::Agenda);
+        p.occs = vec![ev("e", p.today, 9, 0, 60)];
+        p.agenda = vec![AgendaRow { header: "Today".into(), id: "e".into(), title: "e".into(), ..Default::default() }];
+        drawn(&mut p);
+        let row = p.hits.iter().find(|(h, _)| *h == Hit::Row("e".into())).map(|(_, r)| *r).unwrap();
+        p.pointer_move(row.cx(), row.cy());
+        assert_eq!(p.peek.as_deref(), Some("e"));
+        drawn(&mut p);
+        let card = p.peek_rect.unwrap();
+        assert!(!overlaps(card, row), "the card is beside the row, not over it");
+    }
+
+    #[test]
+    fn hidden_days_never_hide_today_new_events_or_the_mini_months_choice() {
+        // Monday, Tuesday and Friday are working days; today (Wednesday 25 November) is on show anyway
+        let mut p = page();
+        p.cals = cal_a();
+        p.apply_prefs(&CalPrefs { hide_non_working: true, working: vec![1, 2, 5], ..prefs() }, false);
+        let wd: Vec<u32> = p.grid_days().iter().map(|d| d.weekday().num_days_from_sunday()).collect();
+        assert_eq!(wd, vec![1, 2, 3, 5], "today's Wednesday stays");
+        assert_eq!(p.hidden_hint().as_deref(), Some("Wed, Thu, Sat, Sun hidden"));
+        let mut w = page();
+        w.apply_prefs(&CalPrefs { hide_non_working: true, ..prefs() }, false);
+        assert_eq!(w.hidden_hint().as_deref(), Some("Weekends hidden"));
+        // New on a hidden anchor: the next shown day, or the first when none follows
+        let day = |d: u32| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+        let sat = day(28);
+        p.anchor = day(26);
+        assert!(matches!(p.key(&KeyName::Char('c'), Mods::default(), Some("c")), Act::New(t, _, _) if t.date() == day(27)));
+        p.anchor = sat;
+        assert!(matches!(p.key(&KeyName::Char('c'), Mods::default(), Some("c")), Act::New(t, _, _) if t.date() == day(23)));
+        p.anchor = p.today;
+        // the mini month: hidden days are not marked, and a click on one opens it as a Day
+        drawn(&mut p);
+        let cell = p.hits.iter().find(|(h, _)| *h == Hit::MiniDay(sat)).map(|(_, r)| *r).unwrap();
+        p.press(cell.cx(), cell.cy(), 1);
+        p.release(cell.cx(), cell.cy());
+        assert_eq!((p.view, p.anchor), (View::Day, sat));
+        // Shift+wheel steps over hidden days: the first column is always a shown one
+        let mut q = page();
+        q.apply_prefs(&CalPrefs { hide_non_working: true, ..prefs() }, false);
+        let mon = q.range().0;
+        q.wheel(FREE_STEP * 4.0, 0.0);
+        assert_eq!(q.range().0, mon + Duration::days(4), "Friday");
+        q.wheel(FREE_STEP, 0.0);
+        assert_eq!(q.range().0, mon + Duration::days(7), "over the weekend to Monday");
+        q.wheel(-FREE_STEP, 0.0);
+        assert_eq!(q.range().0, mon + Duration::days(4), "back over it to Friday");
+    }
+
+    #[test]
+    fn working_days_shade_only_a_real_choice_and_the_end_of_the_day_is_24_00() {
+        assert!(shades_days_off(&[1, 2, 3, 4, 5]));
+        assert!(!shades_days_off(&[]), "none chosen: no column shaded");
+        assert!(!shades_days_off(&[0, 1, 2, 3, 4, 5, 6]));
+        assert_eq!(fmt_hour(24, false), "24:00");
+        assert_eq!(fmt_hour(0, false), "00:00");
+        assert_eq!(fmt_hour(24, true), "12 AM");
+        let mut p = page();
+        p.apply_prefs(&CalPrefs { hour_from: 8, hour_to: 24, ..prefs() }, false);
+        p.all_hours = true;
+        drawn(&mut p);
+        let b = p.hits.iter().find(|(h, _)| *h == Hit::AllHours).map(|(_, r)| *r).unwrap();
+        assert_eq!(p.tip_at(b.cx(), b.cy()).unwrap().1, "Show 08:00\u{2013}24:00 only");
+    }
+
+    #[test]
+    fn coloured_text_reads_at_4_5_to_1_in_both_themes() {
+        let colours: Vec<Rgb> = EVENT_COLORS.iter().filter_map(|(_, h)| crate::calendar::hex_color(h)).map(rgb_of)
+            .chain([[0xea, 0xb3, 0x08], [0x22, 0xc5, 0x5e], [0xff, 0xff, 0x00], [0x00, 0x00, 0x80]]).collect();
+        for dark in [false, true] {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let bgs = [pal.page, mix(pal.page, pal.text, 0.03), pal.hover];
+            for c in &colours {
+                let t = readable_tint(*c, pal.text, &bgs);
+                for b in bgs { assert!(contrast(t, b) >= 4.5, "dark {dark}: {c:?} as {t:?} on {b:?} is {}", contrast(t, b)); }
+            }
+        }
     }
 }

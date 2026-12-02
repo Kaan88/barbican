@@ -163,6 +163,7 @@ impl Shell {
         self.cal_load(false);
         // the calendar settings may have changed while away (Settings is a view of its own)
         self.cal_sync();
+        if let Some(p) = self.cal.page.as_mut() { p.unpeek(); }
         self.focus.focus(Fid::Calendar);
     }
 
@@ -697,6 +698,11 @@ impl Shell {
         }
         let Some(page) = self.cal.page.as_mut() else { return false };
         let act = match *event {
+            // the pointer left the window, or the window lost the keyboard: no preview stays
+            Event::PointerLeave | Event::Focus(false) => {
+                if page.leave() { cx.request_redraw_all(); }
+                return false;
+            }
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw_all(); }
                 // Event hover preview: the delay runs on a timer (`peek_fire` when it is over)
@@ -726,10 +732,12 @@ impl Shell {
             }
             // winit's sign: positive moves the content down or right; the page takes later dates
             // and lower hours as positive
-            Event::Wheel { dx, dy, .. } if area.contains(self.pointer.0, self.pointer.1) => match page.wheel(-dx, -dy) {
+            // (over the views only: the sidebar's mini month and lists do not move the month)
+            Event::Wheel { dx, dy, .. } if f.content.contains(self.pointer.0, self.pointer.1) => match page.wheel(-dx, -dy) {
                 Act::None => return true,
                 a => a,
             },
+            Event::Wheel { .. } if area.contains(self.pointer.0, self.pointer.1) => return true,
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }

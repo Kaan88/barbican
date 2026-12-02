@@ -3419,7 +3419,12 @@ impl App for Shell {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
-            Some(Timer::CalPeek) => if self.cal.page.as_mut().is_some_and(|p| p.peek_fire()) { cx.request_redraw_all(); },
+            // the preview's wait or its grace ran out; a grace may hand over to another event's wait
+            Some(Timer::CalPeek) => {
+                let (changed, arm) = match self.cal.page.as_mut() { Some(p) => (p.peek_fire(), p.take_peek_arm()), None => (false, None) };
+                if let Some(ms) = arm { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }
+                if changed { cx.request_redraw_all(); }
+            }
             Some(Timer::Tip) => self.tip_tick(cx),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
