@@ -135,6 +135,7 @@ pub fn rail(item: RailItem, unread: i64) -> String {
         RailItem::Calendar => keyed("Calendar", Cmd::GoApp(1)),
         RailItem::Contacts => keyed("Contacts", Cmd::GoApp(2)),
         RailItem::Files => keyed("Files", Cmd::GoApp(3)),
+        RailItem::Admin => "Stalwart admin".into(),
         RailItem::Notifications => "Notifications".into(),
         RailItem::Settings => "Settings".into(),
         RailItem::Account => "Accounts".into(),

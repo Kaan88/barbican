@@ -388,7 +388,7 @@ impl Editor {
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(&pal);
         let a = Area::new(self.notes_rect, Face::Ui, text, p.scale);
-        self.notes.draw(p, a, &colors, on, true);
+        crate::ui::caret::draw_area(p, &mut self.notes, a, &colors, on, crate::ui::caret::on(on, nr));
         y = nr.bottom() + 14.0;
         // the address book and the groups
         let mut bx = x;
@@ -454,7 +454,7 @@ impl Editor {
         let on = focused && self.kb == Kb::Input(n);
         let inp = &mut self.inputs[n];
         inp.r = r;
-        field::draw(p, pal, r, &mut inp.f, field::Look { focused: on, ..Default::default() }, on);
+        field::draw(p, pal, r, &mut inp.f, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, r));
         hits.push((Hit::EdInput(n), r));
     }
 

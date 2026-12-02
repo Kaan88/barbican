@@ -33,6 +33,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(super::folder_menu::FCmd),
+    /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
+    Admin(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -849,8 +851,8 @@ impl Shell {
     }
 
     /// The tags as the mockup's flyout has them (kit mail-tag): a tick row per tag that keeps the
-    /// menu open (several tags in one visit), its colour dot (painted over a ring by
-    /// `paint_tag_dots`) and number key, then "Create tag" and "Manage tags". Checked where the
+    /// menu open (several tags in one visit), its colour dot (the toolkit's
+    /// `Lead::Dot` in the icon column, K-mail) and number key, then "Create tag" and "Manage tags". Checked where the
     /// first message has the tag (Bulwark's "Tag as...", numbered).
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
         let ids = self.targets(from_list);
@@ -864,9 +866,9 @@ impl Shell {
         let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).icon(icons::DOT);
+            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
             if i < 9 { it = it.hint((i + 1).to_string()); }
-            it.multi_check(on)
+            it.multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
         if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
@@ -916,21 +918,6 @@ impl Shell {
         self.act(cx, ids, &a);
         cx.request_redraw_all();
         true
-    }
-
-    /// The tag flyout's colour dots, over the ring each tag row has as its icon.
-    pub(super) fn paint_tag_dots(&self, p: &mut Painter) {
-        let Some(m) = self.menu.as_ref() else { return };
-        let defs = crate::tags::defs();
-        for (i, it) in m.items.iter().enumerate() {
-            let Pick::Do(Cmd::Mail(a)) = &it.id else { continue };
-            let Some(id) = a.strip_prefix("tag:").or_else(|| a.strip_prefix("untag:")) else { continue };
-            let Some(t) = defs.iter().find(|t| t.id == id) else { continue };
-            let c = crate::a11y::color(crate::tags::color_rgb(&t.color));
-            let r = m.row_rect(i);
-            // the icon column: 18 in for the mark, 20 more for the icon
-            p.rbox(Rect::new(r.x + 38.0 - 4.5, r.cy() - 4.5, 9.0, 9.0), 4.5, [(c >> 16) as u8, (c >> 8) as u8, c as u8]);
-        }
     }
 
     /// A mail command chosen from a menu.

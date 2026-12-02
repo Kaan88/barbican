@@ -176,7 +176,7 @@ impl Shell {
         }
         if f.rail.contains(x, y) {
             let unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
-            return layout::rail_items(f.rail, &self.m).into_iter().find(|(_, r)| r.contains(x, y))
+            return layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(_, r)| r.contains(x, y))
                 .and_then(|(i, r)| over(format!("{BESIDE}rail:{i:?}"), tip::rail(i, unread), r));
         }
         if let Some(Target::ToastClose(k)) = self.toast_at(x, y) {

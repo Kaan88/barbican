@@ -20,6 +20,7 @@
 //! * `desk`: the tray icon, taskbar badge and what a notification asks for (U5; run by
 //!   `window::system`).
 pub mod actions;
+pub mod admin_page;
 pub mod background;
 pub mod composer;
 mod confirm;
@@ -30,10 +31,12 @@ pub mod calendar_editor;
 pub mod demo_cal;
 pub mod task_panel;
 pub mod demo;
+pub mod demo_admin;
 pub mod demo_mock;
 pub mod desk;
 pub mod elevation;
 pub mod empty;
+pub mod caret;
 pub mod fieldstyle;
 pub mod fx;
 pub mod folder_tree;
@@ -78,6 +81,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     // toasts and the taskbar group under the installed app's id (a test run keeps out of it)
     #[cfg(windows)]
     if !crate::automation::enabled() { crate::platform::win::set_process_app_id(); }
+    // the toolkit's own shadows (toasts, the palette, the Settings dropdown, date pickers) at
+    // mdmail's strength, as `elevation` casts the rest
+    elevation::install();
     let shell = window::Shell::new(demo);
     let config = mdshared_ui::host::Config::new("mdmail")
         .size(SIZE.0, SIZE.1)

@@ -264,7 +264,7 @@ pub struct Look<'a> {
 }
 
 /// Draws the form in `area` (the window under the title row) and lays out its parts.
-pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>, anim: &mut mdshared_ui::anim::Animator, blink: Option<std::time::Duration>) {
+pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>) {
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
     let c = card(area, f.show_code, f.server_field());
@@ -302,7 +302,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         y += 20.0;
         let r = Rect::new(x, y, w, fh);
         let lk = field::Look { focused: focused(Part::Field(fld)), high_contrast: look.high_contrast, disabled: f.busy, ..field::Look::default() };
-        let caret = f.fields[fld as usize].0.field_mut().blink_caret(anim, ("signin", fld as usize), blink, look.caret_on && lk.focused);
+        let caret = !super::fieldstyle::selection_shown(&f.fields[fld as usize].0) && super::caret::on(look.caret_on && lk.focused, r);
         super::fieldstyle::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, look.ring, caret);
         f.parts.push((Part::Field(fld), r));
         if fld == Field::Password {

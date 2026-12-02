@@ -1,0 +1,26 @@
+# Admin action confirm (dark): the backdrop, the dialog's footer band at the kit's place.
+mock = "admin"
+demo = "mockups"
+theme = "dark"
+steps = ["admin open actions", "admin run ReloadTlsCertificates", "sleep 0.5"]
+
+[[probe]]
+id = "AD.backdrop"
+pkg = "AD"
+kind = "not-color"
+at = [700, 70]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "AD.dlg-foot"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 425
+from = 400
+to = 470
+token = "--popup-line"
+ctol = 6
+expect = 429
+tol = 3
