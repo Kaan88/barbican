@@ -246,6 +246,10 @@ impl Shell {
             return cx.request_redraw_all();
         }
         self.mailto = None;
+        self.choose_protocol(cx, url);
+    }
+
+    pub(super) fn choose_protocol(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
         if crate::protocol_links::ask_before_open() {
             self.ask_open(super::folder_menu::Ask::OpenLink(url));
         } else {

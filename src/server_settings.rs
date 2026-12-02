@@ -58,7 +58,6 @@ pub struct Cache {
     pub vac_off_failed: bool,
     pub scripts: Vec<Value>,
     pub script_text: String,
-    pub script_status: String,
     pub mailboxes: Vec<Value>,
     pub identities: Vec<Value>,
     /// Quota/get objects of the account (Account page, Storage usage).
@@ -89,10 +88,7 @@ pub struct Cache {
     /// The template the form edits, as it was loaded (its `updatedAt` is what a save checks).
     pub tpl_old: Option<Value>,
     pub rules: Vec<Value>,
-    pub external: String,
     pub rules_locked: bool,
-    /// The filter script's whole metadata (vacation, forward, audience kept on save).
-    pub filter_meta: Value,
     pub filters_loaded: bool,
     pub rule_editor: Option<crate::rule_settings::Editor>,
     pub sieve_ext: Vec<String>,
@@ -405,8 +401,13 @@ pub(crate) fn sel(key: &str, label: &str, opts: &[&str], idx: i32) -> SettingRow
 }
 
 /// Validate, upload and activate a Sieve script (shared by the rule editor and the raw editor).
-pub fn save_script(c: &Client, text: &str, scripts: &[Value]) -> Result<(), String> {
-    save_script_at(c, text, scripts, None)
+pub fn save_raw_script(c: &Client, text: &str, before: &str) -> Result<(), String> {
+    let script = read_filter_script(c)?;
+    if script.text != before { return Err("The script changed on the server. Reopen it to see the latest version.".into()); }
+    if standalone_vacation(&script.scripts) {
+        return Err("Turn off automatic replies before replacing the Sieve script with raw text.".into());
+    }
+    save_script_at(c, text, &script.scripts, Some(&script.state))
 }
 
 pub(crate) fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: Option<&str>) -> Result<(), String> {
@@ -417,7 +418,8 @@ pub(crate) fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: O
     if let Some(err) = v[0][1]["error"].as_object() {
         return Err(format!("Not saved: {}", err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script")));
     }
-    let existing = scripts.iter().find(|x| x["isActive"] == true).or(scripts.first()).and_then(|x| x["id"].as_str().map(String::from));
+    let existing = crate::vacation::target_script(scripts).and_then(|script| script["id"].as_str().map(String::from));
+    let updating = existing.clone();
     let mut args = match existing {
         Some(id) => json!({"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}),
         None => json!({"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}),
@@ -425,7 +427,11 @@ pub(crate) fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: O
     if let Some(state) = state { args["ifInState"] = json!(state); }
     let r = c.call(json!([["SieveScript/set", args, "s"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-    if r[0][1]["updated"].is_object() || r[0][1]["created"].is_object() { Ok(()) } else {
+    let saved = match updating {
+        Some(id) => r[0][1]["updated"].get(&id).is_some(),
+        None => r[0][1]["created"]["n"]["id"].is_string(),
+    };
+    if saved { Ok(()) } else {
         Err(format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
             .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null))))
     }
@@ -521,7 +527,7 @@ fn clear_vacation(k: &mut Cache) {
 }
 
 /// The out-of-office fields are loaded and belong to the account the pages are for.
-fn vac_current(k: &Cache) -> bool { k.vacation.is_some() && !k.vac_account.is_empty() && k.vac_account == k.account }
+pub(crate) fn vac_current(k: &Cache) -> bool { k.vacation.is_some() && !k.vac_account.is_empty() && k.vac_account == k.account }
 
 fn vac_dirty(k: &Cache) -> bool { k.vac_reply_dirty || k.vac_forward_dirty || k.vac_audience_dirty.is_some() || k.vac_sync_dirty }
 
@@ -565,6 +571,24 @@ pub(crate) struct FilterScript {
     pub extensions: Vec<String>,
 }
 
+fn standalone_vacation(scripts: &[Value]) -> bool {
+    scripts.iter().any(|s| s["name"] == crate::vacation::VACATION_SCRIPT_NAME && s["isActive"] == true)
+}
+
+impl FilterScript {
+    pub(crate) fn save_rules(&self, c: &Client, parsed: &crate::sieve::Parsed, rules: &[Value]) -> Result<(), String> {
+        let mut metadata = crate::sieve::with_rules(&parsed.metadata, rules);
+        if standalone_vacation(&self.scripts) {
+            if !self.extensions.iter().any(|ext| ext == "include") {
+                return Err("This server cannot combine filters with automatic replies while the reply is on.".into());
+            }
+            metadata["includeVacation"] = json!(true);
+        }
+        let text = crate::sieve::generate_meta(&metadata, &parsed.external, &self.extensions);
+        save_script_at(c, &text, &self.scripts, Some(&self.state))
+    }
+}
+
 pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
     let acc = c.account_for(SIEVE_CAP);
     let r = c.call(json!([["SieveScript/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "blobId", "isActive"]}, "s"]]))?;
@@ -572,7 +596,7 @@ pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
     if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
     let scripts = reply[1]["list"].as_array().ok_or("The server did not return its rules.")?.clone();
     let state = reply[1]["state"].as_str().ok_or("The server did not return the filter state.")?.to_string();
-    let text = match scripts.iter().find(|x| x["isActive"] == true).or(scripts.first()) {
+    let text = match crate::vacation::target_script(&scripts) {
         Some(active) => {
             let blob = active["blobId"].as_str().ok_or("The server did not return the script contents.")?;
             String::from_utf8(c.download_from(&acc, blob, "script.sieve", "application/sieve")?)
@@ -602,9 +626,7 @@ pub(crate) fn update_rules(c: &Client, cache: &Shared, base: &Value, change: imp
         }
         let changed = change(rules);
         if changed == *rules { return Ok(()); }
-        let metadata = crate::sieve::with_rules(&parsed.metadata, &changed);
-        let text = crate::sieve::generate_meta(&metadata, &parsed.external, &script.extensions);
-        save_script_at(c, &text, &script.scripts, Some(&script.state))
+        script.save_rules(c, &parsed, &changed)
     })
 }
 
@@ -679,9 +701,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 k.sieve_ext = extensions;
                 k.scripts = scripts;
                 k.rules = p.metadata["rules"].as_array().cloned().unwrap_or_default();
-                k.external = p.external;
                 k.rules_locked = p.locked;
-                k.filter_meta = p.metadata;
                 k.script_text = text;
                 drop(k);
                 // folders for the rule editor's move / copy targets
@@ -840,9 +860,6 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
                 out.push(row("empty", "", "No rules yet", "Add a rule to act on incoming mail.", "filter", false));
             }
-            if !k.script_status.is_empty() {
-                out.push(row("value", "", &k.script_status, "", "", false));
-            }
             if k.rules_locked {
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else if k.filters_loaded || k.demo || k.rule_editor.is_some() {
@@ -850,8 +867,10 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
             if k.rule_editor.is_some() { return Some(out); }
             out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
-            if let Some(active) = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()) {
-                out.push(row("value", "", &format!("Active script: {active}"), "", "", false));
+            if let Some(script) = crate::vacation::target_script(&k.scripts) {
+                let label = if script["isActive"] == true { "Active script" } else { "Rules script" };
+                let name = script["name"].as_str().unwrap_or("Sieve");
+                out.push(row("value", "", &format!("{label}: {name}"), "", "", false));
             } else if k.error.is_empty() {
                 out.push(row("empty", "", "No active script", "Edit the script to write your own mail rules.", "doc", false));
             }
@@ -1385,6 +1404,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         }
     }
     if let Some(field) = key.strip_prefix("server.rule.") {
+        let tags = if field == "new" || field.starts_with("edit:") { crate::tags::defs() } else { vec![] };
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = field.strip_prefix("delete:") {
             if !confirmed || k.rules_locked || !k.filters_loaded { return None; }
@@ -1395,7 +1415,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
                 Ok(())
             }));
         }
-        return crate::rule_settings::press(&mut k, field);
+        return crate::rule_settings::press(&mut k, field, tags);
     }
     // the New template form opens on this page only (nothing goes to the server)
     if key == "server.tpl.new" {
@@ -1533,7 +1553,7 @@ fn vacation_template_rows(k: &Cache, v: &Value, out: &mut Vec<SettingRow>) {
     if let Some((subject, body)) = crate::vacation::message_template(index, v) {
         let body = body.replace("\n\n", " ");
         if k.demo {
-            out.push(row("section", "", subject, &body, "", false));
+            out.push(row("section", "", "Template preview", &format!("{subject} · {body}"), "", false));
         } else {
             out.push(row("button", "server.vacation.useTemplate", "Replace the saved subject and message", &body, "Use template", false));
         }

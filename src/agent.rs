@@ -352,14 +352,8 @@ fn exec(name: &str, a: &Value, c: &Client, ctx: &Ctx, host: &dyn Host) -> Result
             Ok(format!("Active script \"{}\":\n{text}", s(active, "name")))
         }
         "add_filter_rule" | "remove_filter_rule" => {
-            let sacc = c.account_for("urn:ietf:params:jmap:sieve");
-            let r = c.call(json!([["SieveScript/get", {"accountId": sacc, "ids": null, "properties": ["id", "name", "blobId", "isActive"]}, "s"]]))?;
-            let scripts = r[0][1]["list"].as_array().cloned().unwrap_or_default();
-            let text = match scripts.iter().find(|x| x["isActive"] == true).or(scripts.first()).and_then(|x| x["blobId"].as_str()) {
-                Some(b) => String::from_utf8_lossy(&c.download(b, "script.sieve", "application/sieve")?).to_string(),
-                None => String::new(),
-            };
-            let p = crate::sieve::parse(&text);
+            let script = crate::server_settings::read_filter_script(c)?;
+            let p = crate::sieve::parse(&script.text);
             if p.locked { return Err("The filter script looks edited by hand (Bulwark would not rewrite it either); change it in the script editor.".into()); }
             let mut rules = p.metadata["rules"].as_array().cloned().unwrap_or_default();
             if name == "add_filter_rule" {
@@ -378,10 +372,7 @@ fn exec(name: &str, a: &Value, c: &Client, ctx: &Ctx, host: &dyn Host) -> Result
                 rules.retain(|r| r["name"].as_str().map(|n| n.to_lowercase()) != Some(want.clone()));
                 if rules.len() == before { return Err(format!("No rule named \"{}\".", s(a, "name"))); }
             }
-            let ext: Vec<String> = c.session["capabilities"]["urn:ietf:params:jmap:sieve"]["sieveExtensions"].as_array()
-                .or(c.session["accounts"][&sacc]["accountCapabilities"]["urn:ietf:params:jmap:sieve"]["sieveExtensions"].as_array())
-                .map(|x| x.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-            crate::server_settings::save_script(c, &crate::sieve::generate_meta(&crate::sieve::with_rules(&p.metadata, &rules), &p.external, &ext), &scripts)?;
+            script.save_rules(c, &p, &rules)?;
             Ok(if name == "add_filter_rule" { "Rule added.".into() } else { "Rule removed.".into() })
         }
         "change_setting" => {

@@ -561,7 +561,7 @@ impl Page {
             FormValue::Text(t) => json!(t),
         };
         let server = r.kind == "rule" || r.key.starts_with("server.");
-        if server && self.waits_for_server() {
+        if server && self.waits_for_key(&r.key) {
             self.load();
             return Act::Say(SERVER_WAIT.into());
         }
@@ -645,6 +645,23 @@ impl Page {
 
     /// A live page whose server data has not been read since it was shown.
     pub fn waits_for_server(&self) -> bool { self.srv.is_some() && !self.server_ready }
+
+    pub fn waits_for_key(&self, key: &str) -> bool {
+        if !self.waits_for_server() { return false; }
+        if key.starts_with("server.rule.") || key == "server.sieve.text" {
+            return !self.srv.as_ref().is_some_and(|c| {
+                let k = c.lock().unwrap_or_else(|e| e.into_inner());
+                k.filters_loaded || k.demo
+            });
+        }
+        if key.starts_with("server.vacation.") {
+            return !self.srv.as_ref().is_some_and(|c| {
+                let k = c.lock().unwrap_or_else(|e| e.into_inner());
+                k.demo || crate::server_settings::vac_current(&k)
+            });
+        }
+        true
+    }
 
     /// Opens the editor of row `i` when it is a multi-line row (the automation's `lines N`).
     pub fn open_lines(&mut self, i: usize) -> Act {

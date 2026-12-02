@@ -582,7 +582,7 @@ pub const PAGES: [PageDef; 15] = [
     PageDef { id: "privacy", label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
     PageDef { id: "reading", label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
     PageDef { id: "composing", label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
-    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
+    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("filters"), all("vacation")], aliases: &["vacation", "filters"] },
     PageDef { id: "folders", label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
     PageDef { id: "calendar", label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
     PageDef { id: "contacts", label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
@@ -1160,7 +1160,7 @@ impl Settings {
                 let choices = option_override("protocolOpenMode").unwrap_or_default();
                 let open = self.str("protocolOpenMode", "active-session");
                 let selected = usize::from(open == "new-tab") as i32;
-                out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail receives a mail or calendar link from another app.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
+                out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail opens an email or calendar link.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
                 out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Set mdmail as the app for webcal links and iCalendar files.", "Set as default"));
                 if crate::mailto::is_default() {
                     out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
@@ -1199,7 +1199,8 @@ impl Settings {
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
-                    out.insert(0, toggle(crate::notify::DEVICE_KEY, "Turn on for this device", "Show mdmail desktop notifications on this computer.", self.bool(crate::notify::DEVICE_KEY, true)));
+                    out.push(row("section", "", "This PC", ""));
+                    out.push(toggle(crate::notify::DEVICE_KEY, "Turn on for this device", "Shows system notifications on this PC. Each device keeps its own setting.", self.bool(crate::notify::DEVICE_KEY, true)));
                     // mdmail's own: Windows can show a toast on the lock screen
                     let at = out.iter().position(|r| r.key == "emailNotificationSound").map_or(out.len(), |i| i + 1);
                     out.insert(at, toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",

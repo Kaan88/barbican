@@ -105,9 +105,9 @@ impl Shell {
             let Some(save) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| l.saving.clone()) else { return };
             let text = value.as_str().unwrap_or_default().to_string();
             let saved = text.clone();
-            self.settings_server_job(Box::new(move |c, cache| {
-                let scripts = cache.lock().unwrap_or_else(|e| e.into_inner()).scripts.clone();
-                crate::server_settings::save_script(c, &text, &scripts)
+            let before = self.settings_page.as_ref().and_then(|p| p.rows.iter().find(|r| r.key == key)).map(|r| r.text.clone()).unwrap_or_default();
+            self.settings_server_job(Box::new(move |c, _| {
+                crate::server_settings::save_raw_script(c, &text, &before)
             }), Some((saved, save)));
             return;
         }
@@ -309,7 +309,7 @@ impl Shell {
         match key {
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
-                if page.waits_for_server() { self.status = sp::SERVER_WAIT.into(); return; }
+                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.into(); return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
@@ -411,7 +411,7 @@ impl Shell {
                 }
             }
             k if k.starts_with("server.") => {
-                let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_server());
+                let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
                 // Demo snapshots can show the confirmation even though there is no live write.
                 let prompt = self.settings_page.as_ref().filter(|_| !waiting || matches!(self.session, Session::Demo { .. })).and_then(|p| p.srv.as_ref()).and_then(|cache| {
                     let (title, body) = crate::server_settings::delete_prompt(k, cache)?;

@@ -20,6 +20,7 @@ pub struct Editor {
     from: String,
     until: String,
     folders: Vec<(String, String)>,
+    tags: Vec<crate::tags::TagDef>,
     extensions: Vec<String>,
     pending: bool,
     message: String,
@@ -28,7 +29,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    fn new(base: Value, k: &Cache) -> Self {
+    fn new(base: Value, k: &Cache, tags: Vec<crate::tags::TagDef>) -> Self {
         let folders = fx::folder_paths(&k.mailboxes);
         let (conditions, actions) = fx::editor_rows(&base, &folders);
         Self {
@@ -39,7 +40,7 @@ impl Editor {
             spam: base["includeSpam"] == true,
             from: fx::local_day(&base["activeFrom"]),
             until: fx::local_day(&base["activeUntil"]),
-            base, conditions, actions, folders,
+            base, conditions, actions, folders, tags,
             extensions: k.sieve_ext.clone(),
             pending: false, message: String::new(), scan: None, token: Arc::new(()),
         }
@@ -51,6 +52,16 @@ impl Editor {
         let mut rule = fx::build_rule(&self.base, self.id(), &self.name, self.any, &self.conditions,
             &self.actions, &self.folders, self.stop, self.spam, &self.from, &self.until)?;
         rule["enabled"] = json!(self.enabled);
+        // The form displays a comma-separated list. Preserve an unedited string with a
+        // literal comma, or any other existing representation, as the sender intended it.
+        let original = fx::conds_of(&self.base);
+        let original = original.iter().zip(self.base["conditions"].as_array().into_iter().flatten());
+        let saved = rule["conditions"].as_array_mut().expect("built conditions");
+        for (value, condition) in saved.iter_mut().zip(&self.conditions) {
+            if let Some((_, raw)) = original.clone().find(|(old, _)| *old == condition) {
+                *value = raw.clone();
+            }
+        }
         // Opening a rule created elsewhere must not round its exact active period to local days.
         for (key, day) in [("activeFrom", &self.from), ("activeUntil", &self.until)] {
             if let Some(value) = self.base.get(key).filter(|v| fx::local_day(v) == *day) {
@@ -76,6 +87,48 @@ impl Editor {
         self.message.clear();
         self.scan = None;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_editor_uses_the_advertised_actions_and_builds_every_entered_row() {
+        let mut k = Cache { filters_loaded: true, ..Cache::default() };
+        assert!(press(&mut k, "new", vec![]).is_none());
+        let mut shown = Vec::new();
+        rows(&k, &mut shown);
+        let offered = &shown.iter().find(|r| r.key == "server.rule.action.kind:0").unwrap().options;
+        assert!(!offered.iter().any(|s| s.contains("Reject")));
+        let editor = k.rule_editor.as_mut().unwrap();
+        edit(editor, "condition.field:0", &json!(4));
+        edit(editor, "condition.header:0", &json!("List-Id"));
+        edit(editor, "condition.value:0", &json!("invoices"));
+        editor.buttons("condition.add");
+        edit(editor, "condition.value:1", &json!("billing@example.test"));
+        edit(editor, "action.kind:0", &json!(3));
+        editor.buttons("action.add");
+        edit(editor, "action.kind:1", &json!(4));
+        let rule = editor.build().unwrap();
+        assert_eq!(rule["conditions"][0]["headerName"], "List-Id");
+        assert_eq!(rule["conditions"].as_array().unwrap().len(), 2);
+        assert_eq!(rule["actions"], json!([{"type":"mark_read"},{"type":"star"}]));
+    }
+
+    #[test]
+    fn a_name_change_keeps_the_existing_condition_value_and_period() {
+        let k = Cache::default();
+        let base = json!({"id":"r", "name":"Old", "activeFrom":"2026-12-05T15:37:00Z",
+            "conditions":[{"field":"subject", "comparator":"contains", "value":"literal, comma"}],
+            "actions":[{"type":"mark_read"}]});
+        let mut e = Editor::new(base.clone(), &k, vec![]);
+        edit(&mut e, "name", &json!("New"));
+        let saved = e.build().unwrap();
+        assert_eq!(saved["name"], "New");
+        assert_eq!(saved["conditions"], base["conditions"]);
+        assert_eq!(saved["activeFrom"], base["activeFrom"]);
     }
 }
 
@@ -165,7 +218,15 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
                 let selected = e.folders.iter().position(|f| f.0 == a.mailbox).map_or(0, |n| n + 1);
                 out.push(choice(&format!("action.folder:{i}"), "Folder", &options, selected));
             }
-            "tag" => out.push(text(&format!("action.value:{i}"), "Tag keyword", "Enter the tag’s mail keyword.", &a.value)),
+            "tag" => {
+                let mut options = vec!["Choose a tag"];
+                options.extend(e.tags.iter().map(|tag| tag.label.as_str()));
+                let index = e.tags.iter().position(|tag| tag.id == a.value).map_or(0, |n| n + 1);
+                if index == 0 && !a.value.is_empty() {
+                    out.push(text(&format!("action.value:{i}"), "Saved tag keyword", "This tag is absent from your tag list.", &a.value));
+                }
+                out.push(choice(&format!("action.tag:{i}"), "Tag", &options, index));
+            }
             "address" => {
                 out.push(text(&format!("action.value:{i}"), "Forward to", "", &a.value));
                 out.push(toggle(&format!("action.keep:{i}"), "Keep a copy", "", a.keep_copy));
@@ -221,6 +282,7 @@ pub fn edit(e: &mut Editor, key: &str, value: &Value) {
                         if a.kind != fx::ACTS[i].0 { *a = Act { kind: fx::ACTS[i].0.into(), ..Act::default() }; }
                     },
                     "folder" => a.mailbox = idx.checked_sub(1).and_then(|i| e.folders.get(i)).map(|f| f.0.clone()).unwrap_or_default(),
+                    "tag" => a.value = idx.checked_sub(1).and_then(|i| e.tags.get(i)).map(|tag| tag.id.clone()).unwrap_or_default(),
                     "keep" => a.keep_copy = on,
                     "value" => a.value = value_text(),
                     _ => {}
@@ -244,13 +306,13 @@ pub fn edit(e: &mut Editor, key: &str, value: &Value) {
     e.scan = None;
 }
 
-pub fn press(k: &mut Cache, key: &str) -> Option<Job> {
+pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option<Job> {
     if k.rules_locked || !(k.filters_loaded || k.demo) { return None; }
     if key == "new" || key.starts_with("edit:") {
         let base = if let Some(id) = key.strip_prefix("edit:") {
             k.rules.iter().find(|r| r["id"] == id)?.clone()
         } else { Value::Null };
-        k.rule_editor = Some(Editor::new(base, k));
+        k.rule_editor = Some(Editor::new(base, k, tags));
         return None;
     }
     let e = k.rule_editor.as_mut()?;

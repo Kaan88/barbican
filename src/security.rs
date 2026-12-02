@@ -722,6 +722,9 @@ const ENCRYPT_WARNING: &str = "Mail stored encrypted can only be read with your 
 pub fn button(st: &mut State, what: &str) -> Option<Job> { button_at(st, what, std::time::Instant::now()) }
 
 fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job> {
+    if st.busy && matches!(what, "app.create" | "key.create" | "pk.add") {
+        return refuse(st, "Wait for the previous action to finish.");
+    }
     // a second press confirms, but not within a double click; any other press cancels the wait
     let key = format!("server.sec.{what}");
     let pending = std::mem::take(&mut st.confirm);
