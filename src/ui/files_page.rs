@@ -12,6 +12,7 @@
 //! Public share links wait for the plugin system: [`public_link_available`] is the hook, and
 //! the "Get public link" tool appears (and [`Act::PublicLink`] is sent) only when it says yes.
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::layout;
 use super::metrics::Metrics;
@@ -642,7 +643,7 @@ impl Page {
             match name {
                 KeyName::Enter => return self.commit_edit(),
                 KeyName::Escape => { self.edit = None; return Act::Redraw; }
-                _ => return match e.field.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
+                _ => return match e.field.key_pass(name, mods, typed) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
             }
         }
         // the Move list has the keys while it is open (the rows under it are hidden)
@@ -1504,12 +1505,17 @@ mod tests {
         p.refresh();
         assert_eq!(p.tool(Tool::NewFolder), Act::Redraw);
         let ctrl = Mods { ctrl: true, ..Mods::default() };
+        // nothing typed yet: Ctrl+Z is not the field's (the window's own goes on: a held send)
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::None);
+        assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::None);
         for c in "Photos".chars() { p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
         assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
         assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Redraw);
         assert_eq!(p.edit.as_ref().unwrap().field.text(), "");
         assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::Redraw);
         assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
+        // nothing left to redo: Ctrl+Y goes on
+        assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::None);
     }
 
     #[test]

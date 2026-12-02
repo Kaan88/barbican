@@ -4,6 +4,7 @@
 //! against the last one written, so only what changed is sent. Choices write at once; text
 //! (title, a step, notes) writes when it is left (Enter, another place pressed, the panel closed).
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::metrics::Metrics;
 use crate::cal_extra::{self, TaskForm, TaskItem};
@@ -342,12 +343,12 @@ impl TaskPanel {
         match self.focus {
             PFoc::Title => match name {
                 KeyName::Enter | KeyName::Escape => { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
-                _ => { let _ = self.title.key(name, mods, typed, true, false); }
+                _ => { let _ = self.title.key_pass(name, mods, typed); }
             },
             PFoc::Step => match name {
                 KeyName::Enter => { self.adding = true; self.commit_step_text(); return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
                 KeyName::Escape => { self.adding = false; self.step_field.field_mut().set_text(""); self.focus = PFoc::None; }
-                _ => { let _ = self.step_field.key(name, mods, typed, true, false); }
+                _ => { let _ = self.step_field.key_pass(name, mods, typed); }
             },
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::DueTime => { let o = self.due.time_key(name, mods); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }

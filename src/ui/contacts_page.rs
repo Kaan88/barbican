@@ -8,6 +8,7 @@
 
 pub mod editor;
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::layout;
 use super::skeleton;
@@ -739,7 +740,7 @@ impl Page {
         }
         if let Some((_, f, i)) = self.name_edit.as_mut() {
             let r = self.name_rect;
-            match f.on_event(cx, i, r, keyed && self.kb == Kb::Name, event) {
+            match f.on_event_pass(cx, i, r, keyed && self.kb == Kb::Name, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Name; cx.request_redraw_all(); return true; }
                 o if o.taken() => return true,
                 _ => {}
@@ -747,7 +748,7 @@ impl Page {
         }
         if self.gdata.is_some() {
             let r = self.gadd_rect;
-            match self.group_add.on_event(cx, &mut self.group_add_input, r, keyed && self.kb == Kb::GroupAdd, event) {
+            match self.group_add.on_event_pass(cx, &mut self.group_add_input, r, keyed && self.kb == Kb::GroupAdd, event) {
                 FieldOutcome::Focus => { self.kb = Kb::GroupAdd; cx.request_redraw_all(); return true; }
                 FieldOutcome::Edited => { self.suggest_at = 0; return true; }
                 o if o.taken() => return true,
@@ -756,7 +757,7 @@ impl Page {
         }
         if !self.editing() {
             let r = self.search_rect;
-            match self.search.on_event(cx, &mut self.search_input, r, keyed && self.kb == Kb::Search, event) {
+            match self.search.on_event_pass(cx, &mut self.search_input, r, keyed && self.kb == Kb::Search, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Search; cx.request_redraw_all(); return true; }
                 FieldOutcome::Edited => {
                     let q = self.search.text().to_string();

@@ -28,6 +28,8 @@ pub const HIGH: f32 = 1.0;
 /// The inline composer card on a light page: drawn at .4 of the old strength, which the old
 /// truncating shadow made about half as dark as the shadow at 1 (and the whole of it on a dark
 /// page, [`CARD_DARK`]); the toolkit's exact shadow at these factors keeps that look.
+/// RE-MEASURE at the toolkit's shadow fix batch (a strength other than 1 changes curve there):
+/// the test `the_toolkit_shadow_matches_the_box_share_mdmail_drew` says whether 0.5 still holds.
 pub const CARD: f32 = 0.5;
 /// The inline composer card on a dark page (see [`CARD`]).
 pub const CARD_DARK: f32 = 1.0;
@@ -101,10 +103,32 @@ mod tests {
         sum
     }
 
-    /// The toolkit's shadow at step `k` under the global scale. Tests keep the toolkit's scale at
-    /// 1 (it is process-wide; `install` runs only in the window), and the toolkit multiplies the
-    /// two, so the scale goes into the step.
-    fn toolkit(p: &mut Painter, r: Rect, radius: f32, dark: bool, k: f32) { p.shadow_with(r, radius, dark, k * SHADOW_SCALE); }
+    /// The toolkit's shadow scale is one process-wide knob (`gfx::set_shadow_scale`, which
+    /// `install` sets in the window). A test that measures under it holds this guard: it sets the
+    /// scale, keeps every other such test out while it draws, and puts 1 back when it goes. Tests
+    /// that do not draw shadows to measure them never hold it.
+    struct Scale(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    static SCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl Scale {
+        fn set(k: f32) -> Scale {
+            let g = SCALE.lock().unwrap_or_else(|e| e.into_inner());
+            mdshared_ui::gfx::set_shadow_scale(k);
+            Scale(g)
+        }
+    }
+
+    impl Drop for Scale {
+        fn drop(&mut self) { mdshared_ui::gfx::set_shadow_scale(1.0); }
+    }
+
+    /// Darkness of `draw` with the toolkit's global scale at `scale` (the real knob, as the window
+    /// runs: `install`).
+    fn under(scale: f32, bg: u8, draw: impl Fn(&mut Painter, Rect)) -> i64 {
+        let _g = Scale::set(scale);
+        darkness(bg, draw)
+    }
 
     const LIGHT: [u8; 3] = [233, 250, 255];
     const DARK: [u8; 3] = [32, 40, 46];
@@ -113,8 +137,8 @@ mod tests {
     fn the_toolkit_shadow_at_the_scale_is_that_share_of_the_shadow_at_one() {
         for (dark, bgs) in [(false, LIGHT), (true, DARK)] {
             for bg in bgs {
-                let one = darkness(bg, |p, r| p.shadow_with(r, 8.0, dark, 1.0));
-                let now = darkness(bg, |p, r| toolkit(p, r, 8.0, dark, MID));
+                let one = under(1.0, bg, |p, r| mid(p, r, 8.0, dark));
+                let now = under(SHADOW_SCALE, bg, |p, r| mid(p, r, 8.0, dark));
                 let ratio = now as f32 / one as f32;
                 assert!((ratio - SHADOW_SCALE).abs() <= 0.03, "dark {dark} bg {bg}: ratio {ratio}");
             }
@@ -133,14 +157,15 @@ mod tests {
         };
         for (dark, bgs) in [(false, LIGHT), (true, DARK)] {
             for bg in bgs[..2].iter().copied() {
-                close(darkness(bg, |p, r| toolkit(p, r, 8.0, dark, MID)), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, 1.0, SHADOW_SCALE)), 0.03, &format!("popup dark {dark} bg {bg}"));
+                close(under(SHADOW_SCALE, bg, |p, r| mid(p, r, 8.0, dark)), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, 1.0, SHADOW_SCALE)), 0.03, &format!("popup dark {dark} bg {bg}"));
                 // the composer card: the old .4 step, at the factors that keep its look
-                close(darkness(bg, |p, r| toolkit(p, r, 8.0, dark, if dark { CARD_DARK } else { CARD })), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, 0.4, SHADOW_SCALE)), 0.03, &format!("card dark {dark} bg {bg}"));
+                close(under(SHADOW_SCALE, bg, |p, r| card(p, r, 8.0, dark)), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, 0.4, SHADOW_SCALE)), 0.03, &format!("card dark {dark} bg {bg}"));
             }
         }
         // a dialog's shadow, twice on a dark page (the toolkit's dialog card and mdmail's old one)
         for bg in DARK {
-            let tk = darkness(bg, |p, r| { toolkit(p, r, 10.0, true, 1.0); toolkit(p, r, 10.0, true, 1.0); });
+            // the toolkit's dialog card casts its shadow twice on a dark page, under its frame
+            let tk = under(SHADOW_SCALE, bg, |p, r| { p.shadow_with(r, 10.0, true, 1.0); p.shadow_with(r, 10.0, true, 1.0); });
             let old = darkness(bg, |p, r| { old_cast(p, r, 10.0, true, 1.0, SHADOW_SCALE); old_cast(p, r, 10.0, true, 1.0, SHADOW_SCALE); });
             close(tk, old, 0.07, &format!("dialog bg {bg}"));
         }
@@ -148,6 +173,6 @@ mod tests {
 
     #[test]
     fn the_inline_card_keeps_a_shadow_in_light() {
-        assert!(darkness(251, |p, r| card(p, r, 8.0, false)) > 0);
+        assert!(under(SHADOW_SCALE, 251, |p, r| card(p, r, 8.0, false)) > 0);
     }
 }

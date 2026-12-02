@@ -4,6 +4,7 @@
 //! Discard, Close, and quitting with a composer open. The composer itself is `ui::composer`;
 //! the rules are `compose` and `autosave`, as in the old app.
 
+use crate::ui::textin::UndoPass;
 use super::*;
 use crate::compose::{self, ComposeKind, SendCheck};
 use crate::recipients::Sources;
@@ -505,7 +506,7 @@ impl Shell {
             for fld in k.shown_fields() {
                 let Some(r) = k.rect(CPart::Field(fld)) else { continue };
                 let (field, input) = &mut k.fields[fld as usize];
-                let out = field.on_event(cx, input, r, focused == Some(CPart::Field(fld)), event);
+                let out = field.on_event_pass(cx, input, r, focused == Some(CPart::Field(fld)), event);
                 match out {
                     FieldOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Field(fld))); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                     FieldOutcome::Edited => {
@@ -524,7 +525,7 @@ impl Shell {
                 for (i, part) in [CPart::OverName, CPart::OverAddr].into_iter().enumerate() {
                     let r = over_rects[i];
                     let (ff, input) = &mut ov[i];
-                    match ff.on_event(cx, input, r, focused == Some(part), event) {
+                    match ff.on_event_pass(cx, input, r, focused == Some(part), event) {
                         FieldOutcome::Focus => { self.focus.focus(Fid::Comp(part)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                         FieldOutcome::Edited => { k.over_error = None; cx.request_redraw_all(); return true; }
                         o if o.taken() => return true,
@@ -535,7 +536,7 @@ impl Shell {
             if k.find.is_some() {
                 let r = k.rect(CPart::Find).unwrap_or_default();
                 let (ff, input) = k.find.as_mut().unwrap();
-                match ff.on_event(cx, input, r, focused == Some(CPart::Find), event) {
+                match ff.on_event_pass(cx, input, r, focused == Some(CPart::Find), event) {
                     FieldOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Find)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                     FieldOutcome::Edited => { k.find_edited(); cx.request_redraw_all(); return true; }
                     o if o.taken() => return true,

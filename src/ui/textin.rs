@@ -28,6 +28,43 @@ use mdshared_ui::textfield::{FieldInput, FieldOutcome, TextField};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::tokenfield::{self, TokenField};
 
+/// Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y that `f` has nothing to undo or redo for (no history yet, or
+/// undo off): not the field's. A one-line field with undo (K-undo) would take it and do nothing,
+/// so the window's own Ctrl+Z (a held send) never saw it: such a key goes on past the field.
+pub fn idle_undo_key(f: &TextField, name: &KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+    if !mods.ctrl || mods.alt { return false; }
+    match name {
+        KeyName::Char('z') if mods.shift => !f.can_redo(),
+        KeyName::Char('z') => !f.can_undo(),
+        KeyName::Char('y') if !mods.shift => !f.can_redo(),
+        _ => false,
+    }
+}
+
+/// [`idle_undo_key`] of a host event (a key press).
+pub fn idle_undo_event(f: &TextField, event: &Event) -> bool {
+    matches!(event, Event::Key(k) if k.name.as_ref().is_some_and(|n| idle_undo_key(f, n, k.mods)))
+}
+
+/// The routes of a one-line framed field that leave an idle undo key ([`idle_undo_key`]) to the
+/// page and the window: `FramedField::on_event` and `FramedField::key` otherwise.
+pub trait UndoPass {
+    fn on_event_pass<M: 'static>(&mut self, cx: &mut Cx<'_, M>, input: &mut FieldInput, r: Rect, focused: bool, event: &Event) -> FieldOutcome;
+    fn key_pass(&mut self, name: &KeyName, mods: mdshared_ui::keys::Mods, typed: Option<&str>) -> mdshared_ui::controls::field::Outcome;
+}
+
+impl UndoPass for FramedField {
+    fn on_event_pass<M: 'static>(&mut self, cx: &mut Cx<'_, M>, input: &mut FieldInput, r: Rect, focused: bool, event: &Event) -> FieldOutcome {
+        if focused && idle_undo_event(self.field(), event) { return FieldOutcome::Unused; }
+        self.on_event(cx, input, r, focused, event)
+    }
+
+    fn key_pass(&mut self, name: &KeyName, mods: mdshared_ui::keys::Mods, typed: Option<&str>) -> mdshared_ui::controls::field::Outcome {
+        if idle_undo_key(self.field(), name, mods) { return mdshared_ui::controls::field::Outcome::Unused; }
+        self.key(name, mods, typed, true, false)
+    }
+}
+
 /// A field's input: the rounded menu at the menu shadow (`elevation::menu_look`) and a host timer
 /// of its own, `name` (see [`timer_name`] for names made at run time).
 pub fn input(name: &'static str) -> FieldInput {

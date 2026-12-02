@@ -973,42 +973,46 @@ impl Shell {
         items
     }
 
-    /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays.
-    /// The row's id says what to do the next time: the other way round.
+    /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays. The
+    /// row's tick is what the press made of it (the menu turned it over): tagged when ticked.
     pub(super) fn menu_keep(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
         let ids = self.rx.menu_for.clone();
-        let now_on = self.menu.as_ref().and_then(|m| m.hover.and_then(|i| m.items.get(i))).is_some_and(|it| it.checked);
-        if let Pick::Do(Cmd::Mail(act)) = &a {
+        let mut ticked = None;
+        if let Some(m) = self.menu.as_mut() {
+            m.each_level(|lv| if ticked.is_none() { ticked = lv.items.iter().find(|it| it.id == a).map(|it| it.checked); });
+        }
+        if let (Pick::Do(Cmd::Mail(act)), Some(on)) = (&a, ticked) {
             if let Some((_, tag)) = act.split_once(':') {
-                let act = format!("{}:{tag}", if now_on { "tag" } else { "untag" });
-                self.act(cx, ids.clone(), &act);
-                // the next press does the opposite
-                if let Some(m) = self.menu.as_mut() {
-                    if let Some(i) = m.hover { if let Some(it) = m.items.get_mut(i) {
-                        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if now_on { "untag" } else { "tag" })));
-                    } }
-                }
+                self.act(cx, ids.clone(), &format!("{}:{tag}", if on { "tag" } else { "untag" }));
             }
         }
         self.rx.menu_for = ids;
+        self.sync_tag_rows();
         cx.request_redraw_all();
     }
 
-    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open; false when
-    /// the open menu has no such tag row.
+    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open (or the
+    /// Tag submenu, by the keys or the pointer resting on Tag): its tick says which way. False
+    /// when the open menu has no such tag row.
     pub(super) fn tag_toggle_at(&mut self, cx: &mut Cx<'_, Msg>, n: usize) -> bool {
         let ids = self.rx.menu_for.clone();
         let Some(m) = self.menu.as_mut() else { return false };
-        let Some(it) = m.items.get_mut(n) else { return false };
-        let Pick::Do(Cmd::Mail(a)) = it.id.clone() else { return false };
-        let Some((verb, tag)) = a.split_once(':') else { return false };
-        if verb != "tag" && verb != "untag" { return false; }
-        // the row's id is what to do now; the next press does the opposite
-        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if verb == "tag" { "untag" } else { "tag" })));
-        it.checked = verb == "tag";
-        self.act(cx, ids, &a);
+        let Some(act) = m.deepest_mut().items.get(n).and_then(tag_press) else { return false };
+        self.act(cx, ids.clone(), &act);
+        self.rx.menu_for = ids;
+        self.sync_tag_rows();
         cx.request_redraw_all();
         true
+    }
+
+    /// The tag rows of the open menu, at every level, as the messages it acts on have them now:
+    /// ticked where the first one has the tag, and the row's id the press that turns it over. A
+    /// Tag submenu opened again (it is made afresh from the menu's tree) shows the state too.
+    pub(super) fn sync_tag_rows(&mut self) {
+        let first = self.rx.menu_for.first().and_then(|i| mail::email(i));
+        let Some(m) = self.menu.as_mut() else { return };
+        let has = |tag: &str| first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true));
+        m.each_level(|lv| tick_tag_rows(lv, &has));
     }
 
     /// A mail command chosen from a menu.
@@ -1809,6 +1813,57 @@ fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcu
 pub(super) fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
     (!live.is_empty()).then_some(live)
+}
+
+/// The tag of a tag row's id (`tag:ID` or `untag:ID`), or `None` for any other row.
+fn tag_of(id: &Pick) -> Option<String> {
+    let Pick::Do(Cmd::Mail(a)) = id else { return None };
+    let (verb, tag) = a.split_once(':')?;
+    (verb == "tag" || verb == "untag").then(|| tag.to_string())
+}
+
+/// What a press on a tag row does, by its tick: untag a ticked tag, tag an unticked one.
+fn tag_press(it: &Item<Pick>) -> Option<String> {
+    let tag = tag_of(&it.id)?;
+    Some(format!("{}:{tag}", if it.checked { "untag" } else { "tag" }))
+}
+
+/// Brings the tag rows of `lv` to what the messages have (`has(tag)`): the tick, and the id the
+/// next press runs.
+fn tick_tag_rows(lv: &mut Menu<Pick>, has: &dyn Fn(&str) -> bool) {
+    for it in lv.items.iter_mut() {
+        let Some(tag) = tag_of(&it.id) else { continue };
+        let on = has(&tag);
+        it.checked = on;
+        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if on { "untag" } else { "tag" })));
+    }
+}
+
+#[cfg(test)]
+mod tag_row_tests {
+    use super::*;
+
+    /// A tick row says which way a press goes, and the rows follow the messages: a Tag submenu
+    /// made again shows the tags as they are now, and the number key after it acts by the tick.
+    #[test]
+    fn tag_rows_follow_the_messages_and_a_press_goes_by_the_tick() {
+        let row = |t: &str, on: bool| Item::new(Pick::Do(Cmd::Mail(format!("{}:{t}", if on { "untag" } else { "tag" }))), t.to_string());
+        let mut m = Menu::new(vec![row("work", false), row("home", false), Item::new(Pick::Do(Cmd::ManageTags), "Manage tags")], 0.0, 0.0, false);
+        // fresh from the tree (nothing ticked) while the message has "work": synced
+        tick_tag_rows(&mut m, &|t: &str| t == "work");
+        assert!(m.items[0].checked && !m.items[1].checked);
+        assert_eq!(tag_press(&m.items[0]).as_deref(), Some("untag:work"));
+        assert_eq!(tag_press(&m.items[1]).as_deref(), Some("tag:home"));
+        assert_eq!(tag_press(&m.items[2]), None, "not a tag row");
+        // a press turned the tick over (the menu does) without the id following: the tick decides
+        m.items[1].checked = true;
+        assert_eq!(tag_press(&m.items[1]).as_deref(), Some("untag:home"));
+        // both tagged now: the rows say so
+        tick_tag_rows(&mut m, &|_: &str| true);
+        assert!(m.items[0].checked && m.items[1].checked);
+        assert_eq!(m.items[1].id, Pick::Do(Cmd::Mail("untag:home".into())));
+        assert_eq!(m.items[2].id, Pick::Do(Cmd::ManageTags));
+    }
 }
 
 #[cfg(test)]

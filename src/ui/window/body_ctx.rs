@@ -235,6 +235,7 @@ impl Shell {
             if let Some(more) = self.body_message_items(&page, &ids) { items.extend(more); }
         }
         let mut m = WinMenu::tree(items, at, 240.0, cx.high_contrast());
+        // the line above the message's own rows (kept when the menu slides up: `winmenu::Refit`)
         if let Some(it) = m.items.get_mut(first_msg) { it.separator_before = true; }
         self.body.rows = m.items.iter().map(|i| (i.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), i.enabled)).collect();
         self.rx.menu_for = ids;

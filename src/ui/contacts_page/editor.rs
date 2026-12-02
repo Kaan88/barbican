@@ -6,6 +6,7 @@
 //! The text boxes are kept apart from the model (`inputs`) and are copied into it when a row is
 //! added or removed and when the form is saved.
 
+use crate::ui::textin::UndoPass;
 use super::{Hit, MenuCmd};
 use crate::contacts_x::{self, Field, Form, PhotoEdit};
 use crate::ui::icons;
@@ -263,7 +264,7 @@ impl Editor {
             let r = self.inputs[n].r;
             if r.w <= 0.0 && !on { continue; }
             let inp = &mut self.inputs[n];
-            match inp.f.on_event(cx, &mut inp.i, r, on, event) {
+            match inp.f.on_event_pass(cx, &mut inp.i, r, on, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Input(n); cx.request_redraw_all(); return true; }
                 o if o.taken() => { if o == FieldOutcome::Edited { self.inputs[n].f.clear_error(); } return true; }
                 _ => {}

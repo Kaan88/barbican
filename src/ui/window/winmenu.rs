@@ -66,7 +66,8 @@ impl WinMenu {
 
     /// [`tree`](Self::tree) hanging from `anchor` (a button), kept on screen.
     pub fn tree_around(nodes: Vec<MarkedNode<Pick>>, anchor: Rect, min_width: f32, high_contrast: bool) -> WinMenu {
-        let mut c = Cascade::new_marked(nodes, anchor).access_keys(true);
+        // Escape and Left act on what is open, not on a change the pointer still waits to make
+        let mut c = Cascade::new_marked(nodes, anchor).access_keys(true).keys_cancel_wait(true);
         if let Some(root) = c.menu_mut(0) {
             let taken = std::mem::replace(root, Menu::new(Vec::new(), 0.0, 0.0, false));
             *root = taken.min_width(min_width);
@@ -138,11 +139,38 @@ impl WinMenu {
             },
             WinMenu::Tree(c, _) => {
                 if *name == KeyName::Tab { return KeyOut::Close; }
+                // a key chooses the row that is lit: a change the pointer asked for and that still
+                // waits (resting in the aim triangle, crossing a row) is dropped first, so Enter
+                // never picks a row the pointer only passed over (Escape and Left do this
+                // themselves: `keys_cancel_wait`)
+                if matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_)) { c.cancel_wait(); }
                 match c.key(name) {
                     Outcome::Chosen(p) => KeyOut::Chose(p, c.keeps_open()),
                     Outcome::Close => KeyOut::Close,
                     _ => KeyOut::Taken,
                 }
+            }
+        }
+    }
+
+    /// Runs `f` on every open level, the root first: to bring rows up to date (the tag ticks).
+    pub fn each_level(&mut self, mut f: impl FnMut(&mut Menu<Pick>)) {
+        match self {
+            WinMenu::Flat(m) => f(m),
+            WinMenu::Tree(c, _) => {
+                for k in 0..c.depth() { if let Some(m) = c.menu_mut(k) { f(m); } }
+            }
+        }
+    }
+
+    /// The innermost open level (the tags while the Tag submenu is open, by the keys or by
+    /// the pointer resting on Tag): where the tag flyout's number keys act.
+    pub fn deepest_mut(&mut self) -> &mut Menu<Pick> {
+        match self {
+            WinMenu::Flat(m) => m,
+            WinMenu::Tree(c, _) => {
+                let k = c.depth().saturating_sub(1);
+                c.menu_mut(k).expect("a cascade has its root")
             }
         }
     }
@@ -172,8 +200,15 @@ impl WinMenu {
                     c.place_in(p, area);
                     let root = c.menu(0).map(|m| m.rect()).unwrap_or_default();
                     if root.y < r.at.1 - 0.5 && root.h > 0.0 {
-                        let y = (area.bottom() - 4.0 - root.h).max(area.y + 4.0).min(r.at.1);
-                        if let WinMenu::Tree(again, _) = WinMenu::tree_around(r.nodes, Rect::new(r.at.0, y, 0.0, 0.0), r.min_width, r.high_contrast) { *c = again; }
+                        // half a pixel more room than it needs, so it fits below the new point
+                        // whatever the float sum gives
+                        let y = (area.bottom() - 4.0 - root.h - 0.5).max(area.y + 4.0).min(r.at.1);
+                        if let WinMenu::Tree(mut again, _) = WinMenu::tree_around(r.nodes, Rect::new(r.at.0, y, 0.0, 0.0), r.min_width, r.high_contrast) {
+                            // the root's rows as the caller left them (a separator it added)
+                            let rows = c.menu(0).map(|m| m.items.clone());
+                            if let (Some(rows), Some(m)) = (rows, again.menu_mut(0)) { if rows.len() == m.items.len() { m.items = rows; } }
+                            *c = again;
+                        }
                     }
                 }
                 for k in 0..c.depth() {
@@ -275,6 +310,47 @@ mod tests {
         assert!(matches!(m.key(&KeyName::Escape), KeyOut::Close));
         // Tab closes it, as the window's plain menus
         assert!(matches!(m.key(&KeyName::Tab), KeyOut::Close));
+    }
+
+    /// With the tags open, the pointer crossing a row of the menu below them asks for a change
+    /// that waits (the hover delay). Enter then picks the lit tag, never the row the pointer
+    /// crossed (Delete here), and Escape closes only the tags.
+    #[test]
+    fn a_waiting_pointer_change_never_picks_the_row_for_a_key() {
+        let build = || {
+            let nodes = vec![
+                MarkedNode::submenu(Item::new(Pick::Do(Cmd::Tag), "&Tag"), vec![
+                    MarkedNode::new(Item::new(tag("work"), "Work").multi_check(false)),
+                ]),
+                MarkedNode::new(Item::new(Pick::Do(Cmd::Mail("delete".into())), "&Delete").danger()),
+            ];
+            WinMenu::tree(nodes, (10.0, 10.0), 200.0, false)
+        };
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let open = |m: &mut WinMenu, p: &mut Painter| {
+            m.draw(p, &mdshared_ui::theme::DARK, area, Look::ROUNDED, false);
+            for k in [KeyName::Down, KeyName::Right] { m.key(&k); }
+            m.draw(p, &mdshared_ui::theme::DARK, area, Look::ROUNDED, false);
+            assert_eq!(m.depth_open(), 2);
+            // the pointer onto Delete, in the root: a change that waits
+            let r = m.root().row_rect(1);
+            let now = Instant::now();
+            let _ = m.route_pointer(r.cx(), r.cy(), now);
+            assert!(m.deadline().is_some(), "the change waits for the delay");
+        };
+        let mut m = build();
+        open(&mut m, &mut p);
+        match m.key(&KeyName::Enter) {
+            KeyOut::Chose(id, keep) => { assert_eq!(id, tag("work"), "the lit tag, not Delete"); assert!(keep); }
+            _ => panic!("Enter chose nothing"),
+        }
+        let mut m = build();
+        open(&mut m, &mut p);
+        assert!(matches!(m.key(&KeyName::Escape), KeyOut::Taken), "Escape closes the tags, not the menu");
+        assert_eq!(m.depth_open(), 1);
     }
 }
 

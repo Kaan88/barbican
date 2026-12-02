@@ -13,6 +13,7 @@
 //! video call" (the mockup draws it, but nothing in the app or the server says what link it
 //! would add, so it would do nothing).
 
+use crate::ui::textin::UndoPass;
 use super::calendar_page::Act;
 use super::icons;
 use super::metrics::Metrics;
@@ -613,8 +614,8 @@ impl Editor {
         }
         let digits = typed.is_none_or(|t| t.chars().all(|ch| ch.is_ascii_digit()));
         match c.focus {
-            CFoc::N => { if digits { let _ = c.n.key(name, mods, typed, true, false); } }
-            CFoc::Count => { if digits { let _ = c.count.key(name, mods, typed, true, false); } }
+            CFoc::N => { if digits { let _ = c.n.key_pass(name, mods, typed); } }
+            CFoc::Count => { if digits { let _ = c.count.key_pass(name, mods, typed); } }
             CFoc::Until => { c.until.key(name, mods, ur, area, date_of(today), &labels); }
         }
         Act::Redraw
@@ -957,7 +958,7 @@ impl Editor {
     fn text_key(&mut self, f: Foc, name: &KeyName, mods: Mods, typed: Option<&str>) {
         if f == Foc::Notes { return; }
         let fld = match f { Foc::Title => &mut self.title, _ => &mut self.location };
-        let _ = fld.key(name, mods, typed, true, false);
+        let _ = fld.key_pass(name, mods, typed);
     }
 
     fn stops(&self) -> Vec<Foc> {

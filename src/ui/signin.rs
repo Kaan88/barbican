@@ -102,8 +102,13 @@ pub fn server_for(server: &str, email: &str) -> Option<String> {
 impl SignIn {
     /// A form with the last server and user filled in (`login.txt`, as the old form had).
     pub fn new(server: &str, user: &str) -> SignIn {
-        let mk = |ph: &str, timer: &'static str| (FramedField::new().with_undo().with_placeholder(ph), crate::ui::textin::input(timer));
-        let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("Found from your email", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password"), mk("6-digit code", "mdmail.field.signin-code")];
+        // undo in the address and server fields only: a password or a code keeps no history (it
+        // would outlive showing and hiding the password, and undo works while masked)
+        let mk = |ph: &str, timer: &'static str, undo: bool| {
+            let f = FramedField::new().with_placeholder(ph);
+            (if undo { f.with_undo() } else { f }, crate::ui::textin::input(timer))
+        };
+        let mut fields = [mk("you@example.com", "mdmail.field.signin-email", true), mk("Found from your email", "mdmail.field.signin-server", true), mk("Password", "mdmail.field.signin-password", false), mk("6-digit code", "mdmail.field.signin-code", false)];
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
@@ -394,6 +399,15 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
 
 #[cfg(test)]
 mod tests {
+    /// The password and the code keep no undo history; the address and the server have undo.
+    #[test]
+    fn only_the_address_and_server_fields_have_undo() {
+        let f = SignIn::new("", "");
+        let has = |x: Field| f.fields[x as usize].0.field().has_undo();
+        assert!(has(Field::Email) && has(Field::Server));
+        assert!(!has(Field::Password) && !has(Field::Code));
+    }
+
     use super::*;
 
     /// A transport that answers without a server: the password "right" signs in.

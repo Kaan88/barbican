@@ -3,6 +3,7 @@
 //! the query syntax `gsearch` already parses (`from:`, `has:attachment`, `is:unread`, `after:`...):
 //! the panel only writes those terms into the search text, so no new search semantics.
 
+use crate::ui::textin::UndoPass;
 use super::*;
 use crate::gsearch;
 use crate::search_history::{self, Suggestion};
@@ -535,7 +536,7 @@ impl Shell {
                 let h = panel.at(*x, *y);
                 if h != panel.hover { panel.hover = h; cx.request_redraw_all(); }
                 // a drag inside a field goes on
-                if let Some((f, i, r)) = panel.focused_field() { f.on_event(cx, i, r, true, event); }
+                if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                 if panel.rect.contains(*x, *y) { self.drop_hover(cx); return true; }
                 false
             }
@@ -552,7 +553,7 @@ impl Shell {
                     if matches!(hit, Some(PHit::From | PHit::Words)) {
                         let which = if hit == Some(PHit::From) { 0 } else { 1 };
                         panel.focus = Some(which);
-                        if let Some((f, i, r)) = panel.focused_field() { f.on_event(cx, i, r, true, event); }
+                        if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                     }
                     return true;
                 }
@@ -561,7 +562,7 @@ impl Shell {
                     Some(h @ (PHit::From | PHit::Words)) => {
                         panel.focus = Some(if h == PHit::From { 0 } else { 1 });
                         panel.ring = false;
-                        if let Some((f, i, r)) = panel.focused_field() { f.on_event(cx, i, r, true, event); }
+                        if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                     }
                     Some(PHit::Date) => { panel.date = (panel.date + 1) % 4; if panel.date > 0 { panel.custom_after = None; } }
                     Some(PHit::Read(n)) => panel.read = n,
@@ -576,18 +577,18 @@ impl Shell {
                 true
             }
             Event::Release { .. } => {
-                if let Some((f, i, r)) = panel.focused_field() { f.on_event(cx, i, r, true, event); }
+                if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                 true
             }
             Event::Text(_) | Event::Preedit(_) | Event::ImeEnabled | Event::ImeDisabled => {
-                if let Some((f, i, r)) = panel.focused_field() { f.on_event(cx, i, r, true, event); cx.request_redraw_all(); }
+                if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); cx.request_redraw_all(); }
                 true
             }
             Event::Wheel { .. } => true,
             Event::Key(k) => {
                 panel.ring = true;
                 if let Some((f, i, r)) = panel.focused_field() {
-                    let o = f.on_event(cx, i, r, true, event);
+                    let o = f.on_event_pass(cx, i, r, true, event);
                     if o.taken() { cx.request_redraw_all(); return true; }
                 }
                 match &k.name {

@@ -144,6 +144,16 @@ impl MessageList {
         if self.sel.contains(r) { self.ctx = None; self.sel.set_cursor(r); } else { self.ctx = Some(self.rows[r].id.clone()); }
     }
 
+    /// Shift+F10 or the Menu key on the list: the cursor's row is targeted exactly as a right press
+    /// on it ([`context_press`](Self::context_press)): alone when it is not in the selection. The
+    /// row, or `None` with no cursor.
+    pub fn context_key(&mut self) -> Option<usize> {
+        let r = self.sel.cursor().filter(|r| *r < self.rows.len())?;
+        self.forget_tick();
+        self.context_press(r);
+        Some(r)
+    }
+
     /// The slide to animate, once: the scroll it starts from (it ends at the top).
     pub fn take_slide(&mut self) -> Option<f64> { self.slide.take() }
 
@@ -991,6 +1001,26 @@ mod tests {
         let mut l = list(&[("Today", 3)], 600.0);
         assert!(l.toggle_check());
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// The keyboard's menu on the list targets the cursor row as a right press does: with A and B
+    /// checked and the cursor moved to an unchecked E, the menu acts on E alone, never on A and B.
+    #[test]
+    fn the_menu_key_targets_the_cursor_row_like_a_right_press() {
+        let mut l = list(&[("Today", 6)], 600.0);
+        l.click(0, Mods::default());
+        assert!(l.toggle_check());
+        l.key_cursor(Nav::Down);
+        l.toggle_check();
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0, 1]);
+        for _ in 0..3 { l.key_cursor(Nav::Down); }
+        assert_eq!(l.context_key(), Some(4));
+        assert_eq!(l.ctx_row(), Some(4), "E alone");
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0, 1], "the checks stay");
+        // on a checked row: the selection is the target
+        for _ in 0..3 { l.key_cursor(Nav::Up); }
+        assert_eq!(l.context_key(), Some(1));
+        assert_eq!(l.ctx_row(), None);
     }
 
     #[test]

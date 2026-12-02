@@ -8,6 +8,7 @@
 //! The page holds no JMAP objects: an occurrence is an [`Occ`] and the glue looks the event up by
 //! its id when the page asks for [`Act::Edit`].
 
+use crate::ui::textin::UndoPass;
 use super::calendar_editor::{self as ced, EdAct, Editor};
 use super::icons;
 use super::layout;
@@ -1346,7 +1347,7 @@ impl Page {
                     self.task_field.field_mut().set_text("");
                     return Act::NewTask(t);
                 }
-                _ => return match self.task_field.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
+                _ => return match self.task_field.key_pass(name, mods, typed) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
             }
         }
         if self.rsvp_focus && self.details.as_ref().is_some_and(|d| d.rsvp.is_some()) {
@@ -1358,7 +1359,7 @@ impl Page {
                     let cur = self.details.as_ref().and_then(|d| d.rsvp.clone()).and_then(|s| ANSWERS.iter().position(|a| a.1 == s));
                     return match cur { Some(i) => self.rsvp_answer(i), None => Act::Say("Choose Accept, Maybe or Decline to send the note with it.".into()) };
                 }
-                _ => return match self.rsvp_note.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
+                _ => return match self.rsvp_note.key_pass(name, mods, typed) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
             }
         }
         if mods.ctrl || mods.alt { return Act::Unused; }

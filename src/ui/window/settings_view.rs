@@ -1,6 +1,7 @@
 //! The window's side of the settings view (U8): opening and leaving it, its events, its drawing
 //! and its automation commands. The page itself is `ui::settings_page`.
 
+use crate::ui::textin::UndoPass;
 use super::*;
 use crate::ui::settings_page::{self as sp, Act, Page};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
@@ -447,7 +448,7 @@ impl Shell {
         }
         // the search field: its presses, typing, menu and input method
         let r = page.find_rect;
-        match page.find.on_event(cx, &mut page.find_input, r, keyed && page.find_focus, event) {
+        match page.find.on_event_pass(cx, &mut page.find_input, r, keyed && page.find_focus, event) {
             FieldOutcome::Focus => {
                 page.find_focus = true;
                 self.focus.focus(Fid::Settings);

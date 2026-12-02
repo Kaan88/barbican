@@ -33,6 +33,7 @@ mod textboxes;
 mod thread_web;
 mod winmenu;
 
+use crate::ui::textin::UndoPass;
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
@@ -1467,6 +1468,8 @@ impl Shell {
     }
 
     /// "none", "soft", "normal" or "strong" as the toolkit's shadow strength (1 is its own).
+    /// RE-MEASURE soft (0.5) and strong (2.0) at the toolkit's shadow fix batch: a strength
+    /// other than 1 takes another curve there.
     fn shadow_strength(name: &str) -> f32 {
         match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
     }
@@ -1868,7 +1871,10 @@ impl Shell {
     /// Keys for the open account menu.
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {
         let Some(name) = k.name.clone() else { return };
-        // the tag flyout's number hints: 1 to 9 toggle that tag (the rows with the keys)
+        // a held Enter or Space chooses once (a tick row that keeps the menu open would flip on
+        // every repeat), and a held digit toggles its tag once
+        if k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char('0'..='9')) { return; }
+        // the tag flyout's number hints: 1 to 9 toggle that tag (the innermost open level)
         if let KeyName::Char(c) = &name {
             if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
                 if self.tag_toggle_at(cx, d as usize - 1) { return; }
@@ -1886,13 +1892,17 @@ impl Shell {
     }
 
     /// Shift+F10 or the Menu key with the keyboard on the message list: the menu of the cursor's
-    /// row (the selection's, as a right click on a selected row opens), beside the row. A held key
-    /// opens it once. True: taken.
+    /// row, beside it, targeted exactly as a right press on that row (`MessageList::context_key`:
+    /// the selection when the row is in it, else that row alone). A held key opens it once. True:
+    /// taken.
     fn list_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         if !is_shift_f10(k) || k.repeat || self.focus.focused() != Some(Fid::List) || self.modal_open() { return false; }
         let f = self.frame(cx);
         let Some(row) = self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&f), r)) else { return false };
+        if self.mlist.context_key().is_none() { return false; }
         self.context_menu(cx, (row.x + 80.0, row.cy()), true);
+        if self.menu.is_none() { self.mlist.set_ctx(None); }
+        cx.request_redraw_all();
         true
     }
 
@@ -2194,7 +2204,7 @@ impl Shell {
             // not drawn yet (the form just came up): the focused field still takes the keys
             let Some(r) = self.signin.rect(Part::Field(f)).or(focused.then(Rect::default)) else { continue };
             let (field, input) = &mut self.signin.fields[f as usize];
-            let outcome = field.on_event(cx, input, r, focused, event);
+            let outcome = field.on_event_pass(cx, input, r, focused, event);
             match outcome {
                 FieldOutcome::Focus => {
                     self.focus.focus(Fid::Sign(Part::Field(f)));
@@ -2226,7 +2236,7 @@ impl Shell {
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
         let focused = self.focus.is_focused(Fid::Search);
-        let outcome = self.search.on_event(cx, &mut self.search_input, r, focused, event);
+        let outcome = self.search.on_event_pass(cx, &mut self.search_input, r, focused, event);
         match outcome {
             FieldOutcome::Focus => {
                 self.sx.closed = false;
@@ -3758,6 +3768,8 @@ impl App for Shell {
         self.draw_admin_dialog(cx, p);
         self.draw_centre(cx, p);
         self.draw_overlays(cx, p);
+        // the tag ticks as the messages have them now (a reopened Tag submenu included)
+        self.sync_tag_rows();
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)

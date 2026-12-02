@@ -10,6 +10,7 @@
 //! (docs/mockups/admin.html): the kit's sidebar rows and expander heads, `.set-card` panels,
 //! `.thead`/`.trow` tables, the dialog of `overlay`.
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::metrics::{Colours, Metrics};
 use super::skeleton;
@@ -479,7 +480,7 @@ impl Page {
             let n = fields.len() + 1;
             if *name == KeyName::Tab { *focus = if mods.shift { (*focus + n - 1) % n } else { (*focus + 1) % n }; return Act::Redraw; }
             if let Some((_, _, f)) = fields.get_mut(*focus) {
-                return match f.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::None, _ => Act::Redraw };
+                return match f.key_pass(name, mods, typed) { field::Outcome::Unused => Act::None, _ => Act::Redraw };
             }
         }
         Act::None
