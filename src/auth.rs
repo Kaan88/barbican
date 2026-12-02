@@ -1,7 +1,7 @@
 //! The receiving server's Authentication-Results (RFC 8601), read the way Bulwark's
 //! lib/email-headers.ts does: only a pass that aligns with the From domain (DMARC relaxed
 //! alignment, no public-suffix list) says anything about the visible sender.
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// One result of an Authentication-Results header: method, result and its properties.
 #[derive(Debug, Clone, PartialEq)]
@@ -299,9 +299,87 @@ pub fn dmarc_pass_for(res: &[AuthResult], from_domain: &str) -> bool {
 /// The From domain of a message whose results are trusted and passed DMARC for it, for the
 /// sender logo and the verified-brand badge.
 pub fn brand_domain(m: &Value, origin: &Origin) -> Option<String> {
-    let from = domain_of(m["from"][0]["email"].as_str()?)?;
-    let t = assess(m["headers"].as_array()?, origin);
-    (t.trusted && dmarc_pass_for(&t.results, &from)).then_some(from)
+    sender_auth(m, origin).brand
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SenderAuth {
+    pub brand: Option<String>,
+    pub failed_dmarc: bool,
+}
+
+pub fn sender_auth(m: &Value, origin: &Origin) -> SenderAuth {
+    if origin.imported || origin.own_mail || origin.server_host.is_empty() { return SenderAuth::default(); }
+    let from = m["from"][0]["email"].as_str().unwrap_or("");
+    let Some(domain) = domain_of(from) else { return SenderAuth::default() };
+    let Some(headers) = m["headers"].as_array() else { return SenderAuth::default() };
+    // Only these two header types matter to the trust decision, in their original order.
+    let mut trace = Vec::new();
+    for h in headers {
+        let name = h["name"].as_str().unwrap_or("");
+        if !name.eq_ignore_ascii_case("Received") && !name.eq_ignore_ascii_case("Authentication-Results") { continue; }
+        let Some(value) = h["value"].as_str() else { return SenderAuth::default() };
+        if trace.len() >= 64 || value.len() > MAX_HEADER { return SenderAuth::default(); }
+        trace.push((name.to_ascii_lowercase(), crate::reader::unfold(value)));
+    }
+    let t = assess_list(&trace, origin);
+    let failed_dmarc = t.trusted && crate::trust::forged(&t, from) && t.results.iter().any(|r| {
+        r.method == "dmarc" && r.result == "fail"
+            && r.prop("header.from").and_then(|d| domain_of(&format!("@{d}"))).as_deref() == Some(domain.as_str())
+    });
+    SenderAuth { brand: (t.trusted && dmarc_pass_for(&t.results, &domain)).then_some(domain), failed_dmarc }
+}
+
+/// A cheap hint from the lightweight list property. It never vouches for a sender:
+/// the reader's trusted ordered trace is required before using either verdict.
+pub fn needs_sender_trace(m: &Value) -> (bool, bool) {
+    let mut pass = false;
+    let mut fail = false;
+    for h in m["header:Authentication-Results:all"].as_array().into_iter().flatten().take(64) {
+        let Some(text) = h.as_str().filter(|s| s.len() <= MAX_HEADER) else { continue };
+        for result in parse(text).into_iter().filter(|r| r.method == "dmarc") {
+            pass |= result.result == "pass";
+            fail |= result.result == "fail";
+        }
+    }
+    (pass, fail)
+}
+
+pub fn prepare_sender_row(m: &mut Value, host: &str, roles: &[String], full_body: bool) {
+    if !m.is_object() { return; }
+    let (brand, failed, pass_hint, fail_hint) = if m["headers"].is_array() {
+        let a = sender_auth(m, &Origin::of(m, host, roles));
+        (a.brand, a.failed_dmarc, false, false)
+    } else {
+        let (pass, fail) = needs_sender_trace(m);
+        (None, false, pass, fail)
+    };
+    if brand.is_some() || failed || pass_hint || fail_hint {
+        m["__senderAuth"] = json!({"brand": brand, "failed": failed, "passHint": pass_hint, "failHint": fail_hint});
+    } else {
+        m.as_object_mut().unwrap().remove("__senderAuth");
+    }
+    if roles.iter().any(|role| role == "junk") { m["__senderJunk"] = Value::Bool(true); }
+    else { m.as_object_mut().unwrap().remove("__senderJunk"); }
+    if !full_body { m.as_object_mut().unwrap().remove("headers"); }
+}
+
+#[test]
+fn list_metadata_never_accepts_a_planted_dmarc_result() {
+    let failed = "mail.example.com; dmarc=fail header.from=brand.example.test";
+    let mut m = json!({"from":[{"email":"a@brand.example.test"}], "header:Authentication-Results:all":[failed]});
+    prepare_sender_row(&mut m, "mail.example.com", &[], false);
+    assert!(m["__senderAuth"]["failHint"] == true);
+    assert!(m["__senderAuth"]["failed"] != true);
+    let received = json!({"name":"Received","value":"from mx.brand.example.test by mail.example.com with ESMTPS"});
+    let result = json!({"name":"Authentication-Results","value":failed});
+    m["headers"] = json!([result.clone(), received.clone()]);
+    prepare_sender_row(&mut m, "mail.example.com", &[], true);
+    assert!(m["__senderAuth"].is_null(), "untrusted results above Received");
+    m["headers"] = json!([received, result]);
+    prepare_sender_row(&mut m, "mail.example.com", &[], false);
+    assert!(m["__senderAuth"]["failed"] == true);
+    assert!(m["headers"].is_null(), "raw headers do not sit in row caches");
 }
 
 #[cfg(test)]

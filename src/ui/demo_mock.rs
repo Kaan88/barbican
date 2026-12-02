@@ -39,11 +39,11 @@ pub const ROWS: [Row; 12] = [
     row("Ada Fernwood", "ada.fernwood@example.com", "Q3 planning: draft agenda for Thursday",
         "Here is the draft agenda. I moved the budget review to the start so we can finish by 11.", (10, 42), 0, true, true,
         &[("Q3-agenda-draft.pdf", PDF, 182_000), ("Budget-2026.xlsx", XLS, 64_000), ("lake-house.jpg", JPG, 1_160_000)], 4, &["work"]),
-    row("Delia Marsh", "delia.marsh@example.org", "Re: Venue for the team offsite",
+    row("Delia Marsh", super::demo_senders::GRAVATAR, "Re: Venue for the team offsite",
         "The lake house has room for twelve and a kitchen. They hold the date until Friday.", (9, 15), 0, true, false, &[], 3, &[]),
     row("The Example Digest", "digest@news.example.net", "This week: twelve small tools worth a look",
         "A calendar that fits in a terminal, a font viewer and a tiny image tool.", (8, 1), 0, false, false, &[], 1, &["news"]),
-    row("Example Billing", "billing@example.net", "Your invoice for November is ready",
+    row("Example Billing", "billing@brand.example.test", "Your invoice for November is ready",
         "Invoice INV-20481 for 14.00 EUR is attached. No action is needed.", (7, 30), 0, false, false,
         &[("INV-20481.pdf", PDF, 41_000)], 1, &["receipts"]),
     row("Elio Brandt", "elio.brandt@example.com", "Photos from Saturday",
@@ -114,7 +114,7 @@ pub fn message(k: usize, mailbox: &str, now: i64) -> Value {
         let blob = if *ty == JPG { crate::ui::demo::DEMO_IMAGE_BLOB.to_string() } else { format!("demo-blob-{k}-{i}") };
         json!({"name": n, "type": ty, "size": size, "disposition": "attachment", "blobId": blob})
     }).collect();
-    json!({
+    let mut m = json!({
         "id": format!("{mailbox}-m{k}"),
         "threadId": format!("{mailbox}-t{k}"),
         "mailboxIds": {mailbox: true},
@@ -126,7 +126,17 @@ pub fn message(k: usize, mailbox: &str, now: i64) -> Value {
         "size": 4_000 + files.iter().filter_map(|f| f["size"].as_u64()).sum::<u64>(),
         "hasAttachment": !files.is_empty(),
         "attachments": files,
-    })
+    });
+    if k == 3 {
+        m["headers"] = json!([
+            {"name": "Received", "value": "from mx.brand.example.test by mail.example.com with ESMTPS"},
+            {"name": "Authentication-Results", "value": "mail.example.com; dmarc=pass header.from=brand.example.test"},
+            {"name": "X-Spam-Status", "value": "No, score=-0.3 required=5.0"},
+        ]);
+        crate::auth::prepare_sender_row(&mut m, super::demo_senders::SERVER, &[], true);
+    }
+    if k == 0 && crate::ui::demo::mockup_banners() { m["from"][0]["email"] = json!("ada.fernwood@example.org"); }
+    m
 }
 
 /// Each conversation's size in the list (the mockup's count pills).
@@ -278,7 +288,8 @@ mod tests {
         for k in 0..ROWS.len() {
             let m = body(k, "a0-inbox", NOW);
             let e = m["from"][0]["email"].as_str().unwrap();
-            assert!(e.ends_with("example.com") || e.ends_with("example.org") || e.ends_with("example.net"), "{e}");
+            let domain = e.split_once('@').unwrap().1;
+            assert!(domain.ends_with("example.com") || domain.ends_with("example.org") || domain.ends_with("example.net") || domain == super::super::demo_senders::BRAND, "{e}");
         }
     }
 

@@ -122,9 +122,13 @@ pub(super) fn cards_of(open_id: &str, thread: &[Value]) -> (Vec<Card>, String) {
     let mut main = open_id.to_string();
     let cards = rows.into_iter().zip(thread).map(|(t, m)| {
         if t.current { main = t.id.clone(); }
+        let mut avatar_sender = mail::avatar_sender(m, false);
+        avatar_sender.id = t.id.clone();
         Card {
             initials: rp::initials(&t.sender),
             email: m["from"][0]["email"].as_str().unwrap_or("").to_string(),
+            from_addresses: mail::from_addresses(m),
+            avatar_sender,
             draft: m["keywords"]["$draft"].as_bool() == Some(true),
             received: m["receivedAt"].as_str().unwrap_or("").to_string(),
             away: {
@@ -288,7 +292,10 @@ impl Shell {
         let stalled = self.reader.cards.get(&card.id).is_some_and(|b| b.state == rp::Shown::Loading)
             && !self.rx.cards.queue.contains(&card.id) && !self.rx.cards.flying.contains(&card.id);
         if !main && (!self.reader.cards.contains_key(&card.id) || stalled) {
-            let head = Head { from: card.sender.clone(), email: card.email.clone(), initials: card.initials.clone(), date: card.date.clone(), ..Head::default() };
+            let head = Head {
+                from: card.sender.clone(), email: card.email.clone(), initials: card.initials.clone(), date: card.date.clone(),
+                from_addresses: card.from_addresses.clone(), avatar_sender: card.avatar_sender.clone(), ..Head::default()
+            };
             self.reader.cards.entry(card.id.clone()).or_insert_with(|| CardBody::loading(head));
             self.load_card(cx, &card.id);
         }
@@ -830,7 +837,10 @@ impl Shell {
         match res {
             Ok((m, prep)) => {
                 let blocked = prep.remote && !self.rx.cards.images.contains(id) && !crate::allow_remote(false, &m);
-                if let Some(b) = self.reader.cards.get_mut(id) { b.landed(m.clone(), &me, hide_inline, html, blocked); }
+                if let Some(b) = self.reader.cards.get_mut(id) {
+                    b.landed(m.clone(), &me, hide_inline, html, blocked);
+                    b.head.avatar_sender.id = id.into();
+                }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;

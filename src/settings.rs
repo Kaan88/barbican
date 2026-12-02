@@ -1121,7 +1121,7 @@ impl Settings {
             }
             "spam" => {
                 out.push(row("section", "", "Spam score", "Shows the spam analysis of a message from its spam headers."));
-                out.push(toggle("spam.showClean", "Show for clean mail too", "When off, the badge only appears on suspicious or spam mail.", cfg.show_clean_spam));
+                out.push(toggle("spam.showClean", "Show for clean mail too", "Show a small spam score badge on clean mail. Spam and suspicious warnings still appear.", cfg.show_clean_spam));
             }
             _ => {
                 out = self.schema_rows(tab);
@@ -1191,11 +1191,7 @@ impl Settings {
                         "Store trusted senders in a dedicated \"Trusted Senders\" address book so they sync across all your devices"
                     };
                     trust_rows.push(toggle(crate::trustbook::SETTING_KEY, "Sync with address book", book_desc, crate::trustbook::setting_on(&self.prefs)));
-                    let mut at = 2;
-                    for r in trust_rows { out.insert(at, r); at += 1; }
-                    out.insert(at, row("section", "", "Outside your organisation", "Your own domains are those of your identities."));
-                    out.insert(at + 1, toggle(crate::trust::SENDER_LABEL_KEY, "Label external senders", "Shows \"External\" next to a sender outside your own domains when you read a message.", self.bool(crate::trust::SENDER_LABEL_KEY, true)));
-                    out.insert(at + 2, toggle(crate::trust::RECIPIENT_CONFIRM_KEY, "Confirm before sending outside", "Asks before sending to a recipient outside your own domains, and lists them.", self.bool(crate::trust::RECIPIENT_CONFIRM_KEY, false)));
+                    out.splice(2..2, trust_rows);
                     out.push(row("section", "", "Read receipts", ""));
                     out.push(sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."));
                 }
@@ -1275,7 +1271,7 @@ impl Settings {
             "ai.memoryText" => { Config::set_memory(value.as_str().unwrap_or("")); return; }
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
-            "spam.showClean" => cfg.show_clean_spam = value.as_bool().unwrap_or(true),
+            "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(false)); return; }
             "desktop.renderMode" => cfg.render_mode = crate::ai::render_mode_of(value.as_i64().unwrap_or(0)),
             // Bulwark's list is an array of lower-cased addresses; the page edits it as text
             "trustedSenders" => {

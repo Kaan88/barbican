@@ -139,10 +139,14 @@ pub fn is_active(c: &Client) -> bool {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(&a)).is_some_and(|x| std::ptr::eq(x.as_ref(), c))
 }
 
+/// A session already in the pool. Safe to use for row metadata on the UI thread.
+pub fn cached_client(user: &str) -> Option<Arc<Client>> {
+    POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
+}
+
 /// Client for a remembered user, connecting it (blocking) if needed.
 pub fn client(user: &str) -> Option<Arc<Client>> {
-    let pooled = POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned());
-    if let Some(c) = pooled {
+    if let Some(c) = cached_client(user) {
         // a secondary login the server turned down while it was watched: drop it and mark it, so
         // the user hears about it once (the active login's rejection is shown by the main window)
         if c.is_rejected() && user != active_user() {
@@ -378,7 +382,7 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) 
         ["Email/query", {"accountId": src.account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
             "position": position, "limit": limit, "calculateTotal": true}, "0"],
         ["Email/get", {"accountId": src.account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
-            "properties": crate::jmap::EMAIL_LIST_PROPERTIES}, "1"],
+            "properties": crate::jmap::email_list_properties()}, "1"],
         ["Thread/get", {"accountId": src.account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
     ]))?;
     let total = r[0][1]["total"].as_u64().unwrap_or(0) as usize;
@@ -388,7 +392,15 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) 
         Some((row_id(&src.user, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
     }).collect()).unwrap_or_default();
     let key = src.key();
-    for m in emails.iter_mut() { tag_row(m, &src.user, shared, &key); }
+    let host = crate::avatars::host_of(&src.client.base);
+    for m in &mut emails {
+        let roles: Vec<_> = boxes.iter().filter_map(|b| {
+            let id = b["id"].as_str()?;
+            (m["mailboxIds"][id] == true).then(|| b["role"].as_str().unwrap_or("").to_owned())
+        }).collect();
+        crate::auth::prepare_sender_row(m, &host, &roles, false);
+        tag_row(m, &src.user, shared, &key);
+    }
     Ok((emails, total, threads, unread))
 }
 

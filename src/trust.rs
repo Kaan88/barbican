@@ -194,6 +194,22 @@ pub fn external_sender(from: &str, internal: &[String], label_on: bool) -> bool 
     d.is_empty() || !domain_matches(&d, internal)
 }
 
+/// Any From address outside the own domains makes the message external.
+pub fn external_senders(from: &[String], internal: &[String], label_on: bool) -> bool {
+    label_on && from.iter().any(|e| !e.trim().is_empty() && external_sender(e, internal, true))
+}
+
+#[test]
+fn sender_labels_use_login_and_alias_domains_for_every_from_address() {
+    let own = own_domains(&["me@work.test".into(), "alias@another.test".into()]);
+    let mut from = vec!["sender@eu.WORK.test".into(), "someone@another.test".into(), " ".into()];
+    assert!(!external_senders(&from, &own, true));
+    from.push("external@notanother.test".into());
+    assert!(external_senders(&from, &own, true));
+    assert!(!external_senders(&from, &own, false));
+    assert!(!external_senders(&from, &[], true));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalRecipient {
     /// "To", "Cc" or "Bcc": the first field the address appears in.

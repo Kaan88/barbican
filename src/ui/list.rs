@@ -536,7 +536,7 @@ pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: 
 }
 
 /// Draws the rows the view shows in `area`, the sticky heading over them and the scrollbar.
-pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, pointer_in: bool) {
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, sender_look: &super::senders::Look, pointer_in: bool) {
     let pal = cols.pal;
     list.set_view(area.h);
     let clip = p.clip(area);
@@ -555,7 +555,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let cursor = look.ring && list.sel.cursor() == Some(i);
                 let check = look.check_of(i, checks && selected);
                 let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
-                draw_row(p, cols, m, r, &list.rows[i], st);
+                draw_row(p, cols, m, r, &list.rows[i], st, sender_look);
             }
             None => {}
         }
@@ -609,7 +609,7 @@ fn check_tint(pal: &Palette) -> Rgb { pal.on }
 /// colour cross-fading to the accent, the letters fading out as the white check fades in, with a
 /// small dip in size half way (a flip's feel without moving anything). `t` 0 is the avatar, 1 the
 /// check. `hot`: the pointer is on an unchecked avatar, which shows the check it would get.
-fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, letters: &str, t: f32, hot: bool) {
+fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, letters: &str, t: f32, hot: bool, pic: Option<&crate::avatars::Pic>) {
     let pal = cols.pal;
     let t = t.clamp(0.0, 1.0);
     let radius = (av.w * 0.23).round();
@@ -619,7 +619,7 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
         p.icon(icons::CHECK, (av.w * 0.5).round(), av.cx(), av.cy(), mix(pal.page, pal.accent, 0.75));
         return;
     }
-    if t <= 0.0 { return draw_tile(p, cols, av, name, letters); }
+    if t <= 0.0 { return super::senders::avatar(p, cols, av, name, letters, pic); }
     let dip = 1.0 - 0.14 * (t * std::f32::consts::PI).sin();
     let side = (av.w * dip).round();
     let r = Rect::new((av.cx() - side / 2.0).round(), (av.cy() - side / 2.0).round(), side, side);
@@ -636,7 +636,7 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
 /// A row as the kit's `.mrow`: a box inset 6 at the sides with a 2 px gap under it, padding 9
 /// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
-fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState) {
+fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState, sender_look: &super::senders::Look) {
     let pal = cols.pal;
     let geo = super::skeleton::row_geo(r, m);
     let (dense, b) = (geo.dense, geo.b);
@@ -665,6 +665,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
+    let external = sender_look.external(&row.from_addresses);
     let right = geo.right;
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
@@ -676,7 +677,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         // the sender column is 160 px (`.mrow.dense .from`) whatever the marks and the time take, so the
         // subjects line up; the subject is what gives way (the kit's flex shrink)
         let col_w = 160.0_f32.min((mx - x - 12.0).max(0.0));
-        p.text(strong, size, x, y, &sender, sender_c, col_w);
+        super::senders::row_sender(p, cols, Rect::new(x, y - 10.0, col_w, 20.0), strong, size, &sender, sender_c, external, sender_look.high_contrast);
         let sx = x + col_w + 12.0;
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
@@ -690,11 +691,12 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // the avatar, or its check (kit `.av.check`) in the same place: the text never moves
     let x = geo.text_x;
     // the letters of the first two words, as the reader and the switcher draw them
-    draw_avatar_check(p, cols, geo.avatar, &row.sender, &super::reader_pane::initials(&row.sender), st.check, st.avatar_hot && st.check <= 0.0);
+    let pic = (st.check <= 0.0 && !st.avatar_hot).then(|| sender_look.picture(&row.avatar_sender)).flatten();
+    draw_avatar_check(p, cols, geo.avatar, &row.sender, &super::reader_pane::initials(&row.sender), st.check, st.avatar_hot && st.check <= 0.0, pic.as_ref());
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
-    p.text(strong, m.text, x, y1, &sender, sender_c, mx - x - 4.0);
+    super::senders::row_sender(p, cols, Rect::new(x, y1 - 10.0, mx - x - 4.0, 20.0), strong, m.text, &sender, sender_c, external, sender_look.high_contrast);
     // line 2: subject and the conversation's size
     let mut sx = right;
     if row.threads > 1 {

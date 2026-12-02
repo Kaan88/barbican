@@ -1,0 +1,68 @@
+mock = "mail-senders"
+theme = "dark"
+steps = ["settings open", "settings tab privacy", "settings set externalContentPolicy 2", "settings set senderFavicons on", "settings set gravatarAvatars on", "settings set externalSenderLabel on", "settings set spam.showClean on", "settings close", "open 3", "sleep 1.2"]
+
+[[probe]]
+id = "sender.contact-photo"
+pkg = "A3"
+kind = "present"
+rect = [301, 112, 345, 166]
+hex = "#b9d9c7"
+min = 55
+
+[[probe]]
+id = "sender.gravatar-photo"
+pkg = "A3"
+kind = "present"
+rect = [301, 187, 345, 245]
+hex = "#d7cbe8"
+min = 55
+
+[[probe]]
+id = "sender.bimi-logo-list"
+pkg = "A3"
+kind = "present"
+rect = [302, 337, 342, 400]
+hex = "#ffffff"
+min = 140
+
+[[probe]]
+id = "sender.external-list"
+pkg = "A3"
+kind = "present"
+rect = [405, 189, 580, 223]
+token = "--warning-fill"
+min = 270
+
+[[probe]]
+id = "sender.bimi-logo-reader"
+pkg = "A2"
+kind = "present"
+rect = [675, 127, 736, 189]
+hex = "#ffffff"
+min = 240
+
+[[probe]]
+id = "sender.bimi-verified-mark"
+pkg = "A2"
+kind = "present"
+rect = [816, 128, 920, 175]
+hex = "#6ccb5f" # --success-ink (not exported by mockshot)
+ctol = 25
+min = 8
+
+[[probe]]
+id = "sender.external-reader"
+pkg = "A2"
+kind = "present"
+rect = [930, 129, 1080, 164]
+token = "--warning-fill"
+min = 270
+
+[[probe]]
+id = "sender.clean-score"
+pkg = "A2"
+kind = "present"
+rect = [755, 148, 906, 193]
+token = "--success-fill"
+min = 330

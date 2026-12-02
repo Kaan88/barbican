@@ -295,6 +295,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     server_settings::set_account(srv, "");
     *RESTORE_PENDING.lock().unwrap() = None;
     let (mut owner, mut server, mut revoke) = (None, String::new(), None);
+    let avatar_scope = taken.as_ref().map(|c| crate::avatars::account_scope(&c.state_key()));
     if let Some(c) = taken {
         // its mail writes still waiting are not sent (the account's data goes below)
         crate::writeq::global().forget(&crate::writeq::key(&c));
@@ -318,7 +319,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
             oauth::revoke(&base, &t);
         });
     }
-    if last { crate::avatars::cancel_pending(); }
+    crate::avatars::signed_out();
     // a chat answer still coming must not write the account's file again
     CHAT_USER.lock().unwrap().clear();
     bodycache::with(|b| b.clear());
@@ -334,7 +335,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     if last { crate::notices::forget(); } else { crate::notices::forget_account(&[login.as_str(), account]); }
     // the account's files on disk; synchronously: the wipe's thread retries locked files and may
     // not finish before the program quits
-    signout::wipe(signout::Who { user: account.to_string(), owner, last, webview_live: platform::other_of_profile_running() });
+    signout::wipe(signout::Who { user: account.to_string(), owner, avatar_scope, last, webview_live: platform::other_of_profile_running() });
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"

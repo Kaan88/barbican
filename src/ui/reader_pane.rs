@@ -115,6 +115,9 @@ pub struct Head {
     pub date: String,
     pub subject: String,
     pub flagged: bool,
+    pub from_addresses: Vec<String>,
+    pub avatar_sender: crate::avatars::Sender,
+    pub clean_score: Option<String>,
     /// The message's tags as chips: (colour, label).
     pub tags: Vec<(Rgb, String)>,
 }
@@ -138,6 +141,9 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         date: crate::mail::parse_time(&m["receivedAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
         subject: m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
+        from_addresses: crate::mail::from_addresses(m),
+        avatar_sender: crate::mail::avatar_sender(m, false),
+        clean_score: m["headers"].as_array().and_then(|h| crate::spam::clean_badge(h)),
         tags: tag_chips(m),
     }
 }
@@ -343,6 +349,9 @@ pub enum Part {
     BannerClose(u8),
     /// The header's "Unsubscribe" link.
     Unsub,
+    /// A BIMI certificate backs the logo. Hover shows the issuer and organisation.
+    VerifiedBrand,
+    CardVerifiedBrand(u16),
     /// The attachment card `n` (opens it) and its save button.
     Att(u16),
     AttSave(u16),
@@ -491,6 +500,9 @@ pub struct Reader {
     pub banners: Vec<BannerView>,
     /// The header's "Unsubscribe" link (a list message): its tooltip.
     pub unsub_tip: Option<String>,
+    pub brand_tip: Option<String>,
+    pub card_brand_tips: HashMap<u16, String>,
+    pub show_clean_spam: bool,
     /// The open message's conversation as cards (two or more messages); None: one message.
     pub conv: Option<Conv>,
     /// The bodies of the other expanded cards, by message id.
@@ -570,6 +582,9 @@ impl Reader {
             html: false,
             banners: Vec::new(),
             unsub_tip: None,
+            brand_tip: None,
+            card_brand_tips: HashMap::new(),
+            show_clean_spam: false,
             conv: None,
             cards: HashMap::new(),
             card_frac: HashMap::new(),
@@ -614,6 +629,8 @@ impl Reader {
         self.quote_full.clear();
         self.html = false;
         self.banners.clear();
+        self.brand_tip = None;
+        self.card_brand_tips.clear();
         self.conv = None;
         self.cards.clear();
         self.card_frac.clear();
@@ -1217,17 +1234,17 @@ fn quote_start(text: &str) -> Option<usize> {
 }
 
 /// Draws the pane in `area`.
-pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look) {
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look, sender_look: &super::senders::Look) {
     let t0 = Instant::now();
     let fresh = rd.fresh;
-    draw_pane(p, cols, m, area, rd, look);
+    draw_pane(p, cols, m, area, rd, look, sender_look);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     rd.draw_ms = Some(ms);
     // a new body's first frame: shaping, its lines and the paint (the long-mail timing)
     if fresh && !rd.fresh { rd.layout_ms = Some(ms); }
 }
 
-fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look) {
+fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look, sender_look: &super::senders::Look) {
     let pal = cols.pal;
     let clip = p.clip(area);
     p.fill(area, pal.page);
@@ -1434,7 +1451,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         // on screen for the hits
         rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
     }
-    let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused };
+    let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused, senders: sender_look };
+    rd.brand_tip = None;
+    rd.card_brand_tips.clear();
     rd.card_page_w = bw + WEB_MARGIN;
     // the cards above the open message's
     // only the lines that reach the view are drawn (a long conversation; their places are known)
@@ -1451,7 +1470,6 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         if conv { p.frame(main_card, m.radius + 2.0, card_fill(&pal), pal.line); }
         // the sender's row
         let av = if conv { Rect::new(pad + 15.0, from_y, 32.0, 32.0) } else { Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar) };
-        draw_tile(p, cols, av, &head.from, &head.initials);
         let tx = body_x;
         // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
         // in a conversation the card has reply and more there instead (the star stays on the toolbar)
@@ -1464,26 +1482,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             rd.geo.parts.push((Part::Star, to_screen(star)));
             star.x - 12.0
         };
-        let date_w = p.measure(Face::Ui, m.text_small, &head.date);
-        let tw = (date_right - tx - date_w - 12.0).max(40.0);
-        let nw = p.text(Face::Semibold, m.text, tx, from_y + 10.0, &head.from, pal.text, tw);
-        // a list message's quiet "Unsubscribe" link, right after the address (muted, the accent on hover)
-        let link_w = if rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
-        let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
-        let mut after = tx + nw;
-        if !head.email.is_empty() && head.email != head.from {
-            let ew = p.text(Face::Ui, m.text_small, tx + nw + 8.0, from_y + 10.0, &format!("<{}>", head.email), pal.muted, (tw - nw - 8.0 - reserve).max(20.0));
-            after = tx + nw + 8.0 + ew;
-        }
-        if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
-            let r = Rect::new(after + 10.0, from_y + 8.0, link_w, 18.0);
-            let hot = rd.hover_part == Some(Part::Unsub);
-            p.text(Face::Ui, m.text_small, r.x, from_y + 10.0, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
-            rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
-        }
-        p.text_right(Face::Ui, m.text_small, date_right, from_y + 10.0, &head.date, pal.muted);
-        if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
-        if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
+        draw_sender_header(p, cols, m, rd, &head, &geo_c,
+            FromLine { av, tx, date_right, card: None, visible: !conv || av.y < main_card.bottom() }, to_screen);
         // in a conversation a click on the header collapses the card (its buttons come first)
         if conv { rd.geo.parts.push((Part::Thread(main_i as u16), to_screen(Rect::new(pad, card_top, w - 2.0 * pad, (head_bottom - card_top).min(card_h))))); }
         // the banners: the bar's two buttons, and a third beside them (the invitation's Decline)
@@ -1652,7 +1652,86 @@ const PAGE_MAX: f32 = 60_000.0;
 
 /// What the cards of a conversation are drawn in: the content's width, the card's inset, the
 /// body column, the view on screen and whether the pane has the keyboard.
-struct CardGeo { w: f32, pad: f32, bx: f32, bw: f32, view: Rect, focused: bool }
+struct CardGeo<'a> { w: f32, pad: f32, bx: f32, bw: f32, view: Rect, focused: bool, senders: &'a super::senders::Look }
+
+fn on_screen(r: Rect, view: Rect) -> bool {
+    r.right() > view.x && r.x < view.right() && r.bottom() > view.y && r.y < view.bottom()
+}
+
+struct FromLine {
+    av: Rect,
+    tx: f32,
+    date_right: f32,
+    card: Option<u16>,
+    visible: bool,
+}
+
+/// Draw the same sender identity in the main message and in expanded conversation cards.
+fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, head: &Head,
+    g: &CardGeo<'_>, line: FromLine, to_screen: impl Fn(Rect) -> Rect) {
+    let FromLine { av, tx, date_right, card, visible } = line;
+    let pal = cols.pal;
+    let top = av.y;
+    let y = top + 10.0;
+    let hc = g.senders.high_contrast;
+    let pic = (visible && on_screen(to_screen(av), g.view)).then(|| g.senders.picture(&head.avatar_sender)).flatten();
+    super::senders::avatar(p, cols, av, &head.from, &head.initials, pic.as_ref());
+    let brand_tip = pic.and_then(|p| p.brand_tip);
+    let date_w = p.measure(Face::Ui, m.text_small, &head.date);
+    let chip_w = if g.senders.external(&head.from_addresses) { super::senders::chip_width(p) } else { 0.0 };
+    let room = date_right - tx;
+    let date_below = chip_w > 0.0 && room - date_w - 12.0 < chip_w + 20.0 && room >= chip_w + 20.0;
+    let tw = if date_below { room } else { (room - date_w - 12.0).max(40.0) };
+    let chip_reserve = if chip_w > 0.0 && tw >= chip_w + 20.0 { chip_w + 8.0 } else { 0.0 };
+    let brand_reserve = if brand_tip.is_some() && tw >= chip_reserve + 42.0 { 20.0 } else { 0.0 };
+    let name_w = (tw - chip_reserve - brand_reserve).max(1.0);
+    let mut after = tx + p.text(Face::Semibold, m.text, tx, y, &head.from, pal.text, name_w).min(name_w);
+    if let Some(tip) = brand_tip.filter(|_| brand_reserve > 0.0) {
+        let r = Rect::new(after + 4.0, y - 8.0, 16.0, 16.0);
+        let ink = infobar::severity_colors_in(Severity::Success, &pal, hc).ink;
+        p.icon(icons::VERIFIED, 14.0, r.cx(), r.cy(), ink);
+        let part = if let Some(i) = card {
+            rd.card_brand_tips.insert(i, tip);
+            Part::CardVerifiedBrand(i)
+        } else {
+            rd.brand_tip = Some(tip);
+            Part::VerifiedBrand
+        };
+        rd.geo.parts.push((part, to_screen(r)));
+        after += brand_reserve;
+    }
+    let link_w = if card.is_none() && rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
+    let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
+    let email_w = tx + tw - after - 8.0 - reserve - chip_reserve;
+    if email_w >= 20.0 && !head.email.is_empty() && head.email != head.from {
+        let ew = p.text(Face::Ui, m.text_small, after + 8.0, y, &format!("<{}>", head.email), pal.muted, email_w);
+        after += 8.0 + ew.min(email_w);
+    }
+    if chip_reserve > 0.0 {
+        super::senders::chip(p, cols, after + 8.0, y, chip_w, hc);
+        after += chip_reserve;
+    }
+    if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
+        let r = Rect::new(after + 10.0, y - 2.0, link_w, 18.0);
+        let hot = rd.hover_part == Some(Part::Unsub);
+        p.text(Face::Ui, m.text_small, r.x, y, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
+        rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
+    }
+    p.text_right(Face::Ui, m.text_small, date_right, if date_below { top + 29.0 } else { y }, &head.date, pal.muted);
+    let to_w = if date_below { (date_right - date_w - 8.0 - tx).max(1.0) } else { g.w - tx - g.pad };
+    let score = head.clean_score.as_deref().filter(|_| rd.show_clean_spam);
+    let score_w = score.map_or(0.0, |s| super::senders::clean_width(p, s));
+    let score = score.filter(|_| to_w >= score_w + 8.0);
+    let text_w = if score.is_some() { (to_w - score_w - 8.0).max(1.0) } else { to_w };
+    let drawn = if head.to.is_empty() { 0.0 }
+        else { p.text(Face::Ui, m.text_small, tx, top + 29.0, &format!("to {}", head.to), pal.muted, text_w).min(text_w) };
+    if let Some(score) = score {
+        super::senders::clean_badge(p, cols, tx + drawn + 8.0, top + 29.0, score_w, score, hc);
+    }
+    if !head.cc.is_empty() {
+        p.text(Face::Ui, m.text_small, tx, top + 47.0, &format!("cc {}", head.cc), pal.muted, g.w - tx - g.pad);
+    }
+}
 
 /// Where the parts of an expanded card (not the open message's) go, from its top.
 #[derive(Clone, Debug, Default)]
@@ -1731,7 +1810,7 @@ fn draw_entry(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, e: 
 
 /// A collapsed card: avatar, sender, snippet and date (a draft says so in place of the snippet).
 #[allow(clippy::too_many_arguments)]
-fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: usize, r: Rect, _g: &CardGeo, to_screen: impl Fn(Rect) -> Rect) {
+fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: usize, r: Rect, g: &CardGeo, to_screen: impl Fn(Rect) -> Rect) {
     let pal = cols.pal;
     let Some(t) = rd.conv.as_ref().and_then(|c| c.cards.get(i)).cloned() else { return };
     if r.h < 0.5 { return; }
@@ -1741,9 +1820,13 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: us
     let hot = rd.hover_part == Some(Part::Thread(i as u16));
     p.frame(r, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
     let av = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
-    draw_tile(p, cols, av, &t.sender, &t.initials);
+    let pic = on_screen(to_screen(av), g.view).then(|| g.senders.picture(&t.avatar_sender)).flatten();
+    super::senders::avatar(p, cols, av, &t.sender, &t.initials, pic.as_ref());
     let dw = p.measure(Face::Ui, m.text_small, &t.date);
-    let nw = p.text(Face::Semibold, m.text, av.right() + 12.0, r.cy(), &t.sender, pal.text, 180.0);
+    let x = av.right() + 12.0;
+    let room = (r.right() - dw - x - 23.0).clamp(0.0, 180.0);
+    let nw = super::senders::row_sender(p, cols, Rect::new(x, r.cy() - 10.0, room, 20.0),
+        Face::Semibold, m.text, &t.sender, pal.text, g.senders.external(&t.from_addresses), g.senders.high_contrast);
     let mut px = av.right() + 12.0 + nw + 12.0;
     if t.draft { px += p.text(Face::Semibold, m.text, px, r.cy(), "Draft", pal.danger, 80.0) + 10.0; }
     if t.unread { p.rbox(Rect::new(r.x + 5.0, r.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
@@ -1783,17 +1866,9 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
     p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
     let (top, tx) = (r.y + 15.0, g.bx);
     let av = Rect::new(r.x + 15.0, top, 32.0, 32.0);
-    draw_tile(p, cols, av, &b.head.from, &b.head.initials);
     let date_right = card_buttons(p, m, &pal, rd, i, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
-    let date_w = p.measure(Face::Ui, m.text_small, &b.head.date);
-    let tw = (date_right - tx - date_w - 12.0).max(40.0);
-    let nw = p.text(Face::Semibold, m.text, tx, top + 10.0, &b.head.from, pal.text, tw);
-    if !b.head.email.is_empty() && b.head.email != b.head.from {
-        p.text(Face::Ui, m.text_small, tx + nw + 8.0, top + 10.0, &format!("<{}>", b.head.email), pal.muted, (tw - nw - 8.0).max(20.0));
-    }
-    p.text_right(Face::Ui, m.text_small, date_right, top + 10.0, &b.head.date, pal.muted);
-    if !b.head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, top + 29.0, &format!("to {}", b.head.to), pal.muted, g.w - tx - g.pad); }
-    if !b.head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, top + 47.0, &format!("cc {}", b.head.cc), pal.muted, g.w - tx - g.pad); }
+    draw_sender_header(p, cols, m, rd, &b.head, g,
+        FromLine { av, tx, date_right, card: Some(i as u16), visible: av.y < r.bottom() }, &to_screen);
     // a click on the header collapses the card (its buttons come first)
     rd.geo.parts.push((Part::Thread(i as u16), to_screen(Rect::new(r.x, r.y, r.w, l.head_h.min(r.h)))));
     // its page's remote pictures are blocked: a quiet line offers them
