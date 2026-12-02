@@ -425,11 +425,16 @@ impl Shell {
             k.reload_body();
         }
         // nor does the identity the system just settled (its id is part of the content): a draft
-        // reopened unchanged is not saved again
+        // reopened unchanged is not saved again. But a copy saved before the identities came (a
+        // reply parked or autosaved early) carries the server's pick, not this From: then the
+        // settled From stays a change, and the next autosave (or Close) writes it.
         if unedited {
             k.sync_body();
             let f = k.saved_form();
-            crate::autosave::rebase(compose::content_key(&f));
+            match compose::settle_after_identities(k.saved_without_from) {
+                compose::Settle::Rebase => crate::autosave::rebase(compose::content_key(&f)),
+                compose::Settle::SaveAgain => {}
+            }
         }
     }
 
@@ -1133,6 +1138,7 @@ impl Shell {
             compose::SaveStep::AlreadySaved => if close { self.composer_gone(cx); self.status = "Draft saved.".into(); },
             compose::SaveStep::Save => {
                 let o = compose::outgoing(&f);
+                k.saved_without_from = o.from.is_empty();
                 let gen = crate::autosave::begin_save(key);
                 if close { k.busy = Some("Saving\u{2026}"); }
                 match &self.session {

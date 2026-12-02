@@ -1066,6 +1066,22 @@ pub fn worth_autosaving(f: &Fields) -> bool {
         && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
 
+/// What settling the identity (the list just read) does to the autosave's view of a composer
+/// nothing was typed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// The server's copy (if any) already has this From: the new content counts as unedited and
+    /// as saved.
+    Rebase,
+    /// The last save went out with no From (the server chose the identity): leave the baseline
+    /// and the saved content as they are, so the new From is a change the next save writes.
+    SaveAgain,
+}
+
+pub fn settle_after_identities(saved_without_from: bool) -> Settle {
+    if saved_without_from { Settle::SaveAgain } else { Settle::Rebase }
+}
+
 /// Whether the composer holds anything worth keeping on this machine (`recovery`): a recipient,
 /// a subject, text or an attachment. Unlike `worth_autosaving` it does not wait for inline images
 /// still uploading: the words are kept meanwhile.
@@ -1926,6 +1942,30 @@ mod parked_state_tests {
         assert!(set_identities("nobody@login.test", "", &ids, &reply).1.is_none());
         reset();
         clear_identities();
+    }
+
+    /// A reply parked (or autosaved) before the identities came was saved with no From, so the
+    /// server put its first identity on it. When the list arrives and picks the alias the mail
+    /// was sent to, that From must still be saved: the autosave stays due and Close saves, where
+    /// a draft whose saved copy already had its From is not saved again.
+    #[test]
+    fn a_from_settled_after_a_from_less_save_is_still_saved() {
+        let (before, after) = (11u64, 12u64);
+        // the copy on the server was saved before the identities: content `before`
+        crate::autosave::reset();
+        crate::autosave::start(before, 1, true);
+        assert_eq!(settle_after_identities(true), Settle::SaveAgain);
+        // nothing moves: the settled From (`after`) is due and not "already saved"
+        assert!(crate::autosave::due(after, Some(before), Some(before), crate::autosave::QUIET, false));
+        assert!(!crate::autosave::is_saved(after));
+        // a draft reopened with its own From: rebased, nothing to save
+        crate::autosave::reset();
+        crate::autosave::start(before, 1, true);
+        assert_eq!(settle_after_identities(false), Settle::Rebase);
+        crate::autosave::rebase(after);
+        assert!(crate::autosave::is_saved(after));
+        assert!(crate::autosave::unedited(after));
+        crate::autosave::reset();
     }
 
     /// A recovered draft's state: its threading, files and draft id, the identities kept.

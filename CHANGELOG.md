@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- A reply set aside before your sending addresses had loaded is saved again with the right sender once they arrive.
 - Choosing between two sending identities that share one address now sticks: the choice is saved as a change, a draft reopened from Drafts comes back with the identity it was written from, and a recovered draft keeps its identity even after another message was written first.
 - Drafts keep the sender you chose: a parked, recovered or reopened draft finds its identity again even when the list changed (and says so when it is gone), two identities with the same address are no longer mixed up when saving or sending, and typing only in the message text is autosaved again.
 - Drafts are safer: a file still uploading when you move away from a draft is added to it when it arrives, quitting with a set-aside draft no longer hangs, unsaved draft text is kept on this computer until the server has it and offered back after a crash or a forced sign-in (Restore or Discard), and the Calendar, Contacts and Files icon buttons can be reached with Tab and the arrow keys, showing their tooltips.

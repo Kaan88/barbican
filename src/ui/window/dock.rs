@@ -153,6 +153,7 @@ impl Shell {
         let Some(s) = self.dock.slot(id) else { return };
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
         let mut o = s.out.clone();
+        s.comp.saved_without_from = o.from.is_empty();
         o.replaces_draft = s.state.draft_id().map(String::from);
         let key = s.key;
         s.save = Save::Saving;

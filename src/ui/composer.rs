@@ -158,6 +158,9 @@ pub struct Composer {
     pub from_id: String,
     /// Said in the From row when the chosen identity is gone after a reload.
     pub from_note: Option<String>,
+    /// The last save of it went out before the identities were read (no From): the server put
+    /// its own pick on that copy, so settling the identity later is a change still to be saved.
+    pub saved_without_from: bool,
     /// The autosave generation it opened in (late answers for another composer are dropped).
     pub gen: u64,
     /// The committed recipients of To, Cc and Bcc (a comma list, groups in RFC 5322 group
@@ -265,6 +268,7 @@ impl Composer {
             from_addr: String::new(),
             from_id: String::new(),
             from_note: None,
+            saved_without_from: false,
             gen: 0,
             recip: [crate::chips::commit("", &o.to), crate::chips::commit("", &o.cc), crate::chips::commit("", &o.bcc)],
             armed: None,
