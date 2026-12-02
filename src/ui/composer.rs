@@ -131,6 +131,9 @@ pub struct Composer {
     /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
     /// takes it.
     pub ghost: Option<crate::smart_compose::Ghost>,
+    /// The suggestion last taken (where, and `smart_compose::context_key` before it went in):
+    /// after an undo it is not offered again at that place.
+    pub ghost_taken: Option<(usize, u64)>,
     /// "New message", "Reply", "Reply all", "Forward", "Draft".
     pub title: String,
     /// The message it answers or forwards (empty for a new one).
@@ -256,6 +259,7 @@ impl Composer {
             priority: 0,
             mention: None,
             ghost: None,
+            ghost_taken: None,
             title: title.to_string(),
             of: of.to_string(),
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
@@ -739,49 +743,78 @@ impl Composer {
         }
     }
 
-    /// The user's own text: the body above a reply's or forward's quote.
-    pub fn own_text(&self) -> &str {
+    /// The user's own text, above and below a reply's or forward's quote (a reply may be written
+    /// under the quote): what is learned from when it is sent.
+    pub fn own_text(&self) -> String {
         let t = self.body.text();
-        let at = self.quote.as_ref().map_or(t.len(), |q| q.start(t));
-        &t[..at]
+        match self.quote.as_ref().map(|q| q.span(t)) {
+            Some((s, e)) => format!("{}\n{}", &t[..s], &t[e.max(s)..]),
+            None => t.to_string(),
+        }
+    }
+
+    /// The user's own addresses (the login's, every identity's, the sender's): a greeting never
+    /// names them (reply all leaves them out the same way).
+    pub fn own_addresses(&self) -> Vec<String> {
+        let mut own = crate::own_addresses();
+        own.extend(compose::from_list().iter().map(|e| crate::recipients::split_mailbox(e).1));
+        if let Some((_, a)) = &self.from_override { own.push(a.clone()); }
+        own
+    }
+
+    /// What a suggestion depends on, hashed: To (typed part too), the sender, the body's text.
+    fn ghost_key(&self) -> u64 {
+        crate::smart_compose::context_key(&self.text(Fld::To), &self.sender_name(), self.body.text())
     }
 
     /// The greeting or sign-off to suggest at the caret (`smart_compose`), made again after an
-    /// edit; none while off, with a selection, an input method composing or the "@" list open.
+    /// edit; none while off, with a selection, an input method composing or the "@" list open,
+    /// and not the one just taken and undone at the same place (Tab then moves on).
     pub fn ghost_refresh(&mut self, enabled: bool, contacts: &[(String, String)], style: &crate::smart_compose::Style) {
         use chrono::Timelike;
         self.ghost = None;
         if !enabled || self.body.has_selection() || self.body.preedit().is_some() || self.mention.is_some() { return; }
         let text = self.body.text();
+        let caret = self.body.caret().0;
+        let quote = self.quote.as_ref().map(|q| q.span(text));
+        // the cheap test first: only a word that can start a greeting or closing goes further
+        if crate::smart_compose::spot(text, caret, quote).is_none() { return; }
         let to = self.text(Fld::To);
         let sender = self.sender_name();
         let signature = compose::signature_text(self.from_index);
+        let own = self.own_addresses();
         let input = crate::smart_compose::Input {
             text,
-            caret: self.body.caret().0,
-            quote_at: self.quote.as_ref().map(|q| q.start(text)),
+            caret,
+            quote,
             to: &to,
             contacts,
+            own: &own,
             sender: &sender,
             signature: &signature,
             // a reply's original (a forward's was written to someone else)
             original: self.quote.as_ref().filter(|q| q.origin.cite).map_or("", |q| q.origin.text.as_str()),
             hour: chrono::Local::now().hour(),
+            key: crate::smart_compose::context_key(&to, &sender, text),
         };
-        self.ghost = crate::smart_compose::suggest(&input, style);
+        let g = crate::smart_compose::suggest(&input, style);
+        self.ghost = g.filter(|g| self.ghost_taken != Some((g.at, g.key)));
     }
 
-    /// The suggestion, while it still belongs to the text and the caret.
+    /// The suggestion, while it still belongs to the text, the caret, To and the sender.
     pub fn ghost_shown(&self) -> Option<&crate::smart_compose::Ghost> {
-        self.ghost.as_ref().filter(|g| self.body.preedit().is_none() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection()))
+        let g = self.ghost.as_ref()?;
+        (self.body.preedit().is_none() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key())).then_some(g)
     }
 
     /// Takes the suggestion (Tab, or Right at the end of the line): its text goes in at the caret
     /// as one undo step, the caret after it.
     pub fn ghost_take(&mut self) -> bool {
         let Some(g) = self.ghost.take() else { return false };
-        if !g.current(self.body.text(), self.body.caret().0, self.body.has_selection()) { return false; }
+        if !g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key()) { return false; }
         if !self.body.replace_range(g.at..g.at, &g.insert) { return false; }
+        // an undo brings back this text and caret: the same suggestion is not offered there again
+        self.ghost_taken = Some((g.at, g.key));
         self.body_dirty = true;
         self.track_quote();
         true
@@ -1510,9 +1543,13 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
-    if c.ghost.is_some() && c.ghost_shown().is_none() { c.ghost = None; }
+    // the body without the keyboard drops it too (it is not shown, and Tab is not its)
+    if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
     if let (true, Some(g), Some(cr)) = (focused, c.ghost_shown(), caret) {
         let line_h = m.text_body * BODY_LINE;
+        // placed by the line's text box, so its baseline is the body's whatever the caret's shape
+        let text_h = p.paragraph_height(Face::Ui, m.text_body, f32::INFINITY, "Ag");
+        let cy0 = crate::smart_compose::ghost_cy(cr.y, cr.h, line_h, text_h);
         let body_clip = p.clip(inner);
         // the name line goes under the caret's line when that is free; over text it would hide
         // it, so then it follows on the same line after a return mark
@@ -1520,7 +1557,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let free = after.strip_prefix('\n').is_none_or(|r| r.lines().next().is_none_or(|l| l.trim().is_empty()));
         let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
         for (i, part) in shown.split('\n').enumerate() {
-            let (gx, cy) = if i == 0 { (cr.x + cr.w.max(1.0), cr.y + cr.h / 2.0) } else { (inner.x, cr.y + cr.h / 2.0 + i as f32 * line_h) };
+            let (gx, cy) = if i == 0 { (cr.x + cr.w.max(1.0), cy0) } else { (inner.x, cy0 + i as f32 * line_h) };
             if !part.is_empty() { p.text(Face::Ui, m.text_body, gx, cy, part, colors.placeholder, (inner.right() - gx).max(0.0)); }
         }
         p.restore(body_clip);

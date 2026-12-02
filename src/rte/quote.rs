@@ -191,8 +191,12 @@ impl QuoteView {
         (text, Some(q))
     }
 
-    /// Where the quote starts in `text` (open) or would go back in (folded).
-    pub fn start(&self, text: &str) -> usize { floor(text, self.at) }
+    /// The quote's place in `text`: where it starts and ends (open), or where it would go back
+    /// in (folded: start and end are the same).
+    pub fn span(&self, text: &str) -> (usize, usize) {
+        let (a, s, _) = self.parts(text);
+        (a.len(), if self.open { a.len() + s.len() } else { a.len() })
+    }
 
     /// Whether the reply's quote can be folded behind the pill (a forward's is not).
     pub fn foldable(&self) -> bool { self.origin.cite }

@@ -40,12 +40,24 @@ pub struct Ghost {
     /// The line as it reads with the suggestion taken ("Kind regards, Robin").
     pub full: String,
     pub kind: Kind,
+    /// [`context_key`] of what it was made from (To, the sender, the whole text): a change to
+    /// any of them, also one that keeps the text's length, makes it stale.
+    pub key: u64,
+}
+
+/// A hash of what a suggestion depends on: the recipients, the sender and the text.
+pub fn context_key(to: &str, sender: &str, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (to, sender, text).hash(&mut h);
+    h.finish()
 }
 
 impl Ghost {
-    /// Whether it still belongs to the text and caret now.
-    pub fn current(&self, text: &str, caret: usize, selection: bool) -> bool {
-        !selection && caret == self.at && text.len() == self.len
+    /// Whether it still belongs to the text, caret, recipients and sender now (`key`:
+    /// [`context_key`] of them).
+    pub fn current(&self, text: &str, caret: usize, selection: bool, key: u64) -> bool {
+        !selection && caret == self.at && text.len() == self.len && key == self.key
     }
 
     /// What a screen reader should say about it.
@@ -230,6 +242,26 @@ pub fn title_case(name: &str) -> String {
     out
 }
 
+/// The longest part of a name a suggestion says, in characters.
+pub const NAME_MAX: usize = 64;
+
+/// Invisible characters that can reorder or hide text (bidi overrides and isolates, zero-width
+/// characters, the soft hyphen, tag characters): a name never carries them into the message.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// A display name with invisible and control characters gone (controls become spaces), held to
+/// a sane length before it is taken apart.
+pub fn clean_name(s: &str) -> String {
+    let t: String = s.chars().filter(|c| !invisible(*c)).map(|c| if c.is_control() { ' ' } else { c }).take(4 * NAME_MAX).collect();
+    t.trim().to_string()
+}
+
+fn cap(s: &str) -> String { s.chars().take(NAME_MAX).collect::<String>().trim_end().to_string() }
+
 /// A person's name taken apart.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Name {
@@ -244,7 +276,7 @@ fn bare_word(t: &str) -> String { fold(t.trim_matches(|c: char| c == '.' || c ==
 /// "Anna Smith (ACME)", "Anna Smith | ACME". `None` for an address, a role or a company name
 /// ("Support desk", "The Example Digest").
 pub fn parse_name(display: &str) -> Option<Name> {
-    let mut s = crate::recipients::unquote_name(display.trim());
+    let mut s = crate::recipients::unquote_name(&clean_name(display));
     // a company or a note after the name
     for cut in [" | ", " - ", " / ", " via ", " – ", " — "] {
         if let Some(i) = s.find(cut) { s.truncate(i); }
@@ -275,8 +307,9 @@ pub fn parse_name(display: &str) -> Option<Name> {
         None if toks.len() > 1 => Some(toks[1..].join(" ")),
         None => None,
     };
-    let first = toks.first().map(|t| t.trim_end_matches(['.', ','])).filter(|t| t.chars().filter(|c| c.is_alphabetic()).count() > 1).map(title_case);
-    let last = last.map(|l| l.split_whitespace().map(title_case).collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty());
+    let first = toks.first().map(|t| t.trim_end_matches(['.', ','])).filter(|t| t.chars().filter(|c| c.is_alphabetic()).count() > 1).map(title_case).map(|f| cap(&f));
+    let last = last.map(|l| cap(&l.split_whitespace().map(title_case).collect::<Vec<_>>().join(" "))).filter(|l| !l.is_empty());
+    let title = title.map(|t| cap(&t));
     if first.is_none() && last.is_none() { return None; }
     if first.is_none() && title.is_none() && tail.is_none() && toks.len() < 2 { return None; }
     Some(Name { title, first, last })
@@ -321,10 +354,12 @@ pub enum Who {
 }
 
 /// The people of `to` (a comma list, groups in group syntax) for a greeting, with names from
-/// `contacts` (name, address) first.
-pub fn who(to: &str, contacts: &[(String, String)]) -> Who {
+/// `contacts` (name, address) first. The user's own addresses (`own`: the login, every identity,
+/// the sender; as reply all leaves them out) are not greeted.
+pub fn who(to: &str, contacts: &[(String, String)], own: &[String]) -> Who {
+    let mine = |e: &str| own.iter().any(|o| o.trim().eq_ignore_ascii_case(e.trim()));
     let list = crate::recipients::parse_list(to);
-    let list: Vec<_> = list.into_iter().filter(|r| r.group.is_some() || !r.email.trim().is_empty()).collect();
+    let list: Vec<_> = list.into_iter().filter(|r| r.group.is_some() || (!r.email.trim().is_empty() && !mine(&r.email))).collect();
     if list.is_empty() { return Who::Nobody; }
     if list.iter().any(|r| r.group.is_some() || is_list_address(&r.email)) || list.len() >= 3 { return Who::All; }
     let mut people = vec![];
@@ -517,11 +552,14 @@ pub fn signature_has_name(signature: &str, sender: &str) -> bool {
 pub struct Input<'a> {
     pub text: &'a str,
     pub caret: usize,
-    /// Where a reply's quote starts in the text (nothing is offered in it or below it).
-    pub quote_at: Option<usize>,
+    /// A reply's or forward's quote in the text: where it starts and ends (the same place while
+    /// it is folded). Nothing is offered inside it; above it and below it are the user's own.
+    pub quote: Option<(usize, usize)>,
     /// To: the people the greeting is for.
     pub to: &'a str,
     pub contacts: &'a [(String, String)],
+    /// The user's own addresses (never greeted), lower or mixed case.
+    pub own: &'a [String],
     /// The sending identity's display name and text signature.
     pub sender: &'a str,
     pub signature: &'a str,
@@ -529,6 +567,8 @@ pub struct Input<'a> {
     pub original: &'a str,
     /// The local hour (Good morning / afternoon / evening).
     pub hour: u32,
+    /// [`context_key`] of `to`, `sender` and `text`, carried by the ghost.
+    pub key: u64,
 }
 
 fn time_greeting(hour: u32) -> &'static str {
@@ -542,31 +582,74 @@ fn ranked<'a, T>(items: &'a [T], key: impl Fn(&T) -> &'static str, counts: &BTre
     v.into_iter().map(|x| x.1).collect()
 }
 
-/// The suggestion for the caret, if any.
-pub fn suggest(i: &Input, style: &Style) -> Option<Ghost> {
-    let text = i.text;
-    let caret = i.caret;
+/// Where the caret could take a suggestion: a greeting or a closing, the user's own block of
+/// text it is in (above or below the quote) and where its line starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub kind: Kind,
+    /// Start and end of the user's own block the caret is in.
+    pub block: (usize, usize),
+    /// Where the caret's line starts.
+    pub line: usize,
+}
+
+/// Whether `typed` can begin a greeting: a greeting part typed, or a greeting and a space.
+fn could_greet(typed: &str) -> bool {
+    GREETINGS.iter().any(|g| {
+        prefix_chars(typed, g.word).is_some() || {
+            let n = g.word.chars().count();
+            let head: String = typed.chars().take(n).collect();
+            fold_eq(&head, g.word) && typed.chars().nth(n) == Some(' ')
+        }
+    })
+}
+
+/// Whether `typed` can be (the start of) a closing.
+fn could_close(typed: &str) -> bool {
+    let core = typed.strip_suffix(',').unwrap_or(typed);
+    CLOSINGS.iter().any(|c| prefix_chars(core, c.0).is_some())
+}
+
+/// The cheap test made on every keystroke before anything else: the caret at the end of a line
+/// of the user's own text, after a word that can start a greeting (first line of the block) or a
+/// closing (a later line, above a signature).
+pub fn spot(text: &str, caret: usize, quote: Option<(usize, usize)>) -> Option<Spot> {
     if caret > text.len() || !text.is_char_boundary(caret) { return None; }
     if !(caret == text.len() || text[caret..].starts_with('\n')) { return None; }
-    if i.quote_at.is_some_and(|q| caret > q) { return None; }
-    let ls = text[..caret].rfind('\n').map_or(0, |p| p + 1);
-    let line = &text[ls..caret];
-    let typed = line.trim_start();
-    if typed.trim().is_empty() || typed.starts_with('>') { return None; }
-    let before = &text[..ls];
-    let insert = if before.trim().is_empty() {
-        greeting(i, typed, style)?
-    } else {
-        if before.lines().any(|l| l.trim_end() == "--") { return None; }
-        closing(i, typed, style)?
+    let block = match quote {
+        Some((s, _)) if caret <= s => (0, s),
+        Some((s, e)) if caret >= e.max(s) => (e.max(s), text.len()),
+        Some(_) => return None,
+        None => (0, text.len()),
     };
-    let kind = if before.trim().is_empty() { Kind::Greeting } else { Kind::Closing };
+    let ls = text[..caret].rfind('\n').map_or(0, |p| p + 1).max(block.0);
+    let typed = text[ls..caret].trim_start();
+    if typed.trim().is_empty() || typed.starts_with('>') { return None; }
+    let before = &text[block.0..ls];
+    let kind = if before.trim().is_empty() {
+        if !could_greet(typed) { return None; }
+        Kind::Greeting
+    } else {
+        if !could_close(typed) || before.lines().any(|l| l.trim_end() == "--") { return None; }
+        Kind::Closing
+    };
+    Some(Spot { kind, block, line: ls })
+}
+
+/// The suggestion for the caret, if any.
+pub fn suggest(i: &Input, style: &Style) -> Option<Ghost> {
+    let sp = spot(i.text, i.caret, i.quote)?;
+    let typed = i.text[sp.line..i.caret].trim_start();
+    let insert = match sp.kind {
+        Kind::Greeting => greeting(i, typed, style)?,
+        Kind::Closing => closing(i, typed, style, sp.block.1)?,
+    };
     let full = format!("{typed}{insert}");
-    Some(Ghost { at: caret, len: text.len(), insert, full, kind })
+    Some(Ghost { at: i.caret, len: i.text.len(), insert, full, kind: sp.kind, key: i.key })
 }
 
 fn greeting(i: &Input, typed: &str, style: &Style) -> Option<String> {
-    let who = who(i.to, i.contacts);
+    let who = who(i.to, i.contacts, i.own);
     let formal = formal_original(i.original);
     let now = time_greeting(i.hour);
     let order = ranked(GREETINGS, |g| g.word, &style.greet, |w| w.starts_with("Good ") && w != now);
@@ -597,35 +680,48 @@ fn greeting(i: &Input, typed: &str, style: &Style) -> Option<String> {
     None
 }
 
-fn closing(i: &Input, typed: &str, style: &Style) -> Option<String> {
+/// The closing for `typed`; `end` is where the user's block ends (the quote, or the text's
+/// end): the signature and the next line are looked for only up to there.
+fn closing(i: &Input, typed: &str, style: &Style, end: usize) -> Option<String> {
     let (core, comma) = match typed.strip_suffix(',') { Some(c) => (c, true), None => (typed, false) };
+    // the phrase first (every closing needs its own number of letters, whatever the ranking:
+    // "Th", "Che", "Be" stay sentence starts), then the name line only for a match
+    let order = ranked(CLOSINGS, |c| c.0, &style.close, |_| false);
+    let rest = order.into_iter().find_map(|(phrase, min)| {
+        if comma { return fold_eq(core, phrase).then_some(None); }
+        let n = prefix_chars(core, phrase)?;
+        (n == phrase.chars().count() || n >= *min).then(|| Some(rest_after(phrase, n)))
+    })?;
     let name = sign_name(i.sender, style);
-    let after = &i.text[i.caret..];
+    let after = &i.text[i.caret..end.max(i.caret).min(i.text.len())];
     let next_line = after.strip_prefix('\n').and_then(|a| a.lines().next()).unwrap_or("");
-    let sig_below = !i.signature.trim().is_empty() && {
+    let sig_below = || {
         let first_sig = i.signature.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         after.lines().any(|l| l.trim_end() == "--" || (!first_sig.is_empty() && fold_eq(l.trim(), first_sig)))
     };
-    let name_part = if name.is_empty() || fold_eq(next_line.trim(), &name) || (sig_below && signature_has_name(i.signature, i.sender)) {
+    let name_part = if name.is_empty() || fold_eq(next_line.trim(), &name) || (!i.signature.trim().is_empty() && sig_below() && signature_has_name(i.signature, i.sender)) {
         String::new()
     } else {
         format!("\n{name}")
     };
-    let order = ranked(CLOSINGS, |c| c.0, &style.close, |_| false);
-    for (rank, (phrase, min)) in order.into_iter().enumerate() {
-        if comma {
-            if fold_eq(core, phrase) && !name_part.is_empty() { return Some(name_part); }
-            continue;
-        }
-        let Some(n) = prefix_chars(core, phrase) else { continue };
-        let need = if rank == 0 { (*min).min(2) } else { *min };
-        let full = n == phrase.chars().count();
-        if !full && n < need { continue; }
-        let out = format!("{},{name_part}", rest_after(phrase, n));
-        if out == "," { return None; }
-        return Some(out);
-    }
-    None
+    let out = match rest {
+        None if name_part.is_empty() => return None,
+        None => name_part,
+        Some(r) => format!("{r},{name_part}"),
+    };
+    (out != ",").then_some(out)
+}
+
+/// Where the ghost's text is centred vertically, from the caret's rectangle (`y`, `h`): the
+/// body's text box sits centred in its line (`line_h` tall) with its baseline inside, and the
+/// caret may be the whole line, the text box on the baseline (`text_h` tall), or the ascent
+/// standing on the baseline. The ghost's text box goes where the body's is, so its baseline is
+/// the line's with either caret.
+pub fn ghost_cy(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
+    if (h - line_h).abs() <= 1.0 || (h - text_h).abs() <= 1.0 { return y + h / 2.0; }
+    // the ascent on the baseline: the text box's bottom is the descent below it
+    let descent = (text_h - h).max(0.0);
+    y + h + descent - text_h / 2.0
 }
 
 // ---- the style table: kept counts, and what this session saw in its caches
@@ -635,11 +731,13 @@ static SESSION: Mutex<Option<(Style, HashSet<String>)>> = Mutex::new(None);
 
 fn path() -> std::path::PathBuf { crate::config_dir().join("compose-style.json") }
 
+fn read_file(p: &std::path::Path) -> Style {
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| Style::from_json(&v)).unwrap_or_default()
+}
+
 fn saved() -> Style {
     let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(|| {
-        std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| Style::from_json(&v)).unwrap_or_default()
-    }).clone()
+    g.get_or_insert_with(|| read_file(&path())).clone()
 }
 
 /// The style the suggestions rank by: the kept counts and what this session saw.
@@ -649,51 +747,112 @@ pub fn style() -> Style {
     g.as_ref().map_or(s.clone(), |(x, _)| s.merged(x))
 }
 
-/// A message the user just sent (its own part, the text area's text): its greeting, closing and
-/// sign-off are counted and the counts kept.
-pub fn learn_sent(text: &str, sender: &str) {
-    let o = observe(text, sender);
-    if o == Obs::default() { return; }
-    let mut s = saved();
-    s.add(&o);
-    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
-    let p = path();
-    let _ = std::fs::create_dir_all(p.parent().unwrap_or(std::path::Path::new(".")));
-    let _ = std::fs::write(p, s.to_json().to_string());
+/// Adds `o` to the counts kept in `p`: read again just before (another instance may have written
+/// since), written to a temporary file beside it and renamed over it, so a reader never sees half
+/// a file and two instances do not undo each other's counts.
+fn add_to_file(p: &std::path::Path, o: &Obs) -> Style {
+    let mut s = read_file(p);
+    s.add(o);
+    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
+    let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, s.to_json().to_string()).is_ok() && std::fs::rename(&tmp, p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    s
 }
 
-/// Reads the user's own messages that are in memory already (opened bodies, list previews), each
-/// once a session: nothing is fetched for it.
-pub fn scan_caches(own: &[String], sender: &str) {
-    let own: HashSet<String> = own.iter().map(|a| a.to_lowercase()).collect();
-    if own.is_empty() { return; }
-    let mine = |m: &Value| m["from"].as_array().is_some_and(|a| a.iter().any(|f| f["email"].as_str().is_some_and(|e| own.contains(&e.to_lowercase()))));
-    let mut found: Vec<(String, String, bool)> = vec![];
-    crate::bodycache::with(|b| b.each(|id, m, prepared| {
-        if !mine(m) { return; }
-        let text = match prepared {
-            Some(p) if !p.text.trim().is_empty() => p.text.clone(),
-            Some(p) => p.html.as_deref().map(crate::html_to_text).unwrap_or_default(),
-            None => return,
-        };
-        found.push((id.to_string(), text, true));
+/// What a message being sent says about the style (its own text, above and below the quote):
+/// kept with the send and counted by [`learn`] once the message has really gone.
+pub fn observe_sent(own_text: &str, sender: &str) -> Option<Obs> {
+    Some(observe(own_text, sender)).filter(|o| *o != Obs::default())
+}
+
+/// Counts a message that went out (its send succeeded and can no longer be undone).
+pub fn learn(o: &Obs) {
+    let s = add_to_file(&path(), o);
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+}
+
+/// One of the user's own messages found in a cache, to be read off the UI thread.
+pub struct Found {
+    body: Option<std::sync::Arc<crate::Prepared>>,
+    preview: String,
+    /// The name of the identity it was sent from.
+    sender: String,
+    /// The greeting was counted from its preview already.
+    greet_seen: bool,
+}
+
+/// The name of the identity (address, name) `from` is, or "".
+pub fn sender_for(from: &str, ids: &[(String, String)]) -> String {
+    ids.iter().find(|(e, _)| e.trim().eq_ignore_ascii_case(from.trim())).map(|x| x.1.clone()).unwrap_or_default()
+}
+
+fn from_of(m: &Value) -> String {
+    m["from"].as_array().and_then(|a| a.first()).and_then(|f| f["email"].as_str()).unwrap_or("").to_string()
+}
+
+/// The user's own messages in memory (opened bodies, list previews) not read yet this session:
+/// each message once (the seen check comes before anything is converted), each credited to the
+/// identity it came from. `ids`: (address, name) of every identity; `login`: other own addresses.
+pub fn collect_cached(ids: &[(String, String)], login: &[String]) -> Vec<Found> {
+    let own: HashSet<String> = ids.iter().map(|x| x.0.to_lowercase()).chain(login.iter().map(|a| a.to_lowercase())).filter(|a| !a.is_empty()).collect();
+    if own.is_empty() { return vec![]; }
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, seen) = g.get_or_insert_with(Default::default);
+    let mut out = vec![];
+    crate::bodycache::with(|b| b.each(|account, id, m, prepared| {
+        let key = format!("b:{account}:{id}");
+        if seen.contains(&key) { return; }
+        let Some(p) = prepared else { return };
+        seen.insert(key);
+        seen.insert(format!("bid:{id}"));
+        let from = from_of(m);
+        if !own.contains(&from.to_lowercase()) { return; }
+        let greet_seen = seen.contains(&format!("p:{id}"));
+        out.push(Found { body: Some(p.clone()), preview: String::new(), sender: sender_for(&from, ids), greet_seen });
     }));
     crate::listcache::with(|c| c.each_row(|m| {
-        if !mine(m) { return; }
-        if let (Some(id), Some(p)) = (m["id"].as_str(), m["preview"].as_str()) { found.push((id.to_string(), p.to_string(), false)); }
+        let Some(id) = m["id"].as_str() else { return };
+        let key = format!("p:{id}");
+        if seen.contains(&key) || seen.contains(&format!("bid:{id}")) { return; }
+        seen.insert(key);
+        let from = from_of(m);
+        if !own.contains(&from.to_lowercase()) { return; }
+        let preview = m["preview"].as_str().unwrap_or("").to_string();
+        if !preview.is_empty() { out.push(Found { body: None, preview, sender: String::new(), greet_seen: false }); }
     }));
-    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let (style, seen) = g.get_or_insert_with(Default::default);
-    for (id, text, full) in found {
-        // a preview only has the greeting; the full body counts once for everything
-        let key = format!("{}{id}", if full { "b:" } else { "p:" });
-        if !full && seen.contains(&format!("b:{id}")) { continue; }
-        if !seen.insert(key) { continue; }
-        let mut o = observe(&text, sender);
-        if !full { o.close = None; o.first_only = None; }
-        else if seen.contains(&format!("p:{id}")) { o.greet = None; }
-        style.add(&o);
+    out
+}
+
+/// Reads what [`collect_cached`] found into the session's table (converting HTML bodies to
+/// text, so it runs on a worker).
+pub fn learn_cached(found: Vec<Found>) {
+    let mut add = Style::default();
+    for f in found {
+        let o = match &f.body {
+            Some(p) => {
+                let text = if p.text.trim().is_empty() { p.html.as_deref().map(crate::html_to_text).unwrap_or_default() } else { p.text.clone() };
+                let mut o = observe(&text, &f.sender);
+                if f.greet_seen { o.greet = None; }
+                o
+            }
+            // a preview has the greeting only
+            None => Obs { greet: observe(&f.preview, "").greet, ..Obs::default() },
+        };
+        add.add(&o);
     }
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let (style, _) = g.get_or_insert_with(Default::default);
+    *style = style.merged(&add);
+}
+
+/// Reads the user's own messages in memory into the session's table, off the UI thread when
+/// there is anything new: nothing is fetched for it.
+pub fn scan_caches(ids: Vec<(String, String)>, login: Vec<String>) {
+    let found = collect_cached(&ids, &login);
+    if found.is_empty() { return; }
+    std::thread::spawn(move || learn_cached(found));
 }
 
 /// Forgets the session's table (sign-out).
@@ -704,7 +863,7 @@ mod tests {
     use super::*;
 
     fn input<'a>(text: &'a str, to: &'a str) -> Input<'a> {
-        Input { text, caret: text.len(), quote_at: None, to, contacts: &[], sender: "Robin Ashgrove", signature: "", original: "", hour: 9 }
+        Input { text, caret: text.len(), quote: None, to, contacts: &[], own: &[], sender: "Robin Ashgrove", signature: "", original: "", hour: 9, key: 0 }
     }
 
     fn sug(i: &Input) -> Option<String> { suggest(i, &Style::default()).map(|g| g.insert) }
@@ -756,18 +915,18 @@ mod tests {
         assert!(is_list_address("rust-l@lists.example.org"));
         assert!(!is_list_address("anna@example.com"));
         assert!(!is_list_address("info@example.com"));
-        assert_eq!(who("Project team: Ada <ada@example.com>, Ben <ben@example.com>;", &[]), Who::All);
-        assert_eq!(who("a@example.com, b@example.com, c@example.com", &[]), Who::All);
-        assert_eq!(who("team@example.com", &[]), Who::All);
-        assert_eq!(who("", &[]), Who::Nobody);
-        assert_eq!(who("asmith@example.com", &[]), Who::Nobody);
-        assert_eq!(who("info@example.com", &[]), Who::Nobody);
+        assert_eq!(who("Project team: Ada <ada@example.com>, Ben <ben@example.com>;", &[], &[]), Who::All);
+        assert_eq!(who("a@example.com, b@example.com, c@example.com", &[], &[]), Who::All);
+        assert_eq!(who("team@example.com", &[], &[]), Who::All);
+        assert_eq!(who("", &[], &[]), Who::Nobody);
+        assert_eq!(who("asmith@example.com", &[], &[]), Who::Nobody);
+        assert_eq!(who("info@example.com", &[], &[]), Who::Nobody);
     }
 
     #[test]
     fn the_address_book_name_wins() {
         let book = vec![("Anna Smith".to_string(), "as@example.com".to_string())];
-        let w = who("\"SMITH A\" <as@example.com>", &book);
+        let w = who("\"SMITH A\" <as@example.com>", &book, &[]);
         assert_eq!(w, Who::People(vec![Name { title: None, first: Some("Anna".into()), last: Some("Smith".into()) }]));
     }
 
@@ -893,9 +1052,9 @@ mod tests {
         assert_eq!(sug(&i).as_deref(), Some("Anna,"));
         let q = "Thanks!\n\nOn Mon, Anna wrote:\n> Best\n> Ki";
         let mut j = input(q, "");
-        j.quote_at = Some(q.find("On Mon").unwrap());
+        j.quote = Some((q.find("On Mon").unwrap(), q.len()));
         assert_eq!(sug(&j), None);
-        j.quote_at = None;
+        j.quote = None;
         assert_eq!(sug(&j), None, "a quoted line");
     }
 
@@ -936,13 +1095,173 @@ mod tests {
 
     #[test]
     fn a_ghost_goes_stale_on_any_change() {
-        let g = Ghost { at: 3, len: 3, insert: "Anna,".into(), full: "Hi Anna,".into(), kind: Kind::Greeting };
-        assert!(g.current("Hi ", 3, false));
-        assert!(!g.current("Hi ", 2, false), "caret moved");
-        assert!(!g.current("Hi  ", 3, false), "text changed");
-        assert!(!g.current("Hi ", 3, true), "a selection");
+        let key = context_key("Anna <anna@example.com>", "Robin Ashgrove", "Hi ");
+        let g = Ghost { at: 3, len: 3, insert: "Anna,".into(), full: "Hi Anna,".into(), kind: Kind::Greeting, key };
+        assert!(g.current("Hi ", 3, false, key));
+        assert!(!g.current("Hi ", 2, false, key), "caret moved");
+        assert!(!g.current("Hi  ", 3, false, key), "text changed");
+        assert!(!g.current("Hi ", 3, true, key), "a selection");
+        // To or the sender changed, or a same-length edit elsewhere: stale
+        assert!(!g.current("Hi ", 3, false, context_key("Ben <ben@example.com>", "Robin Ashgrove", "Hi ")), "To changed");
+        assert!(!g.current("Hi ", 3, false, context_key("Anna <anna@example.com>", "Robin (work)", "Hi ")), "sender changed");
+        assert!(!g.current("Ho ", 3, false, context_key("Anna <anna@example.com>", "Robin Ashgrove", "Ho ")), "same length, other text");
         assert_eq!(g.announce(), "Suggestion: Hi Anna, Tab to accept");
         assert_eq!(Ghost { insert: "nd regards,\nRobin".into(), full: "Kind regards,\nRobin".into(), ..g }.announce(), "Suggestion: Kind regards, Robin, Tab to accept");
+    }
+
+    #[test]
+    fn a_learned_closing_keeps_its_own_letter_count() {
+        let mut s = Style::default();
+        for c in ["Thanks", "Cheers", "Best", "Sincerely"] {
+            for _ in 0..5 { s.add(&Obs { close: Some(c), ..Obs::default() }); }
+        }
+        let mut i = input("", "");
+        for t in ["Hi Anna,\n\nTh", "Hi Anna,\n\nCh", "Hi Anna,\n\nChe", "Hi Anna,\n\nBe", "Hi Anna,\n\nSi", "Hi Anna,\n\nKi"] {
+            i.text = t;
+            i.caret = t.len();
+            let k = suggest(&i, &s).map(|g| g.insert);
+            // "Ki" is Kind regards' own two letters, the others are sentence starts
+            if t.ends_with("Ki") { assert!(k.is_some(), "{t}"); } else { assert_eq!(k, None, "{t}"); }
+        }
+        i.text = "Hi Anna,\n\nThan";
+        i.caret = i.text.len();
+        assert_eq!(suggest(&i, &s).map(|g| g.insert).as_deref(), Some("ks,\nRobin Ashgrove"));
+    }
+
+    #[test]
+    fn below_the_quote_is_the_users_own_block_too() {
+        let quote = "On Mon, Anna wrote:\n> Lunch at one?";
+        let to = "Anna <anna@example.com>";
+        // a reply written under the quote: the greeting at the start of that block
+        let text = format!("{quote}\n\nHi ");
+        let mut i = input(&text, to);
+        i.quote = Some((0, quote.len()));
+        assert_eq!(sug(&i).as_deref(), Some("Anna,"));
+        // and the closing after its text
+        let text2 = format!("{quote}\n\nHi Anna,\n\nYes.\n\nKi");
+        let mut j = input(&text2, to);
+        j.quote = Some((0, quote.len()));
+        assert_eq!(sug(&j).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+        // a folded quote (start = end) with text below it
+        let text3 = "Hi Anna,\n\nYes.\n\nKi";
+        let mut k = input(text3, to);
+        k.quote = Some((0, 0));
+        assert_eq!(sug(&k).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+        // above the quote as before, and nothing inside it
+        let text4 = format!("Hi \n{quote}");
+        let mut l = input(&text4, to);
+        l.caret = 3;
+        l.quote = Some((4, text4.len()));
+        assert_eq!(sug(&l).as_deref(), Some("Anna,"));
+        l.caret = text4.find("\n> ").unwrap();
+        assert_eq!(sug(&l), None);
+        // what is learned: the user's text above and below
+        let o = observe("\nHi Anna,\n\nYes.\n\nBest,\nRobin", "Robin Ashgrove");
+        assert_eq!((o.greet, o.close, o.first_only), (Some("Hi"), Some("Best"), Some(true)));
+    }
+
+    #[test]
+    fn the_signature_check_stops_at_the_quote() {
+        // a forwarded message below carries "-- / Robin Ashgrove": it is not this message's signature
+        let fwd = "---------- Forwarded message ---------\nFrom: Robin\n\nold text\n-- \nRobin Ashgrove";
+        let text = format!("Hi Anna,\n\nSee below.\n\nKi\n\n{fwd}");
+        let mut i = input(&text, "");
+        i.caret = text.find("Ki").unwrap() + 2;
+        i.quote = Some((text.find("----------").unwrap(), text.len()));
+        i.signature = "Robin Ashgrove";
+        assert_eq!(sug(&i).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+    }
+
+    #[test]
+    fn names_lose_invisible_characters_and_are_capped() {
+        let f = |s: &str| parse_name(s).and_then(|n| n.first);
+        assert_eq!(f("A\u{200B}nna Smith").as_deref(), Some("Anna"));
+        assert_eq!(f("\u{202E}Anna\u{202C} Smith").as_deref(), Some("Anna"));
+        assert_eq!(f("Anna\u{2066}\u{2069} Smith\u{FEFF}").as_deref(), Some("Anna"));
+        let long = format!("{} Smith", "A".repeat(300));
+        let first = f(&long).unwrap();
+        assert_eq!(first.chars().count(), NAME_MAX);
+        assert!(clean_name("Ann\u{0007}a").contains(' '), "a control is a space");
+        let i = input("Hi ", "\"Ev\u{202E}il\" <evil@example.com>");
+        assert!(sug(&i).is_none_or(|s| !s.contains('\u{202E}')));
+    }
+
+    #[test]
+    fn the_users_own_addresses_are_not_greeted() {
+        let own = vec!["Robin@Example.com".to_string()];
+        assert_eq!(who("Robin <robin@example.com>, Anna <anna@example.com>", &[], &own),
+            Who::People(vec![Name { title: None, first: Some("Anna".into()), last: None }]));
+        assert_eq!(who("robin@example.com", &[], &own), Who::Nobody);
+        // three addresses, one the user's own: two people, not "all"
+        let mut i = input("Hi ", "robin@example.com, Anna <anna@example.com>, Ben <ben@example.com>");
+        i.own = own.as_slice();
+        assert_eq!(sug(&i).as_deref(), Some("Anna and Ben,"));
+    }
+
+    #[test]
+    fn the_cheap_test_comes_first() {
+        // first line: only a greeting's start; later lines: only a closing's start
+        assert!(spot("Hel", 3, None).is_some());
+        assert!(spot("Hi An", 5, None).is_some());
+        assert!(spot("Ok", 2, None).is_none());
+        assert!(spot("Hi Anna,\n\nThe plan", 18, None).is_none());
+        assert!(spot("Hi Anna,\n\nKi", 12, None).is_some_and(|s| s.kind == Kind::Closing));
+        assert!(spot("Hi Anna,\n\nkind regards,", 23, None).is_some());
+        assert!(spot("Hi\n\n-- \nRobin\nKi", 16, None).is_none(), "below the signature");
+    }
+
+    #[test]
+    fn the_ghost_sits_on_the_line_whatever_the_caret() {
+        // body 14 px at 1.6 lines: line 22.4, text box 19 (ascent 15, descent 4), line at y 100
+        let (line_h, text_h) = (22.4, 19.0);
+        let centre = 100.0 + 11.2;
+        // the whole line
+        assert!((ghost_cy(100.0, 22.4, line_h, text_h) - centre).abs() < 0.01);
+        // the text box on the baseline (centred in the line)
+        assert!((ghost_cy(101.7, 19.0, line_h, text_h) - centre).abs() < 0.01);
+        // the ascent standing on the baseline (baseline at 101.7 + 15)
+        assert!((ghost_cy(101.7, 15.0, line_h, text_h) - centre).abs() < 0.01);
+    }
+
+    #[test]
+    fn counts_are_merged_with_the_file_and_written_whole() {
+        let dir = std::env::temp_dir().join(format!("mdmail-style-test-{}", std::process::id()));
+        let p = dir.join("compose-style.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        add_to_file(&p, &Obs { greet: Some("Hi"), ..Obs::default() });
+        // another instance writes meanwhile: its count is kept
+        let mut other = read_file(&p);
+        other.add(&Obs { close: Some("Best"), ..Obs::default() });
+        std::fs::write(&p, other.to_json().to_string()).unwrap();
+        let s = add_to_file(&p, &Obs { greet: Some("Hi"), ..Obs::default() });
+        assert_eq!((s.greet.get("Hi"), s.close.get("Best")), (Some(&2), Some(&1)));
+        assert_eq!(read_file(&p), s);
+        // no temporary file is left behind
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_mail_is_read_once_and_credited_to_its_identity() {
+        let id = format!("smart-test-{}", std::process::id());
+        let m = json!({"id": id, "from": [{"name": "Deniz", "email": "deniz@work.example"}]});
+        let prepared = std::sync::Arc::new(crate::Prepared { html: None, text: "Hi Anna,\n\nok\n\nCheers,\nDeniz".into(), remote: false, sanitized: String::new() });
+        crate::bodycache::with(|b| { b.put("smart-acc", &id, m.clone()); b.put_prepared("smart-acc", &id, prepared); });
+        let other = format!("{id}-not-mine");
+        crate::bodycache::with(|b| {
+            b.put("smart-acc", &other, json!({"id": other, "from": [{"email": "someone@else.example"}]}));
+            b.put_prepared("smart-acc", &other, std::sync::Arc::new(crate::Prepared { html: None, text: "Hi,\n\nCheers,\nX".into(), remote: false, sanitized: String::new() }));
+        });
+        let ids = vec![("robin@example.com".to_string(), "Robin Ashgrove".to_string()), ("deniz@work.example".to_string(), "Deniz Yıldırım".to_string())];
+        let found = collect_cached(&ids, &[]);
+        let mine: Vec<&Found> = found.iter().filter(|f| f.body.as_ref().is_some_and(|p| p.text.ends_with("Deniz"))).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].sender, "Deniz Yıldırım");
+        assert!(!found.iter().any(|f| f.body.as_ref().is_some_and(|p| p.text.ends_with("\nX"))), "not the user's");
+        // read once: a second look finds nothing new
+        assert!(collect_cached(&ids, &[]).iter().all(|f| !f.body.as_ref().is_some_and(|p| p.text.ends_with("Deniz"))));
+        assert_eq!(sender_for("DENIZ@work.example", &ids), "Deniz Yıldırım");
+        crate::bodycache::with(|b| { b.remove("smart-acc", &id); b.remove("smart-acc", &other); });
     }
 
     #[test]
@@ -1001,6 +1320,66 @@ mod composer_tests {
         assert_eq!(c.body.text(), "Hi ");
         // nothing left to take: Tab is not the suggestion's
         assert!(!c.ghost_take());
+    }
+
+    #[test]
+    fn a_change_of_to_or_sender_makes_it_stale() {
+        let mut c = composer("Anna Smith <anna@example.com>");
+        typed(&mut c, "Hi ", true);
+        assert!(c.ghost_shown().is_some());
+        c.set_text(crate::ui::composer::Fld::To, "Ben Ito <ben@example.com>");
+        assert!(c.ghost_shown().is_none(), "To changed");
+        assert!(!c.ghost_take(), "and Tab is not taken");
+        typed(&mut c, "Hi ", true);
+        assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("Ben,"));
+        c.from_override = Some(("Deniz Yıldırım".into(), "deniz@example.com".into()));
+        assert!(c.ghost_shown().is_none(), "sender changed");
+        // the sender's own address in To is not greeted
+        c.set_text(crate::ui::composer::Fld::To, "deniz@example.com, Ben Ito <ben@example.com>");
+        typed(&mut c, "Hi ", true);
+        assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("Ben,"));
+    }
+
+    #[test]
+    fn taken_then_undone_is_not_offered_again_there() {
+        let mut c = composer("Anna Smith <anna@example.com>");
+        typed(&mut c, "Hi ", true);
+        assert!(c.ghost_take());
+        assert!(c.body.undo());
+        assert_eq!(c.body.text(), "Hi ");
+        c.ghost_refresh(true, &[], &Style::default());
+        assert!(c.ghost.is_none(), "the same suggestion at the same place");
+        assert_eq!(key_act(c.ghost_shown().is_some(), Key::Tab, false), KeyAct::Pass, "Tab moves on");
+        // elsewhere it is offered as usual
+        typed(&mut c, "Hi Anna,\n\nok\n\nKi", true);
+        assert!(c.ghost.is_some());
+    }
+
+    #[test]
+    fn a_reply_written_under_the_quote() {
+        use crate::rte::model::{Block, Doc, Kind as BKind};
+        let mut d = Doc { blocks: vec![Block::para(""), Block::para("On Mon 2 Mar 2026, 09:00, Anna <anna@example.com> wrote:"),
+            Block::new(BKind::Quoted { html: "<p>Lunch at one?</p>".into(), text: "Lunch at one?".into(), open: true, cite: true })] };
+        d.fix();
+        crate::rte::set_doc(d);
+        let o = crate::compose::Opening { to: "Anna Smith <anna@example.com>".into(), ..Default::default() };
+        let mut c = Composer::new("Reply", "m1", &o);
+        c.from_override = Some(("Robin Ashgrove".into(), "robin@example.com".into()));
+        let text = format!("{}\n\nHi ", c.body.text());
+        c.body.set_text(&text);
+        c.body.set_caret(text.len());
+        c.track_quote();
+        c.ghost_refresh(true, &[], &Style::default());
+        assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("Anna,"));
+        assert!(c.ghost_take());
+        let text = format!("{}\n\nYes.\n\nBest,\nRobin", c.body.text());
+        c.body.set_text(&text);
+        c.track_quote();
+        // what is learned is the user's own text, under the quote
+        let own = c.own_text();
+        assert!(!own.contains("Lunch at one?"), "{own:?}");
+        let o = observe(&own, "Robin Ashgrove");
+        assert_eq!((o.greet, o.close, o.first_only), (Some("Hi"), Some("Best"), Some(true)));
     }
 
     #[test]

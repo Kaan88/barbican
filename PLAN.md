@@ -1267,3 +1267,18 @@ Owner request: "Gmail-like but better smart completion for 'Hi [name]' and then 
 - Also fixed: the composer added the body's offset to the text area's caret rectangle, which the toolkit already gives in window coordinates. The @ list opened away from the caret and the input method's window was placed wrong ("the input method's caret still does not follow the body caret", U6b). Both now sit at the caret (review/img/v29-smart/at-list-under-caret.png).
 - Checked: `smart_compose` unit tests (names, groups and lists, address book first, formal mirroring, greetings and closings, the signature check, ranking and learning, stale ghosts, `key_act`) and composer tests (Tab takes as one undo step, a caret move, a selection and the setting drop it, the sign-off follows a From change); probes compose-suggest and compose-suggest-light 6/6 against the mock (ghost within 1 px); compose-new, compose-new-light, compose-inline and compose-reply-quote still pass. Live in the background demo (never foreground): "Hi " -> "Ada," -> Tab; "Ki" -> "nd regards," + "Robin Ashgrove" -> Tab; "Bes" -> Best regards, Escape drops it (review/img/v29-smart/frames-dark.png, frames-light.png).
 - Not verified: a real keyboard and Narrator (no accessibility tree), the learning from real Sent mail in the caches (unit tested on text only), a real account's identities and signatures, Turkish input with an IME.
+
+### v29-smart review fixes (Opus review of 74af0f8)
+
+1. A ghost carries `context_key` (hash of To, the sender and the whole text) and is stale when any of them changes, also on a same-length edit elsewhere; it goes when the body loses the keyboard.
+2. A closing always needs its own number of letters (the table's), however high it ranks: with Thanks, Cheers, Best, Sincerely learned, "Th", "Ch", "Be", "Si" still offer nothing.
+3. The cache scan checks the seen set before converting anything, waits for the identities and credits each message to the identity it came from, converts HTML on a worker, and does nothing with the setting off.
+4. Text under the quote is the user's own block (`QuoteView::span`, `smart_compose::spot`): the greeting at its start, closings in it; what is learned is the user's text above and below the quote.
+5. The signature and next-line checks stop at the end of the user's block (a forwarded message's "-- / name" no longer counts).
+7. Names lose bidi controls, zero-width and other invisible characters (controls become spaces) and are capped at 64 characters.
+8. The user's own addresses (login, identities, the sender) are not greeted, as reply all leaves them out.
+9. The counts are written only once a send has really gone: with no hold at once, with undo send when the hold ends (a newer send counts the older), never for a failed or undone one (`Sent.style`, `learn_style`). The file is read again just before, written to a temporary file and renamed over.
+10. A suggestion taken and then undone (Ctrl+Z) is not offered again at that place, so the next Tab moves on.
+11. `spot` runs first on every keystroke (caret at a line's end, a word that can start a greeting or closing); the To parse, own addresses, signature and the text after the caret are read only past it.
+- Ghost placement: `ghost_cy` centres the ghost's text box where the body's is, from the caret whether it is the whole line, the text box on the baseline (lane v29-caret) or the ascent on the baseline.
+- Tests: 28 in `smart_compose` (12 new: learned closings, below the quote, signature stops at the quote, invisible characters, own addresses, the cheap test, ghost placement, the atomic merge-write, the cache scan once per message and per identity, To/sender change, undo after taking).

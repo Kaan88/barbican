@@ -75,6 +75,14 @@ pub struct Sent {
     pub from_override: Option<(String, String)>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
     pub state: compose::Snapshot,
+    /// Its greeting, closing and sign-off, counted when the send can no longer be undone.
+    pub style: Option<crate::smart_compose::Obs>,
+}
+
+/// A sent message's greeting, closing and sign-off counted (`smart_compose::learn`): called once
+/// the send succeeded and can no longer be undone, never for a failed or undone one.
+fn learn_style(s: &Sent) {
+    if let Some(o) = &s.style { crate::smart_compose::learn(o); }
 }
 
 /// The demo's record of what would have gone out (the automation channel reads it).
@@ -238,9 +246,7 @@ impl Shell {
         self.leave_settings();
         self.view = RailItem::Mail;
         self.composer = Some(c);
-        // the user's own sent mail already in memory teaches the greeting and sign-off style
-        let me = compose::from_list().first().map(|e| crate::recipients::split_mailbox(e).0).unwrap_or_default();
-        crate::smart_compose::scan_caches(&crate::own_addresses(), &me);
+        self.style_scan();
         self.menu = None;
         self.rx.draft = None;
         if reload_ids {
@@ -398,6 +404,7 @@ impl Shell {
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
                 let (idx, _) = compose::set_identities(&login, &base, &sh_ids, &reply);
+                self.style_scan();
                 // a From the user picked (or a parked or recovered draft had) stays, by its address
                 if let Some(k) = self.composer.as_mut() { keep_chosen_from(k, idx); if !k.from_chosen { k.from_index = idx; } }
             }
@@ -415,6 +422,7 @@ impl Shell {
             crate::autosave::unedited(compose::content_key(&f))
         };
         let (idx, over) = compose::set_identities(login, base, ids, reply);
+        self.style_scan();
         let Some(k) = self.composer.as_mut() else { return };
         // what the user picked meanwhile (or a parked or recovered draft had) stays, by its address
         keep_chosen_from(k, idx);
@@ -889,6 +897,16 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// The user's own sent mail already in memory teaches the greeting and sign-off style: each
+    /// message once, credited to the identity it came from (so it waits for the identities), read
+    /// off the UI thread; nothing with the setting off.
+    fn style_scan(&self) {
+        if !settings::bool_pref(crate::smart_compose::PREF, true) { return; }
+        let ids: Vec<(String, String)> = compose::from_list().iter().map(|e| { let (n, a) = crate::recipients::split_mailbox(e); (a, n) }).collect();
+        if ids.is_empty() { return; }
+        crate::smart_compose::scan_caches(ids, crate::own_addresses());
+    }
+
     /// Makes the composer's greeting or sign-off suggestion again for the body as it is now.
     pub(super) fn ghost_refresh(&mut self) {
         let src = self.comp.rcpt.clone();
@@ -951,8 +969,9 @@ impl Shell {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
                 k.ghost = None;
-                // the greeting, closing and sign-off of what is sent rank the next suggestions
-                if settings::bool_pref(crate::smart_compose::PREF, true) { crate::smart_compose::learn_sent(k.own_text(), &k.sender_name()); }
+                // the greeting, closing and sign-off of what is sent rank the next suggestions,
+                // counted once it has really gone (`learn_style`)
+                let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name())).flatten();
                 let snap = Sent {
                     submission: String::new(),
                     until: Instant::now(),
@@ -964,6 +983,7 @@ impl Shell {
                     from_index: k.from_index,
                     from_override: k.from_override.clone(),
                     state: compose::snapshot(),
+                    style,
                 };
                 let gen = crate::autosave::begin();
                 self.comp.send_seq += 1;
@@ -1011,17 +1031,19 @@ impl Shell {
                     self.timers.cancel(Timer::Autosave);
                 }
                 match sub {
-                    _ if at.is_some() => self.status = compose::scheduled_toast(at.unwrap_or(0)),
+                    _ if at.is_some() => { learn_style(&snap); self.status = compose::scheduled_toast(at.unwrap_or(0)) }
                     Some(s) if delay > 0 && !late => {
                         snap.submission = s;
                         snap.until = Instant::now() + Duration::from_secs(delay);
+                        // a send still held before it can no longer be taken back: it counts now
+                        if let Some(old) = self.undo.take() { learn_style(&old); }
                         self.undo = Some(snap);
                         // its place in the order Ctrl+Z walks back (mail actions and sends)
                         self.undo_stack.push(crate::undo::Entry::Send, Instant::now());
                         self.status = SENT_LINE.into();
                         self.timers.arm(Timer::Undo, cx.now());
                     }
-                    _ => self.status = SENT_LINE.into(),
+                    _ => { learn_style(&snap); self.status = SENT_LINE.into() }
                 }
                 if self.demo { self.status = format!("Demo: {}", self.status); }
             }
@@ -1055,7 +1077,8 @@ impl Shell {
         match &self.undo {
             Some(u) if Instant::now() < u.until => { self.timers.arm(Timer::Undo, cx.now()); }
             Some(_) => {
-                self.undo = None;
+                // the hold is over: the message went, its style counts
+                if let Some(u) = self.undo.take() { learn_style(&u); }
                 if self.status.ends_with(SENT_LINE) { self.status.clear(); }
                 cx.request_redraw_all();
             }
