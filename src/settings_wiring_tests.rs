@@ -175,3 +175,166 @@ fn the_accent_and_the_shape_persist_and_reach_the_colours() {
     assert_eq!(other.import(&s.export()).unwrap(), 0, "nothing was left out");
     for k in ["accent", "accentCustom", "cornerRadius", "menuShadow"] { assert_eq!(other.prefs.get(k), s.prefs.get(k), "{k}"); }
 }
+
+// ---------------- v28-settings: one default per setting, fewer pages ----------------
+
+fn page_rows(s: &Settings, page: &str) -> Vec<crate::ui_types::SettingRow> { s.rows(page, &crate::ai::Config::default(), &acc()) }
+
+fn row_on(s: &Settings, page: &str, key: &str) -> crate::ui_types::SettingRow {
+    page_rows(s, page).into_iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no {key} row on {page}"))
+}
+
+/// Every place that reads a shown switch with a literal default (`bool("key", true)`,
+/// `bool_pref("key", false)`, `get_bool(p, "key", true)`) uses the default the row shows, so a
+/// fresh profile never shows Off for something that is on (the old Group by date).
+#[test]
+fn every_reader_uses_the_default_its_row_shows() {
+    let src = sources();
+    let s = Settings::with_prefs(Map::new());
+    // each switch with the value its row shows on a fresh profile (as stored: an inverted row shows the opposite)
+    let mut keys: Vec<(String, bool)> = vec![];
+    for (id, ..) in s.tab_list() {
+        for r in page_rows(&s, &id) {
+            if r.kind == "toggle" && !r.key.contains(':') && !keys.iter().any(|k| k.0 == r.key) { let inv = s.is_inverted(&r.key); keys.push((r.key, r.on != inv)); }
+        }
+    }
+    let mut wrong = vec![];
+    for (key, want) in &keys {
+        let want = *want;
+        for lit in [true, false] {
+            let pat = format!("\"{key}\", {lit})");
+            for (at, _) in src.match_indices(&pat) {
+                let before = &src[at.saturating_sub(24)..at];
+                if before.contains("bool") && lit != want { wrong.push(format!("{key}: a reader says {lit}, the row shows {want}")); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "defaults that disagree (fix the reader or settings::ROW_DEFAULTS):\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn group_by_date_shows_on_like_the_list_and_a_change_is_saved() {
+    let scope = settings::CacheScope::new();
+    let mut cfg = crate::ai::Config::default();
+    let mut s = Settings::load();
+    // a fresh profile: the list is grouped, and the row says so
+    assert!(s.flag("groupListByDate"));
+    assert!(row_on(&s, "reading", "groupListByDate").on);
+    // the limit on the calendar's hours is off until chosen, as the calendar draws it
+    assert!(!row_on(&s, "calendar", "calendarLimitHours").on);
+    s.set("groupListByDate", json!(false), &mut cfg);
+    let disk: Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(scope.file()).unwrap()).unwrap();
+    assert_eq!(disk["groupListByDate"], json!(false));
+    let again = Settings::load();
+    assert!(!again.flag("groupListByDate"));
+    assert!(!row_on(&again, "reading", "groupListByDate").on);
+}
+
+#[test]
+fn the_inbox_type_works_in_every_layout_and_shows_what_applies() {
+    let mut cfg = crate::ai::Config::default();
+    let mut s = Settings::with_prefs(Map::new());
+    let chosen = |s: &Settings| { let r = row_on(s, "reading", "mvInboxType"); r.options[r.index as usize].clone() };
+    assert_eq!(settings::inbox_type(&s.prefs), "default");
+    assert_eq!(chosen(&s), "Default");
+    // the section size only means something for the unread-first Inbox
+    assert!(!page_rows(&s, "reading").iter().any(|r| r.key == "mvUnreadSectionSize"));
+    s.set("mvInboxType", s.select_value("mvInboxType", 1), &mut cfg);
+    assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
+    assert_eq!(chosen(&s), "Unread first");
+    assert!(page_rows(&s, "reading").iter().any(|r| r.key == "mvUnreadSectionSize"));
+    // a profile that chose Bulwark's Mountain View layout keeps its unread-first Inbox
+    let old = Settings::with_prefs([("interfaceLayout".to_string(), json!("mountain-view"))].into_iter().collect());
+    assert_eq!(settings::inbox_type(&old.prefs), "unread-first");
+    assert_eq!(chosen(&old), "Unread first");
+    // and the layout row, which moved nothing, is gone
+    assert!(!page_rows(&old, "appearance").iter().any(|r| r.key == "interfaceLayout"));
+}
+
+#[test]
+fn every_setting_has_one_page() {
+    let s = Settings::with_prefs(Map::new());
+    let mut seen: std::collections::HashMap<String, String> = Default::default();
+    let mut twice = vec![];
+    for (id, ..) in s.tab_list() {
+        for r in page_rows(&s, &id).into_iter().filter(|r| !r.key.is_empty() && r.kind != "section") {
+            if let Some(other) = seen.insert(r.key.clone(), id.clone()) { twice.push(format!("{} on {other} and {id}", r.key)); }
+        }
+    }
+    assert!(twice.is_empty(), "settings shown on two pages:\n{}", twice.join("\n"));
+    for key in ["fontSize", "plainTextFont", "sendConfirmation", "confirmDelete", "confirmArchive", "mailViewMode", "spellCheck"] {
+        assert!(seen.contains_key(key), "{key} has no page");
+    }
+}
+
+#[test]
+fn the_pages_are_few_and_none_is_empty() {
+    assert!(settings::PAGES.len() <= 15);
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
+    // the demo's list: no keystore pages
+    assert!(!ids.iter().any(|i| i == "ai"));
+    for id in &ids {
+        assert!(p.open_id(id), "{id}");
+        let settings = p.rows.iter().filter(|r| r.kind != "section").count();
+        let notes = p.rows.iter().filter(|r| r.kind == "section" && !r.desc.is_empty()).count();
+        assert!(settings >= 3 || notes > 0, "{id} shows almost nothing: {:?}", p.rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        assert!(!p.rows.iter().any(|r| r.label == "Loading…"), "{id} says Loading… without a server");
+        assert!(!p.title.is_empty(), "{id} has a title");
+    }
+    // without the keystore the admin key is not offered
+    assert!(p.open_id("backup"));
+    assert!(!p.rows.iter().any(|r| r.key == "admin.key"));
+}
+
+#[test]
+fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
+    for (old, new) in [("message_list", "reading"), ("security", "privacy"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
+        ("recover", "folders"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("about", "backup"), ("spam", "privacy")] {
+        assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
+    }
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    assert!(p.open_id("accessibility"));
+    let shown = |p: &crate::ui::settings_page::Page| p.shown().iter().map(|&i| p.tabs[i].id.clone()).collect::<Vec<_>>();
+    p.search("undo send");
+    assert_eq!(shown(&p), ["composing"]);
+    assert_eq!(p.tab_id(), "composing");
+    assert!(p.rows.iter().any(|r| r.key == "sendDelaySeconds"));
+    p.search("trash retention");
+    assert!(shown(&p).contains(&"reading".to_string()));
+    p.search("out of office");
+    assert!(shown(&p).contains(&"rules".to_string()));
+    p.search("start when you sign in");
+    assert_eq!(shown(&p), ["general"]);
+    p.search("");
+    assert_eq!(p.shown().len(), p.tabs.len());
+}
+
+#[test]
+fn a_bulwark_import_turns_the_unread_first_inbox_on_only_when_it_was_chosen() {
+    let m = |v: Value| v.as_object().unwrap().clone();
+    // Bulwark stores its default for everyone: not chosen, so it goes
+    let mut p = m(json!({"mvInboxType": "unread-first", "theme": "dark"}));
+    settings::migrate_inbox_type(&mut p);
+    assert!(!p.contains_key("mvInboxType"));
+    // its Mountain View layout was chosen, or the Inbox type itself: kept
+    let mut mountain = m(json!({"mvInboxType": "unread-first", "interfaceLayout": "mountain-view"}));
+    settings::migrate_inbox_type(&mut mountain);
+    assert_eq!(mountain["mvInboxType"], json!("unread-first"));
+    let mut chosen = m(json!({"mvInboxType": "unread-first", "explicitSettings": ["mvInboxType"]}));
+    settings::migrate_inbox_type(&mut chosen);
+    assert_eq!(chosen["mvInboxType"], json!("unread-first"));
+    let mut other = m(json!({"mvInboxType": "unread-first", "explicitSettings": ["theme"]}));
+    settings::migrate_inbox_type(&mut other);
+    assert!(!other.contains_key("mvInboxType"));
+    // through an import: a Bulwark file keeps the plain Inbox, mdmail's own export keeps the choice
+    let mut s = Settings::with_prefs(Map::new());
+    s.import(&json!({"mvInboxType": "unread-first", "theme": "dark", "showPreview": true})).unwrap();
+    assert_eq!(settings::inbox_type(&s.prefs), "default");
+    let mut s = Settings::with_prefs(Map::new());
+    s.import(&json!({"version": 2, "settings": {"mvInboxType": "unread-first", "interfaceLayout": "mountain-view"}})).unwrap();
+    assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
+    let mut s = Settings::with_prefs(Map::new());
+    s.import(&json!({"app": "mdmail", "settings": {"mvInboxType": "unread-first"}})).unwrap();
+    assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
+}

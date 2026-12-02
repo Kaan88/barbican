@@ -393,7 +393,7 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
             (json!("xx-large"), "Extra large (150%)"), (json!("xxx-large"), "Huge (175%)"), (json!("huge"), "Maximum (200%)")],
         // Bulwark MAIL_TEXT_SCALES, MAIL_MIN_FONT_SIZES, TOAST_DURATIONS
-        "mailTextScale" => vec![(json!(0.0), "Same as the app"), (json!(0.875), "87%"), (json!(1.0), "100%"), (json!(1.125), "112%"),
+        "mailTextScale" => vec![(json!(0.0), "Same as Text size"), (json!(0.875), "87%"), (json!(1.0), "100%"), (json!(1.125), "112%"),
             (json!(1.25), "125%"), (json!(1.5), "150%"), (json!(1.75), "175%"), (json!(2.0), "200%")],
         "mailMinFontSize" => vec![(json!(0), "No minimum"), (json!(12), "12 px"), (json!(14), "14 px"), (json!(16), "16 px"), (json!(18), "18 px")],
         "toastDuration" => vec![(json!(5), "5 seconds"), (json!(10), "10 seconds"), (json!(20), "20 seconds"), (json!(60), "1 minute"), (json!(0), "Until I close them")],
@@ -424,7 +424,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 19] = [
+pub const NOT_APPLICABLE: [(&str, &str); 24] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -444,10 +444,235 @@ pub const NOT_APPLICABLE: [(&str, &str); 19] = [
     ("hoverActions", "the message list has no hover buttons yet"),
     ("hoverActionsMode", "the message list has no hover buttons yet"),
     ("hoverActionsCorner", "the message list has no hover buttons yet"),
+    // v28-settings: rows that showed a choice and changed nothing
+    ("interfaceLayout", "nothing moves with it here; its one effect, Bulwark's unread-first Inbox, is the Inbox type row"),
+    ("visualAlerts", "no visual alert is built (no flashing title, no reminder that stays)"),
+    ("focusRing", "the focus outline is the toolkit's, shown while the keyboard is used; it has no setting yet"),
+    ("largeTargets", "control sizes are fixed by the toolkit; there is no larger set yet"),
+    ("showRowActionButton", "message rows have no actions button yet"),
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
 pub fn not_applicable(key: &str) -> bool { NOT_APPLICABLE.iter().any(|(k, _)| *k == key) }
+
+/// Defaults that differ from the extracted schema's: what the app does on a fresh profile, so the
+/// row shows it. Every reader goes through [`default_bool`] / [`Settings::flag`], or uses the same
+/// literal (a test compares each reader's literal with the row's default).
+pub const ROW_DEFAULTS: [(&str, bool); 2] = [
+    // the list has always been grouped by date in mdmail (Bulwark's default is off)
+    ("groupListByDate", true),
+    // the day and week views show the whole day until the user limits them
+    ("calendarLimitHours", false),
+];
+
+/// The default a toggle row shows and its readers use: [`ROW_DEFAULTS`], else the schema's.
+pub fn default_bool(key: &str) -> bool {
+    if let Some((_, v)) = ROW_DEFAULTS.iter().find(|d| d.0 == key) { return *v; }
+    schema()["tabs"].as_array().into_iter().flatten().flat_map(|t| t["rows"].as_array().into_iter().flatten())
+        .find(|r| r["key"] == key).and_then(|r| r["default"].as_bool()).unwrap_or(false)
+}
+
+/// [`Settings::flag`] on the prefs as last saved.
+pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
+
+/// Labels and help that say what the row does in mdmail (the extracted text promised more).
+const ROW_TEXT: [(&str, &str, &str); 17] = [
+    ("density", "Message list density", "How tall the rows of the message list are and how much each one shows."),
+    ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
+    ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
+    ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are always plain text."),
+    ("replyUnderMessage", "Replies under the message", "A reply or forward opens in the reading pane below its message, which folds to one line above it. When off, it takes the whole reading pane, like a new message."),
+    ("contrast", "Contrast", "More contrast in messages: darker or lighter text, and underlined links. The app's own colours follow the Windows contrast themes. System follows your device."),
+    ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
+    ("colorBlindPalette", "Colour-blind-safe colours", "Uses tag, folder and account colours that stay distinct with red-green or blue-yellow colour blindness."),
+    ("lineSpacing", "Line spacing", "Space between the lines of text in messages."),
+    ("letterSpacing", "Letter spacing", "Space between letters in messages."),
+    ("wordSpacing", "Word spacing", "Space between words in messages."),
+    ("paragraphSpacing", "Paragraph spacing", "Space after each paragraph in messages."),
+    ("unreadCountStyle", "Unread counts", "How the folder list shows unread mail."),
+    ("mailTextScale", "Message text size", "Overrides Text size (Appearance) for the text inside messages."),
+    ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
+    ("plainTextFont", "Font for plain text mail", "For messages sent without formatting."),
+    ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
+];
+
+fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
+
+/// Settings that Bulwark shows on two pages: the one page mdmail shows each on (the schema row on
+/// any other page is left out; the home page builds or borrows it, see `Settings::arrange`).
+pub const HOME: [(&str, &str); 6] = [
+    ("fontSize", "appearance"), ("plainTextFont", "reading"), ("sendConfirmation", "composing"),
+    ("confirmDelete", "message_list"), ("confirmArchive", "message_list"), ("mailViewMode", "reading"),
+];
+
+fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
+
+/// The Inbox type as it applies: chosen, or Bulwark's unread-first Inbox for a profile that chose
+/// its Mountain View layout (the only thing that layout changed here), else the plain Inbox.
+pub fn inbox_type(p: &Map<String, Value>) -> &'static str {
+    match p.get("mvInboxType").and_then(Value::as_str) {
+        Some("unread-first") => "unread-first",
+        Some(_) => "default",
+        None if get_str(p, "interfaceLayout", "default") == "mountain-view" => "unread-first",
+        None => "default",
+    }
+}
+
+/// A Bulwark settings file: its `mvInboxType` only counts when its Mountain View layout was
+/// chosen or the user chose the Inbox type (`explicitSettings`). Bulwark stores its default
+/// ("unread-first") for everyone, which here would turn the unread-first Inbox on in every layout.
+pub fn migrate_inbox_type(state: &mut Map<String, Value>) {
+    if !state.contains_key("mvInboxType") { return; }
+    let mountain = state.get("interfaceLayout").and_then(Value::as_str) == Some("mountain-view");
+    let chosen = state.get("explicitSettings").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "mvInboxType"));
+    if !mountain && !chosen { state.remove("mvInboxType"); }
+}
+
+/// One part of a Settings page: the rows of one source (a tab of the schema, or one mdmail
+/// builds, see [`Settings::source_rows`]), all of them or only some of its sections.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub tab: &'static str,
+    only: &'static [&'static str],
+    except: &'static [&'static str],
+}
+
+const fn all(tab: &'static str) -> Part { Part { tab, only: &[], except: &[] } }
+
+impl Part {
+    /// The rows of the sections this part takes.
+    fn pick(&self, rows: Vec<SettingRow>) -> Vec<SettingRow> {
+        if self.only.is_empty() && self.except.is_empty() { return rows; }
+        let mut cur = String::new();
+        rows.into_iter().filter(|r| {
+            if r.kind == "section" { cur = r.label.clone(); }
+            (self.only.is_empty() || self.only.contains(&cur.as_str())) && !self.except.contains(&cur.as_str())
+        }).collect()
+    }
+}
+
+/// A page of Settings: its place in the list and the parts its rows come from, in order.
+/// `aliases` are the ids of the pages it took in (the automation and links still open them).
+#[derive(Debug)]
+pub struct PageDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub parts: &'static [Part],
+    pub aliases: &'static [&'static str],
+}
+
+/// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
+pub const PAGES: [PageDef; 15] = [
+    PageDef { id: "account", label: "Account & addresses", group: "top", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[] },
+    PageDef { id: "general", label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &["desktop"] },
+    PageDef { id: "appearance", label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[] },
+    PageDef { id: "accessibility", label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[] },
+    PageDef { id: "notifications", label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[] },
+    PageDef { id: "privacy", label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
+    PageDef { id: "reading", label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
+    PageDef { id: "composing", label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
+    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
+    PageDef { id: "folders", label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
+    PageDef { id: "calendar", label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
+    PageDef { id: "contacts", label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
+    PageDef { id: "files", label: "Files", group: "apps", parts: &[all("files")], aliases: &[] },
+    PageDef { id: "ai", label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[] },
+    PageDef { id: "backup", label: "About & backup", group: "bottom", parts: &[all("backup")], aliases: &["about", "admin", "troubleshooting"] },
+];
+
+/// The page `id` names, by its own id or one of the old ones it took in.
+pub fn page_def(id: &str) -> Option<&'static PageDef> {
+    PAGES.iter().find(|p| p.id == id).or_else(|| PAGES.iter().find(|p| p.aliases.contains(&id)))
+}
+
+/// A section of a source as Settings shows it: heading, its line, and the keys of its rows in
+/// order (a key ending in ':' takes every row whose key starts with it).
+type Group = (&'static str, &'static str, &'static [&'static str]);
+
+const APPEARANCE: [Group; 6] = [
+    ("Theme", "", &["theme"]),
+    ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
+    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
+    ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
+    ("Shape", "How round the corners are and how much popup menus lift off the page.", &["cornerRadius", "menuShadow"]),
+    ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "includeGroupInUnified", "tintListRowsByAccount"]),
+];
+const MESSAGE_LIST: [Group; 3] = [
+    ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "emailsPerPage", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
+    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
+    ("Search", "", &["searchDefaultScope", "clearSearchOnFolderChange"]),
+];
+const READING: [Group; 3] = [
+    ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
+    ("Message display", "", &["mailViewMode", "messageSpacing", "plainTextFont", "emailAlwaysLightMode"]),
+    ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
+];
+const COMPOSING: [Group; 4] = [
+    ("Writing", "", &["plainTextMode", "recipientMentionsEnabled", "mentionAddsRecipientTo", "writingLanguage", "spellCheck"]),
+    ("Replying", "", &["replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
+    ("Signatures", "Each address has its own signature, edited with the address on Account & addresses.", &["signaturePosition", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signatureSeparatorEnabled", "signatures.open"]),
+    ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
+];
+const CALENDAR: [Group; 3] = [
+    ("Views", "", &["calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Working days", "The days the week view keeps when non-working days are hidden.", &["workday:"]),
+    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar", "showTasksApp"]),
+];
+
+fn layout(tab: &str) -> Option<&'static [Group]> {
+    Some(match tab {
+        "appearance" => &APPEARANCE,
+        "message_list" => &MESSAGE_LIST,
+        "reading" => &READING,
+        "composing" => &COMPOSING,
+        "calendar" => &CALENDAR,
+        _ => return None,
+    })
+}
+
+/// `rows` in the sections of `spec`; a row the spec does not name keeps its own heading after
+/// them, so a row is never lost.
+fn regroup(rows: Vec<SettingRow>, spec: &[Group]) -> Vec<SettingRow> {
+    let wanted = |k: &str, w: &str| !k.is_empty() && (k == w || (w.ends_with(':') && k.starts_with(w)));
+    let mut out = vec![];
+    for (label, desc, keys) in spec {
+        let part: Vec<SettingRow> = keys.iter().flat_map(|w| rows.iter().filter(move |r| r.kind != "section" && wanted(&r.key, w)).cloned()).collect();
+        if !part.is_empty() {
+            out.push(row("section", "", label, desc));
+            out.extend(part);
+        }
+    }
+    let named = |r: &SettingRow| spec.iter().any(|(_, _, keys)| keys.iter().any(|w| wanted(&r.key, w)));
+    let mut head: Option<SettingRow> = None;
+    for r in rows {
+        if r.kind == "section" { head = Some(r); continue; }
+        if named(&r) { continue; }
+        if let Some(h) = head.take() { out.push(h); }
+        out.push(r);
+    }
+    out
+}
+
+/// A page's rows tidied: a second "could not load" line goes, and so does a heading with no rows
+/// and no line of its own (a heading with a line is a note: an empty or offline state).
+fn tidy(rows: Vec<SettingRow>) -> Vec<SettingRow> {
+    let mut out: Vec<SettingRow> = vec![];
+    let mut said = false;
+    for r in rows {
+        if r.kind == "value" && r.label == "Could not load from the server" {
+            if said { continue; }
+            said = true;
+        }
+        out.push(r);
+    }
+    let mut clean: Vec<SettingRow> = vec![];
+    for (i, r) in out.iter().enumerate() {
+        if r.kind == "section" && r.desc.is_empty() && out.get(i + 1).is_none_or(|n| n.kind == "section") { continue; }
+        clean.push(r.clone());
+    }
+    clean
+}
 
 /// Bulwark ALL_HOVER_ACTIONS that mdmail's rows can run (the tag picker needs a menu).
 pub const HOVER_ACTIONS: [(&str, &str); 5] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read"), ("archive", "Archive"), ("spam", "Spam")];
@@ -601,7 +826,7 @@ impl Settings {
         drop_plugin_keys(&mut imported);
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
-        if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); }
+        if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); migrate_inbox_type(&mut imported); }
         let (kept, dropped) = self.checked(imported);
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);
@@ -689,43 +914,23 @@ impl Settings {
 
     pub fn bool(&self, key: &str, default: bool) -> bool { get_bool(&self.prefs, key, default) }
 
+    /// A toggle's value, with the default its row shows ([`default_bool`]).
+    pub fn flag(&self, key: &str) -> bool { self.bool(key, default_bool(key)) }
+
     pub fn str(&self, key: &str, default: &str) -> String { get_str(&self.prefs, key, default) }
 
     /// Numeric pref; tolerates numbers stored as strings.
     pub fn int(&self, key: &str, default: i64) -> i64 { get_int(&self.prefs, key, default) }
 
+    /// The pages ([`PAGES`]): id, label, group, icon (drawn by the page list), indent.
     pub(crate) fn tab_list(&self) -> Vec<(String, String, String, String, i32)> {
-        // id, label, group, icon, indent
-        let mut out = vec![];
-        for t in self.schema["tabs"].as_array().unwrap() {
-            let id = t["id"].as_str().unwrap_or("");
-            out.push((id.into(), t["label"].as_str().unwrap_or("").into(), t["group"].as_str().unwrap_or("").into(), t["icon"].as_str().unwrap_or("").into(), 0));
-            // distribution: the desktop app's own page (Bulwark desktop-app-settings.tsx)
-            if id == "general" {
-                out.push(("desktop".into(), "Desktop app".into(), "top".into(), "\u{E7F4}".into(), 0));
-            }
-            if id == "backup" {
-                out.push(("admin".into(), "Stalwart admin".into(), "bottom".into(), "\u{E83D}".into(), 0));
-            }
-            if id == "calendar" {
-                out.push(("calendars".into(), "Calendars".into(), "apps".into(), "\u{E8F1}".into(), 1));
-            }
-            if id == "contacts" {
-                out.push(("addressbooks".into(), "Address books".into(), "apps".into(), "\u{E82D}".into(), 1));
-            }
-            if id == "files" {
-                out.push(("ai".into(), "AI Assistant".into(), "apps".into(), "\u{E945}".into(), 0));
-                out.push(("spam".into(), "Spam Score".into(), "apps".into(), "\u{E7BA}".into(), 0));
-            }
-        }
-        out
+        PAGES.iter().map(|p| (p.id.to_string(), p.label.to_string(), p.group.to_string(), String::new(), 0)).collect()
     }
 
-    pub fn tab_models(&self, advanced: bool) -> Vec<SettingTab> {
+    pub fn tab_models(&self, _advanced: bool) -> Vec<SettingTab> {
         let mut v = vec![];
         let mut last = String::new();
         for (id, label, group, icon, indent) in self.tab_list() {
-            if id == "troubleshooting" && !advanced { continue; }
             let header = if group != last {
                 let h = match group.as_str() { "mail" => "Mail", "apps" => "Apps", "bottom" => "-", _ => "" };
                 last = group.clone();
@@ -737,10 +942,13 @@ impl Settings {
     }
 
     pub fn title(&self, tab: &str) -> String {
-        self.tab_list().into_iter().find(|t| t.0 == tab).map(|t| t.1).unwrap_or_default()
+        page_def(tab).map(|p| p.label.to_string()).unwrap_or_default()
     }
 
-    fn schema_rows(&self, tab: &str) -> Vec<SettingRow> {
+    fn schema_rows(&self, tab: &str) -> Vec<SettingRow> { self.schema_rows_in(tab, true) }
+
+    /// A schema tab's rows; with `homes`, without the rows whose home is another page (`HOME`).
+    fn schema_rows_in(&self, tab: &str, homes: bool) -> Vec<SettingRow> {
         let Some(t) = self.schema["tabs"].as_array().unwrap().iter().find(|t| t["id"] == tab) else { return vec![] };
         let mut out = vec![];
         for r in t["rows"].as_array().unwrap() {
@@ -748,8 +956,15 @@ impl Settings {
             let label = &r["label"].as_str().unwrap_or("").replace("{appName}", "mdmail");
             let desc = &r["desc"].as_str().unwrap_or("").replace("{appName}", "mdmail");
             let key = r["key"].as_str().filter(|k| !k.is_empty()).or_else(|| key_for_label(label)).unwrap_or("");
-            let (label, desc) = (label.as_str(), desc.as_str());
-            if not_applicable(key) { continue; }
+            let (label, desc) = row_text(key).unwrap_or((label.as_str(), desc.as_str()));
+            // desktop: local spell checking (Windows spell checker) where Bulwark's proofreading add-on was
+            if key == "proofreading" {
+                out.push(toggle("spellCheck", "Underline misspelled words",
+                    &format!("Checks spelling on this computer with {}, in your writing language. Right-click a word for suggestions. Nothing is sent anywhere.", crate::platform::spell_engine_name()),
+                    self.bool("spellCheck", true)));
+                continue;
+            }
+            if not_applicable(key) || (homes && home_elsewhere(key, tab)) { continue; }
             match kind {
                 "section" => out.push(row("section", "", label, desc)),
                 // Settings > Files: one synced object (Bulwark filesSettings, src/files_view.rs)
@@ -762,17 +977,10 @@ impl Settings {
                 }
                 "toggle" if !key.is_empty() => {
                     let invert = r["invert"].as_bool() == Some(true);
-                    let dflt = r["default"].as_bool().unwrap_or(false);
-                    let v = self.bool(key, dflt);
+                    let v = self.flag(key);
                     // mdmail keeps it in the account's metadata, not on Bulwark's web server
                     let desc = if key == crate::settings_sync::DISABLED_KEY { crate::settings_sync::row_desc() } else { desc.to_string() };
                     out.push(toggle(key, label, &desc, if invert { !v } else { v }));
-                    // desktop: local spell checking (Windows spell checker) next to Bulwark's proofreading add-on toggle
-                    if key == "proofreading" {
-                        out.push(toggle("spellCheck", "Underline misspelled words",
-                            &format!("Checks spelling on this computer with {}, in your writing language. Right-click a word for suggestions. Nothing is sent anywhere.", crate::platform::spell_engine_name()),
-                            self.bool("spellCheck", true)));
-                    }
                 }
                 "select" if !key.is_empty() => {
                     let opts: Vec<(Value, String)> = match option_override(key) {
@@ -781,8 +989,10 @@ impl Settings {
                             .map(|o| (o[0].clone(), o[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default(),
                     };
                     if opts.is_empty() { continue; }
-                    let cur = self.prefs.get(key).cloned().or_else(|| r.get("default").cloned())
-                        .unwrap_or(if key == "theme" { json!("dark") } else { Value::Null });
+                    let cur = if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else {
+                        self.prefs.get(key).cloned().or_else(|| r.get("default").cloned())
+                            .unwrap_or(if key == "theme" { json!("dark") } else { Value::Null })
+                    };
                     let idx = opts.iter().position(|(v, _)| v == &cur || v.as_str().is_some_and(|x| Some(x.to_string()) == cur.as_i64().map(|n| n.to_string()) || Some(x) == cur.as_str())).unwrap_or(0);
                     let labels: Vec<&str> = opts.iter().map(|(_, l)| l.as_str()).collect();
                     // no speaker button yet (a toast is the only way this build can play a tone):
@@ -825,7 +1035,25 @@ impl Settings {
         clean
     }
 
-    pub fn rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
+    /// A page's rows ([`PAGES`]), from its parts in order.
+    pub fn rows(&self, page: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
+        self.rows_with(page, cfg, acc, &mut |_, rows| rows)
+    }
+
+    /// [`rows`](Self::rows), each part's rows passed through `server` (by the part's source) first:
+    /// the server-backed pages add what the server has there.
+    pub fn rows_with(&self, page: &str, cfg: &Config, acc: &Account, server: &mut dyn FnMut(&str, Vec<SettingRow>) -> Vec<SettingRow>) -> Vec<SettingRow> {
+        let Some(def) = page_def(page) else { return tidy(server(page, self.source_rows(page, cfg, acc))) };
+        let mut out = vec![];
+        for part in def.parts {
+            out.extend(part.pick(server(part.tab, self.source_rows(part.tab, cfg, acc))));
+        }
+        tidy(out)
+    }
+
+    /// The rows of one source: a tab of the schema with what mdmail adds to it, or a page mdmail
+    /// builds itself (account, ai, backup, spam, desktop, mailapp).
+    pub(crate) fn source_rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
         let mut out = vec![];
         match tab {
             "account" => {
@@ -853,19 +1081,38 @@ impl Settings {
                 out.push(row("section", "", "Translation", ""));
                 out.push(text("text", "ai.lang", "Translate into", "", &cfg.lang));
             }
+            // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
             "backup" => {
+                out.push(row("section", "", "Settings sync", ""));
+                let off = self.bool(crate::settings_sync::DISABLED_KEY, false);
+                out.push(toggle(crate::settings_sync::DISABLED_KEY, "Settings sync", &crate::settings_sync::row_desc(), !off));
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
                 out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your mdmail and Bulwark settings (API keys are not included).", "Export"));
                 out.push(text("button", "backup.import", "Import settings", "Replaces your settings with the ones in a file you exported.", "Import"));
                 out.push(row("section", "", "Fix problems", ""));
+                // Bulwark clearCachedData (S-keyless-063)
+                out.push(text("button", "cache.refresh", "Refresh cached data", "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh"));
                 out.push(text("button", "backup.reset", "Reset settings", "Puts every setting back to its default. Your mail is not touched.", "Reset"));
-            }
-            "admin" => {
+                out.extend(crate::desktop::settings_rows("about", self));
+                // only with the keystore (the page drops it otherwise)
                 out.push(row("section", "", "Stalwart admin", "Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports."));
                 out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &crate::admin::key()));
+                out.push(row("section", "", "About", &format!("mdmail {}: mail, calendar and contacts for Stalwart.", crate::updater::VERSION)));
+            }
+            // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")
+            "mailapp" => {
+                out.push(row("section", "", "Default mail app", "mailto: links in messages always open here. Make mdmail the app for mailto: links in other programs too."));
+                if crate::mailto::is_default() {
+                    out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
+                } else {
+                    out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", if cfg!(windows) { "Registers mdmail for your Windows account, then opens Default apps so you can choose it." } else { "Adds mdmail.desktop and sets it as the mailto: handler." }, "Set as default"));
+                }
+                if crate::mailto::is_registered() {
+                    out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));
+                }
             }
             "spam" => {
-                out.push(row("section", "", "Spam Score", "Shows the spam analysis of a message from its spam headers."));
+                out.push(row("section", "", "Spam score", "Shows the spam analysis of a message from its spam headers."));
                 out.push(toggle("spam.showClean", "Show for clean mail too", "When off, the badge only appears on suspicious or spam mail.", cfg.show_clean_spam));
             }
             _ => {
@@ -877,33 +1124,20 @@ impl Settings {
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
-                    out.insert(1.min(out.len()), sel_pref("fontSize", "Text size", "Size of text across the app."));
-                    // Colour and shape come after the schema rows, as the mockup orders the page
-                    let at = out.len();
-                    let mut look = vec![row("section", "", "Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.")];
-                    look.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
+                    // only messages follow it (a11y::text_factor); the app's own text keeps its size
+                    out.push(sel_pref("fontSize", "Text size", "Size of the text in the messages you read. The app's own lists and menus keep their size."));
+                    out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
                     if self.str(ACCENT_KEY, "theme") == "custom" {
-                        look.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
+                        out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
                     }
-                    look.push(row("section", "", "Shape", "How round the corners are and how much popup menus lift off the page."));
-                    look.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
-                    look.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
-                    out.splice(at..at, look);
+                    out.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
+                    out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
                 }
                 if tab == "composing" {
-                    out.push(row("section", "", "Sending", ""));
                     out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));
                     out.push(toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)));
-                    // Bulwark protocol-handler-settings / desktop "Default mail app"
-                    out.push(row("section", "", "Default mail app", "mailto: links in messages always open here. Make mdmail the app for mailto: links in other programs too."));
-                    if crate::mailto::is_default() {
-                        out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
-                    } else {
-                        out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", if cfg!(windows) { "Registers mdmail for your Windows account, then opens Default apps so you can choose it." } else { "Adds mdmail.desktop and sets it as the mailto: handler." }, "Set as default"));
-                    }
-                    if crate::mailto::is_registered() {
-                        out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));
-                    }
+                    // the signatures are edited with their address (one home: Account & addresses)
+                    out.push(text("button", "signatures.open", "Edit signatures", "Opens your addresses; choose Edit on one to change its signature.", "Open"));
                 }
                 if tab == "notifications" {
                     // mdmail's own: Windows can show a toast on the lock screen
@@ -914,10 +1148,6 @@ impl Settings {
                 }
                 if tab == "calendar" {
                     out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views open."));
-                }
-                if tab == "reading" {
-                    out.push(row("section", "", "Rendering", "How the content of an email is drawn."));
-                    out.push(select("desktop.renderMode", "Show email content with", "WebView2 uses the Edge engine. Plain text shows only the text of a message, with nothing loaded from the network.", &["WebView2 (full HTML)", "Plain text"], crate::ai::render_choice(cfg.render_mode)));
                 }
                 // Desktop app page, and Updates under About (src/desktop.rs)
                 out.extend(crate::desktop::settings_rows(tab, self));
@@ -954,16 +1184,46 @@ impl Settings {
                     out.push(row("section", "", "Read receipts", ""));
                     out.push(sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."));
                 }
+                if tab == "general" {
+                    // mdmail is in English and follows Windows' time zone: the heading names what is here
+                    for r in out.iter_mut().filter(|r| r.kind == "section" && r.label == "Language, region & time") {
+                        r.label = "Dates & times".into();
+                        r.desc = "mdmail is in English; the time zone follows Windows.".into();
+                    }
+                }
+                if tab == "files" {
+                    // Bulwark's "Downloads" names the files a message is saved as (dlnames.rs)
+                    for r in out.iter_mut().filter(|r| r.kind == "section" && r.label == "Downloads") {
+                        r.label = "Messages saved as files".into();
+                        r.desc = "How a message's file is named when you save or export it, and what happens to the message after an export.".into();
+                    }
+                }
+                out = self.arrange(tab, out);
             }
         }
         out
     }
 
+    /// A source's rows in the sections Settings shows them in ([`layout`]), with the rows whose
+    /// home is this source but whose schema row sits on another tab ([`HOME`]).
+    fn arrange(&self, tab: &str, mut rows: Vec<SettingRow>) -> Vec<SettingRow> {
+        for (key, home) in HOME {
+            if home != tab || rows.iter().any(|r| r.key == key) { continue; }
+            let from = self.schema["tabs"].as_array().into_iter().flatten()
+                .find(|t| t["rows"].as_array().is_some_and(|a| a.iter().any(|r| r["key"] == key)))
+                .and_then(|t| t["id"].as_str());
+            if let Some(r) = from.and_then(|id| self.schema_rows_in(id, false).into_iter().find(|r| r.key == key)) { rows.push(r); }
+        }
+        // the unread section's size means nothing for the plain Inbox
+        if tab == "message_list" && inbox_type(&self.prefs) != "unread-first" { rows.retain(|r| r.key != "mvUnreadSectionSize"); }
+        match layout(tab) { Some(spec) => regroup(rows, spec), None => rows }
+    }
+
     pub fn search(&self, q: &str, cfg: &Config, acc: &Account, advanced: bool) -> Vec<SettingRow> {
         let q = q.to_lowercase();
         let mut out = vec![];
+        let _ = advanced;
         for (id, label, ..) in self.tab_list() {
-            if id == "troubleshooting" && !advanced { continue; }
             let hits: Vec<SettingRow> = self.rows(&id, cfg, acc).into_iter()
                 .filter(|r| r.kind != "section" && (r.label.to_lowercase().contains(&q) || r.desc.to_lowercase().contains(&q)))
                 .collect();

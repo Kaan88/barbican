@@ -53,11 +53,11 @@ pkg = "S"
 kind = "edge"
 axis = "y"
 line = 330
-from = 255
-to = 290
+from = 140
+to = 170
 token = "--line"
 ctol = 4
-expect = 269
+expect = 156
 tol = 1
 on_mock = { line = 495, from = 140, to = 170, expect = 156 }
 
@@ -66,7 +66,7 @@ id = "S.dropdown-h"
 pkg = "S"
 kind = "span"
 axis = "y"
-at = [1110, 200]
+at = [1110, 345]
 hex = "#1d1d1d"
 ctol = 3
 expect = 26

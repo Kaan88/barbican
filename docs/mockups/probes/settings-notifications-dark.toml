@@ -88,7 +88,7 @@ id = "S.nav-row-left"
 pkg = "S"
 kind = "edge"
 axis = "x"
-line = 209
+line = 243
 from = 40
 to = 100
 token = "--on"
@@ -102,11 +102,11 @@ pkg = "S"
 kind = "edge"
 axis = "y"
 line = 250
-from = 150
-to = 240
+from = 180
+to = 270
 token = "--on"
 ctol = 4
-expect = 192
+expect = 226
 tol = 1
 
 [[probe]]

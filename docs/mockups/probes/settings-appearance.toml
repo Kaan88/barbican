@@ -64,10 +64,10 @@ pkg = "S"
 kind = "edge"
 axis = "y"
 line = 330
-from = 255
-to = 290
+from = 140
+to = 170
 token = "--line"
 ctol = 4
-expect = 269
+expect = 156
 tol = 1
 on_mock = { line = 495, from = 140, to = 170, expect = 156 }

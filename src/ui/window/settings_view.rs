@@ -39,8 +39,20 @@ impl Shell {
             page.srv = Some(self.srv.clone());
             page.load();
         } else if demo::mockups() {
-            // the mockups' addresses (Account > Your addresses), read from no server
-            page.srv = Some(crate::server_settings::demo_identities());
+            // the mockups' addresses (Account > Your addresses) and the demo's folders, calendars and
+            // address books, read from no server; the other server parts say they need one
+            let srv = crate::server_settings::demo_identities();
+            if let Session::Demo { account } = &self.session {
+                let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
+                k.mailboxes = demo::mailboxes(*account);
+                k.calendars = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
+                    if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
+                    c
+                }).collect()).unwrap_or_default();
+                let books = crate::contacts::books();
+                k.books = if books.is_empty() { vec![json!({"id": "demo-book", "name": "Contacts", "isDefault": true})] } else { books };
+            }
+            page.srv = Some(srv);
             page.server_ready = true;
             page.load();
         }
@@ -86,14 +98,14 @@ impl Shell {
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
         let Session::Live { client, .. } = &self.session else { return };
-        if !sp::server_tab(&tab) { return; }
+        let parts = sp::server_parts(&tab);
+        if parts.is_empty() { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
         // through the write queue: a read never lands after a later write and puts back old data
         server_queue(Box::new(move || {
             crate::server_settings::set_account(&srv, &c.state_key());
-            crate::server_settings::load(&tab, &c, &srv);
-            // writes are allowed only from data that was read: not after a failed read
-            let ok = srv.lock().unwrap_or_else(|e| e.into_inner()).error.is_empty();
+            // every server part of the page; the first failure is the page's error
+            let ok = load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = ok; p.load(); }
@@ -114,10 +126,11 @@ impl Shell {
         self.status = "Saving\u{2026}".into();
         // one write at a time, in the order made: two filter changes each rebuild the whole Sieve
         // script, so a later one must not reach the server first
+        let parts = sp::server_parts(&tab);
         server_queue(Box::new(move || {
             let r = job(&c, &srv);
             // what the server has now
-            if sp::server_tab(&tab) { crate::server_settings::load(&tab, &c, &srv); }
+            load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.status = match r { Ok(()) => "Saved.".into(), Err(e) => format!("Not saved: {e}") };
@@ -185,6 +198,10 @@ impl Shell {
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
+            // Reading > Inbox type: the folder shown is listed again in its new shape
+            "mvInboxType" | "mvUnreadSectionSize" => {
+                if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }
+            }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
             "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" => self.folders_changed(cx),
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
@@ -214,6 +231,11 @@ impl Shell {
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
             "signout" => { self.leave_settings(); self.sign_out(cx); }
+            // Composing > Edit signatures: a signature is edited with its address
+            "signatures.open" => {
+                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
+                self.settings_server_load();
+            }
             "a11y.reset" => {
                 // Settings::set saves the prefs and returns before the assistant's config
                 settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
@@ -446,7 +468,7 @@ impl Shell {
         anim.ungroup();
     }
 
-    /// `settings [open|tab ID|tabs|rows|set N VALUE|press N|close]` for the automation channel.
+    /// `settings [open|tab ID|tabs|rows|scroll DY|set N VALUE|press N|close]` for the automation channel.
     pub(super) fn settings_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {
         let (sub, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
         if self.signed_out() { return "error signed out".into(); }
@@ -458,6 +480,16 @@ impl Shell {
         let out = match sub {
             "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "status": self.status}).to_string(),
             "tabs" => page.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>().join(" "),
+            // `scroll DY`: the page's rows by DY px (positive goes down), as the wheel over them
+            "scroll" => match arg.parse::<f32>() {
+                Ok(dy) => {
+                    let r = page.form.body_rect();
+                    page.wheel(r.cx(), r.cy(), dy);
+                    cx.request_redraw_all();
+                    format!("ok {}", page.form.scroll())
+                }
+                Err(_) => "usage: settings scroll DY".into(),
+            },
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
             "rows" => page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
                 match r.kind.as_str() { "toggle" => r.on.to_string(), "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(), _ => r.text.clone() }, r.label)).collect::<Vec<_>>().join(" | "),
@@ -549,6 +581,20 @@ impl Shell {
 }
 
 /// Runs server writes one at a time, in the order they were made, on one worker.
+/// Reads the server parts of a page one after the other (`server_settings::load` each); the
+/// page's error line is the first part's failure. Answers whether every part was read.
+fn load_parts(parts: &[&str], c: &jmap::Client, srv: &crate::server_settings::Shared) -> bool {
+    let mut first = String::new();
+    for part in parts {
+        crate::server_settings::load(part, c, srv);
+        let e = srv.lock().unwrap_or_else(|e| e.into_inner()).error.clone();
+        if first.is_empty() { first = e; }
+    }
+    let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
+    if k.error.is_empty() { k.error = first; }
+    k.error.is_empty()
+}
+
 fn server_queue(job: Box<dyn FnOnce() + Send>) {
     static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
     let q = QUEUE.get_or_init(|| {

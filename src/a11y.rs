@@ -148,6 +148,11 @@ fn toggle(p: &P, key: &str, system: bool) -> bool {
     match p.str(key, "system").as_str() { "on" => true, "off" => false, _ => system }
 }
 
+/// Settings > Accessibility > Notification duration in seconds (0: until closed).
+pub fn toast_secs(p: &serde_json::Map<String, serde_json::Value>) -> u64 {
+    match num(&P(p), "toastDuration", 5.0) as u64 { n @ (0 | 5 | 10 | 20 | 60) => n, _ => 5 }
+}
+
 impl A11y {
     pub fn load() -> A11y {
         let (prefs, sys) = (crate::settings::snapshot(), System::detect());
@@ -170,7 +175,7 @@ impl A11y {
             focus_ring: match p.str("focusRing", "off").as_str() { "normal" => 1, "thick" => 2, "extra" => 3, _ => 0 },
             cvd: p.bool("colorBlindPalette", false),
             single_keys: p.bool("singleKeyShortcuts", true),
-            toast_secs: match num(p, "toastDuration", 5.0) as u64 { n @ (0 | 5 | 10 | 20 | 60) => n, _ => 5 },
+            toast_secs: toast_secs(prefs),
             confirm_delete: p.bool("confirmDelete", false),
             confirm_archive: p.bool("confirmArchive", false),
             visual_alerts: p.bool("visualAlerts", false),
