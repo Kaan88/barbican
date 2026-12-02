@@ -141,7 +141,7 @@ impl Shell {
                     cx.request_redraw_all();
                 }
             }
-            WebEvent::Key(KeyName::F(6), mods) => {
+            WebEvent::Key { name: KeyName::F(6), mods, .. } => {
                 // F6 leaves the page for the next pane
                 self.focus.key_used();
                 self.focus.next_group(mods.shift);
@@ -149,10 +149,10 @@ impl Shell {
                 if let Some(w) = &self.web { w.focus(false); }
                 cx.request_redraw_all();
             }
-            WebEvent::Key(name, mods) => {
+            WebEvent::Key { name, mods, repeat } => {
                 let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
                 self.focus.focus(Fid::Reader);
-                self.key(cx, KeyPress { name: Some(name), mods, text, repeat: false });
+                self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             // a conversation's page passes the wheel on: the pane scrolls
@@ -383,7 +383,7 @@ impl Shell {
             if let Some(sp) = crate::spam::visible(headers, false).filter(|_| !self.rx.closed.contains("spam")) {
                 let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
                 let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &id) == "junk";
-                let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Move to Junk") };
+                let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
                 let (severity, title) = if sp.verdict == "spam" {
                     (Severity::Error, "Spam verdict: this message is likely spam")
                 } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
@@ -527,7 +527,7 @@ impl Shell {
             crate::links_off_now();
             if self.reader.html { self.show_page(); }
         }
-        self.rx.last.push_str(if moved { " (moved to Junk)" } else { " (marked; already in Junk)" });
+        self.rx.last.push_str(if moved { " (moved to Spam)" } else { " (marked; already in Spam)" });
     }
 
     /// The header's "Unsubscribe" link: the confirm step (what goes where) shows as a banner.
@@ -598,20 +598,42 @@ impl Shell {
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
     pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
+        self.act_with_confirm(cx, ids, action, false);
+    }
+
+    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
         let folder = self.open.clone().unwrap_or_default();
-        self.act_in(cx, ids, action, &folder);
+        self.act_in(cx, ids, action, &folder, confirmed);
     }
 
     /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
     /// message from its own mailbox, never from the folder the conversation was opened in).
-    pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str) {
-        if ids.is_empty() { return; }
+    /// Returns true once the action was applied locally, rather than waiting for a confirmation.
+    pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
+        if ids.is_empty() { return false; }
         let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam)
         let open = self.reader.guard.current().unwrap_or("").to_string();
         let groups = mail::role_groups(&folder, &ids);
+        let permanent = action == "delete" && groups.iter().any(|(role, _)| mail::delete_destroys(role));
+        if permanent && confirmed {
+            self.status = "The messages changed. Review the selection and try again.".into();
+            cx.request_redraw_all();
+            return false;
+        }
+        if let Err(q) = mail::confirm_groups(&groups, action) {
+            self.rx.last = format!("asked: {q}");
+            self.status = q;
+            cx.request_redraw_all();
+            return false;
+        }
+        if !permanent && !confirmed && mail::ordinary_action_asks(action, ids.len()) {
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: action.into(), generation: mail::list_generation(), card: folder == mail::CONV });
+            cx.request_redraw_all();
+            return false;
+        }
         if groups.len() > 1 {
             // star / read flip once, from the whole selection, for every group alike
             let resolved = mail::resolve_toggle(&ids, action);
@@ -619,11 +641,6 @@ impl Shell {
             // one question for the whole selection, then every group unasked; the next message
             // to open is worked out from the whole selection
             let groups = actions::group_actions(groups, action);
-            if let Err(q) = mail::confirm_groups(&groups, action) {
-                self.rx.last = format!("asked: {q}");
-                self.status = q;
-                return cx.request_redraw_all();
-            }
             self.status.clear();
             // where every row sits before any group moves (each group's own capture sees the
             // list after the groups before it took their rows out)
@@ -643,17 +660,15 @@ impl Shell {
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
             for (p, g) in planned { self.applied(cx, p, &g, &open, seq); }
-            return cx.request_redraw_all();
+            cx.request_redraw_all();
+            return true;
         }
-        match actions::run_local(&ids, action, &folder, &open, &ids) {
-            Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
-            Ok(mut p) => {
-                self.status.clear();
-                let seq = self.record_undo(p.undo.take());
-                self.applied(cx, p, &ids, &open, seq);
-            }
-        }
+        let mut p = actions::run_confirmed(&ids, action, &folder, &open, &ids);
+        self.status.clear();
+        let seq = self.record_undo(p.undo.take());
+        self.applied(cx, p, &ids, &open, seq);
         cx.request_redraw_all();
+        true
     }
 
     /// An action done locally: the list and reader follow, then the server is told. `seq`: its
@@ -1668,8 +1683,9 @@ impl Shell {
             "thread" => self.conv_command(cx, rest.trim()),
             "quote" => { let on = self.reader.toggle_quote(); cx.request_redraw_all(); format!("ok {on} open={}", self.reader.quote_open) }
             "link" => { self.follow_link(cx, rest.trim()); format!("ok {}", self.rx.links.last().cloned().unwrap_or_default()) }
-            "web-key" => match mdshared_ui::keys::parse(rest) {
-                Some(chord) => { self.web_event(cx, WebEvent::Key(chord.key, chord.mods)); "ok".into() }
+            "web-key" => match webview::page_key(rest).or_else(|| mdshared_ui::keys::parse(rest)
+                .map(|chord| WebEvent::Key { name: chord.key, mods: chord.mods, repeat: false })) {
+                Some(event) => { self.web_event(cx, event); "ok".into() }
                 None => format!("unknown key {rest}"),
             },
             "web-nav" => {
@@ -1687,7 +1703,7 @@ fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcu
 
 /// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
 /// command then does nothing rather than fall back to the selection.
-fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+pub(super) fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
     (!live.is_empty()).then_some(live)
 }

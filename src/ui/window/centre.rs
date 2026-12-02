@@ -58,7 +58,7 @@ pub(super) fn day_label(now: chrono::DateTime<chrono::Local>, t: i64) -> String 
     match days {
         0 => "Today".into(),
         1 => "Yesterday".into(),
-        _ => at.format("%a %-d %b").to_string(),
+        _ => crate::cal_fmt::DateFmt::current().day(at.date_naive()),
     }
 }
 
@@ -68,9 +68,9 @@ pub(super) fn time_label(now: chrono::DateTime<chrono::Local>, t: i64) -> String
     let Some(at) = chrono::Local.timestamp_millis_opt(t).single() else { return String::new() };
     let days = (now.date_naive() - at.date_naive()).num_days();
     match days {
-        0 => at.format("%H:%M").to_string(),
+        0 => crate::cal_fmt::DateFmt::current().time(at.naive_local()),
         1..=6 => at.format("%a").to_string(),
-        _ => at.format("%-d %b").to_string(),
+        _ => crate::cal_fmt::DateFmt::current().day_month(at.date_naive()),
     }
 }
 

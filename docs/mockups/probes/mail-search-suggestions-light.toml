@@ -1,0 +1,15 @@
+mock = "mail-search-suggestions"
+theme = "light"
+demo = "mockups"
+steps = ["open 0", "sleep 1.5", "key /", "type han", "sleep 0.3"]
+
+[[probe]]
+id = "B9.popup-w"
+pkg = "B9"
+kind = "span"
+axis = "x"
+at = [790, 70]
+token = "--popup"
+ctol = 3
+expect = 518
+tol = 4

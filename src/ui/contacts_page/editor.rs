@@ -21,6 +21,7 @@ use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use serde_json::Value;
 
 pub const BAR_H: f32 = 44.0;
+const FOOT_H: f32 = 52.0;
 const FIELD_H: f32 = 32.0;
 const KIND_W: f32 = 124.0;
 const GAP: f32 = 8.0;
@@ -220,6 +221,8 @@ impl Editor {
 
     /// Routes an event to the text boxes and the notes. True when one took it.
     pub fn route<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event, keyed: bool, text: f32) -> bool {
+        if matches!(*event, Event::Press { x, y, .. } if self.area.contains(x, y)
+            && (y < self.area.y + BAR_H || y >= self.area.bottom() - FOOT_H)) { return false; }
         if let Some(a) = self.notes_area(text, cx.scale()) {
             let on = keyed && self.kb == Kb::Notes;
             match self.notes.on_event(cx, a, on, event) {
@@ -264,12 +267,12 @@ impl Editor {
             let r = self.inputs[i].r;
             if r.w > 0.0 {
                 if r.y < self.area.y + BAR_H { self.scroll = (self.scroll - (self.area.y + BAR_H - r.y + 16.0)).max(0.0); }
-                else if r.bottom() > self.area.bottom() { self.scroll += r.bottom() - self.area.bottom() + 24.0; }
+                else if r.bottom() > self.area.bottom() - FOOT_H { self.scroll += r.bottom() - (self.area.bottom() - FOOT_H) + 24.0; }
             }
         }
     }
 
-    pub fn wheel(&mut self, dy: f32) { self.scroll = (self.scroll - dy).clamp(0.0, (self.content_h - (self.area.h - BAR_H)).max(0.0)); }
+    pub fn wheel(&mut self, dy: f32) { self.scroll = (self.scroll - dy).clamp(0.0, (self.content_h - (self.area.h - BAR_H - FOOT_H)).max(0.0)); }
 
     // ---------------- drawing ----------------
 
@@ -283,7 +286,8 @@ impl Editor {
         let hot = |h: Hit| hover == Some(h);
         let look = |h: Hit| button::Look { hovered: hover == Some(h), ..Default::default() };
         // the body, scrolled, under the command bar
-        let body = Rect::new(area.x, area.y + BAR_H, area.w, (area.h - BAR_H).max(0.0));
+        let body = Rect::new(area.x, area.y + BAR_H, area.w, (area.h - BAR_H - FOOT_H).max(0.0));
+        let first_hit = hits.len();
         let clip = p.clip(body);
         let w = (body.w - 56.0).clamp(240.0, 720.0);
         let x = body.x + 28.0;
@@ -418,14 +422,22 @@ impl Editor {
         self.content_h = y - top + 20.0 + self.scroll * 0.0;
         self.content_h = (y + self.scroll) - body.y;
         p.restore(clip);
+        for (_, r) in &mut hits[first_hit..] {
+            let bottom = r.bottom().min(body.bottom());
+            r.y = r.y.max(body.y);
+            r.h = (bottom - r.y).max(0.0);
+        }
         // the command bar (over the body)
         let bar = Rect::new(area.x, area.y, area.w, BAR_H);
         p.fill(bar, pal.bar);
         p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), pal.line);
-        p.text(Face::Semibold, m.text_title, bar.x + 20.0, bar.cy(), if self.is_new() { "New contact" } else { "Edit contact" }, pal.text, bar.w - 220.0);
+        p.text(Face::Semibold, m.text_title, bar.x + 20.0, bar.cy(), if self.is_new() { "New contact" } else { "Edit contact" }, pal.text, bar.w - 40.0);
+        let foot = Rect::new(area.x, area.bottom() - FOOT_H, area.w, FOOT_H);
+        p.fill(foot, pal.bar);
+        p.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.line);
         let sw = button::width(p, "Save", button::Kind::Primary);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
-        let sr = Rect::new(bar.right() - 16.0 - sw, bar.cy() - 14.0, sw, 28.0);
+        let sr = Rect::new(foot.right() - 16.0 - sw, foot.cy() - 14.0, sw, 28.0);
         let cr = Rect::new(sr.x - 8.0 - cw, sr.y, cw, 28.0);
         button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, look(Hit::EdCancel));
         button::draw(p, &pal, sr, "Save", button::Kind::Primary, look(Hit::EdSave));

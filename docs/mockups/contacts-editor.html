@@ -33,6 +33,14 @@
   All people, addresses and data are made up (example.com / example.org).
 -->
 <link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+  .titlebar > .search { display: none; }
+  .pane.fill:has(> .cmdbar) { position: relative; padding-bottom: 52px; }
+  .pane.fill:has(> .cmdbar)::after { content: ""; position: absolute; inset: auto 0 0; height: 51px; border-top: 1px solid var(--line); background: var(--bar); }
+  .pane.fill > .cmdbar > .btn { position: absolute; bottom: 12px; height: 28px; z-index: 1; }
+  .pane.fill > .cmdbar > .btn.accent { right: 16px; }
+  .pane.fill > .cmdbar > .btn.std { right: 80px; }
+</style>
 </head>
 <body>
 <div class="mk"><a href="index.html">&larr; All mockups</a><span class="mk-t">Contacts: editor</span><span class="mk-n">Editing a contact: photo, name parts, company, typed email and phone rows (one with a validation error), add buttons for the other fields, notes, address book and groups.</span><button id="mk-theme" aria-pressed="false">Dark</button></div>

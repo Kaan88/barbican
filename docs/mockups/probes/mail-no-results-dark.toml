@@ -1,0 +1,21 @@
+mock = "consistency-states"
+theme = "dark"
+demo = "mockups"
+steps = ["search zz-no-such-message", "sleep 1"]
+
+[[probe]]
+id = "2.11.empty-tile"
+pkg = "2.11"
+kind = "present"
+rect = [436, 334, 514, 428]
+token = "--pane"
+ctol = 2
+min = 1200
+
+[[probe]]
+id = "2.11.quiet-reader"
+pkg = "2.11"
+kind = "color"
+at = [973, 400]
+token = "--page"
+tol = 3

@@ -316,11 +316,13 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)].0.split(' ').next().unwrap_or("").to_string();
     let paras: Vec<&str> = (0..2 + (r % 3) as usize).map(|i| PARAGRAPHS[((r / 3) as usize + i) % PARAGRAPHS.len()]).collect();
     let preview = m["preview"].as_str().unwrap_or("").to_string();
+    // Give the two-message Trash thread an HTML card for the mockups' reader tests.
+    let trash_html_card = mockups() && mailbox == "a1-trash" && k == 15;
     if let Some(html) = special_html(&m, k, &me) {
         m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
         m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
         m["bodyValues"] = json!({"1": {"value": html}});
-    } else if r % 6 == 0 {
+    } else if r % 6 == 0 || trash_html_card {
         let mut html = format!("<html><head><style>p{{margin:0 0 12px}}</style></head><body><p>Hi {me},</p><p>{preview}</p>");
         for p in &paras { html.push_str(&format!("<p>{p}</p>")); }
         html.push_str(&format!("<p>Thanks,<br>{from}</p></body></html>"));
@@ -490,14 +492,15 @@ pub fn long_message(bytes: usize, now: i64) -> Value {
 /// The messages of an account a search for `text` finds (in the subject, the preview, the
 /// sender's name or address, any case), newest first, as (folder, index) pairs. An empty search
 /// finds nothing.
-pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
+pub fn search(account: usize, text: &str, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
     let needle = text.trim().to_lowercase();
     if needle.is_empty() { return Vec::new(); }
     let parsed = crate::gsearch::parse(text);
-    if parsed.has_operators { return search_terms(account, &parsed, now); }
+    if parsed.has_operators { return search_terms(account, &parsed, now, folder); }
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
-    for (key, ..) in tree_of(account) {
+    for (key, _, _, role, _) in tree_of(account) {
         let id = mailbox_id(account, key);
+        if folder.map_or(matches!(role, "junk" | "trash"), |f| f != id) { continue; }
         for k in 0..total(account, &id) {
             let m = message(account, &id, k, now);
             let hay = [&m["subject"], &m["preview"], &m["from"][0]["name"], &m["from"][0]["email"]];
@@ -514,11 +517,17 @@ pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
 /// The messages the query syntax finds (`from:`, `subject:`, `has:attachment`, `is:unread`,
 /// `is:starred`, `after:`, `before:`; the other words must each be in the subject, the preview or
 /// the sender), newest first: the server's filter, for the demo.
-fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64) -> Vec<(String, usize)> {
+fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
     let has = |v: &Value, s: &str| v.as_str().is_some_and(|x| x.to_lowercase().contains(&s.to_lowercase()));
-    for (key, ..) in tree_of(account) {
+    for (key, _, _, role, _) in tree_of(account) {
         let id = mailbox_id(account, key);
+        let spam_or_trash = matches!(role, "junk" | "trash");
+        if let Some(want) = p.mailbox_role {
+            if role != want { continue; }
+        } else if let Some(f) = folder {
+            if f != id && !(p.include_trash_and_junk && spam_or_trash) { continue; }
+        } else if !p.include_trash_and_junk && spam_or_trash { continue; }
         for k in 0..total(account, &id) {
             let m = message(account, &id, k, now);
             let f = &m["from"][0];
@@ -730,7 +739,7 @@ mod tests {
 
     #[test]
     fn a_search_finds_across_the_folders_newest_first() {
-        let hits = search(0, "invoice", NOW);
+        let hits = search(0, "invoice", NOW, None);
         assert!(!hits.is_empty());
         let p = search_page(0, &hits, 0, 20, NOW);
         assert_eq!(p.total, hits.len());
@@ -740,7 +749,16 @@ mod tests {
         }
         let times: Vec<&str> = p.emails.iter().map(|m| m["receivedAt"].as_str().unwrap()).collect();
         assert!(times.windows(2).all(|w| w[0] >= w[1]));
-        assert!(search(0, "  ", NOW).is_empty());
-        assert!(search(0, "zzzz-nothing", NOW).is_empty());
+        assert!(search(0, "  ", NOW, None).is_empty());
+        assert!(search(0, "zzzz-nothing", NOW, None).is_empty());
+    }
+
+    #[test]
+    fn wider_folder_search_leaves_other_folders_out() {
+        let hits = search(0, "is:anything", NOW, Some("a0-inbox"));
+        for folder in ["a0-inbox", "a0-junk", "a0-trash"] {
+            assert!(hits.iter().any(|(id, _)| id == folder), "{folder}");
+        }
+        assert!(hits.iter().all(|(id, _)| matches!(id.as_str(), "a0-inbox" | "a0-junk" | "a0-trash")));
     }
 }

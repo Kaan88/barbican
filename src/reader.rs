@@ -569,7 +569,7 @@ fn banners(s: &State) -> Vec<RxBannerData> {
         match &s.phish_step {
             Step::Idle | Step::Done(_) => {}
             Step::Confirm => v.push(banner("phish", "rose", "\u{E7BA}", "Report phishing", "Report this message as phishing?",
-                &format!("It goes to {to} and moves to Junk. Its links stay turned off."), "", vec![act("confirm", "Report", 1), act("cancel", "Cancel", 0)])),
+                &format!("It goes to {to} and moves to Spam. Its links stay turned off."), "", vec![act("confirm", "Report", 1), act("cancel", "Cancel", 0)])),
             Step::Busy => v.push(banner("phish", "rose", "\u{E7BA}", "Report phishing", "Reporting\u{2026}", "", "", vec![act_off("confirm", "Reporting\u{2026}", 1)])),
             Step::Failed(e) => v.push(banner("phish", "amber", "\u{E7BA}", "Report phishing", "The message could not be reported.", e, "", vec![act("dismiss", "Dismiss", 2)])),
         }
@@ -646,7 +646,7 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
     let loc = invite::location(ev);
     if !loc.is_empty() { extra.push(loc); }
     if let Some((name, email)) = invite::organizer(ev) {
-        extra.push(if inv.organizer_me { "You organize this event".into() } else if name != email && !email.is_empty() { format!("Organized by {name} <{email}>") } else { format!("Organized by {name}") });
+        extra.push(if inv.organizer_me { "You organise this event".into() } else if name != email && !email.is_empty() { format!("Organised by {name} <{email}>") } else { format!("Organised by {name}") });
     }
     let answerable = matches!(inv.method, Method::Request | Method::Add) && !inv.organizer_me && !inv.status.is_empty();
     if answerable { extra.push(format!("Your response: {}", invite::status_label(&inv.status))); }
@@ -674,7 +674,7 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
     // a cancellation or counter proposal says what it is and, for a proposal, what it changes
     // (Bulwark cancel_info, counter_info(_organizer), buildInvitationChangeItems)
     match inv.method {
-        Method::Cancel => extra.push("The organizer has cancelled this event.".into()),
+        Method::Cancel => extra.push("The organiser has cancelled this event.".into()),
         Method::Counter => {
             extra.push((if inv.organizer_me { "This attendee proposed changes to your event." } else { "This message proposes changes to an event." }).to_string());
             if let Some(p) = &inv.proposal { for (what, before, after) in &p.changes { extra.push(format!("{what}: {before} → {after}")); } }

@@ -23,6 +23,7 @@ pub mod actions;
 pub mod admin_page;
 pub mod background;
 pub mod composer;
+mod confirm;
 pub mod contacts_page;
 pub mod files_page;
 pub mod calendar_page;

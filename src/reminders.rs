@@ -538,7 +538,8 @@ pub fn plan_check(events: &[Value], cals: &[Value], acked: &std::collections::Ha
 /// A missed reminder's line in the dialog: title and "Mon Nov 16, 9:45 · Work".
 pub fn missed_row(d: &Due) -> (String, String) {
     let title = if d.title.is_empty() { "(no title)".to_string() } else { d.title.clone() };
-    let when = format!("{}{}", Local.timestamp_millis_opt(d.start_ms.unwrap_or(d.fire_ms)).single().map(|t| t.format("%a %b %-d, ").to_string() + &calendar::fmt_time(t.naive_local(), calendar::h12())).unwrap_or_default(),
+    let when = format!("{}{}", Local.timestamp_millis_opt(d.start_ms.unwrap_or(d.fire_ms)).single()
+        .map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), false, true)).unwrap_or_default(),
         if d.calendar.is_empty() { String::new() } else { format!(" · {}", d.calendar) });
     (title, when)
 }

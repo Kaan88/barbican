@@ -301,7 +301,7 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
     ST.with(|s| {
         let s = s.borrow();
         let mut v = vec![nav("all", "", "All contacts", "\u{E77B}", s.cards.len(), "")];
-        v.push(nav("fav", "", "Favourites", "\u{E734}", s.cards.iter().filter(|c| is_favourite(c)).count(), ""));
+        v.push(nav("fav", "", "Starred", "\u{E734}", s.cards.iter().filter(|c| is_favourite(c)).count(), ""));
         // `depth` is the row's index within its section (the sidebar tints groups and lays
         // categories out as a two-column chip grid by it)
         for (i, b) in s.books.iter().enumerate() {

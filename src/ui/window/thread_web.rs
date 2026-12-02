@@ -480,11 +480,19 @@ impl Shell {
 
     /// A mail action from a card's menu: from the card's own mailbox, never the folder shown.
     pub(super) fn card_act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
+        if let Some(ids) = super::reading::still_here(&ids, |id| self.card_is_here(id)) {
+            self.card_act_with_confirm(cx, ids, action, false);
+        }
+    }
+
+    pub(super) fn card_is_here(&self, id: &str) -> bool {
+        self.reader.conv.as_ref().is_some_and(|c| c.index_of(id).is_some())
+    }
+
+    pub(super) fn card_act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
         // marked unread here: the server's state comes through the next merge as it is
         if action.starts_with("unread") { for id in &ids { self.rx.cards.read_local.remove(id); } }
-        self.act_in(cx, ids.clone(), action, mail::CONV);
-        // a question asked first (a delete for good): nothing happened yet
-        if self.rx.last.starts_with("asked") { return; }
+        if !self.act_in(cx, ids.clone(), action, mail::CONV, confirmed) { return; }
         // deleted or reported: the card leaves the conversation at once (the server's answer
         // and the next sync confirm it); archived or moved, it stays where it is
         if matches!(action, "delete" | "spam") {
@@ -882,7 +890,7 @@ impl Shell {
             }
             // a card page's link follows that message's own state (reported as phishing: off)
             WebEvent::Link(url) => { let off = w.web.links_off(); self.follow_link_with(cx, &url, off); }
-            ev @ WebEvent::Key(..) => self.web_event(cx, ev),
+            ev @ WebEvent::Key { .. } => self.web_event(cx, ev),
         }
     }
 

@@ -377,8 +377,6 @@ pub fn edit_organizations(mut orgs: Map<String, Value>, name: &str, dept: &str) 
 
 // ---------------- detail ----------------
 
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-
 /// "12 April 1985", "12 April", "1985"; with the days until the next one when it is a
 /// birthday or anniversary.
 pub fn pretty_date(d: &Value, today: chrono::NaiveDate) -> (String, Option<i64>) {
@@ -386,12 +384,7 @@ pub fn pretty_date(d: &Value, today: chrono::NaiveDate) -> (String, Option<i64>)
     let parts: Vec<&str> = t.trim_start_matches("--").split('-').collect();
     let (y, m, dd) = if t.starts_with("--") { (None, parts.first().and_then(|x| x.parse::<u32>().ok()), parts.get(1).and_then(|x| x.parse::<u32>().ok())) }
         else { (parts.first().and_then(|x| x.parse::<i32>().ok()), parts.get(1).and_then(|x| x.parse::<u32>().ok()), parts.get(2).and_then(|x| x.parse::<u32>().ok())) };
-    let text = match (y, m, dd) {
-        (Some(y), Some(m), Some(d)) if (1..=12).contains(&m) => format!("{d} {} {y}", MONTHS[m as usize - 1]),
-        (None, Some(m), Some(d)) if (1..=12).contains(&m) => format!("{d} {}", MONTHS[m as usize - 1]),
-        (Some(y), Some(m), None) if (1..=12).contains(&m) => format!("{} {y}", MONTHS[m as usize - 1]),
-        _ => t.clone(),
-    };
+    let text = m.and_then(|m| crate::cal_fmt::DateFmt::current().contact_date(y, m, dd)).unwrap_or(t);
     let next = match (m, dd) { (Some(m), Some(d)) => next_occurrence(m, d, today).map(|x| (x - today).num_days()), _ => None };
     (text, next)
 }

@@ -1,6 +1,7 @@
 # V27-S2 shortcuts sheet (F/mail-shortcuts): ? opens the dialog card, 860 wide.
 mock = "mail-shortcuts"
 theme = "dark"
+demo = "mockups"
 steps = ["head off", "open 0", "sleep 1", "sheet", "sleep 0.6"]
 
 [[probe]]

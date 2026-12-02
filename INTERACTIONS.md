@@ -280,7 +280,7 @@ Bulwark paths are under `components/` unless noted; mdmail paths are under `desk
 | M | g-then-letter navigation; x expand thread | mail.ts:195,227 | — |
 | M | Shift+J/K / Shift+arrows extend selection | mail.ts:224 | — |
 | P | z / Ctrl+Z multi-level undo | mail-app.tsx:1545 | latest toast only |
-| P | F5/F9 refresh; Ctrl+Q read; Ctrl+Shift+M compose; Ctrl+Shift+F forward | mail.ts | missing variants |
+| P | F5/F9 refresh; Ctrl+Q read; Ctrl+Shift+M compose; Ctrl+Shift+G forward; Ctrl+Shift+F search filters | mail.ts | missing variants |
 | M | Ctrl+O open .eml; Ctrl+S save message | mail.ts:221-222 | — |
 | P | Layout-aware keys on non-Latin layouts | lib/keyboard.ts:393 | typed char only |
 | P | Dialog/menu blocks app keys | lib/keyboard.ts:355 | context menu only |
