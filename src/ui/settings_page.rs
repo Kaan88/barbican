@@ -22,6 +22,9 @@ use mdshared_ui::settings::{Form, LayoutPreview, Outcome, Row, Style, ThemeCard,
 use mdshared_ui::theme::Palette;
 use serde_json::{json, Value};
 
+/// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
+pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
+
 /// The page list's width and its rows' height.
 pub const NAV_W: f32 = 200.0;
 const NAV_ROW: f32 = 34.0;
@@ -66,7 +69,7 @@ fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
         "textarea" => lines_preview(&r.text, &r.desc),
         "value" if !r.text.is_empty() => r.desc.clone(),
-        "button" => r.desc.clone(),
+        "button" | "meter" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -111,7 +114,7 @@ pub fn server_parts(id: &str) -> Vec<&'static str> {
 pub fn server_tab(id: &str) -> bool { !server_parts(id).is_empty() }
 
 /// What a server part shows without a server (the demo, signed out).
-pub use crate::server_settings::offline_note;
+pub use crate::server_settings::offline_rows;
 
 /// Where an address row's buttons were drawn: the row in `rows`, its Edit button and its overflow.
 #[derive(Clone, Debug)]
@@ -179,6 +182,9 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // a read-only value (the account's address): its text on the button, which does nothing
         "value" if !r.text.is_empty() => Row::action(id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
         "value" => Row::header(r.label.clone()),
+        // a usage meter (Account > Storage usage): a row with its help line, its bar drawn over
+        // the control by the page (`Page::draw_meters`, the mockups' `.progress`)
+        "meter" => Row::action(id, r.label.clone(), "").help(r.desc.clone()),
         _ => return None,
     })
 }
@@ -346,7 +352,7 @@ impl Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
-            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
+            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -382,7 +388,7 @@ impl Page {
         self.shown = (0..self.tabs.len()).filter(|&i| {
             let t = &self.tabs[i];
             // the page's own name matches even when its rows come from the server
-            self.query.is_empty() || t.label.to_lowercase().contains(&self.query) || !filter_rows(without_store_rows(s.rows(&t.id, &cfg, &self.account), self.store), &self.query, &t.label).is_empty()
+            self.query.is_empty() || t.label.to_lowercase().contains(&self.query) || !filter_rows(self.rows_of(&s, &t.id, &cfg), &self.query, &t.label).is_empty()
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
@@ -420,13 +426,7 @@ impl Page {
     pub fn load(&mut self) {
         let s = Settings::load();
         let id = self.tab_id().to_string();
-        let srv = self.srv.clone();
-        // each part of the page with what the server has for it, or a note without a server
-        let rows = s.rows_with(&id, &self.config(), &self.account, &mut |part, rows| match &srv {
-            Some(srv) => crate::app::with_server_rows(&s, srv, part, rows),
-            None => match offline_note(part) { Some(note) => vec![note], None => rows },
-        });
-        let rows = without_store_rows(rows, self.store);
+        let rows = self.rows_of(&s, &id, &self.config());
         self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         self.title = s.title(&id);
@@ -436,6 +436,18 @@ impl Page {
             self.form.set_rows(rows);
         }
         self.decorate();
+    }
+
+    /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
+    /// the keystore's rows only with the keystore. The search finds rows by these too (API keys
+    /// and the like come from the server).
+    fn rows_of(&self, s: &Settings, id: &str, cfg: &crate::ai::Config) -> Vec<SettingRow> {
+        let srv = self.srv.clone();
+        let rows = s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+            Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
+            None => offline_rows(part).unwrap_or(rows),
+        });
+        without_store_rows(rows, self.store)
     }
 
     /// What the inline form draws beyond its rows: each group's description under its heading,
@@ -562,7 +574,7 @@ impl Page {
         }
         // Start with Windows: registered first, so a refusal leaves the setting as it was
         if needs_system(&r.key) {
-            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true)) { self.load(); return Act::Say(e); }
+            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true), true) { self.load(); return Act::Say(e); }
         }
         let mut cfg = self.config();
         settings::with_live(|s| {
@@ -573,7 +585,7 @@ impl Page {
         // Bulwark's desktop page: autostart is registered, a channel change checks again
         let said = if r.key.starts_with("desktop.") && !needs_system(&r.key) && self.store {
             let on = !matches!(v, FormValue::Bool(false));
-            crate::desktop::setting_changed(&r.key, on).err()
+            crate::desktop::setting_changed(&r.key, on, true).err()
         } else { None };
         if let Some(e) = said { self.load(); return Act::Say(e); }
         // a change can bring rows in or take them out (Start in the tray under Start with Windows)
@@ -606,7 +618,7 @@ impl Page {
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
-                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look());
+                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.settings-lines");
                         area.set_caret(r.text.len());
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
@@ -738,7 +750,13 @@ impl Page {
         match self.after_focus() { Act::None => a, b => b }
     }
 
-    pub fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u8) -> Act {
+    pub fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u8) -> Act { self.press_with(x, y, mods, clicks, None) }
+
+    /// A press on the shaped text route (`Form::pointer_press`, with the event's time, the
+    /// window's Gfx and the scale): a text row puts its caret where the press is, Shift extends
+    /// the selection, a double click selects a word and a triple click everything, and a drag
+    /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
+    pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
         if let Some(i) = self.nav_at(x, y) {
             if i != self.tab { self.open(i); }
@@ -754,16 +772,76 @@ impl Page {
             if h.more.is_some_and(|m| m.contains(x, y)) { self.more_focus = true; return self.identity_menu(h.row); }
             return Act::Redraw;
         }
-        let o = self.form.press(x, y, mods, clicks);
+        let o = match ptr {
+            Some((now, gfx, scale)) => self.form.pointer_press((x, y), mods, clicks, now, gfx, scale),
+            None => self.form.press(x, y, mods, clicks),
+        };
         let a = if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) };
         match self.after_focus() { Act::None => a, b => b }
     }
 
-    pub fn release(&mut self, x: f32, y: f32) -> Act {
+    pub fn release(&mut self, x: f32, y: f32) -> Act { self.release_with(x, y, None) }
+
+    /// The release on the route of [`press_with`](Self::press_with).
+    pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
         if self.lines.is_some() { return Act::None; }
-        if self.id_hits.iter().any(|h| self.row_rect_of(h.row).is_some_and(|r| r.contains(x, y))) { return Act::None; }
-        let o = self.form.release(x, y);
+        if self.id_hits.iter().any(|h| self.row_rect_of(h.row).is_some_and(|r| r.contains(x, y))) {
+            // a text drag let go over an address row ends there
+            if ptr.is_some() { self.form.cancel_text_pointer(); }
+            return Act::None;
+        }
+        let o = match ptr {
+            Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
+            None => self.form.release(x, y),
+        };
         self.outcome(o)
+    }
+
+    /// A move on the route of [`press_with`](Self::press_with): a text drag extends its selection
+    /// (anywhere in the window). Whether to draw again, and what a dragged control changed.
+    pub fn pointer_move_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> (bool, Act) {
+        let Some((now, gfx, _)) = ptr else { return (self.pointer_move(x, y), Act::None) };
+        if self.lines.is_some() { return (self.pointer_move(x, y), Act::None); }
+        let o = self.form.pointer_motion((x, y), Mods::default(), now, gfx);
+        let hover = self.hover_move(x, y);
+        match o {
+            Outcome::Redraw => (true, Act::None),
+            Outcome::None | Outcome::Unused => (hover, Act::None),
+            o => (true, self.outcome(o)),
+        }
+    }
+
+    /// The edit menu of the text row at `x`, `y` (or the one with the keyboard for `None`): Cut,
+    /// Copy, Paste and Select all, the row taking the keyboard. None off a text row.
+    pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textfield::ContextAction>>> {
+        if self.lines.is_some() { return None; }
+        let items = self.form.context_menu(at)?;
+        self.kb = at.is_none();
+        Some(items)
+    }
+
+    /// A chosen item of [`edit_menu`](Self::edit_menu), applied to the row with the keyboard as
+    /// typing would be.
+    pub fn edit_action(&mut self, action: mdshared_ui::textfield::ContextAction) -> Act {
+        let o = self.form.apply_context_action(action);
+        self.outcome(o)
+    }
+
+    /// Where the caret of the text row with the keyboard is, for Shift+F10's menu: the row's
+    /// bottom left (the form keeps the caret's place to itself).
+    pub fn edit_menu_anchor(&self) -> Option<Rect> { self.focused_text_row() }
+
+    /// The page's own hovers (the page list, the address rows' buttons): whether one changed.
+    fn hover_move(&mut self, x: f32, y: f32) -> bool {
+        let h = self.nav_at(x, y);
+        let changed = h != self.hover;
+        self.hover = h;
+        let over = self.id_hits.iter().find_map(|h| {
+            if h.edit.contains(x, y) { Some((h.row, false)) } else if h.more.is_some_and(|m| m.contains(x, y)) { Some((h.row, true)) } else { None }
+        });
+        let moved = over != self.id_hover;
+        self.id_hover = over;
+        changed || moved
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -1101,8 +1179,39 @@ impl Page {
             }
             p.restore(clip);
         }
+        self.draw_meters(p, pal, body);
+    }
+
+    /// Draws each usage meter's bar (kit `.progress`, 220 px, 4 px high) over its row's button;
+    /// a quota with no limit has its help line only.
+    fn draw_meters(&self, p: &mut Painter, pal: &Palette, body: Rect) {
+        let clip = p.clip(body);
+        let fill = if pal.dark { pal.bar } else { pal.field };
+        for (i, row) in self.rows.iter().enumerate() {
+            if row.kind != "meter" { continue; }
+            let Some(fi) = self.form_index(i) else { continue };
+            let r = self.form.rect_of_row(fi);
+            if r.bottom() < body.y || r.y > body.bottom() { continue; }
+            let ctrl = self.form.control_rect(fi);
+            // the empty button the toolkit drew (and its focus ring) is covered
+            let cover_x = ctrl.x - 6.0;
+            p.fill(Rect::new(cover_x, r.y + 3.0, (r.right() - 2.0 - cover_x).max(0.0), (r.h - 6.0).max(0.0)), fill);
+            if let Some(bar) = meter_bar(r, row.index) { mdshared_ui::slider::draw_progress(p, pal, bar, row.index as f32 / 100.0); }
+        }
+        p.restore(clip);
     }
 }
+
+/// The bar of a usage meter in row `r` (`percent` < 0: no limit, no bar): 220 px wide at the
+/// row's right, 14 px in (the identity rows' margin), 4 px high in the middle.
+pub fn meter_bar(r: Rect, percent: i32) -> Option<Rect> {
+    if percent < 0 { return None; }
+    let w = METER_W.min((r.w - 28.0).max(0.0));
+    Some(Rect::new(r.right() - 14.0 - w, (r.cy() - 2.0).round(), w, 4.0))
+}
+
+/// A usage meter's width (settings-accounts.html: `.progress` 220 px).
+const METER_W: f32 = 220.0;
 
 #[cfg(test)]
 mod tests {
@@ -1138,6 +1247,43 @@ mod tests {
     }
 
     #[test]
+    fn a_text_row_takes_the_pointer_where_it_lands_and_has_an_edit_menu() {
+        use mdshared_ui::textfield::ContextAction;
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("privacy"));
+        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row");
+        let fi = p.form_index(id).unwrap() as u32;
+        // what typing would leave in the row
+        assert!(p.form.focus_row(fi));
+        for c in "abuse desk example".chars() { let _ = p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut anim = Animator::new();
+        {
+            let mut bmp = mdshared_text::Bitmap::new(1280, 3000);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 1280.0, 3000.0), &crate::ui::metrics::Metrics::DEFAULT, true, &mut anim);
+        }
+        // the row's text box: where the form shows the I-beam in the row
+        let row = p.form.rect_of_row(fi as usize);
+        let y = row.cy();
+        let left = (0..row.w as i32).map(|i| row.x + i as f32).find(|&x| p.form.pointer_cursor_at(x, y) == Some(mdshared_ui::cursor::Cursor::Text)).expect("a text box in the row");
+        // a double click on the first word, on the shaped route: Cut then takes that word only
+        let t0 = std::time::Instant::now();
+        let at = left + 20.0;
+        for k in 0..2u64 {
+            p.press_with(at, y, Mods::default(), 1, Some((t0 + std::time::Duration::from_millis(80 * k), &mut gfx, 1.0)));
+            p.release_with(at, y, Some((t0 + std::time::Duration::from_millis(80 * k + 10), &mut gfx, 1.0)));
+        }
+        let items = p.edit_menu(Some((at, y))).expect("the edit menu of a text row");
+        assert_eq!(items.len(), 4);
+        let _ = p.edit_action(ContextAction::Cut);
+        assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some(" desk example"));
+        // no menu off the text boxes
+        assert!(p.edit_menu(Some((row.x + 4.0, y))).is_none());
+    }
+
+    #[test]
     fn typed_text_and_the_editor_follow_their_row_by_key() {
         let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
         let mut p = Page::new(false, acc);
@@ -1160,6 +1306,56 @@ mod tests {
         assert_eq!(p.open_lines(i), Act::Redraw);
         p.search("remote");
         assert!(p.lines.is_none());
+    }
+
+    #[test]
+    fn api_keys_and_encryption_at_rest_show_and_are_found() {
+        // they waited for an advanced flag nothing in this app sets: hidden for everyone
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        let srv: crate::server_settings::Shared = Default::default();
+        {
+            let mut k = srv.lock().unwrap();
+            k.sec.cap = Some("urn:stalwart:jmap");
+            (k.sec.api_keys_available, k.sec.crypto_available) = (true, true);
+        }
+        p.srv = Some(srv.clone());
+        assert!(p.open_id("privacy"));
+        let labels = |p: &Page| p.rows.iter().filter(|r| r.kind == "section").map(|r| r.label.clone()).collect::<Vec<_>>();
+        for l in ["App passwords", "API keys", "Encryption at rest", "Public keys"] { assert!(labels(&p).contains(&l.to_string()), "{l}: {:?}", labels(&p)); }
+        // the settings search finds them (server rows count, not only the schema's)
+        p.search("api keys");
+        assert_eq!(p.tab_id(), "privacy");
+        assert!(labels(&p).contains(&"API keys".to_string()), "{:?}", labels(&p));
+        p.search("encryption at rest");
+        assert_eq!(p.tab_id(), "privacy");
+        // without a server (the demo): shown, unavailable, with why
+        let demo = offline_rows("security").unwrap();
+        let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
+        assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
+        assert!(offline_rows("general").is_none());
+    }
+
+    #[test]
+    fn the_storage_meter_is_a_row_with_its_bar() {
+        // the meter row was built (server_settings quota_rows) but form_row dropped it
+        let srv = crate::server_settings::demo_identities();
+        srv.lock().unwrap().quota = crate::ui::demo::mail_quota_objects(0);
+        let rows = crate::server_settings::rows("account", &srv, &Settings::with_prefs(Default::default())).unwrap();
+        let m = rows.iter().find(|r| r.kind == "meter").expect("the meter row");
+        assert_eq!((m.label.as_str(), m.desc.as_str(), m.index), ("Storage usage", "2.1 GB of 10 GB used", 21));
+        assert!(matches!(form_row(3, m), Some(Row::Action { .. })));
+        assert_eq!(action_help(m), "2.1 GB of 10 GB used");
+        // 220 px at the row's right, 4 px high, centred; none without a limit
+        let r = Rect::new(100.0, 40.0, 700.0, 56.0);
+        assert_eq!(meter_bar(r, 21), Some(Rect::new(800.0 - 14.0 - 220.0, 66.0, 220.0, 4.0)));
+        assert_eq!(meter_bar(r, -1), None);
+        // on the page: in the account's card, right above the server (settings-accounts mockup)
+        let mut p = Page::new(false, settings::Account { email: "robin@example.com".into(), server: "Demo".into(), auth: "None".into() });
+        p.srv = Some(srv);
+        assert!(p.open_id("account"));
+        let at = |l: &str| p.rows.iter().position(|r| r.label == l).unwrap_or(usize::MAX);
+        assert_eq!(at("Storage usage") + 1, at("JMAP server"), "{:?}", p.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>());
     }
 
     #[test]

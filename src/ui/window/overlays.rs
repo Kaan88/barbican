@@ -13,7 +13,8 @@ use crate::palette as cmds;
 use crate::shortcuts as keys;
 use mdshared_ui::overlay;
 use mdshared_ui::palette::{Entry as PEntry, Outcome as PO, Palette as TPalette};
-use mdshared_ui::textfield::{FieldColors, TextField};
+use mdshared_ui::textfield::{FieldColors, FieldHit, FieldInput, TextField};
+use crate::ui::textin::{self, Field, Slot};
 
 /// What an entry of the palette does (the toolkit hands back its number).
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +23,9 @@ enum PAct {
     Folder(String),
     Contact(String),
 }
+
+/// The host timer of the palette query box's drag (edge scrolling) and its menu's submenu delay.
+pub(super) const PALETTE_TIMER: &str = "mdmail.field.palette";
 
 /// The open palette.
 pub(super) struct PaletteHost {
@@ -39,6 +43,9 @@ enum SheetHit { Tab(usize), Close, Field }
 pub(super) struct Sheet {
     tab: usize,
     filter: TextField,
+    /// The pointer's editing of the filter (`ui::textin`) and where its text was last drawn.
+    filter_in: FieldInput,
+    filter_hit: FieldHit,
     scroll: f32,
     hits: Vec<(SheetHit, Rect)>,
     hover: Option<SheetHit>,
@@ -187,13 +194,19 @@ impl Shell {
                 h.contacts_seen = have;
             }
         }
+        let (now, mods) = (cx.now(), cx.mods());
         let Some(h) = self.ov.pal.as_mut() else { return false };
+        // the query box has a field's whole mouse editing and its edit menu (the toolkit's
+        // pointer route, measured with the window's own Gfx)
+        let Some(gfx) = cx.gfx() else { return true };
         let out = match event {
             Event::Key(k) => {
                 let Some(name) = &k.name else { return true };
-                if k.mods.ctrl && matches!(name, KeyName::Char('k' | 'K')) { PO::Closed }
-                else { h.w.key(name, k.mods, k.text.as_deref()) }
+                if k.mods.ctrl && matches!(name, KeyName::Char('k' | 'K')) && !h.w.edit_menu_open() { PO::Closed }
+                else { h.w.key_with_menu(name, k.mods, k.text.as_deref(), gfx) }
             }
+            // typed text is dropped while the edit menu is open
+            Event::Text(_) if h.w.edit_menu_open() => PO::None,
             Event::Text(t) => {
                 let mut o = PO::None;
                 for c in t.chars().filter(|c| !c.is_control()) {
@@ -202,16 +215,30 @@ impl Shell {
                 }
                 o
             }
-            #[allow(deprecated)]
-            Event::PointerMove { x, y } => if h.w.pointer_move(*x, *y) { PO::Redraw } else { PO::None },
-            #[allow(deprecated)]
-            Event::Press { x, y, button: Button::Left, clicks } => h.w.press(*x, *y, Mods::default(), (*clicks).min(255) as u8),
-            #[allow(deprecated)]
-            Event::Release { x, y, button: Button::Left } => h.w.release(*x, *y),
+            Event::PointerMove { x, y } => {
+                let moved = h.w.pointer_motion((*x, *y), now, gfx);
+                cx.set_cursor(h.w.cursor_at((*x, *y)).unwrap_or(Cursor::Default));
+                if moved { PO::Redraw } else { PO::None }
+            }
+            Event::Press { x, y, button: Button::Left, clicks } => h.w.pointer_press((*x, *y), mods, (*clicks).min(255) as u8, now, gfx),
+            Event::Press { x, y, button: Button::Right, .. } => h.w.secondary_press((*x, *y), now, gfx),
+            Event::Release { x, y, button: Button::Left } => h.w.pointer_release((*x, *y), now, gfx),
             Event::Press { .. } | Event::Release { .. } => PO::None,
             Event::Wheel { dy, .. } => if h.w.wheel(-*dy) { PO::Redraw } else { PO::None },
+            // the window lost the keyboard or the pointer: the query box's drag and menu end (the
+            // event goes on to the window as well)
+            Event::Focus(false) | Event::PressLost { .. } => {
+                if h.w.cancel() { cx.request_redraw_all(); }
+                cx.cancel_timer(PALETTE_TIMER);
+                return false;
+            }
             _ => return false,
         };
+        // the query box's drag past its ends scrolls on this timer
+        match h.w.text_deadline() {
+            Some(at) => cx.timer_at(PALETTE_TIMER, at),
+            None => { cx.cancel_timer(PALETTE_TIMER); }
+        }
         match out {
             PO::Chosen(id) => {
                 let act = self.ov.pal.as_ref().and_then(|h| h.acts.get(id as usize).cloned());
@@ -222,6 +249,20 @@ impl Shell {
             PO::Submitted | PO::None | PO::Redraw | PO::QueryChanged | PO::Unused => {}
         }
         cx.request_redraw_all();
+        true
+    }
+
+    /// The palette query box's timer (its drag past the ends, its edit menu's submenu): true when
+    /// it was that.
+    pub(super) fn palette_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name != PALETTE_TIMER { return false; }
+        let now = cx.now();
+        let Some(h) = self.ov.pal.as_mut() else { return true };
+        if cx.gfx().is_some_and(|g| h.w.tick_text(now, g)) { cx.request_redraw_all(); }
+        match h.w.text_deadline() {
+            Some(at) => cx.timer_at(PALETTE_TIMER, at),
+            None => { cx.cancel_timer(PALETTE_TIMER); }
+        }
         true
     }
 
@@ -405,12 +446,14 @@ impl Shell {
         if self.signed_out() || self.menu.is_some() { return; }
         self.ov.pal = None;
         self.ov.centre = None;
-        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: TextField::new(), scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
+        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: TextField::new(), filter_in: textin::input("mdmail.field.shortcuts"), filter_hit: FieldHit { area: Rect::default(), face: Face::Ui, size: 13.0, scale: 1.0 }, scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
         cx.request_redraw_all();
     }
 
     pub(super) fn sheet_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(s) = self.ov.sheet.as_mut() else { return false };
+        // the filter's edit menu, its drag and Shift+F10 (`ui::textin`): the filter always has the keyboard
+        if textin::before(cx, s, true, event) { cx.request_redraw_all(); return true; }
         let mut close = false;
         match event {
             Event::Key(k) => {
@@ -433,15 +476,25 @@ impl Shell {
                 let t: String = t.chars().filter(|c| !c.is_control()).collect();
                 if !t.is_empty() { s.filter.insert(&t); s.scroll = 0.0; }
             }
-            Event::PointerMove { x, y } => { s.hover = s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h); }
+            Event::PointerMove { x, y } => {
+                s.hover = s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h);
+                cx.set_cursor(textin::cursor(s, *x, *y).unwrap_or(Cursor::Default));
+            }
             Event::Press { x, y, button: Button::Left, .. } => {
-                match s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h) {
+                let on = s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h);
+                match on {
                     Some(SheetHit::Tab(i)) => { s.tab = i; s.scroll = 0.0; }
                     Some(SheetHit::Close) => close = true,
                     Some(SheetHit::Field) => {}
                     // a press beside the card closes the sheet (Bulwark's backdrop)
                     None => if !s.body.contains(*x, *y) && !s.card.contains(*x, *y) { close = true; }
                 }
+                // on the filter: the caret goes where the press is
+                textin::after_press(cx, s, (on == Some(SheetHit::Field)).then_some(()), true, event);
+            }
+            // a right press on the filter: its edit menu
+            Event::Press { x, y, button: Button::Right, .. } if s.hits.iter().any(|(h, r)| *h == SheetHit::Field && r.contains(*x, *y)) => {
+                textin::after_press(cx, s, Some(()), true, event);
             }
             Event::Wheel { dy, .. } => { s.scroll = (s.scroll - *dy).clamp(0.0, (s.content_h - s.body.h).max(0.0)); }
             Event::Press { .. } | Event::Release { .. } => {}
@@ -534,6 +587,7 @@ impl Shell {
         p.icon(icons::SEARCH, 14.0, fr.x + 14.0, fr.cy(), pal.muted);
         let ta = Rect::new(fr.x + 28.0, fr.y, fr.w - 36.0, fr.h);
         s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, crate::ui::caret::on(true, fr));
+        s.filter_hit = FieldHit { area: ta, face: Face::Ui, size: m.text, scale: 1.0 };
         s.hits.push((SheetHit::Field, fr));
         // tabs after the title; on a narrow card they get a row of their own under it
         let (mut x, ty) = if below { (card.x + pad - 10.0, top + 2.0 + SHEET_TABS_ROW) } else { (card.x + pad + tw + 20.0, top + 2.0) };
@@ -593,7 +647,29 @@ impl Shell {
         let hov = b.contains(self.pointer.0, self.pointer.1);
         overlay::draw_dialog_button(p, &pal, b, "Close", false, hov, false);
         s.hits.push((SheetHit::Close, b));
+        textin::draw_menus(s, p, &pal, Rect::new(0.0, 0.0, w, h));
     }
+}
+
+impl textin::Fields for Sheet {
+    /// One field: the filter.
+    type Key = ();
+
+    fn text_at(&self, x: f32, y: f32) -> Option<()> {
+        self.hits.iter().any(|(h, r)| *h == SheetHit::Field && r.contains(x, y)).then_some(())
+    }
+
+    fn text_focus(&self) -> Option<()> { Some(()) }
+
+    fn text_slots(&mut self) -> Vec<Slot<'_, ()>> {
+        let r = self.hits.iter().find(|(h, _)| *h == SheetHit::Field).map(|(_, r)| *r).unwrap_or_default();
+        vec![Slot { key: (), field: Field::Bare(&mut self.filter, self.filter_hit), input: &mut self.filter_in, r }]
+    }
+
+    /// A paste or a cut changes the list: it starts at its top again.
+    fn text_edited(&mut self, _: ()) { self.scroll = 0.0; }
+
+    fn text_menu_open(&self) -> bool { self.filter_in.menu_open() }
 }
 
 /// The keycaps of a row: alternatives ("Ctrl + R", "g \u{2192} i") as parts.

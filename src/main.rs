@@ -68,6 +68,7 @@ mod unified;
 mod oauth;
 mod profile;
 mod redirect;
+mod retention;
 mod restore;
 mod secrets;
 mod security;
