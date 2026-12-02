@@ -2,7 +2,7 @@
 
 **Goal: a functional Bulwark webmail 1.21.2 clone for the features the owner uses, in a UI of its own.** Since 2026-11-25: Slint is being replaced by the owner's toolkit markdown-shared-rs, Barbican no longer copies Bulwark's look, and the features in docs/FEATURE-CUT.md are cut (the plugin platform among them). The AI assistant follows the owner's Thunderbird extension, not Bulwark.
 
-Updated 2026-11-25 (feature cut, UI toolkit move, AI assistant spec; the order below replaces everything after it); 2026-11-23 (0.1.0 released, schedule added), after the C# port was dropped (PORT-PLAN-DROPPED.md).
+Updated 2026-12-02 (order from here rewritten from a full re-check of spec/parity.csv); 2026-11-25 (feature cut, UI toolkit move, AI assistant spec; the order below replaces everything after it); 2026-11-23 (0.1.0 released, schedule added), after the C# port was dropped (PORT-PLAN-DROPPED.md).
 
 **Inputs:**
 - GAPS.md: Bulwark gaps, as P0–P3.
@@ -17,24 +17,37 @@ Sizes: S = up to 2 days, M = up to a week, L = several weeks. Two tracks ran sid
 
 ---
 
-## Order from here (owner's decisions, 2026-11-25)
+## Order from here (2026-12-02)
 
-This replaces the release table and the phase lists below wherever they disagree; those are kept as history. Merged on main: phases 0-4, the settings cache, the tone and "Refresh cached data", and the removal of the plugin platform, the app lock, sharing of folders, calendars and address books, printing and Find a time.
+This replaces the 2026-11-25 order (and the release table and phase lists below wherever they disagree; those are history). The row-by-row state is `spec/parity.csv`, re-checked against main 056756d on 2026-12-02: 156 done, 60 partial, 60 missing (37 old rows + 23 new rows for the AI assistant, owner asks and toolkit adoptions), 6 unverified, 60 wont-do. A row is `done` only when the current app reaches it end to end; backend code left without a UI by the Slint removal counts as `partial`.
 
-Reference documents:
-- docs/FEATURE-CUT.md: what is cut, kept or later, and why (the reading pane at the bottom is cut too).
-- docs/UI-TOOLKIT-EVAL.md: the move from Slint to markdown-shared-rs, its toolkit items (K), and the milestones (R, U, T, S) with sizes.
-- docs/AI-ASSISTANT-SPEC.md: the AI assistant as a 1:1 clone of the owner's Thunderbird extension, milestones M1-M15.
-- docs/mockups/: HTML mockups in the toolkit's look (not committed; the owner decides on them later).
+Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVAL.md (the toolkit move), docs/AI-ASSISTANT-SPEC.md (AI milestones M1-M15), docs/mockups/ (the approved look), PLAN.md (lane notes), review/fable/report.md in the coordinator's folder (the design review).
 
-1. **Remove the cut code** (UI-TOOLKIT-EVAL R milestones). R1 plugins, R2 app lock, sharing, printing and Find a time, and R3 the Blitz light renderer (the Files preview of .eml and HTML files now uses WebView2) are merged.
-2. **AI assistant, logic first** (AI-ASSISTANT-SPEC M1-M12): providers, setup, prompts and tools as plain Rust with no UI, tested against a fake server. M1-M3 (streaming core, OpenAI-compatible and Anthropic clients) and M4 (settings, keys, migration) are merged; M5 (prompts, context, markdown) is in its fix round. The UI milestones (M13-M15) wait for the new toolkit.
-3. **Port preparation on the Slint app** (U0-U3): backend jank fixes, Barbican-owned wrappers for Slint types, a generated stand-in `AppWindow` behind a cargo feature, and the logic in `.slint` bindings moved to Rust. No new UI features on Slint, fixes only.
-4. **Toolkit work and a speed spike** (T1-T4, S1), then the new UI screen by screen (U4-U11, with the AI panel), then the switch-over (U12). U4 (window, list, search, sign-in) and U5 (the reader with its WebView, actions, banners and attachments; tray, taskbar badge, notifications and reminders) are done on the toolkit; U6a (compose, plain text) is built on branch v17-u6; U6b (chips, rich text, schedule, drafts) is next. See PLAN.md.
-5. **After the switch:** popups in their own windows (T5, U7). Later decisions: themes (G-070), Linux, the rich signature editor, contact activity.
-6. **Last: the settings that show but do nothing** and are not cut (see FEATURE-CUT.md and the open rows of spec/parity.csv). Each one is wired, or marked `wont-do` with a reason.
+**Done since 2026-11-25** (merged on main): the cut code removed (plugins, app lock, sharing, printing, Find a time, the Blitz renderer); Slint removed and every screen rebuilt on markdown-shared-rs: window and list, reader with WebView2, banners and attachments, tray and notifications, composer (plain text, chips, schedule presets, drafts, inline reply, priority, @mentions, attach from Files, quote folding with mail-client interop), Settings (15 pages, one home per setting, rows that tell the truth, themes and accents), Files, Calendar (views, editor, tasks, RSVP, context menus), Contacts, command palette, shortcuts sheet, account switcher, notification centre, and the read-only Stalwart admin (with an admin API key; admin writes stay cut). Also: per-account write queue, undo and toasts for mail actions, folder and tag menus, drag mail to the sidebar, tooltips, parked drafts, motion and skeletons, softer shadows, Bulwark-style selection, the text caret, toolkit pin 6b3433c, the rename to mdmail. AI assistant M1-M6 (logic only).
 
-The earlier Slint UI push (JANK-AUDIT.md batches, the Bulwark look as the default theme, the font pass) is superseded by the toolkit move. Printing, pop-out windows, the plugin track B and the Phase 7 items offline, i18n, admin writes, delegation and Pro, and Files sync and WOPI are cut.
+**In flight** (branches not merged on 2026-12-02): v29-consist (design review section 4: one confirmation, footers, one date formatter, spelling, empty states), v29-thread and v29-tmerge (conversations as cards), v29-smart (greeting and sign-off suggestions), v29-bodymenu (the app's own menu in the message body), v29-clickcaret.
+
+**Left before the polish pass**, as suggested lanes (parity ids in brackets; S up to 2 days, M up to a week, L several weeks):
+1. **Dead settings (S/M, first).** Rows that show and do nothing: the calendar's Limit visible hours, Day starts at, Visible hours, Hide non-working days, Working days, Light event colors, Timed events in month view, Free scrolling, Event hover preview, Tasks as their own app (read into `CalPrefs`, unused by the calendar page; the wiring test only checks a key is read); Sender pictures, Gravatar, avatars in Junk, Refresh sender icons; Label external senders; Underline misspelled words, Writing language; Show the directory; After export; Trash and Junk retention; the spam score's Show for clean mail too. Rows read but not shown: nestedTags, subAddressDelimiter. Each one wired (with lanes 2-6) or hidden with a reason. [S-calendar*, S-showTasksApp, S-keyless-051, S-gravatarAvatars, S-senderFavicons, S-showAvatarsInJunk, S-avatars.refresh, S-externalSenderLabel, S-writingLanguage, S-keyless-040, S-showContactsDirectory, S-postExportAction, S-nestedTags, S-subAddressDelimiter]
+2. **Calendar hookups (M).** Invitation banner: apply a counter-proposal, remove a cancelled event; all-day strip cap; .ics import; webcal subscribe and refresh; reminders for every signed-in login; event resize; Calendar opens in. [G-001, G-002, G-003, G-004, G-006, G-098, G-100, G-106, S-keyless-049, part of G-102]
+3. **Folders and mail moves (M).** Subscribe, roles, icons and count modes, pin, mute, mark a tree read, folder export and import (.eml, .mbox), copy to another account, folder reorder. [G-036 to G-042, G-046, G-048, G-109 (import part), part of G-102]
+4. **Reader and sender identity (M).** Sender pictures and BIMI badges drawn, the External chip, winmail.dat unpacked on open, phishing report from the list with Undo, view source, forward as attachment, quick rules, Save to Files, block sender, filter from message, add sender to contacts, search hit highlights, Search everything in the palette, $pinned, code copy, hover actions or the row Actions button. [G-047, G-050, G-051, G-052, G-073, G-097, G-103, G-104, G-109, N-007, S-keyless-031, S-showRowActionButton]
+5. **Composer (L).** Rich text on the toolkit (waits for toolkit K-f), spell checking, insert a template and save a draft as one, inline images in reopened drafts, custom schedule time (toolkit datepicker time list), draft priority and classification labels, directory mentions, proofreading. Rich signature stays Later. [N-004, N-005, G-034, G-035, G-058, G-095, T-001, G-077, G-075, G-078]
+6. **Settings and account leftovers (M).** Rule editor (New rule says "not built yet"), API keys and encryption at rest (hidden behind a flag only the dead Slint path set), the Account page's storage meter, Username, Account type, Sub-addressing, Turn on for this device, calendar links and How links open, default reply mode, out-of-office templates, Text size for the app's own text, density beyond the list. [N-008, G-020, G-108, G-029, G-030, G-057, S-keyless-005, -002, -006, -010, -019, -023, -024, G-026, G-065, G-068, G-021, S-fontSize, S-density]
+7. **Files depth (M).** In-app preview (WebView2 for .eml and HTML), thumbnails, multi-select, upload conflict dialog, zip download, new text file, download name rules for Files, drag to folders. [G-013, G-015 to G-019, part of G-102]
+8. **Accounts, push and notices (M).** Shared mailboxes in the sidebar and their settings; live refresh of contacts, files, identities and the open calendar on push; share and event notices kept in the centre. [G-061, G-066, S-showSharedMailAccounts, S-compactSharedMailboxes, G-044, G-045]
+9. **Desktop (S/M).** OS mailto links and the second-instance hand-off (broken: `instance::listen` is never called), start at login checked, small windows (fold the sidebar, list only, toolbar overflow). [G-101, G-089, N-006]
+10. **Contacts (S).** The directory of the server's people, a Schedule action from a contact. [N-001, N-002, G-107]
+11. **Toolkit adoptions (S each).** Datepicker time list, tip with shortcut, rich cascades, drag card image, RowControls overflow items, caret, dropdown focus routing, palette route, TextArea menu accessor. [T-001 to T-007]
+12. **AI assistant (L+).** Logic M7-M12, then the UI: panel (M13), writing help (M14), settings page (M15). [AI-M07 to AI-M15]
+
+Waiting on the owner's word: a calendar Schedule / Directory view (N-003); file links in mail (G-079, waits for public links); themes beyond the built-in five (G-070, Later); contact activity (G-011, Later); compose button placement (S-composePlacement).
+
+**The polish gate.** When the lanes the owner wants before polish are merged: the owner checks the final results; on the owner's OK, a Fable high review of polish and design consistency (modern conventions, usability, redundancy, clashing ideas; not a comparison with the mockups); then the fix lanes from it. Leftovers of the 2026-12-01 design review not yet given to a lane: small windows (1.7), the thin More menu (1.9), star state (2.4), the reader's shape between a message and a conversation (2.5), editor details (2.10).
+
+**After polish:** Linux (G-007, G-090, Later), real-IME check (G-091, owner), packaging and the updater (G-087, G-088): kept, but there are no releases until the owner says so. **Printing last**: cut on 2026-11-25 (G-008, G-010, G-074 stay `wont-do`); if it comes back, it is the last item.
+
+Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, sharing, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout, focus outline, large targets, visual alerts, rail account list.
 
 ## Schedule (history, superseded 2026-11-25)
 
