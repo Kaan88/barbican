@@ -18,6 +18,215 @@ fn connect(user: &str, password_var: &str) -> Client {
     c
 }
 
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_shared_mailbox() {
+    // This fixture advertises localhost in its Session. Keep the same origin through refresh.
+    let connect_local = |user, env| Client::connect("http://localhost:18090", user,
+        &std::env::var(env).expect("set the loopback test account's password"), "").expect("loopback sign-in");
+    let alice = connect_local("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect_local("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
+    let folder = bob.create_mailbox(&tag, None).expect("create temporary mailbox as Bob");
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let find_notices = || crate::notices::list_shares(&alice).unwrap_or_default().into_iter()
+        .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str())
+        .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+    cleanup.extra.push(Box::new(|| {
+        let ids: Vec<_> = matching(&bob, &tag).iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
+        if !ids.is_empty() { let _ = bob.destroy(&ids); }
+        let _ = bob.delete_mailbox(&folder);
+        for calls in crate::notices::destroy_calls("ShareNotification", &alice.account, &find_notices(), alice.max_set()) {
+            let _ = alice.request(calls);
+        }
+    }));
+
+    let mime = format!("From: bob@barbican.test\r\nTo: alice@barbican.test\r\nSubject: {tag}\r\n\r\nShared mailbox test.\r\n");
+    let blob = bob.upload(mime.into_bytes(), "message/rfc822").expect("upload fixture without sending").0;
+    let import = bob.call(json!([["Email/import", {"accountId": bob.account, "emails": {
+        "probe": {"blobId": blob, "mailboxIds": {&folder: true}, "keywords": {}}
+    }}, "fixture"]])).expect("import fixture");
+    let id = import[0][1]["created"]["probe"]["id"].as_str().expect("fixture id");
+    let share_path = format!("shareWith/{}", alice.account);
+    let grant = |rights| {
+        let result = bob.request(json!([["Mailbox/set", {"accountId": bob.account, "update": {
+            &folder: {&share_path: rights}
+        }}, "share"]])).expect("set sharing on the temporary mailbox");
+        assert!(result[0][1]["updated"].get(&folder).is_some(), "ACL update: {:?}", result[0][1]["notUpdated"]);
+    };
+    grant(json!({"mayReadItems": true, "maySetSeen": true, "maySetKeywords": true}));
+    let shared = crate::shared_mail::fetch(&alice, true).expect("rediscover shares through Alice");
+    assert!(shared.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
+    let user = "alice@barbican.test";
+    let row_folder = crate::unified::row_id(user, Some(&bob.account), &folder);
+    let (page, _) = crate::mail::fetch_list(&alice, crate::mail::folder_filter(&row_folder, None), 25, &[], None).unwrap();
+    let row = crate::unified::row_id(user, Some(&bob.account), id);
+    assert_eq!(page.emails[0]["id"], row);
+    let scoped = alice.scoped(&bob.account);
+    let (message, _) = crate::msgload::fetch_for_open(&scoped, &row, false).unwrap();
+    assert_eq!(message["subject"], tag);
+    let plan = crate::mail::ApplyPlan {
+        action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false,
+        removed: false, archive_mode: String::new(), received: vec![], close_reader: false, open_next: None,
+    };
+    crate::mail::apply_remote(&alice, &plan).expect("star using Alice's shared permissions");
+    assert_eq!(bob.email_body(id).unwrap()["keywords"]["$flagged"], true);
+    assert!(matching(&alice, &tag).is_empty());
+    eprintln!("PASS shared folder discovery, list, reader and star route through the grantor's account");
+    let shares: Vec<_> = crate::notices::list_shares(&alice).unwrap().into_iter()
+        .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str()).collect();
+    assert_eq!(shares.len(), 1);
+    crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
+    let entry = crate::notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned(), false)
+        .expect("new share is in the centre");
+    crate::notices::center(|c| c.mark_read(&entry.id), true);
+    crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
+    assert!(crate::notices::center(|c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read), false));
+    let active = std::sync::Arc::new(connect_local(user, "MDMAIL_TEST_ALICE_PASSWORD"));
+    crate::livesync::set_current(Some(active));
+    crate::notices::dismiss_server_notice(&entry.id).expect("dismiss the test share on the server");
+    crate::livesync::set_current(None);
+    crate::notices::center(|c| c.remove(&entry.id), true);
+    assert!(find_notices().is_empty());
+    eprintln!("PASS live share notice is retained, marked read and acknowledged on dismissal");
+    grant(Value::Null);
+    let after = crate::shared_mail::fetch(&alice, true).expect("rediscover after revoke");
+    assert!(!after.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
+    drop(cleanup);
+    assert!(matching(&bob, &tag).is_empty());
+    assert!(!bob.mailboxes().unwrap().iter().any(|b| b["id"] == folder.as_str()));
+    assert!(find_notices().is_empty());
+    eprintln!("PASS removed the grant, fixture message, folder and its notices");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_event_notice() {
+    fn client(login: &str, env: &str) -> Client {
+        Client::connect("http://localhost:18090", login, &std::env::var(env).expect("set test password"), "").unwrap()
+    }
+    let user = "alice@barbican.test";
+    let alice = client(user, "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = client("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let acc = alice.account_for(crate::calendar::CAL);
+    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
+    let create = alice.call(json!([["Calendar/set", {"accountId": acc, "create": {"x": {"name": tag}}}, "0"]])).unwrap();
+    let calendar = create[0][1]["created"]["x"]["id"].as_str().expect("created test calendar").to_owned();
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    cleanup.extra.push(Box::new(|| {
+        let _ = alice.call(json!([["Calendar/set", {"accountId": acc, "destroy": [&calendar]}, "0"]]));
+        let shares: Vec<_> = crate::notices::list_shares(&bob).unwrap_or_default().into_iter()
+            .filter(|n| n["objectType"] == "Calendar" && n["objectId"] == calendar && n["objectAccountId"] == acc)
+            .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
+        for calls in crate::notices::destroy_calls("ShareNotification", &bob.account, &shares, bob.max_set()) { let _ = bob.request(calls); }
+    }));
+    let grant = alice.call(json!([["Calendar/set", {"accountId": acc, "update": {
+        &calendar: {"shareWith": {&bob.account: {"mayReadItems": true, "mayWriteAll": true}}}
+    }}, "0"]])).unwrap();
+    assert!(grant[0][1]["updated"].get(&calendar).is_some(), "share temporary calendar: {:?}", grant[0][1]["notUpdated"]);
+    let create = bob.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false,
+        "create": {"x": {"@type": "Event", "title": tag, "start": "2027-01-10T10:00:00",
+        "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {&calendar: true}}}}, "0"]])).unwrap();
+    let event = create[0][1]["created"]["x"]["id"].as_str()
+        .unwrap_or_else(|| panic!("create shared event: {:?}", create[0][1]["notCreated"])).to_owned();
+    let (a, b, account, cleanup_event) = (&alice, &bob, &acc, event.clone());
+    cleanup.extra.push(Box::new(move || {
+        let _ = b.call(json!([["CalendarEvent/set", {"accountId": account, "sendSchedulingMessages": false, "destroy": [&cleanup_event]}, "0"]]));
+        let ids: Vec<_> = crate::notices::list_events(a).unwrap_or_default().into_iter()
+            .filter(|n| n["calendarEventId"] == cleanup_event).filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
+        for calls in crate::notices::destroy_calls("CalendarEventNotification", account, &ids, a.max_set()) { let _ = a.request(calls); }
+    }));
+    let notes: Vec<_> = crate::notices::list_events(&alice).unwrap().into_iter()
+        .filter(|n| n["calendarEventId"] == event && n["isDraft"] != true).collect();
+    assert!(!notes.is_empty(), "Bob's write on the shared calendar produces a notice for Alice");
+    crate::notices::retain_server_notices(&alice, user, &[], &notes, |_| None);
+    let entry = crate::notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned(), false).unwrap();
+    assert_eq!(entry.kind, crate::notices::Kind::Calendar);
+    assert!(!entry.read);
+    crate::notices::center(|c| c.mark_read(&entry.id), true);
+    crate::livesync::set_current(Some(std::sync::Arc::new(client(user, "MDMAIL_TEST_ALICE_PASSWORD"))));
+    crate::notices::dismiss_server_notice(&entry.id).expect("acknowledge only the created test notice");
+    crate::livesync::set_current(None);
+    crate::notices::center(|c| c.remove(&entry.id), true);
+    assert!(!crate::notices::list_events(&alice).unwrap().iter().any(|n| n["calendarEventId"] == event));
+    drop(cleanup);
+    assert!(!crate::calendar::fetch_all(&alice).unwrap().cals.iter().any(|x| x["name"] == tag));
+    assert!(!crate::notices::list_shares(&bob).unwrap().iter().any(|n| n["objectType"] == "Calendar" && n["objectId"] == calendar && n["objectAccountId"] == acc));
+    eprintln!("PASS retained, read and dismissed a live event notice generated without sending mail, then restored both accounts");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart Alice test account"]
+fn live_pim_push() {
+    fn alice() -> Client {
+        Client::connect("http://localhost:18090", "alice@barbican.test",
+            &std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("set Alice's test password"), "").expect("loopback sign-in")
+    }
+    let c = alice();
+    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = alice();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        let result = watcher.watch(&["AddressBook", "FileNode", "Identity", "Calendar", "CalendarEvent"], &mut |event| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+            tx.send(Ok(event)).is_ok()
+        });
+        if let Err(error) = result { let _ = tx.send(Err(error)); }
+    });
+    let mut cleanup = Cleanup { alice: &c, bob: &c, tag: &tag, extra: vec![] };
+    cleanup.extra.push(Box::new(move || cancel.store(true, std::sync::atomic::Ordering::Relaxed)));
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("open push").expect("push response"), jmap::PushEvent::Open);
+    let book_acc = c.account_for("urn:ietf:params:jmap:contacts");
+    let file_acc = c.account_for("urn:ietf:params:jmap:filenode");
+    let cal_acc = c.account_for(crate::calendar::CAL);
+    let id_acc = crate::identities::account(&c);
+    let create = |ty: &str, acc: &str, v: Value| {
+        let res = c.call(json!([[format!("{ty}/set"), {"accountId": acc, "create": {"probe": v}}, "0"]])).unwrap();
+        res[0][1]["created"]["probe"]["id"].as_str()
+            .unwrap_or_else(|| panic!("{ty} fixture refused: {:?}", res[0][1]["notCreated"])).to_owned()
+    };
+    let destroy = |ty: &'static str, acc: String, id: String| {
+        let client = &c;
+        Box::new(move || {
+            let _ = client.call(json!([[format!("{ty}/set"), {"accountId": acc, "destroy": [id]}, "0"]]));
+        })
+    };
+    let book = create("AddressBook", &book_acc, json!({"name": tag}));
+    cleanup.extra.push(destroy("AddressBook", book_acc, book.clone()));
+    let file = crate::files::create_in(&c, true, &file_acc, None, &tag, None).expect("create test Files folder");
+    cleanup.extra.push(destroy("FileNode", file_acc, file.clone()));
+    let identity = create("Identity", &id_acc, json!({"name": tag, "email": "alice@barbican.test"}));
+    cleanup.extra.push(destroy("Identity", id_acc, identity.clone()));
+    let calendar = create("Calendar", &cal_acc, json!({"name": tag, "isVisible": true, "isSubscribed": true}));
+    cleanup.extra.push(destroy("Calendar", cal_acc.clone(), calendar.clone()));
+    let event = create("CalendarEvent", &cal_acc, json!({"@type": "Event", "title": tag,
+        "start": "2027-01-10T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {&calendar: true}}));
+    cleanup.extra.push(destroy("CalendarEvent", cal_acc, event.clone()));
+
+    let mut types = std::collections::HashSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !["AddressBook", "FileNode", "Identity", "Calendar", "CalendarEvent"].iter().all(|t| types.contains(*t)) {
+        let ev = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|e| panic!("Waited for PIM push types, got {types:?}: {e}")).expect("read push");
+        if let jmap::PushEvent::State(state) = ev { types.extend(crate::livesync::pushed_types(&state, &c.account)); }
+    }
+    let refresh = crate::ui::timers::refresh_for(types.iter().map(String::as_str));
+    assert!(refresh.contacts && refresh.files && refresh.identities && refresh.calendar);
+    // The UI loads these same collections after receiving the coalesced signal.
+    let has_book = || crate::contacts::fetch(&c).unwrap().unwrap().books.iter().any(|b| b["id"] == book);
+    let has_file = || crate::files::fetch_nodes(&c).unwrap().nodes.iter().any(|n| n["name"] == tag);
+    let has_identity = || crate::livesync::load_identities(&c).unwrap().0.iter().any(|i| i["id"] == identity);
+    let has_calendar = || crate::calendar::fetch_all(&c).unwrap().cals.iter().any(|b| b["id"] == calendar);
+    assert!(has_book() && has_file() && has_identity() && has_calendar());
+    eprintln!("PASS loopback EventSource reported calendar, event, address book, file and identity changes");
+    drop(cleanup);
+    assert!(!has_book() && !has_file() && !has_identity() && !has_calendar());
+    eprintln!("PASS removed the temporary PIM fixtures");
+}
+
 fn matching(c: &Client, tag: &str) -> Vec<Value> {
     let ids = c.query_all("Email/query", &c.account, json!({"subject": tag})).expect("query tagged mail");
     c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "subject", "keywords", "mailboxIds", "blobId"])))
