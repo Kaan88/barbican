@@ -238,6 +238,9 @@ impl Shell {
         self.leave_settings();
         self.view = RailItem::Mail;
         self.composer = Some(c);
+        // the user's own sent mail already in memory teaches the greeting and sign-off style
+        let me = compose::from_list().first().map(|e| crate::recipients::split_mailbox(e).0).unwrap_or_default();
+        crate::smart_compose::scan_caches(&crate::own_addresses(), &me);
         self.menu = None;
         self.rx.draft = None;
         if reload_ids {
@@ -537,6 +540,7 @@ impl Shell {
                     k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
                     let contacts = if settings::str_pref("mentionAddsRecipientTo", "to") == "off" { vec![] } else { src.as_deref().map(|s| s.contacts.iter().chain(s.recent.iter()).cloned().collect()).unwrap_or_default() };
                     k.mention_refresh(settings::bool_pref("recipientMentionsEnabled", true), &contacts);
+                    self.ghost_refresh();
                     return true;
                 }
                 AreaOutcome::Find => {
@@ -643,7 +647,19 @@ impl Shell {
         let src = self.comp.rcpt.clone();
         let Some(k) = self.composer.as_mut() else { return false };
         if k.mention.is_some() && !k.mention_current() { k.mention = None; }
+        if k.ghost.is_some() && k.ghost_shown().is_none() { k.ghost = None; }
         let done = match (focused, name) {
+            // the suggested greeting or sign-off: Tab (or Right, as it shows only at the end of
+            // the line) takes it, Escape drops it; anything else goes on to the text
+            (Some(CPart::Body), name) if k.ghost.is_some() && k.mention.is_none() => {
+                use crate::smart_compose::{key_act, Key, KeyAct};
+                let key = match name { KeyName::Tab => Key::Tab, KeyName::Right => Key::Right, KeyName::Escape => Key::Escape, _ => Key::Other };
+                match key_act(k.ghost_shown().is_some(), key, kp.mods.shift) {
+                    KeyAct::Take => k.ghost_take(),
+                    KeyAct::Drop => { k.ghost = None; true }
+                    KeyAct::Pass => false,
+                }
+            }
             (Some(CPart::Body), name) if k.mention.is_some() => match name {
                 KeyName::Down => { k.mention_step(true); true }
                 KeyName::Up => { k.mention_step(false); true }
@@ -868,7 +884,17 @@ impl Shell {
                 }
             } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
         }
+        // a sign-off suggested for the old sender is made again for the new one
+        if self.composer.as_ref().is_some_and(|k| k.ghost.is_some()) { self.ghost_refresh(); }
         cx.request_redraw_all();
+    }
+
+    /// Makes the composer's greeting or sign-off suggestion again for the body as it is now.
+    pub(super) fn ghost_refresh(&mut self) {
+        let src = self.comp.rcpt.clone();
+        let Some(k) = self.composer.as_mut() else { return };
+        let contacts = src.as_deref().map_or(&[][..], |s| &s.contacts[..]);
+        k.ghost_refresh(settings::bool_pref(crate::smart_compose::PREF, true), contacts, &crate::smart_compose::style());
     }
 
     // ---------------- send, save, discard ----------------
@@ -924,6 +950,9 @@ impl Shell {
             SendCheck::Go(o, delay) => {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
+                k.ghost = None;
+                // the greeting, closing and sign-off of what is sent rank the next suggestions
+                if settings::bool_pref(crate::smart_compose::PREF, true) { crate::smart_compose::learn_sent(k.own_text(), &k.sender_name()); }
                 let snap = Sent {
                     submission: String::new(),
                     until: Instant::now(),
@@ -1370,6 +1399,7 @@ impl Shell {
                     "highlight": k.highlight(),
                     "find": k.find.as_ref().map(|f| f.0.text().to_string()), "found": k.find_label(),
                     "selection": k.body.selected_text(),
+                    "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
@@ -1397,6 +1427,15 @@ impl Shell {
                 let (f, text) = arg.split_once(' ').unwrap_or((arg, ""));
                 let src = self.comp.rcpt.clone();
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                if f == "body" {
+                    // typed at the caret as keys do (`\s` a space, `\n` a new line: the channel
+                    // trims), the greeting or sign-off suggestion made again
+                    if k.body.insert(&text.replace("\\s", " ").replace("\\n", "\n")) { k.body_dirty = true; k.track_quote(); }
+                    self.focus.focus(Fid::Comp(CPart::Body));
+                    self.ghost_refresh();
+                    cx.request_redraw_all();
+                    return "ok".into();
+                }
                 let Some(f) = fld(f) else { return format!("no field {f}") };
                 if matches!(f, Fld::Cc | Fld::Bcc) { k.show_cc = true; }
                 k.fields[f as usize].0.field_mut().set_text(text);

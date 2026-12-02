@@ -128,6 +128,9 @@ pub struct Composer {
     /// Importance (G-077): 1 high, -1 low, 0 normal.
     pub priority: i8,
     pub mention: Option<MentionList>,
+    /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
+    /// takes it.
+    pub ghost: Option<crate::smart_compose::Ghost>,
     /// "New message", "Reply", "Reply all", "Forward", "Draft".
     pub title: String,
     /// The message it answers or forwards (empty for a new one).
@@ -252,6 +255,7 @@ impl Composer {
             quiet: Vec::new(),
             priority: 0,
             mention: None,
+            ghost: None,
             title: title.to_string(),
             of: of.to_string(),
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
@@ -725,6 +729,62 @@ impl Composer {
             .collect();
         let list = compose::mention_suggestions(&recips, contacts, &on, &q);
         if !list.is_empty() { self.mention = Some(MentionList { start, list, hl: 0, moved: false }); }
+    }
+
+    /// The sending identity's display name: the override's, else the chosen identity's.
+    pub fn sender_name(&self) -> String {
+        match &self.from_override {
+            Some((n, _)) => n.clone(),
+            None => compose::from_list().get(self.from_index).map(|e| crate::recipients::split_mailbox(e).0).unwrap_or_default(),
+        }
+    }
+
+    /// The user's own text: the body above a reply's or forward's quote.
+    pub fn own_text(&self) -> &str {
+        let t = self.body.text();
+        let at = self.quote.as_ref().map_or(t.len(), |q| q.start(t));
+        &t[..at]
+    }
+
+    /// The greeting or sign-off to suggest at the caret (`smart_compose`), made again after an
+    /// edit; none while off, with a selection, an input method composing or the "@" list open.
+    pub fn ghost_refresh(&mut self, enabled: bool, contacts: &[(String, String)], style: &crate::smart_compose::Style) {
+        use chrono::Timelike;
+        self.ghost = None;
+        if !enabled || self.body.has_selection() || self.body.preedit().is_some() || self.mention.is_some() { return; }
+        let text = self.body.text();
+        let to = self.text(Fld::To);
+        let sender = self.sender_name();
+        let signature = compose::signature_text(self.from_index);
+        let input = crate::smart_compose::Input {
+            text,
+            caret: self.body.caret().0,
+            quote_at: self.quote.as_ref().map(|q| q.start(text)),
+            to: &to,
+            contacts,
+            sender: &sender,
+            signature: &signature,
+            // a reply's original (a forward's was written to someone else)
+            original: self.quote.as_ref().filter(|q| q.origin.cite).map_or("", |q| q.origin.text.as_str()),
+            hour: chrono::Local::now().hour(),
+        };
+        self.ghost = crate::smart_compose::suggest(&input, style);
+    }
+
+    /// The suggestion, while it still belongs to the text and the caret.
+    pub fn ghost_shown(&self) -> Option<&crate::smart_compose::Ghost> {
+        self.ghost.as_ref().filter(|g| self.body.preedit().is_none() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection()))
+    }
+
+    /// Takes the suggestion (Tab, or Right at the end of the line): its text goes in at the caret
+    /// as one undo step, the caret after it.
+    pub fn ghost_take(&mut self) -> bool {
+        let Some(g) = self.ghost.take() else { return false };
+        if !g.current(self.body.text(), self.body.caret().0, self.body.has_selection()) { return false; }
+        if !self.body.replace_range(g.at..g.at, &g.insert) { return false; }
+        self.body_dirty = true;
+        self.track_quote();
+        true
     }
 
     /// Whether the "@" list still belongs to what is at the caret (the caret may have moved).
@@ -1448,6 +1508,23 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
+    // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
+    // or another edit has made it stale: it goes)
+    if c.ghost.is_some() && c.ghost_shown().is_none() { c.ghost = None; }
+    if let (true, Some(g), Some(cr)) = (focused, c.ghost_shown(), caret) {
+        let line_h = m.text_body * BODY_LINE;
+        let body_clip = p.clip(inner);
+        // the name line goes under the caret's line when that is free; over text it would hide
+        // it, so then it follows on the same line after a return mark
+        let after = &c.body.text()[g.at.min(c.body.text().len())..];
+        let free = after.strip_prefix('\n').is_none_or(|r| r.lines().next().is_none_or(|l| l.trim().is_empty()));
+        let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
+        for (i, part) in shown.split('\n').enumerate() {
+            let (gx, cy) = if i == 0 { (cr.x + cr.w.max(1.0), cr.y + cr.h / 2.0) } else { (inner.x, cr.y + cr.h / 2.0 + i as f32 * line_h) };
+            if !part.is_empty() { p.text(Face::Ui, m.text_body, gx, cy, part, colors.placeholder, (inner.right() - gx).max(0.0)); }
+        }
+        p.restore(body_clip);
+    }
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
     // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
@@ -1595,7 +1672,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
     }
     // ---- the "@" list at the caret
-    let caret_abs = caret.map(|r| Rect::new(r.x + inner.x, r.y + inner.y, r.w, r.h)).filter(|_| focused);
+    // the text area gives its caret in window coordinates already (it fills it there)
+    let caret_abs = caret.filter(|_| focused);
     if !focused { c.mention = None; }
     if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
         let row_h = 36.0;

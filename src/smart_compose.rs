@@ -1,0 +1,1029 @@
+//! Smart completion of greetings and sign-offs in the composer's body (owner request, v29-smart):
+//! a faint suggestion after the caret ("ghost text") that Tab takes.
+//!
+//! - Greeting: on the body's first non-empty line, a greeting word ("Hi", "Hel", "Good m",
+//!   "Merhaba", "Sayın", ...) is completed with the names of the people in To and a comma: one
+//!   recipient "Hi Anna,", two "Hi Anna and Ben,", three or more or a list address "Hi all,".
+//!   Names come from the address book first, then the display name ("Last, First", titles,
+//!   all-caps names), then an address that clearly holds a first name (`anna@`, `anna.smith@`).
+//!   "Dear" and "Sayın" mirror a formal original ("Dear Mr Smith") with the title and surname.
+//! - Sign-off: on a later line, a closing ("Ki", "Best", "Saygılarımla", ...) is completed with
+//!   its comma and the sender's name on the next line; no name when the sender's signature below
+//!   already holds it. First name only when the user signs so in the mail they sent.
+//! - Style: which greeting and closing the user writes most ranks the candidates. It is learned
+//!   from the user's own sent mail that is in memory already (opened messages, list previews)
+//!   and from each message sent from here; only the counts are kept (`compose-style.json`).
+//!
+//! Everything is local and deterministic: no service, no network. The pure parts take an
+//! [`Input`] and a [`Style`], so the rules are unit tested here; `ui/composer.rs` draws the
+//! suggestion and the window's keys take it (Tab, Right at the end of the line) or drop it (Esc,
+//! anything else typed, a caret move).
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+
+/// Settings > Composing > Writing: "Suggest greetings and sign-offs" (on by default).
+pub const PREF: &str = "smartGreetingsEnabled";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Greeting, Closing }
+
+/// A suggestion at the caret: what Tab inserts, for the text it was made for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ghost {
+    /// The caret (a byte offset) it was made at.
+    pub at: usize,
+    /// The text's length then: an edit anywhere makes it stale.
+    pub len: usize,
+    /// What goes in at the caret; may hold a line break (the sign-off's name line).
+    pub insert: String,
+    /// The line as it reads with the suggestion taken ("Kind regards, Robin").
+    pub full: String,
+    pub kind: Kind,
+}
+
+impl Ghost {
+    /// Whether it still belongs to the text and caret now.
+    pub fn current(&self, text: &str, caret: usize, selection: bool) -> bool {
+        !selection && caret == self.at && text.len() == self.len
+    }
+
+    /// What a screen reader should say about it.
+    pub fn announce(&self) -> String {
+        format!("Suggestion: {}, Tab to accept", self.full.trim().replace('\n', " ").trim_end_matches(','))
+    }
+}
+
+/// A key the suggestion answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key { Tab, Right, Escape, Other }
+
+/// What a key does to the suggestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAct {
+    /// Insert it (the key is used up).
+    Take,
+    /// Drop it (the key is used up).
+    Drop,
+    /// The key goes on to the text or the focus order as usual.
+    Pass,
+}
+
+/// The keys of a suggestion: Tab, or Right (it shows only at the end of the line), takes the one
+/// shown; Escape drops it. With none shown, or with Shift (Shift+Tab goes back, Shift+Right
+/// selects), every key passes: Tab moves the focus as always.
+pub fn key_act(shown: bool, key: Key, shift: bool) -> KeyAct {
+    if !shown || shift { return KeyAct::Pass; }
+    match key {
+        Key::Tab | Key::Right => KeyAct::Take,
+        Key::Escape => KeyAct::Drop,
+        Key::Other => KeyAct::Pass,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lang { En, Tr }
+
+struct Greeting { word: &'static str, lang: Lang, formal: bool }
+
+/// The greetings, in the order they rank with no style learned yet.
+const GREETINGS: &[Greeting] = &[
+    Greeting { word: "Hi", lang: Lang::En, formal: false },
+    Greeting { word: "Hello", lang: Lang::En, formal: false },
+    Greeting { word: "Hey", lang: Lang::En, formal: false },
+    Greeting { word: "Dear", lang: Lang::En, formal: false },
+    Greeting { word: "Good morning", lang: Lang::En, formal: false },
+    Greeting { word: "Good afternoon", lang: Lang::En, formal: false },
+    Greeting { word: "Good evening", lang: Lang::En, formal: false },
+    Greeting { word: "Merhaba", lang: Lang::Tr, formal: false },
+    Greeting { word: "Selam", lang: Lang::Tr, formal: false },
+    Greeting { word: "Sayın", lang: Lang::Tr, formal: true },
+];
+
+/// The closings and how many letters must be typed before each is offered (common sentence
+/// starts such as "The" or "Check" need more), in the order they rank with no style learned.
+const CLOSINGS: &[(&str, usize)] = &[
+    ("Kind regards", 2),
+    ("Best regards", 3),
+    ("Best", 3),
+    ("Best wishes", 6),
+    ("Regards", 3),
+    ("Warm regards", 3),
+    ("Thanks", 4),
+    ("Thank you", 4),
+    ("Many thanks", 4),
+    ("Cheers", 4),
+    ("Sincerely", 3),
+    ("Yours sincerely", 4),
+    ("Saygılarımla", 3),
+    ("Teşekkürler", 3),
+    ("Teşekkür ederim", 10),
+    ("İyi çalışmalar", 3),
+    ("İyi günler", 5),
+    ("Sevgiler", 3),
+    ("Selamlar", 5),
+];
+
+/// Address names that are a role, not a person (no name is taken from them).
+const ROLE_WORDS: &[&str] = &[
+    "info", "support", "sales", "admin", "office", "contact", "hello", "help", "billing", "accounts",
+    "hr", "jobs", "careers", "marketing", "press", "news", "newsletter", "noreply", "no-reply",
+    "donotreply", "notifications", "notification", "security", "legal", "finance", "enquiries",
+    "inquiries", "reception", "service", "customerservice", "feedback", "webmaster", "postmaster",
+    "hostmaster", "abuse", "root", "mailer-daemon", "desk", "digest", "alerts", "bilgi", "destek",
+    "satis", "muhasebe", "iletisim", "the", "inc", "ltd", "llc", "gmbh", "mail", "bot",
+];
+
+/// Address names (or parts of them) that are a list or a group of people: "Hi all,".
+const LIST_WORDS: &[&str] = &[
+    "all", "everyone", "team", "staff", "list", "lists", "group", "members", "board", "committee",
+    "announce", "discuss", "users", "devs", "engineering", "herkes", "ekip", "people",
+];
+
+/// Titles before a name: dropped for a first name, kept for a formal greeting.
+const TITLES: &[&str] = &[
+    "dr", "mr", "mrs", "ms", "miss", "mx", "prof", "professor", "sir", "dame", "herr", "frau",
+    "mme", "mlle", "sr", "sra", "dott", "doç", "doc", "av", "op", "ing", "dipl", "rev",
+];
+
+/// Suffixes after a name ("Smith, PhD" is not "PhD Smith").
+const SUFFIXES: &[&str] = &["jr", "sr", "ii", "iii", "phd", "md", "msc", "mba", "esq", "cpa"];
+
+/// First names common enough that a bare address (`anna@`) is taken as one; anything else
+/// without a separator (`asmith@`, `jdoe@`) gives no name.
+const FIRST_NAMES: &[&str] = &[
+    "aaron", "adam", "ada", "adrian", "ahmet", "aisha", "alan", "albert", "alex", "alexander", "alexandra", "ali", "alice",
+    "alicia", "amanda", "amelia", "amy", "ana", "andrea", "andreas", "andrew", "angela", "anna", "anne", "anton", "antonio",
+    "arthur", "ayse", "aylin", "barbara", "ben", "benjamin", "bob", "brian", "burak", "can", "carl", "carla", "carlos",
+    "caroline", "charles", "charlie", "charlotte", "chris", "christian", "christina", "christine", "claire", "clara",
+    "daniel", "david", "deniz", "diana", "elena", "elif", "elio", "elizabeth", "ella", "emily", "emma", "emre", "eric",
+    "erik", "eva", "fatma", "felix", "frank", "george", "giulia", "grace", "hana", "hannah", "hans", "harry", "hasan",
+    "helen", "henry", "huseyin", "ian", "irem", "isabel", "jack", "jacob", "jakob", "james", "jan", "jane", "jason",
+    "jean", "jennifer", "jessica", "jim", "joe", "johan", "johanna", "john", "jonas", "jose", "joseph", "julia", "julian",
+    "julie", "karen", "kate", "katie", "kemal", "kevin", "laura", "lea", "leo", "linda", "lisa", "lucas", "lucy",
+    "luis", "luke", "maria", "marie", "mark", "markus", "martin", "mary", "matt", "matthew", "max", "mehmet", "merve",
+    "mia", "michael", "michelle", "mike", "mustafa", "nadia", "natalie", "nick", "nina", "noah", "noor", "olivia",
+    "oliver", "omer", "oscar", "pablo", "paul", "peter", "philip", "pierre", "rachel", "rebecca", "richard", "robert",
+    "robin", "rosa", "ruth", "ryan", "sam", "samuel", "sara", "sarah", "selin", "simon", "sofia", "sophie", "stefan",
+    "steve", "susan", "thomas", "tim", "tom", "victoria", "william", "yusuf", "zeynep", "zoe",
+];
+
+/// One character folded for comparing: lower case, and the Turkish i's (İ, I, ı) as `i`, so
+/// "SAYIN", "sayin" and "Sayın" match.
+fn fc(c: char) -> char {
+    match c {
+        'İ' | 'I' | 'ı' => 'i',
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+/// A string folded as [`fc`].
+pub fn fold(s: &str) -> String { s.chars().map(fc).collect() }
+
+fn fold_eq(a: &str, b: &str) -> bool { a.chars().map(fc).eq(b.chars().map(fc)) }
+
+/// When `typed` is (folded) a prefix of `target`: how many of `target`'s characters it covers.
+fn prefix_chars(typed: &str, target: &str) -> Option<usize> {
+    let mut t = target.chars();
+    let mut n = 0;
+    for c in typed.chars() {
+        if fc(t.next()?) != fc(c) { return None; }
+        n += 1;
+    }
+    Some(n)
+}
+
+fn rest_after(target: &str, n: usize) -> &str {
+    target.char_indices().nth(n).map_or("", |(i, _)| &target[i..])
+}
+
+/// `name` in title case when it was all capitals or all lower case ("ANNA" "anna" -> "Anna",
+/// "ANNE-MARIE" -> "Anne-Marie", "İREM" -> "İrem"); a mixed-case name ("McKay") stays.
+pub fn title_case(name: &str) -> String {
+    let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).collect();
+    let upper = letters.iter().all(|c| !c.is_lowercase());
+    let lower = letters.iter().all(|c| !c.is_uppercase());
+    if letters.is_empty() || !(upper || lower) { return name.to_string(); }
+    // a Turkish capital I is dotless (Irmak); a name with İ, Ş or Ğ is Turkish
+    let turkish = name.contains(['İ', 'Ş', 'Ğ']);
+    let mut out = String::with_capacity(name.len());
+    let mut start = true;
+    for c in name.chars() {
+        if start && c.is_alphabetic() {
+            match c {
+                'i' if turkish => out.push('İ'),
+                'ı' => out.push('I'),
+                _ => out.extend(c.to_uppercase()),
+            }
+            start = false;
+        } else if c.is_alphabetic() {
+            match c {
+                'İ' => out.push('i'),
+                'I' if turkish => out.push('ı'),
+                _ => out.extend(c.to_lowercase()),
+            }
+        } else {
+            out.push(c);
+            start = matches!(c, '-' | '\'' | ' ' | '\u{2019}');
+        }
+    }
+    out
+}
+
+/// A person's name taken apart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Name {
+    pub title: Option<String>,
+    pub first: Option<String>,
+    pub last: Option<String>,
+}
+
+fn bare_word(t: &str) -> String { fold(t.trim_matches(|c: char| c == '.' || c == ',')) }
+
+/// Takes a display name apart: "Anna Smith", "Smith, Anna", "Dr. Anna Smith", "ANNA SMITH",
+/// "Anna Smith (ACME)", "Anna Smith | ACME". `None` for an address, a role or a company name
+/// ("Support desk", "The Example Digest").
+pub fn parse_name(display: &str) -> Option<Name> {
+    let mut s = crate::recipients::unquote_name(display.trim());
+    // a company or a note after the name
+    for cut in [" | ", " - ", " / ", " via ", " – ", " — "] {
+        if let Some(i) = s.find(cut) { s.truncate(i); }
+    }
+    while let (Some(a), Some(b)) = (s.find(['(', '[']), s.rfind([')', ']'])) {
+        if b < a { break; }
+        s.replace_range(a..=b, " ");
+    }
+    let s = s.trim();
+    if s.is_empty() || s.contains('@') || s.chars().any(|c| c.is_ascii_digit()) { return None; }
+    // "Last, First", unless what follows the comma is a suffix ("Smith, PhD")
+    let (head, tail) = match s.split_once(',') {
+        Some((a, b)) if !b.trim().is_empty() && !b.split_whitespace().all(|w| SUFFIXES.contains(&bare_word(w).as_str())) => (b.trim(), Some(a.trim())),
+        Some((a, _)) => (a.trim(), None),
+        None => (s, None),
+    };
+    let mut toks: Vec<&str> = head.split_whitespace().collect();
+    let mut title = None;
+    while toks.first().is_some_and(|t| TITLES.contains(&bare_word(t).as_str())) {
+        let t = toks.remove(0);
+        title = Some(title.map_or(t.to_string(), |x: String| format!("{x} {t}")));
+    }
+    while toks.len() > 1 && toks.last().is_some_and(|t| SUFFIXES.contains(&bare_word(t).as_str())) { toks.pop(); }
+    let all_words: Vec<String> = toks.iter().chain(tail.iter()).map(|t| bare_word(t)).collect();
+    if all_words.iter().any(|w| ROLE_WORDS.contains(&w.as_str()) || LIST_WORDS.contains(&w.as_str())) { return None; }
+    let last = match tail {
+        Some(t) => Some(t.to_string()),
+        None if toks.len() > 1 => Some(toks[1..].join(" ")),
+        None => None,
+    };
+    let first = toks.first().map(|t| t.trim_end_matches(['.', ','])).filter(|t| t.chars().filter(|c| c.is_alphabetic()).count() > 1).map(title_case);
+    let last = last.map(|l| l.split_whitespace().map(title_case).collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty());
+    if first.is_none() && last.is_none() { return None; }
+    if first.is_none() && title.is_none() && tail.is_none() && toks.len() < 2 { return None; }
+    Some(Name { title, first, last })
+}
+
+fn local_part(email: &str) -> String {
+    let l = email.rsplit_once('@').map_or(email, |x| x.0);
+    fold(l.split('+').next().unwrap_or(l))
+}
+
+/// The first name an address clearly holds: `anna@`, `anna.smith@`, `anna_smith@` (not
+/// `j.smith@`, `asmith@`, `info@`).
+pub fn first_from_address(email: &str) -> Option<String> {
+    let local = local_part(email);
+    let pieces: Vec<&str> = local.split(['.', '_', '-']).filter(|p| !p.is_empty()).collect();
+    let first = *pieces.first()?;
+    let ok_letters = first.chars().all(|c| c.is_ascii_alphabetic()) && first.chars().count() >= 2;
+    if !ok_letters || ROLE_WORDS.contains(&first) || LIST_WORDS.contains(&first) { return None; }
+    let named = if pieces.len() >= 2 {
+        first.chars().any(|c| "aeiouy".contains(c)) && pieces[1].chars().count() >= 2
+    } else {
+        FIRST_NAMES.contains(&first)
+    };
+    named.then(|| title_case(first))
+}
+
+/// Whether an address is a mailing list or a group of people ("team@", "dev-list@", "all-staff@").
+pub fn is_list_address(email: &str) -> bool {
+    let local = local_part(email);
+    if LIST_WORDS.contains(&local.as_str()) { return true; }
+    local.split(['.', '_', '-']).any(|p| LIST_WORDS.contains(&p) || p == "l")
+}
+
+/// Who a greeting is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Who {
+    /// No name to offer.
+    Nobody,
+    /// A list address, a contact group, or three people or more.
+    All,
+    People(Vec<Name>),
+}
+
+/// The people of `to` (a comma list, groups in group syntax) for a greeting, with names from
+/// `contacts` (name, address) first.
+pub fn who(to: &str, contacts: &[(String, String)]) -> Who {
+    let list = crate::recipients::parse_list(to);
+    let list: Vec<_> = list.into_iter().filter(|r| r.group.is_some() || !r.email.trim().is_empty()).collect();
+    if list.is_empty() { return Who::Nobody; }
+    if list.iter().any(|r| r.group.is_some() || is_list_address(&r.email)) || list.len() >= 3 { return Who::All; }
+    let mut people = vec![];
+    for r in &list {
+        let email = r.email.trim();
+        let book = contacts.iter().find(|c| c.1.eq_ignore_ascii_case(email)).and_then(|c| parse_name(&c.0)).filter(|n| n.first.is_some());
+        let shown = parse_name(&r.name).filter(|n| n.first.is_some() || n.title.is_some());
+        let name = book.or(shown).or_else(|| first_from_address(email).map(|f| Name { first: Some(f), ..Name::default() }));
+        match name {
+            Some(n) => people.push(n),
+            None => return Who::Nobody,
+        }
+    }
+    Who::People(people)
+}
+
+/// Whether the original being answered greets formally: "Dear Mr Smith", "Dear Dr. Ito",
+/// "Dear Anna Smith", "Sayın Ahmet Bey".
+pub fn formal_original(original: &str) -> bool {
+    let Some(line) = original.lines().map(|l| l.trim_start_matches(['>', ' '])).find(|l| !l.trim().is_empty()) else { return false };
+    let f = fold(line.trim());
+    let rest = if let Some(r) = f.strip_prefix("dear ") { r } else if let Some(r) = f.strip_prefix("sayin ") { r } else { return false };
+    let rest = rest.trim_end_matches([',', ':', '!', ' ']);
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let Some(w0) = words.first() else { return false };
+    if TITLES.contains(&bare_word(w0).as_str()) || ["madam", "sir/madam", "sirs"].contains(w0) { return true; }
+    if words.last().is_some_and(|w| ["bey", "hanım", "hanim"].contains(&fold(w).as_str())) { return true; }
+    // two capitalised words: a full name
+    let orig_words: Vec<&str> = line.trim().split_whitespace().skip(1).collect();
+    orig_words.len() >= 2 && orig_words.iter().take(2).all(|w| w.chars().next().is_some_and(char::is_uppercase))
+}
+
+/// The names a greeting says: "Anna", "Anna and Ben", "all"; formal: "Dr. Ito", "Anna Smith".
+fn names_text(g: &Greeting, who: &Who, formal: bool) -> Option<String> {
+    let (and, all) = match (g.lang, g.formal) {
+        (Lang::Tr, true) => (" ve ", "Yetkili"),
+        (Lang::Tr, false) => (" ve ", "herkese"),
+        (Lang::En, _) => (" and ", "all"),
+    };
+    match who {
+        Who::Nobody => None,
+        Who::All => Some(all.to_string()),
+        Who::People(ps) => {
+            let mut names = vec![];
+            for n in ps {
+                let s = if formal || g.formal {
+                    match (&n.title, &n.first, &n.last) {
+                        (Some(t), _, Some(l)) if !g.formal => format!("{t} {l}"),
+                        (t, Some(f), Some(l)) if g.formal => t.as_ref().map_or(format!("{f} {l}"), |t| format!("{t} {f} {l}")),
+                        (_, Some(f), Some(l)) => format!("{f} {l}"),
+                        (_, Some(f), None) => f.clone(),
+                        (Some(t), None, Some(l)) => format!("{t} {l}"),
+                        _ => return None,
+                    }
+                } else {
+                    n.first.clone()?
+                };
+                names.push(s);
+            }
+            Some(names.join(and))
+        }
+    }
+}
+
+/// How often the user wrote each greeting and closing, and how they sign.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Style {
+    pub greet: BTreeMap<String, u32>,
+    pub close: BTreeMap<String, u32>,
+    /// Sign-offs followed by the first name only, and by the full name.
+    pub sign_first: u32,
+    pub sign_full: u32,
+}
+
+/// What one message says about the style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Obs {
+    pub greet: Option<&'static str>,
+    pub close: Option<&'static str>,
+    pub first_only: Option<bool>,
+}
+
+impl Style {
+    /// Counted with the counts kept small: the recent style wins over an old one.
+    pub fn add(&mut self, o: &Obs) {
+        if let Some(g) = o.greet { *self.greet.entry(g.to_string()).or_default() += 1; }
+        if let Some(c) = o.close { *self.close.entry(c.to_string()).or_default() += 1; }
+        match o.first_only { Some(true) => self.sign_first += 1, Some(false) => self.sign_full += 1, None => {} }
+        let total: u32 = self.greet.values().chain(self.close.values()).sum::<u32>() + self.sign_first + self.sign_full;
+        if total > 400 {
+            for v in self.greet.values_mut().chain(self.close.values_mut()) { *v /= 2; }
+            self.sign_first /= 2;
+            self.sign_full /= 2;
+            self.greet.retain(|_, v| *v > 0);
+            self.close.retain(|_, v| *v > 0);
+        }
+    }
+
+    pub fn merged(&self, other: &Style) -> Style {
+        let mut s = self.clone();
+        for (k, v) in &other.greet { *s.greet.entry(k.clone()).or_default() += v; }
+        for (k, v) in &other.close { *s.close.entry(k.clone()).or_default() += v; }
+        s.sign_first += other.sign_first;
+        s.sign_full += other.sign_full;
+        s
+    }
+
+    /// The user signs with the first name only more often than with the full name.
+    pub fn first_only(&self) -> bool { self.sign_first > self.sign_full }
+
+    pub fn to_json(&self) -> Value {
+        json!({"greet": self.greet, "close": self.close, "signFirst": self.sign_first, "signFull": self.sign_full})
+    }
+
+    pub fn from_json(v: &Value) -> Style {
+        let map = |k: &str| -> BTreeMap<String, u32> {
+            v[k].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), u32::try_from(v.as_u64()?).ok()?))).collect()).unwrap_or_default()
+        };
+        let n = |k: &str| v[k].as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+        Style { greet: map("greet"), close: map("close"), sign_first: n("signFirst"), sign_full: n("signFull") }
+    }
+}
+
+/// The user's own part of a sent text: up to the quote, its attribution, a forward's header or
+/// the signature separator.
+fn own_part(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with('>') || t == "--" || l.trim_end() == "--" || crate::rte::html::is_attribution(t) || t.starts_with("---------- Forwarded") || t.starts_with("-----Original Message") {
+            break;
+        }
+        out.push(l);
+    }
+    out
+}
+
+fn closing_of(line: &str) -> Option<&'static str> {
+    let t = line.trim().trim_end_matches([',', '.', '!', ' ']);
+    CLOSINGS.iter().map(|c| c.0).find(|c| fold_eq(t, c))
+}
+
+fn greeting_of(line: &str) -> Option<&'static str> {
+    let f = fold(line.trim());
+    GREETINGS.iter().map(|g| g.word).find(|g| {
+        let w = fold(g);
+        f.strip_prefix(&w).is_some_and(|r| r.is_empty() || r.starts_with([' ', ',', '!']))
+    })
+}
+
+/// What a message the user sent says about the style; `sender` is the user's name.
+pub fn observe(text: &str, sender: &str) -> Obs {
+    let lines: Vec<&str> = own_part(text).into_iter().filter(|l| !l.trim().is_empty()).collect();
+    let mut o = Obs { greet: lines.first().and_then(|l| greeting_of(l)), ..Obs::default() };
+    let n = lines.len();
+    // the closing is one of the last lines, after the first
+    for i in (1.max(n.saturating_sub(3))..n).rev() {
+        if let Some(c) = closing_of(lines[i]) {
+            o.close = Some(c);
+            if let (Some(next), Some(me)) = (lines.get(i + 1), parse_name(sender)) {
+                let next = next.trim();
+                let full = [me.first.clone(), me.last.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                if me.first.as_deref().is_some_and(|f| fold_eq(next, f)) { o.first_only = Some(true); }
+                else if !full.is_empty() && fold_eq(next, &full) { o.first_only = Some(false); }
+            }
+            break;
+        }
+    }
+    o
+}
+
+/// The sender's name as signed: the display name without a note in brackets ("Robin (work)").
+pub fn sign_name(sender: &str, style: &Style) -> String {
+    let Some(n) = parse_name(sender) else { return String::new() };
+    let first = n.first.clone().unwrap_or_default();
+    if style.first_only() && !first.is_empty() { return first; }
+    [n.first, n.last].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a signature holds the sender's name (full, or the first name as a word).
+pub fn signature_has_name(signature: &str, sender: &str) -> bool {
+    let Some(n) = parse_name(sender) else { return false };
+    let sig = fold(signature);
+    let words: Vec<&str> = sig.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let full = [n.first.clone(), n.last.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    (!full.is_empty() && sig.contains(&fold(&full))) || n.first.as_deref().is_some_and(|f| words.contains(&fold(f).as_str()))
+}
+
+/// What the suggestion is made from.
+pub struct Input<'a> {
+    pub text: &'a str,
+    pub caret: usize,
+    /// Where a reply's quote starts in the text (nothing is offered in it or below it).
+    pub quote_at: Option<usize>,
+    /// To: the people the greeting is for.
+    pub to: &'a str,
+    pub contacts: &'a [(String, String)],
+    /// The sending identity's display name and text signature.
+    pub sender: &'a str,
+    pub signature: &'a str,
+    /// The text of the message being answered ("" for a new one).
+    pub original: &'a str,
+    /// The local hour (Good morning / afternoon / evening).
+    pub hour: u32,
+}
+
+fn time_greeting(hour: u32) -> &'static str {
+    match hour { 0..=11 => "Good morning", 12..=17 => "Good afternoon", _ => "Good evening" }
+}
+
+/// The candidates in rank order: the user's counts, then the default order.
+fn ranked<'a, T>(items: &'a [T], key: impl Fn(&T) -> &'static str, counts: &BTreeMap<String, u32>, demote: impl Fn(&str) -> bool) -> Vec<&'a T> {
+    let mut v: Vec<(usize, &T)> = items.iter().enumerate().collect();
+    v.sort_by_key(|(i, t)| (demote(key(t)), std::cmp::Reverse(counts.get(key(t)).copied().unwrap_or(0)), *i));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// The suggestion for the caret, if any.
+pub fn suggest(i: &Input, style: &Style) -> Option<Ghost> {
+    let text = i.text;
+    let caret = i.caret;
+    if caret > text.len() || !text.is_char_boundary(caret) { return None; }
+    if !(caret == text.len() || text[caret..].starts_with('\n')) { return None; }
+    if i.quote_at.is_some_and(|q| caret > q) { return None; }
+    let ls = text[..caret].rfind('\n').map_or(0, |p| p + 1);
+    let line = &text[ls..caret];
+    let typed = line.trim_start();
+    if typed.trim().is_empty() || typed.starts_with('>') { return None; }
+    let before = &text[..ls];
+    let insert = if before.trim().is_empty() {
+        greeting(i, typed, style)?
+    } else {
+        if before.lines().any(|l| l.trim_end() == "--") { return None; }
+        closing(i, typed, style)?
+    };
+    let kind = if before.trim().is_empty() { Kind::Greeting } else { Kind::Closing };
+    let full = format!("{typed}{insert}");
+    Some(Ghost { at: caret, len: text.len(), insert, full, kind })
+}
+
+fn greeting(i: &Input, typed: &str, style: &Style) -> Option<String> {
+    let who = who(i.to, i.contacts);
+    let formal = formal_original(i.original);
+    let now = time_greeting(i.hour);
+    let order = ranked(GREETINGS, |g| g.word, &style.greet, |w| w.starts_with("Good ") && w != now);
+    for (rank, g) in order.into_iter().enumerate() {
+        let names = names_text(g, &who, formal && g.word == "Dear");
+        // the greeting itself, part typed: "H", "Hel", "Good m"
+        if let Some(n) = prefix_chars(typed, g.word) {
+            let min = if rank == 0 { 1 } else { 2 };
+            if n < min { continue; }
+            let rest = rest_after(g.word, n);
+            let out = match &names {
+                Some(names) => format!("{rest} {names},"),
+                None if !rest.is_empty() => rest.to_string(),
+                None => continue,
+            };
+            return Some(out);
+        }
+        // the greeting and a space, then the names part typed: "Hi ", "Hi An"
+        let Some(n) = prefix_chars(&typed.chars().take(g.word.chars().count()).collect::<String>(), g.word) else { continue };
+        let after: String = typed.chars().skip(n).collect();
+        let Some(tail) = after.strip_prefix(' ') else { continue };
+        let Some(names) = names else { continue };
+        let k = prefix_chars(tail, &names)?;
+        let rest = rest_after(&names, k);
+        if rest.is_empty() { return None; }
+        return Some(format!("{rest},"));
+    }
+    None
+}
+
+fn closing(i: &Input, typed: &str, style: &Style) -> Option<String> {
+    let (core, comma) = match typed.strip_suffix(',') { Some(c) => (c, true), None => (typed, false) };
+    let name = sign_name(i.sender, style);
+    let after = &i.text[i.caret..];
+    let next_line = after.strip_prefix('\n').and_then(|a| a.lines().next()).unwrap_or("");
+    let sig_below = !i.signature.trim().is_empty() && {
+        let first_sig = i.signature.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        after.lines().any(|l| l.trim_end() == "--" || (!first_sig.is_empty() && fold_eq(l.trim(), first_sig)))
+    };
+    let name_part = if name.is_empty() || fold_eq(next_line.trim(), &name) || (sig_below && signature_has_name(i.signature, i.sender)) {
+        String::new()
+    } else {
+        format!("\n{name}")
+    };
+    let order = ranked(CLOSINGS, |c| c.0, &style.close, |_| false);
+    for (rank, (phrase, min)) in order.into_iter().enumerate() {
+        if comma {
+            if fold_eq(core, phrase) && !name_part.is_empty() { return Some(name_part); }
+            continue;
+        }
+        let Some(n) = prefix_chars(core, phrase) else { continue };
+        let need = if rank == 0 { (*min).min(2) } else { *min };
+        let full = n == phrase.chars().count();
+        if !full && n < need { continue; }
+        let out = format!("{},{name_part}", rest_after(phrase, n));
+        if out == "," { return None; }
+        return Some(out);
+    }
+    None
+}
+
+// ---- the style table: kept counts, and what this session saw in its caches
+
+static SAVED: Mutex<Option<Style>> = Mutex::new(None);
+static SESSION: Mutex<Option<(Style, HashSet<String>)>> = Mutex::new(None);
+
+fn path() -> std::path::PathBuf { crate::config_dir().join("compose-style.json") }
+
+fn saved() -> Style {
+    let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| {
+        std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| Style::from_json(&v)).unwrap_or_default()
+    }).clone()
+}
+
+/// The style the suggestions rank by: the kept counts and what this session saw.
+pub fn style() -> Style {
+    let s = saved();
+    let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().map_or(s.clone(), |(x, _)| s.merged(x))
+}
+
+/// A message the user just sent (its own part, the text area's text): its greeting, closing and
+/// sign-off are counted and the counts kept.
+pub fn learn_sent(text: &str, sender: &str) {
+    let o = observe(text, sender);
+    if o == Obs::default() { return; }
+    let mut s = saved();
+    s.add(&o);
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    let p = path();
+    let _ = std::fs::create_dir_all(p.parent().unwrap_or(std::path::Path::new(".")));
+    let _ = std::fs::write(p, s.to_json().to_string());
+}
+
+/// Reads the user's own messages that are in memory already (opened bodies, list previews), each
+/// once a session: nothing is fetched for it.
+pub fn scan_caches(own: &[String], sender: &str) {
+    let own: HashSet<String> = own.iter().map(|a| a.to_lowercase()).collect();
+    if own.is_empty() { return; }
+    let mine = |m: &Value| m["from"].as_array().is_some_and(|a| a.iter().any(|f| f["email"].as_str().is_some_and(|e| own.contains(&e.to_lowercase()))));
+    let mut found: Vec<(String, String, bool)> = vec![];
+    crate::bodycache::with(|b| b.each(|id, m, prepared| {
+        if !mine(m) { return; }
+        let text = match prepared {
+            Some(p) if !p.text.trim().is_empty() => p.text.clone(),
+            Some(p) => p.html.as_deref().map(crate::html_to_text).unwrap_or_default(),
+            None => return,
+        };
+        found.push((id.to_string(), text, true));
+    }));
+    crate::listcache::with(|c| c.each_row(|m| {
+        if !mine(m) { return; }
+        if let (Some(id), Some(p)) = (m["id"].as_str(), m["preview"].as_str()) { found.push((id.to_string(), p.to_string(), false)); }
+    }));
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let (style, seen) = g.get_or_insert_with(Default::default);
+    for (id, text, full) in found {
+        // a preview only has the greeting; the full body counts once for everything
+        let key = format!("{}{id}", if full { "b:" } else { "p:" });
+        if !full && seen.contains(&format!("b:{id}")) { continue; }
+        if !seen.insert(key) { continue; }
+        let mut o = observe(&text, sender);
+        if !full { o.close = None; o.first_only = None; }
+        else if seen.contains(&format!("p:{id}")) { o.greet = None; }
+        style.add(&o);
+    }
+}
+
+/// Forgets the session's table (sign-out).
+pub fn forget_session() { *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input<'a>(text: &'a str, to: &'a str) -> Input<'a> {
+        Input { text, caret: text.len(), quote_at: None, to, contacts: &[], sender: "Robin Ashgrove", signature: "", original: "", hour: 9 }
+    }
+
+    fn sug(i: &Input) -> Option<String> { suggest(i, &Style::default()).map(|g| g.insert) }
+
+    #[test]
+    fn names_from_display_names() {
+        let f = |s: &str| parse_name(s).and_then(|n| n.first);
+        assert_eq!(f("Anna Smith").as_deref(), Some("Anna"));
+        assert_eq!(f("Smith, Anna").as_deref(), Some("Anna"));
+        assert_eq!(f("\"Smith, Anna\"").as_deref(), Some("Anna"));
+        assert_eq!(f("Dr. Anna Smith").as_deref(), Some("Anna"));
+        assert_eq!(f("Mr John Doe").as_deref(), Some("John"));
+        assert_eq!(f("ANNA SMITH").as_deref(), Some("Anna"));
+        assert_eq!(f("SMITH, ANNE-MARIE").as_deref(), Some("Anne-Marie"));
+        assert_eq!(f("İREM YILDIZ").as_deref(), Some("İrem"));
+        assert_eq!(f("IRMAK ŞAHİN").as_deref(), Some("Irmak"));
+        assert_eq!(f("Anna Smith (ACME)").as_deref(), Some("Anna"));
+        assert_eq!(f("Anna Smith | ACME Corp").as_deref(), Some("Anna"));
+        assert_eq!(f("Anna Smith, PhD").as_deref(), Some("Anna"));
+        assert_eq!(f("Robin (work)").as_deref(), Some("Robin"));
+        assert_eq!(f("McKay"), Some("McKay".into()));
+        assert_eq!(f("J. Smith"), None);
+        assert_eq!(f("anna@example.com"), None);
+        assert_eq!(f("Support desk"), None);
+        assert_eq!(f("The Example Digest"), None);
+        assert_eq!(f(""), None);
+        let n = parse_name("Prof. Dr. Hana Ito").unwrap();
+        assert_eq!((n.title.as_deref(), n.first.as_deref(), n.last.as_deref()), (Some("Prof. Dr."), Some("Hana"), Some("Ito")));
+    }
+
+    #[test]
+    fn names_from_addresses() {
+        assert_eq!(first_from_address("anna@example.com").as_deref(), Some("Anna"));
+        assert_eq!(first_from_address("anna.smith@example.com").as_deref(), Some("Anna"));
+        assert_eq!(first_from_address("ANNA_SMITH+news@example.com").as_deref(), Some("Anna"));
+        assert_eq!(first_from_address("asmith@example.com"), None);
+        assert_eq!(first_from_address("jdoe@example.com"), None);
+        assert_eq!(first_from_address("j.smith@example.com"), None);
+        assert_eq!(first_from_address("info@example.com"), None);
+        assert_eq!(first_from_address("support.team@example.com"), None);
+        assert_eq!(first_from_address("x9@example.com"), None);
+    }
+
+    #[test]
+    fn groups_and_lists() {
+        assert!(is_list_address("team@example.com"));
+        assert!(is_list_address("dev-list@example.com"));
+        assert!(is_list_address("all-staff@example.com"));
+        assert!(is_list_address("rust-l@lists.example.org"));
+        assert!(!is_list_address("anna@example.com"));
+        assert!(!is_list_address("info@example.com"));
+        assert_eq!(who("Project team: Ada <ada@example.com>, Ben <ben@example.com>;", &[]), Who::All);
+        assert_eq!(who("a@example.com, b@example.com, c@example.com", &[]), Who::All);
+        assert_eq!(who("team@example.com", &[]), Who::All);
+        assert_eq!(who("", &[]), Who::Nobody);
+        assert_eq!(who("asmith@example.com", &[]), Who::Nobody);
+        assert_eq!(who("info@example.com", &[]), Who::Nobody);
+    }
+
+    #[test]
+    fn the_address_book_name_wins() {
+        let book = vec![("Anna Smith".to_string(), "as@example.com".to_string())];
+        let w = who("\"SMITH A\" <as@example.com>", &book);
+        assert_eq!(w, Who::People(vec![Name { title: None, first: Some("Anna".into()), last: Some("Smith".into()) }]));
+    }
+
+    #[test]
+    fn greeting_for_one_two_and_many() {
+        assert_eq!(sug(&input("Hi", "Anna Smith <anna@example.com>")).as_deref(), Some(" Anna,"));
+        assert_eq!(sug(&input("Hi ", "Anna Smith <anna@example.com>")).as_deref(), Some("Anna,"));
+        assert_eq!(sug(&input("hi ", "Anna Smith <anna@example.com>")).as_deref(), Some("Anna,"));
+        assert_eq!(sug(&input("Hi An", "Anna Smith <anna@example.com>")).as_deref(), Some("na,"));
+        assert_eq!(sug(&input("Hi Anna", "Anna Smith <anna@example.com>")), None);
+        assert_eq!(sug(&input("Hi Bo", "Anna Smith <anna@example.com>")), None);
+        assert_eq!(sug(&input("Hel", "Anna Smith <anna@example.com>")).as_deref(), Some("lo Anna,"));
+        assert_eq!(sug(&input("Hi ", "Anna <anna@example.com>, Ben Ito <ben@example.com>")).as_deref(), Some("Anna and Ben,"));
+        assert_eq!(sug(&input("Hi ", "a@example.com, b@example.com, c@example.com")).as_deref(), Some("all,"));
+        assert_eq!(sug(&input("Hi ", "team@example.com")).as_deref(), Some("all,"));
+        assert_eq!(sug(&input("Dear ", "Anna Smith <anna@example.com>")).as_deref(), Some("Anna,"));
+        assert_eq!(sug(&input("Merhaba ", "Ayşe Yılmaz <ayse@example.com>, Can <can@example.com>")).as_deref(), Some("Ayşe ve Can,"));
+        assert_eq!(sug(&input("Selam ", "team@example.com")).as_deref(), Some("herkese,"));
+        assert_eq!(sug(&input("SAYIN ", "Ayşe Yılmaz <ayse@example.com>")).as_deref(), Some("Ayşe Yılmaz,"));
+        assert_eq!(sug(&input("Sayin ", "info@example.com, x@example.com, y@example.com")).as_deref(), Some("Yetkili,"));
+        // email-only recipients: a clear first name, else nothing after "Hi "
+        assert_eq!(sug(&input("Hi ", "anna.smith@example.com")).as_deref(), Some("Anna,"));
+        assert_eq!(sug(&input("Hi ", "asmith@example.com")), None);
+        // no recipient: only the greeting word is completed
+        assert_eq!(sug(&input("Goo", "")).as_deref(), Some("d morning"));
+        assert_eq!(sug(&input("Hi", "")), None);
+    }
+
+    #[test]
+    fn greeting_only_on_the_first_line_and_good_follows_the_clock() {
+        let to = "Anna <anna@example.com>";
+        assert_eq!(sug(&input("\n\nHi ", to)).as_deref(), Some("Anna,"));
+        assert_eq!(sug(&input("Thanks for this.\n\nHi ", to)), None);
+        let mut i = input("Good ", to);
+        assert_eq!(sug(&i).as_deref(), Some("morning Anna,"));
+        i.hour = 15;
+        assert_eq!(sug(&i).as_deref(), Some("afternoon Anna,"));
+        i.hour = 20;
+        assert_eq!(sug(&i).as_deref(), Some("evening Anna,"));
+        // the top greeting takes one letter, others two
+        assert_eq!(sug(&input("H", to)).as_deref(), Some("i Anna,"));
+        assert_eq!(sug(&input("D", to)), None);
+        assert_eq!(sug(&input("De", to)).as_deref(), Some("ar Anna,"));
+    }
+
+    #[test]
+    fn dear_mirrors_a_formal_original() {
+        let to = "Dr. Hana Ito <hana@example.com>";
+        let mut i = input("Dear ", to);
+        assert_eq!(sug(&i).as_deref(), Some("Hana,"));
+        i.original = "Dear Dr. Ashgrove,\n\nplease find attached";
+        assert_eq!(sug(&i).as_deref(), Some("Dr. Ito,"));
+        let mut j = input("Dear ", "Anna Smith <anna@example.com>");
+        j.original = "Dear Mr Ashgrove,\nthanks";
+        assert_eq!(sug(&j).as_deref(), Some("Anna Smith,"));
+        j.original = "Hi Robin,\nthanks";
+        assert_eq!(sug(&j).as_deref(), Some("Anna,"));
+        assert!(formal_original("Sayın Ahmet Bey,\n..."));
+        assert!(formal_original("> Dear Robin Ashgrove,"));
+        assert!(!formal_original("Dear Robin,"));
+        assert!(!formal_original("Hello,\nDear Mr X"));
+    }
+
+    #[test]
+    fn closings_complete_with_the_name() {
+        let mut i = input("Hi Anna,\n\nThe plan works.\n\nKi", "");
+        assert_eq!(sug(&i).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+        i.text = "Hi Anna,\n\nThe plan works.\n\nkind regards,";
+        i.caret = i.text.len();
+        assert_eq!(sug(&i).as_deref(), Some("\nRobin Ashgrove"));
+        i.text = "Hi Anna,\n\nThe plan works.\n\nSay";
+        i.caret = i.text.len();
+        assert_eq!(sug(&i).as_deref(), Some("gılarımla,\nRobin Ashgrove"));
+        i.text = "Hi Anna,\n\nThe plan works.\n\nTeş";
+        i.caret = i.text.len();
+        assert_eq!(sug(&i).as_deref(), Some("ekkürler,\nRobin Ashgrove"));
+        // sentence starts are not closings
+        for t in ["Hi Anna,\n\nTh", "Hi Anna,\n\nThe", "Hi Anna,\n\nChe", "Hi Anna,\n\nBe", "Hi Anna,\n\nK"] {
+            i.text = t;
+            i.caret = t.len();
+            assert_eq!(sug(&i), None, "{t}");
+        }
+        // no closing on the first line or below the signature
+        i.text = "Ki";
+        i.caret = 2;
+        assert_ne!(suggest(&i, &Style::default()).map(|g| g.kind), Some(Kind::Closing));
+        i.text = "Hi\n\n-- \nRobin\nKi";
+        i.caret = i.text.len();
+        assert_eq!(sug(&i), None);
+    }
+
+    #[test]
+    fn a_signature_with_the_name_drops_the_name_line() {
+        assert!(signature_has_name("Robin Ashgrove\nExample Studio", "Robin Ashgrove"));
+        assert!(signature_has_name("— Robin | Example Studio", "Robin Ashgrove"));
+        assert!(!signature_has_name("Example Studio\n+1 555 0100", "Robin Ashgrove"));
+        assert!(!signature_has_name("Robinson & Co", "Robin Ashgrove"));
+        let text = "Hi Anna,\n\nThe plan works.\n\nKi\n\n-- \nRobin Ashgrove\nExample Studio";
+        let mut i = input(text, "");
+        i.caret = text.find("Ki").unwrap() + 2;
+        i.signature = "Robin Ashgrove\nExample Studio";
+        assert_eq!(sug(&i).as_deref(), Some("nd regards,"));
+        // the identity's signature is not in this message (turned off): the name is added
+        let text2 = "Hi Anna,\n\nThe plan works.\n\nKi";
+        let mut j = input(text2, "");
+        j.signature = "Robin Ashgrove\nExample Studio";
+        assert_eq!(sug(&j).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+        // a signature without the name keeps the name line
+        i.signature = "Example Studio";
+        let text3 = "Hi Anna,\n\nThe plan works.\n\nKi\n\n-- \nExample Studio";
+        i.text = text3;
+        i.caret = text3.find("Ki").unwrap() + 2;
+        assert_eq!(sug(&i).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+    }
+
+    #[test]
+    fn only_at_the_end_of_a_line_and_never_in_the_quote() {
+        let text = "Hi \nmore";
+        let mut i = input(text, "Anna <anna@example.com>");
+        i.caret = 2;
+        assert_eq!(sug(&i), None, "caret inside the line");
+        i.caret = 3;
+        assert_eq!(sug(&i).as_deref(), Some("Anna,"));
+        let q = "Thanks!\n\nOn Mon, Anna wrote:\n> Best\n> Ki";
+        let mut j = input(q, "");
+        j.quote_at = Some(q.find("On Mon").unwrap());
+        assert_eq!(sug(&j), None);
+        j.quote_at = None;
+        assert_eq!(sug(&j), None, "a quoted line");
+    }
+
+    #[test]
+    fn style_ranks_and_learns() {
+        let mut s = Style::default();
+        // default: Kind regards first; "Best" ranks "Best regards" over "Best"
+        let mut i = input("Hello\n\nok\n\nBest", "");
+        assert_eq!(suggest(&i, &s).unwrap().insert, " regards,\nRobin Ashgrove");
+        for _ in 0..3 { s.add(&observe("Hi Anna,\n\nok\n\nBest,\nRobin\n\nOn Mon, Anna wrote:\n> Kind regards", "Robin Ashgrove")); }
+        assert_eq!(s.close.get("Best"), Some(&3));
+        assert_eq!(s.greet.get("Hi"), Some(&3));
+        assert!(s.first_only());
+        assert_eq!(suggest(&i, &s).unwrap().insert, ",\nRobin");
+        // "He": Hello over Hey by default, Hey once learned
+        i.text = "He";
+        i.caret = 2;
+        i.to = "Anna <anna@example.com>";
+        assert_eq!(suggest(&i, &Style::default()).unwrap().insert, "llo Anna,");
+        let mut t = Style::default();
+        t.add(&observe("Hey Anna!\nsee you", "Robin Ashgrove"));
+        assert_eq!(suggest(&i, &t).unwrap().insert, "y Anna,");
+        // learned top greeting takes one letter
+        i.text = "S";
+        i.caret = 1;
+        for _ in 0..2 { t.add(&observe("Selam Anna,\nok", "Robin Ashgrove")); }
+        assert_eq!(suggest(&i, &t).unwrap().insert, "elam Anna,");
+        // json round trip, decay
+        assert_eq!(Style::from_json(&s.to_json()), s);
+        let mut big = Style::default();
+        for _ in 0..500 { big.add(&Obs { greet: Some("Hi"), ..Obs::default() }); }
+        assert!(big.greet["Hi"] <= 400);
+        // full name sign-off
+        let o = observe("Hi,\n\nok\n\nKind regards,\nRobin Ashgrove", "Robin Ashgrove");
+        assert_eq!((o.greet, o.close, o.first_only), (Some("Hi"), Some("Kind regards"), Some(false)));
+        assert_eq!(observe("Hiking is fun.\nRegards", "Robin Ashgrove").greet, None);
+    }
+
+    #[test]
+    fn a_ghost_goes_stale_on_any_change() {
+        let g = Ghost { at: 3, len: 3, insert: "Anna,".into(), full: "Hi Anna,".into(), kind: Kind::Greeting };
+        assert!(g.current("Hi ", 3, false));
+        assert!(!g.current("Hi ", 2, false), "caret moved");
+        assert!(!g.current("Hi  ", 3, false), "text changed");
+        assert!(!g.current("Hi ", 3, true), "a selection");
+        assert_eq!(g.announce(), "Suggestion: Hi Anna, Tab to accept");
+        assert_eq!(Ghost { insert: "nd regards,\nRobin".into(), full: "Kind regards,\nRobin".into(), ..g }.announce(), "Suggestion: Kind regards, Robin, Tab to accept");
+    }
+
+    #[test]
+    fn tab_is_taken_only_while_a_suggestion_shows() {
+        assert_eq!(key_act(true, Key::Tab, false), KeyAct::Take);
+        assert_eq!(key_act(true, Key::Right, false), KeyAct::Take);
+        assert_eq!(key_act(true, Key::Escape, false), KeyAct::Drop);
+        assert_eq!(key_act(true, Key::Other, false), KeyAct::Pass);
+        // Shift+Tab goes back, Shift+Right selects
+        assert_eq!(key_act(true, Key::Tab, true), KeyAct::Pass);
+        assert_eq!(key_act(true, Key::Right, true), KeyAct::Pass);
+        // nothing shown: Tab moves the focus, Escape does what it always does
+        for k in [Key::Tab, Key::Right, Key::Escape, Key::Other] { assert_eq!(key_act(false, k, false), KeyAct::Pass); }
+    }
+
+    #[test]
+    fn title_case_keeps_mixed_case() {
+        assert_eq!(title_case("anna"), "Anna");
+        assert_eq!(title_case("O'NEIL"), "O'Neil");
+        assert_eq!(title_case("DeShawn"), "DeShawn");
+        assert_eq!(title_case("ŞEYMA"), "Şeyma");
+    }
+}
+
+/// The suggestion in a real composer: made after an edit, taken as one undo step, dropped by a
+/// caret move, a selection or the setting.
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use crate::ui::composer::Composer;
+
+    fn composer(to: &str) -> Composer {
+        crate::rte::set_doc(crate::rte::model::Doc::default());
+        let o = crate::compose::Opening { to: to.into(), ..Default::default() };
+        let mut c = Composer::new("New message", "", &o);
+        c.from_override = Some(("Robin Ashgrove".into(), "robin@example.com".into()));
+        c
+    }
+
+    fn typed(c: &mut Composer, text: &str, on: bool) {
+        c.body.set_text(text);
+        c.body.set_caret(text.len());
+        c.ghost_refresh(on, &[], &Style::default());
+    }
+
+    #[test]
+    fn tab_takes_the_greeting_as_one_undo_step() {
+        let mut c = composer("Anna Smith <anna@example.com>");
+        typed(&mut c, "Hi ", true);
+        assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("Anna,"));
+        assert!(c.ghost_take());
+        assert_eq!(c.body.text(), "Hi Anna,");
+        assert_eq!(c.body.caret().0, "Hi Anna,".len());
+        assert!(c.body_dirty && c.ghost.is_none());
+        assert!(c.body.undo());
+        assert_eq!(c.body.text(), "Hi ");
+        // nothing left to take: Tab is not the suggestion's
+        assert!(!c.ghost_take());
+    }
+
+    #[test]
+    fn the_sign_off_brings_the_sender_and_a_move_drops_it() {
+        let mut c = composer("Anna Smith <anna@example.com>");
+        typed(&mut c, "Hi Anna,\n\nSee you there.\n\nKi", true);
+        assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("nd regards,\nRobin Ashgrove"));
+        assert_eq!(c.ghost_shown().map(|g| g.announce()).as_deref(), Some("Suggestion: Kind regards, Robin Ashgrove, Tab to accept"));
+        // the caret moved: it is not shown and cannot be taken
+        c.body.set_caret(3);
+        assert!(c.ghost_shown().is_none());
+        assert!(!c.ghost_take());
+        // a selection: none made
+        typed(&mut c, "Hi ", true);
+        c.body.select_range(0..2);
+        c.ghost_refresh(true, &[], &Style::default());
+        assert!(c.ghost.is_none());
+        // the setting off: none made
+        typed(&mut c, "Hi ", false);
+        assert!(c.ghost.is_none());
+        // the identity changed: the sign-off follows it
+        c.from_override = Some(("Deniz Yıldırım".into(), "deniz@example.com".into()));
+        typed(&mut c, "Hi Anna,\n\nok\n\nSay", true);
+        assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("gılarımla,\nDeniz Yıldırım"));
+    }
+}
