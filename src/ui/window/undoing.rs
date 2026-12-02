@@ -107,10 +107,13 @@ impl Shell {
         self.folders_changed(cx);
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
+        // a message listed with no folder known is left where it is (an empty set is refused)
         let patches: Vec<(String, Value)> = u.rows.iter().filter_map(|(_, m)| {
             let id = m["id"].as_str()?;
-            Some((crate::unified::real_id(id).to_string(), undo::restore_patch(m, &u.action, u.read_after)))
+            let p = undo::restore_patch(m, &u.action, u.read_after);
+            p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
         }).collect();
+        if patches.is_empty() { return; }
         let account = u.shared.clone();
         crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| {
             let acct = account.unwrap_or_else(|| c.account.clone());

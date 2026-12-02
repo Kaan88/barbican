@@ -1,0 +1,39 @@
+# v28-mailact: the Undo toast after archiving (F/shell-toasts "Moved to Archive" with Undo).
+# The app archives three messages with e; the toast says "3 messages archived" with its Undo link.
+mock = "shell-toasts"
+theme = "light"
+demo = "mockups"
+steps = ["select 0", "key shift+down", "key shift+down", "key e", "sleep 0.8", "undo list ?? archived"]
+
+[[probe]]
+id = "B4.toast-popup"
+pkg = "B4"
+kind = "present"
+rect = [400, 640, 1200, 790]
+token = "--popup"
+ctol = 2
+min = 1000
+
+# 36 outer, 34 inside the 1 px --popup-line edge
+[[probe]]
+id = "B4.toast-h"
+pkg = "B4"
+kind = "span"
+axis = "y"
+at = [640, 755]
+on_mock = { at = [640, 740] }
+scan = [600, 680]
+token = "--popup"
+ctol = 2
+expect = 34
+tol = 1
+
+# the Undo link in the accent ink
+[[probe]]
+id = "B4.undo-link"
+pkg = "B4"
+kind = "present"
+rect = [400, 640, 1200, 790]
+token = "--accent"
+ctol = 40
+min = 12
