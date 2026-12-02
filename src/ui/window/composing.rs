@@ -75,6 +75,14 @@ pub struct Sent {
     pub from_override: Option<(String, String)>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
     pub state: compose::Snapshot,
+    /// Its greeting, closing and sign-off, counted when the send can no longer be undone.
+    pub style: Option<crate::smart_compose::Obs>,
+}
+
+/// A sent message's greeting, closing and sign-off counted (`smart_compose::learn`): called once
+/// the send succeeded and can no longer be undone, never for a failed or undone one.
+pub(super) fn learn_style(s: &Sent) {
+    if let Some(o) = &s.style { crate::smart_compose::learn(o); }
 }
 
 /// The demo's record of what would have gone out (the automation channel reads it).
@@ -244,6 +252,7 @@ impl Shell {
         self.leave_settings();
         self.view = RailItem::Mail;
         self.composer = Some(c);
+        self.style_scan();
         self.menu = None;
         self.rx.draft = None;
         if reload_ids {
@@ -401,6 +410,7 @@ impl Shell {
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
                 let (idx, _) = compose::set_identities(&login, &base, &sh_ids, &reply);
+                self.style_scan();
                 // a From the user picked (or a parked or recovered draft had) stays, by its address
                 if let Some(k) = self.composer.as_mut() { keep_chosen_from(k, idx); if !k.from_chosen { k.from_index = idx; } }
             }
@@ -418,6 +428,7 @@ impl Shell {
             crate::autosave::unedited(compose::content_key(&f))
         };
         let (idx, over) = compose::set_identities(login, base, ids, reply);
+        self.style_scan();
         let Some(k) = self.composer.as_mut() else { return };
         // what the user picked meanwhile (or a parked or recovered draft had) stays, by its address
         keep_chosen_from(k, idx);
@@ -543,6 +554,7 @@ impl Shell {
                     k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
                     let contacts = if settings::str_pref("mentionAddsRecipientTo", "to") == "off" { vec![] } else { src.as_deref().map(|s| s.contacts.iter().chain(s.recent.iter()).cloned().collect()).unwrap_or_default() };
                     k.mention_refresh(settings::bool_pref("recipientMentionsEnabled", true), &contacts);
+                    self.ghost_refresh();
                     return true;
                 }
                 AreaOutcome::Find => {
@@ -649,7 +661,19 @@ impl Shell {
         let src = self.comp.rcpt.clone();
         let Some(k) = self.composer.as_mut() else { return false };
         if k.mention.is_some() && !k.mention_current() { k.mention = None; }
+        if k.ghost.is_some() && k.ghost_shown().is_none() { k.ghost = None; }
         let done = match (focused, name) {
+            // the suggested greeting or sign-off: Tab (or Right, as it shows only at the end of
+            // the line) takes it, Escape drops it; anything else goes on to the text
+            (Some(CPart::Body), name) if k.ghost.is_some() && k.mention.is_none() => {
+                use crate::smart_compose::{key_act, Key, KeyAct};
+                let key = match name { KeyName::Tab => Key::Tab, KeyName::Right => Key::Right, KeyName::Escape => Key::Escape, _ => Key::Other };
+                match key_act(k.ghost_shown().is_some(), key, kp.mods.shift) {
+                    KeyAct::Take => k.ghost_take(),
+                    KeyAct::Drop => { k.ghost = None; true }
+                    KeyAct::Pass => false,
+                }
+            }
             (Some(CPart::Body), name) if k.mention.is_some() => match name {
                 KeyName::Down => { k.mention_step(true); true }
                 KeyName::Up => { k.mention_step(false); true }
@@ -874,7 +898,27 @@ impl Shell {
                 }
             } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
         }
+        // a sign-off suggested for the old sender is made again for the new one
+        if self.composer.as_ref().is_some_and(|k| k.ghost.is_some()) { self.ghost_refresh(); }
         cx.request_redraw_all();
+    }
+
+    /// The user's own sent mail already in memory teaches the greeting and sign-off style: each
+    /// message once, credited to the identity it came from (so it waits for the identities), read
+    /// off the UI thread; nothing with the setting off.
+    fn style_scan(&self) {
+        if !settings::bool_pref(crate::smart_compose::PREF, true) { return; }
+        let ids: Vec<(String, String)> = compose::from_list().iter().map(|e| { let (n, a) = crate::recipients::split_mailbox(e); (a, n) }).collect();
+        if ids.is_empty() { return; }
+        crate::smart_compose::scan_caches(ids, crate::own_addresses());
+    }
+
+    /// Makes the composer's greeting or sign-off suggestion again for the body as it is now.
+    pub(super) fn ghost_refresh(&mut self) {
+        let src = self.comp.rcpt.clone();
+        let Some(k) = self.composer.as_mut() else { return };
+        let contacts = src.as_deref().map_or(&[][..], |s| &s.contacts[..]);
+        k.ghost_refresh(settings::bool_pref(crate::smart_compose::PREF, true), contacts, &crate::smart_compose::style());
     }
 
     // ---------------- send, save, discard ----------------
@@ -930,6 +974,10 @@ impl Shell {
             SendCheck::Go(o, delay) => {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
+                k.ghost = None;
+                // the greeting, closing and sign-off of what is sent rank the next suggestions,
+                // counted once it has really gone (`learn_style`)
+                let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name(), &compose::signature_text(k.from_index))).flatten();
                 let snap = Sent {
                     submission: String::new(),
                     until: Instant::now(),
@@ -941,6 +989,7 @@ impl Shell {
                     from_index: k.from_index,
                     from_override: k.from_override.clone(),
                     state: compose::snapshot(),
+                    style,
                 };
                 let gen = crate::autosave::begin();
                 self.comp.send_seq += 1;
@@ -993,17 +1042,19 @@ impl Shell {
                     self.timers.cancel(Timer::Autosave);
                 }
                 match sub {
-                    _ if at.is_some() => self.status = compose::scheduled_toast(at.unwrap_or(0)),
+                    _ if at.is_some() => { learn_style(&snap); self.status = compose::scheduled_toast(at.unwrap_or(0)) }
                     Some(s) if delay > 0 && !late => {
                         snap.submission = s;
                         snap.until = Instant::now() + Duration::from_secs(delay);
+                        // a send still held before it can no longer be taken back: it counts now
+                        if let Some(old) = self.undo.take() { learn_style(&old); }
                         self.undo = Some(snap);
                         // its place in the order Ctrl+Z walks back (mail actions and sends)
                         self.undo_stack.push(crate::undo::Entry::Send, Instant::now());
                         self.status = SENT_LINE.into();
                         self.timers.arm(Timer::Undo, cx.now());
                     }
-                    _ => self.status = SENT_LINE.into(),
+                    _ => { learn_style(&snap); self.status = SENT_LINE.into() }
                 }
                 if self.demo { self.status = format!("Demo: {}", self.status); }
                 // the open conversation shows the reply in place
@@ -1039,7 +1090,8 @@ impl Shell {
         match &self.undo {
             Some(u) if Instant::now() < u.until => { self.timers.arm(Timer::Undo, cx.now()); }
             Some(_) => {
-                self.undo = None;
+                // the hold is over: the message went, its style counts
+                if let Some(u) = self.undo.take() { learn_style(&u); }
                 if self.status.ends_with(SENT_LINE) { self.status.clear(); }
                 cx.request_redraw_all();
             }
@@ -1062,7 +1114,8 @@ impl Shell {
             return true;
         }
         let Some(u) = self.undo.take() else { return false };
-        if Instant::now() >= u.until { return false; }
+        // the hold ran out before its tick: the message went, so it counts
+        if Instant::now() >= u.until { learn_style(&u); return false; }
         self.status = "Undoing\u{2026}".into();
         match &self.session {
             Session::Live { client, .. } => {
@@ -1286,17 +1339,24 @@ impl Shell {
     /// Quit (the tray, the installer's signal, the window's close without the tray): a composer
     /// with content is saved as a draft first; a failed or slow save asks to quit again (old
     /// desktop.rs:156-186).
+    /// Quits. A send still held for undo goes out on the server all the same: its greeting and
+    /// sign-off count now.
+    fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(u) = self.undo.take() { learn_style(&u); }
+        cx.exit();
+    }
+
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
         // a settings text row being typed is applied first
         self.leave_settings();
         self.save_layout(cx);
-        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return cx.exit(); }
+        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return self.exit_counting(cx); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
         let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() });
         // parked drafts the server does not hold yet are saved and waited for as well
         let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
-        if plan == crate::parked::Quit::Exit { return cx.exit(); }
+        if plan == crate::parked::Quit::Exit { return self.exit_counting(cx); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
@@ -1323,7 +1383,7 @@ impl Shell {
     /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
     /// the server: quit now.
     pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { cx.exit(); }
+        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { self.exit_counting(cx); }
     }
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.
@@ -1390,6 +1450,7 @@ impl Shell {
                     "highlight": k.highlight(),
                     "find": k.find.as_ref().map(|f| f.0.text().to_string()), "found": k.find_label(),
                     "selection": k.body.selected_text(),
+                    "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
@@ -1417,6 +1478,15 @@ impl Shell {
                 let (f, text) = arg.split_once(' ').unwrap_or((arg, ""));
                 let src = self.comp.rcpt.clone();
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                if f == "body" {
+                    // typed at the caret as keys do (`\s` a space, `\n` a new line: the channel
+                    // trims), the greeting or sign-off suggestion made again
+                    if k.body.insert(&text.replace("\\s", " ").replace("\\n", "\n")) { k.body_dirty = true; k.track_quote(); }
+                    self.focus.focus(Fid::Comp(CPart::Body));
+                    self.ghost_refresh();
+                    cx.request_redraw_all();
+                    return "ok".into();
+                }
                 let Some(f) = fld(f) else { return format!("no field {f}") };
                 if matches!(f, Fld::Cc | Fld::Bcc) { k.show_cc = true; }
                 k.fields[f as usize].0.field_mut().set_text(text);
