@@ -204,7 +204,8 @@ impl Conv {
         for (i, c) in self.cards.iter().enumerate() {
             match fresh.iter().find(|f| f.id == c.id) {
                 // what the server says now; a mark made here (read) stays until it says so too
-                Some(f) => keep.push((Card { unread: f.unread && c.unread, ..f.clone() }, self.open[i], self.folded[i])),
+                // (a held send shows as a draft first: once it went, it opens like a new message)
+                Some(f) => keep.push((Card { unread: f.unread && c.unread, ..f.clone() }, self.open[i] || (c.draft && !f.draft), self.folded[i])),
                 None if c.id == main_id => keep.push((c.clone(), self.open[i], self.folded[i])),
                 None => {}
             }
@@ -453,6 +454,15 @@ mod tests {
         assert_eq!(&c.entries()[..before.len()], &before[..]);
         assert_eq!(c.main, 4);
         assert_eq!(c.newest(), Some(5));
+        // a held send came in as a draft card; once sent it opens
+        let mut fresh = c.cards.clone();
+        fresh.push(Card { draft: true, ..card("held", "2026-11-10T10:00:00Z", false) });
+        assert_eq!(c.merge(fresh.clone()), ["held"]);
+        assert!(!c.is_open(6));
+        fresh[6].draft = false;
+        assert!(c.merge(fresh).is_empty());
+        assert!(c.is_open(6));
+        c.toggle(6);
         // the same list again changes nothing
         let again: Vec<Card> = c.cards.clone();
         assert!(c.merge(again).is_empty());
