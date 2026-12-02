@@ -502,14 +502,17 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                 let mut to: Vec<String> = src.as_array().map(|a| a.iter().map(addr).collect()).unwrap_or_default();
                 let mut cc: Vec<String> = vec![];
                 if matches!(kind, ComposeKind::ReplyAll) {
+                    // never back to myself: the login, every identity, and the alias the message was delivered to
+                    let own: Vec<String> = std::iter::once(me.clone()).chain(mine.iter().map(|a| a.trim().to_lowercase())).chain(delivery_addresses(m).into_iter().map(|a| a.to_lowercase())).collect();
+                    let mine_addr = |e: &str| own.iter().any(|o| o == &e.trim().to_lowercase());
                     let seen = |list: &Vec<String>, e: &str| list.iter().any(|x| x.to_lowercase().contains(&e.to_lowercase()));
                     for x in m["to"].as_array().cloned().unwrap_or_default() {
                         let e = x["email"].as_str().unwrap_or("");
-                        if !e.is_empty() && e.to_lowercase() != me && !seen(&to, e) { to.push(addr(&x)); }
+                        if !e.is_empty() && !mine_addr(e) && !seen(&to, e) { to.push(addr(&x)); }
                     }
                     for x in m["cc"].as_array().cloned().unwrap_or_default() {
                         let e = x["email"].as_str().unwrap_or("");
-                        if !e.is_empty() && e.to_lowercase() != me && !seen(&to, e) && !seen(&cc, e) { cc.push(addr(&x)); }
+                        if !e.is_empty() && !mine_addr(e) && !seen(&to, e) && !seen(&cc, e) { cc.push(addr(&x)); }
                     }
                 }
                 o.to = to.join(", ");
