@@ -31,6 +31,44 @@ const TITLE_H: f32 = 64.0;
 const PAGE_PAD: f32 = 30.0;
 /// The inline column's width as the mockups draw it (their 820 px box less its edge).
 const COLUMN_W: f32 = 820.0;
+
+/// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
+/// `.dropdown`). The sizes are fixed; the colours follow the palette, so they are given when it
+/// is known (`draw_page`, every frame; a change of colour lays nothing out again).
+fn form_style(pal: Option<&Palette>) -> Style {
+    let mut style = Style::CLASSIC;
+    style.backdrop = 0.0;
+    style.caps_headings = false;
+    // the mockups' grey pill (kit `.seg.neutral`), not the accent
+    style.neutral_segments = true;
+    style.on_pill = true;
+    // K-set: a row of one line is 39 high (a 28 px control and 5.5 above and below, as the
+    // mockups' switch rows), a row with a help line 54; the headings start where the mockups' do
+    // already (no inset)
+    style.row_pad_y = Some(5.5);
+    style.row_pad_y_help = Some(10.0);
+    // kit `.set-row .ctl .dropdown { min-width: 200px }`
+    style.dropdown_width = Some(200.0);
+    // a layout preview's label area 34 high (the mock), one more than the toolkit's 16 + 6 + 11
+    style.layout_label_h = Some(17.0);
+    if let Some(pal) = pal {
+        // kit `.seg`: --popup inside --popup-line; `.dropdown`: --field inside --line
+        style.segment_track = Some((pal.popup, pal.popup_line));
+        style.dropdown_colours = Some((pal.field, pal.line));
+    }
+    style
+}
+
+/// The help line of an action row (the toolkit draws `Row::help` on every row but an action;
+/// `Form::describe_action` gives an action its line). Empty for none.
+fn action_help(r: &SettingRow) -> String {
+    match r.kind.as_str() {
+        "textarea" => lines_preview(&r.text, &r.desc),
+        "value" if !r.text.is_empty() => r.desc.clone(),
+        "button" => r.desc.clone(),
+        _ => String::new(),
+    }
+}
 /// The page title's size (tokens.css --text-display).
 const TITLE_PX: f32 = 28.0;
 
@@ -307,7 +345,7 @@ impl Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
-            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
+            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -390,15 +428,9 @@ impl Page {
         let rows = without_store_rows(rows, self.store);
         self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
-        let mut style = Style::CLASSIC;
-        style.backdrop = 0.0;
-        style.caps_headings = false;
-        // the mockups' grey pill (kit `.seg.neutral`), not the accent
-        style.neutral_segments = true;
-        style.on_pill = true;
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
-            self.form = Form::new("", rows).inline(COLUMN_W).style(style);
+            self.form = Form::new("", rows).inline(COLUMN_W).style(form_style(None));
         } else {
             self.form.set_rows(rows);
         }
@@ -414,7 +446,15 @@ impl Page {
                 let (h, d) = (row.label.clone(), row.desc.clone());
                 self.form.describe_group(&h, d);
             }
+            // every action row is told its line, an empty one too: the marks are kept by id
+            // through `set_rows`, and the id may now be another row
+            if form_row(r as u32, row).is_some_and(|f| matches!(f, Row::Action { .. })) {
+                let help = action_help(row);
+                self.form.describe_action(r as u32, help);
+            }
         }
+        // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
+        if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(id as u32); }
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
         if let Some(id) = id_of(&self.rows, "theme") {
             // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
@@ -1009,6 +1049,8 @@ impl Page {
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
+        // the colours of the segments and drop-downs follow the theme (no new layout)
+        self.form.set_style(form_style(Some(pal)));
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         self.draw_identities(p, pal, body);
     }

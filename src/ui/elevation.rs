@@ -2,11 +2,22 @@
 //! (`Painter::shadow_with`, what every popup had before) at that step's factor of the old strength,
 //! times `SHADOW_SCALE`: the one knob for how strong every shadow is (1.0 is the old strength).
 //! docs/mockups/tokens.css (`--shadow-scale`, `--shadow-popup`, `--shadow-dialog`) follows these.
+//!
+//! The toolkit's own shadows (toasts, its tips, the palette, the Settings form's dropdown, date
+//! pickers, a client-drawn window shadow) take the same scale through its one process-wide knob,
+//! `gfx::set_shadow_scale` ([`install`]). The shadows cast here draw their boxes with `rbox_a`, so
+//! that knob does not reach them (no double scaling), and they stay here because the toolkit
+//! scales the per-box alpha, which it truncates to whole /256: measured at 0.7 its shadow is 50%
+//! in light and 73-100% in dark, where the share of boxes below is 70% on both.
 use mdshared_ui::gfx::{Painter, Rect};
 
 /// How strong every shadow is, relative to the old (plain, full strength) one. The owner asked for
-/// about 70%. The toolkit's coming global shadow scale (K-shadow) should be set to this too.
+/// about 70%. The toolkit's global shadow scale (K-shadow) is set to this too ([`install`]).
 pub const SHADOW_SCALE: f32 = 0.7;
+
+/// Sets the toolkit's process-wide shadow scale to [`SHADOW_SCALE`], once at start, so the shadows
+/// mdmail does not draw itself follow the same knob.
+pub fn install() { mdshared_ui::gfx::set_shadow_scale(SHADOW_SCALE); }
 
 /// A small thing set on the page: a status pill, a list under a field (x the old strength).
 pub const LOW: f32 = 1.0;
@@ -21,8 +32,9 @@ pub const DIALOG: f32 = 1.0;
 /// A menu (`menu::Look::shadow_strength`, the plain shadow).
 pub const MENU: f32 = 1.0;
 
-/// A menu's `Look::shadow_strength`.
-pub fn menu_strength() -> f32 { MENU * SHADOW_SCALE }
+/// A menu's `Look::shadow_strength`: the menu step alone, as the toolkit applies its own global
+/// scale (`install`) on top; times `SHADOW_SCALE` here as well would be 0.49.
+pub fn menu_strength() -> f32 { MENU }
 
 /// The look of a text field's or text area's right-click menu (`FieldInput::menu_look`,
 /// `TextArea::menu_look`): the rounded menu at the menu shadow, as `Shell.menu` is drawn.
@@ -146,7 +158,8 @@ mod tests {
     fn every_shadow_is_a_factor_of_the_old_one_and_the_scale_is_the_one_knob() {
         assert!((0.0..=1.0).contains(&SHADOW_SCALE));
         for k in [LOW, MID, HIGH, CARD, DIALOG, MENU] { assert!(k > 0.0 && k <= 1.0); }
-        assert_eq!(menu_look().shadow_strength, MENU * SHADOW_SCALE);
+        // the toolkit scales a menu's own shadow by its global knob: no second SHADOW_SCALE here
+        assert_eq!(menu_look().shadow_strength, MENU);
         assert!(!menu_look().soft_shadow);
     }
 
