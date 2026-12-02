@@ -1403,7 +1403,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused };
     // the cards above the open message's
-    for k in 0..main_at { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); }
+    // only the lines that reach the view are drawn (a long conversation; their places are known)
+    let seen = |(y, h): (f32, f32)| y + h >= oy - 40.0 && y <= oy + view.h + 40.0;
+    for k in 0..main_at { if seen(places[k]) { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); } }
     let main_card = Rect::new(pad, card_top, w - 2.0 * pad, card_h);
     // the open message's card, collapsed: a row like the others
     if conv && main_frac <= 0.0 {
@@ -1565,7 +1567,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         if conv { focus_mark(p, &pal, m, rd, main_i, main_card); }
     }
     // the cards under it
-    for k in main_at + 1..entries.len() { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); }
+    for k in main_at + 1..entries.len() { if seen(places[k]) { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); } }
     // the quick reply bar under the conversation (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
     if quick {
         let r = Rect::new(pad, reply_y, w - 2.0 * pad, 62.0);

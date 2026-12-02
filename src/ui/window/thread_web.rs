@@ -20,6 +20,9 @@ use std::collections::HashMap;
 /// The most card pages alive at once (an expanded card past that shows its text).
 pub(super) const POOL_MAX: usize = 6;
 
+/// The most card bodies fetched at once.
+const LOADS_MAX: usize = 3;
+
 /// One card page.
 pub(super) struct CardWeb {
     web: MailWeb,
@@ -66,6 +69,11 @@ pub struct Pool {
     then: Option<(String, Kind)>,
     /// A draft card's body on its way (it opens the composer when it lands).
     draft: Option<String>,
+    /// Card bodies waiting to be fetched, and how many are on their way.
+    queue: Vec<String>,
+    in_flight: usize,
+    /// Delayed read marks: (card, when).
+    marks: Vec<(String, std::time::Instant)>,
     /// The conversation is being fetched again (live), and another refresh was asked meanwhile.
     refreshing: bool,
     refresh_again: bool,
@@ -212,14 +220,11 @@ impl Shell {
             match rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) {
                 MarkRead::Now => self.card_read(cx, &card.id),
                 MarkRead::After(d) => {
-                    let id = card.id.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(d);
-                        post::hop(move |sh, cx| {
-                            let open = sh.reader.conv.as_ref().and_then(|c| c.index_of(&id).map(|i| c.is_open(i))).unwrap_or(false);
-                            if open { sh.card_read(cx, &id); cx.request_redraw_all(); }
-                        });
-                    });
+                    // one list of due marks, looked at when the timer fires for the first of them
+                    // (`card_marks_due`), not a sleeping thread per card
+                    let due = cx.now() + d;
+                    if !self.rx.cards.marks.iter().any(|(i, _)| *i == card.id) { self.rx.cards.marks.push((card.id.clone(), due)); }
+                    self.arm_conv_mark(cx);
                 }
                 MarkRead::Never => {}
             }
@@ -529,15 +534,55 @@ impl Shell {
                 let res = m.map(|m| { let p = crate::prepare_message_body(&m); (Arc::new(m), p) }).ok_or_else(|| "The demo has no such message.".to_string());
                 self.card_landed(cx, id, res, hide_inline);
             }
-            Session::Live { client, .. } => {
-                let (c, id) = (client.clone(), id.to_string());
-                std::thread::spawn(move || {
-                    let res = crate::msgload::fetch_for_open(&c, &id, false).map(|(m, _)| { let p = crate::msgload::prepared_body(&c, &id, &m); (m, p) });
-                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.card_landed(cx, &id, res, hide_inline); } });
-                });
+            Session::Live { .. } => {
+                // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the rest)
+                if !self.rx.cards.queue.iter().any(|q| q == id) { self.rx.cards.queue.push(id.to_string()); }
+                self.pump_loads();
             }
             _ => {}
         }
+    }
+
+    /// The next queued card bodies are fetched while fewer than [`LOADS_MAX`] are on their way;
+    /// a card that closed (or left) meanwhile is skipped unless something waits for it.
+    fn pump_loads(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
+        while self.rx.cards.in_flight < LOADS_MAX && !self.rx.cards.queue.is_empty() {
+            let id = self.rx.cards.queue.remove(0);
+            let wanted = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)).is_some_and(|i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i)))
+                || self.rx.cards.then.as_ref().is_some_and(|(t, _)| *t == id) || self.rx.cards.draft.as_deref() == Some(id.as_str());
+            if !wanted { continue; }
+            self.rx.cards.in_flight += 1;
+            let c = client.clone();
+            std::thread::spawn(move || {
+                let res = crate::msgload::fetch_for_open(&c, &id, false).map(|(m, _)| { let p = crate::msgload::prepared_body(&c, &id, &m); (m, p) });
+                post::hop(move |sh, cx| {
+                    sh.rx.cards.in_flight = sh.rx.cards.in_flight.saturating_sub(1);
+                    if sh.is_live(&c) { sh.card_landed(cx, &id, res, hide_inline); sh.pump_loads(); }
+                });
+            });
+        }
+    }
+
+    /// The delayed read marks that are due: a card still expanded is marked read; the window
+    /// wakes again for the next one.
+    pub(super) fn card_marks_due(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.rx.cards.marks.is_empty() { return; }
+        let now = cx.now();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.rx.cards.marks).into_iter().partition(|(_, at)| *at <= now);
+        self.rx.cards.marks = wait;
+        for (id, _) in due {
+            let open = self.reader.conv.as_ref().and_then(|c| c.index_of(&id).map(|i| c.is_open(i))).unwrap_or(false);
+            if open { self.card_read(cx, &id); cx.request_redraw_all(); }
+        }
+        self.arm_conv_mark(cx);
+    }
+
+    /// The timer for the first delayed read mark still to come.
+    fn arm_conv_mark(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now = cx.now();
+        if let Some(next) = self.rx.cards.marks.iter().map(|(_, at)| *at).min() { self.timers.arm_in(Timer::ConvMark, now, next.saturating_duration_since(now)); }
     }
 
     /// Card `id`'s message landed: its body (if the card is still expanded), then what waited
@@ -654,6 +699,7 @@ impl Shell {
     /// message's page told whether it is in a conversation and how far it is scrolled.
     pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool) {
         let conv = self.reader.conv.is_some();
+        if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); }
         // the pages take the card's fill: a theme change shows the open page again in the new one
         if crate::mailview::set_conv_bg(conv.then(|| self.card_bg())) && conv && self.reader.html && self.reader.is_ready() { self.show_page(); }
         if let Some(w) = self.web.as_mut() {

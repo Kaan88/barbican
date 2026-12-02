@@ -3384,6 +3384,7 @@ impl App for Shell {
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
+            Some(Timer::ConvMark) => self.card_marks_due(cx),
             Some(Timer::MarkRead) => {
                 if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
                     self.mark_read(cx, &id);
