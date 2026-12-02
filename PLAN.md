@@ -1660,3 +1660,12 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - `textin::UndoPass`: a one-line field with nothing to undo or redo leaves Ctrl+Z / Ctrl+Y on (a held send undoes again from Contacts search, Settings search, the task box; files test).
 - Merge origin/main 8b5a8d7 (v31-calhook, v31-folders): conflicts in calendar_page, window, folder_menu, reading, PLAN kept both sides; main's new window menus (folder settings, export/import format, copy to account) are plain `WinMenu`s. Still in-place swaps from main: Copy to account and the export/import format menus (not cascades).
 - Checks: cargo test 1959 + 1 passed; release build 0 warnings; privacy-check clean; mockshot --all: 174/175 screens pass (main brought new probes); shell-dialog-confirm (1/4, the known failure on main) is the only failure, no flakes this run.
+
+### v30-pin, round 3 (Opus recheck of round 2)
+
+- N1: a held Enter, Space, digit or letter chooses nothing in an open menu (`held_menu_key`, tested; main's rule, already kept by the merge).
+- N2: tag rows read the menu's message through `menu_message` (the open message when the list has no copy), so its ticks are not reset each frame (`has_tag`, tested).
+- N3: the calendar wheel reaches the editor's time list only with no dialog up.
+- N4: `elevation::scale_lock` is shared; the calendar picture test (`every_calendar_view_row_changes_the_calendar_page`) holds it at scale 1.
+- Copy to account (message, More and card menus) opens the accounts beside its row; a chosen account's folders load on a worker and open as a menu of their own where the accounts were: a `Cascade` at 752c30a cannot take children after it is built (asked of the toolkit with item 7). A folder's Import and Export open their two formats beside them; disabled, they open nothing. `menu-pick` answers "no item" for a label no open row has.
+- Checks: cargo test 1962 + 1 passed; release build 0 warnings; privacy-check clean; mockshot mail-* and cal-* (light and dark): 94/94 screens pass, no flakes. Shots: review/img/v30-pin/menus-copy-cascade-dark-after.png, menus-copy-folders-dark-after.png, menus-export-cascade-light-after.png.
