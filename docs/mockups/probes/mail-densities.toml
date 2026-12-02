@@ -2,7 +2,7 @@
 # Density choices (settings-schema.json): 0 Extra compact, 1 Compact, 2 Regular, 3 Comfortable; the rows step checks it.
 mock = "mail-densities"
 theme = "light"
-steps = ["settings open", "settings tab appearance", "settings set density 1", "settings rows ?? select density Compact Density", "settings close", "sleep 0.5"]
+steps = ["settings open", "settings tab appearance", "settings set density 1", "settings rows ?? select density Compact Message list density", "settings close", "sleep 0.5"]
 
 # no avatar tile at compact: no coloured pixels where the regular avatar column is (column x + 20..52)
 [[probe]]

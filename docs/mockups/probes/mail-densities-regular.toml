@@ -2,7 +2,7 @@
 # Density choices (settings-schema.json): 0 Extra compact, 1 Compact, 2 Regular, 3 Comfortable; the rows step checks it.
 mock = "mail-densities"
 theme = "light"
-steps = ["settings open", "settings tab appearance", "settings set density 2", "settings rows ?? select density Regular Density", "settings close", "sleep 0.5"]
+steps = ["settings open", "settings tab appearance", "settings set density 2", "settings rows ?? select density Regular Message list density", "settings close", "sleep 0.5"]
 
 # the window shows the accent (compose, badge) at this density; the density itself is checked by the settings step
 [[probe]]
