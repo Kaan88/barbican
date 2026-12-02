@@ -671,10 +671,11 @@ impl Shell {
     }
 
     /// The card that follows the pointer while mail is carried: the subject of one message, or
-    /// how many, with the count in an accent badge.
-    fn draw_drag_ghost(&mut self, p: &mut Painter) {
+    /// how many, with the count in an accent badge. The toolkit places it (`Drag::card_image`:
+    /// right of and below the pointer, flipped to the left or above it at the window's edges)
+    /// inside `window` less room for its shadow and badge.
+    fn draw_drag_ghost(&mut self, p: &mut Painter, window: Rect) {
         if !self.fm.drag.is_dragging() { return; }
-        let (Some((px, py)), Some(img)) = (self.fm.drag.pointer(), self.fm.drag.image()) else { return };
         let ids = self.fm.drag.source().cloned().unwrap_or_default();
         let n = ids.len();
         let pal = self.col.pal;
@@ -683,7 +684,8 @@ impl Shell {
             mail::email(&ids[0]).and_then(|e| e["subject"].as_str().map(String::from)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1 message".into())
         } else { format!("{n} messages") };
         let tw = p.measure(Face::Ui, m.text, &text).min(240.0);
-        let card = Rect::new(px + 14.0, py + 10.0, 16.0 + 16.0 + 8.0 + tw + 14.0, 32.0);
+        let Some(img) = self.fm.drag.card_image(16.0 + 16.0 + 8.0 + tw + 14.0, 32.0, window.inset(12.0)) else { return };
+        let card = img.rect;
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
@@ -719,7 +721,8 @@ impl Shell {
 
     /// Over everything but the menus: the drag card and the confirm dialog.
     pub(super) fn draw_folder_ui(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
-        self.draw_drag_ghost(p);
+        let (w, h) = cx.size();
+        self.draw_drag_ghost(p, Rect::new(0.0, 0.0, w, h));
         self.draw_folder_ask(cx, p);
     }
 
