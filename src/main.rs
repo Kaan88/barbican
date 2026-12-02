@@ -101,6 +101,7 @@ mod gsearch;
 mod palette;
 mod search_history;
 mod signout;
+mod smart_compose;
 mod trust;
 mod trustbook;
 mod search_ui;

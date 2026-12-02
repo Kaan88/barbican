@@ -154,6 +154,13 @@ pub fn text_caret(line: Rect, size: f32, scale: f32) -> Rect {
 /// its own. Returns that caret's rectangle in window coordinates (the input method's place),
 /// whether or not the blink shows it.
 pub fn draw_area(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaColors, focused: bool, caret_on: bool) -> Option<Rect> {
+    draw_area_lined(p, ta, area, colors, focused, caret_on).map(|l| l.1)
+}
+
+/// [`draw_area`], also giving the caret's line as the text area has it (its top is the value the
+/// line was drawn at): (line, caret). What is drawn after the caret as the line's own text (the
+/// composer's suggestion) is placed by the line, not by the rounded caret.
+pub fn draw_area_lined(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaColors, focused: bool, caret_on: bool) -> Option<(Rect, Rect)> {
     let line = ta.draw(p, area, colors, focused, false)?;
     let c = text_caret(line, area.size, p.scale);
     if focused && caret_on && (!ta.has_selection() || ta.preedit().is_some()) && c.bottom() > area.rect.y && c.y < area.rect.bottom() {
@@ -161,7 +168,7 @@ pub fn draw_area(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaCo
         p.fill(c, colors.caret);
         p.restore(old);
     }
-    Some(c)
+    Some((line, c))
 }
 
 /// The part of `r` inside `view` (an empty rectangle when none is).

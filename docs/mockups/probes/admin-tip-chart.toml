@@ -1,0 +1,15 @@
+# Admin dashboard: a chart's tip card beside and above the pointer, in the tip look, with the
+# crosshair (dark).
+mock = "admin"
+demo = "mockups"
+theme = "dark"
+steps = ["admin open overview", "sleep 0.4", "hover 640 400", "sleep 0.5"]
+
+[[probe]]
+id = "AD.tip-chart-frame"
+pkg = "AD"
+kind = "present"
+rect = [560, 300, 860, 345]
+token = "--popup-line"
+ctol = 3
+min = 40

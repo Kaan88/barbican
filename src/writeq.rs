@@ -304,9 +304,11 @@ mod tests {
         // stuck behind it
         q.push("a", Write::new(move || gate_rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "b never ran".to_string()), noted(&tx, "a")));
         q.push("b", Write::new(move || { gate_tx.send(()).unwrap(); Ok(()) }, noted(&tx, "b")));
-        let done = wait(&rx, 2);
-        assert_eq!(done[0], ("b".to_string(), Ok(())));
-        assert_eq!(done[1], ("a".to_string(), Ok(())));
+        // a finishing Ok proves b ran beside it (else a's write says "b never ran"); the order the
+        // two done callbacks land in is the scheduler's, so it is not asserted
+        let mut done = wait(&rx, 2);
+        done.sort();
+        assert_eq!(done, vec![("a".to_string(), Ok(())), ("b".to_string(), Ok(()))]);
     }
 
     #[test]

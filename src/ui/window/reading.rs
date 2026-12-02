@@ -35,6 +35,8 @@ pub enum Pick {
     Folder(super::folder_menu::FCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
     Edit(mdshared_ui::textfield::ContextAction),
+    /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
+    Admin(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]

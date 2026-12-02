@@ -141,7 +141,7 @@ pub fn caption(w: f32, n: usize) -> Rect { chrome::win_button_rect(w, n) }
 
 /// The rail's buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RailItem { Mail, Calendar, Contacts, Files, Notifications, Settings, Account }
+pub enum RailItem { Mail, Calendar, Contacts, Files, Admin, Notifications, Settings, Account }
 
 impl RailItem {
     pub const TOP: [RailItem; 4] = [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files];
@@ -153,6 +153,7 @@ impl RailItem {
             RailItem::Calendar => "Calendar",
             RailItem::Contacts => "Contacts",
             RailItem::Files => "Files",
+            RailItem::Admin => "Admin",
             RailItem::Notifications => "Notifications",
             RailItem::Settings => "Settings",
             RailItem::Account => "Accounts",
@@ -166,6 +167,7 @@ impl RailItem {
             RailItem::Calendar => i::CALENDAR,
             RailItem::Contacts => i::CONTACTS,
             RailItem::Files => i::FOLDER,
+            RailItem::Admin => i::SHIELD,
             RailItem::Notifications => i::BELL,
             RailItem::Settings => i::GEAR,
             RailItem::Account => i::USER,
@@ -173,13 +175,24 @@ impl RailItem {
     }
 
     /// A view the rail switches to (the others open something over it).
-    pub fn is_view(self) -> bool { RailItem::TOP.contains(&self) }
+    pub fn is_view(self) -> bool { RailItem::TOP.contains(&self) || self == RailItem::Admin }
+
+    /// The rail's buttons in order: the views (Admin after Files, only with an admin key, as
+    /// the Slint app had it), then the foot.
+    pub fn all(admin: bool) -> Vec<RailItem> {
+        let mut v: Vec<RailItem> = RailItem::TOP.to_vec();
+        if admin { v.push(RailItem::Admin); }
+        v.extend(RailItem::FOOT);
+        v
+    }
 }
 
-/// The rail's buttons and where each is: the views from the top, the rest from the foot.
-pub fn rail_items(rail: Rect, m: &Metrics) -> Vec<(RailItem, Rect)> {
+/// The rail's buttons and where each is: the views from the top (Admin after Files when
+/// `admin`), the rest from the foot.
+pub fn rail_items(rail: Rect, m: &Metrics, admin: bool) -> Vec<(RailItem, Rect)> {
     let x = rail.x + ((rail.w - m.rail_btn) / 2.0).round();
-    let mut out: Vec<(RailItem, Rect)> = RailItem::TOP.iter().enumerate()
+    let top: Vec<RailItem> = RailItem::all(admin).into_iter().filter(|i| !RailItem::FOOT.contains(i)).collect();
+    let mut out: Vec<(RailItem, Rect)> = top.iter().enumerate()
         .map(|(i, &it)| (it, Rect::new(x, rail.y + 2.0 + i as f32 * m.rail_pitch, m.rail_btn, m.rail_btn))).collect();
     let n = RailItem::FOOT.len() as f32;
     out.extend(RailItem::FOOT.iter().enumerate()
@@ -326,8 +339,14 @@ mod tests {
     #[test]
     fn the_rail_has_views_on_top_and_the_rest_at_the_foot() {
         let rail = Rect::new(0.0, 40.0, 52.0, 760.0);
-        let items = rail_items(rail, &M);
+        let items = rail_items(rail, &M, false);
         assert_eq!(items.len(), 7);
+        // the admin key adds Admin after Files, under the views
+        let with = rail_items(rail, &M, true);
+        assert_eq!(with.len(), 8);
+        assert_eq!(with[4].0, RailItem::Admin);
+        assert_eq!(with[4].1.y - with[3].1.y, M.rail_pitch);
+        assert!(RailItem::Admin.is_view());
         assert_eq!(items[0].0, RailItem::Mail);
         let account = items.iter().find(|i| i.0 == RailItem::Account).unwrap().1;
         // 10 above the foot, as the mockups' rail (padding-bottom 10)

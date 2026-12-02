@@ -132,8 +132,26 @@ impl Admin {
 }
 
 fn row(id: &str, c: [String; 4]) -> AdminRow {
-    let [c1, c2, c3, c4] = c;
-    AdminRow { id: id.into(), c1: c1.into(), c2: c2.into(), c3: c3.into(), c4: c4.into() }
+    let [c1, c2, c3, c4] = c.map(|x| clean_cell(&x));
+    AdminRow { id: id.into(), c1, c2, c3, c4 }
+}
+
+/// The most of a server's text a cell or a result line shows.
+pub const CELL_MAX: usize = 200;
+
+/// Server text made safe to draw on one line: control characters (line breaks, tabs, escapes)
+/// become spaces, invisible format characters (bidi overrides and isolates, zero-width marks,
+/// the BOM) are dropped so a log line or a name cannot reorder or hide what is around it, and
+/// it is cut to [`CELL_MAX`] characters.
+pub fn clean_cell(t: &str) -> String {
+    let format = |c: char| matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}');
+    let mut out: String = t.chars().filter(|c| !format(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if out.chars().count() > CELL_MAX {
+        out = out.chars().take(CELL_MAX - 1).collect::<String>();
+        out.push('\u{2026}');
+    }
+    out
 }
 
 /// ISO timestamps in local time, e.g. "15 Nov 2026 13:38" (or "1:38 PM" with timeFormat 12h).
@@ -166,7 +184,7 @@ pub fn pick_sub(section: &str, current: &str) -> String {
 /// Fetch an admin section (accounts, domains, queue, logs, reports, tasks, cluster, actions; anything
 /// else gives the overview tiles) with its sub-page (see `pick_sub`). Blocking: call off the UI thread.
 pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Result<AdminPage, String> {
-    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → Admin.".to_string())?;
+    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → About & backup → Stalwart admin.".to_string())?;
     let mut note = String::new();
     let mut raw: Option<Vec<Value>> = None;
     let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {
@@ -261,13 +279,9 @@ pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Resul
                  l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), node_row(x))).collect(), vec![])
             }
             "actions" => {
-                note = "Server management actions (x:Action). Each one asks before it runs.".into();
-                (vec!["Action".into(), "Group".into(), "Input".into(), "".into()],
-                 ACTIONS.iter().map(|(k, label, _)| {
-                     let (g, n) = split_label(label);
-                     let how = if form_fields(k).is_empty() { "" } else { "Asks for input" };
-                     row(k, [n.to_string(), g.to_string(), how.to_string(), String::new()])
-                 }).collect(), vec![])
+                let p = actions_page();
+                note = p.note;
+                (p.cols, p.rows, vec![])
             }
             _ => {
                 let mut tiles = vec![];
@@ -389,6 +403,27 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("ResumeMtaQueue", "MTA: Resume queue processing", "Resumes delivering queued messages."),
 ];
 
+/// The Actions page: every action with its group and whether it asks for input (nothing is
+/// read from the server: the list is the schema's).
+pub fn actions_page() -> AdminPage {
+    AdminPage {
+        cols: vec!["Action".into(), "Group".into(), "Input".into(), "".into()],
+        rows: ACTIONS.iter().map(|(k, label, _)| {
+            let (g, n) = split_label(label);
+            let how = if form_fields(k).is_empty() { "" } else { "Asks for input" };
+            row(k, [n.to_string(), g.to_string(), how.to_string(), String::new()])
+        }).collect(),
+        tiles: vec![],
+        note: "Server management actions (x:Action). Each one asks before it runs.".into(),
+    }
+}
+
+/// The admin's management pages (the sidebar's second group): id and label.
+pub const SECTIONS: [(&str, &str); 8] = [
+    ("accounts", "Accounts"), ("domains", "Domains"), ("queue", "Delivery queue"), ("reports", "DMARC reports"),
+    ("logs", "Logs"), ("tasks", "Tasks"), ("cluster", "Cluster"), ("actions", "Actions"),
+];
+
 /// Input fields of an action with a form: (property, label, kind: text | multiline | set | bool).
 pub fn form_fields(action: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match action {
@@ -467,13 +502,13 @@ pub fn execute_action(c: &crate::jmap::Client, id: &str, values: &std::collectio
 /// Lines of an x:Action/set answer, or its error.
 pub fn action_result(r: &Value) -> Result<Vec<(String, String)>, String> {
     if let Some(e) = r["notCreated"]["action-0"].as_object() {
-        return Err(e.get("description").and_then(|d| d.as_str()).map(String::from)
-            .unwrap_or_else(|| e.get("type").map(s).unwrap_or_else(|| "unknown error".into())));
+        return Err(clean_cell(&e.get("description").and_then(|d| d.as_str()).map(String::from)
+            .unwrap_or_else(|| e.get("type").map(s).unwrap_or_else(|| "unknown error".into()))));
     }
     let mut out = vec![];
     flatten("", &r["created"]["action-0"], &mut out);
     out.retain(|(k, _)| !k.is_empty());
-    Ok(out)
+    Ok(out.into_iter().map(|(k, v)| (clean_cell(&k), clean_cell(&v))).collect())
 }
 
 /// Delete a queued message (cancels delivery). Blocking: call off the UI thread.
@@ -530,6 +565,23 @@ mod tests {
         set_key_in(&b, "default", "adm-2", base, acct);
         set_key_in(&b, "default", "", base, acct);
         assert_eq!(crate::secrets::load(&b, "default", SECRET), None);
+    }
+
+    #[test]
+    fn server_text_is_cleaned_and_cut() {
+        assert_eq!(clean_cell("a\nb\tc\u{1b}[31m"), "a b c [31m");
+        // a right-to-left override cannot turn a name around, a zero-width space hides nothing
+        assert_eq!(clean_cell("evil\u{202E}gpj.exe\u{200B}"), "evilgpj.exe");
+        let c = clean_cell(&"x".repeat(5000));
+        assert_eq!(c.chars().count(), CELL_MAX);
+        assert!(c.ends_with('\u{2026}'));
+        // every row of a page goes through it
+        let r = row("1", ["a\u{2066}b".into(), "y".repeat(300), String::new(), "ok".into()]);
+        assert_eq!(r.c1, "ab");
+        assert_eq!(r.c2.chars().count(), CELL_MAX);
+        // and an action's answer
+        let l = action_result(&json!({"created": {"action-0": {"note": "line1\nline2"}}})).unwrap();
+        assert_eq!(l, vec![("note".to_string(), "line1 line2".to_string())]);
     }
 
     #[test]

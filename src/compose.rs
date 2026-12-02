@@ -441,6 +441,12 @@ pub fn apply_signature(from_index: i32) -> bool {
     true
 }
 
+/// The text of identity `i`'s signature (its HTML one as text when it has no text one).
+pub fn signature_text(i: usize) -> String {
+    let (text, html) = ST.with(|s| s.borrow().signatures.get(i).cloned()).unwrap_or_default();
+    if text.trim().is_empty() { rte::html::html_text(&html) } else { text }
+}
+
 /// Bulwark "Edit sender…": From becomes a name and an address to type, starting from identity
 /// `from_index`'s: (name, email).
 pub fn from_override_start(from_index: i32) -> (String, String) {
