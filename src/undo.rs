@@ -42,6 +42,9 @@ pub struct MailUndo {
     pub read_after: bool,
     /// What the toast said.
     pub text: String,
+    /// Of the messages, those the list kept listed before the action (opened on the Unread or
+    /// Starred tab, `mail::keep_listed`): an undo keeps them listed for good, as they were.
+    pub kept: Vec<String>,
 }
 
 impl MailUndo {
@@ -64,6 +67,7 @@ impl MailUndo {
         self.rows.extend(other.rows);
         self.rows.sort_by_key(|(i, _)| *i);
         self.deltas.extend(other.deltas);
+        self.kept.extend(other.kept);
         if self.shared.is_none() { self.shared = other.shared; }
     }
 }
@@ -169,7 +173,7 @@ pub fn capture(action: &str, rows: Vec<(usize, Value)>, generation: u64, deltas:
                permanent: bool, read_after: bool) -> Option<MailUndo> {
     if !undoable(action, permanent) || rows.is_empty() { return None; }
     let text = toast_text(action, rows.len());
-    Some(MailUndo { action: action.to_string(), rows, generation, deltas, shared, read_after, text })
+    Some(MailUndo { action: action.to_string(), rows, generation, deltas, shared, read_after, text, kept: vec![] })
 }
 
 /// The `Email/set` patch that puts message `m` back as it was before `action`: its folders and

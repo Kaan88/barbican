@@ -129,6 +129,7 @@ impl Shell {
         if patches.is_empty() { mail::unkeep(&u.ids()); self.mlist.rebuild(mail::list_rows()); return; }
         let account = u.shared.clone();
         let restored = u.ids();
+        let kept_before = u.kept.clone();
         crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| {
             let acct = account.unwrap_or_else(|| c.account.clone());
             let (_, bad) = c.update("Email/set", &acct, patches)?;
@@ -139,7 +140,7 @@ impl Shell {
                 match res {
                     Ok(()) => {
                         // kept until a sync begun from now on lands, then the server's list decides
-                        mail::release_kept_after(&restored);
+                        mail::undo_written(&restored, &kept_before);
                         sh.writes_ok(); sh.reload_folders(); sh.sync_list();
                     }
                     Err(e) => {

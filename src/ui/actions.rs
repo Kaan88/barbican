@@ -109,8 +109,10 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
     mail::adjust_counts(&deltas);
     // what each message was, before the change (an undo puts it back)
-    let undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
+    let mut undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
         ids.first().and_then(|i| mail::shared_account(i)), permanent, read_after);
+    // which of them the list kept listed (a move takes them out of that set)
+    if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
     let revert = mail::revert_for(ids, &action);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
     Planned { plan, deltas, revert, undo }

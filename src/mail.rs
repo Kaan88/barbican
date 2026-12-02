@@ -1523,6 +1523,19 @@ pub fn release_kept_after(ids: &[String]) {
     });
 }
 
+/// Of `ids`, those the list keeps listed now (see [`keep_listed`]).
+pub fn kept_among(ids: &[String]) -> Vec<String> {
+    LIST.with(|l| { let l = l.borrow(); ids.iter().filter(|i| l.kept.contains(*i)).cloned().collect() })
+}
+
+/// An undo's write went through: its rows ([`restore_rows`] keeps them) are released after the
+/// next sync ([`release_kept_after`]), except those the list kept listed before the action
+/// (`kept_before`): they stay kept for the rest of the list's life, as they were.
+pub fn undo_written(ids: &[String], kept_before: &[String]) {
+    let release: Vec<String> = ids.iter().filter(|i| !kept_before.contains(*i)).cloned().collect();
+    release_kept_after(&release);
+}
+
 /// A sync or reload numbered `seq` landed: the rows waiting for one begun after their undo's
 /// write are released.
 fn release_due(st: &mut ListState, seq: u64) {
@@ -2845,6 +2858,36 @@ mod tests {
         // and no later delta or reload brings it back
         LIST.with(|l| { let st = &mut *l.borrow_mut(); let before = st.emails.clone(); restore_kept(st, before, &[]); });
         assert_eq!(shown_ids(), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_row_kept_on_a_tab_stays_kept_after_its_undo() {
+        // the Unread tab: b was opened (read since) and is listed only because it is kept
+        let gen = cached_list(&["a", "b", "c"]);
+        keep_listed("b");
+        let ids = vec!["b".to_string(), "c".to_string()];
+        let kept_before = kept_among(&ids);
+        assert_eq!(kept_before, ["b"]);
+        let rows = listed_rows(&ids);
+        remove_local(&ids);
+        assert!(restore_rows(gen, &rows));
+        undo_written(&ids, &kept_before);
+        // the next sync's query no longer has b (read) nor c (gone elsewhere): b stays, c goes
+        let late = LIST.with(|l| { let mut l = l.borrow_mut(); l.syncs += 1; l.syncs });
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            apply_delta_keeping(st, &crate::jmap::ListDelta { removed: vec!["b".into(), "c".into()], ..Default::default() });
+            release_due(st, late);
+        });
+        assert_eq!(shown_ids(), ["a", "b"]);
+        // and through a later reload too
+        LIST.with(|l| {
+            let st = &mut *l.borrow_mut();
+            let fresh = vec![json!({"id": "a", "threadId": "a"})];
+            let before = std::mem::replace(&mut st.emails, fresh.clone());
+            restore_kept(st, before, &fresh);
+        });
+        assert_eq!(shown_ids(), ["a", "b"]);
     }
 
     #[test]
