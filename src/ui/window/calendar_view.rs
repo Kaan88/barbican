@@ -396,7 +396,7 @@ impl Shell {
                 let owner = p["roles"]["owner"] == true;
                 match p["participationStatus"].as_str().unwrap_or("needs-action") { "accepted" => counts[0] += 1, "tentative" => counts[1] += 1, "declined" => {}, _ => counts[2] += 1 }
                 let you = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
-                guests.push((if owner { format!("{name} (organizer)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
+                guests.push((if owner { format!("{name} (organiser)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
@@ -451,7 +451,7 @@ impl Shell {
                         calendar::rsvp_local(&mut self.cal.events, &base, &pid, &status, note.as_deref());
                         self.cal_expand();
                         let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                        self.cal_write(cx, Op::Rsvp { id: base, pid, status, note }, format!("{said} The organizer is told."));
+                        self.cal_write(cx, Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
                     }
                     None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }

@@ -373,7 +373,7 @@ impl Page {
         if !r.folder { v.push(MenuEntry::new(Tool::Download, "Download")); }
         v.push(MenuEntry { sep: true, ..MenuEntry::new(Tool::Rename, "Rename") });
         v.push(MenuEntry::new(Tool::Move, "Move to\u{2026}"));
-        v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Remove star" } else { "Star" }));
+        v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Unstar" } else { "Star" }));
         if public_link_available() { v.push(MenuEntry::new(Tool::PublicLink, "Get public link")); }
         v.push(MenuEntry { danger: true, sep: true, ..MenuEntry::new(Tool::Delete, "Delete") });
         v

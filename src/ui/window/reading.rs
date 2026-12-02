@@ -355,7 +355,7 @@ impl Shell {
             if let Some(sp) = crate::spam::analyze(&headers).filter(|s| s.verdict != "clean" && !self.rx.closed.contains("spam")) {
                 let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
                 let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &id) == "junk";
-                let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Move to Junk") };
+                let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity: if sp.verdict == "spam" { Severity::Error } else { Severity::Warning },
@@ -495,7 +495,7 @@ impl Shell {
             crate::links_off_now();
             if self.reader.html { self.show_page(); }
         }
-        self.rx.last.push_str(if moved { " (moved to Junk)" } else { " (marked; already in Junk)" });
+        self.rx.last.push_str(if moved { " (moved to Spam)" } else { " (marked; already in Spam)" });
     }
 
     /// The header's "Unsubscribe" link: the confirm step (what goes where) shows as a banner.

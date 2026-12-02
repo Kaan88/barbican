@@ -844,7 +844,7 @@ impl Shell {
     /// The star: the favourite keyword goes on or off the card.
     fn contacts_favourite(&mut self, cx: &mut Cx<'_, Msg>, id: String, on: bool) {
         let Some(card) = contacts::card(&id) else { return };
-        let said = format!("{} {} favourites", contacts::display_name(&card), if on { "added to" } else { "removed from" });
+        let said = format!("{} {}", if on { "Starred" } else { "Unstarred" }, contacts::display_name(&card));
         match self.live() {
             Some(c) => {
                 std::thread::spawn(move || {

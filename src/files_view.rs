@@ -130,7 +130,7 @@ pub fn row_key(label: &str) -> Option<&'static str> {
         "Default sort" => "files:defaultSortKey",
         "Sort direction" => "files:defaultSortDir",
         "Show file icons" => "files:showIcons",
-        "Colored icons" => "files:coloredIcons",
+        "Coloured icons" => "files:coloredIcons",
         "Show thumbnails" => "files:showThumbnails",
         "Show hidden files" => "files:showHiddenFiles",
         _ => return None,
@@ -949,7 +949,7 @@ Attachments: a.pdf (1 KB)
 
     #[test]
     fn settings_rows_map_to_the_object_fields() {
-        let labels = ["Show files as", "Default sort", "Sort direction", "Show file icons", "Colored icons", "Show thumbnails", "Show hidden files"];
+        let labels = ["Show files as", "Default sort", "Sort direction", "Show file icons", "Coloured icons", "Show thumbnails", "Show hidden files"];
         let keys: Vec<&str> = labels.iter().map(|l| row_key(l).unwrap()).collect();
         assert_eq!(keys, ["files:defaultViewMode", "files:defaultSortKey", "files:defaultSortDir", "files:showIcons", "files:coloredIcons", "files:showThumbnails", "files:showHiddenFiles"]);
         assert!(row_key("Show file").is_none());

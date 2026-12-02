@@ -65,7 +65,7 @@ impl Cmd {
             Cmd::Tag => (0, "Tag", None),
             Cmd::Unread => (0, "Mark as unread", None),
             Cmd::Read => (0, "Mark as read", None),
-            Cmd::Star => (0, "Toggle star", None),
+            Cmd::Star => (0, "Star / Unstar", None),
             Cmd::Compose => (0, "Compose new email", None),
             Cmd::Refresh => (0, "Refresh emails", None),
             Cmd::Search => (0, "Focus search", None),
@@ -117,7 +117,7 @@ pub fn reader_tool(t: Tool, starred: bool, junk: bool) -> String {
         Tool::Back | Tool::Newer | Tool::Older | Tool::More => None,
     };
     let label = match t {
-        Tool::Star if starred => "Remove star",
+        Tool::Star if starred => "Unstar",
         Tool::Spam if junk => "Not spam",
         Tool::Newer => "Newer message",
         Tool::Older => "Older message",
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn reader_tips_follow_the_state() {
-        assert!(reader_tool(Tool::Star, true, false).starts_with("Remove star"));
+        assert!(reader_tool(Tool::Star, true, false).starts_with("Unstar"));
         assert!(reader_tool(Tool::Spam, false, true).starts_with("Not spam"));
         assert_eq!(reader_tool(Tool::More, false, false), "More actions");
     }

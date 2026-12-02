@@ -341,7 +341,7 @@ impl Page {
             grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
-            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
+            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
         }
     }
 
@@ -1028,7 +1028,7 @@ impl Page {
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
-            Ask::Delete(_) => ("Delete this event?", "It is removed from the calendar. Guests are told if you organize it.", vec![]),
+            Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
         };
         let w = self.win;
         if opts.is_empty() {
@@ -1612,7 +1612,7 @@ impl Page {
             y += 24.0;
             for (name, status, tone) in &d.guests {
                 if y + 24.0 > r.bottom() { break; }
-                let person = name.strip_suffix(" (you)").unwrap_or(name);
+                let person = name.strip_suffix(" (you)").or_else(|| name.strip_suffix(" (organiser)")).unwrap_or(name);
                 super::list::draw_tile(p, cols, Rect::new(r.x + 16.0, y, 24.0, 24.0), person, &crate::app::initials(person));
                 let sw = p.measure(Face::Ui, 11.5, status) + 16.0;
                 p.text(Face::Ui, m.text, r.x + 48.0, y + 12.0, name, pal.text, r.w - 48.0 - sw - 24.0);

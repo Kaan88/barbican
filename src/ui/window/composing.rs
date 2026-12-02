@@ -369,14 +369,14 @@ impl Shell {
                         match ids {
                             Ok(ids) if ids.is_empty() => {
                                 sh.comp.ids_pending = None;
-                                if let Some(k) = sh.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; }
+                                if let Some(k) = sh.composer.as_mut() { k.note = "Set up a sending address for this account before sending.".into(); k.note_error = true; }
                             }
                             Ok(ids) => { sh.comp.ids_pending = None; sh.identities_loaded(cx, &login, &base, &ids, &reply) }
                             Err(e) => {
                                 // not loading any more: the From row says why there is no sender
                                 sh.comp.ids_pending = None;
                                 sh.comp.ids_error = Some(e.to_string());
-                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; }
+                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not load your sending addresses: {e}"); k.note_error = true; }
                             }
                         }
                         cx.request_redraw_all();
@@ -847,7 +847,7 @@ impl Shell {
             items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
-        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit identities and signatures").icon(icons::GEAR).into());
+        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit addresses and signatures").icon(icons::GEAR).into());
         items
     }
 
@@ -893,7 +893,7 @@ impl Shell {
                 None => {
                     let why = match &self.comp.ids_error {
                         Some(e) => format!("Could not read your sending addresses: {e}"),
-                        None => "The server has no sending identity for this account: set one up before sending.".into(),
+                        None => "Set up a sending address for this account before sending.".into(),
                     };
                     if let Some(k) = self.composer.as_mut() { k.note = why; k.note_error = true; }
                 }

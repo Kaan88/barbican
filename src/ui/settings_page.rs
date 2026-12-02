@@ -168,7 +168,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "privacy" => "Your password and sign-in, remote content, senders outside your organisation and read receipts.",
         "notifications" => "New mail, reminders and the sound they make.",
         "general" => "Times, starting with Windows and the default mail app.",
-        "appearance" => "Customize the look and feel of mdmail.",
+        "appearance" => "Customise the look and feel of mdmail.",
         "accessibility" => "Reading, contrast, motion and the keyboard.",
         "reading" => "The message list, opening messages, attachments and deleting.",
         "composing" => "Writing, replying, signatures, sending and templates.",

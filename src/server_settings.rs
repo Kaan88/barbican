@@ -725,7 +725,7 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
     let (label, desc) = match part {
         "security" => ("Password & sign-in", "Your password, two-step sign-in and app passwords are kept on your mail server. Sign in to an account to change them."),
         "vacation" => ("Out of office", "The automatic reply is kept on your mail server. Sign in to an account to set it."),
-        "filters" => ("Filters", "Your rules run on your mail server. Sign in to an account to see and change them."),
+        "filters" => ("Rules", "Sign in to see and change the rules for incoming mail."),
         "recover" => ("Recover deleted items", "Your mail server keeps deleted messages for a while. Sign in to an account to put them back."),
         "organize" => ("Your folders", "Your folders are on your mail server. Sign in to an account to create, rename and delete them."),
         "calendars" => ("Your calendars", "Sign in to an account to create, rename, colour and delete calendars."),
@@ -757,11 +757,11 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
         "vacation" => return Some(vacation_rows(&k, out, crate::vacation::block_setting_in(prefs))),
         "filters" => {
-            out.push(row("section", "", "Filters", "Rules the server applies to incoming mail, written in Sieve (RFC 5228).", "", false));
+            out.push(row("section", "", "Mail rules", "Choose what happens to incoming mail.", "", false));
             let active = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()).unwrap_or("none");
             out.push(row("value", "", "Active script", &format!("{} script(s) on the server", k.scripts.len()), active, false));
             let none = !k.rules_locked && k.rules.is_empty();
-            out.push(row("section", "", "Rules", if none { "No rules yet. Rules are shared with Bulwark; rules made by other apps are kept as they are." } else { "Rules are shared with Bulwark. Rules made by other apps are kept as they are." }, "", false));
+            out.push(row("section", "", "Rules", if none { "No rules yet. Add a rule to act on incoming mail." } else { "Rules are applied from top to bottom." }, "", false));
             if k.rules_locked {
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else {

@@ -371,8 +371,8 @@ pub fn cancel_plan(stored: &[Value], cancel: &Value, sender: Option<&str>) -> Ca
 pub fn cancel_notice(p: &CancelPlan, trusted: bool, sender: &str) -> Option<String> {
     if !p.removable() || (p.from_organizer && trusted) { return None; }
     Some(match (&p.organizer, p.from_organizer) {
-        (Some(o), false) => format!("This cancellation was sent from {sender}, but the event in your calendar is organized by {o}. Only the organizer can cancel it. Remove it yourself if you trust this message."),
-        _ => "This cancellation could not be verified as coming from the organizer. Remove the event yourself if you trust this message.".into(),
+        (Some(o), false) => format!("This cancellation was sent from {sender}, but the event in your calendar is organised by {o}. Only the organiser can cancel it. Remove it yourself if you trust this message."),
+        _ => "This cancellation could not be verified as coming from the organiser. Remove the event yourself if you trust this message.".into(),
     })
 }
 
@@ -437,7 +437,7 @@ pub fn remove_cancelled(c: &crate::jmap::Client, cancel: &Value, sender: Option<
         Removal::Nothing => return Err(ERR_GONE.into()),
         _ => {}
     }
-    if !plan.from_organizer { return Err("This cancellation did not come from the event's organizer.".into()); }
+    if !plan.from_organizer { return Err("This cancellation did not come from the event's organiser.".into()); }
     let req = removal_request(&c.account_for(CAP), &plan.removal).ok_or("Nothing to remove.")?;
     let r = c.call(req)?;
     if let Some(e) = set_failure(&r) { return Err(e); }
@@ -836,7 +836,7 @@ fn send_proposal(c: &crate::jmap::Client, p: &Proposal, series_keys: bool) -> Re
 pub fn apply_proposal(c: &crate::jmap::Client, counter: &Value, sender: Option<&str>, mine: &[String], zone: &str) -> Result<String, String> {
     let uid = counter["uid"].as_str().ok_or("This proposal names no event.")?;
     let p = proposal(&stored_all(c, uid)?, counter, sender, mine, zone).ok_or("The event is not in your calendar.")?;
-    if !p.organizer_me { return Err("You do not organize this event.".into()); }
+    if !p.organizer_me { return Err("You do not organise this event.".into()); }
     if !p.from_participant { return Err("This proposal did not come from one of the event's participants.".into()); }
     if p.patch.is_empty() { return Err("The event already has these changes.".into()); }
     match send_proposal(c, &p, true) {
@@ -864,12 +864,12 @@ pub fn trust(ev: &Value, method: &Method, from: Option<&str>, auth: &[crate::aut
     let internal = !has_auth && sd.as_ref().is_some_and(|d| mine.iter().any(|m| crate::auth::domain_of(m).as_ref() == Some(d)));
     let (s, e) = (sender.clone().unwrap_or_default(), expected.clone().unwrap_or_default());
     let mismatch_text = if from_attendee { format!("This response was sent from {s}, while the attendee answering in the calendar data is {e}") }
-        else { format!("This invitation was sent from {s}, while the organizer listed in the calendar data is {e}") };
+        else { format!("This invitation was sent from {s}, while the organiser listed in the calendar data is {e}") };
     if mismatch && (failed || !verified) { return Some((true, format!("{mismatch_text}, and the message could not be verified."))); }
     if failed { return Some((true, "Mail authentication checks for this invitation failed. Treat calendar actions with caution.".into())); }
     if mismatch { return Some((false, format!("{mismatch_text}."))); }
     if *method != Method::Unknown && !internal && !verified {
-        return Some((false, "This invitation does not include verified mail authentication. Confirm the details with the organizer if anything looks unusual.".into()));
+        return Some((false, "This invitation does not include verified mail authentication. Confirm the details with the organiser if anything looks unusual.".into()));
     }
     None
 }

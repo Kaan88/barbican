@@ -406,7 +406,7 @@ impl Shell {
                         },
                         _ => {
                             p.icon(icons::SLIDERS, 16.0, lead.cx(), lead.cy(), pal.muted);
-                            p.text(Face::Ui, m.text, tx, cy, "Advanced search\u{2026}", pal.text, 300.0);
+                            p.text(Face::Ui, m.text, tx, cy, "Search filters\u{2026}", pal.text, 300.0);
                             hint = "Ctrl+Shift+F".into();
                         }
                     }

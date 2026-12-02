@@ -1162,7 +1162,7 @@ pub fn range_summary(events: &[Occ], hidden: &HashSet<String>, f: NaiveDateTime,
 
 /// A guest's answer as shown, with its tone (0 neutral, 1 accepted, 2 no reply yet).
 pub fn guest_status(p: &Value) -> (&'static str, i32) {
-    if p["roles"]["owner"] == true { return ("Organizer", 0); }
+    if p["roles"]["owner"] == true { return ("Organiser", 0); }
     match p["participationStatus"].as_str().unwrap_or("needs-action") {
         "accepted" => ("Accepted", 1),
         "declined" => ("Declined", 0),

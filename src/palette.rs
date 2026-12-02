@@ -109,7 +109,7 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
                 if x.mail_unread { v.push(cmd("mail:read", g, I_READ, "Mark as read", "Shift + I")); }
                 else { v.push(cmd("mail:unread", g, I_MAIL, "Mark as unread", &k("u"))); }
                 v.push(cmd("mail:star", g, I_STAR, if x.mail_flagged { "Unstar" } else { "Star" }, &k("s")));
-                v.push(cmd("mail:spam", g, I_SPAM, if x.in_junk { "Not spam" } else { "Mark as spam" }, &k("!")));
+                v.push(cmd("mail:spam", g, I_SPAM, if x.in_junk { "Not spam" } else { "Report spam" }, &k("!")));
             }
             1 => {
                 let g = "Calendar";

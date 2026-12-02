@@ -299,7 +299,7 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("Ctrl + R / r", "Reply"),
         Entry("Ctrl + Shift + R / Shift + R", "Reply all"),
         Entry("Ctrl + F / Ctrl + Shift + F / f", "Forward"),
-        Entry("s", "Toggle star"),
+        Entry("s", "Star / Unstar"),
         Entry("e", "Archive"),
         Entry("Del / #", "Delete"),
         Entry("Ctrl + U / u", "Mark as unread"),
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(tip_key(0, "Reply", None, true).as_deref(), Some("Ctrl+R"));
         assert_eq!(tip_key(0, "Reply all", None, true).as_deref(), Some("Ctrl+Shift+R"));
         assert_eq!(tip_key(0, "Delete", None, true).as_deref(), Some("Del"));
-        assert_eq!(tip_key(0, "Toggle star", None, true).as_deref(), Some("S"));
+        assert_eq!(tip_key(0, "Star / Unstar", None, true).as_deref(), Some("S"));
         // single keys off: the next alternative that is not one, or none
         assert_eq!(tip_key(0, "Archive", None, false), None);
         assert_eq!(tip_key(0, "Mark as unread", None, false).as_deref(), Some("Ctrl+U"));
