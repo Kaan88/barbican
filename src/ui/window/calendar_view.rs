@@ -271,7 +271,7 @@ impl Shell {
         let me = self.cal_me();
         let Some(page) = self.cal.page.as_mut() else { return };
         // the user's answers to invitations and the events' own colours (the menu and the views)
-        page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::my_rsvp(e, &me)?.1))).collect();
+        page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
         if !self.cal.loaded { page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
         let (from, to) = page.range();
@@ -401,7 +401,7 @@ impl Shell {
         }
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
         let repeat = master["recurrenceRules"].as_array().and_then(|a| a.first()).map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
-        let mine = if o.kind == 0 { calendar::my_rsvp(master, &me) } else { None };
+        let mine = if o.kind == 0 { calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me) } else { None };
         Some(Details {
             id: id.to_string(), title: o.title.clone(), when: page.fmt.when(o), repeat, location: o.location.clone(),
             calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color: page.ev_colors.get(&o.base).copied().unwrap_or_else(|| page.color_for(&o.calendar)),
@@ -445,7 +445,7 @@ impl Shell {
             Act::Rsvp(id, status, note) => {
                 let me = self.cal_me();
                 let base = calendar::base_id(&id).to_string();
-                match self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|e| calendar::my_rsvp(e, &me)) {
+                match self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|e| calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)) {
                     Some((pid, _, _)) => {
                         // the answer shows at once; the server sends the reply to the organizer
                         calendar::rsvp_local(&mut self.cal.events, &base, &pid, &status, note.as_deref());
@@ -453,7 +453,7 @@ impl Shell {
                         let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
                         self.cal_write(cx, Op::Rsvp { id: base, pid, status, note }, format!("{said} The organizer is told."));
                     }
-                    None => self.status = "You are not a guest of this event.".into(),
+                    None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }
             }
             Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t; },
@@ -474,6 +474,9 @@ impl Shell {
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
     fn cal_write(&mut self, cx: &mut Cx<'_, Msg>, op: Op, ok: String) {
+        // only the editor's own save closes the editor (an answer, a colour or a move landing
+        // while it is open leaves it alone)
+        let save = matches!(op, Op::Save(..));
         if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::NewTask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
@@ -490,23 +493,24 @@ impl Shell {
                 let done = move |res: writeq::Res| {
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.cal_written(cx, res, ok);
+                        sh.cal_written(cx, res, ok, save);
                     });
                 };
                 writeq::global().push(&key, writeq::Write::new(run, done));
             }
             _ => {
                 let res = self.cal_run_demo(op, &me);
-                self.cal_written(cx, res, ok);
+                self.cal_written(cx, res, ok, save);
             }
         }
     }
 
-    /// A write is done (or failed): the editor closes or says why not, the data is read again.
-    fn cal_written(&mut self, cx: &mut Cx<'_, Msg>, res: Result<(), String>, ok: String) {
+    /// A write is done (or failed): the editor closes or says why not after its own save
+    /// (`save`), the data is read again.
+    fn cal_written(&mut self, cx: &mut Cx<'_, Msg>, res: Result<(), String>, ok: String, save: bool) {
         if let Some(p) = self.cal.page.as_mut() {
             p.busy = None;
-            p.editor_done(res.clone());
+            if save { p.editor_done(res.clone()); }
         }
         match &res {
             Ok(()) => { if !ok.is_empty() { self.status = ok; } }

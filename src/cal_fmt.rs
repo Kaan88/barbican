@@ -15,8 +15,12 @@ impl Region {
     pub fn of(locale: &str) -> Region { match locale { "en-US" => Region::Us, "iso" => Region::Iso, _ => Region::Gb } }
     fn locale(self) -> &'static str { match self { Region::Gb => "en-GB", Region::Us => "en-US", Region::Iso => "iso" } }
 
-    /// `settings::date_pattern` of this region, the day without a leading zero.
-    fn pattern(self, year: bool, weekday: bool) -> String { crate::settings::date_pattern(self.locale(), year, weekday).replace("%d", "%-d") }
+    /// `settings::date_pattern` of this region, the day without a leading zero (ISO keeps it:
+    /// "2026-11-03" is the format).
+    fn pattern(self, year: bool, weekday: bool) -> String {
+        let p = crate::settings::date_pattern(self.locale(), year, weekday);
+        if self == Region::Iso { p } else { p.replace("%d", "%-d") }
+    }
 }
 
 /// The en dash a range is written with, spaced.
@@ -109,6 +113,11 @@ mod tests {
         assert_eq!((gb.day(thu), us.day(thu), iso.day(thu)), ("Thu 26 Nov".into(), "Thu Nov 26".into(), "Thu 11-26".into()));
         assert_eq!((gb.day_month(d(2026, 11, 3)), us.day_month(d(2026, 11, 3))), ("3 Nov".into(), "Nov 3".into()));
         assert_eq!((gb.date_near(d(2027, 1, 4), 2026), gb.date_near(d(2026, 1, 4), 2026)), ("4 Jan 2027".into(), "4 Jan".into()));
+        // ISO keeps its zeros on single-digit days and months
+        let nov3 = d(2026, 11, 3);
+        assert_eq!((iso.day(nov3), iso.day_month(nov3), iso.date(nov3), iso.date(d(2026, 1, 4))), ("Tue 11-03".into(), "11-03".into(), "2026-11-03".into(), "2026-01-04".into()));
+        assert_eq!(iso.day_range(nov3, d(2026, 11, 9)), "2026-11-03 \u{2013} 2026-11-09");
+        assert_eq!(iso.long_day(nov3), "Tuesday 2026-11-03");
         let (a, b) = (thu.and_hms_opt(10, 0, 0).unwrap(), thu.and_hms_opt(13, 30, 0).unwrap());
         assert_eq!(gb.time_range(a, b), "10:00 \u{2013} 13:30");
         assert_eq!(us.time_range(a, b), format!("{}{DASH}{}", crate::calendar::fmt_time(a, true), crate::calendar::fmt_time(b, true)));

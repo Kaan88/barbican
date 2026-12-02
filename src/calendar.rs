@@ -972,6 +972,21 @@ pub fn rsvp_update(pid: &str, status: &str, comment: Option<&str>) -> Value {
     p
 }
 
+/// Whether the user may answer invitations in calendar `cal`: not a webcal subscription (a
+/// refresh would undo it, and nobody is told), and the calendar grants `mayRSVP` or writing.
+/// An unknown calendar may not.
+pub fn may_rsvp(cal: Option<&Value>, subscription: bool) -> bool {
+    !subscription && cal.is_some_and(|c| c["myRights"]["mayRSVP"] == true || crate::cal_editor::writable(c, false))
+}
+
+/// The user's answer to an invitation in `e`, when they may give one there ([`may_rsvp`] of the
+/// event's calendar, `subs` the subscription calendars' ids): (participant id, status, note).
+pub fn rsvp_in(e: &Value, cals: &[Value], subs: &[String], mine: &[String]) -> Option<(String, String, String)> {
+    let cal = first_calendar(e);
+    if !may_rsvp(cals.iter().find(|c| c["id"] == cal.as_str()), subs.contains(&cal)) { return None; }
+    my_rsvp(e, mine)
+}
+
 /// The user's answer to an invitation as the event holds it: (participant id, status, note).
 /// None when the user is not a guest of it (or only organizes it).
 pub fn my_rsvp(e: &Value, mine: &[String]) -> Option<(String, String, String)> {
@@ -1238,5 +1253,25 @@ mod glance_tests {
         assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "accepted".into(), String::new())));
         // the organizer has no answer to give
         assert_eq!(my_rsvp(&evs[0], &["org@x.org".to_string()]), None);
+    }
+
+    #[test]
+    fn no_answers_in_subscriptions_or_calendars_without_the_right() {
+        let mine = vec!["me@x.org".to_string()];
+        let cals = vec![
+            json!({"id": "own", "myRights": {"mayWriteAll": true}}),
+            json!({"id": "B~ro", "myRights": {"mayReadItems": true}}),
+            json!({"id": "B~rsvp", "myRights": {"mayReadItems": true, "mayRSVP": true}}),
+            json!({"id": "sub", "myRights": {"mayWriteAll": true}}),
+        ];
+        let subs = vec!["sub".to_string()];
+        let ev = |cal: &str| json!({"id": "e", "calendarIds": {cal: true}, "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}},
+            "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}});
+        assert!(rsvp_in(&ev("own"), &cals, &subs, &mine).is_some());
+        assert!(rsvp_in(&ev("B~rsvp"), &cals, &subs, &mine).is_some(), "mayRSVP is enough");
+        assert!(rsvp_in(&ev("B~ro"), &cals, &subs, &mine).is_none(), "read-only");
+        assert!(rsvp_in(&ev("sub"), &cals, &subs, &mine).is_none(), "a webcal subscription");
+        assert!(rsvp_in(&ev("gone"), &cals, &subs, &mine).is_none(), "an unknown calendar");
     }
 }

@@ -320,19 +320,23 @@ impl Editor {
 
     /// The editor of a new event copying `event` (the occurrence's own changes put over it): its
     /// title, place, notes, guests, reminders and times. A copy of one occurrence of a series does
-    /// not repeat; the copy is the user's to organize, and lands in the event's calendar when the
-    /// user can add to it, else in their default one.
+    /// not repeat. The copy is the user's to organize: it may go to any calendar they can add to
+    /// (of any account), the event's own when they can add to it, else their default one; a copy
+    /// of someone else's meeting starts without its guests (no invitations sent from it by
+    /// surprise), and the user's own addresses are never among the guests.
     pub fn duplicate(event: Value, occ: Option<(String, NaiveDateTime, NaiveDateTime)>, cals: &[Value], me: Vec<String>) -> Editor {
         let one = occ.as_ref().is_some_and(|o| !o.0.is_empty());
+        let organizes = ce::user_organizes(&event, &me);
+        let cal_id = crate::calendar::first_calendar(&event);
         let mut e = Editor::edit(event, String::new(), occ, cals, me);
-        // a copy of someone else's meeting starts without its guests (no invitations sent from it
-        // by surprise); a copy of the user's own keeps them
-        if !e.organizer { e.guests.clear(); e.sync_tokens(); }
-        let writable = |id: &str| cals.iter().any(|c| c["id"] == id && ce::writable(c, false));
-        if e.cals.get(e.cal).is_some_and(|c| !writable(&c.0)) {
-            e.cals.remove(e.cal);
-            e.cal = cals.iter().find(|c| c["isDefault"] == true).and_then(|c| e.cals.iter().position(|x| Some(x.0.as_str()) == c["id"].as_str())).unwrap_or(0);
-        }
+        // Editor::edit keeps the event's account only and names a read-only calendar; a new event
+        // takes the writable ones of every account
+        e.cals = Editor::base(cals, e.me.clone()).cals;
+        e.cal = e.cals.iter().position(|c| c.0 == cal_id)
+            .or_else(|| cals.iter().find(|c| c["isDefault"] == true).and_then(|c| e.cals.iter().position(|x| Some(x.0.as_str()) == c["id"].as_str())))
+            .unwrap_or(0);
+        if organizes { let me = e.me.clone(); e.guests.retain(|g| !me.iter().any(|m| m.eq_ignore_ascii_case(g.email.trim()))); } else { e.guests.clear(); }
+        e.sync_tokens();
         e.event = None;
         e.occ = None;
         e.occ_id = None;
@@ -345,6 +349,10 @@ impl Editor {
 
     /// Whether this editor makes a new event (a new one or a copy) rather than changing one.
     pub fn is_new(&self) -> bool { self.event.is_none() }
+
+    /// The calendars the editor's list offers (tests).
+    #[cfg(test)]
+    pub fn calendar_ids(&self) -> Vec<String> { self.cals.iter().map(|c| c.0.clone()).collect() }
 
     pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
     pub fn notes_focused(&self) -> bool { self.focus == Foc::Notes }

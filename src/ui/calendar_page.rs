@@ -1663,7 +1663,7 @@ impl Page {
         if mine {
             let others = self.move_targets(&o.calendar);
             v.push(Item::new(CtxAct::MoveMenu(id.clone()), "&Move to calendar\u{2026}").icon(icons::MOVE_TO).enabled(!others.is_empty()).sep().into());
-            v.push(Item::new(CtxAct::ColorMenu(id.clone()), "C&olour\u{2026}").icon(icons::PALETTE).into());
+            v.push(Item::new(CtxAct::ColorMenu(id.clone()), "Co&lour\u{2026}").icon(icons::PALETTE).into());
             v.push(Item::new(CtxAct::Delete(id), "&Delete\u{2026}").icon(icons::DELETE).hint("Del").sep().danger());
         }
         v
@@ -1928,6 +1928,9 @@ mod tests {
         let labels: Vec<String> = menu.items.iter().map(|i| i.label.replace('&', "")).collect();
         assert_eq!(labels, ["Open", "Edit\u{2026}", "Duplicate\u{2026}", "Accept", "Maybe", "Decline", "Move to calendar\u{2026}", "Colour\u{2026}", "Delete\u{2026}"]);
         assert!(menu.is_radio(4) && menu.items[4].checked && !menu.items[3].checked, "the answer given is marked");
+        // no two rows share an access key
+        let keys: Vec<char> = menu.items.iter().filter_map(|i| mdshared_ui::menu::access_key_of(&i.label)).map(|c| c.to_ascii_lowercase()).collect();
+        assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)), "{keys:?}");
         // only the other writable calendars of the event's own account
         let to: Vec<&str> = p.move_targets("a").iter().map(|c| c.id.as_str()).collect();
         assert_eq!(to, ["b"]);
@@ -1990,7 +1993,33 @@ mod tests {
             "g": {"calendarAddress": "mailto:basil@x.org", "roles": {"attendee": true}},
             "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}}}});
         assert!(ced::Editor::duplicate(theirs.clone(), None, &cals, vec!["me@x.org".into()]).form().attendees.is_empty());
-        assert!(!ced::Editor::duplicate(theirs, None, &cals, vec!["ada@x.org".into()]).form().attendees.is_empty());
+        let own = ced::Editor::duplicate(theirs, None, &cals, vec!["ada@x.org".into()]).form();
+        assert_eq!(own.attendees.iter().map(|p| p.email.as_str()).collect::<Vec<_>>(), ["basil@x.org", "me@x.org"]);
+        assert!(own.organizer);
+        // my own event that lists me (by an identity) as a guest: the copy does not invite me
+        let mine = serde_json::json!({"id": "n", "title": "Mine", "start": "2026-11-26T09:30:00", "duration": "PT1H", "calendarIds": {"a": true}, "participants": {
+            "o": {"calendarAddress": "mailto:me@x.org", "roles": {"owner": true, "attendee": true}},
+            "g": {"calendarAddress": "mailto:basil@x.org", "roles": {"attendee": true}},
+            "i": {"calendarAddress": "mailto:Me.Work@x.org", "roles": {"attendee": true}}}});
+        let f = ced::Editor::duplicate(mine, None, &cals, vec!["me@x.org".into(), "me.work@x.org".into()]).form();
+        assert_eq!(f.attendees.iter().map(|p| p.email.as_str()).collect::<Vec<_>>(), ["basil@x.org"]);
+    }
+
+    #[test]
+    fn a_copy_from_a_read_only_shared_calendar_goes_to_a_writable_one_of_any_account() {
+        let rights = |w: bool| serde_json::json!({"mayReadItems": true, "mayWriteAll": w, "mayWriteOwn": w, "mayAddItems": w});
+        let cals = vec![
+            serde_json::json!({"id": "a", "name": "Mine", "isDefault": true, "myRights": rights(true)}),
+            serde_json::json!({"id": "X~r", "name": "Team", "_shared": true, "myRights": rights(false)}),
+            serde_json::json!({"id": "X~w", "name": "Team rw", "_shared": true, "myRights": rights(true)}),
+        ];
+        let ev = serde_json::json!({"id": "X~e", "title": "Read only", "start": "2026-11-26T09:30:00", "duration": "PT1H", "calendarIds": {"X~r": true}});
+        let ed = ced::Editor::duplicate(ev, None, &cals, vec!["me@x.org".into()]);
+        assert_eq!(ed.form().calendar, "a", "the default calendar, not the read-only one");
+        assert_eq!(ed.calendar_ids(), ["a", "X~w"], "every writable calendar, of any account; not the read-only one");
+        // the event's own calendar when it is writable, even in another account
+        let ev = serde_json::json!({"id": "X~f", "title": "Shared rw", "start": "2026-11-26T09:30:00", "duration": "PT1H", "calendarIds": {"X~w": true}});
+        assert_eq!(ced::Editor::duplicate(ev, None, &cals, vec!["me@x.org".into()]).form().calendar, "X~w");
     }
 
     #[test]
