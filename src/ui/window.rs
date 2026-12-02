@@ -2890,7 +2890,9 @@ impl Shell {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
-        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused, hc); }
+        // the composer's caret shows in the automation's background window too (as the search
+        // box's does), for its shots; the pages keep the window's own focus
+        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused || self.background, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         if self.forced == states::Forced::Error {
             let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
@@ -3470,8 +3472,7 @@ impl App for Shell {
                 splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
             }
             if meets(damage, f.content) {
-                // a background (automation) window never has the keyboard but is drawn as if it had
-                let (focused, hc) = (cx.focused() || self.background, cx.high_contrast());
+                let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
