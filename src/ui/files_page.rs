@@ -451,6 +451,46 @@ impl Page {
         self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
     }
 
+    /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
+    /// its place. A toolbar button with its word drawn (narrower than an icon button is not) has
+    /// none.
+    /// Something of the page's own has the keyboard: a rename or new-folder name, the delete
+    /// question, or the move target list. Its menus are the window's.
+    pub fn popup_open(&self) -> bool { self.edit.is_some() || self.confirm.is_some() || self.moving.is_some() }
+
+    pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        self.tip_for(h, *r)
+    }
+
+    /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
+    /// the page's buttons (the window's page-tools stop walks them with the arrows).
+    pub fn tip_targets(&self) -> Vec<(String, String, Rect)> {
+        let mut v: Vec<(String, String, Rect)> = self.hits.iter().filter_map(|(h, r)| self.tip_for(h, *r)).collect();
+        v.sort_by(|a, b| ((a.2.cy() / 24.0).round(), a.2.x).partial_cmp(&((b.2.cy() / 24.0).round(), b.2.x)).unwrap_or(std::cmp::Ordering::Equal));
+        v.dedup_by(|a, b| a.0 == b.0);
+        v
+    }
+
+    fn tip_for(&self, h: &Hit, r: Rect) -> Option<(String, String, Rect)> {
+        use crate::ui::tips::{self as tip, Cmd};
+        let icon_only = r.w <= 36.0;
+        let text = match h {
+            Hit::Tool(Tool::Sort) => format!("Sort by {}", self.sort.0.as_str()),
+            Hit::Tool(Tool::Refresh) => tip::keyed("Refresh", Cmd::FileRefresh),
+            Hit::Tool(Tool::Rename) if icon_only => tip::keyed("Rename", Cmd::FileRename),
+            Hit::Tool(Tool::Delete) if icon_only => tip::keyed("Delete", Cmd::FileDelete),
+            Hit::Tool(Tool::More) => "More actions".into(),
+            Hit::Tool(t) if icon_only => t.label().to_string(),
+            Hit::View(true) => "Grid view".into(),
+            Hit::View(false) => "List view".into(),
+            Hit::Info => (if self.details { "Hide details" } else { "Show details" }).into(),
+            Hit::CloseDetails => "Close details".into(),
+            _ => return None,
+        };
+        Some((format!("{h:?}"), text, r))
+    }
+
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         let h = self.hit(x, y);
         let changed = h != self.hover;

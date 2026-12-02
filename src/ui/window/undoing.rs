@@ -61,7 +61,13 @@ impl Shell {
     pub(super) fn undo_last(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         let send_live = self.undo.as_ref().is_some_and(|u| Instant::now() < u.until);
         match self.undo_stack.pop(Instant::now(), send_live) {
-            Some((_, Entry::Send)) => self.undo_send(cx),
+            Some((_, Entry::Send)) => {
+                let r = self.undo_send(cx);
+                // the draft being written could not be parked (`undo_send` keeps the send held):
+                // the send stays the newest thing Ctrl+Z reaches
+                if self.undo.as_ref().is_some_and(|u| Instant::now() < u.until) { self.undo_stack.push(Entry::Send, Instant::now()); }
+                r
+            }
             Some((seq, Entry::Mail(u))) => { self.undo_mail(cx, seq, u); true }
             None => false,
         }

@@ -295,8 +295,12 @@ fn catch_all_identity(emails: &[String], received: &[String]) -> Option<(usize, 
 fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, match_mode: &str) -> Option<(usize, Option<(String, String)>)> {
     let emails: Vec<String> = ids.iter().map(|i| i["email"].as_str().unwrap_or("").trim().to_lowercase()).collect();
     if let Some((name, email)) = &r.draft_from {
-        // a draft keeps its sender: the identity with that address, else a From override
-        return match reply_identity(ids, std::slice::from_ref(email)).filter(|&i| emails[i] == email.trim().to_lowercase()) {
+        // a draft keeps its sender: the identity with that name and address (two identities may
+        // share an address), else the one with that address, else a From override
+        let want = email.trim().to_lowercase();
+        let named = ids.iter().position(|i| i["email"].as_str().unwrap_or("").trim().to_lowercase() == want && i["name"].as_str().unwrap_or("").trim() == name.trim());
+        if let Some(i) = named.filter(|_| !name.trim().is_empty()) { return Some((i, None)); }
+        return match reply_identity(ids, std::slice::from_ref(email)).filter(|&i| emails[i] == want) {
             Some(i) => Some((i, None)),
             None if email.contains('@') => {
                 let anchor = emails.iter().position(|e| domain_of(e) == domain_of(email)).unwrap_or(0);
@@ -365,6 +369,35 @@ pub fn from_address(from_index: i32) -> String {
     from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or_else(|| from.trim().to_string())
 }
 
+/// Where a From the user chose (`addr`, its address) is in a freshly read identity list: the
+/// identity with that address, wherever the list now puts it; `None` when no identity has it
+/// any more (then the reply's own pick applies, and the From row says so). Addresses compare
+/// without case.
+pub fn chosen_index(list: &[String], addr: &str) -> Option<usize> {
+    let want = addr.trim().to_lowercase();
+    if want.is_empty() { return None; }
+    list.iter().position(|x| {
+        let e = x.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim()).unwrap_or(x.trim());
+        e.to_lowercase() == want
+    })
+}
+
+/// The chosen identity in a freshly read list: by its server id (`id`, in `ids`) when it is
+/// still there, which tells apart two identities that share one address; else by its address
+/// (`chosen_index`); `None` when neither is found.
+pub fn chosen_identity(list: &[String], ids: &[String], id: &str, addr: &str) -> Option<usize> {
+    (!id.is_empty()).then(|| ids.iter().position(|x| x == id)).flatten().filter(|i| *i < list.len()).or_else(|| chosen_index(list, addr))
+}
+
+/// `chosen_identity` over the identities read now.
+pub fn identity_by(id: &str, addr: &str) -> Option<usize> {
+    let (list, ids) = ST.with(|s| { let s = s.borrow(); (s.identities.clone(), s.identity_ids.clone()) });
+    chosen_identity(&list, &ids, id, addr)
+}
+
+/// The server id of identity `i` of the list read now ("" when unknown).
+pub fn identity_id_at(i: usize) -> String { ST.with(|s| s.borrow().identity_ids.get(i).cloned().unwrap_or_default()) }
+
 /// Set (or with "" remove) the sub-address tag of the message being written.
 pub fn set_sub_tag(tag: &str) {
     ST.with(|s| s.borrow_mut().sub_tag = tag.to_string());
@@ -418,11 +451,17 @@ pub fn from_override_start(from_index: i32) -> (String, String) {
     }
 }
 
-/// A new composer: forget the previous one's state (the identity list stays) and its confirmed
+/// A new composer: forget the previous one's state (the identity list stays: its addresses, ids,
+/// names and signatures together, so an identity is found again by its id) and its confirmed
 /// send warnings. Autosave is reset by the caller (`autosave::reset_leftover` when a save is
 /// still in flight).
 pub fn reset() {
-    ST.with(|s| { let ids = s.borrow().identities.clone(); *s.borrow_mut() = State { identities: ids, ..Default::default() }; });
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let keep = (std::mem::take(&mut s.identities), std::mem::take(&mut s.identity_ids), std::mem::take(&mut s.identity_names), std::mem::take(&mut s.signatures));
+        *s = State::default();
+        (s.identities, s.identity_ids, s.identity_names, s.signatures) = keep;
+    });
     clear_acks();
     rte::set_doc(Doc::default());
 }
@@ -669,6 +708,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             answering: s.answering.clone(),
             forwarding: s.forwarding,
             replaces_draft: s.draft_id.clone(),
+            identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             hold_seconds: 0,
             send_at: None,
             read_receipt: f.read_receipt,
@@ -708,7 +748,7 @@ pub fn content_key(f: &Fields) -> u64 {
     let o = outgoing(f);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
-    (&o.from_override, &o.sub_address).hash(&mut h);
+    (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
     (&o.keywords, o.read_receipt, o.priority).hash(&mut h);
     h.finish()
@@ -1022,6 +1062,30 @@ pub fn save_step(close: bool, key: u64) -> SaveStep {
 /// something (a recipient, a subject, text or an attachment).
 pub fn worth_autosaving(f: &Fields) -> bool {
     if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) { return false; }
+    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
+        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
+}
+
+/// What settling the identity (the list just read) does to the autosave's view of a composer
+/// nothing was typed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// The server's copy (if any) already has this From: the new content counts as unedited and
+    /// as saved.
+    Rebase,
+    /// The last save went out with no From (the server chose the identity): leave the baseline
+    /// and the saved content as they are, so the new From is a change the next save writes.
+    SaveAgain,
+}
+
+pub fn settle_after_identities(saved_without_from: bool) -> Settle {
+    if saved_without_from { Settle::SaveAgain } else { Settle::Rebase }
+}
+
+/// Whether the composer holds anything worth keeping on this machine (`recovery`): a recipient,
+/// a subject, text or an attachment. Unlike `worth_autosaving` it does not wait for inline images
+/// still uploading: the words are kept meanwhile.
+pub fn worth_keeping(f: &Fields) -> bool {
     !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
         && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
@@ -1455,6 +1519,48 @@ pub fn snapshot() -> Snapshot { ST.with(|s| Snapshot(s.borrow().clone())) }
 
 pub fn restore(snap: Snapshot) { ST.with(|s| *s.borrow_mut() = snap.0); }
 
+impl Snapshot {
+    /// The server draft this state saves over (a parked draft's, `parked`).
+    pub fn draft_id(&self) -> Option<&str> { self.0.draft_id.as_deref() }
+    /// A save of the parked draft stored it as `id`: the next save replaces that one.
+    pub fn set_draft_id(&mut self, id: &str) { self.0.draft_id = Some(id.to_string()); }
+    /// Files that finished uploading after the composer was parked go into its state.
+    pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.attachments.extend(v); }
+    pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
+}
+
+/// What a recovered draft (`recovery`) brings back of `compose`'s state: its threading, its
+/// uploaded attachments and the server draft it saves over. Everything else starts as a new
+/// composer's would; the identities are read again when it opens.
+pub struct Recovered {
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
+    pub answering: Option<String>,
+    pub forwarding: bool,
+    pub attachments: Vec<Attachment>,
+    pub draft_id: Option<String>,
+}
+
+/// Sets `compose`'s state to a recovered draft's (the open composer's, if any, must be put
+/// aside with `snapshot` first and given back with `restore`).
+pub fn set_recovered(r: Recovered) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let ids = (s.identities.clone(), s.identity_ids.clone(), s.identity_names.clone(), s.signatures.clone());
+        *s = State::default();
+        (s.identities, s.identity_ids, s.identity_names, s.signatures) = ids;
+        s.kind_new = r.answering.is_none() && !r.forwarding;
+        s.in_reply_to = r.in_reply_to;
+        s.references = r.references;
+        s.answering = r.answering;
+        s.forwarding = r.forwarding;
+        s.attachments = r.attachments;
+        s.draft_id = r.draft_id;
+        // the text already holds its signature
+        s.sig_done = true;
+    });
+}
+
 /// Forget the identity list (another account's, or one about to be read again).
 pub fn clear_identities() {
     ST.with(|s| { let mut s = s.borrow_mut(); s.identities.clear(); s.identity_ids.clear(); s.identity_names.clear(); s.signatures.clear(); });
@@ -1726,5 +1832,159 @@ mod mention_tests {
         assert_eq!(mention_apply("Hi @ad", 3, 6, "Ada"), ("Hi @Ada ".to_string(), 8));
         assert_eq!(mention_apply("Hi @ad, ok", 3, 6, "Ada"), ("Hi @Ada , ok".to_string(), 8));
         assert_eq!(mention_apply("Hi @ad ok", 3, 6, "Ada"), ("Hi @Ada ok".to_string(), 8));
+    }
+}
+
+#[cfg(test)]
+mod parked_state_tests {
+    use super::*;
+
+    /// A file that finished uploading after its composer was parked goes into the parked
+    /// state, and a save of that state (after a resume) carries it.
+    #[test]
+    fn a_late_attachment_reaches_the_parked_state_and_its_next_save() {
+        reset();
+        add_attachments(vec![Attachment { blob_id: "b1".into(), name: "one.pdf".into(), mime: "application/pdf".into(), size: 3 }]);
+        let mut snap = snapshot();
+        reset();
+        assert!(attachment_rows().is_empty(), "the next composer starts clean");
+        snap.add_attachments(vec![Attachment { blob_id: "b2".into(), name: "two.png".into(), mime: "image/png".into(), size: 4 }]);
+        assert_eq!(snap.attachment_count(), 2);
+        restore(snap);
+        let o = outgoing(&Fields::default());
+        assert_eq!(o.attachments.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), vec!["b1", "b2"]);
+        reset();
+    }
+
+    /// A From chosen by address keeps its identity when the list is read again in another order,
+    /// and is let go when that identity is gone.
+    #[test]
+    fn a_chosen_from_follows_its_address_through_a_reload() {
+        let before = vec!["Robin <robin@example.com>".to_string(), "Work <robin@work.example>".to_string()];
+        assert_eq!(chosen_index(&before, "robin@work.example"), Some(1));
+        // an identity inserted before it: the index moves with it
+        let inserted = vec!["New <new@example.com>".to_string(), before[0].clone(), before[1].clone()];
+        assert_eq!(chosen_index(&inserted, "Robin@Work.Example"), Some(2));
+        // the identity removed: nothing matches (the window falls back and says so)
+        let removed = vec![before[0].clone()];
+        assert_eq!(chosen_index(&removed, "robin@work.example"), None);
+        assert_eq!(chosen_index(&before, ""), None);
+        assert_eq!(chosen_index(&["bare@example.com".to_string()], "bare@example.com"), Some(0));
+        // two identities on one address (Alice Test, Alice Sales): the id tells them apart
+        let shared = vec!["Alice Test <alice@x>".to_string(), "Alice Sales <alice@x>".to_string()];
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(chosen_identity(&shared, &ids, "b", "alice@x"), Some(1));
+        let swapped = vec![shared[1].clone(), shared[0].clone()];
+        assert_eq!(chosen_identity(&swapped, &["b".to_string(), "a".to_string()], "b", "alice@x"), Some(0));
+        // the id gone, the address still served: that identity
+        assert_eq!(chosen_identity(&shared[..1], &ids[..1], "b", "alice@x"), Some(0));
+        assert_eq!(chosen_identity(&shared[..1], &ids[..1], "z", "other@x"), None);
+    }
+
+    /// Typing in the body alone changes the autosave's quick fingerprint: the body reaches the
+    /// editor through `rte::set_doc`, which used to reset the version, so body-only edits went
+    /// unsaved (and unrecovered) until another field changed.
+    #[test]
+    fn a_body_only_edit_moves_the_quick_fingerprint() {
+        let f = Fields { to: "a@b.c".into(), ..Default::default() };
+        rte::set_doc(rte::model::Doc::from_text("first"));
+        let a = cheap_key(&f);
+        rte::set_doc(rte::model::Doc::from_text("first and more"));
+        let b = cheap_key(&f);
+        assert_ne!(a, b);
+        rte::set_doc(rte::model::Doc::default());
+    }
+
+    /// A composer opened and closed earlier this session leaves the identity list read; a
+    /// recovered draft restored then finds its identity by id (not by its old place): `reset`
+    /// kept the ids with the addresses.
+    #[test]
+    fn a_restore_after_an_earlier_composer_finds_the_identity_by_id() {
+        let ids = vec![
+            serde_json::json!({"id": "n", "name": "New", "email": "alice@x.test"}),
+            serde_json::json!({"id": "b", "name": "Alice Test", "email": "alice@x.test"}),
+            serde_json::json!({"id": "c", "name": "Alice Sales", "email": "alice@x.test"}),
+        ];
+        set_identities("nobody@login.test", "", &ids, &ReplyFrom::default());
+        reset();
+        assert_eq!(ST.with(|s| s.borrow().identity_ids.len()), 3, "reset keeps the ids with the list");
+        set_recovered(Recovered { in_reply_to: vec![], references: vec![], answering: None, forwarding: false, attachments: vec![], draft_id: None });
+        let i = identity_by("c", "alice@x.test").unwrap();
+        assert_eq!(identity_id_at(i), "c");
+        assert_eq!(from_list()[i], "Alice Sales <alice@x.test>");
+        reset();
+        clear_identities();
+    }
+
+    /// Switching between two identities that share an address is an edit (autosave, Close and
+    /// parking see it), and a reopened draft takes the identity named in its From.
+    #[test]
+    fn two_identities_on_one_address_are_told_apart() {
+        let ids = vec![
+            serde_json::json!({"id": "b", "name": "Alice Test", "email": "alice@x.test"}),
+            serde_json::json!({"id": "c", "name": "Alice Sales", "email": "alice@x.test"}),
+        ];
+        reset();
+        set_identities("nobody@login.test", "", &ids, &ReplyFrom::default());
+        let test = identity_by("b", "").unwrap();
+        let sales = identity_by("c", "").unwrap();
+        let f = |i: usize| Fields { to: "bob@x.test".into(), from_index: i as i32, ..Default::default() };
+        assert_ne!(content_key(&f(test)), content_key(&f(sales)), "the identity is part of the content");
+        // reopening a draft written as Alice Sales: that identity, not the first on the address
+        let reply = ReplyFrom { draft_from: Some(("Alice Sales".into(), "alice@x.test".into())), ..Default::default() };
+        let (idx, over) = set_identities("nobody@login.test", "", &ids, &reply);
+        assert_eq!(identity_id_at(idx), "c");
+        assert!(over.is_none());
+        let reply = ReplyFrom { draft_from: Some(("Alice Test".into(), "alice@x.test".into())), ..Default::default() };
+        assert_eq!(identity_id_at(set_identities("nobody@login.test", "", &ids, &reply).0), "b");
+        // a name no identity has: the first with the address, as before
+        let reply = ReplyFrom { draft_from: Some(("Someone".into(), "alice@x.test".into())), ..Default::default() };
+        assert!(set_identities("nobody@login.test", "", &ids, &reply).1.is_none());
+        reset();
+        clear_identities();
+    }
+
+    /// A reply parked (or autosaved) before the identities came was saved with no From, so the
+    /// server put its first identity on it. When the list arrives and picks the alias the mail
+    /// was sent to, that From must still be saved: the autosave stays due and Close saves, where
+    /// a draft whose saved copy already had its From is not saved again.
+    #[test]
+    fn a_from_settled_after_a_from_less_save_is_still_saved() {
+        let (before, after) = (11u64, 12u64);
+        // the copy on the server was saved before the identities: content `before`
+        crate::autosave::reset();
+        crate::autosave::start(before, 1, true);
+        assert_eq!(settle_after_identities(true), Settle::SaveAgain);
+        // nothing moves: the settled From (`after`) is due and not "already saved"
+        assert!(crate::autosave::due(after, Some(before), Some(before), crate::autosave::QUIET, false));
+        assert!(!crate::autosave::is_saved(after));
+        // a draft reopened with its own From: rebased, nothing to save
+        crate::autosave::reset();
+        crate::autosave::start(before, 1, true);
+        assert_eq!(settle_after_identities(false), Settle::Rebase);
+        crate::autosave::rebase(after);
+        assert!(crate::autosave::is_saved(after));
+        assert!(crate::autosave::unedited(after));
+        crate::autosave::reset();
+    }
+
+    /// A recovered draft's state: its threading, files and draft id, the identities kept.
+    #[test]
+    fn a_recovered_draft_gets_its_threading_and_keeps_the_identities() {
+        reset();
+        ST.with(|s| s.borrow_mut().identities = vec!["Robin <robin@example.com>".into()]);
+        set_recovered(Recovered {
+            in_reply_to: vec!["<m1@x>".into()], references: vec!["<m0@x>".into(), "<m1@x>".into()], answering: Some("e1".into()),
+            forwarding: false, attachments: vec![Attachment { blob_id: "b9".into(), ..Default::default() }], draft_id: Some("d3".into()),
+        });
+        let o = outgoing(&Fields::default());
+        assert_eq!(o.in_reply_to, vec!["<m1@x>".to_string()]);
+        assert_eq!(o.answering.as_deref(), Some("e1"));
+        assert_eq!(o.replaces_draft.as_deref(), Some("d3"));
+        assert_eq!(o.attachments.len(), 1);
+        assert_eq!(o.from, "robin@example.com");
+        assert!(!is_new_message());
+        reset();
+        ST.with(|s| s.borrow_mut().identities.clear());
     }
 }

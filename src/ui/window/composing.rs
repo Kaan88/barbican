@@ -19,8 +19,9 @@ const QUIT_AGAIN: Duration = Duration::from_secs(60);
 /// The status line while a sent message can be taken back (the Undo link follows it).
 const SENT_LINE: &str = "Message sent.";
 
-/// What an inline reply says when the list, a folder or the search is used under it.
-pub(super) const INLINE_FIRST: &str = "Send or close the reply first.";
+/// What an inline reply says when the list, a folder or the search is used under it and the
+/// reply cannot be parked this moment (it is sending or saving).
+pub(super) const INLINE_FIRST: &str = "Wait for the reply to finish sending or saving.";
 
 /// Whether the guard is up: an inline reply in the Mail view, and no overlay of the composer
 /// (the Files picker is centred over the whole content area, the list's part of it included).
@@ -41,6 +42,24 @@ pub(super) fn inline_blocks_key(focus: Option<Fid>, name: &KeyName) -> bool {
     focus.is_some_and(inline_skips)
         || (matches!(name, KeyName::Char('/'))
             && !matches!(focus, Some(Fid::Comp(CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr))))
+}
+
+/// The identities were read again: a From the user chose is found by its address (`from_addr`)
+/// wherever the list now puts it; when no identity has that address any more the choice is let
+/// go (the caller applies the reply's own pick) and the From row says so. A choice made before
+/// any address was known keeps its place.
+pub(super) fn keep_chosen_from(k: &mut Composer, fallback: usize) {
+    if !k.from_chosen || (k.from_addr.is_empty() && k.from_id.is_empty()) { return; }
+    match compose::identity_by(&k.from_id, &k.from_addr) {
+        Some(i) => { k.from_index = i; k.from_id = compose::identity_id_at(i); k.from_note = None; }
+        None => {
+            k.from_note = Some(format!("{} is no longer one of your sending addresses", k.from_addr));
+            k.from_chosen = false;
+            k.from_addr.clear();
+            k.from_id.clear();
+            k.from_index = fallback;
+        }
+    }
 }
 
 /// A message just sent and held by the server: Undo takes it back until `until`.
@@ -109,15 +128,12 @@ impl Shell {
         }
     }
 
-    /// A new message (the Compose button, `N`); `to`/`cc`/`bcc`/`subject` from a mailto link.
-    /// One composer at a time: a second one would reset the first's state and drop its text.
+    /// Another composer is asked for while one is open: the open one is parked (`window/dock.rs`:
+    /// saved, and a chip at the foot of the mail view brings it back), so the new one can open.
+    /// True when the open one has to stay (it is sending or saving; the status says so).
     fn composer_busy(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.composer.is_none() { return false; }
-        self.leave_settings();
-        self.status = "Send or close the message you are writing first.".into();
-        if self.view != RailItem::Mail { self.view = RailItem::Mail; }
-        cx.request_redraw_all();
-        true
+        !self.park(cx)
     }
 
     pub(super) fn compose_new(&mut self, cx: &mut Cx<'_, Msg>, to: &str, cc: &str, bcc: &str, subject: &str, body: &str) {
@@ -162,22 +178,29 @@ impl Shell {
         if self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { f.reader } else { f.content }
     }
 
-    /// While an inline reply is open the list, the folders and the search beside it stay out of
-    /// reach (a press or a key there says so): a message opened or a folder switched under a
-    /// reply would leave it beside an unrelated list. True when the event was refused.
+    /// While an inline reply is open, a press or a key for the list, the folders or the search
+    /// beside it parks the reply first (`window/dock.rs`: saved, a chip brings it back) and then
+    /// goes where it was meant to: a message opened or a folder switched under a reply would
+    /// leave it beside an unrelated list. With the full composer, the folders and the search do
+    /// the same. True when the event was refused (the composer could not be parked now).
     pub(super) fn inline_guard(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if !inline_guard_on(self.view == RailItem::Mail, self.composer.as_ref().is_some_and(|k| k.inline.is_some()), self.files.picker.is_some()) { return false; }
+        let inline = self.composer.as_ref().is_some_and(|k| k.inline.is_some());
+        let full = self.composer.is_some() && !inline;
+        if !inline_guard_on(self.view == RailItem::Mail, self.composer.is_some(), self.files.picker.is_some()) { return false; }
         let f = self.frame(cx);
         let focus = self.focus.focused();
+        // the full composer covers the list: only the folders and the search are beside it
+        let list = if full { Rect::default() } else { f.list };
         let hit = match event {
-            Event::Press { x, y, .. } => inline_blocks_press((*x, *y), f.list, f.list_grip, f.side, f.search),
-            Event::Key(kp) => kp.name.as_ref().is_some_and(|n| inline_blocks_key(focus, n)),
+            Event::Press { x, y, .. } => inline_blocks_press((*x, *y), list, f.list_grip, f.side, f.search),
+            Event::Key(kp) if inline => kp.name.as_ref().is_some_and(|n| inline_blocks_key(focus, n)),
             _ => false,
         };
+        if hit && self.park(cx) { return false; }
         if hit {
-            // the keyboard was left where the reply cannot use it: back to the reply's text
+            // it could not be parked now (the status says why): the keyboard goes back to its text
             if focus.is_some_and(inline_skips) { self.focus.focus(Fid::Comp(CPart::Body)); }
-            self.status = INLINE_FIRST.into();
+            if self.status.is_empty() { self.status = INLINE_FIRST.into(); }
             cx.request_redraw_all();
         }
         hit
@@ -191,6 +214,9 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
+        // already parked: it comes back from its slot (one composer per draft)
+        if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d)) { return self.resume(cx, id); }
+        if self.composer.as_ref().is_some_and(|_| compose::snapshot().draft_id() == m["id"].as_str()) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
         let (o, _inline) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
@@ -327,7 +353,7 @@ impl Shell {
 
     /// The identities of the account (the From list), then the From the message calls for and
     /// its signature.
-    fn load_identities(&mut self, reply: compose::ReplyFrom) {
+    pub(super) fn load_identities(&mut self, reply: compose::ReplyFrom) {
         let (login, base) = self.compose_login();
         match &self.session {
             Session::Live { client, .. } => {
@@ -369,22 +395,26 @@ impl Shell {
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
                 let (idx, _) = compose::set_identities(&login, &base, &sh_ids, &reply);
-                if let Some(k) = self.composer.as_mut() { k.from_index = idx; }
+                // a From the user picked (or a parked or recovered draft had) stays, by its address
+                if let Some(k) = self.composer.as_mut() { keep_chosen_from(k, idx); if !k.from_chosen { k.from_index = idx; } }
             }
         }
     }
 
     fn identities_loaded(&mut self, _cx: &mut Cx<'_, Msg>, login: &str, base: &str, ids: &[serde_json::Value], reply: &compose::ReplyFrom) {
         if self.composer.is_none() { return; }
-        let (idx, over) = compose::set_identities(login, base, ids, reply);
+        // whether anything was typed, judged before the list arrives (the identity is part of the
+        // content, so filling the list would itself look like an edit)
         let unedited = {
             let k = self.composer.as_mut().unwrap();
             k.sync_body();
             let f = k.saved_form();
             crate::autosave::unedited(compose::content_key(&f))
         };
+        let (idx, over) = compose::set_identities(login, base, ids, reply);
         let Some(k) = self.composer.as_mut() else { return };
-        // what the user picked meanwhile stays
+        // what the user picked meanwhile (or a parked or recovered draft had) stays, by its address
+        keep_chosen_from(k, idx);
         if !k.from_chosen {
             k.from_index = idx;
             if let Some((name, email)) = &over { k.note = format!("Sending as {name} <{email}>"); k.note_error = false; }
@@ -393,14 +423,25 @@ impl Shell {
         // the signature goes in while nothing is typed (it does not count as an edit)
         if unedited && compose::apply_signature(idx as i32) {
             k.reload_body();
+        }
+        // nor does the identity the system just settled (its id is part of the content): a draft
+        // reopened unchanged is not saved again. But a copy saved before the identities came (a
+        // reply parked or autosaved early) carries the server's pick, not this From: then the
+        // settled From stays a change, and the next autosave (or Close) writes it.
+        if unedited {
+            k.sync_body();
             let f = k.saved_form();
-            crate::autosave::rebase(compose::content_key(&f));
+            match compose::settle_after_identities(k.saved_without_from) {
+                compose::Settle::Rebase => crate::autosave::rebase(compose::content_key(&f)),
+                compose::Settle::SaveAgain => {}
+            }
         }
     }
 
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.composer = None;
+        // sent, discarded, or saved and closed: nothing of it needs recovering
+        if let Some(k) = self.composer.take() { if !k.recovery.is_empty() { self.recovery_done(&k.recovery); } }
         self.timers.cancel(Timer::Autosave);
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
@@ -825,7 +866,7 @@ impl Shell {
                     k.from_override = Some((String::new(), e));
                     k.from_chosen = true;
                 }
-            } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; },
+            } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
         }
         cx.request_redraw_all();
     }
@@ -1002,9 +1043,8 @@ impl Shell {
     pub(super) fn undo_send(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { self.undo = None; return false; }
         if self.undo.is_none() { return false; }
-        // the message comes back into the composer: not over one being written
-        if self.composer.is_some() {
-            self.status = "Close the message you are writing to undo the send.".into();
+        // the message comes back into the composer: the one being written is parked first
+        if self.composer.is_some() && !self.park(cx) {
             cx.request_redraw_all();
             return true;
         }
@@ -1056,6 +1096,8 @@ impl Shell {
                     k.from_index = u.from_index;
                     k.from_override = u.from_override;
                     k.from_chosen = true;
+                    k.from_addr = compose::from_address(u.from_index as i32);
+                    k.from_id = compose::identity_id_at(u.from_index);
                     let gen = k.gen;
                     if let Some(id) = &draft {
                         compose::set_draft_id(id, gen);
@@ -1079,13 +1121,14 @@ impl Shell {
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
-        if crate::autosave::tick_due(key, k.busy == Some("Sending\u{2026}")) && compose::worth_autosaving(&f) {
-            self.compose_save(cx, false);
-        }
+        let due = crate::autosave::tick_due(key, k.busy == Some("Sending\u{2026}")) && compose::worth_autosaving(&f);
+        // while the server lacks it, the text is kept on this machine too (`crate::recovery`)
+        self.recovery_tick(key, &f);
+        if due { self.compose_save(cx, false); }
     }
 
     /// Saves the draft (`close`: then closes the composer).
-    fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
+    pub(super) fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
         if self.compose_offline() { return cx.request_redraw_all(); }
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
@@ -1097,6 +1140,7 @@ impl Shell {
             compose::SaveStep::AlreadySaved => if close { self.composer_gone(cx); self.status = "Draft saved.".into(); },
             compose::SaveStep::Save => {
                 let o = compose::outgoing(&f);
+                k.saved_without_from = o.from.is_empty();
                 let gen = crate::autosave::begin_save(key);
                 if close { k.busy = Some("Saving\u{2026}"); }
                 match &self.session {
@@ -1125,9 +1169,14 @@ impl Shell {
     }
 
     fn saved(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, key: u64, r: Result<String, String>, close: bool) {
+        // the composer was parked while this save ran: its slot takes the answer
+        if self.park_route(cx, gen, key, &r) { return; }
         let ok = match &r { Ok(id) => compose::set_draft_id(id, gen), Err(_) => false };
         if r.is_err() { compose::note_save_failed(); }
         let queued = crate::autosave::finish(gen, ok.then_some(key));
+        // the server holds what the recovery store keeps: its entry goes now, not at the next tick
+        // (a crash in between would offer back a draft that is already in Drafts)
+        if ok { self.recovery_saved(key); }
         if let Some(k) = self.composer.as_mut() {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {
@@ -1160,7 +1209,7 @@ impl Shell {
     }
 
     /// Discard: the composer goes, and its saved draft with it.
-    fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
         if crate::autosave::in_flight() {
             crate::autosave::queue(crate::autosave::Queued::Discard);
             if let Some(k) = self.composer.as_mut() { k.busy = Some("Discarding\u{2026}"); }
@@ -1188,16 +1237,13 @@ impl Shell {
                 let c = client.clone();
                 let gen = crate::autosave::gen();
                 if let Some(k) = self.composer.as_mut() { k.note = "Uploading\u{2026}".into(); k.note_error = false; }
+                self.dock.upload_started(gen);
                 std::thread::spawn(move || {
                     let (atts, err) = compose::upload_files(&c, files);
                     post::hop(move |sh, cx| {
-                        // only into the composer it was picked for
-                        if !sh.is_live(&c) || sh.composer.as_ref().is_none_or(|k| k.gen != gen) || crate::autosave::gen() != gen { return; }
-                        compose::add_attachments(atts);
-                        if let Some(k) = sh.composer.as_mut() {
-                            match err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() }
-                        }
-                        cx.request_redraw_all();
+                        // into the composer it was picked for, open or parked (`window/dock.rs`)
+                        if !sh.is_live(&c) { return; }
+                        sh.attachments_landed(cx, gen, atts, err);
                     });
                 });
             }
@@ -1228,11 +1274,21 @@ impl Shell {
         if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return cx.exit(); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
-        let keep = self.composer.as_ref().is_some_and(|k| !k.is_blank() || k.busy.is_some()) && online;
-        if !keep { return cx.exit(); }
+        let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() });
+        // parked drafts the server does not hold yet are saved and waited for as well
+        let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
+        if plan == crate::parked::Quit::Exit { return cx.exit(); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
+        self.park_quit(cx);
+        if let crate::parked::Quit::WaitParked { close_blank } = plan {
+            // a blank composer would hold the quit until it times out: it goes now (as Close)
+            if close_blank { self.compose_discard(cx); }
+            self.status = "Saving the drafts before quitting\u{2026}".into();
+            self.quit_when_done(cx);
+            return cx.request_redraw_all();
+        }
         if let Some(b) = busy {
             // a send, save or discard runs (or a send waits behind a save): it finishes the quit;
             // a save now would replace a queued send
@@ -1245,13 +1301,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Quitting and the composer is gone (saved, or nothing to keep): quit now.
-    fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting && self.composer.is_none() { cx.exit(); }
+    /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
+    /// the server: quit now.
+    pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { cx.exit(); }
     }
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.
-    fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
+    pub(super) fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
         self.comp.quitting = false;
         self.comp.quit_anyway = Some(Instant::now() + QUIT_AGAIN);
         self.timers.cancel(Timer::QuitWait);
@@ -1265,15 +1322,6 @@ impl Shell {
     }
 
     // ---------------- drawing and automation ----------------
-
-    /// The "•••" pill's tooltip, under the pointer.
-    pub(super) fn draw_comp_tip(&self, p: &mut Painter, w: f32, h: f32) {
-        let Some(Target::Comp(CPart::Quote)) = self.hover else { return };
-        let Some(k) = self.composer.as_ref() else { return };
-        let Some(r) = k.rect(CPart::Quote) else { return };
-        let b = Bubble::tip(p, k.quote_tip(), r, w, h);
-        crate::ui::elevation::tip(p, &b, &self.col.pal);
-    }
 
     pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
         let cols = self.col;
@@ -1424,6 +1472,11 @@ impl Shell {
                 "ok".into()
             }
             "from" => { self.composer_act(cx, CPart::From); "ok".into() }
+            // the From menu's identity `N`, as a click on it would choose it (the live checks)
+            "from-pick" => match arg.parse::<usize>() {
+                Ok(i) => { self.compose_from(cx, i); format!("ok {}", compose::from_list().get(i).cloned().unwrap_or_default()) }
+                Err(_) => "usage: composer from-pick N".into(),
+            },
             "override" => {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 if arg.is_empty() { k.open_override(); cx.request_redraw_all(); return "ok".into(); }
@@ -1475,6 +1528,36 @@ impl Shell {
 mod tests {
     use super::*;
 
+    fn ids(list: &[(&str, &str)]) -> Vec<serde_json::Value> {
+        list.iter().map(|(id, e)| serde_json::json!({"id": id, "name": "", "email": e, "textSignature": "", "htmlSignature": ""})).collect()
+    }
+
+    /// A parked or recovered draft keeps the identity it was written from by its address when
+    /// the identities are read again: one inserted before it moves it, one removed lets the
+    /// choice go with a note in the From row.
+    #[test]
+    fn a_chosen_from_survives_a_reload_by_address() {
+        let reply = compose::ReplyFrom::default();
+        compose::set_identities("nobody@login.test", "", &ids(&[("i1", "robin@example.com"), ("i2", "robin@work.example")]), &reply);
+        let mut k = Composer::new("Reply", "", &compose::Opening::default());
+        k.from_index = compose::identity_by("", "robin@work.example").unwrap();
+        k.from_chosen = true;
+        k.from_addr = "robin@work.example".into();
+        // an identity inserted before it
+        let (idx, _) = compose::set_identities("nobody@login.test", "", &ids(&[("i0", "new@example.com"), ("i1", "robin@example.com"), ("i2", "robin@work.example")]), &reply);
+        keep_chosen_from(&mut k, idx);
+        assert!(k.from_chosen);
+        assert_eq!(compose::from_address(k.from_index as i32), "robin@work.example");
+        assert!(k.from_note.is_none());
+        // the identity removed: the choice goes, the reply's pick applies and the row says why
+        let (idx, _) = compose::set_identities("nobody@login.test", "", &ids(&[("i1", "robin@example.com")]), &reply);
+        keep_chosen_from(&mut k, idx);
+        assert!(!k.from_chosen);
+        assert_eq!(k.from_index, idx);
+        assert!(k.from_note.as_deref().is_some_and(|n| n.contains("robin@work.example")));
+        compose::clear_identities();
+    }
+
     #[test]
     fn an_inline_reply_refuses_presses_on_the_list_the_folders_and_the_search() {
         let (list, grip, side, search) = (Rect::new(285.0, 40.0, 380.0, 760.0), Rect::new(663.0, 40.0, 6.0, 760.0), Rect::new(50.0, 40.0, 235.0, 760.0), Some(Rect::new(294.0, 5.0, 520.0, 30.0)));
@@ -1510,6 +1593,6 @@ mod tests {
     fn the_focus_order_of_an_inline_reply_leaves_out_the_list_the_folders_and_the_search() {
         for id in [Fid::List, Fid::Tree, Fid::Search, Fid::ListHead(HeadPart::Refresh)] { assert!(inline_skips(id), "{id:?}"); }
         for id in [Fid::Reader, Fid::Compose, Fid::Comp(CPart::Body), Fid::Comp(CPart::PopOut), Fid::Fold] { assert!(!inline_skips(id), "{id:?}"); }
-        assert_eq!(INLINE_FIRST, "Send or close the reply first.");
+        assert_eq!(INLINE_FIRST, "Wait for the reply to finish sending or saving.");
     }
 }

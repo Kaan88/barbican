@@ -219,6 +219,11 @@ impl Shell {
         self.toasts.undo_keys.iter().filter_map(|(k, seq)| self.toasts.stack.current().find(|(c, _)| c == k).map(|(_, t)| (t.text().to_string(), *seq))).collect()
     }
 
+    /// The close button of toast `key`, as last drawn (its tooltip's anchor).
+    pub(super) fn toasts_close_rect(&self, key: u64) -> Option<Rect> {
+        self.toasts.hits.iter().find(|(k, _)| *k == key).and_then(|(_, rt)| rt.close)
+    }
+
     /// Whether anything of the toasts is on screen or on its way.
     pub(super) fn toasts_shown(&self) -> bool { !self.toasts.stack.is_empty() }
 }

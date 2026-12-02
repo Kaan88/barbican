@@ -151,6 +151,16 @@ pub struct Composer {
     pub from_override: Option<(String, String)>,
     /// The user picked From: identities read late do not change it.
     pub from_chosen: bool,
+    /// The address of the identity the user chose (or a parked or recovered draft had): a
+    /// reload of the identities finds it by this, not by its place in the list.
+    pub from_addr: String,
+    /// The chosen identity's server id (two identities may share an address).
+    pub from_id: String,
+    /// Said in the From row when the chosen identity is gone after a reload.
+    pub from_note: Option<String>,
+    /// The last save of it went out before the identities were read (no From): the server put
+    /// its own pick on that copy, so settling the identity later is a change still to be saved.
+    pub saved_without_from: bool,
     /// The autosave generation it opened in (late answers for another composer are dropped).
     pub gen: u64,
     /// The committed recipients of To, Cc and Bcc (a comma list, groups in RFC 5322 group
@@ -164,6 +174,8 @@ pub struct Composer {
     /// The send in flight (its autosave generation): an answer after the wait ran out is not
     /// this composer's.
     pub sending: Option<u64>,
+    /// Its name in the draft recovery store (`crate::recovery`), once something was written there.
+    pub recovery: String,
     /// The part that had the keyboard in the last frame (leaving a recipient field commits it).
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
@@ -253,12 +265,17 @@ impl Composer {
             body_dirty: false,
             from_override: None,
             from_chosen: false,
+            from_addr: String::new(),
+            from_id: String::new(),
+            from_note: None,
+            saved_without_from: false,
             gen: 0,
             recip: [crate::chips::commit("", &o.to), crate::chips::commit("", &o.cc), crate::chips::commit("", &o.bcc)],
             armed: None,
             sugg: None,
             find: None,
             sending: None,
+            recovery: String::new(),
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::own_addresses()),
             discard_armed: None,
@@ -1280,6 +1297,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             avatar(p, cols, Rect::new(x0 + 1.0, y + MID - 8.0, 16.0, 16.0), &label, look.high_contrast);
             p.text(Face::Ui, m.text, x0 + 1.0 + 16.0 + 12.0, y + MID, &label, pal.text, tw);
             p.icon(icons::DOWN, 12.0, x0 + 1.0 + 16.0 + 12.0 + tw + 14.0, y + MID, pal.muted);
+            // the identity a draft was written from is gone: the row says it sends from this one
+            if let Some(n) = &c.from_note {
+                let nx = x0 + 1.0 + 16.0 + 12.0 + tw + 30.0;
+                p.text(Face::Ui, m.text_small, nx, y + MID, n, pal.danger, (orr.x - 8.0 - nx).max(0.0));
+            }
         }
         c.parts.push((Part::From, fr));
         y += ROW_H;

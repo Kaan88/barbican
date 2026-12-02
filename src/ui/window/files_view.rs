@@ -360,6 +360,7 @@ impl Shell {
                 let c = client.clone();
                 let gen = crate::autosave::gen();
                 if let Some(k) = self.composer.as_mut() { k.note = "Attaching\u{2026}".into(); k.note_error = false; }
+                self.dock.upload_started(gen);
                 std::thread::spawn(move || {
                     let mut atts = vec![];
                     let mut err = None;
@@ -373,13 +374,9 @@ impl Shell {
                         match res { Ok(b) => atts.push(att(n, b)), Err(e) => { err = Some(format!("{}: {e}", n["name"].as_str().unwrap_or(""))); break; } }
                     }
                     post::hop(move |sh, cx| {
-                        // only into the composer it was picked for
-                        if !sh.is_live(&c) || sh.composer.as_ref().is_none_or(|k| k.gen != gen) || crate::autosave::gen() != gen { return; }
-                        crate::compose::add_attachments(atts);
-                        if let Some(k) = sh.composer.as_mut() {
-                            match err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() }
-                        }
-                        cx.request_redraw_all();
+                        // into the composer it was picked for, open or parked (`window/dock.rs`)
+                        if !sh.is_live(&c) { return; }
+                        sh.attachments_landed(cx, gen, atts, err);
                     });
                 });
             }

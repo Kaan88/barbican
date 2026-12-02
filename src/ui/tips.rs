@@ -1,0 +1,247 @@
+//! Tooltips: one rule for every control that shows an icon and no word. A tip is the control's
+//! name, then its keyboard shortcut ("Archive  E"), shown after a short rest of the pointer
+//! (`DELAY`) or when the keyboard lands on the control, and drawn the same everywhere (`draw`).
+//!
+//! The words and the keys come from one place: a command's key is read from the shortcuts
+//! sheet's own row (`shortcuts::tip_key`), the table the key handler's tests hold to the real
+//! bindings and the palette's hints are checked against, so a tooltip, the sheet and the palette
+//! cannot name different keys. The timing is the toolkit's `tooltip::Tooltip`; the window keeps
+//! one (`window/tips.rs`) and asks each screen what is under the pointer.
+//!
+//! Bulwark: the `title` and `aria-label` of its icon buttons, with the key from
+//! lib/keyboard-shortcuts (`shortcutKeyFor`).
+
+use crate::shortcuts;
+use crate::ui::layout::RailItem;
+use crate::ui::reader_pane::Tool;
+use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::theme::Palette;
+use std::time::Duration;
+
+/// How long the pointer rests on a control before its tip shows (a little under Windows' 500 ms:
+/// the review asked for a short delay; a neighbour's tip still shows at once while one is up).
+pub const DELAY: Duration = Duration::from_millis(400);
+
+/// What separates the name from the key in a tip's text (`draw` greys the key).
+pub const KEY_GAP: &str = "  ";
+
+/// A command a tooltip names a key for: the sheet's row it is (tab, label) and, for a row of
+/// several keys that belong to different buttons, which of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag, Unread, Read, Star,
+    Compose, Refresh, Search, Palette, Help, Send, CloseComposer, Find,
+    /// Ctrl+1..4: the rail's apps.
+    GoApp(usize),
+    CalNew, CalToday, CalNext, CalPrev, CalRefresh,
+    ContactNew, ContactRefresh,
+    FileRename, FileDelete, FileRefresh, FileUp,
+}
+
+impl Cmd {
+    /// Every command, for the test that holds each to a row of the sheet.
+    pub const ALL: [Cmd; 34] = [
+        Cmd::Reply, Cmd::ReplyAll, Cmd::Forward, Cmd::Archive, Cmd::Delete, Cmd::Spam, Cmd::Move, Cmd::Tag, Cmd::Unread, Cmd::Read, Cmd::Star,
+        Cmd::Compose, Cmd::Refresh, Cmd::Search, Cmd::Palette, Cmd::Help, Cmd::Send, Cmd::CloseComposer, Cmd::Find,
+        Cmd::GoApp(0), Cmd::GoApp(1), Cmd::GoApp(2), Cmd::GoApp(3),
+        Cmd::CalNew, Cmd::CalToday, Cmd::CalNext, Cmd::CalPrev, Cmd::CalRefresh,
+        Cmd::ContactNew, Cmd::ContactRefresh,
+        Cmd::FileRename, Cmd::FileDelete, Cmd::FileRefresh, Cmd::FileUp,
+    ];
+
+    /// The sheet's row: (tab, label, which key of the row).
+    fn sheet(self) -> (usize, &'static str, Option<usize>) {
+        match self {
+            Cmd::Reply => (0, "Reply", None),
+            Cmd::ReplyAll => (0, "Reply all", None),
+            Cmd::Forward => (0, "Forward", None),
+            Cmd::Archive => (0, "Archive", None),
+            Cmd::Delete => (0, "Delete", None),
+            Cmd::Spam => (0, "Report spam / Not spam", None),
+            Cmd::Move => (0, "Move to", None),
+            Cmd::Tag => (0, "Tag", None),
+            Cmd::Unread => (0, "Mark as unread", None),
+            Cmd::Read => (0, "Mark as read", None),
+            Cmd::Star => (0, "Toggle star", None),
+            Cmd::Compose => (0, "Compose new email", None),
+            Cmd::Refresh => (0, "Refresh emails", None),
+            Cmd::Search => (0, "Focus search", None),
+            Cmd::Palette => (0, "Open the command palette", None),
+            Cmd::Help => (0, "Show shortcuts", None),
+            Cmd::Send => (0, "Send email", None),
+            Cmd::CloseComposer => (0, "Close the composer", None),
+            Cmd::Find => (0, "Find in the message", None),
+            Cmd::GoApp(i) => (0, "Go to Mail, Calendar, Contacts or Files", Some(i)),
+            Cmd::CalNew => (1, "New event", None),
+            Cmd::CalToday => (1, "Go to today", None),
+            Cmd::CalNext => (1, "Next period", None),
+            Cmd::CalPrev => (1, "Previous period", None),
+            Cmd::CalRefresh => (1, "Refresh", None),
+            Cmd::ContactNew => (2, "New contact", None),
+            Cmd::ContactRefresh => (2, "Refresh", None),
+            Cmd::FileRename => (3, "Rename", None),
+            Cmd::FileDelete => (3, "Delete", None),
+            Cmd::FileRefresh => (3, "Refresh", None),
+            Cmd::FileUp => (3, "Up a folder", None),
+        }
+    }
+
+    /// Its key as a tip writes it; `single_keys`: Settings > Accessibility > Single-key shortcuts.
+    pub fn key_with(self, single_keys: bool) -> Option<String> {
+        let (tab, label, nth) = self.sheet();
+        shortcuts::tip_key(tab, label, nth, single_keys)
+    }
+
+    /// Its key now (the setting read).
+    pub fn key(self) -> Option<String> { self.key_with(crate::settings::bool_pref("singleKeyShortcuts", true)) }
+}
+
+/// A tip's text: the name, and the key when there is one.
+pub fn text(label: &str, key: Option<String>) -> String {
+    match key { Some(k) if !k.is_empty() => format!("{label}{KEY_GAP}{k}"), _ => label.to_string() }
+}
+
+/// A tip naming `label` and the key of `cmd`.
+pub fn keyed(label: &str, cmd: Cmd) -> String { text(label, cmd.key()) }
+
+/// The reader toolbar's tip for `t` (`starred`: the open message is starred, `junk`: it is in Spam).
+pub fn reader_tool(t: Tool, starred: bool, junk: bool) -> String {
+    let cmd = match t {
+        Tool::Reply => Some(Cmd::Reply), Tool::ReplyAll => Some(Cmd::ReplyAll), Tool::Forward => Some(Cmd::Forward),
+        Tool::Archive => Some(Cmd::Archive), Tool::Delete => Some(Cmd::Delete), Tool::Spam => Some(Cmd::Spam),
+        Tool::Move => Some(Cmd::Move), Tool::Tag => Some(Cmd::Tag), Tool::Unread => Some(Cmd::Unread), Tool::Star => Some(Cmd::Star),
+        Tool::Back | Tool::Newer | Tool::Older | Tool::More => None,
+    };
+    let label = match t {
+        Tool::Star if starred => "Remove star",
+        Tool::Spam if junk => "Not spam",
+        Tool::Newer => "Newer message",
+        Tool::Older => "Older message",
+        Tool::Back => "Back to the list",
+        t => t.label(),
+    };
+    text(label, cmd.and_then(Cmd::key))
+}
+
+/// The rail's tip for `item`: the app and its Ctrl+digit, or the button's name.
+pub fn rail(item: RailItem, unread: i64) -> String {
+    match item {
+        RailItem::Mail if unread > 0 => text(&format!("Mail ({unread} unread)"), Cmd::GoApp(0).key()),
+        RailItem::Mail => keyed("Mail", Cmd::GoApp(0)),
+        RailItem::Calendar => keyed("Calendar", Cmd::GoApp(1)),
+        RailItem::Contacts => keyed("Contacts", Cmd::GoApp(2)),
+        RailItem::Files => keyed("Files", Cmd::GoApp(3)),
+        RailItem::Notifications => "Notifications".into(),
+        RailItem::Settings => "Settings".into(),
+        RailItem::Account => "Accounts".into(),
+    }
+}
+
+/// The window's caption buttons (Windows names them so).
+pub fn caption(b: mdshared_ui::chrome::WinButton, maximized: bool) -> String {
+    use mdshared_ui::chrome::WinButton;
+    match b {
+        WinButton::Close => "Close".into(),
+        WinButton::Max if maximized => "Restore down".into(),
+        WinButton::Max => "Maximize".into(),
+        _ => "Minimize".into(),
+    }
+}
+
+/// Where a tip goes beside its control rather than under it: the rail's and the folded strip's
+/// (a tip under a rail button would cover the next one). The window's key names such controls
+/// with this prefix.
+pub const BESIDE: &str = "side:";
+
+/// The tip's frame for `text` at `anchor` in a `win_w` x `win_h` window: under the control (above
+/// when there is no room), or beside it for a `BESIDE` key; always inside the window.
+pub fn place(p: &mut Painter, key: &str, text: &str, anchor: Rect, win_w: f32, win_h: f32) -> Rect {
+    let w = (measure(p, text) + 18.0).min(win_w - 16.0).ceil();
+    let h = 26.0;
+    if key.starts_with(BESIDE) {
+        let x = (anchor.right() + 6.0).min(win_w - w - 8.0).max(8.0);
+        let y = (anchor.cy() - h / 2.0).clamp(4.0, (win_h - h - 4.0).max(4.0));
+        return Rect::new(x.round(), y.round(), w, h);
+    }
+    let x = (anchor.cx() - w / 2.0).clamp(8.0, (win_w - w - 8.0).max(8.0));
+    let mut y = anchor.bottom() + 6.0;
+    if y + h > win_h - 4.0 { y = anchor.y - h - 6.0; }
+    Rect::new(x.round(), y.round(), w, h)
+}
+
+fn split(text: &str) -> (&str, Option<&str>) {
+    match text.split_once(KEY_GAP) { Some((a, b)) => (a, Some(b)), None => (text, None) }
+}
+
+fn measure(p: &mut Painter, text: &str) -> f32 {
+    let (label, key) = split(text);
+    p.measure(Face::Ui, 12.0, label) + key.map(|k| 10.0 + p.measure(Face::Ui, 12.0, k)).unwrap_or(0.0)
+}
+
+/// Draws a tip in `r` (from `place`): the name in the text colour, the key after it muted; the
+/// frame and shadow are the shell's other tips' (`elevation::tip`).
+pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, text: &str) {
+    crate::ui::elevation::mid(p, r, 5.0, pal.dark);
+    p.frame(r, 5.0, pal.popup, pal.popup_line);
+    let (label, key) = split(text);
+    let lw = p.text(Face::Ui, 12.0, r.x + 9.0, r.cy(), label, pal.text, r.w - 18.0);
+    if let Some(k) = key {
+        let x = r.x + 9.0 + lw + 10.0;
+        p.text(Face::Ui, 12.0, x, r.cy(), k, pal.muted, (r.right() - 9.0 - x).max(0.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every command a tip names a key for is a row of the shortcuts sheet with a key: renaming a
+    /// row or dropping a binding breaks this test, not a tooltip.
+    #[test]
+    fn every_tooltip_key_comes_from_a_row_of_the_sheet() {
+        for c in Cmd::ALL {
+            assert!(c.key_with(true).is_some(), "{c:?} has no row with a key on the sheet");
+        }
+        assert_eq!(Cmd::Archive.key_with(true).as_deref(), Some("E"));
+        assert_eq!(Cmd::GoApp(1).key_with(true).as_deref(), Some("Ctrl+2"));
+        assert_eq!(Cmd::Send.key_with(true).as_deref(), Some("Ctrl+Enter"));
+        // single keys off: a single-key command has no key to name
+        assert_eq!(Cmd::Archive.key_with(false), None);
+        assert_eq!(Cmd::Reply.key_with(false).as_deref(), Some("Ctrl+R"));
+    }
+
+    #[test]
+    fn a_tip_is_the_name_then_the_key() {
+        assert_eq!(text("Archive", Some("E".into())), "Archive  E");
+        assert_eq!(text("More actions", None), "More actions");
+        assert_eq!(text("More actions", Some(String::new())), "More actions");
+        assert_eq!(split("Archive  E"), ("Archive", Some("E")));
+        assert_eq!(split("Close"), ("Close", None));
+    }
+
+    /// The palette's single-key hints are keys the sheet lists for the same command: the
+    /// palette, the sheet and the tooltips name one key.
+    #[test]
+    fn the_palette_hints_are_keys_of_the_sheet() {
+        let x = crate::palette::Ctx { app: 0, has_mail: true, single_keys: true, ..Default::default() };
+        let pairs = [("mail:reply", Cmd::Reply), ("mail:reply-all", Cmd::ReplyAll), ("mail:forward", Cmd::Forward), ("mail:archive", Cmd::Archive),
+            ("mail:delete", Cmd::Delete), ("mail:unread", Cmd::Unread), ("mail:star", Cmd::Star), ("mail:spam", Cmd::Spam), ("compose", Cmd::Compose), ("shortcuts", Cmd::Help)];
+        let cmds = crate::palette::commands(&x);
+        for (id, cmd) in pairs {
+            let Some(c) = cmds.iter().find(|c| c.id == id) else { panic!("{id} not in the palette") };
+            if c.shortcut.is_empty() { continue; }
+            let (tab, label, _) = cmd.sheet();
+            let alts = shortcuts::alternatives(shortcuts::sheet_keys(tab, label).unwrap_or(""));
+            // the palette's "a" is Bulwark's unadvertised alias of Shift+R (shortcuts::mail)
+            let ok = alts.iter().any(|a| a == &c.shortcut) || (id == "mail:reply-all" && c.shortcut == "a");
+            assert!(ok, "{id}: the palette says {} and the sheet {alts:?}", c.shortcut);
+        }
+    }
+
+    #[test]
+    fn reader_tips_follow_the_state() {
+        assert!(reader_tool(Tool::Star, true, false).starts_with("Remove star"));
+        assert!(reader_tool(Tool::Spam, false, true).starts_with("Not spam"));
+        assert_eq!(reader_tool(Tool::More, false, false), "More actions");
+    }
+}

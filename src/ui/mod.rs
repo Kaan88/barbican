@@ -49,6 +49,7 @@ pub mod signin;
 pub mod skeleton;
 pub mod states;
 pub mod timers;
+pub mod tips;
 pub mod webview;
 pub mod window;
 

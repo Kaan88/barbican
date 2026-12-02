@@ -295,8 +295,9 @@ impl Shell {
         self.rx.msg = Some(m.clone());
         self.rx.closed.clear();
         self.risky_close();
-        // a line about the message before (a refused link, an action) goes with it
-        self.status.clear();
+        // a line about the message before (a refused link, an action) goes with it; the note that
+        // the reply under it was kept as a draft (`window/dock.rs`) is about this very click: it stays
+        if self.status != super::dock::PARKED_NOTE { self.status.clear(); }
         match &client {
             Some(c) => {
                 let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot());

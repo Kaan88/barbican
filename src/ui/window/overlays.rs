@@ -469,25 +469,44 @@ impl Shell {
             if let Some(last) = secs.last_mut() { last.1.push((label, alts)); }
         }
         secs.retain(|(_, rows)| !rows.is_empty());
-        // three columns, each section into the shortest
-        const ROW: f32 = 30.0;
-        const HEAD: f32 = 28.0;
-        let mut cols: Vec<Vec<usize>> = vec![vec![], vec![], vec![]];
-        let mut hs = [0.0f32; 3];
-        for (i, (_, rows)) in secs.iter().enumerate() {
-            let c = (0..3).min_by(|a, b| hs[*a].partial_cmp(&hs[*b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        // the card's width is known before its height: as many columns as fit at SHEET_COL_MIN,
+        // up to three; every row measured and wrapped to its column, so nothing is cut
+        let pad = overlay::DIALOG_PAD;
+        // the mockup's 860, widening with a large window (fewer rows wrap) up to 1040
+        let card_w = (w * 0.62).clamp(860.0, 1040.0).min(w - 32.0).max(200.0).round();
+        let body_w = card_w - 2.0 * pad;
+        let ncols = sheet_columns(body_w);
+        let cw = ((body_w - (ncols - 1) as f32 * SHEET_GAP) / ncols as f32).floor();
+        let or_w = p.measure(Face::Ui, 12.0, "or") + 12.0;
+        let plans: Vec<Vec<RowPlan>> = secs.iter().map(|(_, rows)| rows.iter().map(|(label, alts)| {
+            let label_w = p.measure(Face::Ui, m.text, label);
+            let alt_w: Vec<f32> = alts.iter().map(|a| alt_width(p, a)).collect();
+            let mut plan = plan_row(label_w, &alt_w, or_w, cw);
+            // a label wider than the whole column wraps (the paragraph's own height)
+            if plan.label_alone && label_w > cw { plan.label_h = p.paragraph_height(Face::Ui, m.text, cw, label).max(SHEET_ROW); }
+            plan
+        }).collect()).collect();
+        // each section into the shortest column
+        let mut cols: Vec<Vec<usize>> = vec![vec![]; ncols];
+        let mut hs = vec![0.0f32; ncols];
+        for (i, rows) in plans.iter().enumerate() {
+            let c = (0..ncols).min_by(|a, b| hs[*a].partial_cmp(&hs[*b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
             cols[c].push(i);
-            hs[c] += HEAD + rows.len() as f32 * ROW + 10.0;
+            hs[c] += SHEET_HEAD + rows.iter().map(RowPlan::height).sum::<f32>() + 10.0;
         }
         let content = hs.iter().cloned().fold(0.0f32, f32::max);
-        let want_h = 24.0 + 32.0 + 16.0 + content.max(80.0) + 24.0 + overlay::DIALOG_FOOTER;
-        let card = overlay::dialog_card(860.0, want_h, w, h);
+        // the tabs go under the title when they would run into the filter field (card-relative:
+        // the field is 220 px left of the 28 px close button, 12 px apart)
+        let tw = p.measure(Face::Semibold, m.text_title, "Keyboard shortcuts");
+        let tab_ws: Vec<f32> = keys::TABS.iter().map(|n| p.measure(Face::Ui, 13.0, n) + 20.0).collect();
+        let below = tabs_below(pad + tw + 20.0, &tab_ws, card_w - pad - 28.0 - 12.0 - 220.0 - 8.0);
+        let want_h = 24.0 + 32.0 + 16.0 + if below { SHEET_TABS_ROW } else { 0.0 } + content.max(80.0) + 24.0 + overlay::DIALOG_FOOTER;
+        let card = overlay::dialog_card(card_w, want_h, w, h);
         s.card = card;
         overlay::draw_backdrop(p, &pal, w, h);
         let footer = crate::ui::elevation::dialog_card(p, &pal, card);
         s.hits.clear();
         // the title row
-        let pad = overlay::DIALOG_PAD;
         let top = card.y + pad;
         p.text(Face::Semibold, m.text_title, card.x + pad, top + 16.0, "Keyboard shortcuts", pal.text, 300.0);
         // the close button, the filter, the tabs
@@ -501,45 +520,52 @@ impl Shell {
         let ta = Rect::new(fr.x + 28.0, fr.y, fr.w - 36.0, fr.h);
         s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, true);
         s.hits.push((SheetHit::Field, fr));
-        // tabs after the title
-        let tw = p.measure(Face::Semibold, m.text_title, "Keyboard shortcuts");
-        let mut x = card.x + pad + tw + 20.0;
+        // tabs after the title; on a narrow card they get a row of their own under it
+        let (mut x, ty) = if below { (card.x + pad - 10.0, top + 2.0 + SHEET_TABS_ROW) } else { (card.x + pad + tw + 20.0, top + 2.0) };
         for (i, name) in keys::TABS.iter().enumerate() {
-            let lw = p.measure(Face::Ui, 13.0, name) + 20.0;
-            let r = Rect::new(x, top + 2.0, lw, 28.0);
-            if x + lw > fr.x - 8.0 { break; }
+            let lw = tab_ws[i];
+            let r = Rect::new(x, ty, lw, 28.0);
             if i == s.tab { p.rbox(r, m.radius, pal.on); } else if s.hover == Some(SheetHit::Tab(i)) { p.rbox(r, m.radius, pal.hover); }
             p.text_center(if i == s.tab { Face::Semibold } else { Face::Ui }, 13.0, r, name, if i == s.tab { pal.text } else { pal.muted });
             s.hits.push((SheetHit::Tab(i), r));
             x += lw + 2.0;
         }
         // the body
-        let body = Rect::new(card.x + pad, top + 32.0 + 16.0, card.w - 2.0 * pad, (footer.y - 16.0 - (top + 48.0)).max(40.0));
+        let body_top = top + 48.0 + if below { SHEET_TABS_ROW } else { 0.0 };
+        let body = Rect::new(card.x + pad, body_top, card.w - 2.0 * pad, (footer.y - 16.0 - body_top).max(40.0));
         s.body = body;
         s.content_h = content;
         s.scroll = s.scroll.clamp(0.0, (content - body.h).max(0.0));
         let old = p.clip(body);
-        let gap = 28.0;
-        let cw = (body.w - 2.0 * gap) / 3.0;
         if secs.is_empty() {
             p.text_center(Face::Ui, m.text, body, "No shortcut matches", pal.muted);
         }
         for (ci, col) in cols.iter().enumerate() {
-            let x0 = body.x + ci as f32 * (cw + gap);
+            let x0 = body.x + ci as f32 * (cw + SHEET_GAP);
             let mut y = body.y - s.scroll;
             for &si in col {
                 let (head, rows) = &secs[si];
-                p.text(Face::Semibold, m.text_label, x0, y + HEAD / 2.0, &head.to_uppercase(), pal.muted, cw);
-                y += HEAD;
-                for (label, alts) in rows {
-                    let row = Rect::new(x0, y, cw, ROW);
+                p.text(Face::Semibold, m.text_label, x0, y + SHEET_HEAD / 2.0, &head.to_uppercase(), pal.muted, cw);
+                y += SHEET_HEAD;
+                for ((label, alts), plan) in rows.iter().zip(&plans[si]) {
                     // single keys grey out while Settings > Accessibility > Single-key shortcuts is off
                     let dim = !single_on && alts.iter().all(|a| keys::is_single_key(a));
                     let ink = if dim { pal.faint } else { pal.text };
-                    let kw = caps_width(p, alts);
-                    p.text(Face::Ui, m.text, row.x, row.cy(), label, ink, (cw - kw - 12.0).max(40.0));
-                    draw_caps(p, &pal, row, alts, dim);
-                    y += ROW;
+                    let first = Rect::new(x0, y, cw, SHEET_ROW);
+                    if plan.label_alone && plan.label_h > SHEET_ROW {
+                        p.paragraph(Face::Ui, m.text, x0, y + (SHEET_ROW - m.text * 1.4) / 2.0, cw, label, ink);
+                    } else {
+                        // the plan leaves the label its whole width: nothing is elided
+                        p.text(Face::Ui, m.text, first.x, first.cy(), label, ink, cw);
+                    }
+                    if let Some(r) = plan.lines.first().filter(|r| !r.is_empty()) { draw_caps(p, &pal, first, &alts[r.clone()], dim, false); }
+                    // the alternatives that did not fit, right-aligned on lines of their own
+                    let mut ly = y + plan.head_h();
+                    for r in plan.lines.iter().skip(1) {
+                        draw_caps(p, &pal, Rect::new(x0, ly, cw, SHEET_WRAP), &alts[r.clone()], dim, r.start > 0);
+                        ly += SHEET_WRAP;
+                    }
+                    y += plan.height();
                 }
                 y += 10.0;
             }
@@ -564,19 +590,87 @@ fn cap_parts(alt: &str) -> Vec<String> {
 
 fn cap_w(p: &mut Painter, text: &str) -> f32 { (p.measure(Face::Ui, 12.0, text) + 14.0).max(24.0).round() }
 
-/// The width the caps of `alts` take.
-fn caps_width(p: &mut Painter, alts: &[String]) -> f32 {
-    let mut w = 0.0;
-    for (i, a) in alts.iter().enumerate() {
-        if i > 0 { w += p.measure(Face::Ui, 12.0, "or") + 12.0; }
-        for part in cap_parts(a) { w += cap_w(p, &part) + 4.0; }
+/// The width one alternative's caps take ("Ctrl + R": two caps and their gaps).
+fn alt_width(p: &mut Painter, alt: &str) -> f32 {
+    cap_parts(alt).iter().map(|part| cap_w(p, part) + 4.0).sum::<f32>() - 4.0
+}
+
+// The sheet's grid: a row is SHEET_ROW high, a wrapped line of keys SHEET_WRAP, a section's
+// heading SHEET_HEAD; columns are SHEET_GAP apart and at least SHEET_COL_MIN wide.
+const SHEET_ROW: f32 = 30.0;
+const SHEET_WRAP: f32 = 26.0;
+const SHEET_HEAD: f32 = 28.0;
+const SHEET_GAP: f32 = 28.0;
+const SHEET_COL_MIN: f32 = 236.0;
+/// The space between a label and its keys.
+const SHEET_LABEL_GAP: f32 = 12.0;
+/// How far the tabs drop when they get a row of their own.
+const SHEET_TABS_ROW: f32 = 36.0;
+
+/// How many columns a body `w` wide holds: up to three, none narrower than SHEET_COL_MIN.
+fn sheet_columns(w: f32) -> usize {
+    (((w + SHEET_GAP) / (SHEET_COL_MIN + SHEET_GAP)).floor() as usize).clamp(1, 3)
+}
+
+/// The tabs (widths `tab_ws`, 2 px apart) starting at `x` do not reach `limit`: they go under
+/// the title instead of beside it.
+fn tabs_below(x: f32, tab_ws: &[f32], limit: f32) -> bool {
+    x + tab_ws.iter().map(|w| w + 2.0).sum::<f32>() - 2.0 > limit
+}
+
+/// Where one row of the sheet puts its label and keys.
+#[derive(Clone, Debug, PartialEq)]
+struct RowPlan {
+    /// The label has the first line to itself (the first alternative does not fit beside it).
+    label_alone: bool,
+    /// The label's height when alone (more than a row when it wraps).
+    label_h: f32,
+    /// The alternatives on each line: the first is the label's line (empty when the label is
+    /// alone), each further one a line of keys of its own.
+    lines: Vec<std::ops::Range<usize>>,
+}
+
+impl RowPlan {
+    fn head_h(&self) -> f32 { if self.label_alone { self.label_h } else { SHEET_ROW } }
+    fn height(&self) -> f32 { self.head_h() + self.lines.len().saturating_sub(1) as f32 * SHEET_WRAP }
+}
+
+/// Lays out a row: a label `label_w` wide and alternatives `alt_w` wide ("or" `or_w` between
+/// them) in a column `cw` wide. As many alternatives as fit stay on the label's line; the rest
+/// wrap onto lines of their own, right-aligned. Nothing is ever cut: the label keeps its whole
+/// width, and only an alternative wider than the column on its own runs past it.
+fn plan_row(label_w: f32, alt_w: &[f32], or_w: f32, cw: f32) -> RowPlan {
+    let n = alt_w.len();
+    // the label's line: label, gap, then alternatives while they fit
+    let mut used = label_w + SHEET_LABEL_GAP;
+    let mut i = 0;
+    while i < n {
+        let w = alt_w[i] + if i > 0 { or_w } else { 0.0 };
+        if used + w > cw { break; }
+        used += w;
+        i += 1;
     }
-    w
+    let label_alone = i == 0 && n > 0;
+    let mut lines = vec![0..i];
+    // the rest, packed greedily; each wrapped line starts with "or"
+    while i < n {
+        let start = i;
+        let mut used = 0.0;
+        while i < n {
+            let w = alt_w[i] + if i > 0 { or_w } else { 0.0 };
+            if i > start && used + w > cw { break; }
+            used += w;
+            i += 1;
+        }
+        lines.push(start..i);
+    }
+    RowPlan { label_alone, label_h: SHEET_ROW, lines }
 }
 
 /// The keycaps, right-aligned in `row` (the toolkit's `draw_keycaps` look, with the `g i` pairs
-/// of the go-to keys and without its 12 px inset: the sheet's column ends at the row).
-fn draw_caps(p: &mut Painter, pal: &mdshared_ui::theme::Palette, row: Rect, alts: &[String], dim: bool) {
+/// of the go-to keys and without its 12 px inset: the sheet's column ends at the row). `lead_or`:
+/// the line continues a row's alternatives and starts with "or".
+fn draw_caps(p: &mut Painter, pal: &mdshared_ui::theme::Palette, row: Rect, alts: &[String], dim: bool, lead_or: bool) {
     let mut x = row.right();
     for (ai, alt) in alts.iter().enumerate().rev() {
         for part in cap_parts(alt).iter().rev() {
@@ -590,7 +684,7 @@ fn draw_caps(p: &mut Painter, pal: &mdshared_ui::theme::Palette, row: Rect, alts
             p.text_center(Face::Ui, 12.0, cap, part, if dim { pal.faint } else { pal.text });
             x -= 4.0;
         }
-        if ai > 0 {
+        if ai > 0 || lead_or {
             let ow = p.measure(Face::Ui, 12.0, "or");
             x -= ow + 4.0;
             p.text(Face::Ui, 12.0, x, row.cy(), "or", pal.faint, ow + 2.0);
@@ -628,5 +722,63 @@ fn path_of(src: &'static str) -> &'static str {
         s if s == p::I_SUN || s == p::I_MOON => icons::PALETTE,
         s if s == p::I_ADMIN => icons::SHIELD,
         _ => icons::GRID,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn total(p: &RowPlan) -> usize { p.lines.iter().map(|r| r.len()).sum() }
+
+    #[test]
+    fn a_short_row_stays_on_one_line() {
+        let p = plan_row(60.0, &[40.0, 24.0], 26.0, 250.0);
+        assert!(!p.label_alone);
+        assert_eq!(p.lines, vec![0..2]);
+        assert_eq!(p.height(), SHEET_ROW);
+    }
+
+    /// The review's "C", "Fc" and "Go": three or four alternatives beside a long label. The label
+    /// keeps its width and the keys that do not fit wrap below, so every key is still drawn.
+    #[test]
+    fn keys_that_do_not_fit_wrap_and_the_label_is_never_squeezed() {
+        // "Compose new email": Ctrl+N, Ctrl+Shift+M, c
+        let p = plan_row(120.0, &[64.0, 112.0, 24.0], 26.0, 252.0);
+        assert!(!p.label_alone);
+        assert_eq!(p.lines[0], 0..1, "Ctrl+N beside the label");
+        assert_eq!(total(&p), 3, "every alternative is on some line");
+        assert!(p.height() > SHEET_ROW);
+        // every line fits the column
+        for r in &p.lines[1..] {
+            let w: f32 = r.clone().map(|i| [64.0, 112.0, 24.0][i] + 26.0).sum();
+            assert!(w <= 252.0, "{r:?} is {w}");
+        }
+        // "Go to Mail, Calendar, Contacts or Files": a label nearly as wide as the column
+        let p = plan_row(240.0, &[68.0; 4], 26.0, 252.0);
+        assert!(p.label_alone);
+        assert!(p.lines[0].is_empty());
+        assert_eq!(total(&p), 4);
+        assert_eq!(p.lines.len(), 3, "two lines of keys under the label");
+    }
+
+    #[test]
+    fn an_alternative_wider_than_the_column_still_gets_a_line() {
+        let p = plan_row(50.0, &[300.0, 30.0], 26.0, 200.0);
+        assert!(p.label_alone);
+        assert_eq!(p.lines, vec![0..0, 0..1, 1..2]);
+    }
+
+    #[test]
+    fn columns_and_tabs_follow_the_width() {
+        // the default 860 px card (812 px body): three columns
+        assert_eq!(sheet_columns(812.0), 3);
+        // the smallest window's card (688 px wide, 640 px body): two
+        assert_eq!(sheet_columns(640.0), 2);
+        assert_eq!(sheet_columns(300.0), 1);
+        assert_eq!(sheet_columns(5000.0), 3);
+        // tabs that run into the search field move under the title
+        assert!(!tabs_below(200.0, &[50.0, 70.0, 70.0, 50.0], 600.0));
+        assert!(tabs_below(200.0, &[50.0, 70.0, 70.0, 50.0], 430.0));
     }
 }

@@ -10,6 +10,7 @@
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod centre;
 mod composing;
+mod dock;
 mod contacts_view;
 mod files_view;
 mod calendar_view;
@@ -22,6 +23,7 @@ mod reading;
 mod searching;
 mod settings_view;
 mod system;
+mod tips;
 mod toasts;
 mod undoing;
 mod folder_menu;
@@ -49,7 +51,6 @@ use mdshared_ui::host::{App, Button, Cx, Event, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{self, Item, MarkedItem, Menu};
 use mdshared_ui::outline;
-use mdshared_ui::overlay::Bubble;
 use mdshared_ui::rows::Nav;
 use mdshared_ui::splitter::{self, Axis, Side, Splitter};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
@@ -92,6 +93,9 @@ pub enum Fid {
     Settings,
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
+    /// The icon-only buttons of the Calendar, Contacts or Files page: one stop, the arrows move
+    /// between them (`window/tips.rs`, `page_tools_key`).
+    PageTools,
 }
 
 /// What the pointer is over.
@@ -218,6 +222,10 @@ pub struct Shell {
     status: String,
     /// The status line's text as toasts (`window/toasts.rs`).
     toasts: toasts::Toasts,
+    /// The tooltip of the control under the pointer or the keyboard (`window/tips.rs`).
+    tips: tips::Tips,
+    /// Drafts set aside while the user goes elsewhere, and their chips (`window/dock.rs`).
+    dock: dock::Dock,
     /// The message list, the reader and how they are placed (Settings > Reading pane:
     /// right, or off, where an opened message takes the list's place until Back).
     mlist: MessageList,
@@ -385,6 +393,8 @@ impl Shell {
             shots: Vec::new(),
             status: String::new(),
             toasts: toasts::Toasts::new(),
+            tips: tips::Tips::default(),
+            dock: dock::Dock::default(),
             mlist: MessageList::new(mail::row_height(&settings::Settings::load()), m.list_head),
             reader: Reader::new(),
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
@@ -444,6 +454,11 @@ impl Shell {
         }
         // signed out: the title row has no search
         if self.signed_out() { f.search = None; }
+        // parked drafts: their dock takes its height off the bottom of the mail view's panes
+        if self.dock_shown() {
+            let d = dock::DOCK_H.min(f.content.h);
+            for r in [&mut f.content, &mut f.list, &mut f.reader, &mut f.list_grip] { r.h = (r.h - d).max(0.0); }
+        }
         f
     }
 
@@ -504,6 +519,8 @@ impl Shell {
         self.folders_changed(cx);
         self.open_folder(cx, &demo::inbox(account));
         self.prefetch_startup();
+        // drafts the last run left unsaved for this account are offered at the dock
+        self.recovery_offer(cx);
     }
 
     /// Start-up without the demo: restore the remembered session on a worker, then show its
@@ -588,6 +605,8 @@ impl Shell {
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
+        // parked drafts are this account's (on its server: a switch waits until they are saved)
+        self.dock = dock::Dock::default();
         self.files_reset();
         self.cal_reset();
         self.contacts_reset();
@@ -677,7 +696,9 @@ impl Shell {
             self.status = "Still switching accounts; wait for it to finish.".into();
             return cx.request_redraw_all();
         }
-        // whatever ends the session ends its composer (nothing of it may go out through another)
+        // whatever ends the session ends its composer (nothing of it may go out through another);
+        // signing out on purpose also forgets the account's recovered drafts (`crate::recovery`)
+        crate::recovery::forget_account(&self.compose_login().0);
         self.drop_composer();
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
@@ -815,6 +836,8 @@ impl Shell {
         });
         self.stop_runners();
         self.start_runners(cx);
+        // drafts the last run left unsaved for this account are offered at the dock
+        self.recovery_offer(cx);
         cx.request_redraw_all();
     }
 
@@ -1542,6 +1565,7 @@ impl Shell {
 
     /// A popup just opened: the hover goes, and a press or drag under it ends.
     fn popup_opened(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.tip_hide();
         self.drop_hover(cx);
         self.pressed = None;
         self.reader.release();
@@ -1691,6 +1715,8 @@ impl Shell {
             self.status = "Send or close the message you are writing first.".into();
             return cx.request_redraw_all();
         }
+        // parked drafts the server lacks: failed ones are saved again, and the switch waits
+        if leaves && self.switch_blocked(cx) { return; }
         match a {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
@@ -2030,6 +2056,9 @@ impl Shell {
         self.sync_many(cx);
         let popups = self.popups();
         if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
+        // a key moved the keyboard: the control it is on shows its tip after the delay
+        if std::mem::take(&mut self.tips.after_key) { self.tip_for_focus(cx); }
+        self.tip_timer(cx);
         for c in self.timers.take_changes() {
             match c {
                 Change::Set(t, at) => cx.timer_at(t.name(), at),
@@ -2286,6 +2315,12 @@ impl Shell {
             "sidebar": self.side.to_setting(),
             "list": self.list.to_setting(),
             "view": self.view.label(),
+            // the tooltip showing (`window/tips.rs`) and the parked drafts (`window/dock.rs`)
+            "tip": self.tips.model.shown().map(|o| o.text.clone()),
+            "parked": self.dock.slots.iter().map(|s| json!({"subject": s.comp.text(super::composer::Fld::Subject), "inline": s.comp.inline.is_some(), "save": format!("{:?}", s.save), "attachments": s.state.attachment_count(), "from": s.comp.from_addr, "fromId": s.comp.from_id, "draft": s.state.draft_id()})).collect::<Vec<_>>(),
+            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
+            "recovery_written": self.dock_rec_debug(),
+            "recovered": self.dock.recovered.len(),
             "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "unread": a.unread})).collect::<Vec<_>>(),
             "active": self.active,
             "folder": self.tree.selected_folder(),
@@ -2369,6 +2404,8 @@ impl Shell {
         let cal_on = self.cal_on();
         let contacts_on = self.contacts_owns_side();
         let files_side = files_side || (contacts_on && !folded);
+        // the pages' icon buttons: one stop before the page's own (not over the composer's picker)
+        let tools = !self.page_tools().is_empty() && (cal_on || contacts_on || (self.view == RailItem::Files && self.files.page.is_some()));
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -2393,6 +2430,7 @@ impl Shell {
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
+        if tools { f.add_in_group(Fid::GReader, Fid::PageTools); }
         if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
         if files_side && !contacts_on && !cal_on { f.add_in_group(Fid::GSide, Fid::FilesSide); }
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
@@ -2428,6 +2466,7 @@ impl Shell {
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
             Fid::ListHead(p) => self.head_rect(p),
+            Fid::PageTools => self.page_tool().map(|t| t.2),
             // the form's fields and buttons draw their own focus
             _ => None,
         }
@@ -2715,20 +2754,6 @@ impl Shell {
         p.icon_rotated(icons::CHEV_DOUBLE, m.icon, s.unfold.cx(), s.unfold.cy(), 180.0, if self.hover == Some(Target::Fold) { pal.text } else { pal.muted });
     }
 
-    /// The folded strip's tooltip: the folder's name and count, beside the button.
-    fn draw_strip_tip(&self, p: &mut Painter, f: &Frame, w: f32, h: f32) {
-        let Some(Target::Strip(i)) = self.hover else { return };
-        let Some(k) = self.tree.strip().get(i).cloned() else { return };
-        let s = layout::strip_parts(f.side, &self.m);
-        let r = self.strip_rect(s.items, i);
-        let n = self.tree.unread(&k);
-        let text = if n > 0 { format!("{} \u{b7} {n}", self.tree.label(&k)) } else { self.tree.label(&k) };
-        let mut tip = Bubble::tip(p, &text, r, w, h);
-        tip.rect.x = r.right() + 6.0;
-        tip.rect.y = (r.cy() - tip.rect.h / 2.0).round();
-        crate::ui::elevation::tip(p, &tip, &self.col.pal);
-    }
-
     /// The content's border (the kit's `.content`): a 1 px line along its top and, with the split
     /// line at its left, a corner of radius 8 (`--radius-card`) where they meet. The kit clips the
     /// content to that corner (`overflow: hidden`): what the content drew in the corner's outside
@@ -2976,10 +3001,14 @@ impl App for Shell {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // the tooltip sees every event first (a press, a key or the wheel takes it away)
+        self.tip_event(cx, &event);
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
         if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
+        // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
+        if self.page_tools_key(cx, &event) { self.after(cx); return; }
         // the palette and the shortcuts sheet are modal: every event is theirs
         if self.palette_event(cx, &event) || self.sheet_event(cx, &event) {
             self.after(cx);
@@ -3011,7 +3040,12 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        // an inline reply keeps the list, the folders and the search out of reach
+        // the parked drafts' chips at the foot of the mail view
+        if self.menu.is_none() && !composer_modal && !self.modal_open() && self.dock_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        // a press or key for the list, the folders or the search beside a composer parks it first
         if self.menu.is_none() && !composer_modal && self.inline_guard(cx, &event) {
             self.after(cx);
             return;
@@ -3226,6 +3260,7 @@ impl App for Shell {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
+            Some(Timer::Tip) => self.tip_tick(cx),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
@@ -3327,6 +3362,10 @@ impl App for Shell {
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
+            if self.dock_shown() {
+                let d = self.dock_rect(&f);
+                if meets(damage, d) { self.draw_dock(p, d); }
+            }
             self.motion_hover(cx, p);
         }
         // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
@@ -3335,14 +3374,12 @@ impl App for Shell {
         if let Some(id) = self.focus.focused().filter(|id| !own_mark(id) && self.focus.ring_visible(*id)) {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
-        if self.folded() { self.draw_strip_tip(p, &f, w, h); }
-        if self.list_shown() { self.draw_head_tip(p, w, h); }
-        if self.composer.is_some() { self.draw_comp_tip(p, w, h); }
-        if let (Some(Target::Part(rp::Part::Unsub)), Some(tip)) = (self.hover, self.reader.unsub_tip.as_ref()) {
-            if let Some(r) = self.reader.part_rect(rp::Part::Unsub) { let b = Bubble::tip(p, tip, r, w, h); crate::ui::elevation::tip(p, &b, &self.col.pal); }
-        }
         self.sync_toasts(cx);
-        self.draw_toasts(p, cx.anim(), Rect::new(0.0, 0.0, w, h));
+        let toast_page = self.toast_page(&f, w, h);
+        self.draw_toasts(p, cx.anim(), toast_page);
+        // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
+        // the dialogs, menus and popups (none shows while one is open)
+        self.draw_tip(p, w, h);
         self.draw_modals(cx, p);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);

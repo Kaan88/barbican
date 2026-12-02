@@ -247,6 +247,10 @@ impl Page {
     }
 
     pub fn editing(&self) -> bool { matches!(self.mode, Mode::Edit(_)) }
+
+    /// Something of the page's own has the keyboard: the editor, the import review, the delete
+    /// banner or a name being typed (a new or renamed group). Its menus are the window's.
+    pub fn popup_open(&self) -> bool { !matches!(self.mode, Mode::View) || self.confirm.is_some() || self.name_edit.is_some() }
     pub fn filter(&self) -> String { contacts::current_filter() }
 
     // ---------------- data ----------------
@@ -535,6 +539,39 @@ impl Page {
     // ---------------- pointer ----------------
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) }
+
+    /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
+    /// its place.
+    pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        self.tip_for(h, *r)
+    }
+
+    /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
+    /// the page's buttons (the window's page-tools stop walks them with the arrows).
+    pub fn tip_targets(&self) -> Vec<(String, String, Rect)> {
+        let mut v: Vec<(String, String, Rect)> = self.hits.iter().filter_map(|(h, r)| self.tip_for(h, *r)).collect();
+        v.sort_by(|a, b| ((a.2.cy() / 24.0).round(), a.2.x).partial_cmp(&((b.2.cy() / 24.0).round(), b.2.x)).unwrap_or(std::cmp::Ordering::Equal));
+        v.dedup_by(|a, b| a.0 == b.0);
+        v
+    }
+
+    fn tip_for(&self, h: &Hit, r: Rect) -> Option<(String, String, Rect)> {
+        let text = match h {
+            Hit::SortBtn => "Sort",
+            Hit::MoreBtn => "More actions",
+            Hit::SearchClear => "Clear the search",
+            Hit::Star => "Favourite",
+            Hit::More | Hit::GroupMore => "More actions",
+            Hit::SidePlus(_) => "New group",
+            Hit::CopyLine(_) => "Copy",
+            Hit::GroupRemove(_) => "Remove from the group",
+            Hit::EdRemove(_) => "Remove this line",
+            Hit::EdPhotoRemove => "Remove the photo",
+            _ => return None,
+        };
+        Some((format!("{h:?}"), text.to_string(), r))
+    }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         let h = self.hit(x, y);
