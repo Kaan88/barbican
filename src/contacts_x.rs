@@ -508,14 +508,13 @@ fn decode_image(bytes: &[u8]) -> Option<Raster> {
     Some(Raster::new(rgba))
 }
 
-fn photo_entry(c: &Value) -> Option<Value> {
-    c["media"].as_object().and_then(|m| m.values().find(|x| x["kind"] == "photo").cloned())
+pub(crate) fn photo_entry(c: &Value) -> Option<&Value> {
+    c["media"].as_object()?.values().find(|x| x["kind"] == "photo")
 }
 
 /// The photo's bytes: from its data: URI here, from its blob on the server.
-fn photo_bytes(c: Option<&Client>, card: &Value) -> Option<Vec<u8>> {
+pub(crate) fn photo_media_bytes(c: Option<&Client>, p: &Value) -> Option<Vec<u8>> {
     use base64::Engine;
-    let p = photo_entry(card)?;
     if let Some((_, data)) = p["uri"].as_str().and_then(crate::vcard::parse_data_uri) {
         // refused on the text's length, before decoding it (a base64 bomb in a card from a server or a file)
         if !crate::vcard::base64_ok(data.trim()) { return None; }
@@ -523,7 +522,11 @@ fn photo_bytes(c: Option<&Client>, card: &Value) -> Option<Vec<u8>> {
     }
     let blob = p["blobId"].as_str()?;
     let c = c?;
-    c.download_from(&c.account_for(CAP), blob, "photo", p["mediaType"].as_str().unwrap_or("image/jpeg")).ok().filter(|b| b.len() <= crate::vcard::MAX_IMAGE_BYTES)
+    c.download_capped(&c.account_for(CAP), blob, p["mediaType"].as_str().unwrap_or("image/jpeg"), crate::vcard::MAX_IMAGE_BYTES).ok()
+}
+
+fn photo_bytes(c: Option<&Client>, card: &Value) -> Option<Vec<u8>> {
+    photo_media_bytes(c, photo_entry(card)?)
 }
 
 /// The chips over a card's detail: its kind when it is not a person, then its categories.

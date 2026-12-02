@@ -48,6 +48,16 @@ fn key_of(text: &str) -> String {
 }
 
 impl Config {
+    /// This reader preference shares the old config file, but changing it needs no AI key.
+    pub fn save_show_clean_spam(show: bool) {
+        let saved = crate::assistant::config::read_file().and_then(|mut v| {
+            if !v.is_object() { v = json!({}); }
+            v["showCleanSpam"] = json!(show);
+            crate::assistant::config::write_file(&v)
+        });
+        if let Err(e) = saved { eprintln!("{e}"); }
+    }
+
     pub fn load() -> Config {
         // the first load is at startup, before a settings file can be imported: a key entry an
         // earlier build wrote without its origin is bound to the address it is used with now

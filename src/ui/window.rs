@@ -227,6 +227,7 @@ pub struct Shell {
     popup_watch: popup::Watch,
     timers: Timers,
     push_types: HashSet<String>,
+    sender_identities_job: u64,
     blink: Option<Duration>,
     /// The automation asked the background window to blink its caret (`caret-blink on`).
     caret_blink_bg: bool,
@@ -406,6 +407,7 @@ impl Shell {
             popup_watch: Default::default(),
             timers: Timers::new(),
             push_types: HashSet::new(),
+            sender_identities_job: 0,
             blink: None,
             caret_blink_bg: false,
             shots: Vec::new(),
@@ -505,10 +507,25 @@ impl Shell {
 
     /// The user's own addresses, for "me" in the reader's header.
     fn me(&self) -> Vec<String> {
-        match self.session {
-            Session::Demo { account } => demo::accounts().get(account).map(|a| vec![a.email.clone()]).unwrap_or_default(),
-            _ => crate::my_addrs(&self.shared),
-        }
+        crate::own_addresses()
+    }
+
+    /// Load own addresses even when the composer has never been opened. Identity/get
+    /// includes the login's alias identities; the login itself is added by own_addresses.
+    fn load_sender_identities(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let client = client.clone();
+        self.sender_identities_job = self.sender_identities_job.wrapping_add(1);
+        let job = self.sender_identities_job;
+        std::thread::spawn(move || {
+            let Ok((ids, _)) = crate::livesync::load_identities(&client) else { return };
+            post::hop(move |sh, cx| {
+                if sh.is_live(&client) && sh.sender_identities_job == job {
+                    crate::set_identities(&client, &ids);
+                    cx.request_redraw_all();
+                }
+            });
+        });
     }
 
     fn folded(&self) -> bool { self.side.collapsed() == Some(Side::A) }
@@ -528,6 +545,8 @@ impl Shell {
         self.drop_composer();
         self.session = Session::Demo { account };
         self.active = account;
+        crate::set_own_addresses(vec![a.email.clone()]);
+        if demo::mockups() { self.contacts_load(false); }
         mail::forget_list();
         mail::install_mailboxes(&a.id, &a.scope, demo::mailboxes(account));
         self.storage = Some(demo::mail_quota(account));
@@ -629,6 +648,8 @@ impl Shell {
         self.files_reset();
         self.cal_reset();
         self.contacts_reset();
+        crate::avatars::forget_memory();
+        crate::set_own_addresses(vec![]);
         self.admin_reset();
         crate::compose::clear_identities();
         // a held send still goes out on the server (nothing cancels it here): it counts
@@ -838,6 +859,8 @@ impl Shell {
             0
         });
         self.session = Session::Live { client: client.clone(), user: s.user.clone() };
+        self.load_sender_identities();
+        self.contacts_load(false);
         // the rail's Admin: an admin key kept for this server and account
         self.admin_recheck();
         self.storage = None;
@@ -1352,6 +1375,8 @@ impl Shell {
 
     fn push_fired(&mut self, cx: &mut Cx<'_, Msg>) {
         let types = std::mem::take(&mut self.push_types);
+        if types.contains("Identity") { self.load_sender_identities(); }
+        if types.contains("ContactCard") || types.contains("AddressBook") { self.contacts_load(true); }
         let r = refresh_for(types.iter().map(|s| s.as_str()));
         if r.folders { self.reload_folders(); }
         if r.new_mail {
@@ -2125,6 +2150,7 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        crate::avatars::Access::read().update();
         // a context menu's target lasts as long as its menu (and the flyouts it opens)
         if self.menu.is_none() {
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
@@ -2931,7 +2957,15 @@ impl Shell {
             self.retry_btns = vec![retry, again];
             return;
         }
-        if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f); }
+        let senders = super::senders::Look {
+            access: crate::avatars::Access::read(),
+            contacts_loading: self.contacts.sender_photos_loading(),
+            own_domains: crate::trust::own_domains(&self.me()),
+            label: settings::bool_pref(crate::trust::SENDER_LABEL_KEY, true),
+            high_contrast: hc,
+        };
+        senders.access.update();
+        if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f, &senders); }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             p.fill(f.reader, pal.page);
             states::reader_skeleton(p, &pal, f.reader);
@@ -2950,7 +2984,7 @@ impl Shell {
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
-            rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
+            rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look, &senders);
         }
         if !self.pane_off && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
@@ -2959,7 +2993,7 @@ impl Shell {
     }
 
     /// The list pane: its head (the folder's name or the search, the counts), the rows.
-    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame) {
+    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look) {
         let pal = self.col.pal;
         let m = self.m;
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
@@ -2975,7 +3009,7 @@ impl Shell {
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
-        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, pointer_in); }
+        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in); }
         // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
         // is due (before that the page stays blank: a fast load never shows one)
         if loading {
@@ -3450,6 +3484,7 @@ impl App for Shell {
                 self.push_types.extend(types);
                 self.timers.arm(Timer::Push, cx.now());
             }
+            Msg::SenderPictures => { if crate::avatars::take_arrived() { cx.request_redraw_all(); } }
             Msg::Quit => self.quit(cx),
         }
         self.after(cx);

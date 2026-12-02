@@ -1179,7 +1179,7 @@ impl Settings {
                     let mut at = 2;
                     for r in trust_rows { out.insert(at, r); at += 1; }
                     out.insert(at, row("section", "", "Outside your organisation", "Your own domains are those of your identities."));
-                    out.insert(at + 1, toggle(crate::trust::SENDER_LABEL_KEY, "Label external senders", "Shows \"External\" next to a sender outside your own domains when you read a message.", self.bool(crate::trust::SENDER_LABEL_KEY, true)));
+                    out.insert(at + 1, toggle(crate::trust::SENDER_LABEL_KEY, "Label external senders", "Shows \"External\" next to senders outside your own domains in the list and reader.", self.bool(crate::trust::SENDER_LABEL_KEY, true)));
                     out.insert(at + 2, toggle(crate::trust::RECIPIENT_CONFIRM_KEY, "Confirm before sending outside", "Asks before sending to a recipient outside your own domains, and lists them.", self.bool(crate::trust::RECIPIENT_CONFIRM_KEY, false)));
                     out.push(row("section", "", "Read receipts", ""));
                     out.push(sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."));
@@ -1260,7 +1260,7 @@ impl Settings {
             "ai.memoryText" => { Config::set_memory(value.as_str().unwrap_or("")); return; }
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
-            "spam.showClean" => cfg.show_clean_spam = value.as_bool().unwrap_or(true),
+            "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(true)); return; }
             "desktop.renderMode" => cfg.render_mode = crate::ai::render_mode_of(value.as_i64().unwrap_or(0)),
             // Bulwark's list is an array of lower-cased addresses; the page edits it as text
             "trustedSenders" => {

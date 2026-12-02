@@ -598,78 +598,27 @@ fn filter_in_junk(filter: &Value) -> bool {
     filter["inMailbox"].as_str().is_some_and(|id| mailbox_role(id) == "junk")
 }
 
-/// A row's sender picture: (picture, 0 initials / 1 photo / 2 logo).
-fn row_avatar(m: &Value, ap: &crate::avatars::Prefs, junk: bool) -> (Option<crate::avatars::Picture>, i32) {
-    match m["from"][0]["email"].as_str().and_then(|e| crate::avatars::get(e, None, ap, junk)) {
-        Some(p) => (Some(p.image), if p.logo { 2 } else { 1 }),
-        None => (None, 0),
+pub fn from_addresses(m: &Value) -> Vec<String> {
+    m["from"].as_array().into_iter().flatten()
+        .filter_map(|f| f["email"].as_str().map(String::from)).collect()
+}
+
+pub fn in_junk(m: &Value) -> bool {
+    m["keywords"]["$junk"] == true || m["mailboxIds"].as_object().is_some_and(|ids| {
+        ids.iter().any(|(id, present)| *present == true && mailbox_role(id) == "junk")
+    })
+}
+
+/// Metadata only. No list rebuild, preload or message load starts a picture download.
+pub fn avatar_sender(m: &Value, server_host: &str, junk_folder: bool) -> crate::avatars::Sender {
+    let roles: Vec<String> = m["mailboxIds"].as_object().into_iter().flat_map(|ids| ids.iter())
+        .filter(|(_, present)| **present == true).map(|(id, _)| mailbox_role(id)).collect();
+    let origin = crate::auth::Origin::of(m, server_host, &roles);
+    crate::avatars::Sender {
+        email: m["from"][0]["email"].as_str().unwrap_or("").trim().to_string(),
+        brand: crate::auth::brand_domain(m, &origin),
+        junk: junk_folder || m["keywords"]["$junk"] == true || roles.iter().any(|role| role == "junk"),
     }
-}
-
-thread_local! {
-    /// The open message's sender for the reader's picture: (address, DMARC-passed brand domain, in Junk).
-    static READER_SENDER: RefCell<Option<(String, Option<String>, bool)>> = const { RefCell::new(None) };
-}
-
-/// Note the open message's sender for its picture (the reader may use a BIMI logo: it has the
-/// headers). Returns the From domain whose verified-brand mark may be looked up ([`brand_tip`]):
-/// only for a domain the message passed DMARC for in our own server's results, and only when the
-/// setting that lets mdmail ask the sender's DNS and hosts is on.
-pub fn set_reader_sender(m: Option<&Value>, server_host: &str) -> Option<String> {
-    let junk = LIST.with(|l| filter_in_junk(&l.borrow().filter));
-    let s = m.and_then(|m| {
-        // the logo only for a message whose results are the server's own (auth::assess)
-        let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default();
-        let origin = crate::auth::Origin::of(m, server_host, &roles);
-        Some((m["from"][0]["email"].as_str()?.to_string(), crate::auth::brand_domain(m, &origin), junk))
-    });
-    let brand = s.as_ref().and_then(|s| s.1.clone());
-    READER_SENDER.with(|r| *r.borrow_mut() = s);
-    brand.filter(|_| crate::avatars::Prefs::load().favicons)
-}
-
-/// The verified-brand check mark's tip (Bulwark BrandVerifiedBadge): only when a VMC or CMC
-/// backs the logo. Blocking (DNS and the certificate): a worker thread.
-pub fn brand_tip(domain: &str) -> Option<String> {
-    let info = crate::bimi::info(domain);
-    crate::bimi::description(domain, &info)
-}
-
-/// Whether the open message's brand is still `domain` (an answer for a message no longer open
-/// is dropped).
-pub fn brand_still(domain: &str) -> bool {
-    READER_SENDER.with(|r| r.borrow().as_ref().is_some_and(|s| s.1.as_deref() == Some(domain)))
-}
-
-/// The reader's sender picture: (picture, 0 initials / 1 photo / 2 logo).
-pub fn reader_avatar(ap: &crate::avatars::Prefs) -> (Option<crate::avatars::Picture>, i32) {
-    let pic = READER_SENDER.with(|r| r.borrow().as_ref().and_then(|(e, b, junk)| crate::avatars::get(e, b.as_deref(), ap, *junk)));
-    match pic { Some(p) => (Some(p.image), if p.logo { 2 } else { 1 }), None => (None, 0) }
-}
-
-/// Sender pictures arrived (or the settings changed): update the rows in place.
-pub fn refresh_avatars(rows: &mut [Mail]) -> usize {
-    let ap = crate::avatars::Prefs::load();
-    LIST.with(|l| refresh_avatar_rows(rows, &l.borrow(), &ap))
-}
-
-/// Update the rows whose sender picture changed, in one pass. The id -> email map makes this
-/// linear where it used to scan `emails` once per row (O(n²) while avatars stream in).
-/// Returns how many rows were set.
-fn refresh_avatar_rows(rows: &mut [Mail], st: &ListState, ap: &crate::avatars::Prefs) -> usize {
-    let junk = filter_in_junk(&st.filter);
-    let index: HashMap<&str, &Value> = st.emails.iter().filter_map(|m| m["id"].as_str().map(|id| (id, m))).collect();
-    let mut touched = 0;
-    for row in rows.iter_mut() {
-        let Some(m) = index.get(row.id.as_str()).copied() else { continue };
-        let (img, kind) = row_avatar(m, ap, junk);
-        if row.avatar_kind != kind || row.avatar != img {
-            row.avatar = img;
-            row.avatar_kind = kind;
-            touched += 1;
-        }
-    }
-    touched
 }
 
 /// One row of the message list.
@@ -703,14 +652,14 @@ pub struct Mail {
     pub hl: bool,
     pub hl_subject: String,
     pub hl_preview: String,
-    pub avatar: Option<crate::avatars::Picture>,
-    pub avatar_kind: i32,
+    pub from_addresses: Vec<String>,
+    pub avatar_sender: crate::avatars::Sender,
 }
 
 /// Everything a row needs that is shared across the list, read once per build.
 struct RowCtx {
     lp: ListPrefs,
-    ap: crate::avatars::Prefs,
+    host: String,
     junk: bool,
     tdefs: Vec<crate::tags::TagDef>,
     unified: bool,
@@ -720,12 +669,14 @@ struct RowCtx {
 impl RowCtx {
     fn new(p: &crate::settings::Settings, st: &ListState) -> RowCtx {
         let lp = list_prefs_from(p);
-        let ap = crate::avatars::Prefs::from_settings(p, crate::crashguard::safe_mode());
+        let host = crate::msgload::SHARED.with(|s| s.borrow().as_ref().and_then(|s| {
+            s.lock().ok()?.as_ref().map(|c| crate::avatars::host_of(&c.base))
+        })).unwrap_or_else(|| crate::ui::demo::avatar_host().to_string());
         let junk = filter_in_junk(&st.filter);
         let tdefs = crate::tags::parse(p.prefs.get("emailKeywords"));
         let unified = st.filter["unified"] == true;
         let mark = if unified { account_mark(p) } else { "none" };
-        RowCtx { lp, ap, junk, tdefs, unified, mark }
+        RowCtx { lp, host, junk, tdefs, unified, mark }
     }
 }
 
@@ -761,7 +712,6 @@ fn prune_previews<'a>(keep: impl Iterator<Item = &'a str>) {
 /// header, `checked` the selection state.
 fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str, checked: bool, ctx: &RowCtx) -> Mail {
     let s = sender(m);
-    let avatar = row_avatar(m, &ctx.ap, ctx.junk);
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
     let tag_ids: Vec<&str> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).collect()).unwrap_or_default();
@@ -771,6 +721,8 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let tint_from = tags.first().copied();
     let (tags, tag_names) = if ctx.lp.tag_chips { (tags, tag_names) } else { (vec![], vec![]) };
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
+    let host = if acct.is_empty() { None } else { crate::unified::cached_client(acct).map(|c| crate::avatars::host_of(&c.base)) };
+    let host = if acct.is_empty() { &ctx.host } else { host.as_deref().unwrap_or("") };
     let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
     let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tint_from.map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
     // one-time codes only for fresh mail (Bulwark: received within the last day)
@@ -814,8 +766,8 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         hl: hl.is_some(),
         hl_subject: hl.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
         hl_preview: hl.map(|h| h.1).unwrap_or_default(),
-        avatar: avatar.0,
-        avatar_kind: avatar.1,
+        from_addresses: from_addresses(m),
+        avatar_sender: avatar_sender(m, host, ctx.junk),
     }
 }
 
@@ -2217,10 +2169,6 @@ mod tests {
         })
     }
 
-    fn one_pixel() -> Option<crate::avatars::Picture> {
-        Some(crate::avatars::Picture::Raster(std::sync::Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255])))))
-    }
-
     fn list_state(emails: Vec<serde_json::Value>) -> ListState {
         ListState { emails, total: 100, threads: HashMap::new(), ..Default::default() }
     }
@@ -2262,8 +2210,8 @@ mod tests {
         assert_eq!(a.hl_preview, b.hl_preview, "{what}: hl-preview");
         assert_eq!(a.tags, b.tags, "{what}: tags");
         assert_eq!(a.files, b.files, "{what}: files");
-        assert_eq!(a.avatar_kind, b.avatar_kind, "{what}: avatar-kind");
-        assert_eq!(a.avatar, b.avatar, "{what}: avatar");
+        assert_eq!(a.from_addresses, b.from_addresses, "{what}: from addresses");
+        assert_eq!(a.avatar_sender, b.avatar_sender, "{what}: avatar sender");
     }
 
     fn assert_rows_named(model: &[Mail], expected: &[Mail], what: &str) {
@@ -2499,23 +2447,16 @@ mod tests {
     }
 
     #[test]
-    fn avatar_update_touches_only_matching_rows() {
-        crate::avatars::forget_memory();
-        let st = list_state(vec![msg("a", "Alice", "2024-06-15T12:00:00Z"), msg("b", "Bob", "2024-06-16T12:00:00Z")]);
-        let p = prefs();
-        let mut model = build_rows(&st, &p);
-        assert_eq!(model[0].avatar_kind, 0);
-        assert_eq!(model[1].avatar_kind, 0);
-        // a photo is ready for alice only; bob is known to have none (so nothing is fetched)
-        crate::avatars::seed_ready(&format!("grav:{}", crate::avatars::gravatar_hash("alice@example.test")),
-            crate::avatars::Pic { image: crate::avatars::Picture::Raster(std::sync::Arc::new(image::RgbaImage::new(1, 1))), logo: false });
-        crate::avatars::seed_missing(&format!("grav:{}", crate::avatars::gravatar_hash("bob@example.test")));
-        let ap = crate::avatars::Prefs { favicons: false, gravatar: true, in_junk: false };
-        assert_eq!(refresh_avatar_rows(&mut model, &st, &ap), 1); // alice's row only
-        assert_eq!(model[0].avatar_kind, 1); // alice's photo
-        assert_eq!(model[1].avatar_kind, 0); // bob untouched
-        // the next pass finds nothing to do: no row updates while pictures stream in
-        assert_eq!(refresh_avatar_rows(&mut model, &st, &ap), 0);
+    fn junk_metadata_follows_the_message_outside_the_junk_view() {
+        install_mailboxes("account", "scope", vec![json!({"id":"spam", "role":"junk"})]);
+        let mut m = msg("a", "Alice", "2024-06-15T12:00:00Z");
+        m["mailboxIds"] = json!({"inbox": true, "spam": true});
+        assert!(avatar_sender(&m, "", false).junk);
+        m["mailboxIds"]["spam"] = json!(false);
+        assert!(!avatar_sender(&m, "", false).junk);
+        assert!(avatar_sender(&m, "", true).junk);
+        m["keywords"]["$junk"] = json!(true);
+        assert!(avatar_sender(&m, "", false).junk);
     }
 
     #[test]
@@ -2563,8 +2504,8 @@ mod tests {
         vary!("tags", tags, vec![Color::from_argb_u8(255, 1, 1, 1)]);
         vary!("tag-names", tag_names, vec!["Work".to_string()]);
         vary!("files", files, vec!["x.pdf".to_string()]);
-        vary!("avatar-kind", avatar_kind, 1);
-        vary!("avatar", avatar, one_pixel());
+        vary!("from-addresses", from_addresses, vec!["one@example.test".into()]);
+        vary!("avatar-sender", avatar_sender, crate::avatars::Sender { junk: true, ..Default::default() });
         for (name, changed) in variants {
             assert!(!same_row(&base, &changed), "same_row misses {name}");
             assert!(!same_row(&changed, &base), "same_row is asymmetric on {name}");
@@ -2786,7 +2727,7 @@ mod tests {
         assert_eq!(a.tag_names, vec!["Red".to_string()], "the chip carries the tag's label");
         // the row tint is the tag's own red at 12% opacity (Bulwark tintListRowsByTag)
         assert_eq!(a.row_tint, Color::from_argb_u8(31, 0xef, 0x44, 0x44));
-        assert_eq!(a.avatar_kind, 0);
+        assert!(!a.avatar_sender.junk && a.avatar_sender.brand.is_none());
 
         // row 1: the same date group (no header of its own), a search hit with both parts marked
         let b = &rows[1];

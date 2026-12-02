@@ -1,70 +1,133 @@
 //! Sender pictures (Bulwark components/ui/avatar.tsx, app/api/favicon, app/api/bimi):
-//! a BIMI logo for mail that passed DMARC for its From domain, a Gravatar photo, or the
-//! company favicon, in that order, falling back to the initials. Everything here reaches
-//! outside hosts, so it is off by default: "Sender pictures from the web" (`senderFavicons`:
+//! a contact photo, BIMI logo, Gravatar photo, or company favicon, falling back to initials.
+//! Web sources are off by default: "Sender pictures from the web" (`senderFavicons`:
 //! favicons and BIMI logos; Bulwark has it on, mdmail asks first) and "Gravatar photos"
 //! (`gravatarAvatars`; a plugin in Bulwark, built in here). In Junk no pictures are shown unless
 //! `showAvatarsInJunk` (a logo lends a phishing mail credibility).
 //!
-//! Answers are kept on disk (config dir `avatars/`) for two weeks, a missing one for a day
-//! (Bulwark's favicon cache TTLs), and in memory for the session.
+//! The profile's `avatars/` cache keeps photos and favicons for two weeks, BIMI for up to
+//! one day and definitive misses for one day. Transient failures are retried after a short delay.
 use sha2::{Digest, Sha256};
 use crate::ui_types::Raster;
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 const POSITIVE_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(24 * 3600);
+const RETRY_TTL: Duration = Duration::from_secs(10 * 60);
+const BIMI_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Icons are a few KB; a larger answer is not one (Bulwark MAX_ICON_BYTES).
 const MAX_BYTES: usize = 256 * 1024;
 const EDGE: u32 = 64;
 const WORKERS: usize = 4;
+const MAX_PENDING: usize = 64;
+const MAX_SLOTS: usize = 512;
 
 /// Which pictures may be fetched (read once per list build).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Prefs { pub favicons: bool, pub gravatar: bool, pub in_junk: bool }
 
 impl Prefs {
-    pub fn load() -> Prefs {
-        let p = crate::settings::Settings::load();
-        Prefs::from_settings(&p, crate::crashguard::safe_mode())
-    }
     /// `safe`: the last start crashed, so nothing is fetched from the web this run.
-    pub(crate) fn from_settings(p: &crate::settings::Settings, safe: bool) -> Prefs {
-        Prefs { favicons: !safe && p.bool("senderFavicons", false), gravatar: !safe && p.bool("gravatarAvatars", false), in_junk: p.bool("showAvatarsInJunk", false) }
+    fn from_settings(p: &serde_json::Map<String, Value>, safe: bool) -> Prefs {
+        let flag = |key| crate::settings::get_bool(p, key, false);
+        Prefs { favicons: !safe && flag("senderFavicons"), gravatar: !safe && flag("gravatarAvatars"), in_junk: flag("showAvatarsInJunk") }
     }
     pub fn any(&self) -> bool { self.favicons || self.gravatar }
 }
 
-/// A picture's pixels (photos, favicons and BIMI logos, the logos drawn from their SVG).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Picture { Raster(Raster) }
+/// Settings shared by the list and reader. A one-time "Show images" grant applies to the
+/// message body only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Access {
+    prefs: Prefs,
+    policy: crate::trust::ContentPolicy,
+    trusted: Vec<String>,
+}
 
-/// A picture for a row: the image and whether it is a logo (drawn on white) or a photo.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Pic { pub image: Picture, pub logo: bool }
+impl Access {
+    pub fn read() -> Self {
+        let prefs = crate::settings::snapshot();
+        Self {
+            prefs: Prefs::from_settings(&prefs, crate::crashguard::safe_mode()),
+            policy: crate::trust::policy(&prefs, false),
+            trusted: crate::trustbook::view_list(&prefs),
+        }
+    }
 
-enum Slot { Pending, Missing, Ready(Pic) }
+    pub fn update(&self) {
+        let changed = LAST_ACCESS.with(|p| p.replace(Some(self.clone())).as_ref().is_some_and(|p| p != self));
+        if changed { forget_memory(); }
+    }
 
-/// What a worker fetched: raster pixels, SVG text, or nothing.
-enum Fetched { Raster(Raster), Svg(Vec<u8>), None }
+    fn web(&self, email: &str) -> bool {
+        self.prefs.any() && crate::trust::loads_on_open(self.policy, crate::trust::is_trusted(&self.trusted, email))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sender {
+    pub email: String,
+    pub brand: Option<String>,
+    pub junk: bool,
+}
+
+#[derive(Clone)]
+pub struct Pic {
+    pub image: Raster,
+    pub logo: bool,
+    pub brand_tip: Option<String>,
+}
+
+enum Slot { Pending, Answer(Option<Pic>, Instant) }
+
+#[derive(Clone)]
+pub struct ContactPhoto {
+    key: String,
+    media: Arc<Value>,
+}
+
+impl ContactPhoto {
+    pub fn new(scope: &str, media: &Value) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(scope);
+        hash.update([0]);
+        // A blob id is immutable on its account; an inline photo's own data versions it.
+        hash.update(media["uri"].as_str().filter(|uri| crate::vcard::parse_data_uri(uri).is_some())
+            .or(media["blobId"].as_str()).unwrap_or(""));
+        Self { key: format!("contact:{:x}", hash.finalize()), media: Arc::new(media.clone()) }
+    }
+}
+
+enum Source {
+    Contact(ContactPhoto, Option<Arc<crate::jmap::Client>>),
+    Web { demo: bool, access: Access },
+}
+
+struct Job { key: String, generation: u64, source: Source }
+struct Answer { pic: Option<Pic>, ttl: Duration }
 
 thread_local! {
     static SLOTS: RefCell<HashMap<String, Slot>> = RefCell::new(HashMap::new());
+    static LAST_ACCESS: RefCell<Option<Access>> = const { RefCell::new(None) };
 }
 /// The fetch queue (key, generation) and how many workers run, under one lock so a worker
 /// that finds the queue empty and stops can never miss a key pushed in the same moment.
-static WORK: Mutex<(VecDeque<(String, u64)>, usize)> = Mutex::new((VecDeque::new(), 0));
+static WORK: Mutex<(VecDeque<Job>, usize)> = Mutex::new((VecDeque::new(), 0));
 /// Answers the workers fetched, waiting for the UI thread to take them ([`take_arrived`]).
-static ARRIVED: Mutex<Vec<(String, u64, Fetched)>> = Mutex::new(Vec::new());
+static ARRIVED: Mutex<Vec<(String, u64, Answer)>> = Mutex::new(Vec::new());
 /// Bumped by "Refresh sender icons": answers of an older generation are dropped.
 static GEN: AtomicU64 = AtomicU64::new(0);
+static DISK: Mutex<()> = Mutex::new(());
 
 /// The queue lock; a poisoned lock is still a usable queue.
-fn work() -> std::sync::MutexGuard<'static, (VecDeque<(String, u64)>, usize)> {
+fn work() -> std::sync::MutexGuard<'static, (VecDeque<Job>, usize)> {
     WORK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -110,8 +173,6 @@ pub fn valid_domain(d: &str) -> bool {
         && d != "localhost" && !d.ends_with(".local") && !d.ends_with(".internal") && !d.ends_with(".arpa")
 }
 
-fn domain_of(email: &str) -> String { email.rsplit_once('@').map(|(_, d)| d.trim().to_lowercase()).unwrap_or_default() }
-
 /// Gravatar's address hash (SHA-256 of the trimmed, lowercased address).
 pub fn gravatar_hash(email: &str) -> String {
     Sha256::digest(email.trim().to_lowercase().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
@@ -156,8 +217,8 @@ pub(crate) fn hash_cache_len() -> usize { HASHES.with(|h| h.borrow().len()) }
 /// The cache keys to try for a sender, best first (Bulwark: BIMI logo > Gravatar >
 /// company favicon). `brand` is the From domain of a message that passed DMARC.
 pub fn candidates(email: &str, brand: Option<&str>, p: &Prefs) -> Vec<String> {
-    let domain = domain_of(email);
-    if domain.is_empty() || !valid_domain(&domain) { return vec![]; }
+    let Some(domain) = crate::bimi::normalize_domain(&crate::trust::domain_of(email)) else { return vec![] };
+    if !crate::trust::is_address(email) { return vec![]; }
     let mut v = vec![];
     if p.favicons && brand.is_some_and(|b| b.eq_ignore_ascii_case(&domain)) { v.push(format!("bimi:{domain}")); }
     if p.gravatar { v.push(format!("grav:{}", gravatar_hash_cached(email))); }
@@ -169,8 +230,10 @@ pub fn candidates(email: &str, brand: Option<&str>, p: &Prefs) -> Vec<String> {
 /// The picture for a sender if one is ready; starts fetching what is not known yet. None while
 /// the best candidate is still on its way (the initials show meanwhile), or when there is none.
 /// Never panics: a failure here shows the initials instead of taking the app down.
-pub fn get(email: &str, brand: Option<&str>, p: &Prefs, junk: bool) -> Option<Pic> {
-    guarded(|| get_with(email, brand, p, junk, enqueue)).flatten()
+pub fn get(sender: &Sender, access: &Access, contacts_loading: bool) -> Option<Pic> {
+    let contact = || crate::contacts::sender_photo(&sender.email)
+        .map(|photo| (photo, crate::contacts::client()));
+    guarded(|| get_with(sender, access, contacts_loading, contact, enqueue)).flatten()
 }
 
 /// Runs `f`, turning a panic into None (the avatar code must never end the app).
@@ -182,28 +245,42 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
 enum Look { Ready(Pic), Pending, Missing }
 
 /// The cache entry for a key; an unknown key is marked pending and handed to `start`.
-fn look(key: &str, start: impl FnOnce(String)) -> Look {
+fn look(key: &str, start: impl FnOnce() -> bool) -> Look {
     // The borrow must end before the key is inserted: a `match` on `s.borrow().get(..)` keeps
     // the Ref alive through its arms, and borrow_mut() there panicked on the first unknown key.
-    let known = SLOTS.with(|s| s.borrow().get(key).map(|slot| match slot {
-        Slot::Ready(pic) => Look::Ready(pic.clone()),
-        Slot::Pending => Look::Pending,
-        Slot::Missing => Look::Missing,
+    let known = SLOTS.with(|s| s.borrow().get(key).and_then(|slot| match slot {
+        Slot::Answer(Some(pic), end) if *end > Instant::now() => Some(Look::Ready(pic.clone())),
+        Slot::Answer(None, end) if *end > Instant::now() => Some(Look::Missing),
+        Slot::Pending => Some(Look::Pending),
+        _ => None,
     }));
     match known {
         Some(l) => l,
-        None => {
-            SLOTS.with(|s| s.borrow_mut().insert(key.to_string(), Slot::Pending));
-            start(key.to_string());
+        None if start() => {
+            SLOTS.with(|s| s.borrow_mut().insert(key.to_owned(), Slot::Pending));
             Look::Pending
         }
+        None => Look::Pending, // the queue is full; retry when the next answer arrives
     }
 }
 
-fn get_with(email: &str, brand: Option<&str>, p: &Prefs, junk: bool, start: impl Fn(String)) -> Option<Pic> {
-    if !p.any() || (junk && !p.in_junk) { return None; }
-    for key in candidates(email, brand, p) {
-        match look(&key, &start) {
+fn get_with(
+    sender: &Sender, access: &Access, contacts_loading: bool,
+    contact: impl FnOnce() -> Option<(ContactPhoto, Option<Arc<crate::jmap::Client>>)>,
+    start: impl Fn(String, Source) -> bool,
+) -> Option<Pic> {
+    if sender.email.is_empty() || sender.email.len() > 320 || (sender.junk && !access.prefs.in_junk) { return None; }
+    if let Some((photo, client)) = contact() {
+        let key = photo.key.clone();
+        match look(&key, || start(key.clone(), Source::Contact(photo, client))) {
+            Look::Ready(pic) => return Some(pic),
+            Look::Pending => return None,
+            Look::Missing => {}
+        }
+    }
+    if contacts_loading || !access.web(&sender.email) { return None; }
+    for key in candidates(&sender.email, sender.brand.as_deref(), &access.prefs) {
+        match look(&key, || start(key.clone(), Source::Web { demo: crate::ui::demo::enabled(), access: access.clone() })) {
             Look::Ready(pic) => return Some(pic),
             Look::Pending => return None,
             Look::Missing => {}
@@ -212,59 +289,53 @@ fn get_with(email: &str, brand: Option<&str>, p: &Prefs, junk: bool, start: impl
     None
 }
 
-/// Tests: put a ready picture in the in-memory cache (the fetch workers are not run).
-#[cfg(test)]
-pub(crate) fn seed_ready(key: &str, pic: Pic) {
-    SLOTS.with(|s| s.borrow_mut().insert(key.to_string(), Slot::Ready(pic)));
-}
-
-/// Tests: record a sender as having no picture (so a lookup does not start a fetch).
-#[cfg(test)]
-pub(crate) fn seed_missing(key: &str) {
-    SLOTS.with(|s| s.borrow_mut().insert(key.to_string(), Slot::Missing));
-}
-
 /// Sign-out: answers still being fetched must not write the cache again.
-pub fn cancel_pending() {
-    GEN.fetch_add(1, Ordering::SeqCst);
-    work().0.clear();
-    // the pictures fetched for this account's senders are not the next account's to see
-    SLOTS.with(|s| s.borrow_mut().clear());
-    forget_hashes();
-}
+pub fn cancel_pending() { forget_memory(); }
 
 /// "Refresh sender icons": forget every answer (memory and disk) so they are fetched again.
-pub fn refresh() {
+pub fn refresh(config: &Path) -> crate::cachedata::Report {
     forget_memory();
-    let _ = std::fs::remove_dir_all(crate::config_dir().join("avatars"));
+    crate::cachedata::clear_in(config)
 }
 
 /// Forget this session's pictures (the disk folder is left alone: "Refresh cached data" clears
 /// that, src/cachedata.rs). Answers still being fetched are dropped when they arrive.
 pub fn forget_memory() {
-    GEN.fetch_add(1, Ordering::SeqCst);
-    work().0.clear();
+    {
+        let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+        GEN.fetch_add(1, Ordering::SeqCst);
+        work().0.clear();
+    }
     SLOTS.with(|s| s.borrow_mut().clear());
     forget_hashes();
 }
 
-fn enqueue(key: String) {
+fn enqueue(key: String, source: Source) -> bool {
     let mut work = work();
-    work.0.push_back((key, GEN.load(Ordering::SeqCst)));
-    if work.1 >= WORKERS { return; }
-    work.1 += 1;
-    drop(work);
-    std::thread::spawn(move || {
-        while let Some((key, gen)) = next_job() {
-            // a panic in a fetch or decode is an answer of "none" (initials), and the worker lives on
-            let fetched = guarded(|| fetch(&key, gen)).unwrap_or(Fetched::None);
-            ARRIVED.lock().unwrap_or_else(|e| e.into_inner()).push((key, gen, fetched));
-        }
-    });
+    if work.0.len() >= MAX_PENDING { return false; }
+    if work.1 < WORKERS && std::thread::Builder::new().name("sender-picture".into()).spawn(worker).is_ok() {
+        work.1 += 1;
+    }
+    if work.1 == 0 { return false; }
+    work.0.push_back(Job { key, generation: GEN.load(Ordering::SeqCst), source });
+    true
+}
+
+fn worker() {
+    while let Some(job) = next_job() {
+        let answer = guarded(|| fetch(&job)).unwrap_or(Answer { pic: None, ttl: RETRY_TTL });
+        let wake = {
+            let mut arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+            let wake = arrived.is_empty();
+            arrived.push((job.key, job.generation, answer));
+            wake
+        };
+        if wake { crate::ui::post::post(crate::ui::Msg::SenderPictures); }
+    }
 }
 
 /// The next key for a worker; when there is none the worker is counted out under the same lock.
-fn next_job() -> Option<(String, u64)> {
+fn next_job() -> Option<Job> {
     let mut work = work();
     let job = work.0.pop_front();
     if job.is_none() { work.1 = work.1.saturating_sub(1); }
@@ -276,34 +347,48 @@ fn next_job() -> Option<(String, u64)> {
 /// reader look again.
 pub fn take_arrived() -> bool {
     let got = std::mem::take(&mut *ARRIVED.lock().unwrap_or_else(|e| e.into_inner()));
-    let any = !got.is_empty();
-    for (key, gen, f) in got { arrived(key, gen, f); }
+    let mut any = false;
+    for (key, gen, answer) in got {
+        if gen != GEN.load(Ordering::SeqCst) { continue; }
+        any = true;
+        SLOTS.with(|s| {
+            let mut slots = s.borrow_mut();
+            if slots.len() > MAX_SLOTS {
+                let oldest = slots.iter().filter_map(|(k, v)| match v {
+                    Slot::Answer(_, end) => Some((k, end)),
+                    Slot::Pending => None,
+                }).min_by_key(|(_, end)| *end).map(|(k, _)| k.clone());
+                if let Some(oldest) = oldest { slots.remove(&oldest); }
+            }
+            slots.insert(key, Slot::Answer(answer.pic, Instant::now() + answer.ttl));
+        });
+    }
     any
 }
 
-fn arrived(key: String, gen: u64, f: Fetched) {
-    // fetched before a refresh: the slot was cleared and is asked for again
-    if gen != GEN.load(Ordering::SeqCst) { return; }
-    let logo = !key.starts_with("grav:");
-    let slot = match f {
-        Fetched::Raster(buf) => Slot::Ready(Pic { image: Picture::Raster(buf), logo }),
-        // a BIMI logo that does not decode is no logo: the next candidate (the favicon) is tried
-        Fetched::Svg(bytes) => match svg_raster(&bytes) {
-            Some(r) => Slot::Ready(Pic { image: Picture::Raster(r), logo }),
-            None => Slot::Missing,
-        },
-        Fetched::None => Slot::Missing,
-    };
-    SLOTS.with(|s| s.borrow_mut().insert(key, slot));
-}
-
-/// An SVG logo drawn at its own size (at most 256 px a side), or None when it does not decode.
+/// A bounded subset of SVG Tiny. No nested documents, filters, external resources or
+/// expansion via <use>; untrusted SVG is never handed to the WebView or decoded on the UI thread.
 pub fn svg_raster(bytes: &[u8]) -> Option<Raster> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    if bytes.len() > 64 * 1024 { return None; }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc = usvg::roxmltree::Document::parse_with_options(text, usvg::roxmltree::ParsingOptions {
+        nodes_limit: 2048, ..Default::default()
+    }).ok()?;
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        if node.ancestors().take(33).count() > 32
+            || !matches!(tag, "svg" | "g" | "title" | "desc" | "defs" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "linearGradient" | "radialGradient" | "stop")
+            || node.attributes().any(|a| a.name() == "href")
+        {
+            return None;
+        }
+    }
+    let tree = usvg::Tree::from_xmltree(&doc, &usvg::Options::default()).ok()?;
     let s = tree.size();
-    let scale = (256.0 / s.width().max(s.height())).min(1.0);
-    let (w, h) = (((s.width() * scale).ceil() as u32).max(1), ((s.height() * scale).ceil() as u32).max(1));
+    let scale = EDGE as f32 / s.width().max(s.height());
+    if !scale.is_finite() { return None; }
+    let (w, h) = (((s.width() * scale).ceil() as u32).clamp(1, EDGE), ((s.height() * scale).ceil() as u32).clamp(1, EDGE));
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     let rgba: Vec<u8> = pixmap.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect();
@@ -312,29 +397,105 @@ pub fn svg_raster(bytes: &[u8]) -> Option<Raster> {
 
 // ---------------- fetching and the disk cache ----------------
 
-fn cache_path(key: &str) -> std::path::PathBuf {
-    let name: String = Sha256::digest(key.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();
+fn cache_path(key: &str) -> PathBuf {
+    // The prefix also versions the format and ignores older, unvalidated logos.
+    let name = format!("{:x}", Sha256::digest(format!("sender-v1:{key}").as_bytes()));
     crate::config_dir().join("avatars").join(name)
 }
 
-/// A cached answer still fresh: Some(bytes) (empty = known missing), None = ask again.
-fn cached(key: &str) -> Option<Vec<u8>> {
-    let p = cache_path(key);
-    let age = std::fs::metadata(&p).ok()?.modified().ok()?.elapsed().unwrap_or(Duration::MAX);
-    let bytes = std::fs::read(&p).ok()?;
-    let ttl = if bytes.is_empty() { NEGATIVE_TTL } else { POSITIVE_TTL };
-    (age < ttl).then_some(bytes)
+/// The cache holds a bounded JSON metadata line followed by the original image, or zero
+/// bytes for a definitive miss. A verified mark also expires with its certificate.
+#[derive(Default)]
+struct Meta { brand_tip: Option<String>, expires: Option<i64> }
+
+fn ttl(key: &str, meta: &Meta, age: Duration, now: SystemTime) -> Duration {
+    let max = if key.starts_with("bimi:") { BIMI_TTL } else { POSITIVE_TTL };
+    let left = max.saturating_sub(age);
+    if let Some(not_after) = meta.expires {
+        let Some(end) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(not_after.max(0) as u64)) else {
+            return Duration::ZERO;
+        };
+        return left.min(end.duration_since(now).unwrap_or_default());
+    }
+    left
 }
 
-fn store(key: &str, bytes: &[u8]) {
-    let p = cache_path(key);
-    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
-    let _ = std::fs::write(p, bytes);
+fn cached(path: &Path, key: &str, max: usize, now: SystemTime) -> Option<Answer> {
+    let file = std::fs::File::open(path).ok()?;
+    let stat = file.metadata().ok()?;
+    let age = now.duration_since(stat.modified().ok()?).ok()?;
+    if stat.len() == 0 {
+        let ttl = NEGATIVE_TTL.saturating_sub(age);
+        return (!ttl.is_zero()).then_some(Answer { pic: None, ttl });
+    }
+    let limit = (max + 4096) as u64;
+    if age >= POSITIVE_TTL || stat.len() > limit { return None; }
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > limit { return None; }
+    let newline = data.iter().take(4096).position(|b| *b == b'\n')?;
+    let raw: Value = serde_json::from_slice(&data[..newline]).ok()?;
+    if !raw.is_object() { return None; }
+    let meta = Meta { brand_tip: raw["tip"].as_str().map(String::from), expires: raw["expires"].as_i64() };
+    let ttl = ttl(key, &meta, age, now);
+    if ttl.is_zero() { return None; }
+    let bytes = &data[newline + 1..];
+    if bytes.len() > max { return None; }
+    Some(Answer { pic: Some(decode(key, &meta, bytes)?), ttl })
+}
+
+fn store(path: &Path, generation: u64, entry: Option<(&Meta, &[u8])>) {
+    use std::io::Write;
+    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if generation != GEN.load(Ordering::SeqCst) { return; }
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() { return; }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let write = || -> Option<()> {
+        let mut file = std::fs::File::create(&tmp).ok()?;
+        if let Some((meta, bytes)) = entry {
+            let header = serde_json::to_vec(&serde_json::json!({"tip": meta.brand_tip, "expires": meta.expires})).ok()?;
+            if header.len() >= 4096 { return None; }
+            file.write_all(&header).ok()?;
+            file.write_all(b"\n").ok()?;
+            file.write_all(bytes).ok()?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, path).ok()
+    };
+    if write().is_none() { let _ = std::fs::remove_file(tmp); }
+}
+
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = format!("{}.", name.as_str().trim_end_matches('.'));
+            let list: Vec<_> = tokio::net::lookup_host((host.as_str(), 0)).await?
+                .filter(|addr| public_ip(addr.ip())).collect();
+            Ok(Box::new(list.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    crate::reader::public_ip(ip) && match ip {
+        std::net::IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !matches!((a, b, c), (192, 0, 0) | (192, 88, 99) | (198, 18..=19, _))
+        }
+        // Only global-unicast, excluding transition and documentation ranges.
+        std::net::IpAddr::V6(v) => matches!(v.segments(), [0x2000..=0x3fff, _, _, _, _, _, _, _])
+            && !matches!(v.segments(), [0x2002 | 0x3fff, ..] | [0x2001, 0..=0x01ff | 0x0db8, ..]),
+    }
 }
 
 pub(crate) fn http() -> Option<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(6))
+        .dns_resolver(Arc::new(PublicDns))
+        .no_proxy()
         // the icon services answer directly; a redirect would go somewhere nobody approved
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("mdmail")
@@ -347,7 +508,6 @@ pub(crate) fn http() -> Option<reqwest::blocking::Client> {
 enum Miss { Definitive, Transient }
 
 fn get_capped(url: &str) -> Result<(Vec<u8>, String), Miss> {
-    use std::io::Read;
     let mut r = http().ok_or(Miss::Transient)?.get(url).send().map_err(|_| Miss::Transient)?;
     let st = r.status();
     if st.is_server_error() || st.as_u16() == 429 || st.as_u16() == 408 { return Err(Miss::Transient); }
@@ -361,44 +521,101 @@ fn get_capped(url: &str) -> Result<(Vec<u8>, String), Miss> {
     Ok((bytes, ct))
 }
 
-fn fetch(key: &str, gen: u64) -> Fetched {
-    let current = || gen == GEN.load(Ordering::SeqCst);
-    let bytes = match cached(key) {
-        Some(b) => b,
-        None => match download(key) {
-            Ok(got) => { if current() { store(key, &got); } got }
-            Err(Miss::Definitive) => { if current() { store(key, &[]); } vec![] }
-            Err(Miss::Transient) => vec![],
-        },
+fn fetch(job: &Job) -> Answer {
+    let current = || job.generation == GEN.load(Ordering::SeqCst)
+        && match &job.source {
+            Source::Web { access, .. } => *access == Access::read(),
+            Source::Contact(..) => true,
+        };
+    let key = &job.key;
+    let retry = Answer { pic: None, ttl: RETRY_TTL };
+    if !current() { return retry; }
+    let path = cache_path(key);
+    let max = if matches!(&job.source, Source::Contact(..)) { crate::vcard::MAX_IMAGE_BYTES } else { MAX_BYTES };
+    if let Some(hit) = cached(&path, key, max, SystemTime::now()) { return hit; }
+    if !current() { return retry; }
+    let got = match &job.source {
+        Source::Contact(photo, client) => crate::contacts_x::photo_media_bytes(client.as_deref(), &photo.media)
+            .map(|bytes| (Meta::default(), bytes)).ok_or(Miss::Transient),
+        Source::Web { demo, .. } => download(key, *demo, &current),
     };
-    decode(key, &bytes)
+    match got {
+        Ok((meta, bytes)) if bytes.len() <= max => {
+            if let Some(pic) = decode(key, &meta, &bytes) {
+                let ttl = ttl(key, &meta, Duration::ZERO, SystemTime::now());
+                if ttl.is_zero() { return retry; }
+                store(&path, job.generation, Some((&meta, &bytes)));
+                return Answer { pic: Some(pic), ttl };
+            }
+        }
+        Err(Miss::Transient) => return retry,
+        _ => {}
+    }
+    store(&path, job.generation, None);
+    Answer { pic: None, ttl: NEGATIVE_TTL }
 }
 
 /// What a key's picture is fetched from.
-fn download(key: &str) -> Result<Vec<u8>, Miss> {
+fn download(key: &str, demo: bool, current: &dyn Fn() -> bool) -> Result<(Meta, Vec<u8>), Miss> {
     let (kind, v) = key.split_once(':').ok_or(Miss::Definitive)?;
+    if demo { return demo_download(kind, v); }
     match kind {
         "fav" => get_capped(&format!("https://icons.duckduckgo.com/ip3/{}.ico", crate::jmap::pct(v)))
-            .and_then(|(b, ct)| if ct.contains("svg") || ct.contains("html") { Err(Miss::Definitive) } else { Ok(b) }),
-        "grav" => get_capped(&format!("https://gravatar.com/avatar/{v}?s=128&d=404")).map(|r| r.0),
+            .and_then(|(b, ct)| if ct.contains("svg") || ct.contains("html") { Err(Miss::Definitive) } else { Ok((Meta::default(), b)) }),
+        "grav" => gravatar(&format!("https://gravatar.com/avatar/{v}?s=128&d=404")),
         "bimi" => {
-            let url = txt_records(&format!("default._bimi.{v}")).iter().find_map(|t| bimi_logo_url(t)).ok_or(Miss::Definitive)?;
-            get_capped(&url).and_then(|(b, ct)| if ct.contains("svg") || b.starts_with(b"<") { Ok(b) } else { Err(Miss::Definitive) })
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            let start = Instant::now();
+            let within_budget = || start.elapsed() < Duration::from_secs(15) && current();
+            bimi(&crate::bimi::Live(&within_budget), v, &crate::bimi::roots(), now)
         }
         _ => Err(Miss::Definitive),
     }
 }
 
-fn decode(key: &str, bytes: &[u8]) -> Fetched {
-    if bytes.is_empty() { return Fetched::None; }
-    if key.starts_with("bimi:") { return Fetched::Svg(bytes.to_vec()); }
-    match raster(bytes) { Some(b) => Fetched::Raster(b), None => Fetched::None }
+fn bimi(net: &dyn crate::bimi::Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Result<(Meta, Vec<u8>), Miss> {
+    let (brand, svg) = crate::bimi::indicator(net, domain, roots, now).map_err(|_| Miss::Transient)?.ok_or(Miss::Definitive)?;
+    let brand_tip = crate::bimi::description(domain, &brand).map(|text| crate::admin::clean_cell(&text));
+    let expires = match brand { crate::bimi::Info::Verified { not_after, .. } => Some(not_after), _ => None };
+    Ok((Meta { brand_tip, expires }, svg))
+}
+
+fn gravatar(url: &str) -> Result<(Meta, Vec<u8>), Miss> {
+    get_capped(url).map(|(bytes, _)| (Meta::default(), bytes))
+}
+
+fn demo_download(kind: &str, key: &str) -> Result<(Meta, Vec<u8>), Miss> {
+    use crate::ui::demo_senders as demo;
+    match kind {
+        "bimi" if key == demo::BRAND => {
+            let roots = crate::bimi::split_pem(include_str!("bimi_fixtures/root.pem")).map_err(|_| Miss::Definitive)?;
+            // Pin the fixture's verification time so the demo remains deterministic.
+            bimi(&demo::Bimi, key, &roots, 1_800_000_000)
+        }
+        "grav" => gravatar(&demo::serve_gravatar(key).ok_or(Miss::Definitive)?),
+        _ => Err(Miss::Definitive),
+    }
+}
+
+fn decode(key: &str, meta: &Meta, bytes: &[u8]) -> Option<Pic> {
+    let domain = key.strip_prefix("bimi:");
+    let image = if domain.is_some() { svg_raster(bytes)? } else { raster(bytes)? };
+    let brand_tip = domain.and(meta.brand_tip.clone());
+    Some(Pic { image, logo: domain.is_some() || key.starts_with("fav:"), brand_tip })
 }
 
 /// Decode an icon or photo and fit it in a square (an icon of 1-2 px is the "no icon" answer).
 pub fn raster(bytes: &[u8]) -> Option<Raster> {
-    let img = image::load_from_memory(bytes).ok()?;
-    if img.width() <= 2 || img.height() <= 2 { return None; }
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
+    let (w, h) = reader()?.into_dimensions().ok()?;
+    if w <= 2 || h <= 2 || w > 2048 || h > 2048 { return None; }
+    let mut reader = reader()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let t = img.resize_to_fill(EDGE, EDGE, image::imageops::FilterType::Triangle).to_rgba8();
     Some(Raster::new(t))
 }
@@ -425,20 +642,23 @@ pub fn safe_public_host(u: &str, allow_http: bool) -> bool {
 
 /// TXT records of a name, through the system resolver.
 #[cfg(windows)]
-pub(crate) fn txt_records(name: &str) -> Vec<String> {
+pub(crate) fn txt_records(name: &str) -> Result<Vec<String>, ()> {
     use windows::Win32::NetworkManagement::Dns::*;
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut head: *mut DNS_RECORDA = std::ptr::null_mut();
     let mut out = vec![];
     unsafe {
-        let status = DnsQuery_W(windows::core::PCWSTR(wide.as_ptr()), DNS_TYPE_TEXT, DNS_QUERY_STANDARD, None, &mut head, None);
-        if status.0 != 0 || head.is_null() { return out; }
+        let opts = DNS_QUERY_TREAT_AS_FQDN | DNS_QUERY_NO_MULTICAST;
+        let status = DnsQuery_W(windows::core::PCWSTR(wide.as_ptr()), DNS_TYPE_TEXT, opts, None, &mut head, None);
+        if status.0 != 0 {
+            return match status.0 { 9003 | 9501 => Ok(out), _ => Err(()) };
+        }
         let mut rec = head as *mut DNS_RECORDW;
         while !rec.is_null() {
             let r = &*rec;
             if r.wType == DNS_TYPE_TEXT.0 {
                 let txt = &r.Data.TXT;
-                let arr = txt.pStringArray.as_ptr();
+                let arr = std::ptr::addr_of!(txt.pStringArray).cast::<windows::core::PWSTR>();
                 // a record split in several strings is one value (RFC 7208 §3.3 style)
                 let joined: String = (0..txt.dwStringCount as usize).filter_map(|i| (*arr.add(i)).to_string().ok()).collect();
                 out.push(joined);
@@ -447,11 +667,11 @@ pub(crate) fn txt_records(name: &str) -> Vec<String> {
         }
         DnsFree(Some(head as *const _), DnsFreeRecordList);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn txt_records(_name: &str) -> Vec<String> { vec![] }
+pub(crate) fn txt_records(_name: &str) -> Result<Vec<String>, ()> { Ok(vec![]) }
 
 /// The host of the account's JMAP URL.
 pub fn host_of(base: &str) -> String { reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default() }
@@ -487,10 +707,42 @@ mod tests {
     }
 
     #[test]
-    fn junk_and_off_show_nothing() {
-        let p = Prefs { favicons: true, gravatar: false, in_junk: false };
-        assert!(get("a@b.com", None, &p, true).is_none());
-        assert!(get("a@b.com", None, &Prefs::default(), false).is_none());
+    fn fetch_gates_apply_before_contact_or_web_jobs() {
+        use crate::trust::ContentPolicy::*;
+        let mut sender = Sender { email: "a@b.com".into(), brand: Some("b.com".into()), junk: true };
+        let mut access = Access { prefs: Prefs { favicons: true, ..Prefs::default() }, policy: Allow, trusted: vec![] };
+        let never = |_, _| panic!("a fetch was queued");
+        assert!(get_with(&sender, &access, false, || panic!("Junk gate must run first"), never).is_none());
+        sender.junk = false;
+        access.prefs.favicons = false;
+        assert!(get_with(&sender, &access, false, || None, never).is_none());
+        access.prefs.favicons = true;
+        for policy in [Ask, Block] {
+            access.policy = policy;
+            assert!(get_with(&sender, &access, false, || None, never).is_none());
+        }
+        access.trusted.push(sender.email.clone());
+        sender.junk = true;
+        access.prefs.in_junk = true;
+        assert!(get_with(&sender, &access, true, || None, never).is_none(), "wait for the address book");
+        let started = RefCell::new(vec![]);
+        get_with(&sender, &access, false, || None, |key, _| { started.borrow_mut().push(key); true });
+        assert_eq!(*started.borrow(), vec!["bimi:b.com"]);
+    }
+
+    #[test]
+    fn contact_photo_is_first_even_when_remote_images_are_blocked() {
+        let photo = ContactPhoto::new("account", &json!({"blobId":"photo"}));
+        let sender = Sender { email: "a@b.com".into(), ..Default::default() };
+        let access = Access { prefs: Prefs::default(), policy: crate::trust::ContentPolicy::Block, trusted: vec![] };
+        let started = RefCell::new(vec![]);
+        let got = get_with(&sender, &access, false, || Some((photo.clone(), None)), |key, src| {
+            assert!(matches!(src, Source::Contact(..)));
+            started.borrow_mut().push(key);
+            true
+        });
+        assert!(got.is_none());
+        assert_eq!(*started.borrow(), vec![photo.key]);
     }
 
     #[test]
@@ -587,29 +839,42 @@ mod tests {
     fn an_unknown_key_is_marked_pending_and_started_once() {
         // regression: the first unknown key used to panic with "RefCell already borrowed"
         let started = RefCell::new(vec![]);
-        assert!(matches!(look("grav:aa", |k| started.borrow_mut().push(k)), Look::Pending));
-        assert!(matches!(look("grav:aa", |k| started.borrow_mut().push(k)), Look::Pending));
+        let start = || { started.borrow_mut().push("grav:aa".to_string()); true };
+        assert!(matches!(look("grav:aa", start), Look::Pending));
+        assert!(matches!(look("grav:aa", start), Look::Pending));
         assert_eq!(*started.borrow(), vec!["grav:aa".to_string()]);
-        SLOTS.with(|s| s.borrow_mut().insert("grav:aa".into(), Slot::Missing));
-        assert!(matches!(look("grav:aa", |_| panic!("not again")), Look::Missing));
-        SLOTS.with(|s| s.borrow_mut().insert("grav:aa".into(), Slot::Ready(Pic { image: Picture::Raster(Arc::new(image::RgbaImage::new(1, 1))), logo: false })));
-        assert!(matches!(look("grav:aa", |_| panic!("not again")), Look::Ready(_)));
+        seed("grav:aa", None);
+        assert!(matches!(look("grav:aa", || panic!("not again")), Look::Missing));
+        seed("grav:aa", Some(solid_pic()));
+        assert!(matches!(look("grav:aa", || panic!("not again")), Look::Ready(_)));
+        SLOTS.with(|s| s.borrow_mut().insert("grav:aa".into(), Slot::Answer(None, Instant::now())));
+        assert!(matches!(look("grav:aa", start), Look::Pending));
+        assert_eq!(started.borrow().len(), 2);
+    }
+
+    fn seed(key: &str, pic: Option<Pic>) {
+        SLOTS.with(|s| s.borrow_mut().insert(key.into(), Slot::Answer(pic, Instant::now() + NEGATIVE_TTL)));
+    }
+
+    fn solid_pic() -> Pic {
+        Pic { image: Arc::new(image::RgbaImage::new(1, 1)), logo: false, brand_tip: None }
     }
 
     #[test]
     fn gravatar_on_asks_for_the_photo_once_and_falls_back_to_initials() {
-        let p = Prefs { favicons: false, gravatar: true, in_junk: false };
+        let access = Access { prefs: Prefs { gravatar: true, ..Prefs::default() }, policy: crate::trust::ContentPolicy::Allow, trusted: vec![] };
+        let sender = Sender { email: "jane@example.test".into(), ..Default::default() };
         let started = RefCell::new(vec![]);
-        let go = || get_with("jane@example.test", None, &p, false, |k| started.borrow_mut().push(k));
+        let go = || get_with(&sender, &access, false, || None, |k, _| { started.borrow_mut().push(k); true });
         assert!(go().is_none());
         assert!(go().is_none());
         assert_eq!(*started.borrow(), vec![format!("grav:{}", gravatar_hash("jane@example.test"))]);
         // no photo for this address: no picture, and no other candidate is asked for
-        SLOTS.with(|s| s.borrow_mut().insert(started.borrow()[0].clone(), Slot::Missing));
+        seed(&started.borrow()[0], None);
         assert!(go().is_none());
         assert_eq!(started.borrow().len(), 1);
         // a photo that arrived is returned
-        SLOTS.with(|s| s.borrow_mut().insert(started.borrow()[0].clone(), Slot::Ready(Pic { image: Picture::Raster(Arc::new(image::RgbaImage::new(1, 1))), logo: false })));
+        seed(&started.borrow()[0], Some(solid_pic()));
         assert!(go().is_some_and(|pic| !pic.logo));
     }
 
@@ -641,26 +906,29 @@ mod tests {
         assert_eq!(miss(get_capped(&url)), Miss::Definitive); // redirects are not followed
         // an HTML body comes through the download, and the decoder turns it down
         let (html, _) = get_capped(&url).unwrap();
-        assert!(matches!(decode("grav:x", &html), Fetched::None));
+        assert!(decode("grav:x", &Meta::default(), &html).is_none());
         assert_eq!(miss(get_capped(&url)), Miss::Definitive); // over the cap
         assert_eq!(miss(get_capped(&url)), Miss::Definitive); // too small to be an image
         let (bytes, ct) = get_capped(&url).unwrap();
         assert_eq!(ct, "image/png");
-        assert!(matches!(decode("grav:x", &bytes), Fetched::Raster(b) if (b.width(), b.height()) == (EDGE, EDGE)));
+        assert!(decode("grav:x", &Meta::default(), &bytes).is_some_and(|b| b.image.dimensions() == (EDGE, EDGE)));
         // a refused connection is a passing failure
         assert_eq!(miss(get_capped("http://127.0.0.1:9/avatar")), Miss::Transient);
     }
 
     #[test]
     fn undecodable_bytes_give_no_picture() {
-        assert!(matches!(decode("grav:x", &[]), Fetched::None));
-        assert!(matches!(decode("grav:x", b"GIF89a-but-not-really"), Fetched::None));
-        assert!(matches!(decode("fav:example.com", &[0u8; 64]), Fetched::None));
+        assert!(decode("grav:x", &Meta::default(), &[]).is_none());
+        assert!(decode("grav:x", &Meta::default(), b"GIF89a-but-not-really").is_none());
+        assert!(decode("fav:example.com", &Meta::default(), &[0u8; 64]).is_none());
         // a truncated PNG
         let mut png = vec![];
         image::DynamicImage::ImageRgba8(image::RgbaImage::new(16, 16)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         png.truncate(png.len() / 2);
-        assert!(matches!(decode("grav:x", &png), Fetched::None));
+        assert!(decode("grav:x", &Meta::default(), &png).is_none());
+        let mut huge = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(4096, 3)).write_to(&mut std::io::Cursor::new(&mut huge), image::ImageFormat::Png).unwrap();
+        assert!(decode("grav:x", &Meta::default(), &huge).is_none());
     }
 
     #[test]
@@ -669,10 +937,9 @@ mod tests {
         m.insert("senderFavicons".into(), json!(true));
         m.insert("gravatarAvatars".into(), json!(true));
         m.insert("showAvatarsInJunk".into(), json!(true));
-        let st = crate::settings::Settings::with_prefs(m);
-        let on = Prefs::from_settings(&st, false);
+        let on = Prefs::from_settings(&m, false);
         assert!(on.favicons && on.gravatar && on.any());
-        let safe = Prefs::from_settings(&st, true);
+        let safe = Prefs::from_settings(&m, true);
         assert!(!safe.favicons && !safe.gravatar && !safe.any());
         assert!(safe.in_junk);
     }
@@ -681,7 +948,57 @@ mod tests {
     fn an_undecodable_bimi_logo_is_no_logo() {
         let ok = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#;
         let r = svg_raster(ok).expect("a valid logo draws");
-        assert_eq!((r.width(), r.height()), (10, 10));
+        assert_eq!((r.width(), r.height()), (EDGE, EDGE));
         assert!(svg_raster(b"<html>not a logo</html>").is_none());
+        let external = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><image href="file:///photo.png"/></svg>"#;
+        assert!(svg_raster(external).is_none());
+        let deep = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">{}{}</svg>"#, "<g>".repeat(40), "</g>".repeat(40));
+        assert!(svg_raster(deep.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn disk_entries_expire_and_corruption_is_a_cache_miss() {
+        let dir = std::env::temp_dir().join(format!("mdmail-avatar-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("picture");
+        let mut png = vec![];
+        image::RgbaImage::new(16, 16).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut raw = b"{}\n".to_vec();
+        raw.extend_from_slice(&png);
+        std::fs::write(&path, raw).unwrap();
+        let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let now = modified();
+        assert!(cached(&path, "grav:x", MAX_BYTES, now + POSITIVE_TTL - Duration::from_secs(1)).unwrap().pic.is_some());
+        assert!(cached(&path, "grav:x", MAX_BYTES, now + POSITIVE_TTL).is_none());
+        std::fs::write(&path, b"{}\nnot a picture").unwrap();
+        assert!(cached(&path, "grav:x", MAX_BYTES, modified()).is_none());
+        std::fs::write(&path, []).unwrap();
+        let now = modified();
+        assert!(cached(&path, "grav:x", MAX_BYTES, now).unwrap().pic.is_none());
+        assert!(cached(&path, "grav:x", MAX_BYTES, now + NEGATIVE_TTL).is_none());
+        let expires = 1_800_000_000;
+        let meta = Meta { brand_tip: Some("Verified".into()), expires: Some(expires) };
+        let end = SystemTime::UNIX_EPOCH + Duration::from_secs(expires as u64);
+        assert_eq!(ttl("bimi:x", &meta, Duration::ZERO, end - Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(ttl("bimi:x", &meta, Duration::ZERO, end), Duration::ZERO);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn demo_fixtures_exercise_the_same_decoders() {
+        let (meta, svg) = demo_download("bimi", crate::ui::demo_senders::BRAND).unwrap();
+        let logo = decode("bimi:brand.example.test", &meta, &svg).unwrap();
+        assert!(logo.logo && logo.brand_tip.unwrap().contains("Example Brand"));
+        let hash = gravatar_hash(crate::ui::demo_senders::GRAVATAR);
+        let (meta, png) = demo_download("grav", &hash).unwrap();
+        assert!(!decode("grav:x", &meta, &png).unwrap().logo);
+    }
+
+    #[test]
+    fn public_resolver_excludes_local_and_transition_addresses() {
+        for ip in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1", "2002:7f00:1::1"] {
+            assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "2606:4700::1111"] { assert!(public_ip(ip.parse().unwrap()), "{ip}"); }
     }
 }

@@ -148,28 +148,28 @@
     {
      "kind": "toggle",
      "label": "Sender pictures from the web",
-     "desc": "Show the website icon of a sender's company, and the brand logo (BIMI) of mail that passed DMARC for its sender. Asks the icon service and the sender's domain, so it is off until you turn it on.",
+     "desc": "Show company website icons and BIMI logos when Remote content allows it. Looks up the sender's domain with the icon service and DNS.",
      "key": "senderFavicons",
      "default": false
     },
     {
      "kind": "toggle",
      "label": "Gravatar photos",
-     "desc": "Show the photo a sender set up on Gravatar. Asks gravatar.com about each sender's address (as a hash).",
+     "desc": "Show Gravatar photos when Remote content allows it. Sends a hash of the address to gravatar.com.",
      "key": "gravatarAvatars",
      "default": false
     },
     {
      "kind": "button",
      "label": "Refresh sender icons",
-     "desc": "Fetch the website icons again, for example when a sender changed theirs",
+     "desc": "Clear cached sender pictures and reload the pictures allowed by your settings.",
      "key": "avatars.refresh",
      "text": "Refresh"
     },
     {
      "kind": "toggle",
      "label": "Show avatars in the Junk folder",
-     "desc": "Show profile images and favicons for senders in the junk folder. Disabled by default to avoid lending visual legitimacy to phishing attempts.",
+     "desc": "Allow contact photos and enabled web pictures in Junk. Remote content still controls web lookups.",
      "key": "showAvatarsInJunk",
      "default": false
     },

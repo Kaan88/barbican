@@ -17,12 +17,9 @@
 //! revocation by CRL (an unreachable CRL does not fail the check, as in Bulwark).
 //!
 //! Not done (as in Bulwark): the signatures on the embedded SCTs are not checked against the CT
-//! log list. Not done here: the logo is not drawn, so Bulwark's SVG profile check has no
-//! counterpart (the avatar code draws the logo it fetches itself).
-use std::collections::HashMap;
+//! log list. Sender pictures render the resulting SVG through the bounded avatar decoder.
 use std::io::Read;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
@@ -454,7 +451,6 @@ fn parse_roots(text: &str) -> Vec<Vec<u8>> {
 /// What a lookup answers for a From domain.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Info {
-    None,
     /// Only the DNS record backs the logo: no badge.
     SelfAsserted,
     /// A VMC or CMC backs the logo.
@@ -474,23 +470,25 @@ pub trait Net {
 
 const SELECTOR: &str = "default";
 
-/// The receiver side of BIMI for one From domain.
-pub fn lookup(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Result<Info, Temporary> {
-    let Some(domain) = normalize_domain(domain) else { return Ok(Info::None) };
+/// The receiver side of BIMI for one From domain, with the indicator used for the avatar.
+/// A verified mark uses the certificate's own SVG, never the URL beside it.
+pub fn indicator(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Result<Option<(Info, Vec<u8>)>, Temporary> {
+    let Some(domain) = normalize_domain(domain) else { return Ok(None) };
     let org = crate::avatars::root_domain(&domain);
     let is_sub = org != domain;
     let author = pick_dmarc(&net.txt(&format!("_dmarc.{domain}"))?);
     let organizational = if is_sub { pick_dmarc(&net.txt(&format!("_dmarc.{org}"))?) } else { author };
-    if !dmarc_allows_bimi(author, organizational, is_sub) { return Ok(Info::None); }
+    if !dmarc_allows_bimi(author, organizational, is_sub) { return Ok(None); }
     // the author domain's record, else the organisational domain's; a declining record stops the search
     let mut record = pick_record(&net.txt(&format!("{SELECTOR}._bimi.{domain}"))?);
     if record.is_none() && is_sub { record = pick_record(&net.txt(&format!("{SELECTOR}._bimi.{org}"))?); }
-    let Some(record) = record.filter(|r| !r.declined) else { return Ok(Info::None) };
+    let Some(record) = record.filter(|r| !r.declined) else { return Ok(None) };
     let Some(evidence) = &record.evidence_url else {
-        return Ok(if record.logo_url.is_some() { Info::SelfAsserted } else { Info::None });
+        let Some(logo) = &record.logo_url else { return Ok(None) };
+        return Ok(net.get(logo, MAX_SVG_BYTES, false)?.map(|svg| (Info::SelfAsserted, svg)));
     };
-    let Some(pem) = net.get(evidence, MAX_PEM_BYTES, false)? else { return Ok(Info::None) };
-    let Ok(pem) = String::from_utf8(pem) else { return Ok(Info::None) };
+    let Some(pem) = net.get(evidence, MAX_PEM_BYTES, false)? else { return Ok(None) };
+    let Ok(pem) = String::from_utf8(pem) else { return Ok(None) };
     let mut domains = vec![domain.clone()];
     if org != domain { domains.push(org); }
     let opts = Options { domains: &domains, selector: SELECTOR, roots, now };
@@ -500,17 +498,21 @@ pub fn lookup(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Resul
     // an evidence document that does not validate fails BIMI outright; the self-published logo
     // next to it does not count instead
     Ok(match validate(&pem, &opts, &mut fetch) {
-        Ok(m) => Info::Verified { mark_type: m.mark_type, organization: m.organization, issuer: m.issuer, not_after: m.not_after },
-        Err(_) => Info::None,
+        Ok(m) => Some((Info::Verified { mark_type: m.mark_type, organization: m.organization, issuer: m.issuer, not_after: m.not_after }, m.svg.into_bytes())),
+        Err(_) => None,
     })
 }
 
 /// The real network: the system resolver and the avatar code's capped, public-hosts-only GET.
-struct Live;
+pub struct Live<'a>(pub &'a dyn Fn() -> bool);
 
-impl Net for Live {
-    fn txt(&self, name: &str) -> Result<Vec<String>, Temporary> { Ok(crate::avatars::txt_records(name)) }
+impl Net for Live<'_> {
+    fn txt(&self, name: &str) -> Result<Vec<String>, Temporary> {
+        if !(self.0)() { return Err(Temporary("cancelled".into())); }
+        crate::avatars::txt_records(name).map_err(|_| Temporary("DNS unavailable".into()))
+    }
     fn get(&self, url: &str, max: usize, allow_http: bool) -> Result<Option<Vec<u8>>, Temporary> {
+        if !(self.0)() { return Err(Temporary("cancelled".into())); }
         // the URLs come from DNS records and certificates any sender may publish: public names only
         if !crate::avatars::safe_public_host(url, allow_http) { return Ok(None); }
         let Some(http) = crate::avatars::http() else { return Err(Temporary("no client".into())) };
@@ -522,43 +524,6 @@ impl Net for Live {
         (&mut r).take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| Temporary(e.to_string()))?;
         Ok((bytes.len() <= max).then_some(bytes))
     }
-}
-
-const POSITIVE_TTL: Duration = Duration::from_secs(24 * 3600);
-const NEGATIVE_TTL: Duration = Duration::from_secs(6 * 3600);
-const ERROR_TTL: Duration = Duration::from_secs(10 * 60);
-const CACHE_MAX: usize = 500;
-
-static CACHE: Mutex<Option<HashMap<String, (Instant, Duration, Info)>>> = Mutex::new(None);
-
-/// Forget every answer (`Refresh cached data`, src/cachedata.rs): each domain is looked up again.
-pub fn forget_all() {
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// The BIMI answer for a From domain, from the cache or the network. Blocks: run it off the UI
-/// thread. Only worth asking for a domain `auth::brand_domain` named, and only with the
-/// "Show favicons and brand logos" setting on (it reaches the sender's DNS and hosts).
-pub fn info(domain: &str) -> Info {
-    let Some(domain) = normalize_domain(domain) else { return Info::None };
-    let key = domain.clone();
-    if let Some((at, ttl, info)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.get(&key)) {
-        if at.elapsed() < *ttl { return info.clone(); }
-    }
-    let now = chrono::Utc::now().timestamp().max(0) as u64;
-    let (info, ttl) = match lookup(&Live, &domain, &roots(), now) {
-        Ok(i @ Info::Verified { not_after, .. }) => {
-            let left = (not_after - now as i64).max(0) as u64;
-            (i, POSITIVE_TTL.min(Duration::from_secs(left)))
-        }
-        Ok(i) => (i, NEGATIVE_TTL),
-        Err(_) => (Info::None, ERROR_TTL),
-    };
-    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let c = g.get_or_insert_with(HashMap::new);
-    if c.len() >= CACHE_MAX { c.clear(); }
-    c.insert(key, (Instant::now(), ttl, info.clone()));
-    info
 }
 
 /// The line the badge says (Bulwark `email_viewer.brand_logo.verified` / `verified_by`).
@@ -574,6 +539,7 @@ pub fn description(domain: &str, info: &Info) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     // Test PKI made with openssl (src/bimi_fixtures, public certificates only): a root, an issuing CA
     // with the BIMI key purpose, and a leaf for brand.example.test with SCTs and a logotype.
@@ -766,6 +732,7 @@ mod tests {
         f.txt.insert("_dmarc.brand.example.test".into(), vec![dmarc.into()]);
         f.txt.insert("default._bimi.brand.example.test".into(), vec![bimi.into()]);
         if let Some(p) = pem { f.get.insert("https://brand.example.test/vmc.pem".into(), p.into_bytes()); }
+        f.get.insert("https://brand.example.test/logo.svg".into(), b"stand-in SVG".to_vec());
         f
     }
     const BIMI_VMC: &str = "v=BIMI1; l=https://brand.example.test/logo.svg; a=https://brand.example.test/vmc.pem";
@@ -773,26 +740,27 @@ mod tests {
     #[test]
     fn lookup_gives_a_badge_only_for_a_verified_mark_under_an_enforced_policy() {
         let pem = chain(&[LEAF, INTER]);
-        let go = |f: &Fake| lookup(f, "brand.example.test", &roots(), now()).unwrap();
-        let verified = go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(pem.clone())));
+        let go = |f: &Fake| indicator(f, "brand.example.test", &roots(), now()).unwrap();
+        let (verified, svg) = go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(pem.clone()))).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("Example Brand"));
         let Info::Verified { organization, issuer, mark_type, .. } = verified.clone() else { panic!("{verified:?}") };
         assert_eq!((organization.as_deref(), issuer.as_deref(), mark_type), (Some("Example Brand Inc"), Some("Test Mark CA"), MarkType::Verified));
         assert_eq!(description("brand.example.test", &verified).unwrap(), "Test Mark CA verified that this logo belongs to Example Brand Inc.");
         // the policy must be enforced
-        assert_eq!(go(&fake("v=DMARC1; p=none", BIMI_VMC, Some(pem.clone()))), Info::None);
-        assert_eq!(go(&fake("v=DMARC1; p=reject; pct=10", BIMI_VMC, Some(pem.clone()))), Info::None);
+        assert_eq!(go(&fake("v=DMARC1; p=none", BIMI_VMC, Some(pem.clone()))), None);
+        assert_eq!(go(&fake("v=DMARC1; p=reject; pct=10", BIMI_VMC, Some(pem.clone()))), None);
         // a logo only published in DNS earns no badge, whatever it is
-        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=BIMI1; l=https://brand.example.test/logo.svg;", None)), Info::SelfAsserted);
+        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=BIMI1; l=https://brand.example.test/logo.svg;", None)), Some((Info::SelfAsserted, b"stand-in SVG".to_vec())));
         assert!(description("brand.example.test", &Info::SelfAsserted).is_none());
         // an evidence document that does not validate fails BIMI outright (the logo next to it does not count)
-        assert_eq!(go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(chain(&[LEAF_EVIL, EVIL_ROOT])))), Info::None);
-        assert_eq!(go(&fake("v=DMARC1; p=reject", BIMI_VMC, None)), Info::None, "unreachable evidence");
+        assert_eq!(go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(chain(&[LEAF_EVIL, EVIL_ROOT])))), None);
+        assert_eq!(go(&fake("v=DMARC1; p=reject", BIMI_VMC, None)), None, "unreachable evidence");
         // a record that declines, a wildcard TXT, no record
-        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=BIMI1; l=; a=", Some(pem.clone()))), Info::None);
-        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=spf1 -all", Some(pem.clone()))), Info::None);
-        assert_eq!(go(&Fake::default()), Info::None);
+        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=BIMI1; l=; a=", Some(pem.clone()))), None);
+        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=spf1 -all", Some(pem.clone()))), None);
+        assert_eq!(go(&Fake::default()), None);
         // a name that is not a public host is never looked up
-        assert_eq!(lookup(&Fake::default(), "localhost", &roots(), now()).unwrap(), Info::None);
+        assert_eq!(indicator(&Fake::default(), "localhost", &roots(), now()).unwrap(), None);
     }
 
     #[test]
@@ -801,18 +769,12 @@ mod tests {
         let mut f = Fake::default();
         f.txt.insert("_dmarc.example.test".into(), vec!["v=DMARC1; p=quarantine".into()]);
         f.txt.insert("default._bimi.example.test".into(), vec!["v=BIMI1; l=https://example.test/logo.svg".into()]);
-        assert_eq!(lookup(&f, "mail.example.test", &roots(), now()).unwrap(), Info::SelfAsserted);
+        f.get.insert("https://example.test/logo.svg".into(), vec![1]);
+        assert_eq!(indicator(&f, "mail.example.test", &roots(), now()).unwrap(), Some((Info::SelfAsserted, vec![1])));
         // and an organisational domain at p=none stops a sub-domain that enforces
         f.txt.insert("_dmarc.mail.example.test".into(), vec!["v=DMARC1; p=reject".into()]);
         f.txt.insert("_dmarc.example.test".into(), vec!["v=DMARC1; p=none".into()]);
-        assert_eq!(lookup(&f, "mail.example.test", &roots(), now()).unwrap(), Info::None);
-    }
-
-    #[test]
-    fn the_answers_cache_is_bounded_and_keyed_by_domain() {
-        // info() for a name that is not a public host answers without touching the network
-        assert_eq!(info("localhost"), Info::None);
-        assert_eq!(info("not a domain"), Info::None);
+        assert_eq!(indicator(&f, "mail.example.test", &roots(), now()).unwrap(), None);
     }
 
     #[test]

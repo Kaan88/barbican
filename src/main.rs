@@ -426,11 +426,7 @@ pub fn own_addresses() -> Vec<String> {
 pub fn message_external(m: &Value) -> bool {
     let label_on = settings::bool_pref(trust::SENDER_LABEL_KEY, true);
     let own = trust::own_domains(&own_addresses());
-    m["from"].as_array().is_some_and(|a| a.iter().any(|f| {
-        let e = f["email"].as_str().unwrap_or("");
-        // an entry with no address at all has nothing to label
-        !e.is_empty() && trust::external_sender(e, &own, label_on)
-    }))
+    trust::external_senders(&mail::from_addresses(m), &own, label_on)
 }
 
 /// Whether the remote content of message `m` loads when it opens: policy `allow`, or a trusted

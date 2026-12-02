@@ -1142,6 +1142,22 @@ impl Client {
         std::io::copy(&mut resp, out).map_err(|x| x.to_string())
     }
 
+    /// A bounded variant for small contact photos. Stop reading as soon as the cap is exceeded.
+    pub fn download_capped(&self, account: &str, blob_id: &str, mime: &str, max: usize) -> R<Vec<u8>> {
+        use std::io::Read;
+        #[cfg(test)]
+        if self.fake.is_some() {
+            let bytes = self.download_from(account, blob_id, "photo", mime)?;
+            return if bytes.len() <= max { Ok(bytes) } else { Err("Photo is too large.".into()) };
+        }
+        let resp = self.download_response(account, blob_id, "photo", mime)?;
+        if resp.content_length().is_some_and(|n| n > max as u64) { return Err("Photo is too large.".into()); }
+        let mut bytes = Vec::new();
+        resp.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+        if bytes.len() > max { return Err("Photo is too large.".into()); }
+        Ok(bytes)
+    }
+
     fn download_response(&self, account: &str, blob_id: &str, name: &str, mime: &str) -> R<reqwest::blocking::Response> {
         let t = self.url_template("downloadUrl").ok_or("The server has no download URL.")?;
         let enc = pct;
@@ -2144,7 +2160,8 @@ pub const MAILBOX_PROPERTIES: [&str; 11] = ["id", "name", "parentId", "role", "s
     "totalThreads", "unreadThreads", "myRights", "isSubscribed"];
 
 pub const EMAIL_LIST_PROPERTIES: [&str; 16] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt", "attachments",
-    "from", "to", "cc", "subject", "preview", "hasAttachment", "blobId", "header:Authentication-Results:all"];
+    // BIMI needs the order of Authentication-Results relative to Received, not either field alone.
+    "from", "to", "cc", "subject", "preview", "hasAttachment", "blobId", "headers"];
 
 pub const EMAIL_FULL_PROPERTIES: [&str; 25] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
     "from", "to", "cc", "bcc", "replyTo", "sender", "subject", "messageId", "inReplyTo", "references",

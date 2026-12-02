@@ -143,7 +143,7 @@ pub struct Lines {
 /// Keys whose value lives in the assistant's file or the keystore (`Settings::set` saves
 /// `ai::Config` for them): never changed from a page built without the keystore.
 pub fn needs_store(key: &str) -> bool {
-    key.starts_with("ai.") || matches!(key, "admin.key" | "spam.showClean" | "desktop.renderMode")
+    key.starts_with("ai.") || matches!(key, "admin.key" | "desktop.renderMode")
 }
 
 /// Keys whose change reaches Windows (`desktop::setting_changed`).

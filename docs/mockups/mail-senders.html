@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mail: sender pictures and the External chip</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="icons.css">
+<link rel="stylesheet" href="kit.css">
+<style>
+  .mrow .from.with-chip { flex: 0 1 auto; }
+  .mrow .chip.warning .ic { color: inherit; width: 12px; height: 12px; }
+  .av.photo { object-fit: cover; }
+  .av.logo { background: white; }
+  .av.logo::after { content: ""; width: 57%; aspect-ratio: 1; border-radius: 50%; background: black; }
+  .verified { color: var(--success-ink); }
+  .score { background: var(--success-fill); border-color: var(--success-line); color: var(--success-ink); }
+</style>
+</head>
+<body>
+<div class="mk"><a href="index.html">&larr; All mockups</a><span class="mk-t">Mail: sender pictures</span>
+<span class="mk-n">Contact photo, Gravatar, initials fallback and BIMI. The verified mark and External chip are separate signals.</span>
+<button id="mk-theme" aria-pressed="false">Dark</button></div>
+<div class="stage"><div class="win" id="win">
+  <header class="titlebar"><span class="appmark"><i class="ic ic-mail"></i>mdmail</span>
+    <span class="field search"><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span>
+    <span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span>
+  </header>
+  <div class="winbody">
+    <nav class="rail">
+      <span class="rail-btn on" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">12</span></span>
+      <span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span>
+      <span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span>
+      <span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span>
+      <span class="spacer"></span>
+      <span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i></span>
+      <span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span>
+      <span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28">RA</span></span>
+    </nav>
+    <aside class="sidebar">
+      <div class="hstack" style="padding:4px 0 6px 2px"><span class="btn accent"><i class="ic ic-edit"></i>Compose</span></div>
+      <div class="scroll">
+        <div class="row on"><i class="ic ic-inbox"></i><span class="ell">Inbox</span><span class="count strong">12</span></div>
+        <div class="row"><i class="ic ic-star"></i><span class="ell">Starred</span></div>
+        <div class="row"><i class="ic ic-draft"></i><span class="ell">Drafts</span></div>
+        <div class="row"><i class="ic ic-send"></i><span class="ell">Sent</span></div>
+        <div class="row"><i class="ic ic-archive"></i><span class="ell">Archive</span></div>
+        <div class="row"><i class="ic ic-spam"></i><span class="ell">Spam</span><span class="count">3</span></div>
+        <div class="row"><i class="ic ic-delete"></i><span class="ell">Trash</span></div>
+      </div>
+    </aside>
+    <main class="content">
+      <div class="pane list">
+        <div class="pane-head"><span class="title">Inbox</span><span class="switch lit">All</span><span class="switch">Unread</span><span class="switch">Starred</span><span class="grow"></span><span class="btn subtle icon"><i class="ic ic-reload"></i></span></div>
+        <div class="mlist">
+          <div class="dhead">Today</div>
+          <div class="mrow unread"><span class="udot"></span><img class="av photo" src="assets/sender-contact.svg" alt="">
+            <div class="body">
+              <div class="l1"><span class="from">Ada Fernwood</span><i class="ic ic-clip"></i><i class="ic ic-star star"></i><span class="date">10:42</span></div>
+              <div class="l2"><span class="subj">Q3 planning: draft agenda for Thursday</span><span class="count">4</span></div>
+              <div class="l3"><span class="prev">Here is the draft agenda.</span><span class="chip"><span class="tagdot" style="background:var(--tag-blue)"></span>Work</span></div>
+            </div>
+          </div>
+          <div class="mrow unread"><span class="udot"></span><img class="av photo" src="assets/sender-gravatar.svg" alt="">
+            <div class="body">
+              <div class="l1"><span class="from with-chip">Delia Marsh</span><span class="chip warning"><i class="ic ic-globe"></i>External</span><span class="grow"></span><span class="date">09:15</span></div>
+              <div class="l2"><span class="subj">Re: Venue for the team offsite</span><span class="count">3</span></div>
+              <div class="l3"><span class="prev">The lake house has room for twelve and a kitchen.</span></div>
+            </div>
+          </div>
+          <div class="mrow"><span class="av t3">TE</span>
+            <div class="body">
+              <div class="l1"><span class="from with-chip">The Example Digest</span><span class="chip warning"><i class="ic ic-globe"></i>External</span><span class="grow"></span><span class="date">08:01</span></div>
+              <div class="l2"><span class="subj">This week: twelve small tools worth a look</span></div>
+              <div class="l3"><span class="prev">A calendar that fits in a terminal.</span><span class="chip"><span class="tagdot" style="background:var(--tag-teal)"></span>News</span></div>
+            </div>
+          </div>
+          <div class="mrow on"><span class="av logo"></span>
+            <div class="body">
+              <div class="l1"><span class="from with-chip">Example Billing</span><span class="chip warning"><i class="ic ic-globe"></i>External</span><span class="grow"></span><i class="ic ic-clip"></i><span class="date">07:30</span></div>
+              <div class="l2"><span class="subj">Your invoice for November is ready</span></div>
+              <div class="l3"><span class="prev">Invoice INV-20481 for 14.00 EUR is attached.</span><span class="chip"><span class="tagdot" style="background:var(--tag-green)"></span>Receipts</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="split"></div>
+      <div class="pane fill"><section class="reader">
+        <div class="cmdbar"><span class="btn subtle lbl"><i class="ic ic-reply"></i>Reply</span>
+          <span class="btn subtle icon"><i class="ic ic-reply-all"></i></span><span class="btn subtle icon"><i class="ic ic-fwd"></i></span><span class="sep-v"></span>
+          <span class="btn subtle icon"><i class="ic ic-archive"></i></span><span class="btn subtle icon"><i class="ic ic-delete"></i></span><span class="btn subtle icon"><i class="ic ic-spam"></i></span><span class="sep-v"></span>
+          <span class="btn subtle lbl"><i class="ic ic-move-to"></i>Move<i class="ic ic-down chev"></i></span><span class="btn subtle icon"><i class="ic ic-tag"></i></span><span class="grow"></span><span class="btn subtle icon"><i class="ic ic-more"></i></span>
+        </div>
+        <div class="split h"></div>
+        <div class="rhead"><h1 class="rsubj">Your invoice for November is ready<span class="chip"><span class="tagdot" style="background:var(--tag-green)"></span>Receipts</span></h1>
+          <div class="rfrom"><span class="av logo s40"></span><div class="who">
+            <div class="hstack gap8">
+              <span class="n">Example Billing</span>
+              <svg class="verified" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <title>Test Mark CA verified that this logo belongs to Example Brand Inc.</title>
+                <path d="M8 1.5l1.6 1.2 2-.1.6 1.9 1.6 1.2-.7 1.9.7 1.9-1.6 1.2-.6 1.9-2-.1L8 14.5l-1.6-1.2-2 .1-.6-1.9-1.6-1.2.7-1.9-.7-1.9 1.6-1.2.6-1.9 2 .1zM5.6 8.1l1.6 1.6 3.2-3.2"/>
+              </svg>
+              <span class="a">&lt;billing@brand.example.test&gt;</span><span class="chip warning"><i class="ic ic-globe"></i>External</span>
+            </div>
+            <div class="a">to me</div>
+          </div><span class="when">Wed 25 Nov, 07:30</span><span class="btn subtle icon"><i class="ic ic-star s14"></i></span></div>
+        </div>
+        <div class="rbanners"><div class="infobar score"><i class="ic ic-check"></i><span class="ib-text"><span class="ib-title">Spam verdict: clean</span><span class="ib-msg">Score −0.30 / 5.00 threshold</span></span></div></div>
+        <div class="rbody"><p>Hi Robin,</p><p>Invoice INV-20481 for 14.00 EUR is attached. No action is needed.</p><p>Thanks,<br>Example</p></div>
+      </section></div>
+    </main>
+  </div>
+</div></div>
+<script>
+const root = document.documentElement;
+const theme = document.getElementById("mk-theme");
+function setTheme(dark) {
+  root.dataset.theme = dark ? "dark" : "light";
+  theme.setAttribute("aria-pressed", String(dark));
+}
+setTheme(location.hash.includes("dark"));
+theme.onclick = () => setTheme(root.dataset.theme !== "dark");
+</script>
+</body>
+</html>

@@ -42,6 +42,8 @@ pub mod folder_tree;
 pub mod icons;
 pub mod layout;
 pub mod list;
+mod senders;
+pub(crate) mod demo_senders;
 pub mod metrics;
 pub mod popup;
 pub mod post;
@@ -70,6 +72,8 @@ pub enum Msg {
     Run(Box<dyn FnOnce(&mut window::Shell, &mut mdshared_ui::host::Cx<'_, Msg>) + Send>),
     /// Data types a push StateChange named (coalesced by `timers::Timer::Push`).
     Push(HashSet<String>),
+    /// A batch of avatar worker answers is ready.
+    SenderPictures,
     /// End the program (the automation channel's `tray quit`).
     Quit,
 }

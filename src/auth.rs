@@ -299,8 +299,18 @@ pub fn dmarc_pass_for(res: &[AuthResult], from_domain: &str) -> bool {
 /// The From domain of a message whose results are trusted and passed DMARC for it, for the
 /// sender logo and the verified-brand badge.
 pub fn brand_domain(m: &Value, origin: &Origin) -> Option<String> {
+    if origin.imported || origin.own_mail || origin.server_host.is_empty() { return None; }
     let from = domain_of(m["from"][0]["email"].as_str()?)?;
-    let t = assess(m["headers"].as_array()?, origin);
+    // Only these two header types matter to the trust decision, in their original order.
+    let mut trace = Vec::new();
+    for h in m["headers"].as_array()? {
+        let name = h["name"].as_str().unwrap_or("");
+        if !name.eq_ignore_ascii_case("Received") && !name.eq_ignore_ascii_case("Authentication-Results") { continue; }
+        let value = h["value"].as_str()?;
+        if trace.len() >= 64 || value.len() > MAX_HEADER { return None; }
+        trace.push((name.to_ascii_lowercase(), crate::reader::unfold(value)));
+    }
+    let t = assess_list(&trace, origin);
     (t.trusted && dmarc_pass_for(&t.results, &from)).then_some(from)
 }
 

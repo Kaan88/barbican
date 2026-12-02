@@ -4,11 +4,13 @@ use crate::jmap::Client;
 use crate::ui_types::Color;
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Default)]
 struct State {
     cards: Vec<Value>,
+    photos: HashMap<String, crate::avatars::ContactPhoto>,
     groups: Vec<Value>,
     books: Vec<Value>,
     query: String,
@@ -67,6 +69,11 @@ pub fn display_name(c: &Value) -> String { full_name(c) }
 pub fn current_filter() -> String { ST.with(|s| s.borrow().filter.clone()) }
 pub fn client() -> Option<Arc<Client>> { CLIENT.with(|c| c.borrow().clone()) }
 pub fn set_client(c: Option<Arc<Client>>) { CLIENT.with(|x| *x.borrow_mut() = c); }
+
+pub fn sender_photo(email: &str) -> Option<crate::avatars::ContactPhoto> {
+    let key = crate::trust::sender_key(email);
+    ST.with(|s| s.borrow().photos.get(&key).cloned())
+}
 
 /// The cards the list shows (filter and search applied).
 pub fn shown_cards() -> Vec<Value> {
@@ -151,7 +158,18 @@ pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
     groups.sort_by_key(|x| full_name(x).to_lowercase());
     cards.retain(|x| x["kind"].as_str() != Some("group"));
     cards.sort_by_key(|x| full_name(x).to_lowercase());
-    ST.with(|s| { let mut s = s.borrow_mut(); s.books = books; s.cards = cards; s.groups = groups; });
+    let scope = client().map(|c| format!("{}|{}|{}", c.base, c.username, c.account_for("urn:ietf:params:jmap:contacts"))).unwrap_or_default();
+    let mut photos = HashMap::new();
+    for card in &cards {
+        let Some(media) = crate::contacts_x::photo_entry(card).filter(|p| {
+            p["uri"].as_str().and_then(crate::vcard::parse_data_uri).is_some() || p["blobId"].is_string()
+        }) else { continue };
+        let photo = crate::avatars::ContactPhoto::new(&scope, media);
+        for email in all(card, "emails", "address") {
+            photos.entry(crate::trust::sender_key(&email)).or_insert_with(|| photo.clone());
+        }
+    }
+    ST.with(|s| { let mut s = s.borrow_mut(); s.books = books; s.cards = cards; s.groups = groups; s.photos = photos; });
 }
 
 /// Apply AddressBook and ContactCard deltas to the books and to every card (groups included).

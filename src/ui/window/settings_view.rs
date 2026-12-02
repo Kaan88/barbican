@@ -136,6 +136,7 @@ impl Shell {
             load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
+                if tab == "account" && r.is_ok() { sh.load_sender_identities(); }
                 sh.status = match r { Ok(()) => "Saved.".into(), Err(e) => format!("Not saved: {e}") };
                 if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.load(); }
                 cx.request_redraw_all();
@@ -204,6 +205,7 @@ impl Shell {
                 if !self.pane_off { self.selection_changed(cx); }
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
+            "spam.showClean" => self.refresh_banners(),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
             // Reading > Inbox type: the folder shown is listed again in its new shape
             "mvInboxType" | "mvUnreadSectionSize" => {
@@ -293,9 +295,13 @@ impl Shell {
             }
             // Privacy > Refresh sender icons: the pictures only
             "avatars.refresh" => {
-                crate::avatars::forget_memory();
-                let r = crate::cachedata::clear_in(&crate::config_dir());
-                self.status = r.summary();
+                let r = crate::avatars::refresh(&crate::config_dir());
+                self.status = if r.kept.is_empty() {
+                    "Sender icons refreshed.".into()
+                } else {
+                    "Some cached sender icons could not be removed.".into()
+                };
+                cx.request_redraw_all();
             }
             // Privacy > Save changes: the trusted-senders lines typed against the address book
             "trusted.save" => {

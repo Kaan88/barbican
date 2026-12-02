@@ -139,10 +139,14 @@ pub fn is_active(c: &Client) -> bool {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(&a)).is_some_and(|x| std::ptr::eq(x.as_ref(), c))
 }
 
+/// A session already in the pool. Safe to use for row metadata on the UI thread.
+pub fn cached_client(user: &str) -> Option<Arc<Client>> {
+    POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
+}
+
 /// Client for a remembered user, connecting it (blocking) if needed.
 pub fn client(user: &str) -> Option<Arc<Client>> {
-    let pooled = POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned());
-    if let Some(c) = pooled {
+    if let Some(c) = cached_client(user) {
         // a secondary login the server turned down while it was watched: drop it and mark it, so
         // the user hears about it once (the active login's rejection is shown by the main window)
         if c.is_rejected() && user != active_user() {

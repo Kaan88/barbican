@@ -6,6 +6,11 @@ pub struct Spam {
     pub detail: String,
 }
 
+/// Without the clean toggle the reader still shows suspicious and spam verdicts.
+pub fn visible(headers: &[Value], show_clean: bool) -> Option<Spam> {
+    analyze(headers).filter(|s| show_clean || s.verdict != "clean")
+}
+
 fn get<'a>(h: &'a [Value], name: &str) -> Option<&'a str> {
     h.iter()
         .find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
@@ -85,4 +90,22 @@ pub fn analyze(h: &[Value]) -> Option<Spam> {
         parts.push(format!("AI: {raw}"));
     }
     Some(Spam { verdict, detail: parts.join("  ·  ") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_display_switch_only_hides_clean_scores() {
+        let status = |v: &str| [json!({"name": "X-Spam-Status", "value": v})];
+        let clean = status("No, score=-0.3 required=5.0");
+        assert!(visible(&clean, false).is_none());
+        assert_eq!(visible(&clean, true).unwrap().detail, "Score -0.30 / 5.00 threshold");
+        for (s, want) in [("No, score=4 required=5", "suspicious"), ("Yes, score=8 required=5", "spam")] {
+            assert_eq!(visible(&status(s), false).unwrap().verdict, want);
+        }
+        assert!(visible(&[], true).is_none());
+    }
 }

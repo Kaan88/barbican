@@ -112,6 +112,8 @@ pub struct Head {
     pub date: String,
     pub subject: String,
     pub flagged: bool,
+    pub from_addresses: Vec<String>,
+    pub avatar_sender: crate::avatars::Sender,
     /// The message's tags as chips: (colour, label).
     pub tags: Vec<(Rgb, String)>,
 }
@@ -135,6 +137,8 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         date: crate::mail::parse_time(&m["receivedAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
         subject: m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
+        from_addresses: crate::mail::from_addresses(m),
+        avatar_sender: Default::default(), // filled once the open's client and folder are known
         tags: tag_chips(m),
     }
 }
@@ -269,6 +273,8 @@ pub enum Part {
     BannerClose(u8),
     /// The header's "Unsubscribe" link.
     Unsub,
+    /// A BIMI certificate backs the logo. Hover shows the issuer and organisation.
+    VerifiedBrand,
     /// The attachment card `n` (opens it) and its save button.
     Att(u16),
     AttSave(u16),
@@ -404,6 +410,7 @@ pub struct Reader {
     pub banners: Vec<BannerView>,
     /// The header's "Unsubscribe" link (a list message): its tooltip.
     pub unsub_tip: Option<String>,
+    pub brand_tip: Option<String>,
     /// The conversation's other messages, oldest first, and whether all are shown.
     pub thread: Vec<ThreadRow>,
     pub thread_all: bool,
@@ -448,6 +455,7 @@ impl Reader {
             html: false,
             banners: Vec::new(),
             unsub_tip: None,
+            brand_tip: None,
             thread: Vec::new(),
             thread_all: false,
             still: None,
@@ -477,6 +485,7 @@ impl Reader {
         self.quote_full.clear();
         self.html = false;
         self.banners.clear();
+        self.brand_tip = None;
         self.thread.clear();
         self.thread_all = false;
         self.still = None;
@@ -963,17 +972,17 @@ fn quote_start(text: &str) -> Option<usize> {
 }
 
 /// Draws the pane in `area`.
-pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look) {
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look, sender_look: &super::senders::Look) {
     let t0 = Instant::now();
     let fresh = rd.fresh;
-    draw_pane(p, cols, m, area, rd, look);
+    draw_pane(p, cols, m, area, rd, look, sender_look);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     rd.draw_ms = Some(ms);
     // a new body's first frame: shaping, its lines and the paint (the long-mail timing)
     if fresh && !rd.fresh { rd.layout_ms = Some(ms); }
 }
 
-fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look) {
+fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, look: &Look, sender_look: &super::senders::Look) {
     let pal = cols.pal;
     let clip = p.clip(area);
     p.fill(area, pal.page);
@@ -1179,7 +1188,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if conv { p.frame(Rect::new(pad, card_top, w - 2.0 * pad, card_h), m.radius + 2.0, card_fill(&pal), pal.line); }
     // the sender's row
     let av = if conv { Rect::new(pad + 15.0, from_y, 32.0, 32.0) } else { Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar) };
-    draw_tile(p, cols, av, &head.from, &head.initials);
+    let pic = sender_look.picture(&head.avatar_sender);
+    super::senders::avatar(p, cols, av, &head.from, &head.initials, pic.as_ref());
+    rd.brand_tip = pic.and_then(|pic| pic.brand_tip);
     let tx = body_x;
     // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
     // in a conversation the card has reply and more there instead (the star stays on the toolbar)
@@ -1200,15 +1211,36 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         star.x - 12.0
     };
     let date_w = p.measure(Face::Ui, m.text_small, &head.date);
-    let tw = (date_right - tx - date_w - 12.0).max(40.0);
-    let nw = p.text(Face::Semibold, m.text, tx, from_y + 10.0, &head.from, pal.text, tw);
+    let y = from_y + 10.0;
+    let external = sender_look.external(&head.from_addresses);
+    let chip_w = if external { super::senders::chip_width(p) } else { 0.0 };
+    // On a narrow reader the chip stays beside the sender; the date can share the To line.
+    let room = date_right - tx;
+    let date_below = external && room - date_w - 12.0 < chip_w + 20.0 && room >= chip_w + 20.0;
+    let tw = if date_below { room } else { (room - date_w - 12.0).max(40.0) };
+    let chip_reserve = if chip_w > 0.0 && tw >= chip_w + 20.0 { chip_w + 8.0 } else { 0.0 };
+    let brand_reserve = if rd.brand_tip.is_some() && tw >= chip_reserve + 42.0 { 20.0 } else { 0.0 };
+    let name_w = (tw - chip_reserve - brand_reserve).max(1.0);
+    let nw = p.text(Face::Semibold, m.text, tx, y, &head.from, pal.text, name_w).min(name_w);
     // a list message's quiet "Unsubscribe" link, right after the address (muted, the accent on hover)
     let link_w = if rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
     let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
     let mut after = tx + nw;
-    if !head.email.is_empty() && head.email != head.from {
-        let ew = p.text(Face::Ui, m.text_small, tx + nw + 8.0, from_y + 10.0, &format!("<{}>", head.email), pal.muted, (tw - nw - 8.0 - reserve).max(20.0));
-        after = tx + nw + 8.0 + ew;
+    if brand_reserve > 0.0 {
+        let r = Rect::new(after + 4.0, y - 8.0, 16.0, 16.0);
+        let ink = infobar::severity_colors_in(Severity::Success, &pal, look.high_contrast).ink;
+        p.icon(icons::VERIFIED, 14.0, r.cx(), r.cy(), ink);
+        rd.geo.parts.push((Part::VerifiedBrand, to_screen(r)));
+        after += brand_reserve;
+    }
+    let email_w = tx + tw - after - 8.0 - reserve - chip_reserve;
+    if email_w >= 20.0 && !head.email.is_empty() && head.email != head.from {
+        let ew = p.text(Face::Ui, m.text_small, after + 8.0, y, &format!("<{}>", head.email), pal.muted, email_w);
+        after += 8.0 + ew.min(email_w);
+    }
+    if chip_reserve > 0.0 {
+        super::senders::chip(p, cols, after + 8.0, y, chip_w, look.high_contrast);
+        after += chip_reserve;
     }
     if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
         let r = Rect::new(after + 10.0, from_y + 8.0, link_w, 18.0);
@@ -1216,8 +1248,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         p.text(Face::Ui, m.text_small, r.x, from_y + 10.0, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
         rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
     }
-    p.text_right(Face::Ui, m.text_small, date_right, from_y + 10.0, &head.date, pal.muted);
-    if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
+    p.text_right(Face::Ui, m.text_small, date_right, if date_below { from_y + 29.0 } else { y }, &head.date, pal.muted);
+    let to_w = if date_below { (date_right - date_w - 8.0 - tx).max(1.0) } else { w - tx - pad };
+    if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, to_w); }
     if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
     // the quick reply bar under the open message (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
     if quick {

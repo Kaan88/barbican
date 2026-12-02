@@ -35,6 +35,8 @@ pub fn mockups() -> bool {
 /// for the banners mockup only): spam, remote images, a read receipt and an invitation.
 pub fn mockup_banners() -> bool { mockups() && std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups-banners") }
 
+pub fn avatar_host() -> &'static str { if mockups() { super::demo_senders::SERVER } else { "" } }
+
 fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 
 /// A made-up account.
@@ -208,7 +210,9 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     let at = chrono::DateTime::from_timestamp(now - age, 0).unwrap_or_default();
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)];
     let r = seed(account, mailbox, k, 3);
-    let (from_name, from_email) = if role == "sent" || role == "drafts" {
+    let (from_name, from_email) = if mockups() && account == 0 && role == "junk" && k == 0 {
+        ("Delia Marsh".to_string(), super::demo_senders::GRAVATAR.to_string())
+    } else if role == "sent" || role == "drafts" {
         (me.0.to_string(), me.1.to_string())
     } else if r % 4 == 0 {
         let (n, e) = SERVICES[(r / 4 % SERVICES.len() as u64) as usize];
