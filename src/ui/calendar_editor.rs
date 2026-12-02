@@ -318,6 +318,31 @@ impl Editor {
         e
     }
 
+    /// The editor of a new event copying `event` (the occurrence's own changes put over it): its
+    /// title, place, notes, guests, reminders and times. A copy of one occurrence of a series does
+    /// not repeat; the copy is the user's to organize, and lands in the event's calendar when the
+    /// user can add to it, else in their default one.
+    pub fn duplicate(event: Value, occ: Option<(String, NaiveDateTime, NaiveDateTime)>, cals: &[Value], me: Vec<String>) -> Editor {
+        let one = occ.as_ref().is_some_and(|o| !o.0.is_empty());
+        let mut e = Editor::edit(event, String::new(), occ, cals, me);
+        let writable = |id: &str| cals.iter().any(|c| c["id"] == id && ce::writable(c, false));
+        if e.cals.get(e.cal).is_some_and(|c| !writable(&c.0)) {
+            e.cals.remove(e.cal);
+            e.cal = cals.iter().find(|c| c["isDefault"] == true).and_then(|c| e.cals.iter().position(|x| Some(x.0.as_str()) == c["id"].as_str())).unwrap_or(0);
+        }
+        e.event = None;
+        e.occ = None;
+        e.occ_id = None;
+        e.series = false;
+        if one { e.repeat = 0; e.custom = None; }
+        e.organizer = true;
+        e.organizer_email = e.me.first().cloned().unwrap_or_default();
+        e
+    }
+
+    /// Whether this editor makes a new event (a new one or a copy) rather than changing one.
+    pub fn is_new(&self) -> bool { self.event.is_none() }
+
     pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
     pub fn notes_focused(&self) -> bool { self.focus == Foc::Notes }
     /// A list, a calendar or the custom dialog is open over the notes: they must not take its presses.

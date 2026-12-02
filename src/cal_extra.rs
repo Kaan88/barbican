@@ -199,7 +199,7 @@ pub struct AgendaRow {
 /// The agenda of [from, to): the `visible` items under each day they cover, all-day first, then
 /// by when they show that day; days without items are left out, except today. `subs` are the
 /// subscription calendars' ids.
-pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Value], subs: &[String], h12: bool, today: NaiveDate) -> Vec<AgendaRow> {
+pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Value], subs: &[String], f: &crate::cal_fmt::DateFmt, today: NaiveDate) -> Vec<AgendaRow> {
     let mut rows: Vec<AgendaRow> = vec![];
     let mut d = from;
     while d < to {
@@ -211,7 +211,7 @@ pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Valu
         // all-day first, then by when the item shows on this day
         day.sort_by_key(|o| (if o.all_day || o.start < ds { ds } else { o.start }, !o.all_day, o.title.to_lowercase()));
         if !day.is_empty() || d == today {
-            let header = if d == today { "Today".to_string() } else if d == today + Duration::days(1) { "Tomorrow".to_string() } else { d.format("%A, %B %-d").to_string() };
+            let header = if d == today { format!("Today, {}", f.long_day(d)) } else if d == today + Duration::days(1) { format!("Tomorrow, {}", f.long_day(d)) } else { f.long_day(d) };
             let mut first = true;
             if day.is_empty() {
                 rows.push(AgendaRow { header: header.clone(), today: d == today, empty: true, ..Default::default() });
@@ -221,7 +221,7 @@ pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Valu
                     else { Color::from_rgb_u8(0x3b, 0x82, 0xf6) };
                 rows.push(AgendaRow {
                     header: if first { header.clone() } else { String::new() }, today: d == today,
-                    id: o.id.clone(), title: if o.kind == 1 { agenda_task_title(&o.title) } else { o.title.as_str() }.to_string(), time: agenda_time(o, d, h12), location: o.location.clone(),
+                    id: o.id.clone(), title: if o.kind == 1 { agenda_task_title(&o.title) } else { o.title.as_str() }.to_string(), time: agenda_time(o, d, f.h12), location: o.location.clone(),
                     color, kind: if o.kind == 1 { 1 } else if o.kind == 2 || subs.contains(&o.calendar) { 2 } else { 0 }, done: o.done, empty: false,
                 });
                 first = false;
@@ -242,12 +242,13 @@ pub fn is_overdue(t: &Value, today: NaiveDate) -> bool {
     t["due"].as_str().and_then(parse_local).is_some_and(|d| d.date() < today)
 }
 
-/// "Today", "Tomorrow", "Overdue · Nov 3", "Nov 20" (+ time) with a tone (0 dim, 1 today, 2 overdue).
-pub fn due_label(t: &Value, today: NaiveDate, h12: bool) -> (String, i32) {
+/// "Today", "Tomorrow", "Overdue · 03 Nov", "20 Nov" (+ time; the date as `f` writes it) with a
+/// tone (0 dim, 1 today, 2 overdue).
+pub fn due_label(t: &Value, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (String, i32) {
     let Some(due) = t["due"].as_str().and_then(parse_local) else { return (String::new(), 0) };
     let done = t["progress"] == "completed" || t["progress"] == "cancelled";
-    let time = if t["showWithoutTime"] == true || due.time() == NaiveTime::MIN { String::new() } else { format!(" {}", calendar::fmt_time(due, h12)) };
-    let date = if due.year() == today.year() { due.format("%b %-d").to_string() } else { due.format("%b %-d, %Y").to_string() };
+    let time = if t["showWithoutTime"] == true || due.time() == NaiveTime::MIN { String::new() } else { format!(" {}", f.time(due)) };
+    let date = f.date_near(due.date(), today.year());
     if done { return (format!("{date}{time}"), 0); }
     if due.date() == today { return (format!("Today{time}"), 1); }
     if due.date() == today + Duration::days(1) { return (format!("Tomorrow{time}"), 0); }
@@ -301,14 +302,14 @@ pub struct TaskItem {
 /// [`task_matches`]) and the picked `day` let through, open first, by due date, priority and
 /// title; and how many tasks each of the four filters lists.
 #[allow(clippy::too_many_arguments)]
-pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::HashSet<String>, filter: i32, day: Option<NaiveDate>, today: NaiveDate, h12: bool) -> (Vec<TaskItem>, Vec<i32>) {
+pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::HashSet<String>, filter: i32, day: Option<NaiveDate>, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (Vec<TaskItem>, Vec<i32>) {
     let tasks: Vec<&Value> = events.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e))).collect();
     let counts: Vec<i32> = (0..4).map(|f| tasks.iter().filter(|t| task_matches(t, f, today)).count() as i32).collect();
     let mut list: Vec<&Value> = tasks.into_iter().filter(|t| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
     list.sort_by_key(|t| (t["progress"] == "completed" || t["progress"] == "cancelled", t["due"].as_str().unwrap_or("9999").to_string(),
         match t["priority"].as_i64().unwrap_or(0) { 0 => 10, p => p }, t["title"].as_str().unwrap_or("").to_lowercase()));
     let rows = list.iter().map(|t| {
-        let (due, tone) = due_label(t, today, h12);
+        let (due, tone) = due_label(t, today, f);
         let cal = calendar::first_calendar(t);
         TaskItem {
             id: t["id"].as_str().unwrap_or("").into(),
@@ -1015,10 +1016,11 @@ mod tests {
     fn task_labels_and_filters() {
         let today = d("2026-11-16");
         let t = |due: &str, p: &str| json!({"due": due, "progress": p, "showWithoutTime": true});
-        assert_eq!(due_label(&t("2026-11-16T00:00:00", "needs-action"), today, false), ("Today".into(), 1));
-        assert_eq!(due_label(&t("2026-11-17T00:00:00", "needs-action"), today, false), ("Tomorrow".into(), 0));
-        assert_eq!(due_label(&t("2026-11-03T00:00:00", "needs-action"), today, false), ("Overdue · Nov 3".into(), 2));
-        assert_eq!(due_label(&t("2026-11-03T00:00:00", "completed"), today, false), ("Nov 3".into(), 0));
+        let (gb, us) = (crate::cal_fmt::DateFmt::default(), crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::Us, false));
+        assert_eq!(due_label(&t("2026-11-16T00:00:00", "needs-action"), today, &gb), ("Today".into(), 1));
+        assert_eq!(due_label(&t("2026-11-17T00:00:00", "needs-action"), today, &gb), ("Tomorrow".into(), 0));
+        assert_eq!(due_label(&t("2026-11-03T00:00:00", "needs-action"), today, &gb), ("Overdue · 03 Nov".into(), 2));
+        assert_eq!(due_label(&t("2026-11-03T00:00:00", "completed"), today, &us), ("Nov 3".into(), 0));
         assert!(is_overdue(&t("2026-11-15T00:00:00", "in-process"), today));
         assert!(!is_overdue(&t("2026-11-15T00:00:00", "cancelled"), today));
         assert!(task_matches(&t("2026-11-15T00:00:00", "completed"), 3, today));

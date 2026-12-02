@@ -37,6 +37,7 @@ mod allday;
 mod calendar;
 mod cal_editor;
 mod cal_extra;
+mod cal_fmt;
 mod feed_guard;
 mod recurrence;
 mod reminders;

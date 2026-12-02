@@ -208,6 +208,7 @@ fn calendar(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> A
         "w" => CalView(1),
         "m" => CalView(2),
         "a" => CalView(3),
+        "l" => CalView(4),
         "c" => NewEvent,
         _ => { let _ = shift; Pass }
     }
@@ -316,7 +317,7 @@ pub const CALENDAR_HELP: &[Section] = &[
         Entry("t", "Go to today"),
         Entry("j / n / \u{2192} / PageDown", "Next period"),
         Entry("k / p / \u{2190} / PageUp", "Previous period"),
-        Entry("d / w / m / a", "Day, week, month or agenda view"),
+        Entry("d / w / m / a / l", "Day, week, month, agenda or tasks view"),
         Entry("Esc", "Deselect"),
     ]),
     Section("Events", &[
