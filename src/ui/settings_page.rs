@@ -1009,7 +1009,8 @@ impl Page {
         let sub = subtitle(self.tab_id());
         if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 3.0, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
         let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
-        if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
+        // the find box has the keyboard: no caret in the page (two carets otherwise)
+        if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
@@ -1017,9 +1018,14 @@ impl Page {
         // named by the page and the filter: another page's rows at the same index start at rest
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
         // the focused text row's caret (the find box has its own), redrawn alone
+        let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
-        let caret_on = super::caret::on(caret_on && !self.find_focus && self.focused_text_row().is_some(), row);
+        let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
+        // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
+        if want {
+            if let Some(r) = self.focused_text_row() { super::caret::on(true, super::caret::clip(r, body)); }
+        }
         self.draw_identities(p, pal, body);
     }
 }

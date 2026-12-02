@@ -77,11 +77,17 @@ impl Clock {
     }
 
     /// At the end of a draw that redrew `damage`: when the blink next changes, for the host
-    /// timer, or `None` (no caret can be seen, or it does not blink): cancel the timer. A frame
-    /// that did not reach the boxes (a toast's) keeps them.
+    /// timer, or `None` (no caret can be seen, or it does not blink): cancel the timer. The boxes
+    /// of the last frame that this one did not reach (a toast's frame, or one that drew only
+    /// another box) are kept; one it redrew without a caret is dropped.
     pub fn end(&mut self, damage: Rect) -> Option<Instant> {
-        let kept = self.window && self.shown.is_empty() && !self.last.is_empty() && !self.last.iter().any(|l| meets(damage, *l));
-        if !kept { self.last = std::mem::take(&mut self.shown); }
+        let mut next = std::mem::take(&mut self.shown);
+        if self.window {
+            for l in &self.last {
+                if !meets(damage, *l) && !next.contains(l) { next.push(*l); }
+            }
+        }
+        self.last = next;
         if self.last.is_empty() {
             self.since = None;
             return None;
@@ -212,6 +218,17 @@ mod tests {
         // a toast's frame between: the caret is not drawn, but its blink goes on
         assert_eq!(frame(&mut c, t0, ms(200), Some(HALF), toast, &[field]), (vec![], vec![field], Some(HALF)));
         assert_eq!(frame(&mut c, t0, HALF, Some(HALF), field, &[field]).0, vec![false]);
+    }
+
+    #[test]
+    fn a_frame_that_redraws_one_box_keeps_the_other() {
+        let (mut c, t0) = (Clock::default(), Instant::now());
+        let (a, b) = (Rect::new(10.0, 10.0, 100.0, 20.0), Rect::new(600.0, 500.0, 100.0, 20.0));
+        frame(&mut c, t0, ms(0), Some(HALF), win(), &[a, b]);
+        // a frame that draws only `a`: `b` still blinks at the next toggle
+        assert_eq!(frame(&mut c, t0, ms(100), Some(HALF), a, &[a, b]), (vec![true], vec![a, b], Some(HALF)));
+        // a frame that redraws `b` without a caret (its box lost the keyboard) drops it
+        assert_eq!(frame(&mut c, t0, ms(200), Some(HALF), win(), &[a]).1, vec![a]);
     }
 
     #[test]

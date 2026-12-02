@@ -649,9 +649,8 @@ impl Shell {
             let r = Rect::new(ix, cy + 20.0, iw, 28.0);
             geo.push((hit, r));
             let look = FieldLook { focused: fp.0 == Some(which), ..FieldLook::default() };
-            let (ff, id) = if which == 0 { ("fp-from", &mut panel.from) } else { ("fp-words", &mut panel.words) };
-            let _ = ff;
-            super::super::fieldstyle::draw_blinking(p, &pal, r, id, look, fp.1);
+            let field = if which == 0 { &mut panel.from } else { &mut panel.words };
+            super::super::fieldstyle::draw_blinking(p, &pal, r, field, look, fp.1);
             cy += 48.0 + 12.0;
         }
         // Date (a dropdown that steps through its choices) and Read (a segment)
