@@ -1782,6 +1782,13 @@ mod cache_tests {
         let mut prefs = Settings::load();
         assert_eq!(prefs.import(&json!({"folderIcons": {"a": "Heart"}, "folderCountModes": {"a": "all"}})), Ok(0));
         assert_eq!(look(), ("\u{EB51}".into(), "2 / 4".into()));
+        assert_eq!(prefs.import(&json!({"app": "mdmail", "version": 1, "settings": {
+            "folderIcons": {"a": "Flag", "c": "Heart"}, "folderCountModes": {"a": "unread", "c": "all"}
+        }})), Ok(0));
+        let imported = Settings::load().export();
+        assert_eq!(imported["settings"]["folderIcons"], json!({"a": "Flag", "c": "Heart"}));
+        assert_eq!(imported["settings"]["folderCountModes"], json!({"a": "unread", "c": "all"}));
+        assert_eq!(look(), ("\u{E7C1}".into(), "2".into()));
         install("one");
         assert_eq!(look(), ("\u{E734}".into(), String::new()));
     }

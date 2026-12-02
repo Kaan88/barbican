@@ -797,18 +797,25 @@ impl Client {
         crate::retention::change_roles(&self.state_key(), &retention, || self.write_mailbox_role(list, id, role))
     }
 
-    fn write_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> R<()> {
+    fn write_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> Result<(), crate::retention::RoleWriteError> {
+        use crate::retention::RoleWriteError::{MayHaveApplied, NotApplied};
         let mut cleared: Vec<String> = vec![];
         let mut result = Ok(());
-        for p in crate::folders::role_patches(list, id, role) {
-            let is_clear = p.0 != id;
-            let name = p.0.clone();
-            let r = self.update("Mailbox/set", &self.account, vec![p]).and_then(|(n, bad)| {
-                if !bad.is_empty() { return Err(bad.join("; ")); }
-                if n == 1 { Ok(()) } else { Err("The server did not confirm the role change.".into()) }
+        for (i, (name, patch)) in crate::folders::role_patches(list, id, role).into_iter().enumerate() {
+            let r = self.call(json!([["Mailbox/set", {"accountId": self.account, "update": {&name: patch}}, "u"]]))
+                .map_err(MayHaveApplied).and_then(|rows| {
+                let missing = || MayHaveApplied("The server did not confirm the role change.".into());
+                let body = &rows.first().filter(|r| r[0] == "Mailbox/set").ok_or_else(missing)?[1];
+                let updated = &body["updated"];
+                if let Some(err) = body["notUpdated"].get(&name).filter(|e| e.is_object()) {
+                    let reason = format!("{name}: {}", set_error(err));
+                    let none_updated = updated.is_null() || updated.as_object().is_some_and(Map::is_empty);
+                    return Err(if i == 0 && none_updated { NotApplied(reason) } else { MayHaveApplied(reason) });
+                }
+                if updated.get(&name).is_some() { Ok(()) } else { Err(missing()) }
             });
             match r {
-                Ok(()) => if is_clear { cleared.push(name) },
+                Ok(()) => if name != id { cleared.push(name) },
                 Err(e) => { result = Err(e); break }
             }
         }

@@ -396,12 +396,18 @@ impl DeviceState {
 
     /// The values the device starts with (no change is recorded for them).
     pub fn start(&mut self, prefs: &Map<String, Value>) {
-        self.seen = Some(view(prefs, self.owner.as_deref()));
+        self.seen = Some(view(prefs, self.owner.as_deref().or(self.active.as_deref())));
         self.disabled = Some(prefs.get(DISABLED_KEY) == Some(&json!(true)));
     }
 
     /// The account signed in now (`Client::state_key`), None when nobody is.
     pub fn activate(&mut self, who: Option<&str>) { self.active = who.map(String::from); }
+
+    /// Old, flat folder appearance belongs to the remembered sync owner. If there has never
+    /// been one, attach it to the first connected account, even if sync is off or unsupported.
+    fn migrate_folder_appearance(&self, prefs: &mut Map<String, Value>, account: &str) -> bool {
+        crate::folders::migrate_appearance(prefs, self.owner.as_deref().unwrap_or(account))
+    }
 
     /// A change made now is the owner's: its account is signed in and the settings are its clean copy.
     pub fn tracking(&self) -> bool { self.active.is_some() && self.active == self.owner && !self.blocked }
@@ -447,9 +453,9 @@ impl DeviceState {
         let before = self.owner.clone();
         // the settings here are another account's, or no clean copy of this one's
         let foreign = self.owner.as_deref().is_some_and(|o| o != owner) || self.blocked;
-        let mut out = Settled::default();
+        let mut out = Settled { changed: self.migrate_folder_appearance(prefs, owner), ..Settled::default() };
         if foreign {
-            out.changed = reset_synced(prefs, keep_cross);
+            out.changed |= reset_synced(prefs, keep_cross);
             self.dirty.clear();
             self.base = None;
         }
@@ -484,11 +490,11 @@ impl DeviceState {
     /// (never push one account's state under another), or the server holds a newer format.
     pub fn prepare(&mut self, prefs: &mut Map<String, Value>, owner: &str, acct: &str, remote: &Remote, now_ms: i64, keep_cross: bool) -> Option<Push> {
         if self.owner.as_deref() != Some(owner) || self.blocked || *remote == Remote::Newer { return None; }
-        let mut changed = false;
+        let mut changed = self.migrate_folder_appearance(prefs, owner);
         let mut floor = self.base.as_deref().and_then(ms_of).unwrap_or(0);
         if let Remote::Blob { manifest, settings } = remote {
             if self.base.as_deref().and_then(ms_of).is_none_or(|b| b < manifest.updated_ms) {
-                changed = !merge(prefs, settings, &mut self.dirty, manifest.updated_ms, acct, owner, keep_cross).is_empty();
+                changed |= !merge(prefs, settings, &mut self.dirty, manifest.updated_ms, acct, owner, keep_cross).is_empty();
                 self.base = Some(manifest.updated.clone());
             }
             floor = floor.max(manifest.updated_ms);
@@ -757,7 +763,17 @@ pub fn begin(c: std::sync::Arc<Client>) {
     *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = if ok { None } else { Some(UNSUPPORTED) };
     *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let a = Active { owner: c.state_key(), acct: crate::identities::account_key(&c.username, &c.base), client: c, gen, settled: false, blocked: false };
-    with_state(|st| st.activate(Some(&a.owner)));
+    crate::settings::with_live(|s| {
+        if !current(gen) { return; }
+        let migrated = with_state(|st| {
+            st.activate(Some(&a.owner));
+            let migrated = st.migrate_folder_appearance(&mut s.prefs, &a.owner);
+            if migrated { st.start(&s.prefs); }
+            migrated
+        });
+        if migrated { s.save(); }
+    });
+    if !current(gen) { return; }
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
     if !may_pull(ok, disabled()) { return; }
     std::thread::spawn(move || pull(a));
@@ -1173,6 +1189,44 @@ mod tests {
         merge(&mut prefs, &obj(json!({KEY_ICONS: null})), &mut dirty, 1, "B", "owner-b", false);
         assert_eq!(blob_for(&prefs, "A", "owner-a")[KEY_ICONS], settings[KEY_ICONS]);
         assert_eq!(blob_for(&prefs, "B", "owner-b")[KEY_ICONS], Value::Null);
+    }
+
+    #[test]
+    fn editing_one_folder_after_upgrade_keeps_the_legacy_entries_in_the_push() {
+        use crate::folders::{appearance_map, encode_icon, encode_count_mode, with_appearance_map, CountMode, KEY_COUNT_MODES, KEY_ICONS};
+        let date = "2026-11-25T10:00:00.000Z";
+        let flat = json!({"folderIcons": {"a": "Star", "c": "Heart"}, "folderCountModes": {"a": "none", "c": "unread"}});
+        let mut prefs = obj(flat.clone());
+        let remote = blob(flat, date);
+        let mut st = state(Some("A"), Some(date));
+        st.activate(Some("A"));
+        assert!(st.migrate_folder_appearance(&mut prefs, "A"));
+        st.start(&prefs);
+        assert!(!st.settle(&mut prefs, "A", "a", Ok(remote.clone()), false).changed, "migration ran once");
+        let icons = encode_icon(appearance_map(prefs.get(KEY_ICONS), "A"), "d", Some("Flag"));
+        let modes = encode_count_mode(appearance_map(prefs.get(KEY_COUNT_MODES), "A"), "d", Some(CountMode::All));
+        for (key, map) in [(KEY_ICONS, icons), (KEY_COUNT_MODES, modes)] {
+            prefs.insert(key.into(), with_appearance_map(prefs.get(key), "A", map));
+        }
+        let now = ms_of(date).unwrap() + 100;
+        assert!(st.saved(&prefs, now).dirty);
+        let push = st.prepare(&mut prefs, "A", "a", &remote, now, false).unwrap();
+        assert_eq!(push.blob[KEY_ICONS], json!({"a": "Star", "c": "Heart", "d": "Flag"}));
+        assert_eq!(push.blob[KEY_COUNT_MODES], json!({"a": "none", "c": "unread", "d": "all"}));
+    }
+
+    #[test]
+    fn a_switch_migrates_flat_appearance_for_the_remembered_owner_not_the_new_login() {
+        use crate::folders::{appearance_map, with_appearance_map, KEY_ICONS};
+        let hash = crate::retention::account_id("B");
+        let mixed = with_appearance_map(Some(&json!({"a": "Star", &hash: "Flag"})), "B", json!({"a": "Heart"}));
+        assert_eq!(mixed[&hash], "Flag", "scoped writes preserve strings even if an ID matches an account hash");
+        let mut prefs = obj(json!({KEY_ICONS: mixed}));
+        let mut st = state(Some("A"), None);
+        st.activate(Some("B"));
+        assert!(st.settle(&mut prefs, "B", "b", Ok(Remote::Nothing), false).changed);
+        assert_eq!(appearance_map(prefs.get(KEY_ICONS), "A"), Some(&json!({"a": "Star", &hash: "Flag"})));
+        assert_eq!(appearance_map(prefs.get(KEY_ICONS), "B"), Some(&json!({"a": "Heart"})));
     }
 
     #[test]

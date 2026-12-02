@@ -20,20 +20,43 @@ pub const APPEARANCE_KEYS: [&str; 2] = [KEY_ICONS, KEY_COUNT_MODES];
 pub const KEY_MUTES: &str = "notificationMutes";
 pub const KEY_PINNED: &str = "pinnedFolders";
 
-/// No unscoped fallback: old flat maps don't say which login owns a reused mailbox ID.
+/// Only scoped entries are resolved here. Settings sync assigns legacy entries to their owner.
 pub fn appearance_map<'a>(value: Option<&'a Value>, scope: &str) -> Option<&'a Value> {
     if scope.is_empty() { return None; }
-    value?.get(crate::retention::account_id(scope)).filter(|map| map.is_object())
+    let value = value?;
+    let hash = crate::retention::account_id(scope);
+    let object = |key: &str| value.get(key).filter(|map| map.is_object());
+    object(&format!("account:{hash}")).or_else(|| object(&hash))
 }
 
 pub fn with_appearance_map(value: Option<&Value>, scope: &str, map: Value) -> Value {
     let mut accounts = value.and_then(Value::as_object).cloned().unwrap_or_default();
-    accounts.retain(|_, value| value.is_object());
     if !scope.is_empty() {
-        let key = crate::retention::account_id(scope);
+        let hash = crate::retention::account_id(scope);
+        // Earlier scoped entries used the bare hash. A string at the same key is a mailbox ID.
+        if accounts.get(&hash).is_some_and(Value::is_object) { accounts.remove(&hash); }
+        let key = format!("account:{hash}");
         if map.is_object() { accounts.insert(key, map); } else { accounts.remove(&key); }
     }
     json!(accounts)
+}
+
+/// Move pre-upgrade mailbox entries into their owner's map once. Already scoped entries win,
+/// and every other account's map is left alone.
+pub fn migrate_appearance(prefs: &mut Map<String, Value>, owner: &str) -> bool {
+    let mut changed = false;
+    for key in APPEARANCE_KEYS {
+        let Some(value) = prefs.get_mut(key) else { continue };
+        let Some(accounts) = value.as_object_mut() else { continue };
+        let mut legacy: Map<_, _> = accounts.iter().filter(|(_, v)| v.is_string())
+            .map(|(id, v)| (id.clone(), v.clone())).collect();
+        if legacy.is_empty() || owner.is_empty() { continue; }
+        accounts.retain(|_, v| !v.is_string());
+        legacy.extend(appearance_map(Some(value), owner).and_then(Value::as_object).cloned().unwrap_or_default());
+        *value = with_appearance_map(Some(value), owner, Value::Object(legacy));
+        changed = true;
+    }
+    changed
 }
 
 // ---------------- count modes (lib/folder-counts.ts) ----------------
