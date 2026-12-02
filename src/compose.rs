@@ -236,6 +236,47 @@ fn reply_identity(ids: &[Value], received: &[String]) -> Option<usize> {
     None
 }
 
+/// The addresses in a message's X-Forwarded-For and X-Forwarded-To headers: the mail reached
+/// this account through a forward (Gmail's "forward a copy" adds both: the address it was sent
+/// to and the one it was forwarded to), so they are the user's own and Reply all leaves them out.
+fn forwarded_addresses(m: &Value) -> Vec<String> {
+    const NAMES: [&str; 2] = ["x-forwarded-for", "x-forwarded-to"];
+    let headers = m["headers"].as_array().cloned().unwrap_or_default();
+    let mut out: Vec<String> = vec![];
+    for h in headers.iter().filter(|h| h["name"].as_str().is_some_and(|x| NAMES.iter().any(|n| x.eq_ignore_ascii_case(n)))) {
+        for t in h["value"].as_str().unwrap_or("").split(|c: char| c.is_whitespace() || ",;<>\"'".contains(c)) {
+            let a = t.trim().trim_end_matches('.');
+            if a.contains('@') && !out.iter().any(|x| x.eq_ignore_ascii_case(a)) { out.push(a.to_string()); }
+        }
+    }
+    out
+}
+
+/// Who Reply all to `m` goes to: (To, Cc) as (name, address). To is the Reply-To (else the
+/// sender) and the original's To; Cc is its Cc. Never back to the user: the login `me`, every
+/// identity in `mine`, the alias the message was delivered to and an address it was forwarded
+/// from or to (`forwarded_addresses`). The composer and the reply bar's placeholder both use it.
+pub fn reply_all_recipients(m: &Value, me: &str, mine: &[String]) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let pair = |x: &Value| (x["name"].as_str().unwrap_or("").to_string(), x["email"].as_str().unwrap_or("").to_string());
+    let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
+    let mut to: Vec<(String, String)> = src.as_array().map(|a| a.iter().map(pair).collect()).unwrap_or_default();
+    let mut cc: Vec<(String, String)> = vec![];
+    let own: Vec<String> = std::iter::once(me.trim().to_lowercase()).chain(mine.iter().map(|a| a.trim().to_lowercase()))
+        .chain(delivery_addresses(m).into_iter().map(|a| a.to_lowercase()))
+        .chain(forwarded_addresses(m).into_iter().map(|a| a.to_lowercase())).collect();
+    let mine_addr = |e: &str| own.iter().any(|o| o == &e.trim().to_lowercase());
+    let seen = |list: &Vec<(String, String)>, e: &str| list.iter().any(|(_, x)| x.eq_ignore_ascii_case(e.trim()));
+    for x in m["to"].as_array().cloned().unwrap_or_default() {
+        let e = x["email"].as_str().unwrap_or("");
+        if !e.is_empty() && !mine_addr(e) && !seen(&to, e) { to.push(pair(&x)); }
+    }
+    for x in m["cc"].as_array().cloned().unwrap_or_default() {
+        let e = x["email"].as_str().unwrap_or("");
+        if !e.is_empty() && !mine_addr(e) && !seen(&to, e) && !seen(&cc, e) { cc.push(pair(&x)); }
+    }
+    (to, cc)
+}
+
 /// Addresses in Delivered-To and the like (Bulwark deliveryAddresses), in header priority.
 fn delivery_addresses(m: &Value) -> Vec<String> {
     const NAMES: [&str; 4] = ["delivered-to", "x-original-to", "x-delivered-to", "x-original-delivered-to"];
@@ -537,23 +578,14 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                 ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
             }
             ComposeKind::Reply | ComposeKind::ReplyAll => {
-                let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
-                let mut to: Vec<String> = src.as_array().map(|a| a.iter().map(addr).collect()).unwrap_or_default();
-                let mut cc: Vec<String> = vec![];
-                if matches!(kind, ComposeKind::ReplyAll) {
-                    // never back to myself: the login, every identity, and the alias the message was delivered to
-                    let own: Vec<String> = std::iter::once(me.clone()).chain(mine.iter().map(|a| a.trim().to_lowercase())).chain(delivery_addresses(m).into_iter().map(|a| a.to_lowercase())).collect();
-                    let mine_addr = |e: &str| own.iter().any(|o| o == &e.trim().to_lowercase());
-                    let seen = |list: &Vec<String>, e: &str| list.iter().any(|x| x.to_lowercase().contains(&e.to_lowercase()));
-                    for x in m["to"].as_array().cloned().unwrap_or_default() {
-                        let e = x["email"].as_str().unwrap_or("");
-                        if !e.is_empty() && !mine_addr(e) && !seen(&to, e) { to.push(addr(&x)); }
+                let fmt = |v: Vec<(String, String)>| -> Vec<String> { v.iter().map(|(n, e)| format_recipient(n, e)).collect() };
+                let (to, cc) = match kind {
+                    ComposeKind::ReplyAll => { let (t, c) = reply_all_recipients(m, &me, mine); (fmt(t), fmt(c)) }
+                    _ => {
+                        let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
+                        (src.as_array().map(|a| a.iter().map(addr).collect::<Vec<String>>()).unwrap_or_default(), Vec::new())
                     }
-                    for x in m["cc"].as_array().cloned().unwrap_or_default() {
-                        let e = x["email"].as_str().unwrap_or("");
-                        if !e.is_empty() && !mine_addr(e) && !seen(&to, e) && !seen(&cc, e) { cc.push(addr(&x)); }
-                    }
-                }
+                };
                 o.to = to.join(", ");
                 o.cc = cc.join(", ");
                 o.subject = reply_subject(&subj);
@@ -1416,6 +1448,64 @@ line two"), "{t:?}");
             {"name": "delivered-to", "value": "a@b.c"},
         ]});
         assert_eq!(delivery_addresses(&m), vec!["d@e.f".to_string(), "a@b.c".to_string()]);
+    }
+
+    /// The owner's case: their Gmail forwards to an alias on the server, so the Gmail address is
+    /// in To and the alias in X-Forwarded-To; neither is answered (nothing is hard-coded: the
+    /// headers say which addresses are the user's).
+    fn forwarded_mail() -> Value {
+        json!({
+            "from": [{"name": "Krish Sender", "email": "krish@vendor.test"}],
+            "to": [{"name": "", "email": "owner@gmail.test"}],
+            "cc": [{"name": "DL-OPS", "email": "dl-ops@vendor.test"}, {"name": "", "email": "OWNER@gmail.test"}],
+            "headers": [
+                {"name": "X-Forwarded-For", "value": " owner@gmail.test gmail-owner@alias.test"},
+                {"name": "X-Forwarded-To", "value": " gmail-owner@alias.test"},
+                {"name": "Delivered-To", "value": "gmail-owner@alias.test"},
+            ],
+            "subject": "Task", "receivedAt": "2026-12-01T10:00:00Z",
+        })
+    }
+
+    #[test]
+    fn forwarded_headers_are_read() {
+        assert_eq!(forwarded_addresses(&forwarded_mail()), vec!["owner@gmail.test".to_string(), "gmail-owner@alias.test".to_string()]);
+        let m = json!({"headers": [{"name": "x-forwarded-to", "value": "<a@b.c>, d@e.f."}]});
+        assert_eq!(forwarded_addresses(&m), vec!["a@b.c".to_string(), "d@e.f".to_string()]);
+        assert!(forwarded_addresses(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn reply_all_leaves_out_the_address_the_mail_was_forwarded_from() {
+        let m = forwarded_mail();
+        // signed in as the alias's account, which has no identity for the Gmail address
+        let (to, cc) = reply_all_recipients(&m, "me@server.test", &["me@server.test".to_string()]);
+        let to: Vec<&str> = to.iter().map(|(_, e)| e.as_str()).collect();
+        let cc: Vec<&str> = cc.iter().map(|(_, e)| e.as_str()).collect();
+        assert_eq!(to, ["krish@vendor.test"]);
+        assert_eq!(cc, ["dl-ops@vendor.test"]);
+        // the composer gets the same people
+        let o = start(ComposeKind::ReplyAll, Some(&m), "me@server.test", &["me@server.test".to_string()]);
+        assert_eq!(o.to, "Krish Sender <krish@vendor.test>");
+        assert_eq!(o.cc, "DL-OPS <dl-ops@vendor.test>");
+        // without the headers the Gmail address would have been answered
+        let mut plain = m.clone();
+        plain["headers"] = json!([]);
+        let (to, _) = reply_all_recipients(&plain, "me@server.test", &[]);
+        assert!(to.iter().any(|(_, e)| e == "owner@gmail.test"));
+    }
+
+    #[test]
+    fn reply_all_keeps_reply_to_and_drops_duplicates() {
+        let m = json!({
+            "from": [{"name": "A", "email": "a@x.test"}],
+            "replyTo": [{"name": "List", "email": "list@x.test"}],
+            "to": [{"name": "List", "email": "LIST@x.test"}, {"name": "B", "email": "b@x.test"}, {"name": "Me", "email": "me@x.test"}],
+            "cc": [{"name": "B", "email": "b@x.test"}, {"name": "C", "email": "c@x.test"}],
+        });
+        let (to, cc) = reply_all_recipients(&m, "me@x.test", &[]);
+        assert_eq!(to.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["list@x.test", "b@x.test"]);
+        assert_eq!(cc.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["c@x.test"]);
     }
 }
 

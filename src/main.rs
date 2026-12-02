@@ -500,6 +500,23 @@ pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, 
     })
 }
 
+/// A conversation card's page (v29-thread): message `m` as the reader shows it, without making
+/// it the open message. Its remote content loads by the policy and the sender (or `images`), its
+/// links are off when it was reported as phishing. The document, whether it carries our script,
+/// its colour, and whether remote content was there and blocked.
+pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &settings::Snapshot) -> (String, bool, String, bool) {
+    let a = a11y::A11y::from(prefs, a11y::System::detect());
+    let links_off = ui::actions::links_off_at_open(m, false);
+    let cur = current_for(prepared, images || allow_remote(false, m), links_off);
+    let blocked = cur.remote && !cur.allow;
+    // `page` reads the click-time link switch, which is the open message's: set for this page, put back
+    let was = mailview::links_off();
+    mailview::set_links_off(links_off);
+    let (html, script, bg) = page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a);
+    mailview::set_links_off(was);
+    (html, script, bg, blocked)
+}
+
 /// Whether a mail paints a background of its own (then it keeps the white it was made on).
 fn html_sets_background(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
@@ -566,7 +583,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // the accessibility override paints its own page colour (a11y.rs); otherwise the page colour
     // of the theme the mail is shown in (a light mail in the dark app, "Always show emails in light
     // mode", takes the light one), white only under a light mail that brings its own background
-    let bg: String = if dark && a.override_active() { "#0a0a0a".into() } else if themed { mailview::reader_bg() } else if recolor { dark_mail::BACKGROUND.into() } else if plain || !html_sets_background(body) { mailview::light_page() } else { "#ffffff".into() };
+    let bg: String = if dark && a.override_active() { "#0a0a0a".into() } else if themed { mailview::reader_bg() } else if recolor { mailview::reader_bg() } else if plain || !html_sets_background(body) { mailview::light_page() } else { "#ffffff".into() };
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
@@ -589,7 +606,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
         // the mail's own dark styles follow the app's theme, not the OS (resolveColorSchemeMedia)
         // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
         let body = dark_mail::resolve_color_scheme_media(body, true);
-        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, dark_mail::BACKGROUND, dark_mail::css()), has_script, bg);
+        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
     }
     (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg)
 }

@@ -41,16 +41,30 @@ pub fn page_height() -> Option<f32> {
 
 fn shown(seq: u64) { SHOWN.store(seq, Ordering::Relaxed); }
 
+/// (show on screen, show measured, its height): the automation channel's `reader` probe.
+pub fn heights() -> (u64, u64, u32) { (SHOWN.load(Ordering::Relaxed), HEIGHT_OF.load(Ordering::Relaxed), HEIGHT.load(Ordering::Relaxed)) }
+
 /// "s:h:w" from the shell: show `s` measures `h` px, and is wider than its view when `w` is 1.
-/// Answers the show.
-fn measured(spec: &str) -> Option<u64> {
+pub fn parse_measure(spec: &str) -> Option<(u64, f32, bool)> {
     let mut it = spec.split(':');
     let (s, h) = (it.next()?.parse::<u64>().ok()?, it.next()?.parse::<f32>().ok()?);
-    if it.next() == Some("1") { WIDE_OF.store(s, Ordering::Relaxed); }
+    let wide = it.next() == Some("1");
     if !h.is_finite() || h < 0.0 { return None; }
-    HEIGHT.store(h.min(1.0e7) as u32, Ordering::Relaxed);
+    Some((s, h.min(1.0e7), wide))
+}
+
+/// The reader's own view measured its show: kept for `page_height` / `page_wide`. Answers the show.
+fn measured(spec: &str) -> Option<u64> {
+    let (s, h, wide) = parse_measure(spec)?;
+    if wide { WIDE_OF.store(s, Ordering::Relaxed); }
+    HEIGHT.store(h as u32, Ordering::Relaxed);
     HEIGHT_OF.store(s, Ordering::Relaxed);
     Some(s)
+}
+
+/// "wheel:dy" from the shell (a conversation's page passes the wheel on): CSS px down.
+pub fn parse_wheel(spec: &str) -> Option<f32> {
+    spec.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(-5000.0, 5000.0))
 }
 
 /// What the view tells the window.
@@ -68,6 +82,11 @@ pub enum WebEvent {
     Link(String),
     /// The page's own picture (`CapturePreview`), for request `n`: PNG bytes.
     Preview(u64, Result<Vec<u8>, String>),
+    /// A conversation card's page (`MailWeb::create_card`) measured show `n`: its height (CSS px)
+    /// and whether it is wider than its view.
+    Height(u64, f32, bool),
+    /// The wheel over a page in a conversation, passed on (CSS px down): the conversation scrolls.
+    Wheel(f32),
 }
 
 /// What a click on a link does.
@@ -189,7 +208,13 @@ mod imp {
     use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
     use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
 
-    fn send(ev: WebEvent) { post::hop(move |sh, cx| sh.web_event(cx, ev)); }
+    /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
+    /// page has its own number (`window/thread_web.rs`).
+    fn send_from(tag: u32, ev: WebEvent) {
+        if tag == 0 { post::hop(move |sh, cx| sh.web_event(cx, ev)); } else { post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)); }
+    }
+
+    fn send(ev: WebEvent) { send_from(0, ev); }
 
     /// The host's bounds and visibility, passed on to wry so the WebView2 controller follows its
     /// container (the example's adapter).
@@ -213,10 +238,12 @@ mod imp {
         _ctx: WebContext,
         id: ChildId,
         locked: Rc<Cell<bool>>,
-        /// What waits for the shell page (a show asked for before it loaded).
-        pending: Option<String>,
+        /// What waits for the shell page (a show asked for before it loaded), in order.
+        pending: Vec<String>,
         seq: u64,
         previews: u64,
+        /// 0 for the reader's own view, else the conversation card's number.
+        tag: u32,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -254,7 +281,13 @@ mod imp {
 
     impl MailWeb {
         /// Makes the view, hidden, as a child of the window, and registers it with the host.
-        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> {
+        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> { Self::create_with(cx, 0) }
+
+        /// A conversation card's page (v29-thread): the same locked-down view, its events tagged
+        /// `tag` (never 0) and its height its own (`WebEvent::Height`).
+        pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> { Self::create_with(cx, tag.max(1)) }
+
+        fn create_with(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
             let locked = Rc::new(Cell::new(false));
             let lock = locked.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
@@ -264,17 +297,22 @@ mod imp {
                 .with_focused(false)
                 .with_devtools(false)
                 .with_bounds(wry::Rect { position: LogicalPosition::new(-4000.0, -4000.0).into(), size: LogicalSize::new(100.0, 100.0).into() })
-                .with_ipc_handler(|req: wry::http::Request<String>| {
+                .with_ipc_handler(move |req: wry::http::Request<String>| {
                     let b = req.body().as_str();
                     let ev = if b == "shell" { Some(WebEvent::Shell) }
                         else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
                         else if let Some(n) = b.strip_prefix("revealed:") { n.parse().ok().map(WebEvent::Revealed) }
+                        // a card's page keeps its own height
+                        else if let (true, Some(m)) = (tag != 0, b.strip_prefix("height:").or_else(|| b.strip_prefix("resize:"))) {
+                            super::parse_measure(m).map(|(s, h, w)| WebEvent::Height(s, h, w))
+                        }
                         // the first height comes before `revealed`; a later one (images, a resize) redraws
                         else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
                         else if let Some(k) = b.strip_prefix("key:") { super::page_key(k).map(|(k, m)| WebEvent::Key(k, m)) }
+                        else if let Some(d) = b.strip_prefix("wheel:") { super::parse_wheel(d).map(WebEvent::Wheel) }
                         else { None };
-                    if let Some(ev) = ev { send(ev); }
+                    if let Some(ev) = ev { send_from(tag, ev); }
                 })
                 .with_navigation_handler(move |url| {
                     let (allow, link) = super::navigation(&url, lock.get(), crate::mailview::links_off());
@@ -317,18 +355,29 @@ mod imp {
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: None, seq: 0, previews: 0 })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag })
         }
 
         fn run(&mut self, js: String) {
-            if self.locked.get() { let _ = self.view.evaluate_script(&js); } else { self.pending = Some(js); }
+            if self.locked.get() { let _ = self.view.evaluate_script(&js); } else {
+                // a later show replaces one that waited; the switches keep their order
+                if js.starts_with("window.__bb.show(") { self.pending.retain(|p| !p.starts_with("window.__bb.show(")); }
+                self.pending.push(js);
+            }
         }
 
-        /// The shell page loaded: the lock holds, and a show that waited goes now.
+        /// The shell page loaded: the lock holds, and what waited goes now.
         pub fn shell_loaded(&mut self) {
             self.locked.set(true);
-            if let Some(js) = self.pending.take() { let _ = self.view.evaluate_script(&js); }
+            for js in std::mem::take(&mut self.pending) { let _ = self.view.evaluate_script(&js); }
         }
+
+        /// In a conversation (v29-thread) the page is as tall as itself: it passes the wheel on and
+        /// shows no scrollbar of its own; the reader scrolls it with [`Self::at`].
+        pub fn conv(&mut self, on: bool) { self.run(format!("window.__bb.conv({on})")); }
+
+        /// Scrolls the page to `y` CSS px (the part of a conversation's page the view shows).
+        pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
 
         /// Loads a message page (hidden until laid out). Answers its show number.
         pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
@@ -336,7 +385,7 @@ mod imp {
             let js = format!("window.__bb.show({},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)));
             self.run(js);
-            super::shown(self.seq);
+            if self.tag == 0 { super::shown(self.seq); }
             self.seq
         }
 
@@ -346,7 +395,7 @@ mod imp {
             let js = format!("window.__bb.show({},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)));
             self.run(js);
-            super::shown(self.seq);
+            if self.tag == 0 { super::shown(self.seq); }
             self.seq
         }
 
@@ -358,7 +407,7 @@ mod imp {
         /// The view shows nothing.
         pub fn blank(&mut self, bg: &str) {
             self.seq += 1;
-            super::shown(self.seq);
+            if self.tag == 0 { super::shown(self.seq); }
             self.run(format!("window.__bb.blank({})", serde_json::Value::from(bg)));
         }
 
@@ -386,7 +435,7 @@ mod imp {
         /// Asks WebView2 for its own picture; it comes back as `WebEvent::Preview(n, png)`.
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
-            let n = self.previews;
+            let (n, tag) = (self.previews, self.tag);
             let wv = self.view.webview();
             // SAFETY: COM calls on the thread that made the view; the stream frees its memory
             // when released, and WebView2 keeps the handler and stream until it answers.
@@ -394,7 +443,7 @@ mod imp {
             let read = stream.clone();
             let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
                 let out = res.map_err(|e| e.to_string()).and_then(|()| read_stream(&read).map_err(|e| e.to_string()));
-                send(WebEvent::Preview(n, out));
+                send_from(tag, WebEvent::Preview(n, out));
                 Ok(())
             }));
             unsafe { wv.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler) }.map_err(|e| e.to_string())?;
@@ -433,7 +482,10 @@ pub struct MailWeb;
 #[cfg(not(windows))]
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn shell_loaded(&mut self) {}
+    pub fn conv(&mut self, _on: bool) {}
+    pub fn at(&mut self, _y: f32) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reveal(&mut self, _n: u64) {}
