@@ -124,6 +124,9 @@ pub struct CompState {
     /// The composer (its generation) whose answered message's attachments are being carried in
     /// from another account (`Shell::carry_answered`): it neither sends nor parks meanwhile.
     pub carrying: Option<u64>,
+    /// The composer (its generation) whose answered message's attachments could not be carried in,
+    /// and why: Send asks "Send without the attachments?" until it is answered.
+    pub carry_failed: Option<(u64, String)>,
 }
 
 /// Why the composer waits (`Shell::carry_answered`).
@@ -243,7 +246,9 @@ impl Shell {
         let Some(from) = self.row_client(id) else {
             // that login is not connected here: its blobs can't be read
             let who = crate::mail::owner(id).unwrap_or_else(|| "That account".into());
-            if let Some(k) = self.composer.as_mut() { k.note = format!("Not attached: {who} is not connected, so the original's attachments can't be read."); k.note_error = true; }
+            let why = format!("{who} is not connected, so the original's attachments can't be read.");
+            if let Some(k) = self.composer.as_mut() { k.note = format!("Not attached: {why}"); k.note_error = true; }
+            self.comp.carry_failed = Some((gen, why));
             return cx.request_redraw_all();
         };
         self.dock.upload_started(gen);
@@ -270,6 +275,8 @@ impl Shell {
     /// composer they were carried for, if it is still open (it could not park meanwhile).
     fn carried_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, atts: Vec<jmap::Attachment>, inline: Vec<(String, jmap::Attachment)>, error: Option<String>) {
         if self.comp.carrying == Some(gen) { self.comp.carrying = None; }
+        // some did not come: Send asks before it goes without them (the note can be replaced)
+        if let Some(e) = &error { self.comp.carry_failed = Some((gen, e.clone())); }
         if self.composer.as_ref().is_some_and(|k| k.gen == gen) && crate::autosave::gen() == gen { compose::put_carried(Vec::new(), inline); }
         self.attachments_landed(cx, gen, atts, error);
     }
@@ -912,7 +919,9 @@ impl Shell {
             CPart::WarnSend => {
                 let w = self.composer.as_mut().and_then(|k| k.warn.take());
                 if let Some(w) = w {
-                    if w.dont { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
+                    if w.dont && !w.kind.key().is_empty() { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
+                    // "Send without the attachments": answered for this composer
+                    if w.kind == composer::WarnKind::Missing { self.comp.carry_failed = None; }
                     return self.compose_send(cx, w.at);
                 }
             }
@@ -1029,6 +1038,19 @@ impl Shell {
         // the answered message's attachments are still being carried in from its own account
         if self.carrying_now() {
             if let Some(k) = self.composer.as_mut() { k.note = CARRYING.into(); k.note_error = true; }
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
+        // some of them could not be carried in: asked each time (Back to editing the default)
+        let gen = self.composer.as_ref().map(|k| k.gen);
+        if let Some(why) = self.comp.carry_failed.as_ref().filter(|(g, _)| Some(*g) == gen).map(|(_, w)| w.clone()) {
+            if let Some(k) = self.composer.as_mut() {
+                k.warn = Some(composer::SendWarn::missing(&format!("Not copied: {why}"), at));
+                k.note = format!("Not attached: {why}");
+                k.note_error = true;
+            }
+            self.menu = None;
+            if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
             if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
             return cx.request_redraw_all();
         }

@@ -61,6 +61,9 @@ impl Shell {
     /// Ctrl+Z / `z`: the newest action still undoable is undone. False: there was none.
     pub(super) fn undo_last(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         let send_live = self.undo.as_ref().is_some_and(|u| Instant::now() < u.until);
+        // a login of its rows not connected: refused before anything changes, and it stays to undo
+        let refused = match self.undo_stack.peek(Instant::now(), send_live) { Some(Entry::Mail(u)) => self.undo_refused(u), _ => None };
+        if let Some(why) = refused { self.status = why; cx.request_redraw_all(); return true; }
         match self.undo_stack.pop(Instant::now(), send_live) {
             Some((_, Entry::Send)) => {
                 let r = self.undo_send(cx);
@@ -76,6 +79,8 @@ impl Shell {
 
     /// A toast's Undo link: its own action, wherever it is on the stack.
     pub(super) fn undo_entry(&mut self, cx: &mut Cx<'_, Msg>, seq: u64) {
+        let refused = match self.undo_stack.get(seq) { Some(Entry::Mail(u)) => self.undo_refused(u), _ => None };
+        if let Some(why) = refused { self.status = why; cx.request_redraw_all(); return; }
         match self.undo_stack.take(seq) {
             Some(Entry::Mail(u)) => self.undo_mail(cx, seq, u),
             Some(Entry::Send) => { self.undo_send(cx); }
@@ -84,40 +89,54 @@ impl Shell {
         }
     }
 
-    /// Undoes mail action `u` (entry `seq`): locally at once, then on the server.
+    /// The undo of `u` can't be sent now: a login of its rows is not connected here (checked for
+    /// every account before anything changes, as an action is). The reason; None: it can go.
+    fn undo_refused(&self, u: &MailUndo) -> Option<String> {
+        if !matches!(self.session, Session::Live { .. }) { return None; }
+        super::reader_actions::by_source(&u.ids()).into_iter().find_map(|(_, g)| self.write_client(&g).err()).map(|e| format!("Could not undo: {e}"))
+    }
+
+    /// Undoes mail action `u` (entry `seq`): locally at once, then on the server. "Action undone"
+    /// only when every account's part was sent; else the status says what was not.
     fn undo_mail(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, u: MailUndo) {
         self.hide_undo_mail_toast(seq);
         self.rx.last = format!("undo {} {}", u.action, u.ids().join(","));
-        if undo::moves(&u.action) {
-            self.undo_move(cx, &u);
+        let sent = if undo::moves(&u.action) {
+            self.undo_move(cx, &u)
         } else {
             // a mark or tag: the opposite one, through the usual path (counts, list, the write
             // in order); it is not an action of its own to undo
             let folder = self.open.clone().unwrap_or_default();
             let open = self.reader.guard.current().unwrap_or("").to_string();
+            let mut all = true;
             for (back, ids) in undo::keyword_undo(&u) {
                 // account by account, each through the login and lane its action went through
                 for (_, ids) in super::reader_actions::by_source(&ids) {
                     let p = actions::run_resolved(&ids, &back, &folder, &open, &ids);
-                    self.applied_quiet(cx, p, &ids, &open);
+                    all &= self.applied_quiet(cx, p, &ids, &open);
                 }
             }
+            all
+        };
+        if sent {
+            self.status = if u.action == "phish" && !self.demo {
+                "Restoring message. The phishing report was already sent.".into()
+            } else { "Action undone".into() };
         }
-        self.status = if u.action == "phish" && !self.demo {
-            "Restoring message. The phishing report was already sent.".into()
-        } else { "Action undone".into() };
         cx.request_redraw_all();
     }
 
-    /// The mark that undoes a mark: done as any action, with no undo of its own.
-    fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String], open: &str) {
+    /// The mark that undoes a mark: done as any action, with no undo of its own. True: sent.
+    fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String], open: &str) -> bool {
         p.undo = None;
-        self.applied(cx, p, ids, open, None);
+        self.applied(cx, p, ids, open, None)
     }
 
     /// A move undone: the rows back in the list (when it is the one they left), the folder
-    /// counts back, and every message back in its folders on the server.
-    fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) {
+    /// counts back, and every message back in its folders on the server, account by account
+    /// through the login and lane its action went through (`queue_restore`), never through the
+    /// account on screen. True when every account's part was sent.
+    fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
         let phish = u.action == "phish";
         let listed: Vec<_> = u.rows.iter().filter(|(index, _)| *index != usize::MAX).cloned().collect();
         if mail::restore_rows(u.generation, &listed) {
@@ -130,50 +149,18 @@ impl Shell {
         if phish && self.demo {
             for id in u.ids() { self.demo_out.gone.remove(&id); }
             self.clear_phishing_mark(cx, &u.ids());
-            return;
+            return true;
         }
-        let Session::Live { client, .. } = &self.session else { return };
-        let session = client.clone();
-        // a message listed with no folder known is left where it is (an empty set is refused)
-        // the open account's messages go back only into folders still there (else the Inbox);
-        // another account's folders (a unified row) are not loaded here and are taken as they were
+        let Session::Live { client, user } = &self.session else { return true };
+        let (session, user) = (client.clone(), user.clone());
         let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
         let inbox = mail::role_folder("inbox");
-        // account by account: each group goes back through the login and the write lane its
-        // action went through (`write_client`), never through the account on screen
-        for (src, ids) in super::reader_actions::by_source(&u.ids()) {
-            let patches: Vec<(String, Value)> = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))).filter_map(|(_, m)| {
-                let id = m["id"].as_str()?;
-                let p = if !src.is_empty() { undo::restore_patch(m, &u.action, u.read_after) } else { undo::restore_patch_in(m, &u.action, u.read_after, &loaded, inbox.as_deref())? };
-                p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
-            }).collect();
+        let mut all = true;
+        for (ids, patches) in super::reader_actions::undo_groups(u, &loaded, inbox.as_deref()) {
             // nothing to send: the rows put back are not on the server either
             if patches.is_empty() { mail::unkeep(&ids); self.mlist.rebuild(mail::list_rows()); continue; }
-            let owner = match self.write_client(&ids) {
-                Ok(c) => c,
-                Err(e) => {
-                    // that login went away: nothing is sent, the rows go with the next sync
-                    self.status = format!("Could not undo: {e}");
-                    mail::unkeep(&ids);
-                    self.mlist.rebuild(mail::list_rows());
-                    continue;
-                }
-            };
-            let (c, restored, kept_before) = (session.clone(), ids, u.kept.clone());
-            crate::writeq::other(crate::writeq::global(), &owner, move |w: &jmap::Client| {
-                // the client is scoped to the rows' account: its own id is theirs
-                let acct = w.account.clone();
-                if phish {
-                    let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
-                    let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
-                    let current = w.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
-                    if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
-                        return Err("A reported message is no longer in Junk.".into());
-                    }
-                }
-                let (_, bad) = w.update("Email/set", &acct, patches)?;
-                if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
-            }, move |res| {
+            let (c, restored, kept_before) = (session.clone(), ids.clone(), u.kept.clone());
+            let queued = super::reader_actions::queue_restore(crate::writeq::global(), &session, &user, &ids, patches, phish, super::reader_actions::pool_login, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
@@ -189,7 +176,7 @@ impl Shell {
                         }
                         Err(e) => {
                             // the server's own state is read again: the list and folders show what is true
-                            sh.status = undo_error(&e);
+                            sh.status = format!("{}{}", undo_error(&e), super::reader_actions::account_note(&restored));
                             // the rows put back are not on the server: they go with the reload
                             mail::unkeep(&restored);
                             sh.mlist.rebuild(mail::list_rows());
@@ -201,7 +188,15 @@ impl Shell {
                     cx.request_redraw_all();
                 });
             });
+            if let Err(e) = queued {
+                // a login gone since the undo was checked: nothing is sent, the rows go with the next sync
+                self.status = format!("Could not undo: {e}");
+                mail::unkeep(&ids);
+                self.mlist.rebuild(mail::list_rows());
+                all = false;
+            }
         }
+        all
     }
 
     fn clear_phishing_mark(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String]) {

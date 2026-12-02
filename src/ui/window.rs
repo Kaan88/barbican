@@ -1382,7 +1382,14 @@ impl Shell {
             // in the account's write lane: a Mark unread pressed right after goes after it; the
             // row's own login and account (`row_client`), never the same id in the active one
             let c = client.clone();
-            let Some(owner) = self.row_client(id) else { mail::settle(&revert, false); return; };
+            // that login is not connected: the row is unread again on screen too, nothing is sent
+            let Some(owner) = self.row_client(id) else {
+                crate::ui::actions::undo_counts(&deltas);
+                mail::settle(&revert, false);
+                self.rows_put_back();
+                cx.request_redraw_all();
+                return;
+            };
             crate::writeq::seen(crate::writeq::global(), &owner, id, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }

@@ -598,7 +598,7 @@ impl Shell {
                 });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
-                    Some(ids) => self.act_with_confirm(cx, ids, &action, true),
+                    Some(ids) => { self.act_with_confirm(cx, ids, &action, true); }
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
@@ -877,7 +877,7 @@ impl Shell {
         }
         let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
         match mdnd::mail_drop_action(&target, &msgs) {
-            Some((action, ids)) => self.act(cx, ids, &action),
+            Some((action, ids)) => { self.act(cx, ids, &action); }
             None => {
                 if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))); }
             }

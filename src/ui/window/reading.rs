@@ -328,6 +328,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Whether a mark on list row `id` can be sent: the account on screen's own row, or another
+    /// account's whose login is connected here (the write goes through it, `write_client`).
+    pub(super) fn can_write_row(&self, id: &str) -> bool {
+        self.demo || !mail::foreign(id) || self.row_client(id).is_some()
+    }
+
     /// Whether list row `id` is a message of the active login's own account.
     pub(super) fn draft_is_ours(&self, id: &str) -> bool {
         match crate::unified::parse_row(id) {
@@ -548,7 +554,9 @@ impl Shell {
             crate::reader::set_banner_step(id, b, Step::Failed(format!("{who} is not connected right now, so nothing was sent.")));
             return;
         };
-        let (m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
+        let (mut m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
+        // the message carries its list row's id: what a receipt is remembered by (its account)
+        m["id"] = json!(id);
         crate::reader::set_banner_step(&id, b, Step::Busy);
         std::thread::spawn(move || {
             let res = work(&login, &owner, &m);
@@ -634,13 +642,14 @@ impl Shell {
     }
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
-    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
-        self.act_with_confirm(cx, ids, action, false);
+    /// True once it was done locally (false: refused, the status says why, or asked first).
+    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) -> bool {
+        self.act_with_confirm(cx, ids, action, false)
     }
 
-    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
+    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) -> bool {
         let folder = self.open.clone().unwrap_or_default();
-        self.act_in(cx, ids, action, &folder, confirmed);
+        self.act_in(cx, ids, action, &folder, confirmed)
     }
 
     /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
@@ -700,6 +709,8 @@ impl Shell {
                 let keep = u.ids();
                 u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| keep.iter().any(|k| k == i))).collect();
                 u.generation = generation;
+                // the toast counts the whole selection, not the first group
+                u.text = actions::undo_text(&u.action, &keep, keep.len());
             }
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
@@ -717,45 +728,48 @@ impl Shell {
 
     /// An action done locally: the list and reader follow, then the server is told. `seq`: its
     /// entry on the undo stack, forgotten when the write fails (the rows are back already).
-    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) {
+    /// True when the write was sent (queued); false: nothing went out, the rows are back and the
+    /// status says why.
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) -> bool {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan, open);
-        if let Session::Live { client, .. } = &self.session {
-            let session = client.clone();
-            // the rows' own login and account (`write_client`, checked before the change was
-            // made): a login gone meanwhile puts the rows back, nothing is sent
-            let owner = match self.write_client(ids) {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
-                    self.write_failed(cx, &p.deltas, &p.revert, &e);
-                    self.status = e;
-                    return cx.request_redraw_all();
-                }
-            };
-            // in order after that account's earlier writes (`writeq`): quick toggles reach the
-            // server as they were made, and a mark-read on opening goes first
-            let (c, deltas, revert, group) = (session, p.deltas, p.revert, ids.to_vec());
-            crate::writeq::mail(crate::writeq::global(), &owner, p.plan, false, move |plan, res| {
-                post::hop(move |sh, cx| {
-                    if !sh.is_live(&c) { return; }
-                    match res {
-                        Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
-                        Err(e) => {
-                            if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
-                            sh.write_failed(cx, &deltas, &revert, &e);
-                            sh.status = format!("Could not {}: {e}", plan.action);
-                            sh.rx.last = format!("{} failed: {e}", plan.action);
-                        }
-                    }
-                    cx.request_redraw_all();
-                });
-            });
-        } else {
+        let Session::Live { client, user } = &self.session else {
             // nothing goes to a server: the change is final
             mail::settle(&p.revert, true);
+            cx.request_redraw_all();
+            return true;
+        };
+        let (session, user) = (client.clone(), user.clone());
+        // the rows' own login and account (`queue_mail` through `owner_of`, checked before the
+        // change was made), in that account's lane after its earlier writes: quick toggles reach
+        // the server as they were made, and a mark-read on opening goes first
+        let (c, deltas, revert, group) = (session.clone(), p.deltas.clone(), p.revert.clone(), ids.to_vec());
+        let queued = super::reader_actions::queue_mail(crate::writeq::global(), &session, &user, ids, p.plan, super::reader_actions::pool_login, move |plan, res| {
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match res {
+                    Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
+                    Err(e) => {
+                        if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
+                        sh.write_failed(cx, &deltas, &revert, &e);
+                        // a selection split by account: which account's part failed
+                        sh.status = format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group));
+                        sh.rx.last = format!("{} failed: {e}", plan.action);
+                    }
+                }
+                cx.request_redraw_all();
+            });
+        });
+        if let Err(e) = queued {
+            // a login gone since the change was checked: the rows go back, nothing is sent
+            if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
+            self.write_failed(cx, &p.deltas, &p.revert, &e);
+            self.status = e;
+            cx.request_redraw_all();
+            return false;
         }
         cx.request_redraw_all();
+        true
     }
 
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
@@ -911,7 +925,8 @@ impl Shell {
         if mark_sep { mark = mark.sep(); }
         items.push(mark.into());
         items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
-        if one && self.draft_is_ours(&ids[0]) {
+        // Pin is a mark like the others: offered wherever the row's own account can be written
+        if one && self.can_write_row(&ids[0]) {
             let (key, label) = if first["keywords"]["$pinned"] == true { ("unpin", "Unpin") } else { ("pin", "Pin") };
             items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).into());
         }
@@ -942,7 +957,7 @@ impl Shell {
             Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
-        if let Some(id) = ids.first().filter(|id| self.draft_is_ours(id)) {
+        if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
             let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
             items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
                 if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN));
@@ -1086,7 +1101,7 @@ impl Shell {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
             }
-            Cmd::Mail(a) => self.act(cx, ids, &a),
+            Cmd::Mail(a) => { self.act(cx, ids, &a); }
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
             Cmd::CopyAccount => self.copy_account_menu(cx, ids),
             Cmd::CopyFolders(place) => self.copy_folder_menu(cx, ids, place),

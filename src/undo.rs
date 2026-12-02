@@ -109,6 +109,17 @@ impl Stack {
         None
     }
 
+    /// What [`Stack::pop`] would take, left on the stack (an undo that is refused stays).
+    pub fn peek(&self, now: Instant, send_live: bool) -> Option<&Entry> {
+        self.items.iter().rev().find(|(_, at, e)| match e {
+            Entry::Send => send_live,
+            Entry::Mail(_) => now.saturating_duration_since(*at) <= MAX_AGE,
+        }).map(|x| &x.2)
+    }
+
+    /// Entry `seq`, left on the stack.
+    pub fn get(&self, seq: u64) -> Option<&Entry> { self.items.iter().find(|(s, ..)| *s == seq).map(|x| &x.2) }
+
     /// Whether [`Stack::pop`] would find something.
     pub fn can_pop(&self, now: Instant, send_live: bool) -> bool {
         self.items.iter().any(|(_, at, e)| match e {

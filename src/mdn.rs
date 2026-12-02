@@ -181,17 +181,26 @@ static SENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// shown again meanwhile neither asks nor sends a second one. [`unmark_sent`] takes it back when
 /// the send failed.
 pub fn mark_sent(id: &str) {
-    let id = crate::unified::real_id(id);
+    let id = receipt_key(id);
     let mut s = SENT.lock().unwrap_or_else(|e| e.into_inner());
-    if !s.iter().any(|x| x == id) { s.push(id.to_string()); }
+    if !s.iter().any(|x| *x == id) { s.push(id); }
 }
 
 pub fn unmark_sent(id: &str) {
-    let id = crate::unified::real_id(id);
-    SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x != id);
+    let id = receipt_key(id);
+    SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != id);
 }
 
-pub fn sent_this_run(id: &str) -> bool { SENT.lock().unwrap().iter().any(|x| x == crate::unified::real_id(id)) }
+pub fn sent_this_run(id: &str) -> bool { let id = receipt_key(id); SENT.lock().unwrap().iter().any(|x| *x == id) }
+
+/// What a receipt is remembered by: the account and the message's id. The account on screen's
+/// message is the same whether it is listed by its own id or as a unified row of its own login;
+/// another account's (a unified row of another login or a shared account) carries that account,
+/// so bob's "m1" never stands for alice's "m1".
+fn receipt_key(id: &str) -> String {
+    let real = crate::unified::real_id(id);
+    if crate::mail::foreign(id) { format!("{}\u{1f}{real}", crate::unified::row_source_key(id).unwrap_or_default()) } else { real.to_string() }
+}
 
 /// Whether the open message should offer a receipt (Bulwark shouldOfferReadReceipt): it asks for
 /// one, has none sent yet, the user does not answer "never", it is not a draft and sits in a
@@ -257,7 +266,7 @@ pub fn send(c: &crate::jmap::Client, owner: &crate::jmap::Client, m: &Value, aut
     // remembered for this run so the message does not ask (or auto-send) again
     let listed = m["id"].as_str().unwrap_or("");
     let id = crate::unified::real_id(listed).to_string();
-    // remembered under the id the reader asks with (a unified row's own)
+    // remembered by account and id (`receipt_key`): `m`'s id is its list row's
     mark_sent(listed);
     if let Err(e) = owner.set_keyword(&[id], "$mdnsent", true) { eprintln!("read receipt sent, $MDNSent not set: {e}"); }
     Ok(())
@@ -266,6 +275,20 @@ pub fn send(c: &crate::jmap::Client, owner: &crate::jmap::Client, m: &Value, aut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v31-xacct: bob's "m1" sent from the unified view does not count for alice's "m1", while
+    /// alice's own message is the same listed plain or as her unified row.
+    #[test]
+    fn a_receipt_is_remembered_per_account() {
+        let bob = crate::unified::row_id("mdn-bob@example.test", None, "mdn-x1");
+        mark_sent(&bob);
+        assert!(sent_this_run(&bob));
+        assert!(!sent_this_run("mdn-x1"), "the account on screen's own mdn-x1 is another message");
+        unmark_sent(&bob);
+        mark_sent("mdn-x2");
+        assert!(sent_this_run("mdn-x2"));
+        unmark_sent("mdn-x2");
+    }
 
     #[test]
     fn a_receipt_in_flight_counts_as_sent_once() {
