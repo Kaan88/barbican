@@ -95,6 +95,7 @@ pub struct Lines {
     pub label: String,
     pub desc: String,
     pub area: TextArea,
+    pub saving: bool,
     /// Where the text (inside its frame) and the buttons were drawn.
     pub rect: Rect,
     pub save: Rect,
@@ -563,7 +564,7 @@ impl Page {
                     "textarea" => {
                         let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look());
                         area.set_caret(r.text.len());
-                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
+                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: false, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
                     "button" => Act::Button(r.key.clone()),
@@ -595,12 +596,23 @@ impl Page {
 
     /// Save (`keep`) or cancel the multi-line editor.
     pub fn close_lines(&mut self, keep: bool) -> Act {
+        if self.lines.as_ref().is_some_and(|l| l.saving) { return Act::None; }
+        if keep && self.lines.as_ref().is_some_and(|l| l.key == "server.sieve.text") {
+            if self.waits_for_server() { return Act::Say(SERVER_WAIT.into()); }
+            let l = self.lines.as_mut().unwrap();
+            l.saving = true;
+            return Act::Server(l.key.clone(), json!(l.area.text()));
+        }
         let Some(l) = self.lines.take() else { return Act::None };
         if !keep { return Act::Redraw; }
         let t = l.area.text().to_string();
         let Some(i) = self.row_by_key(&l.tab, &l.key) else {
             return Act::Say(format!("{}: the row is no longer on this page, so nothing was saved.", l.label));
         };
+        if l.key == crate::trustbook::TEXT_KEY {
+            crate::trustbook::set_pending(&t);
+            return Act::Button(crate::trustbook::SAVE_KEY.into());
+        }
         let a = self.apply(i as u32, FormValue::Text(t));
         // the form is laid out again with the new text
         self.load();
@@ -877,15 +889,16 @@ impl Page {
         l.area.draw(p, area, &colors, true, caret_on);
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
-        let sw = button::width(p, "Save", button::Kind::Primary);
-        l.save = Rect::new(x, by, sw, button::HEIGHT);
+        let save = if l.saving { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" } else { "Save" };
+        let sw = button::width(p, save, button::Kind::Primary);
+        l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
-        l.cancel = Rect::new(l.save.right() + 8.0, by, cw, button::HEIGHT);
+        l.cancel = Rect::new(l.save.x - 8.0 - cw, by, cw, button::HEIGHT);
         let hover = l.hover;
-        let look = |on: bool| button::Look { hovered: hover == Some(on), ..Default::default() };
-        button::draw(p, pal, l.save, "Save", button::Kind::Primary, look(true));
+        let look = |on: bool| button::Look { hovered: hover == Some(on), disabled: l.saving, ..Default::default() };
         button::draw(p, pal, l.cancel, "Cancel", button::Kind::Secondary, look(false));
-        p.text(Face::Ui, text - 2.0, l.cancel.right() + 14.0, l.cancel.cy(), "Ctrl+Enter saves, Escape cancels", pal.muted, (x + w - l.cancel.right() - 14.0).max(0.0));
+        button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
+        p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), "Ctrl+Enter saves, Escape cancels", pal.muted, (l.cancel.x - x - 14.0).max(0.0));
     }
 
     /// The list in `area`'s left column, the page in the rest (the side pane is folded).

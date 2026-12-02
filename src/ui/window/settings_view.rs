@@ -84,8 +84,17 @@ impl Shell {
     /// A server row's change: written by `server_settings::edit` on the job worker, or kept in
     /// the page's cache until a button sends it.
     fn settings_server_edit(&mut self, key: &str, value: Value) {
+        if key == "server.sieve.text" {
+            let text = value.as_str().unwrap_or_default().to_string();
+            let saved = text.clone();
+            self.settings_server_job(Box::new(move |c, cache| {
+                let scripts = cache.lock().unwrap_or_else(|e| e.into_inner()).scripts.clone();
+                crate::server_settings::save_script(c, &text, &scripts)
+            }), Some(saved));
+            return;
+        }
         match crate::server_settings::edit(key, &value, &self.srv) {
-            Some(job) => self.settings_server_job(Box::new(move |c, _| job(c))),
+            Some(job) => self.settings_server_job(Box::new(move |c, _| job(c)), None),
             // kept in the page until a button sends it (a new rule's fields, a typed password)
             None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
         }
@@ -116,7 +125,7 @@ impl Shell {
 
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
     /// again. The demo has no server: it says so.
-    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>) {
+    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<String>) {
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".into();
             return;
@@ -133,8 +142,22 @@ impl Shell {
             load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = match r { Ok(()) => "Saved.".into(), Err(e) => format!("Not saved: {e}") };
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.load(); }
+                let ok = r.is_ok();
+                sh.status = match r {
+                    Ok(()) if script.is_some() => "Script saved and active.".into(),
+                    Ok(()) => "Saved.".into(),
+                    Err(e) if e.starts_with("Not saved:") => e,
+                    Err(e) => format!("Not saved: {e}"),
+                };
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) {
+                    if let Some(l) = p.lines.as_mut().filter(|l| l.key == "server.sieve.text" && l.saving) {
+                        if let Some(text) = script.as_deref() {
+                            l.saving = false;
+                            if ok && l.area.text() == text { p.close_lines(false); }
+                        }
+                    }
+                    p.load();
+                }
                 cx.request_redraw_all();
             });
         }));
@@ -328,7 +351,7 @@ impl Shell {
                 self.status = sp::SERVER_WAIT.into();
             }
             k if k.starts_with("server.") => match crate::server_settings::button(k, &self.srv) {
-                Some(job) => self.settings_server_job(job),
+                Some(job) => self.settings_server_job(job, None),
                 None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
             },
             _ => {

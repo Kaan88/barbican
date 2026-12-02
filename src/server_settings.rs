@@ -775,7 +775,6 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
             out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
             out.push(row("textarea", "server.sieve.text", "Script", "Example:  require \"fileinto\";  if address :is \"from\" \"news@example.com\" { fileinto \"Newsletters\"; }", &k.script_text, false));
-            out.push(row("button", "server.sieve.save", "Save and activate", &k.script_status, "Save", false));
         }
         "recover" => {
             // nothing to put back: the heading says so (a note, not a row)
@@ -993,7 +992,6 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
         if let Some(x) = list.iter_mut().find(|x| x["id"] == id.as_str()) { for (pk, pv) in patch.as_object().unwrap() { x[pk] = pv.clone(); } }
         return Some(Box::new(move |c: &Client| collection_set(c, book, json!({"update": { id: patch }}))));
     }
-    if key == "server.sieve.text" { k.script_text = value.as_str().unwrap_or("").to_string(); return None; }
     if key == "server.folder.newname" { k.new_folder = value.as_str().unwrap_or("").to_string(); return None; }
     if let Some(id) = key.strip_prefix("server.folder.rename:") {
         let (id, name) = (id.to_string(), value.as_str().unwrap_or("").trim().to_string());

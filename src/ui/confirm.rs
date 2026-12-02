@@ -1,6 +1,7 @@
 //! The ordinary confirmation card: Cancel, then the named action on the right.
 use mdshared_ui::gfx::{Face, Painter, Rect};
-use mdshared_ui::{button, overlay};
+use mdshared_ui::controls::button;
+use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
 
 /// Returns the Cancel and action hit rectangles, in that order.

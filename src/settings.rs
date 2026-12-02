@@ -1165,8 +1165,7 @@ impl Settings {
                         let shown = crate::trustbook::view_list(&self.prefs);
                         // what this drawing shows is what a later "Save changes" is compared with
                         crate::trustbook::note_shown(&shown);
-                        trust_rows.push(text("textarea", crate::trustbook::TEXT_KEY, "Trusted senders", "Images from these addresses always load. One address per line, from your \"Trusted Senders\" address book and this computer. Change the lines, then choose Save changes: a new line trusts that address, a removed line stops trusting it.", &crate::trust::list_text(&shown)));
-                        trust_rows.push(text("button", crate::trustbook::SAVE_KEY, "Save changes to trusted senders", "", "Save changes"));
+                        trust_rows.push(text("textarea", crate::trustbook::TEXT_KEY, "Trusted senders", "Images from these addresses always load. Add or remove one address per line. Changes apply to your Trusted Senders address book and this computer.", &crate::trust::list_text(&shown)));
                     } else {
                         trust_rows.push(text("textarea", crate::trust::TRUSTED_KEY, "Trusted senders", "Images from these addresses always load. One address per line; \"Trust sender\" in a message adds it here, and removing a line stops trusting it.", &crate::trust::list_text(&crate::trust::trusted_list(&self.prefs))));
                     }

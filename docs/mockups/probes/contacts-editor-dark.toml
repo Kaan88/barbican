@@ -1,5 +1,4 @@
-# Contacts, editor (light): the command bar 44 high with Cancel and Save, the form under it on the page colour.
-# steps unverified: written without running the app (no GUI in the lane that built the screen).
+# Contacts editor: title above the form, Cancel and Save in its footer.
 mock = "contacts-editor"
 theme = "dark"
 demo = "mockups"
@@ -30,7 +29,7 @@ tol = 3
 id = "C6.save-accent"
 pkg = "C6"
 kind = "present"
-rect = [1180, 52, 1264, 76]
+rect = [1195, 762, 1264, 786]
 token = "--accent"
 ctol = 4
 min = 400
