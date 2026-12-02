@@ -82,6 +82,9 @@ pub enum WebEvent {
     Link(String),
     /// The page's own picture (`CapturePreview`), for request `n`: PNG bytes.
     Preview(u64, Result<Vec<u8>, String>),
+    /// A right-click (or Shift+F10, the Menu key) in the message: what is under it, validated
+    /// (`body_menu::parse`).
+    Body(crate::ui::body_menu::Hit),
     /// A conversation card's page (`MailWeb::create_card`) measured show `n`: its height (CSS px)
     /// and whether it is wider than its view.
     Height(u64, f32, bool),
@@ -205,7 +208,7 @@ mod imp {
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
     };
     use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationStartingEventHandler};
@@ -281,6 +284,11 @@ mod imp {
             let mut t = 0i64;
             c4.add_DownloadStarting(&dl, &mut t)?;
             core.Settings()?.SetAreDefaultContextMenusEnabled(false)?;
+            // the page's user agent: a picture the body menu fetches again goes out as the page did
+            if let Ok(s2) = core.Settings()?.cast::<ICoreWebView2Settings2>() {
+                let mut ua = PWSTR::null();
+                if s2.UserAgent(&mut ua).is_ok() { crate::ui::body_menu::set_user_agent(&take_pwstr(ua)); }
+            }
         }
         Ok(())
     }
@@ -323,6 +331,7 @@ mod imp {
                         else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
                         else if let Some(k) = b.strip_prefix("key:") { super::page_key(k) }
+                        else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
                         else if let Some(d) = b.strip_prefix("wheel:") { super::parse_wheel(d).map(WebEvent::Wheel) }
                         else { None };
                     if let Some(ev) = ev { send_from(tag, ev); }
@@ -441,6 +450,11 @@ mod imp {
 
         pub fn seq(&self) -> u64 { self.seq }
 
+        /// Runs one of the shell's own calls (`window.__bb...`, built by the app, never from a message).
+        pub fn script(&self, js: &str) {
+            if self.locked.get() { let _ = self.view.evaluate_script(js); }
+        }
+
         /// Places the view for this frame (draw only).
         pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: super::Place) {
             let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
@@ -517,6 +531,7 @@ impl MailWeb {
     pub fn blank(&mut self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}
     pub fn seq(&self) -> u64 { 0 }
+    pub fn script(&self, _js: &str) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }

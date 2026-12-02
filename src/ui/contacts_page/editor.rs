@@ -101,6 +101,22 @@ impl Editor {
 
     pub fn is_new(&self) -> bool { self.orig.is_none() }
 
+    /// Fills a new contact's first email row and first name (the message body's "Add to
+    /// contacts": the address of a mail link and the name shown with it).
+    pub fn prefill(&mut self, name: &str, email: &str) {
+        let first_mail = self.fields.iter().position(|f| f.section == "email");
+        for inp in self.inputs.iter_mut() {
+            match inp.slot {
+                Slot::Given if !name.is_empty() => inp.f.field_mut().set_text(name),
+                Slot::A(i) if Some(i) == first_mail => inp.f.field_mut().set_text(email),
+                _ => {}
+            }
+        }
+        self.sync();
+        self.name_for_tile = if name.is_empty() { email.to_string() } else { name.to_string() };
+        self.initials = super::initials_of(&self.name_for_tile);
+    }
+
     fn build_inputs(&mut self) {
         let f = &self.form;
         let mut v: Vec<(Slot, FramedField, String)> = vec![

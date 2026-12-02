@@ -176,6 +176,7 @@ pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
     m["htmlBody"] = json!([{"partId": "1", "type": "text/plain"}]);
     m["bodyValues"] = json!({"1": {"value": text}});
     if k == 0 && crate::ui::demo::mockup_banners() { banners(&mut m, &text); }
+    if k == 2 && crate::ui::demo::mockup_html() { digest_html(&mut m); }
     // the digest is a mailing-list message: its header row shows the quiet Unsubscribe link
     if k == 2 {
         m["headers"] = json!([{"name": "List-Unsubscribe", "value": "<https://news.example.net/unsub?u=42>"}, {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"}]);
@@ -218,7 +219,10 @@ pub fn thread_body(id: &str, now: i64) -> Option<Value> {
     let mut m = thread_extra(&format!("{mailbox}-t8"), now).into_iter().nth(k - 100)?;
     let first = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
     let preview = m["preview"].as_str().unwrap_or("").to_string();
-    if k == 104 {
+    if k == 104 && crate::ui::demo::mockup_html() {
+        // the body menu's shots: the digest's page (a link, a mail link, pictures, a quote)
+        digest_html(&mut m);
+    } else if k == 104 {
         let html = format!("<html><body style=\"font-family:Segoe UI,sans-serif\"><p>Hi Robin,</p><p>{preview}</p><p>The restore log is on the shared drive. Next I will check that the whole mail spool came across, then we can turn the old box off.</p><p>Thanks,<br>{first}</p></body></html>");
         m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
         m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
@@ -249,6 +253,27 @@ fn banners(m: &mut Value, text: &str) {
         html.push_str(&format!("<div class=\"gmail_quote\"><div class=\"gmail_attr\">On {attr}</div><blockquote class=\"gmail_quote\" type=\"cite\"><p>{quote}</p></blockquote></div>"));
     }
     html.push_str("<img src=\"http://127.0.0.1:9/pixel.png\" width=\"1\" height=\"1\"></body></html>");
+    m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
+    m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
+    m["bodyValues"] = json!({"1": {"value": html}});
+}
+
+/// A small inline picture (96x48, the brand's brown fading lighter): the digest's "cid:" image.
+const DIGEST_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAGAAAAAwCAIAAABhdOiYAAABAUlEQVR42u3QBzoCAACG4f9eUkQKRfHYM1sIIetQ9t577z0O4wa/C3zP857g1UJdAQxR8E/QYn0AhpYaAjC03FgIQytNhTC02hSEobXmIAytt4RgaKM1BEObbUUwtNVWBEPb7cUwtNNRDEO7nWEY2kuHYWg/XQJDB10lMHTYXQpDRz2lMHTcG4Ghk94IDJ32lcHQWX8ZDJ0NRGHofDAKQxeZGAxdZmIwdDVUDkPXw+UwdDNSAUO32QoYustWwtD9aCUMPYzFYehxPA5DT7kEDD3nEjD0MlEFQ6+TVTD0NlUNQ+/5ahj6yCdh6HM6CUNfMykY+p5NwdDPXA0M/c7XwvgDtI0Yp3PgNYoAAAAASUVORK5CYII=";
+
+/// The digest as HTML (`MDMAIL_DEMO=mockups-html`): a web link, a mail link, an inline picture,
+/// a remote one on the loopback discard port (blocked, nothing leaves the machine) and a quote.
+fn digest_html(m: &mut Value) {
+    let html = format!(concat!(
+        "<html><body style=\"font-family:Segoe UI,sans-serif\">",
+        "<p>Hi Robin,</p><p>This week: a calendar that fits in a terminal, a font viewer and a tiny image tool. ",
+        "The lake house picture below is this issue's cover.</p>",
+        "<p><img src=\"data:image/png;base64,{png}\" width=\"96\" height=\"48\" alt=\"Cover\"> ",
+        "<img src=\"http://127.0.0.1:9/news/hero.png\" width=\"96\" height=\"48\" alt=\"[remote banner]\" style=\"background:#e8eef7\"></p>",
+        "<p><a href=\"https://news.example.net/read?issue=48\">Read it online</a> &middot; ",
+        "<a href=\"mailto:editor@news.example.net?subject=Feedback\">Write to the editor</a></p>",
+        "<blockquote style=\"margin:0 0 0 8px;padding-left:10px;border-left:2px solid #ccc\">Last week's tip: keep your notes in plain text.</blockquote>",
+        "<p>Thanks,<br>The Example Digest</p></body></html>"), png = DIGEST_PNG);
     m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
     m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
     m["bodyValues"] = json!({"1": {"value": html}});

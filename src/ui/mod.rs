@@ -22,6 +22,7 @@
 pub mod actions;
 pub mod admin_page;
 pub mod background;
+pub mod body_menu;
 pub mod composer;
 mod confirm;
 pub mod contacts_page;

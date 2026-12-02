@@ -62,7 +62,9 @@ gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').
 function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
 function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
-addL.call(d,'keydown',kd,true);addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
+addL.call(d,'keydown',kd,true);addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
+// the body's own right-click menu (ui/body_menu.rs JS)
+var at=window.__bb&&window.__bb.menuAttach;if(at)at(d)}}catch(e){}}
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'mdmail-dark-pending')}catch(e){return false}}
 // the page's height, for the reader to size the body's slot to (webview.rs page_height): the
 // bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
@@ -108,7 +110,7 @@ window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;background:'+bg;
-f._bg=bg;nxt=f;var done=false,t0=0;
+f._bg=bg;f._s=s;nxt=f;var done=false,t0=0;
 function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
 addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
 (function poll(){if(done||seq!==s)return;var d=null;try{d=f.contentDocument}catch(e){}
@@ -127,6 +129,8 @@ watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
 at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}},
 keep:function(){if(nxt)nxt._keep=1},
+// the frame on screen (its show number is `_s`): the body menu's script reads it
+cur:function(){return cur},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
 // the Files preview: Left / Right go back to the app (previous / next file), scroll keys sent from it
@@ -184,7 +188,8 @@ pub fn shell_html() -> String {
     format!(
         "<!doctype html><html style=\"background:{bg}\"><head><meta charset=utf-8>{NO_DNS_PREFETCH}\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' *; font-src * data:; img-src * data:; script-src 'unsafe-inline'; base-uri 'none'; frame-src 'self' about:; object-src 'none'; form-action 'none'\">\
-<style>html,body{{margin:0;padding:0;height:100%;overflow:hidden}}</style></head><body><script>{SHELL_JS}</script></body></html>"
+<style>html,body{{margin:0;padding:0;height:100%;overflow:hidden}}</style></head><body><script>{SHELL_JS}</script><script>{}</script></body></html>",
+        crate::ui::body_menu::JS
     )
 }
 

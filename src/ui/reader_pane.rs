@@ -763,6 +763,51 @@ impl Reader {
         Some((cx as f32 - self.geo.body.x, cy as f32 - self.geo.body.y))
     }
 
+    /// Whether a point is on the text of a plain-text message (drawn here, not in the page): the
+    /// body's own menu opens there (`window/body_ctx.rs`).
+    pub fn on_text(&self, x: f32, y: f32) -> bool {
+        if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() || !self.geo.view.contains(x, y) { return false; }
+        self.in_body(x, y).is_some_and(|(bx, by)| bx >= -8.0 && by >= -8.0 && bx <= self.geo.body.w + 8.0 && by <= self.geo.body.h + 8.0)
+    }
+
+    /// The expanded card whose text (a card drawn as text, not in a page) is under a point.
+    pub fn card_text_at(&self, x: f32, y: f32) -> Option<String> {
+        let (cx, cy) = self.scroll.to_content(self.geo.view, x, y)?;
+        let (id, _) = self.geo.card_bodies.iter().find(|(_, r)| r.contains(cx as f32, cy as f32))?;
+        self.cards.get(id).filter(|b| !b.lines.is_empty()).map(|_| id.clone())
+    }
+
+    /// Where a menu from the keyboard opens on an expanded card's text: under its caret's line,
+    /// on screen (the card text's top left when that line is scrolled out). None: the card shows
+    /// no text here.
+    pub fn card_caret_point(&self, id: &str) -> Option<(f32, f32)> {
+        let b = self.cards.get(id).filter(|b| !b.lines.is_empty())?;
+        let r = self.geo.card_bodies.iter().find(|(i, _)| i == id).map(|(_, r)| *r)?;
+        let v = self.geo.view;
+        let line = b.text.caret_line().and_then(|i| b.lines.get(i)).map(|l| l.y + l.height).unwrap_or(0.0);
+        let (x, y) = self.scroll.to_area(v, (r.x as f64, (r.y + line) as f64));
+        let at = (x + 4.0, y);
+        if v.contains(at.0, at.1) { return Some(at); }
+        let (x, y) = self.scroll.to_area(v, (r.x as f64, r.y as f64));
+        Some((x.clamp(v.x, v.right() - 1.0) + 4.0, y.clamp(v.y, v.bottom() - 1.0)))
+    }
+
+    /// An expanded card's selected text, and Select all on it.
+    pub fn card_selected_text(&self, id: &str) -> String { self.cards.get(id).map(|b| b.text.selected_text().to_string()).unwrap_or_default() }
+    pub fn card_select_all(&mut self, id: &str) { if let Some(b) = self.cards.get_mut(id) { b.text.select_all(); } }
+
+    /// Where a menu from the keyboard opens on the text body: under the caret's line, on screen
+    /// (the view's top left when that line is scrolled out).
+    pub fn text_caret_point(&self) -> Option<(f32, f32)> {
+        if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() { return None; }
+        let v = self.geo.view;
+        let at = self.body.caret_line().and_then(|i| self.geo.lines.get(i)).map(|l| {
+            let (x, y) = self.scroll.to_area(v, ((self.geo.body.x) as f64, (self.geo.body.y + l.y + l.height) as f64));
+            (x + 4.0, y)
+        });
+        Some(at.filter(|(x, y)| v.contains(*x, *y)).unwrap_or((v.x + 16.0, v.y + 16.0)))
+    }
+
     /// A press in the view: starts a selection in the body (the open message's, or an expanded
     /// card's text). True when it was a body's.
     pub fn press(&mut self, x: f32, y: f32, mods: mdshared_ui::keys::Mods, clicks: u32) -> bool {

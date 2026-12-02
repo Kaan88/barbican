@@ -33,6 +33,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(super::folder_menu::FCmd),
+    /// An entry of the message body's menu (`window/body_ctx.rs`).
+    Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
     Edit(mdshared_ui::textfield::ContextAction),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
@@ -159,6 +161,7 @@ impl Shell {
                 self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
+            WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
             // a conversation's page passes the wheel on: the pane scrolls
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
             WebEvent::Height(..) => {}
@@ -834,10 +837,21 @@ impl Shell {
     /// The context menu of the open message (`from_list`: of the list's selection) at a point.
     pub(super) fn context_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), from_list: bool) {
         let ids = self.targets(from_list);
-        let Some(first) = ids.first().and_then(|i| mail::email(i)).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone())) else { return };
+        let Some(items) = self.message_menu_items(&ids, from_list) else { return };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`).
+    pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedItem<Pick>>> {
+        // the menu's own message: the list's copy, or the open message only when it is that one
+        let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
         let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
         let unread = first["keywords"]["$seen"].as_bool() != Some(true);
-        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids) == "junk";
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
         // the mockup's order (kit mail-context-menu): answer / mark / file / delete, Delete in the error ink
@@ -863,11 +877,7 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.menu = Some(m);
-        cx.request_redraw_all();
+        Some(items)
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
@@ -1004,9 +1014,14 @@ impl Shell {
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; let fl = self.reader.guard.current() != l.first().map(String::as_str); self.tag_menu_ids(cx, l, fl, p); } }
-            Cmd::Phish => match crate::reader::ask_phishing() {
-                Ok(()) => { self.refresh_banners(); }
-                Err(e) => self.status = e,
+            // the report's question is the open message's banner: only for the message the menu
+            // was opened on, and only while it is the open one
+            Cmd::Phish => match phish_target(live.as_deref(), self.reader.guard.current()) {
+                Ok(()) => match crate::reader::ask_phishing() {
+                    Ok(()) => { self.refresh_banners(); }
+                    Err(e) => self.status = e,
+                },
+                Err(e) => self.status = e.into(),
             },
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::SaveEml => self.save_eml(cx),
@@ -1782,6 +1797,43 @@ mod menu_target_tests {
         // the target row vanished: nothing (the caller closes the menu, no fallback)
         assert_eq!(still_here(&["gone".to_string()], |_| false), None);
         assert_eq!(still_here(&[], |_| true), None);
+    }
+}
+
+/// The message a menu for `ids` describes (its star, read state, sender): the list's copy of the
+/// first, else the open message only when it is that very one (never another message's state).
+pub(super) fn menu_message(ids: &[String], list: impl Fn(&str) -> Option<Value>, open: Option<&Value>) -> Option<Value> {
+    let id = ids.first()?;
+    list(id).or_else(|| open.filter(|m| m["id"].as_str() == Some(id.as_str())).cloned())
+}
+
+/// Whether "Report phishing" may ask for the menu's message: one message, and the open one (the
+/// question is its banner). Err: what to say instead.
+pub(super) fn phish_target(ids: Option<&[String]>, open: Option<&str>) -> Result<(), &'static str> {
+    match ids {
+        Some([one]) if Some(one.as_str()) == open => Ok(()),
+        Some([_]) => Err("Open that message to report it as phishing."),
+        _ => Err("Report phishing one message at a time."),
+    }
+}
+
+#[cfg(test)]
+mod body_menu_target_tests {
+    use super::{menu_message, phish_target};
+    use serde_json::json;
+
+    #[test]
+    fn a_menu_reads_and_reports_its_own_message() {
+        let open = json!({"id": "B", "keywords": {"$flagged": true}});
+        let ids = vec!["A".to_string()];
+        // A is not in the list and not open: no state is borrowed from B
+        assert_eq!(menu_message(&ids, |_| None, Some(&open)), None);
+        assert_eq!(menu_message(&["B".to_string()], |_| None, Some(&open)), Some(open.clone()));
+        assert_eq!(menu_message(&ids, |i| Some(json!({"id": i})), Some(&open)), Some(json!({"id": "A"})));
+        assert!(phish_target(Some(&["B".to_string()]), Some("B")).is_ok());
+        assert!(phish_target(Some(&ids), Some("B")).is_err(), "the menu's message, not the open one");
+        assert!(phish_target(Some(&["A".to_string(), "B".to_string()]), Some("B")).is_err());
+        assert!(phish_target(None, Some("B")).is_err());
     }
 }
 

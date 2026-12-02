@@ -505,7 +505,7 @@ impl Shell {
 
     /// Card `id` leaves the conversation where it is shown: its body and page go, the reply box
     /// answers the newest message left.
-    fn conv_drop(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    pub(super) fn conv_drop(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let anchor_id = self.view_anchor_id(Some(id));
         let Some(c) = self.reader.conv.as_mut() else { return };
         if !c.remove(id) { return; }
@@ -890,8 +890,36 @@ impl Shell {
             }
             // a card page's link follows that message's own state (reported as phishing: off)
             WebEvent::Link(url) => { let off = w.web.links_off(); self.follow_link_with(cx, &url, off); }
-            ev @ WebEvent::Key { .. } => self.web_event(cx, ev),
+            // a right-click in the card's page: the body's menu for that card's message
+            WebEvent::Body(hit) => {
+                if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
+            }
+            // a key from the card's page goes the way the reader's page's keys go (its repeat flag
+            // too); Shift+F10 then opens the menu in this card's page
+            ev @ WebEvent::Key { .. } => {
+                self.body.key_card = w.owner.clone();
+                self.web_event(cx, ev);
+                self.body.key_card = None;
+            }
         }
+    }
+
+    /// Card `id`'s page: its latest show (when it is the view's own latest too), whether it is
+    /// placed on screen now, and whether its links are off. None: the card has no page.
+    pub(super) fn card_page(&self, id: &str) -> Option<(Option<u64>, bool, bool)> {
+        let w = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id))?;
+        let latest = (w.seq != 0 && w.web.seq() == w.seq).then_some(w.seq);
+        Some((latest, w.place == Some(Place::Shown), w.web.links_off()))
+    }
+
+    /// Card `id`'s page view (the body menu's script and focus).
+    pub(super) fn card_page_web(&self, id: &str) -> Option<&MailWeb> {
+        self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| &w.web)
+    }
+
+    /// Card `id`'s page: its links go off (it was reported as phishing).
+    pub(super) fn card_links_off(&self, id: &str) {
+        if let Some(w) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)) { w.web.set_links_off(true); }
     }
 
     /// Before the frame: the expanded cards with an HTML body each get a page (a free one, or a
