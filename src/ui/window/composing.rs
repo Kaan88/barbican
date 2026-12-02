@@ -19,8 +19,9 @@ const QUIT_AGAIN: Duration = Duration::from_secs(60);
 /// The status line while a sent message can be taken back (the Undo link follows it).
 const SENT_LINE: &str = "Message sent.";
 
-/// What an inline reply says when the list, a folder or the search is used under it.
-pub(super) const INLINE_FIRST: &str = "Send or close the reply first.";
+/// What an inline reply says when the list, a folder or the search is used under it and the
+/// reply cannot be parked this moment (it is sending or saving).
+pub(super) const INLINE_FIRST: &str = "Wait for the reply to finish sending or saving.";
 
 /// Whether the guard is up: an inline reply in the Mail view, and no overlay of the composer
 /// (the Files picker is centred over the whole content area, the list's part of it included).
@@ -109,15 +110,12 @@ impl Shell {
         }
     }
 
-    /// A new message (the Compose button, `N`); `to`/`cc`/`bcc`/`subject` from a mailto link.
-    /// One composer at a time: a second one would reset the first's state and drop its text.
+    /// Another composer is asked for while one is open: the open one is parked (`window/dock.rs`:
+    /// saved, and a chip at the foot of the mail view brings it back), so the new one can open.
+    /// True when the open one has to stay (it is sending or saving; the status says so).
     fn composer_busy(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.composer.is_none() { return false; }
-        self.leave_settings();
-        self.status = "Send or close the message you are writing first.".into();
-        if self.view != RailItem::Mail { self.view = RailItem::Mail; }
-        cx.request_redraw_all();
-        true
+        !self.park(cx)
     }
 
     pub(super) fn compose_new(&mut self, cx: &mut Cx<'_, Msg>, to: &str, cc: &str, bcc: &str, subject: &str, body: &str) {
@@ -162,22 +160,29 @@ impl Shell {
         if self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { f.reader } else { f.content }
     }
 
-    /// While an inline reply is open the list, the folders and the search beside it stay out of
-    /// reach (a press or a key there says so): a message opened or a folder switched under a
-    /// reply would leave it beside an unrelated list. True when the event was refused.
+    /// While an inline reply is open, a press or a key for the list, the folders or the search
+    /// beside it parks the reply first (`window/dock.rs`: saved, a chip brings it back) and then
+    /// goes where it was meant to: a message opened or a folder switched under a reply would
+    /// leave it beside an unrelated list. With the full composer, the folders and the search do
+    /// the same. True when the event was refused (the composer could not be parked now).
     pub(super) fn inline_guard(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if !inline_guard_on(self.view == RailItem::Mail, self.composer.as_ref().is_some_and(|k| k.inline.is_some()), self.files.picker.is_some()) { return false; }
+        let inline = self.composer.as_ref().is_some_and(|k| k.inline.is_some());
+        let full = self.composer.is_some() && !inline;
+        if !inline_guard_on(self.view == RailItem::Mail, self.composer.is_some(), self.files.picker.is_some()) { return false; }
         let f = self.frame(cx);
         let focus = self.focus.focused();
+        // the full composer covers the list: only the folders and the search are beside it
+        let list = if full { Rect::default() } else { f.list };
         let hit = match event {
-            Event::Press { x, y, .. } => inline_blocks_press((*x, *y), f.list, f.list_grip, f.side, f.search),
-            Event::Key(kp) => kp.name.as_ref().is_some_and(|n| inline_blocks_key(focus, n)),
+            Event::Press { x, y, .. } => inline_blocks_press((*x, *y), list, f.list_grip, f.side, f.search),
+            Event::Key(kp) if inline => kp.name.as_ref().is_some_and(|n| inline_blocks_key(focus, n)),
             _ => false,
         };
+        if hit && self.park(cx) { return false; }
         if hit {
-            // the keyboard was left where the reply cannot use it: back to the reply's text
+            // it could not be parked now (the status says why): the keyboard goes back to its text
             if focus.is_some_and(inline_skips) { self.focus.focus(Fid::Comp(CPart::Body)); }
-            self.status = INLINE_FIRST.into();
+            if self.status.is_empty() { self.status = INLINE_FIRST.into(); }
             cx.request_redraw_all();
         }
         hit
@@ -191,6 +196,9 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
+        // already parked: it comes back from its slot (one composer per draft)
+        if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d)) { return self.resume(cx, id); }
+        if self.composer.as_ref().is_some_and(|_| compose::snapshot().draft_id() == m["id"].as_str()) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
         let (o, _inline) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
@@ -1000,9 +1008,8 @@ impl Shell {
     pub(super) fn undo_send(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { self.undo = None; return false; }
         if self.undo.is_none() { return false; }
-        // the message comes back into the composer: not over one being written
-        if self.composer.is_some() {
-            self.status = "Close the message you are writing to undo the send.".into();
+        // the message comes back into the composer: the one being written is parked first
+        if self.composer.is_some() && !self.park(cx) {
             cx.request_redraw_all();
             return true;
         }
@@ -1083,7 +1090,7 @@ impl Shell {
     }
 
     /// Saves the draft (`close`: then closes the composer).
-    fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
+    pub(super) fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
         if self.compose_offline() { return cx.request_redraw_all(); }
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
@@ -1123,6 +1130,8 @@ impl Shell {
     }
 
     fn saved(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, key: u64, r: Result<String, String>, close: bool) {
+        // the composer was parked while this save ran: its slot takes the answer
+        if self.park_route(cx, gen, key, &r) { return; }
         let ok = match &r { Ok(id) => compose::set_draft_id(id, gen), Err(_) => false };
         if r.is_err() { compose::note_save_failed(); }
         let queued = crate::autosave::finish(gen, ok.then_some(key));
@@ -1158,7 +1167,7 @@ impl Shell {
     }
 
     /// Discard: the composer goes, and its saved draft with it.
-    fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
         if crate::autosave::in_flight() {
             crate::autosave::queue(crate::autosave::Queued::Discard);
             if let Some(k) = self.composer.as_mut() { k.busy = Some("Discarding\u{2026}"); }
@@ -1227,10 +1236,18 @@ impl Shell {
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
         let keep = self.composer.as_ref().is_some_and(|k| !k.is_blank() || k.busy.is_some()) && online;
-        if !keep { return cx.exit(); }
+        // parked drafts the server does not hold yet are saved and waited for as well
+        let parked = online && self.dock.unsaved() > 0;
+        if !keep && !parked { return cx.exit(); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
+        self.park_quit(cx);
+        if !keep {
+            self.status = "Saving the drafts before quitting\u{2026}".into();
+            self.quit_when_done(cx);
+            return cx.request_redraw_all();
+        }
         if let Some(b) = busy {
             // a send, save or discard runs (or a send waits behind a save): it finishes the quit;
             // a save now would replace a queued send
@@ -1243,13 +1260,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Quitting and the composer is gone (saved, or nothing to keep): quit now.
-    fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting && self.composer.is_none() { cx.exit(); }
+    /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
+    /// the server: quit now.
+    pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.comp.quitting && self.composer.is_none() && self.dock.unsaved() == 0 { cx.exit(); }
     }
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.
-    fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
+    pub(super) fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
         self.comp.quitting = false;
         self.comp.quit_anyway = Some(Instant::now() + QUIT_AGAIN);
         self.timers.cancel(Timer::QuitWait);
@@ -1263,15 +1281,6 @@ impl Shell {
     }
 
     // ---------------- drawing and automation ----------------
-
-    /// The "•••" pill's tooltip, under the pointer.
-    pub(super) fn draw_comp_tip(&self, p: &mut Painter, w: f32, h: f32) {
-        let Some(Target::Comp(CPart::Quote)) = self.hover else { return };
-        let Some(k) = self.composer.as_ref() else { return };
-        let Some(r) = k.rect(CPart::Quote) else { return };
-        let b = Bubble::tip(p, k.quote_tip(), r, w, h);
-        crate::ui::elevation::tip(p, &b, &self.col.pal);
-    }
 
     pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
         let cols = self.col;
@@ -1508,6 +1517,6 @@ mod tests {
     fn the_focus_order_of_an_inline_reply_leaves_out_the_list_the_folders_and_the_search() {
         for id in [Fid::List, Fid::Tree, Fid::Search, Fid::ListHead(HeadPart::Refresh)] { assert!(inline_skips(id), "{id:?}"); }
         for id in [Fid::Reader, Fid::Compose, Fid::Comp(CPart::Body), Fid::Comp(CPart::PopOut), Fid::Fold] { assert!(!inline_skips(id), "{id:?}"); }
-        assert_eq!(INLINE_FIRST, "Send or close the reply first.");
+        assert_eq!(INLINE_FIRST, "Wait for the reply to finish sending or saving.");
     }
 }

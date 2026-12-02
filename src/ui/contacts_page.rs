@@ -536,6 +536,26 @@ impl Page {
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) }
 
+    /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
+    /// its place.
+    pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        let text = match h {
+            Hit::SortBtn => "Sort",
+            Hit::MoreBtn => "More actions",
+            Hit::SearchClear => "Clear the search",
+            Hit::Star => "Favourite",
+            Hit::More | Hit::GroupMore => "More actions",
+            Hit::SidePlus(_) => "New group",
+            Hit::CopyLine(_) => "Copy",
+            Hit::GroupRemove(_) => "Remove from the group",
+            Hit::EdRemove(_) => "Remove this line",
+            Hit::EdPhotoRemove => "Remove the photo",
+            _ => return None,
+        };
+        Some((format!("{h:?}"), text.to_string(), *r))
+    }
+
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         let h = self.hit(x, y);
         let changed = h != self.hover;

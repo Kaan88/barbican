@@ -147,6 +147,11 @@ impl Shell {
         if self.toasts.key == Some(key) { self.status.clear(); self.toasts.seen.clear(); self.toasts.key = None; }
     }
 
+    /// The close button of toast `key`, as last drawn (its tooltip's anchor).
+    pub(super) fn toasts_close_rect(&self, key: u64) -> Option<Rect> {
+        self.toasts.hits.iter().find(|(k, _)| *k == key).and_then(|(_, rt)| rt.close)
+    }
+
     /// Whether anything of the toasts is on screen or on its way.
     pub(super) fn toasts_shown(&self) -> bool { !self.toasts.stack.is_empty() }
 }

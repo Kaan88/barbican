@@ -106,6 +106,11 @@ pub fn is_single_key(t: &str) -> bool {
     matches!((it.next(), it.next()), (Some(c), None) if c.is_ascii_graphic())
 }
 
+/// Ctrl+1..4's place on the rail for key text `l` ("1" is 0).
+fn go_digit(l: &str) -> Option<usize> {
+    l.chars().next().and_then(|c| c.to_digit(10)).filter(|n| (1..=4).contains(n) && l.len() == 1).map(|n| n as usize - 1)
+}
+
 /// Turn a key press into an action. `t` is the key text, already with shift applied.
 pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bool) -> Action {
     use Action::*;
@@ -115,6 +120,12 @@ pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bo
     if place == Place::Composer {
         if ctrl && shift && !alt && l == "c" { return ShowCc; }
         if ctrl && shift && !alt && l == "b" { return ShowBcc; }
+        // the app keeps going around a draft: the palette and Ctrl+1..4 work from the composer too
+        // (the plain-text composer has no link to insert, so Ctrl+K is free)
+        if ctrl && !shift && !alt && l == "k" { return Palette; }
+        if ctrl && !shift && !alt { if let Some(n) = go_digit(l) { return GoApp(n); } }
+        // a new message beside the one being written (that one is parked, not lost)
+        if ctrl && !alt && ((!shift && l == "n") || (shift && l == "m")) { return Compose; }
         return Pass;
     }
     // ---- every app ----
@@ -124,7 +135,7 @@ pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bo
     if ctrl && shift && !alt && l == "m" { return Compose; }
     // Ctrl+N composes in Mail (Contacts' own Ctrl+N is a new contact)
     if ctrl && !shift && !alt && l == "n" && place == Place::Mail { return Compose; }
-    if ctrl && !shift && !alt { if let Some(n) = l.chars().next().and_then(|c| c.to_digit(10)).filter(|n| (1..=4).contains(n) && l.len() == 1) { return GoApp(n as usize - 1); } }
+    if ctrl && !shift && !alt { if let Some(n) = go_digit(l) { return GoApp(n); } }
     let single = is_single_key(t) && !ctrl && !alt;
     if single && !ctx.single_keys { return Pass; }
     if single && t == "?" && !(place == Place::Calendar && ctx.editor_open) { return Help; }
@@ -407,6 +418,35 @@ pub fn help_rows(tab: usize) -> Vec<(String, String, Vec<String>)> {
 }
 
 /// Index of `id` in a list of ids, moved by an action (Move / First / Last), clamped.
+/// The keys of the sheet's row `label` on tab `tab` (its sections, then the keys every app
+/// shares), as the sheet writes them. Tooltips read their keys here, so a tooltip and the sheet
+/// cannot disagree.
+pub fn sheet_keys(tab: usize, label: &str) -> Option<&'static str> {
+    sections(tab).iter().flat_map(|s| s.1.iter()).chain(GENERAL_HELP.iter()).find(|e| e.1 == label).map(|e| e.0)
+}
+
+/// One alternative as a tooltip writes it: "Ctrl + R" as "Ctrl+R", a letter as on its keycap
+/// ("e" as "E"; the sheet always spells out Shift, so the capital is never ambiguous), and a
+/// `g` sequence as "G then I".
+pub fn keycap(alt: &str) -> String {
+    let cap = |k: &str| { let k = k.trim(); if k.chars().count() == 1 { k.to_uppercase() } else { k.to_string() } };
+    if alt.contains('\u{2192}') { return alt.split('\u{2192}').map(cap).collect::<Vec<_>>().join(" then "); }
+    if alt.trim() == "+" { return "+".into(); }
+    alt.split(" + ").map(cap).collect::<Vec<_>>().join("+")
+}
+
+/// The key a tooltip names for the sheet's row `label` on tab `tab`: alternative `nth` when
+/// given (Ctrl+1..4 share one row), else the first, which the sheet lists as the Windows desktop
+/// key. A single key is skipped while single-key shortcuts are off (Settings > Accessibility),
+/// as the palette leaves out their hints. None: the row is not on the sheet, or has no key left.
+pub fn tip_key(tab: usize, label: &str, nth: Option<usize>, single_keys: bool) -> Option<String> {
+    let alts = alternatives(sheet_keys(tab, label)?);
+    let usable = |a: &&String| single_keys || !is_single_key(a);
+    let pick = match nth { Some(i) => alts.get(i).filter(usable), None => alts.iter().find(usable) };
+    pick.map(|a| keycap(a))
+}
+
+/// Index of `id` in a list of ids, moved by an action (Move / First / Last), clamped.
 pub fn step(ids: &[String], cur: &str, action: &Action) -> Option<usize> {
     if ids.is_empty() { return None; }
     let last = ids.len() - 1;
@@ -450,8 +490,8 @@ mod tests {
             assert_eq!(resolve(p, ctx(), F5, false, false, false), Action::Refresh);
             assert_eq!(resolve(p, ctx(), "A", true, false, true), Action::A11y);
         }
-        // the composer keeps Ctrl+K for links and types "?"
-        assert_eq!(resolve(Place::Composer, ctx(), "k", false, true, false), Action::Pass);
+        // the composer opens the palette too (it has no link to insert) and types "?"
+        assert_eq!(resolve(Place::Composer, ctx(), "k", false, true, false), Action::Palette);
         assert_eq!(resolve(Place::Composer, ctx(), "?", true, false, false), Action::Pass);
     }
 
@@ -503,6 +543,35 @@ mod tests {
         assert_eq!(resolve(Place::Composer, ctx(), "C", true, true, false), Action::ShowCc);
         assert_eq!(resolve(Place::Composer, ctx(), "B", true, true, false), Action::ShowBcc);
         assert_eq!(resolve(Place::Composer, ctx(), "b", false, true, false), Action::Pass);
+        // Ctrl+1..4 leave the composer for another app (the draft stays); typed digits stay text
+        assert_eq!(resolve(Place::Composer, ctx(), "2", false, true, false), Action::GoApp(1));
+        assert_eq!(resolve(Place::Composer, ctx(), "4", false, true, false), Action::GoApp(3));
+        assert_eq!(resolve(Place::Composer, ctx(), "2", false, false, false), Action::Pass);
+        assert_eq!(resolve(Place::Composer, ctx(), "5", false, true, false), Action::Pass);
+        assert_eq!(resolve(Place::Composer, ctx(), "n", false, true, false), Action::Compose);
+        assert_eq!(resolve(Place::Composer, ctx(), "M", true, true, false), Action::Compose);
+        assert_eq!(resolve(Place::Composer, ctx(), "n", false, false, false), Action::Pass);
+    }
+
+    #[test]
+    fn tooltips_read_their_keys_from_the_sheet() {
+        assert_eq!(tip_key(0, "Archive", None, true).as_deref(), Some("E"));
+        assert_eq!(tip_key(0, "Reply", None, true).as_deref(), Some("Ctrl+R"));
+        assert_eq!(tip_key(0, "Reply all", None, true).as_deref(), Some("Ctrl+Shift+R"));
+        assert_eq!(tip_key(0, "Delete", None, true).as_deref(), Some("Del"));
+        assert_eq!(tip_key(0, "Toggle star", None, true).as_deref(), Some("S"));
+        // single keys off: the next alternative that is not one, or none
+        assert_eq!(tip_key(0, "Archive", None, false), None);
+        assert_eq!(tip_key(0, "Mark as unread", None, false).as_deref(), Some("Ctrl+U"));
+        // one row, four keys: the rail's buttons pick theirs
+        let row = "Go to Mail, Calendar, Contacts or Files";
+        assert_eq!(tip_key(0, row, Some(2), true).as_deref(), Some("Ctrl+3"));
+        // the keys every app shares are found from any tab
+        assert_eq!(tip_key(3, "Open the command palette", None, true).as_deref(), Some("Ctrl+K"));
+        assert_eq!(tip_key(1, "Go to today", None, true).as_deref(), Some("T"));
+        assert_eq!(tip_key(0, "No such row", None, true), None);
+        assert_eq!(keycap("g \u{2192} i"), "G then I");
+        assert_eq!(keycap("Shift + \u{2193}"), "Shift+\u{2193}");
     }
 
     #[test]

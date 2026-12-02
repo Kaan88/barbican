@@ -451,6 +451,29 @@ impl Page {
         self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
     }
 
+    /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
+    /// its place. A toolbar button with its word drawn (narrower than an icon button is not) has
+    /// none.
+    pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        use crate::ui::tips::{self as tip, Cmd};
+        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        let icon_only = r.w <= 36.0;
+        let text = match h {
+            Hit::Tool(Tool::Sort) => format!("Sort by {}", self.sort.0.as_str()),
+            Hit::Tool(Tool::Refresh) => tip::keyed("Refresh", Cmd::FileRefresh),
+            Hit::Tool(Tool::Rename) if icon_only => tip::keyed("Rename", Cmd::FileRename),
+            Hit::Tool(Tool::Delete) if icon_only => tip::keyed("Delete", Cmd::FileDelete),
+            Hit::Tool(Tool::More) => "More actions".into(),
+            Hit::Tool(t) if icon_only => t.label().to_string(),
+            Hit::View(true) => "Grid view".into(),
+            Hit::View(false) => "List view".into(),
+            Hit::Info => (if self.details { "Hide details" } else { "Show details" }).into(),
+            Hit::CloseDetails => "Close details".into(),
+            _ => return None,
+        };
+        Some((format!("{h:?}"), text, *r))
+    }
+
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         let h = self.hit(x, y);
         let changed = h != self.hover;

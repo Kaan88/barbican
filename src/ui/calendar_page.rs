@@ -465,6 +465,28 @@ impl Page {
         self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone())
     }
 
+    /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
+    /// its place. None over everything else, and while a dialog or the menu is up.
+    pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        use crate::ui::tips::{self as tip, Cmd};
+        if self.editor.is_some() || self.ask.is_some() || self.menu.is_some() { return None; }
+        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        let text = match h {
+            Hit::Prev => tip::keyed(match self.view { View::Day => "Previous day", View::Month => "Previous month", _ => "Previous week" }, Cmd::CalPrev),
+            Hit::Next => tip::keyed(match self.view { View::Day => "Next day", View::Month => "Next month", _ => "Next week" }, Cmd::CalNext),
+            Hit::Today => tip::keyed("Go to today", Cmd::CalToday),
+            Hit::TasksBtn => (if self.view == View::Tasks { "Back to the calendar" } else { "Tasks" }).to_string(),
+            Hit::More => "More actions".into(),
+            Hit::MiniPrev => "Previous month".into(),
+            Hit::MiniNext => "Next month".into(),
+            Hit::DetailsEdit => "Edit the event".into(),
+            Hit::DetailsMore => "Delete the event".into(),
+            Hit::TaskClose => "Close".into(),
+            _ => return None,
+        };
+        Some((format!("{h:?}"), text, *r))
+    }
+
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { return ed.pointer_move(x, y); } }
         if self.ask.is_none() && self.view == View::Tasks {

@@ -35,6 +35,7 @@ impl SelAct {
             SelAct::Move => icons::MOVE_TO, SelAct::Tag => icons::TAG, SelAct::Spam => icons::SPAM,
         }
     }
+    pub(super) fn tip_label(self) -> &'static str { self.label() }
     fn label(self) -> &'static str {
         match self {
             SelAct::Archive => "Archive", SelAct::Delete => "Delete", SelAct::Read => "Mark as read",
@@ -48,8 +49,8 @@ impl SelAct {
 pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(u8), ClearAll }
 
 impl HeadPart {
-    /// The tooltip of an icon button.
-    fn tip(self) -> Option<&'static str> {
+    /// The tooltip of an icon button (`window/tips.rs` adds the key).
+    pub(super) fn tip_label(self) -> Option<&'static str> {
         Some(match self {
             HeadPart::Refresh => "Refresh",
             HeadPart::More => "More",
@@ -356,21 +357,6 @@ impl Shell {
         }
     }
 
-    /// The hovered part's tooltip: the name's is the folder's count, a button's its name.
-    pub(super) fn draw_head_tip(&self, p: &mut Painter, w: f32, h: f32) {
-        let Some(Target::ListHead(part)) = self.hover else { return };
-        if self.menu.is_some() { return; }
-        let Some(r) = self.head_rect(part) else { return };
-        let text = match part {
-            HeadPart::Name => {
-                let (total, _) = mail::list_counts();
-                if total == 1 { "1 message".to_string() } else { format!("{} messages", fmt_count(total)) }
-            }
-            part => match part.tip() { Some(t) => t.to_string(), None => return },
-        };
-        let tip = Bubble::tip(p, &text, r, w, h);
-        crate::ui::elevation::tip(p, &tip, &self.col.pal);
-    }
 }
 
 fn marked_note(n: usize) -> String {

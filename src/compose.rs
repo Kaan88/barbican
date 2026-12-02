@@ -1455,6 +1455,13 @@ pub fn snapshot() -> Snapshot { ST.with(|s| Snapshot(s.borrow().clone())) }
 
 pub fn restore(snap: Snapshot) { ST.with(|s| *s.borrow_mut() = snap.0); }
 
+impl Snapshot {
+    /// The server draft this state saves over (a parked draft's, `parked`).
+    pub fn draft_id(&self) -> Option<&str> { self.0.draft_id.as_deref() }
+    /// A save of the parked draft stored it as `id`: the next save replaces that one.
+    pub fn set_draft_id(&mut self, id: &str) { self.0.draft_id = Some(id.to_string()); }
+}
+
 /// Forget the identity list (another account's, or one about to be read again).
 pub fn clear_identities() {
     ST.with(|s| { let mut s = s.borrow_mut(); s.identities.clear(); s.identity_ids.clear(); s.identity_names.clear(); s.signatures.clear(); });

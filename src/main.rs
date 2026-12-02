@@ -80,6 +80,7 @@ mod tplflow;
 mod spam;
 // composer extras (p2-composer)
 mod autosave;
+mod parked;
 mod chips;
 mod instance;
 mod mailto;

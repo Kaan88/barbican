@@ -1,0 +1,236 @@
+//! The window's tooltip (`ui::tips` has the rule and the words): which control under the pointer
+//! (or under the keyboard) has a tip, its timing (the toolkit's `tooltip::Tooltip`, woken by
+//! `Timer::Tip`), and its drawing over everything but the dialogs and menus. Each screen says what
+//! of it has a tip (`tip_at` of the calendar, contacts and files pages); the shell's own parts
+//! (caption buttons, rail, folded strip, the list head, the reader toolbar, the composer's
+//! footer, a toast's close button) are named here.
+
+use super::*;
+use crate::ui::tips::{self as tip, Cmd, BESIDE};
+use mdshared_ui::tooltip::{Over, Tooltip};
+use std::time::Instant;
+
+/// The window's tooltip state.
+pub(super) struct Tips {
+    pub model: Tooltip<String>,
+    /// The tip shown for the keyboard's place (its key), so a pointer move elsewhere leaves it.
+    pub focus_key: Option<String>,
+    /// A key came: `after` puts the tip on the control the keyboard is on now.
+    pub after_key: bool,
+}
+
+impl Default for Tips {
+    fn default() -> Tips { Tips { model: Tooltip::new().with_delay(tip::DELAY), focus_key: None, after_key: false } }
+}
+
+fn over(key: String, text: String, anchor: Rect) -> Option<Over<String>> {
+    (!text.is_empty()).then_some(Over { key, text, anchor })
+}
+
+impl Shell {
+    /// Every event goes past here first: the pointer's tip waits or moves, a press, a key, the
+    /// wheel or the pointer leaving takes it away.
+    pub(super) fn tip_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
+        let was = self.tips.model.shown().map(|o| o.key.clone());
+        let now = Instant::now();
+        match event {
+            Event::PointerMove { x, y } => {
+                let o = self.tip_at(cx, *x, *y);
+                // the keyboard's tip stays until the pointer is over another control
+                if o.is_none() && self.tips.focus_key.is_some() { return; }
+                self.tips.focus_key = None;
+                self.tips.model.hover_at(now, o, (*x, *y));
+            }
+            Event::Press { x, y, .. } => {
+                let k = self.tip_at(cx, *x, *y).map(|o| o.key);
+                self.tips.model.press(k);
+                self.tips.focus_key = None;
+            }
+            Event::Key(_) => { self.tips.model.hide(); self.tips.focus_key = None; self.tips.after_key = true; }
+            Event::Wheel { .. } | Event::PointerLeave | Event::Text(_) => { self.tips.model.hide(); self.tips.focus_key = None; }
+            Event::Focus(false) => { self.tips.model.hide(); self.tips.focus_key = None; }
+            _ => {}
+        }
+        if was != self.tips.model.shown().map(|o| o.key.clone()) { cx.request_redraw_all(); }
+    }
+
+    /// After a key: the control the keyboard is on shows its tip after the delay, as the pointer's
+    /// would (only while the focus ring shows: the keyboard was used last).
+    pub(super) fn tip_for_focus(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(id) = self.focus.focused().filter(|id| self.focus.ring_visible(*id)) else { return };
+        let Some(text) = self.focus_tip(id) else { return };
+        let Some(r) = self.focus_rect(cx, id) else { return };
+        let key = format!("{}focus:{id:?}", if matches!(id, Fid::Rail(_)) || (matches!(id, Fid::Compose | Fid::Fold) && self.folded()) { BESIDE } else { "" });
+        self.tips.focus_key = Some(key.clone());
+        self.tips.model.hover(Instant::now(), over(key, text, r));
+    }
+
+    /// The tip of a keyboard stop that shows only an icon.
+    fn focus_tip(&self, id: Fid) -> Option<String> {
+        Some(match id {
+            Fid::Rail(i) => tip::rail(i, self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0)),
+            Fid::Compose if self.folded() => tip::keyed("New message", Cmd::Compose),
+            Fid::Fold => (if self.folded() { "Show the folders" } else { "Hide the folders" }).to_string(),
+            Fid::Comp(p) => self.comp_tip(p)?,
+            Fid::ListHead(p) => self.head_tip(p)?,
+            _ => return None,
+        })
+    }
+
+    /// The timer fired: the waiting tip shows if its time has come.
+    pub(super) fn tip_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.tips.model.tick(Instant::now()) { cx.request_redraw_all(); }
+    }
+
+    /// Asks the host for a wake when the waiting tip is due (after every event).
+    pub(super) fn tip_timer(&mut self, cx: &mut Cx<'_, Msg>) {
+        match self.tips.model.deadline() {
+            Some(at) => { self.timers.arm_in(Timer::Tip, cx.now(), at.saturating_duration_since(Instant::now())); }
+            None => { self.timers.cancel(Timer::Tip); }
+        }
+    }
+
+    /// A popup or a dialog opened: no tip stays over it.
+    pub(super) fn tip_hide(&mut self) { self.tips.model.hide(); self.tips.focus_key = None; }
+
+    /// The control with a tip under the pointer at `x, y`, if any.
+    pub(super) fn tip_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<Over<String>> {
+        if self.signed_out() || self.menu.is_some() || self.modal_open() || self.popups().over(x, y) { return None; }
+        let (w, _) = cx.size();
+        let f = self.frame(cx);
+        for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {
+            let r = layout::caption(w, n);
+            if r.contains(x, y) { return over(format!("cap:{n}"), tip::caption(b, cx.maximized()), r); }
+        }
+        if let Some(c) = f.search.and_then(|r| self.search.clear_rect(r)).filter(|c| c.contains(x, y)) {
+            return over("search-clear".into(), "Clear the search".into(), c);
+        }
+        if f.rail.contains(x, y) {
+            let unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
+            return layout::rail_items(f.rail, &self.m).into_iter().find(|(_, r)| r.contains(x, y))
+                .and_then(|(i, r)| over(format!("{BESIDE}rail:{i:?}"), tip::rail(i, unread), r));
+        }
+        if let Some(Target::ToastClose(k)) = self.toast_at(x, y) {
+            return self.toasts_close_rect(k).and_then(|r| over(format!("toast:{k}"), "Dismiss".into(), r));
+        }
+        if let Some(d) = self.dock_tip_at(x, y) { return Some(d); }
+        match self.view {
+            RailItem::Calendar => {
+                if let Some(page) = self.cal.page.as_ref().filter(|_| self.cal_on()) {
+                    if let Some((k, t, r)) = page.tip_at(x, y) { return over(format!("cal:{k}"), t, r); }
+                }
+            }
+            RailItem::Contacts => {
+                if let Some(page) = self.contacts.page.as_ref() {
+                    if let Some((k, t, r)) = page.tip_at(x, y) { return over(format!("ct:{k}"), t, r); }
+                }
+            }
+            RailItem::Files => {
+                if let Some(page) = self.files.page.as_ref() {
+                    if let Some((k, t, r)) = page.tip_at(x, y) { return over(format!("fl:{k}"), t, r); }
+                }
+            }
+            RailItem::Mail => {
+                // the Attach from Files picker over the composer
+                if let Some(page) = self.files.picker.as_ref().filter(|_| self.composer.is_some()) {
+                    if let Some((k, t, r)) = page.tip_at(x, y) { return over(format!("pick:{k}"), t, r); }
+                }
+            }
+            _ => {}
+        }
+        // the composer hit-tests its own parts (its events come before the shell's)
+        if self.view == RailItem::Mail && self.files.picker.is_none() {
+            if let Some(k) = self.composer.as_ref() {
+                if let Some(p) = k.part_at(x, y) {
+                    let r = k.rect(p)?;
+                    return over(format!("comp:{p:?}"), self.comp_tip(p)?, r);
+                }
+            }
+        }
+        // the shell's own parts (the mail view's, and the sidebar's in every view)
+        match self.target(cx, x, y)? {
+            Target::Tool(t) => {
+                let r = self.reader.tool_rect(t)?;
+                let starred = self.reader.head.as_ref().is_some_and(|h| h.flagged);
+                let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
+                let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
+                over(format!("tool:{t:?}"), tip::reader_tool(t, starred, junk), r)
+            }
+            Target::Part(rp::Part::Unsub) => {
+                let r = self.reader.part_rect(rp::Part::Unsub)?;
+                over("unsub".into(), self.reader.unsub_tip.clone()?, r)
+            }
+            Target::ListHead(p) => over(format!("head:{p:?}"), self.head_tip(p)?, self.head_rect(p)?),
+            Target::Comp(p) => {
+                let r = self.composer.as_ref()?.rect(p)?;
+                over(format!("comp:{p:?}"), self.comp_tip(p)?, r)
+            }
+            Target::Compose if self.folded() => {
+                let r = layout::strip_parts(f.side, &self.m).compose;
+                over(format!("{BESIDE}compose"), tip::keyed("New message", Cmd::Compose), r)
+            }
+            Target::Fold => {
+                let r = if self.folded() { layout::strip_parts(f.side, &self.m).unfold } else { self.side_parts(f.side).fold };
+                let key = if self.folded() { format!("{BESIDE}fold") } else { "fold".into() };
+                over(key, (if self.folded() { "Show the folders" } else { "Hide the folders" }).into(), r)
+            }
+            Target::Strip(i) => {
+                let k = self.tree.strip().get(i).cloned()?;
+                let r = self.strip_rect(layout::strip_parts(f.side, &self.m).items, i);
+                let n = self.tree.unread(&k);
+                let text = if n > 0 { format!("{} \u{b7} {n}", self.tree.label(&k)) } else { self.tree.label(&k) };
+                over(format!("{BESIDE}strip:{i}"), text, r)
+            }
+            _ => None,
+        }
+    }
+
+    /// A list head part's tip: the folder name's is its count, an icon button's its name.
+    pub(super) fn head_tip(&self, part: list_head::HeadPart) -> Option<String> {
+        use list_head::{HeadPart, SelAct};
+        Some(match part {
+            HeadPart::Name => {
+                let (total, _) = mail::list_counts();
+                if total == 1 { "1 message".to_string() } else { format!("{} messages", fmt_count(total)) }
+            }
+            HeadPart::Refresh => tip::keyed("Refresh", Cmd::Refresh),
+            HeadPart::Sel(a) => {
+                let cmd = match a { SelAct::Archive => Cmd::Archive, SelAct::Delete => Cmd::Delete, SelAct::Read => Cmd::Read, SelAct::Move => Cmd::Move, SelAct::Tag => Cmd::Tag, SelAct::Spam => Cmd::Spam };
+                tip::keyed(a.tip_label(), cmd)
+            }
+            p => p.tip_label()?.to_string(),
+        })
+    }
+
+    /// A composer part's tip: its footer's icon buttons and the small buttons in its rows.
+    pub(super) fn comp_tip(&self, part: CPartTip) -> Option<String> {
+        let k = self.composer.as_ref()?;
+        Some(match part {
+            CPartTip::Attach => "Attach files".into(),
+            CPartTip::FromFiles => "Attach from Files".into(),
+            CPartTip::Priority => format!("Priority: {} (click to change)", match k.priority_label() { "" => "Normal", l => l }),
+            CPartTip::Discard => "Discard the draft".into(),
+            CPartTip::Close => tip::keyed("Close (the draft is kept)", Cmd::CloseComposer),
+            CPartTip::Schedule => "Send later".into(),
+            CPartTip::Send => tip::keyed("Send", Cmd::Send),
+            CPartTip::Quote => k.quote_tip().into(),
+            CPartTip::PopOut => "Open in the full composer".into(),
+            CPartTip::AttRemove(_) => "Remove the attachment".into(),
+            CPartTip::ChipX(..) => "Remove".into(),
+            CPartTip::FindPrev => "Previous match".into(),
+            CPartTip::FindNext => "Next match".into(),
+            CPartTip::FindClose => "Close the find bar".into(),
+            _ => return None,
+        })
+    }
+
+    /// Draws the tip that shows, over the content (before the dialogs, menus and popups).
+    pub(super) fn draw_tip(&self, p: &mut Painter, w: f32, h: f32) {
+        let Some(o) = self.tips.model.shown() else { return };
+        let r = tip::place(p, &o.key, &o.text, o.anchor, w, h);
+        tip::draw(p, &self.col.pal, r, &o.text);
+    }
+}
+
+/// The composer's parts, as the tips name them.
+pub(super) use crate::ui::composer::Part as CPartTip;
