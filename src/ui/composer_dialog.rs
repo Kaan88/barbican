@@ -330,7 +330,10 @@ impl Dialog {
         let (title, height, action) = match &self.kind {
             Kind::Schedule { .. } => ("Schedule send", 482.0, "Schedule send"),
             Kind::Templates(_) => ("Templates", 360.0, ""),
-            Kind::Fill(_) => ("Fill in template", 404.0, "Insert"),
+            Kind::Fill(_) => {
+                let (rows, navigation) = self.fill_height();
+                ("Fill in template", 60.0 + rows + navigation + 84.0 + overlay::DIALOG_FOOTER, "Insert")
+            }
             Kind::Save => ("Save as template", 190.0, "Save"),
         };
         self.window = window;
@@ -393,9 +396,14 @@ impl Dialog {
                 for (line, i) in (start..self.fields.len().min(start + FILL_PAGE)).enumerate() {
                     self.draw_field(p, pal, i, Rect::new(x, y + 17.0 + line as f32 * 53.0, w, 32.0), hc);
                 }
-                self.page_buttons(p, pal, x, y + 213.0, self.fields.len(), FILL_PAGE);
-                p.text(Face::Ui, 12.0, x, y + 249.0, "Preview", pal.muted, w);
-                p.text(Face::Ui, 13.0, x, y + 270.0, &preview.split_whitespace().collect::<Vec<_>>().join(" "), pal.text, w);
+                let (rows, navigation) = self.fill_height();
+                self.page_buttons(p, pal, x, y + rows + 4.0, self.fields.len(), FILL_PAGE);
+                let preview_y = y + rows + navigation + 14.0;
+                p.text(Face::Ui, 12.0, x, preview_y, "Preview", pal.muted, w);
+                let clip = p.clip(Rect::new(x, preview_y + 12.0, w, 36.0));
+                p.paragraph(Face::Ui, 13.0, x, preview_y + 12.0, w,
+                    &preview.split_whitespace().collect::<Vec<_>>().join(" "), pal.text);
+                p.restore(clip);
             }
             Kind::Save => self.draw_field(p, pal, 0, Rect::new(x, y + 17.0, w, 32.0), hc),
         }
@@ -415,6 +423,12 @@ impl Dialog {
             f.input.draw_menu(p, pal, window);
         }
         if let Kind::Schedule { clock, .. } = &mut self.kind { datepicker::draw_time_list(p, pal, clock, window); }
+    }
+
+    fn fill_height(&self) -> (f32, f32) {
+        let rows = self.fields.len().min(FILL_PAGE) as f32 * 53.0;
+        let navigation = if self.fields.len() > FILL_PAGE { 42.0 } else { 0.0 };
+        (rows, navigation)
     }
 
     fn schedule_fields(&mut self, p: &mut Painter, pal: &Palette, r: Rect, hc: bool) {

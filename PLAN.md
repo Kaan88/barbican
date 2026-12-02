@@ -1638,6 +1638,7 @@ ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c fir
 - G-075. The @ picker offers current recipients first, then matching contacts and addresses from the Stalwart directory when advertised. Mentions appear as @Name in the plain-text composer and follow the existing To/Cc preference.
 - G-095/T-001. Schedule send has presets and a custom month, date and time in the system time zone. Confirmation validates the selected time against the advertised send horizon. After merging v30-pin, Time opens the toolkit's quarter-hour list. The keyboard can still enter any minute.
 - Loopback Stalwart test `live_composer_parity` sent only to Bob. It verified the reopened image, original bytes in delivered mail, priority, classification, custom time submission and cancellation, template metadata and cleanup. It exercised the directory lookup. The GUI was exercised separately with an isolated background demo.
+- On toolkit 0ac7189, the full suite passed 1,974 unit tests and the version-resource test. The background demo exercised the settings, spelling replacement and proofreading, template fill and quick save, directory completion, classification, reopened inline previews, and selecting and typing a custom time. The 10 light and dark mockshot screens passed all 102 probes. Review images are in `review/img/v32-composer/`.
 
 ## v31-reader — Reader, sender, search and row actions
 
