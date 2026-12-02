@@ -1460,7 +1460,7 @@ mod tests {
         assert_eq!(t.text.as_str(), "30");
         assert_eq!(t.desc.as_str(), "Shown as a note in that folder. Your server's retention policy decides; 0 hides the note.");
         let j = rows.iter().find(|r| r.key == "retentionJunkDays").unwrap();
-        assert_eq!(j.label.as_str(), "Junk retention (days)");
+        assert_eq!(j.label.as_str(), "Spam retention (days)");
         assert_eq!(j.text.as_str(), "");
         // what the folder line reads back
         assert_eq!(s.int("retentionTrashDays", 0), 30);

@@ -10,6 +10,7 @@
 
 use crate::settings::{self, Settings};
 use crate::ui_types::{SettingRow, SettingTab};
+use super::metrics::Metrics;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::anim::{document, fluent, Animator};
 use mdshared_ui::gfx::{Face, Painter, Rect};
@@ -121,7 +122,7 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
 /// A settings row as the form's row; `id` is its index in the page.
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
-        "section" => Row::header(r.label.clone()),
+        "section" | "empty" => Row::header(r.label.clone()),
         "toggle" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         "select" if !r.options.is_empty() => {
             let opts: Vec<&str> = r.options.iter().map(|o| o.as_str()).collect();
@@ -414,6 +415,10 @@ impl Page {
             if row.kind == "section" && !row.desc.is_empty() {
                 let (h, d) = (row.label.clone(), row.desc.clone());
                 self.form.describe_group(&h, d);
+            }
+            if row.kind == "empty" {
+                // Reserve a heading and description's height, without a focusable control.
+                self.form.describe_group(&row.label, " ");
             }
         }
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
@@ -902,13 +907,13 @@ impl Page {
     }
 
     /// The list in `area`'s left column, the page in the rest (the side pane is folded).
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, radius: f32, caret_on: bool, anim: &mut Animator) {
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(area, pal.page);
         let nav = Rect::new(area.x, area.y, NAV_W.min(area.w * 0.4), area.h);
         p.fill(Rect::new(nav.right() - 1.0, nav.y, 1.0, nav.h), pal.line);
-        self.draw_list(p, pal, nav, text, radius, caret_on, anim);
+        self.draw_list(p, pal, nav, m.text, m.radius, caret_on, anim);
         let page = Rect::new(nav.right(), area.y, (area.right() - nav.right()).max(0.0), area.h);
-        self.draw_page(p, pal, page, text, caret_on, anim);
+        self.draw_page(p, pal, page, m, caret_on, anim);
     }
 
     /// The search field and the page list in `area` (the side pane, as in
@@ -922,7 +927,6 @@ impl Page {
         self.nav_area = nav;
         self.nav.clear();
         if self.shown.is_empty() {
-            p.text(Face::Ui, text, nav.x + 16.0, nav.y + 20.0, "No settings match", pal.muted, nav.w - 24.0);
             return;
         }
         // a search shows the matching pages without the group headings
@@ -1007,15 +1011,20 @@ impl Page {
     /// The page inline, as the mockups: its title at the top left and the toolkit's inline form
     /// below it (rounded group cards, each heading above its card, an 820 px column), scrolling
     /// under the title.
-    pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, text: f32, caret_on: bool, anim: &mut Animator) {
+    pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(page, pal.page);
+        if self.shown.is_empty() {
+            super::states::empty(p, pal, m, page, super::icons::SEARCH, None,
+                "No settings match", "Try another word or clear the search.", super::states::Extra::None);
+            return;
+        }
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         p.text(Face::Semibold, TITLE_PX, page.x + pad - 3.0, page.y + 35.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
         if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 3.0, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
         let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
-        if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, text, caret_on); }
+        if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on); }
         // the form's own scrollbar sits at this rectangle's right edge
         let body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
@@ -1024,6 +1033,17 @@ impl Page {
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         self.draw_identities(p, pal, body);
+        if !self.dropdown_open() {
+            let clip = p.clip(body);
+            for row in self.rows.iter().filter(|r| r.kind == "empty") {
+                let Some(i) = self.form.rows().iter().position(|r| matches!(r, Row::Header(label) if label == &row.label)) else { continue };
+                let rect = self.form.rect_of_row(i);
+                p.fill(rect, pal.page);
+                let icon = match row.text.as_str() { "filter" => super::icons::FILTER, "archive" => super::icons::ARCHIVE, _ => super::icons::DOC };
+                super::states::inline_empty(p, pal, rect, icon, &row.label, &row.desc);
+            }
+            p.restore(clip);
+        }
     }
 }
 

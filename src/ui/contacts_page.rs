@@ -1172,7 +1172,8 @@ impl Page {
     fn draw_card(&mut self, p: &mut Painter, cols: &Colours, r: Rect, title: &str, idx: &[usize], d: &Detail, m: &Metrics) -> f32 {
         let pal = cols.pal;
         let small = m.text_small;
-        let label_w = 60.0;
+        let label_w = idx.iter().map(|&i| p.measure(Face::Ui, small, &d.lines[i].label))
+            .fold(60.0_f32, f32::max).min((r.w * 0.4).max(60.0));
         let hs = Self::line_hs(d, idx);
         let total = Self::card_h(d, idx).max(r.h);
         let box_ = Rect::new(r.x, r.y, r.w, total);

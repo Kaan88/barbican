@@ -419,6 +419,7 @@ pub fn save_script(c: &Client, text: &str, scripts: &[Value]) -> Result<(), Stri
     let acc = c.account_for("urn:ietf:params:jmap:sieve");
     let (blob, _) = c.upload(text.as_bytes().to_vec(), "application/sieve")?;
     let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
+    if v[0][0] == "error" { return Err(crate::jmap::method_error(&v[0][1])); }
     if let Some(err) = v[0][1]["error"].as_object() {
         return Err(format!("Not saved: {}", err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script")));
     }
@@ -739,8 +740,18 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    // the demo has folders, calendars, address books and addresses; the rest needs a server
-    if k.demo && matches!(tab, "security" | "vacation" | "filters" | "recover") { return offline_note(tab).map(|n| vec![n]); }
+    // The demo shows read-only snapshots of empty Rules and Recovery.
+    if k.demo {
+        match tab {
+            "security" | "vacation" => return offline_note(tab).map(|n| vec![n]),
+            "filters" => return Some(vec![
+                row("empty", "", "No rules yet", "Sign in to add rules for incoming mail.", "filter", false),
+                row("empty", "", "No active script", "Sign in to see the script your mail server runs.", "doc", false),
+            ]),
+            "recover" => return Some(vec![row("empty", "", "Nothing to recover", "Sign in to check for recoverable messages.", "archive", false)]),
+            _ => {}
+        }
+    }
     let mut out = vec![];
     if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
     let quota = if tab == "account" { quota_rows(&k.quota) } else { vec![] };
@@ -757,11 +768,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
         "vacation" => return Some(vacation_rows(&k, out, crate::vacation::block_setting_in(prefs))),
         "filters" => {
-            out.push(row("section", "", "Mail rules", "Choose what happens to incoming mail.", "", false));
-            let active = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()).unwrap_or("none");
-            out.push(row("value", "", "Active script", &format!("{} script(s) on the server", k.scripts.len()), active, false));
-            let none = !k.rules_locked && k.rules.is_empty();
-            out.push(row("section", "", "Rules", if none { "No rules yet. Add a rule to act on incoming mail." } else { "Rules are applied from top to bottom." }, "", false));
+            out.push(row("section", "", "Rules", "Rules are applied to incoming mail from top to bottom.", "", false));
+            if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() {
+                out.push(row("empty", "", "No rules yet", "Add a rule to act on incoming mail.", "filter", false));
+            }
+            if !k.script_status.is_empty() {
+                out.push(row("value", "", &k.script_status, "", "", false));
+            }
             if k.rules_locked {
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else {
@@ -774,12 +787,19 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", "filters.new", "New rule", "Conditions on the sender, recipients, subject, any header, size, body or attachments; one or more actions.", "New rule…", false));
             }
             out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
+            if let Some(active) = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()) {
+                out.push(row("value", "", &format!("Active script: {active}"), "", "", false));
+            } else if k.error.is_empty() {
+                out.push(row("empty", "", "No active script", "Edit the script to write your own mail rules.", "doc", false));
+            }
             out.push(row("textarea", "server.sieve.text", "Script", "Example:  require \"fileinto\";  if address :is \"from\" \"news@example.com\" { fileinto \"Newsletters\"; }", &k.script_text, false));
         }
         "recover" => {
-            // nothing to put back: the heading says so (a note, not a row)
             let empty = k.error.is_empty() && k.archived.is_empty();
-            out.push(row("section", "", "Recover deleted items", if empty { "Nothing to recover: the archive is empty, or this server keeps no deleted items." } else { "Messages deleted for good stay in the server's archive for a while and can be put back." }, "", false));
+            out.push(row("section", "", "Recover deleted items", "", "", false));
+            if empty {
+                out.push(row("empty", "", "Nothing to recover", "There are no recoverable messages in the server’s archive.", "archive", false));
+            }
             for it in k.archived.iter().take(300) {
                 let id = it["id"].as_str().unwrap_or("");
                 let when = crate::mail::parse_time(&it["archivedAt"])
@@ -1354,33 +1374,6 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
             if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
             if let Some(e) = r[0][1]["notUpdated"].get(&id) { return Err(crate::jmap::set_error(e)); }
             k.lock().unwrap_or_else(|e| e.into_inner()).archived.retain(|x| x["id"] != id.as_str());
-            Ok(())
-        }));
-    }
-    if key == "server.sieve.save" {
-        let text = cache.lock().unwrap_or_else(|e| e.into_inner()).script_text.clone();
-        return Some(Box::new(move |c: &Client, k: &Shared| {
-            let acc = c.account_for("urn:ietf:params:jmap:sieve");
-            let (blob, _) = c.upload(text.into_bytes(), "application/sieve")?;
-            let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
-            if let Some(err) = v[0][1]["error"].as_object() {
-                let msg = err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script").to_string();
-                k.lock().unwrap_or_else(|e| e.into_inner()).script_status = format!("Not saved: {msg}");
-                return Ok(());
-            }
-            let existing = {
-                let g = k.lock().unwrap_or_else(|e| e.into_inner());
-                g.scripts.iter().find(|x| x["isActive"] == true).or(g.scripts.first()).and_then(|x| x["id"].as_str().map(String::from))
-            };
-            let r = match existing {
-                Some(id) => c.call(json!([["SieveScript/set", {"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}, "s"]]))?,
-                None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
-            };
-            let ok = r[0][1]["updated"].is_object() || r[0][1]["created"].is_object();
-            k.lock().unwrap_or_else(|e| e.into_inner()).script_status = if ok { "Saved and active.".into() } else {
-                format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
-                    .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null)))
-            };
             Ok(())
         }));
     }

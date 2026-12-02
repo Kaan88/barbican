@@ -492,7 +492,8 @@ pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
     let parsed = crate::gsearch::parse(text);
     if parsed.has_operators { return search_terms(account, &parsed, now); }
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
-    for (key, ..) in tree_of(account) {
+    for (key, _, _, role, _) in tree_of(account) {
+        if matches!(role, "junk" | "trash") { continue; }
         let id = mailbox_id(account, key);
         for k in 0..total(account, &id) {
             let m = message(account, &id, k, now);
@@ -513,7 +514,10 @@ pub fn search(account: usize, text: &str, now: i64) -> Vec<(String, usize)> {
 fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64) -> Vec<(String, usize)> {
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
     let has = |v: &Value, s: &str| v.as_str().is_some_and(|x| x.to_lowercase().contains(&s.to_lowercase()));
-    for (key, ..) in tree_of(account) {
+    for (key, _, _, role, _) in tree_of(account) {
+        if let Some(want) = p.mailbox_role {
+            if role != want { continue; }
+        } else if !p.include_trash_and_junk && matches!(role, "junk" | "trash") { continue; }
         let id = mailbox_id(account, key);
         for k in 0..total(account, &id) {
             let m = message(account, &id, k, now);

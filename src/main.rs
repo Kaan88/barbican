@@ -834,13 +834,14 @@ pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>
 /// folder (all of them when none is open), anything else in every folder except Spam and Trash;
 /// an `in:` operator in the query always names its folder.
 fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
+    let p = gsearch::parse(text);
+    if p.include_trash_and_junk { return gsearch::global_mail_filter(&p, mail::role_id); }
     if scope == "folder" {
         return match folder {
             Some(f) if f != "__scheduled" => mail::folder_filter(f, Some(text)),
             _ => gsearch::mailbox_search_filter(text, None, mail::role_id),
         };
     }
-    let p = gsearch::parse(text);
     if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
     gsearch::global_mail_filter(&p, mail::role_id)
 }

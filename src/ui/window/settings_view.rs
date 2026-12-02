@@ -486,7 +486,7 @@ impl Shell {
         let side = self.settings_side();
         anim.group(super::motion_settings::SETTINGS_GROUP);
         if let Some(page) = self.settings_page.as_mut() {
-            if side { page.draw_page(p, &pal, f.content, m.text, true, anim); } else { page.draw(p, &pal, f.content, m.text, m.radius, true, anim); }
+            if side { page.draw_page(p, &pal, f.content, &m, true, anim); } else { page.draw(p, &pal, f.content, &m, true, anim); }
         }
         anim.ungroup();
     }

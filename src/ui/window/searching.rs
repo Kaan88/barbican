@@ -743,7 +743,7 @@ impl Shell {
         self.run_search(cx, false);
     }
 
-    /// The chip row, under the head: info chips with a cross, then "Clear all" from two.
+    /// The chip row, under the head: removable chips and a clear action.
     pub(super) fn draw_chip_row(&mut self, p: &mut Painter, row: Rect) {
         let chips = self.result_chips();
         if chips.is_empty() { return; }
@@ -751,6 +751,9 @@ impl Shell {
         let (fill, ink) = if pal.dark { ([0x1b, 0x2a, 0x33], pal.accent) } else { ([0xee, 0xf5, 0xfc], pal.accent) };
         let line = mix(ink, fill, 0.45);
         let clip = p.clip(row);
+        let clear = "Clear filters";
+        let tw = p.measure(Face::Ui, m.text_small, clear);
+        let clear_x = row.right() - tw - 14.0;
         let mut x = row.x + 14.0;
         for (i, c) in chips.iter().enumerate() {
             let text = match (c.value.as_str(), c.label.as_str()) {
@@ -759,6 +762,7 @@ impl Shell {
             };
             let tw = p.measure(Face::Ui, 11.5, &text);
             let w = (tw + 8.0 + 4.0 + 10.0 + 8.0 + 2.0).round();
+            if x + w + 4.0 > clear_x { break; }
             let r = Rect::new(x, row.y, w, 20.0);
             let part = list_head::HeadPart::Chip(i as u8);
             p.frame(r, 10.0, fill, line);
@@ -768,14 +772,11 @@ impl Shell {
             self.head_geo.push((part, r));
             x += w + 4.0;
         }
-        if chips.len() >= 2 {
-            let tw = p.measure(Face::Ui, m.text_small, "Clear all");
-            let r = Rect::new(x + 2.0, row.y, tw, 20.0);
-            let part = list_head::HeadPart::ClearAll;
-            p.text(Face::Ui, m.text_small, r.x, r.cy(), "Clear all", pal.accent, tw + 1.0);
-            if self.hover == Some(Target::ListHead(part)) { p.fill(Rect::new(r.x, r.cy() + 7.0, tw, 1.0), pal.accent); }
-            self.head_geo.push((part, r.inset(-3.0)));
-        }
+        let r = Rect::new(clear_x.min(x + 2.0), row.y, tw, 20.0);
+        let part = list_head::HeadPart::ClearAll;
+        p.text(Face::Ui, m.text_small, r.x, r.cy(), clear, pal.accent, tw + 1.0);
+        if self.hover == Some(Target::ListHead(part)) { p.fill(Rect::new(r.x, r.cy() + 7.0, tw, 1.0), pal.accent); }
+        self.head_geo.push((part, r.inset(-3.0)));
         p.restore(clip);
     }
 }
