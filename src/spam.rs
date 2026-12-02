@@ -4,6 +4,20 @@ use serde_json::Value;
 pub struct Spam {
     pub verdict: &'static str, // "clean" | "suspicious" | "spam"
     pub detail: String,
+    pub score: Option<f64>,
+}
+
+pub fn clean_badge(headers: &[Value]) -> Option<String> {
+    let spam = analyze(headers).filter(|spam| spam.verdict == "clean")?;
+    Some(match spam.score.filter(|s| s.is_finite()) {
+        Some(score) => format!("Clean · {score:.2}"),
+        None => "Clean".into(),
+    })
+}
+
+/// Without the clean toggle the reader still shows suspicious and spam verdicts.
+pub fn visible(headers: &[Value], show_clean: bool) -> Option<Spam> {
+    analyze(headers).filter(|s| show_clean || s.verdict != "clean")
 }
 
 fn get<'a>(h: &'a [Value], name: &str) -> Option<&'a str> {
@@ -84,5 +98,25 @@ pub fn analyze(h: &[Value]) -> Option<Spam> {
     if let Some((_, raw)) = llm {
         parts.push(format!("AI: {raw}"));
     }
-    Some(Spam { verdict, detail: parts.join("  ·  ") })
+    Some(Spam { verdict, detail: parts.join("  ·  "), score })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_display_switch_only_hides_clean_scores() {
+        let status = |v: &str| [json!({"name": "X-Spam-Status", "value": v})];
+        let clean = status("No, score=-0.3 required=5.0");
+        assert!(visible(&clean, false).is_none());
+        assert_eq!(visible(&clean, true).unwrap().detail, "Score -0.30 / 5.00 threshold");
+        assert_eq!(clean_badge(&clean).as_deref(), Some("Clean · -0.30"));
+        for (s, want) in [("No, score=4 required=5", "suspicious"), ("Yes, score=8 required=5", "spam")] {
+            assert_eq!(visible(&status(s), false).unwrap().verdict, want);
+            assert_eq!(clean_badge(&status(s)), None);
+        }
+        assert!(visible(&[], true).is_none());
+    }
 }

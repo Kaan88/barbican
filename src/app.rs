@@ -295,6 +295,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     server_settings::set_account(srv, "");
     *RESTORE_PENDING.lock().unwrap() = None;
     let (mut owner, mut server, mut revoke) = (None, String::new(), None);
+    let avatar_scope = taken.as_ref().map(|c| crate::avatars::account_scope(&c.state_key()));
     if let Some(c) = taken {
         // its mail writes still waiting are not sent (the account's data goes below)
         crate::writeq::global().forget(&crate::writeq::key(&c));
@@ -318,7 +319,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
             oauth::revoke(&base, &t);
         });
     }
-    if last { crate::avatars::cancel_pending(); }
+    crate::avatars::signed_out();
     // a chat answer still coming must not write the account's file again
     CHAT_USER.lock().unwrap().clear();
     bodycache::with(|b| b.clear());
@@ -334,7 +335,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     if last { crate::notices::forget(); } else { crate::notices::forget_account(&[login.as_str(), account]); }
     // the account's files on disk; synchronously: the wipe's thread retries locked files and may
     // not finish before the program quits
-    signout::wipe(signout::Who { user: account.to_string(), owner, last, webview_live: platform::other_of_profile_running() });
+    signout::wipe(signout::Who { user: account.to_string(), owner, avatar_scope, last, webview_live: platform::other_of_profile_running() });
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"
@@ -652,7 +653,6 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
     if !query.trim().is_empty() {
         return (tabs, format!("Search: {query}"), p.search(query.trim(), conf, &acc, advanced));
     }
-    if settings::page_def(tab).is_some_and(|d| d.parts.iter().any(|x| x.tab == "security")) { srv.lock().unwrap_or_else(|e| e.into_inner()).sec.advanced = advanced; }
     let rows = p.rows_with(tab, conf, &acc, &mut |part, rows| with_server_rows(p, srv, part, rows));
     (tabs, p.title(tab), rows)
 }
@@ -661,7 +661,14 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
 /// quota, identities, out of office, filters, recovery, account security.
 pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, tab: &str, mut rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
     if let Some(extra) = server_settings::rows(tab, srv, p) {
-        if tab == "account" || tab == "composing" { rows.extend(extra); }
+        if tab == "account" {
+            // the storage meter sits in the account's card above the server, as the mockup has it
+            // (settings-accounts: Storage usage, then JMAP server)
+            let (meters, rest): (Vec<_>, Vec<_>) = extra.into_iter().partition(|r| r.kind == "meter");
+            let at = rows.iter().position(|r| r.label == "JMAP server").unwrap_or(rows.len());
+            rows.splice(at..at, meters);
+            rows.extend(rest);
+        } else if tab == "composing" { rows.extend(extra); }
         else if tab == "security" {
             // the server's account security (and masked addresses) replaces the schema's empty headings it covers
             rows.retain(|r| !(r.kind == "section" && matches!(r.label.as_str(), "Account security" | "Encryption")));

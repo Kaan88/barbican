@@ -7,8 +7,8 @@
 //! What a refresh clears, each a cache mdmail can rebuild by itself:
 //! - `<config>/avatars/`: sender pictures (avatars.rs: "Answers are kept on disk (config dir
 //!   `avatars/`) for two weeks"); each one is fetched again when a message needs it.
-//! - sender pictures held in memory (avatars::forget_memory), verified-brand (BIMI) answers
-//!   (bimi::forget_all) and the opened message bodies (bodycache::clear), which the next view
+//! - sender pictures and verified-brand answers held in memory (avatars::forget_memory)
+//!   and the opened message bodies (bodycache::clear), which the next view
 //!   fills from the server.
 //!
 //! Deliberately untouched, with the reason:
@@ -84,7 +84,6 @@ pub fn clear_with(config: &Path, remove: &dyn Fn(&Path) -> std::io::Result<()>) 
 /// thread-local, so clearing them from another thread would miss them.
 pub fn forget_memory() {
     crate::avatars::forget_memory();
-    crate::bimi::forget_all();
     crate::bodycache::with(|c| c.clear());
     crate::listcache::with(|c| c.clear());
 }
@@ -92,8 +91,9 @@ pub fn forget_memory() {
 /// Call on the thread that owns the avatar cache. Invalidate in-flight requests
 /// before removing the disk cache so late results cannot repopulate it.
 pub fn refresh(config: &Path) -> Report {
-    forget_memory();
-    clear_in(config)
+    crate::bodycache::with(|c| c.clear());
+    crate::listcache::with(|c| c.clear());
+    crate::avatars::refresh(config)
 }
 
 #[cfg(test)]

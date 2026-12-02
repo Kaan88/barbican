@@ -48,6 +48,7 @@ impl Shell {
             if let Session::Demo { account } = &self.session {
                 let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
                 k.mailboxes = demo::mailboxes(*account);
+                k.quota = demo::mail_quota_objects(*account);
                 k.calendars = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
                     if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
                     c
@@ -159,6 +160,7 @@ impl Shell {
                     return;
                 }
                 let ok = r.is_ok();
+                if tab == "account" && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => "Script saved and active.".into(),
                     Ok(()) => "Saved.".into(),
@@ -221,6 +223,8 @@ impl Shell {
 
     /// What the window read at start follows a saved change at once.
     pub(super) fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        // Trash / Junk retention set here: deleting starts only with a yes to the question
+        if let Some(role) = crate::retention::role_of_key(key) { return self.retention_set_here(cx, role); }
         match key {
             // the colours and the shape follow at once, in every view (they all draw with `col` and `m`)
             "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" => {
@@ -237,6 +241,7 @@ impl Shell {
                 if !self.pane_off { self.selection_changed(cx); }
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
+            "spam.showClean" => self.refresh_banners(),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
             // Reading > Inbox type: the folder shown is listed again in its new shape
             "mvInboxType" | "mvUnreadSectionSize" => {
@@ -260,7 +265,7 @@ impl Shell {
         // Start with Windows follows the new value (a live session only: never from a test run)
         if self.settings_page.as_ref().is_some_and(|p| p.store) {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
-            if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on) { self.status = e; }
+            if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
         for key in ["theme", "accent", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
         // the same page, read again (open_settings keeps it)
@@ -333,9 +338,13 @@ impl Shell {
             }
             // Privacy > Refresh sender icons: the pictures only
             "avatars.refresh" => {
-                crate::avatars::forget_memory();
-                let r = crate::cachedata::clear_in(&crate::config_dir());
-                self.status = r.summary();
+                let r = crate::avatars::refresh(&crate::config_dir());
+                self.status = if r.kept.is_empty() {
+                    "Sender icons refreshed.".into()
+                } else {
+                    "Some cached sender icons could not be removed.".into()
+                };
+                cx.request_redraw_all();
             }
             // Privacy > Save changes: the trusted-senders lines typed against the address book
             "trusted.save" => {

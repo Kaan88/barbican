@@ -44,6 +44,8 @@ pub mod folder_tree;
 pub mod icons;
 pub mod layout;
 pub mod list;
+mod senders;
+pub(crate) mod demo_senders;
 pub mod metrics;
 pub mod popup;
 pub mod post;
@@ -74,6 +76,8 @@ pub enum Msg {
     Run(Box<dyn FnOnce(&mut window::Shell, &mut mdshared_ui::host::Cx<'_, Msg>) + Send>),
     /// Data types a push StateChange named (coalesced by `timers::Timer::Push`).
     Push(HashSet<String>),
+    /// A batch of avatar worker answers is ready.
+    SenderPictures,
     /// End the program (the automation channel's `tray quit`).
     Quit,
 }
@@ -100,6 +104,8 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .background(background::wanted());
     let res = mdshared_ui::host::run(config, shell);
     post::close();
+    // later launches no longer find this instance for their mailto: links
+    crate::instance::cleanup();
     // mail writes still on their way get a short time to reach the server; what could not is
     // not done (the next start shows the server's state) and the user is told (`writeq`)
     let left = crate::writeq::global().drain(std::time::Duration::from_secs(3));

@@ -69,7 +69,7 @@ fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
         "textarea" => lines_preview(&r.text, &r.desc),
         "value" if !r.text.is_empty() => r.desc.clone(),
-        "button" => r.desc.clone(),
+        "button" | "meter" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -114,7 +114,7 @@ pub fn server_parts(id: &str) -> Vec<&'static str> {
 pub fn server_tab(id: &str) -> bool { !server_parts(id).is_empty() }
 
 /// What a server part shows without a server (the demo, signed out).
-pub use crate::server_settings::offline_note;
+pub use crate::server_settings::offline_rows;
 
 /// Where an address row's buttons were drawn: the row in `rows`, its Edit button and its overflow.
 #[derive(Clone, Debug)]
@@ -148,7 +148,7 @@ pub struct Lines {
 /// Keys whose value lives in the assistant's file or the keystore (`Settings::set` saves
 /// `ai::Config` for them): never changed from a page built without the keystore.
 pub fn needs_store(key: &str) -> bool {
-    key.starts_with("ai.") || matches!(key, "admin.key" | "spam.showClean" | "desktop.renderMode")
+    key.starts_with("ai.") || matches!(key, "admin.key" | "desktop.renderMode")
 }
 
 /// Keys whose change reaches Windows (`desktop::setting_changed`).
@@ -182,6 +182,9 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // a read-only value (the account's address): its text on the button, which does nothing
         "value" if !r.text.is_empty() => Row::action(id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
         "value" => Row::header(r.label.clone()),
+        // a usage meter (Account > Storage usage): a row with its help line, its bar drawn over
+        // the control by the page (`Page::draw_meters`, the mockups' `.progress`)
+        "meter" => Row::action(id, r.label.clone(), "").help(r.desc.clone()),
         _ => return None,
     })
 }
@@ -385,7 +388,7 @@ impl Page {
         self.shown = (0..self.tabs.len()).filter(|&i| {
             let t = &self.tabs[i];
             // the page's own name matches even when its rows come from the server
-            self.query.is_empty() || t.label.to_lowercase().contains(&self.query) || !filter_rows(without_store_rows(s.rows(&t.id, &cfg, &self.account), self.store), &self.query, &t.label).is_empty()
+            self.query.is_empty() || t.label.to_lowercase().contains(&self.query) || !filter_rows(self.rows_of(&s, &t.id, &cfg), &self.query, &t.label).is_empty()
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
@@ -423,13 +426,7 @@ impl Page {
     pub fn load(&mut self) {
         let s = Settings::load();
         let id = self.tab_id().to_string();
-        let srv = self.srv.clone();
-        // each part of the page with what the server has for it, or a note without a server
-        let rows = s.rows_with(&id, &self.config(), &self.account, &mut |part, rows| match &srv {
-            Some(srv) => crate::app::with_server_rows(&s, srv, part, rows),
-            None => match offline_note(part) { Some(note) => vec![note], None => rows },
-        });
-        let rows = without_store_rows(rows, self.store);
+        let rows = self.rows_of(&s, &id, &self.config());
         self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         self.title = s.title(&id);
@@ -439,6 +436,18 @@ impl Page {
             self.form.set_rows(rows);
         }
         self.decorate();
+    }
+
+    /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
+    /// the keystore's rows only with the keystore. The search finds rows by these too (API keys
+    /// and the like come from the server).
+    fn rows_of(&self, s: &Settings, id: &str, cfg: &crate::ai::Config) -> Vec<SettingRow> {
+        let srv = self.srv.clone();
+        let rows = s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+            Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
+            None => offline_rows(part).unwrap_or(rows),
+        });
+        without_store_rows(rows, self.store)
     }
 
     /// What the inline form draws beyond its rows: each group's description under its heading,
@@ -565,7 +574,7 @@ impl Page {
         }
         // Start with Windows: registered first, so a refusal leaves the setting as it was
         if needs_system(&r.key) {
-            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true)) { self.load(); return Act::Say(e); }
+            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true), true) { self.load(); return Act::Say(e); }
         }
         let mut cfg = self.config();
         settings::with_live(|s| {
@@ -576,7 +585,7 @@ impl Page {
         // Bulwark's desktop page: autostart is registered, a channel change checks again
         let said = if r.key.starts_with("desktop.") && !needs_system(&r.key) && self.store {
             let on = !matches!(v, FormValue::Bool(false));
-            crate::desktop::setting_changed(&r.key, on).err()
+            crate::desktop::setting_changed(&r.key, on, true).err()
         } else { None };
         if let Some(e) = said { self.load(); return Act::Say(e); }
         // a change can bring rows in or take them out (Start in the tray under Start with Windows)
@@ -1170,8 +1179,39 @@ impl Page {
             }
             p.restore(clip);
         }
+        self.draw_meters(p, pal, body);
+    }
+
+    /// Draws each usage meter's bar (kit `.progress`, 220 px, 4 px high) over its row's button;
+    /// a quota with no limit has its help line only.
+    fn draw_meters(&self, p: &mut Painter, pal: &Palette, body: Rect) {
+        let clip = p.clip(body);
+        let fill = if pal.dark { pal.bar } else { pal.field };
+        for (i, row) in self.rows.iter().enumerate() {
+            if row.kind != "meter" { continue; }
+            let Some(fi) = self.form_index(i) else { continue };
+            let r = self.form.rect_of_row(fi);
+            if r.bottom() < body.y || r.y > body.bottom() { continue; }
+            let ctrl = self.form.control_rect(fi);
+            // the empty button the toolkit drew (and its focus ring) is covered
+            let cover_x = ctrl.x - 6.0;
+            p.fill(Rect::new(cover_x, r.y + 3.0, (r.right() - 2.0 - cover_x).max(0.0), (r.h - 6.0).max(0.0)), fill);
+            if let Some(bar) = meter_bar(r, row.index) { mdshared_ui::slider::draw_progress(p, pal, bar, row.index as f32 / 100.0); }
+        }
+        p.restore(clip);
     }
 }
+
+/// The bar of a usage meter in row `r` (`percent` < 0: no limit, no bar): 220 px wide at the
+/// row's right, 14 px in (the identity rows' margin), 4 px high in the middle.
+pub fn meter_bar(r: Rect, percent: i32) -> Option<Rect> {
+    if percent < 0 { return None; }
+    let w = METER_W.min((r.w - 28.0).max(0.0));
+    Some(Rect::new(r.right() - 14.0 - w, (r.cy() - 2.0).round(), w, 4.0))
+}
+
+/// A usage meter's width (settings-accounts.html: `.progress` 220 px).
+const METER_W: f32 = 220.0;
 
 #[cfg(test)]
 mod tests {
@@ -1266,6 +1306,56 @@ mod tests {
         assert_eq!(p.open_lines(i), Act::Redraw);
         p.search("remote");
         assert!(p.lines.is_none());
+    }
+
+    #[test]
+    fn api_keys_and_encryption_at_rest_show_and_are_found() {
+        // they waited for an advanced flag nothing in this app sets: hidden for everyone
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        let srv: crate::server_settings::Shared = Default::default();
+        {
+            let mut k = srv.lock().unwrap();
+            k.sec.cap = Some("urn:stalwart:jmap");
+            (k.sec.api_keys_available, k.sec.crypto_available) = (true, true);
+        }
+        p.srv = Some(srv.clone());
+        assert!(p.open_id("privacy"));
+        let labels = |p: &Page| p.rows.iter().filter(|r| r.kind == "section").map(|r| r.label.clone()).collect::<Vec<_>>();
+        for l in ["App passwords", "API keys", "Encryption at rest", "Public keys"] { assert!(labels(&p).contains(&l.to_string()), "{l}: {:?}", labels(&p)); }
+        // the settings search finds them (server rows count, not only the schema's)
+        p.search("api keys");
+        assert_eq!(p.tab_id(), "privacy");
+        assert!(labels(&p).contains(&"API keys".to_string()), "{:?}", labels(&p));
+        p.search("encryption at rest");
+        assert_eq!(p.tab_id(), "privacy");
+        // without a server (the demo): shown, unavailable, with why
+        let demo = offline_rows("security").unwrap();
+        let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
+        assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
+        assert!(offline_rows("general").is_none());
+    }
+
+    #[test]
+    fn the_storage_meter_is_a_row_with_its_bar() {
+        // the meter row was built (server_settings quota_rows) but form_row dropped it
+        let srv = crate::server_settings::demo_identities();
+        srv.lock().unwrap().quota = crate::ui::demo::mail_quota_objects(0);
+        let rows = crate::server_settings::rows("account", &srv, &Settings::with_prefs(Default::default())).unwrap();
+        let m = rows.iter().find(|r| r.kind == "meter").expect("the meter row");
+        assert_eq!((m.label.as_str(), m.desc.as_str(), m.index), ("Storage usage", "2.1 GB of 10 GB used", 21));
+        assert!(matches!(form_row(3, m), Some(Row::Action { .. })));
+        assert_eq!(action_help(m), "2.1 GB of 10 GB used");
+        // 220 px at the row's right, 4 px high, centred; none without a limit
+        let r = Rect::new(100.0, 40.0, 700.0, 56.0);
+        assert_eq!(meter_bar(r, 21), Some(Rect::new(800.0 - 14.0 - 220.0, 66.0, 220.0, 4.0)));
+        assert_eq!(meter_bar(r, -1), None);
+        // on the page: in the account's card, right above the server (settings-accounts mockup)
+        let mut p = Page::new(false, settings::Account { email: "robin@example.com".into(), server: "Demo".into(), auth: "None".into() });
+        p.srv = Some(srv);
+        assert!(p.open_id("account"));
+        let at = |l: &str| p.rows.iter().position(|r| r.label == l).unwrap_or(usize::MAX);
+        assert_eq!(at("Storage usage") + 1, at("JMAP server"), "{:?}", p.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>());
     }
 
     #[test]

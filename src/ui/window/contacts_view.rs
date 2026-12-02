@@ -24,6 +24,7 @@ pub(super) struct ContactsUi {
 impl ContactsUi {
     /// Whether the cards were read (the palette asks before it lists contacts).
     pub fn is_loaded(&self) -> bool { self.loaded || self.loading || self.none }
+    pub fn sender_photos_loading(&self) -> bool { self.loading && !self.loaded }
 }
 
 impl Shell {
@@ -79,6 +80,7 @@ impl Shell {
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
                         post::hop(move |sh, cx| {
+                            if !matches!(sh.session, Session::Demo { account: current } if current == account) { return; }
                             sh.contacts.loading = false;
                             match demo_contacts(account) {
                                 Some((books, cards)) => { contacts::install(books, cards); sh.contacts.loaded = true; }
@@ -709,6 +711,9 @@ fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> {
         if !org.is_empty() { c["organizations"] = json!({"o1": {"@type": "Organization", "name": org}}); }
         if !title.is_empty() { c["titles"] = json!({"t1": {"@type": "Title", "name": title, "kind": "title"}}); }
         if *first {
+            if i == 0 && demo::mockups() {
+                if let Some(uri) = crate::ui::demo_senders::photo_uri() { c["media"] = json!({"p1": {"kind": "photo", "uri": uri}}); }
+            }
             c["emails"]["e2"] = json!({"@type": "EmailAddress", "address": "ada.f@example.org", "contexts": {"private": true}});
             c["phones"]["p2"] = json!({"@type": "Phone", "number": "+1 555 0100 ext. 12", "features": {"voice": true}, "contexts": {"work": true}});
             c["addresses"] = json!({"a1": {"@type": "Address", "components": [{"@type": "AddressComponent", "kind": "name", "value": "12 Example Street"}, {"@type": "AddressComponent", "kind": "locality", "value": "Springfield"}, {"@type": "AddressComponent", "kind": "postcode", "value": "01234"}], "isOrdered": false, "contexts": {"work": true}}});

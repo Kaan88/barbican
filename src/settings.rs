@@ -424,7 +424,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 24] = [
+pub const NOT_APPLICABLE: [(&str, &str); 25] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -450,6 +450,8 @@ pub const NOT_APPLICABLE: [(&str, &str); 24] = [
     ("focusRing", "the focus outline is the toolkit's, shown while the keyboard is used; it has no setting yet"),
     ("largeTargets", "control sizes are fixed by the toolkit; there is no larger set yet"),
     ("showRowActionButton", "message rows have no actions button yet"),
+    // contacts_x keeps the directory's reader (RFC 9670 principals) for when the list is built
+    ("showContactsDirectory", "the Contacts view has no Directory list yet (parity N-002, waiting for the owner)"),
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -476,7 +478,7 @@ pub fn default_bool(key: &str) -> bool {
 pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
-const ROW_TEXT: [(&str, &str, &str); 17] = [
+const ROW_TEXT: [(&str, &str, &str); 19] = [
     ("density", "Message list density", "How tall the rows of the message list are and how much each one shows."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
@@ -494,6 +496,9 @@ const ROW_TEXT: [(&str, &str, &str); 17] = [
     ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
     ("plainTextFont", "Font for plain text mail", "For messages sent without formatting."),
     ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
+    // Bulwark's is a note of the server's policy; here mdmail deletes, by `retention`'s rules
+    ("retentionTrashDays", "Trash retention (days)", "Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Trash keeps its mail until your server removes it."),
+    ("retentionJunkDays", "Spam retention (days)", "Messages in Spam longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Spam keeps its mail until your server removes it."),
 ];
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
@@ -616,8 +621,8 @@ const COMPOSING: [Group; 4] = [
 ];
 const CALENDAR: [Group; 3] = [
     ("Views", "", &["calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
-    ("Working days", "The days the week view keeps when non-working days are hidden.", &["workday:"]),
-    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar", "showTasksApp"]),
+    ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
+    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
 
 fn layout(tab: &str) -> Option<&'static [Group]> {
@@ -777,6 +782,9 @@ impl Settings {
         // the session's one read of the file comes first: it decides whether the file may be written
         let _ = fill(&cell, &p);
         let (seq, untrusted) = begin_save(&cell, p, std::sync::Arc::new(self.prefs.clone()));
+        // Trash / Spam retention set to 0 by any way (this page, sync, an import, a reset): every
+        // account's yes for that folder goes (`retention`)
+        crate::retention::settings_saved(self);
         #[cfg(test)]
         {
             let _ = untrusted;
@@ -1113,7 +1121,7 @@ impl Settings {
             }
             "spam" => {
                 out.push(row("section", "", "Spam score", "Shows the spam analysis of a message from its spam headers."));
-                out.push(toggle("spam.showClean", "Show for clean mail too", "When off, the badge only appears on suspicious or spam mail.", cfg.show_clean_spam));
+                out.push(toggle("spam.showClean", "Show for clean mail too", "Show a small spam score badge on clean mail. Spam and suspicious warnings still appear.", cfg.show_clean_spam));
             }
             _ => {
                 out = self.schema_rows(tab);
@@ -1147,7 +1155,15 @@ impl Settings {
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 if tab == "calendar" {
-                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views open."));
+                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "The first hour of the day and week views while Limit visible hours is on; otherwise they open an hour above it."));
+                    // Bulwark's "Visible hours" is the start and end pair; the start is the row above
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "calendarDayEndHour") {
+                        r.label = "Day ends at".into();
+                        r.desc = "The last hour of the day and week views while Limit visible hours is on.".into();
+                    }
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "calendarFreeScroll") {
+                        r.desc = "The wheel moves the month a week at a time, Shift+wheel the day and week a day; the agenda reads on at its end.".into();
+                    }
                 }
                 // Desktop app page, and Updates under About (src/desktop.rs)
                 out.extend(crate::desktop::settings_rows(tab, self));
@@ -1175,11 +1191,7 @@ impl Settings {
                         "Store trusted senders in a dedicated \"Trusted Senders\" address book so they sync across all your devices"
                     };
                     trust_rows.push(toggle(crate::trustbook::SETTING_KEY, "Sync with address book", book_desc, crate::trustbook::setting_on(&self.prefs)));
-                    let mut at = 2;
-                    for r in trust_rows { out.insert(at, r); at += 1; }
-                    out.insert(at, row("section", "", "Outside your organisation", "Your own domains are those of your identities."));
-                    out.insert(at + 1, toggle(crate::trust::SENDER_LABEL_KEY, "Label external senders", "Shows \"External\" next to a sender outside your own domains when you read a message.", self.bool(crate::trust::SENDER_LABEL_KEY, true)));
-                    out.insert(at + 2, toggle(crate::trust::RECIPIENT_CONFIRM_KEY, "Confirm before sending outside", "Asks before sending to a recipient outside your own domains, and lists them.", self.bool(crate::trust::RECIPIENT_CONFIRM_KEY, false)));
+                    out.splice(2..2, trust_rows);
                     out.push(row("section", "", "Read receipts", ""));
                     out.push(sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."));
                 }
@@ -1259,7 +1271,7 @@ impl Settings {
             "ai.memoryText" => { Config::set_memory(value.as_str().unwrap_or("")); return; }
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
-            "spam.showClean" => cfg.show_clean_spam = value.as_bool().unwrap_or(true),
+            "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(false)); return; }
             "desktop.renderMode" => cfg.render_mode = crate::ai::render_mode_of(value.as_i64().unwrap_or(0)),
             // Bulwark's list is an array of lower-cased addresses; the page edits it as text
             "trustedSenders" => {
@@ -1458,7 +1470,7 @@ mod tests {
         let t = rows.iter().find(|r| r.key == "retentionTrashDays").unwrap();
         assert_eq!(t.label.as_str(), "Trash retention (days)");
         assert_eq!(t.text.as_str(), "30");
-        assert_eq!(t.desc.as_str(), "Shown as a note in that folder. Your server's retention policy decides; 0 hides the note.");
+        assert!(t.desc.starts_with("Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here"), "{}", t.desc);
         let j = rows.iter().find(|r| r.key == "retentionJunkDays").unwrap();
         assert_eq!(j.label.as_str(), "Spam retention (days)");
         assert_eq!(j.text.as_str(), "");

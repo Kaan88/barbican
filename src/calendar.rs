@@ -119,8 +119,13 @@ pub fn color_for(cals: &[Value], id: &str) -> Color {
 pub struct CalPrefs {
     pub first_dow: u32, // 0 = Sunday, 1 = Monday, 6 = Saturday (Date.getDay numbering)
     pub week_numbers: bool,
+    /// The hours the day and week grids draw: calendarDayStartHour..calendarDayEndHour while
+    /// calendarLimitHours is on (and the range is a valid part of the day), else 0..24.
     pub hour_from: i32,
     pub hour_to: i32,
+    /// calendarDayStartHour as set: the first hour of a limited grid, and where a whole-day grid
+    /// opens (an hour above it).
+    pub day_start: i32,
     pub hide_non_working: bool,
     pub working: Vec<u32>,
     pub time_in_month: bool,
@@ -134,11 +139,23 @@ pub struct CalPrefs {
     pub hover_delay: i32,
     /// calendarNarrowWeekAllDays
     pub narrow_all_days: bool,
-    /// enableCalendarTasks, showTasksOnCalendar, showTasksApp, showBirthdayCalendar
+    /// enableCalendarTasks, showTasksOnCalendar, showBirthdayCalendar
     pub tasks: bool,
     pub tasks_on_calendar: bool,
-    pub tasks_app: bool,
     pub birthdays: bool,
+}
+
+impl CalPrefs {
+    /// The weekdays (0 = Sunday) the week view keeps, or None for all seven (Bulwark
+    /// `resolveWorkingDays`, lib/calendar-display-range.ts:41): only while non-working days are
+    /// hidden, and an empty or full selection keeps every day.
+    pub fn shown_weekdays(&self) -> Option<Vec<u32>> {
+        if !self.hide_non_working { return None; }
+        let mut d: Vec<u32> = self.working.iter().copied().filter(|d| *d < 7).collect();
+        d.sort_unstable();
+        d.dedup();
+        if d.is_empty() || d.len() == 7 { None } else { Some(d) }
+    }
 }
 
 /// Days the week view shows: all seven, or three at a time in a narrow pane (under 1000px wide;
@@ -157,11 +174,15 @@ fn month_timed(v: &str) -> i32 {
     match v { "text" => 1, "dot" => 2, _ => 0 }
 }
 
-pub fn cal_prefs() -> CalPrefs {
-    let p = crate::settings::Settings::load();
-    let limit = p.bool("calendarLimitHours", false);
+pub fn cal_prefs() -> CalPrefs { cal_prefs_of(&crate::settings::Settings::load()) }
+
+/// [`cal_prefs`] of the settings `p` (the page's test hands its own).
+pub fn cal_prefs_of(p: &crate::settings::Settings) -> CalPrefs {
+    let limit = p.bool("calendarLimitHours", crate::settings::default_bool("calendarLimitHours"));
     let start = p.int("calendarDayStartHour", 8).clamp(0, 23) as i32;
     let end = p.int("calendarDayEndHour", 20).clamp(1, 24) as i32;
+    // Bulwark resolveDisplayHours (lib/calendar-display-range.ts:21): an end not after the start
+    // shows the whole day
     let (hour_from, hour_to) = if limit && end > start { (start, end) } else { (0, 24) };
     let working: Vec<u32> = p.prefs.get("calendarWorkingDays").and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|d| d.as_u64()).map(|d| d as u32 % 7).collect())
@@ -169,7 +190,7 @@ pub fn cal_prefs() -> CalPrefs {
     CalPrefs {
         first_dow: match p.int("firstDayOfWeek", 1) { 0 => 0, 6 => 6, _ => 1 },
         week_numbers: p.bool("showWeekNumbers", false),
-        hour_from, hour_to,
+        hour_from, hour_to, day_start: start,
         hide_non_working: p.bool("calendarHideNonWorkingDays", false),
         working,
         time_in_month: p.bool("showTimeInMonthView", false),
@@ -181,7 +202,6 @@ pub fn cal_prefs() -> CalPrefs {
         narrow_all_days: p.bool("calendarNarrowWeekAllDays", false),
         tasks: p.bool("enableCalendarTasks", true),
         tasks_on_calendar: p.bool("showTasksOnCalendar", true),
-        tasks_app: p.bool("showTasksApp", false),
         birthdays: p.bool("showBirthdayCalendar", false),
     }
 }

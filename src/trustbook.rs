@@ -352,6 +352,9 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> { CACHE.lock().unwrap_or_els
 fn failed() -> std::sync::MutexGuard<'static, Vec<(String, String)>> { FAILED.lock().unwrap_or_else(|e| e.into_inner()) }
 
 pub fn generation() -> u64 { GEN.load(Ordering::SeqCst) }
+static VIEW_REVISION: AtomicU64 = AtomicU64::new(0);
+pub fn view_revision() -> u64 { VIEW_REVISION.load(Ordering::Acquire) }
+fn view_changed() { VIEW_REVISION.fetch_add(1, Ordering::Release); }
 fn live(gen: u64) -> bool { GEN.load(Ordering::SeqCst) == gen }
 /// Whether the cache was read for this account.
 fn mine(k: &Cache, c: &Client) -> bool { mine_key(k, &c.state_key()) }
@@ -380,6 +383,7 @@ pub fn clear() {
     GEN.fetch_add(1, Ordering::SeqCst);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *cache() = Cache::default();
+    view_changed();
     failed().clear();
     TOASTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *stage() = Stage::default();
@@ -485,6 +489,7 @@ fn resolve(c: &Client, create: bool, gen: u64) -> Result<Option<String>, String>
     let emails = card_addresses(&cards);
     if live(gen) {
         *cache() = Cache { key: c.state_key(), book_ids: ids.clone(), emails, loaded: true, unavailable: false, at: Some(std::time::Instant::now()), tried: None };
+        view_changed();
     }
     Ok(ids.first().cloned())
 }
@@ -496,6 +501,7 @@ fn mark_unavailable(c: &Client, gen: u64) {
     if !live(gen) { return; }
     let mut k = cache();
     *k = Cache { key: c.state_key(), book_ids: vec![], emails: vec![], loaded: true, unavailable: true, at: Some(std::time::Instant::now()), tried: None };
+    view_changed();
 }
 
 /// Read the book; with `file_local`, file the device's list into it (Bulwark's migration, limited
@@ -552,6 +558,7 @@ pub fn load(c: &Client, file_local: bool, gen: u64, single: bool) -> Result<(), 
         let mut k = cache();
         if !mine(&k, c) { return Ok(()); }
         for a in &filed { if !k.emails.contains(a) { k.emails.push(a.clone()); } }
+        view_changed();
         k.emails.clone()
     };
     // the eligible addresses the book holds leave the device's list; the rest stays
@@ -595,7 +602,7 @@ pub fn add(c: &Client, entry: &str, gen: u64) -> Result<Added, String> {
         if ok.is_empty() { Err(bad.into_iter().next().map(|b| b.1).unwrap_or_default()) } else { Ok(()) }
     });
     match res {
-        Ok(()) => { let mut k = cache(); if live(gen) && mine(&k, c) { k.emails.push(addr); } Ok(Added::Filed) }
+        Ok(()) => { let mut k = cache(); if live(gen) && mine(&k, c) { k.emails.push(addr); view_changed(); } Ok(Added::Filed) }
         Err(e) => { local_add(&addr); Ok(Added::LocalAfter(e)) }
     }
 }
@@ -625,7 +632,7 @@ pub fn remove(c: &Client, entry: &str, gen: u64) -> Result<(), String> {
         }
     }
     if !live(gen) { return Err(STALE.into()); }
-    { let mut k = cache(); if mine(&k, c) { k.emails.retain(|e| *e != addr); } }
+    { let mut k = cache(); if mine(&k, c) { k.emails.retain(|e| *e != addr); view_changed(); } }
     crate::settings::trusted_local_update(|l| l.retain(|e| *e != addr));
     Ok(())
 }

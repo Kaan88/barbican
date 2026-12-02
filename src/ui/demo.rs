@@ -40,6 +40,8 @@ pub fn mockup_banners() -> bool { mockups() && std::env::var("MDMAIL_DEMO").is_o
 /// body menu's shots, v29-bodymenu).
 pub fn mockup_html() -> bool { mockups() && std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups-html") }
 
+pub fn avatar_host() -> &'static str { if mockups() { super::demo_senders::SERVER } else { "" } }
+
 fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 
 /// A made-up account.
@@ -213,7 +215,9 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     let at = chrono::DateTime::from_timestamp(now - age, 0).unwrap_or_default();
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)];
     let r = seed(account, mailbox, k, 3);
-    let (from_name, from_email) = if role == "sent" || role == "drafts" {
+    let (from_name, from_email) = if mockups() && account == 0 && role == "junk" && k == 0 {
+        ("Delia Marsh".to_string(), super::demo_senders::GRAVATAR.to_string())
+    } else if role == "sent" || role == "drafts" {
         (me.0.to_string(), me.1.to_string())
     } else if r % 4 == 0 {
         let (n, e) = SERVICES[(r / 4 % SERVICES.len() as u64) as usize];
@@ -633,6 +637,14 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
 
 /// The demo's mail storage (used, limit): the mockups' "2.1 GB of 10 GB".
 pub fn mail_quota(_account: usize) -> (u64, u64) { (2_100_000_000, 10_000_000_000) }
+
+/// The demo's mail quota as the server's Quota objects (Settings > Account > Storage usage), in
+/// the 1024-based units the page shows: the sidebar's "2.1 GB of 10 GB".
+pub fn mail_quota_objects(account: usize) -> Vec<serde_json::Value> {
+    let (used, total) = mail_quota(account);
+    let bin = |v: u64| (v as f64 / 1e9 * 1024f64.powi(3)).round() as u64;
+    vec![serde_json::json!({"id": "demo-quota", "resourceType": "octets", "scope": "account", "types": ["Email"], "used": bin(used), "hardLimit": bin(total)})]
+}
 
 /// The demo drive's quota: (used, total).
 pub fn files_quota(account: usize) -> Option<(u64, u64)> {
