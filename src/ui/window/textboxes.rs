@@ -1,0 +1,189 @@
+//! The window's side of the pages' text boxes (`ui::textin`): their inputs' host timers (a drag
+//! held past a box's end scrolls on one, a menu's submenu waits on one), their edit menus drawn
+//! over everything, and whether one of those menus has the pointer.
+//!
+//! Every input has a timer of its own, named `mdmail.field.*` (a single-line box) or
+//! `mdmail.area.*` (a text area), so a timer goes to the box that set it and no other.
+
+use super::*;
+use crate::ui::composer::Part;
+use crate::ui::textin::{self, Fields};
+use mdshared_ui::gfx::Face;
+use mdshared_ui::textarea::Area;
+
+impl Shell {
+    /// A pages' text box timer: true when it was one (it is then taken, whether or not the box
+    /// is still there).
+    pub(super) fn text_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if !name.starts_with("mdmail.field.") && !name.starts_with("mdmail.area.") { return false; }
+        if self.palette_timer(cx, name) { return true; }
+        if let Some(s) = self.ov.sheet.as_mut() {
+            if textin::timer(cx, s, name) { return true; }
+        }
+        let scale = cx.scale();
+        if let Some(page) = self.cal.page.as_mut() {
+            if textin::timer(cx, page, name) { return true; }
+            if let Some(ed) = page.editor.as_mut() {
+                let area = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
+                if ed.notes.on_timer(cx, area, name).taken() { return true; }
+            }
+            if let Some(tp) = page.task_panel.as_mut() {
+                let area = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
+                if tp.notes.on_timer(cx, area, name).taken() { return true; }
+            }
+        }
+        for page in [self.files.page.as_mut(), self.files.picker.as_mut()].into_iter().flatten() {
+            if textin::timer(cx, page, name) { return true; }
+        }
+        if self.settings_timer(cx, name) { return true; }
+        if let Some(page) = self.admin.page.as_mut() {
+            if textin::timer(cx, page, name) { return true; }
+            if let Some((ta, r, _)) = page.message_area() {
+                if ta.on_timer(cx, Area::new(r, Face::Ui, 13.0, scale), name).taken() { return true; }
+            }
+        }
+        let text = self.m.text;
+        if let Some(page) = self.contacts.page.as_mut() {
+            if page.timer(cx, name, text) { return true; }
+        }
+        if let Some(k) = self.composer.as_mut() {
+            if let Some(r) = k.rect(Part::Find) {
+                if let Some((ff, input)) = k.find.as_mut() {
+                    if ff.on_timer(cx, input, r, name).taken() { return true; }
+                }
+            }
+            let rects = [k.parts_rect(Part::OverName), k.parts_rect(Part::OverAddr)];
+            if let Some(ov) = k.over.as_mut() {
+                for (i, (ff, input)) in ov.iter_mut().enumerate() {
+                    if ff.on_timer(cx, input, rects[i], name).taken() { return true; }
+                }
+            }
+        }
+        // a box that is gone: its timer has nothing left to do
+        true
+    }
+
+    /// The pages' text boxes' edit menus, over everything the window drew (the menus of the
+    /// search, the composer and sign-in are drawn where they were).
+    pub(super) fn draw_text_menus(&mut self, p: &mut Painter, w: f32, h: f32) {
+        let pal = self.col.pal;
+        let win = Rect::new(0.0, 0.0, w, h);
+        if self.cal_on() {
+            if let Some(page) = self.cal.page.as_mut() {
+                textin::draw_menus(page, p, &pal, win);
+                if let Some(ed) = page.editor.as_mut() { crate::ui::elevation::draw_area_menu(&mut ed.notes, p, &pal, win); }
+                if let Some(tp) = page.task_panel.as_mut() { crate::ui::elevation::draw_area_menu(&mut tp.notes, p, &pal, win); }
+            }
+        }
+        if self.view == RailItem::Files {
+            if let Some(page) = self.files.page.as_mut() { textin::draw_menus(page, p, &pal, win); }
+        }
+        if let Some(page) = self.files.picker.as_mut() { textin::draw_menus(page, p, &pal, win); }
+        if self.admin_view() {
+            if let Some(page) = self.admin.page.as_mut() {
+                textin::draw_menus(page, p, &pal, win);
+                if let Some((ta, _, _)) = page.message_area() { crate::ui::elevation::draw_area_menu(ta, p, &pal, win); }
+            }
+        }
+        if self.view == RailItem::Settings {
+            if let Some(page) = self.settings_page.as_mut() {
+                crate::ui::elevation::draw_field_menu(&mut page.find_input, p, &pal, win);
+                if let Some(l) = page.lines.as_mut() { crate::ui::elevation::draw_area_menu(&mut l.area, p, &pal, win); }
+            }
+        }
+    }
+
+    /// The pointer is over a page's text box that a press would edit (the calendar's task field
+    /// and note when no dialog is up): the window's own move shows the I-beam there.
+    pub(super) fn text_cursor_at(&mut self, x: f32, y: f32) -> bool {
+        self.cal_on() && self.cal.page.as_mut().is_some_and(|p| textin::cursor(p, x, y) == Some(mdshared_ui::cursor::Cursor::Text))
+    }
+
+    /// The automation's `textbox`: the text box with the keyboard (the shortcuts sheet's filter,
+    /// a page's box, the settings search, the title row's search) as JSON: its text, caret
+    /// (anchor, caret), selected text, frame and whether its edit menu is open.
+    pub(super) fn textbox_state(&mut self, cx: &Cx<'_, Msg>) -> String {
+        fn one<K>(s: &textin::Slot<'_, K>) -> Value {
+            let f = match &s.field { textin::Field::Framed(f) => f.field(), textin::Field::Token(t, _) => t.field(), textin::Field::Bare(f, _) => &**f };
+            json!({"text": f.text(), "caret": [f.caret().0, f.caret().1], "selected": f.selected_text(), "rect": [s.r.x, s.r.y, s.r.w, s.r.h], "menu": s.input.menu_open()})
+        }
+        fn focused<F: Fields>(page: &mut F) -> Option<Value> {
+            let k = page.text_focus()?;
+            page.text_slots().iter().find(|s| s.key == k).map(one)
+        }
+        let v = if let Some(s) = self.ov.sheet.as_mut() { focused(s) }
+            else if self.cal_on() { self.cal.page.as_mut().and_then(focused) }
+            else if self.admin_view() { self.admin.page.as_mut().and_then(focused) }
+            else if self.view == RailItem::Files { self.files.picker.as_mut().and_then(focused).or_else(|| self.files.page.as_mut().and_then(focused)) }
+            else if self.view == RailItem::Settings && self.settings_page.as_ref().is_some_and(|p| p.find_focus) {
+                self.settings_page.as_mut().map(|p| { let r = p.find_rect; one(&textin::Slot { key: (), field: textin::Field::Framed(&mut p.find), input: &mut p.find_input, r }) })
+            } else if self.focus.is_focused(Fid::Search) {
+                let r = self.frame(cx).search.unwrap_or_default();
+                Some(one(&textin::Slot { key: (), field: textin::Field::Framed(&mut self.search), input: &mut self.search_input, r }))
+            } else { None };
+        v.map_or_else(|| "error no text box has the keyboard".into(), |v| v.to_string())
+    }
+
+    /// A shown page's text box has its edit menu open: it has the pointer (`popup::Popups`). A
+    /// page of a view not shown never counts (its menus are not drawn either).
+    pub(super) fn text_menu_open(&self) -> bool {
+        (self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Files && self.files.page.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Mail && self.files.picker.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Contacts && self.contacts.page.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Settings && self.settings_page.as_ref().is_some_and(|p| p.find_input.menu_open() || p.lines.as_ref().is_some_and(|l| l.area.menu_open())))
+            || (self.admin_view() && self.admin.page.as_ref().is_some_and(|p| p.text_menu_open()))
+    }
+
+    /// The view changed (the rail, Ctrl+1..4, a notification, a worker): every text box of the
+    /// views left ends its drag, closes its edit menu and cancels its timer, so nothing of a view
+    /// not shown keeps the pointer (`popups().field_menu`) or wakes the window. Run after every
+    /// event and before every frame.
+    pub(super) fn text_view_check(&mut self, cx: &mut Cx<'_, Msg>) {
+        let (was, now) = (self.text_view, self.view);
+        if was == now { return; }
+        self.text_view = now;
+        let mut any = false;
+        // the title row's search (Contacts and Settings have none, its menu would be stranded there)
+        any |= self.search_input.cancel();
+        let _ = cx.cancel_timer(self.search_input.timer());
+        if was == RailItem::Calendar {
+            if let Some(page) = self.cal.page.as_mut() {
+                any |= textin::cancel(cx, page);
+                if let Some(ed) = page.editor.as_mut() { any |= textin::cancel_area(cx, &mut ed.notes); }
+                if let Some(tp) = page.task_panel.as_mut() { any |= textin::cancel_area(cx, &mut tp.notes); }
+            }
+        }
+        if was == RailItem::Files {
+            if let Some(page) = self.files.page.as_mut() { any |= textin::cancel(cx, page); }
+        }
+        if was == RailItem::Mail {
+            if let Some(page) = self.files.picker.as_mut() { any |= textin::cancel(cx, page); }
+            if let Some(k) = self.composer.as_mut() {
+                for (_, i) in k.fields.iter_mut() { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); }
+                if let Some((_, i)) = k.find.as_mut() { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); }
+                if let Some(ov) = k.over.as_mut() { for (_, i) in ov.iter_mut() { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); } }
+                any |= textin::cancel_area(cx, &mut k.body);
+            }
+        }
+        if was == RailItem::Contacts {
+            if let Some(page) = self.contacts.page.as_mut() { any |= page.text_cancel(cx); }
+        }
+        if was == RailItem::Settings {
+            if let Some(page) = self.settings_page.as_mut() {
+                any |= page.find_input.cancel();
+                let _ = cx.cancel_timer(page.find_input.timer());
+                page.form.cancel_text_pointer();
+                let _ = cx.cancel_timer(super::settings_view::SETTINGS_TEXT_TIMER);
+                if let Some(l) = page.lines.as_mut() { any |= textin::cancel_area(cx, &mut l.area); }
+            }
+        }
+        if was == RailItem::Admin {
+            if let Some(page) = self.admin.page.as_mut() {
+                any |= textin::cancel(cx, page);
+                if let Some((ta, _, _)) = page.message_area() { any |= textin::cancel_area(cx, ta); }
+            }
+        }
+        if any { cx.request_redraw_all(); }
+    }
+}

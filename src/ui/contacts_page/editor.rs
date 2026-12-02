@@ -89,7 +89,7 @@ impl Editor {
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let mut e = Editor {
-            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::area_menu_look()),
+            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.contact-notes"),
             form, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
             book: crate::contacts::default_book(), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
@@ -127,7 +127,7 @@ impl Editor {
                 _ => {}
             }
         }
-        self.inputs = v.into_iter().map(|(slot, mut f, text)| { f.field_mut().set_text(&text); Inp { slot, f, i: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), r: Rect::default() } }).collect();
+        self.inputs = v.into_iter().enumerate().map(|(n, (slot, mut f, text))| { f.field_mut().set_text(&text); Inp { slot, f, i: crate::ui::textin::input(crate::ui::textin::timer_name(&format!("mdmail.field.contact-edit.{n}"))), r: Rect::default() } }).collect();
     }
 
     /// The text boxes' texts into the model.
@@ -218,6 +218,17 @@ impl Editor {
     fn input_at(&self, slot: Slot) -> Option<usize> { self.inputs.iter().position(|i| i.slot == slot) }
 
     // ---------------- events ----------------
+
+    /// A host timer of a text box or the notes (a drag past the ends). True when it was theirs.
+    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, name: &str, text: f32) -> bool {
+        if let Some(a) = self.notes_area(text, cx.scale()) {
+            if self.notes.on_timer(cx, a, name).taken() { return true; }
+        }
+        self.inputs.iter_mut().any(|inp| inp.f.on_timer(cx, &mut inp.i, inp.r, name).taken())
+    }
+
+    /// A text box's or the notes' edit menu is open.
+    pub fn text_menu_open(&self) -> bool { self.inputs.iter().any(|i| i.i.menu_open()) || self.notes.menu_open() }
 
     /// Routes an event to the text boxes and the notes. True when one took it.
     pub fn route<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event, keyed: bool, text: f32) -> bool {
