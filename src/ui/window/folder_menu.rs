@@ -15,6 +15,8 @@
 //!   card with the count follows the pointer, Escape cancels. The drag is the toolkit's
 //!   `dnd::Drag` model.
 use super::*;
+use super::winmenu::WinMenu;
+use mdshared_ui::submenu::MarkedNode;
 use crate::dnd::{self as mdnd, MailDrop};
 use crate::ui::actions;
 use crate::ui::folder_tree::{self, Section};
@@ -135,33 +137,47 @@ impl Shell {
                 if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).sep().enabled(!holds_system).danger()); }
                 v
             }
-            Key::Tag(id) => vec![
-                Item::new(f(FCmd::TagRename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2").into(),
-                Item::new(f(FCmd::TagColours(id.clone())), "&Colour\u{2026}").icon(icons::PALETTE).into(),
-                Item::new(f(FCmd::TagDelete(id.clone())), "&Delete tag\u{2026}").icon(icons::DELETE).sep().danger(),
-            ],
+            // a tag: Rename, Colour (its colours open beside it: a cascade) and Delete tag
+            Key::Tag(id) => {
+                let nodes = vec![
+                    MarkedNode::new(Item::new(f(FCmd::TagRename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2")),
+                    MarkedNode::submenu(Item::new(f(FCmd::TagColours(id.clone())), "&Colour").icon(icons::PALETTE), self.tag_colour_rows(id).into_iter().map(MarkedNode::new).collect()),
+                    MarkedNode::new(Item::new(f(FCmd::TagDelete(id.clone())), "&Delete tag\u{2026}").icon(icons::DELETE).sep().danger()),
+                ];
+                self.rx.menu_for.clear();
+                self.menu = Some(WinMenu::tree(nodes, at, 220.0, cx.high_contrast()));
+                self.rx.last = format!("tree menu {:?}", row.id);
+                return cx.request_redraw_all();
+            }
         };
         let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for.clear();
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         self.rx.last = format!("tree menu {:?}", row.id);
         cx.request_redraw_all();
     }
 
-    /// The tag's colours, each with its dot (the toolkit's `Lead::Dot`), the current one marked.
-    fn tag_colours(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    /// The tag's colours, each with its dot (the toolkit's `Lead::Dot`), the current one marked:
+    /// the Colour submenu of a tag's menu.
+    fn tag_colour_rows(&self, id: &str) -> Vec<MarkedItem<Pick>> {
         let now = crate::tags::defs().into_iter().find(|t| t.id == id).map(|t| t.color).unwrap_or_default();
-        let items: Vec<MarkedItem<Pick>> = crate::tags::PALETTE.iter().map(|c| {
+        crate::tags::PALETTE.iter().map(|c| {
             let mut name = c.to_string();
             if let Some(f) = name.get_mut(0..1) { f.make_ascii_uppercase(); }
             Item::new(Pick::Folder(FCmd::TagColour(id.to_string(), c.to_string())), name).radio(now == *c)
                 .inline_lead(mdshared_ui::menu::Lead::Dot(crate::tags::dot_rgb(c)), crate::tags::DOT_PX)
-        }).collect();
+        }).collect()
+    }
+
+    /// The tag's colours as a menu of their own: a Colour row chosen without its submenu open
+    /// (Enter on it opens the submenu; this is the automation's way and a fallback).
+    fn tag_colours(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let items = self.tag_colour_rows(id);
         let at = self.pointer;
         let mut m = Menu::new_marked(items, at.0, at.1, false).min_width(200.0);
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 

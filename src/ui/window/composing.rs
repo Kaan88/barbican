@@ -799,7 +799,7 @@ impl Shell {
                     let r = Rect::new(r.x + 8.0, r.y, r.w, r.h + 9.0);
                     let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).max_width(composer::FROM_MENU_W).min_width(composer::FROM_MENU_W);
                     m.set_high_contrast(cx.high_contrast());
-                    self.menu = Some(m);
+                    self.menu = Some(m.into());
                 }
             }
             CPart::Override => {
@@ -832,7 +832,7 @@ impl Shell {
                 if let Some(r) = self.composer.as_ref().and_then(|k| k.rect(CPart::Schedule)) {
                     let mut m = Menu::new_marked(items, r.x, r.y, false).around(r).min_width(240.0);
                     m.set_high_contrast(cx.high_contrast());
-                    self.menu = Some(m);
+                    self.menu = Some(m.into());
                 }
             }
             CPart::AttRemove(i) => {

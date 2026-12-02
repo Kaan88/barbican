@@ -31,6 +31,7 @@ mod undoing;
 mod folder_menu;
 mod textboxes;
 mod thread_web;
+mod winmenu;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
@@ -228,7 +229,7 @@ pub struct Shell {
     /// The message the reader showed when check mode took it over (several checked: the summary);
     /// leaving check mode opens it again, so Escape goes back to where the user was.
     checks_return: Option<String>,
-    menu: Option<Menu<Pick>>,
+    menu: Option<winmenu::WinMenu>,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
     /// Notices a popup opening (`popup`): the hover under it goes.
@@ -1639,7 +1640,7 @@ impl Shell {
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
+            menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
     }
 
@@ -1680,8 +1681,10 @@ impl Shell {
         match *event {
             Event::PointerMove { x, y } => {
                 // beside the menu too: the highlight leaves with the pointer (the toolkit's
-                // routing; `owned` also holds while the menu is not placed yet)
-                let out = m.route_pointer(x, y);
+                // routing; `owned` also holds while the menu is not placed yet); a cascade's
+                // submenu opens when the pointer rests (`winmenu::TIMER`)
+                let out = m.route_pointer(x, y, std::time::Instant::now());
+                if let Some(at) = m.deadline() { cx.timer_at(winmenu::TIMER, at); }
                 if out.changed { cx.request_redraw_all(); }
                 if owned || out.over { self.drop_hover(cx); }
                 return owned || out.over;
@@ -1701,10 +1704,10 @@ impl Shell {
             }
             Event::Release { x, y, button: Button::Left } => {
                 if m.contains(x, y) {
-                    m.pointer(x, y);
-                    if let Some((a, keep)) = m.activate() {
+                    if let Some((a, keep)) = m.release(x, y) {
                         if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
                     }
+                    cx.request_redraw_all();
                 }
             }
             // over the menu only (the host's wheel event carries no point: the last move's)
@@ -1809,7 +1812,7 @@ impl Shell {
             Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(330.0)
         };
         m.set_high_contrast(high_contrast);
-        self.menu = Some(m);
+        self.menu = Some(m.into());
     }
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
@@ -1864,26 +1867,21 @@ impl Shell {
 
     /// Keys for the open account menu.
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {
-        let Some(m) = self.menu.as_mut() else { return };
-        match &k.name {
-            Some(KeyName::Down) => m.step(true),
-            Some(KeyName::Up) => m.step(false),
-            Some(KeyName::Escape) | Some(KeyName::Tab) => self.menu = None,
-            Some(KeyName::Enter) | Some(KeyName::Space) => {
-                if let Some((a, keep)) = m.activate() {
-                    if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
-                }
+        let Some(name) = k.name.clone() else { return };
+        // the tag flyout's number hints: 1 to 9 toggle that tag (the rows with the keys)
+        if let KeyName::Char(c) = &name {
+            if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
+                if self.tag_toggle_at(cx, d as usize - 1) { return; }
             }
-            Some(KeyName::Char(c)) => {
-                // the tag flyout's number hints: 1 to 9 toggle that tag
-                if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
-                    if self.tag_toggle_at(cx, d as usize - 1) { return; }
-                }
-                let Some(m) = self.menu.as_mut() else { return };
-                if let Some(a) = m.access_key(*c) { self.menu_chose(cx, a); }
-            }
-            _ => {}
         }
+        let Some(m) = self.menu.as_mut() else { return };
+        match m.key(&name) {
+            winmenu::KeyOut::Chose(a, true) => self.menu_keep(cx, a),
+            winmenu::KeyOut::Chose(a, false) => self.menu_chose(cx, a),
+            winmenu::KeyOut::Close => self.menu = None,
+            winmenu::KeyOut::Taken => {}
+        }
+        if let Some(at) = self.menu.as_ref().and_then(|m| m.deadline()) { cx.timer_at(winmenu::TIMER, at); }
         cx.request_redraw_all();
     }
 
@@ -3589,6 +3587,15 @@ impl App for Shell {
             for r in super::caret::rects() { cx.request_redraw(r); }
             return;
         }
+        // a cascade's submenu: the pointer rested
+        if name == winmenu::TIMER {
+            let now = std::time::Instant::now();
+            if let Some(m) = self.menu.as_mut() {
+                if m.tick(now) { cx.request_redraw_all(); }
+                if let Some(at) = m.deadline() { cx.timer_at(winmenu::TIMER, at); }
+            }
+            return self.after(cx);
+        }
         if self.panel_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
@@ -3754,9 +3761,7 @@ impl App for Shell {
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
-            m.set_look(Self::menu_look());
-            let area = Rect::new(0.0, 0.0, w, h);
-            m.draw_in(p, &pal, area);
+            m.draw(p, &pal, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast());
         }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
@@ -3865,7 +3870,7 @@ mod tests {
     #[test]
     fn the_search_waits_for_the_typing_to_pause() {
         // every key moves the search's deadline: one search for a burst of typing
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         let mut t = Timers::new();
         for k in 0..5u64 { t.arm(Timer::Search, t0 + Duration::from_millis(k * 100)); }
         assert_eq!(t.deadline(Timer::Search), Some(t0 + Duration::from_millis(400 + 300)));

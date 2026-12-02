@@ -270,7 +270,7 @@ impl Shell {
         let mut m = Menu::new_marked(items, anchor.x, anchor.bottom(), false).min_width(200.0);
         if anchor.w > 0.0 { m = m.around(anchor); }
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 

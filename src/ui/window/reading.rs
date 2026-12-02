@@ -8,6 +8,8 @@
 //! answer or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
 use super::*;
+use super::winmenu::WinMenu;
+use mdshared_ui::submenu::MarkedNode;
 use crate::ui::actions::{self, Do, Draft, Kind, Picker, RiskyAsk, RiskyPress, ThumbGuard};
 use crate::ui::reader_pane::{BannerView, Part};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
@@ -830,23 +832,22 @@ impl Shell {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 
     /// The context menu of the open message (`from_list`: of the list's selection) at a point.
     pub(super) fn context_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), from_list: bool) {
         let ids = self.targets(from_list);
-        let Some(items) = self.message_menu_items(&ids, from_list) else { return };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
-        m.set_high_contrast(cx.high_contrast());
+        let Some(nodes) = self.message_menu_items(&ids, from_list) else { return };
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        self.menu = Some(WinMenu::tree(nodes, at, 240.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
-    /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`).
-    pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedItem<Pick>>> {
+    /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`):
+    /// Tag opens the tags beside it (a cascade), where it used to swap the menu for the tag menu.
+    pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedNode<Pick>>> {
         // the menu's own message: the list's copy, or the open message only when it is that one
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
         let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
@@ -867,7 +868,8 @@ impl Shell {
         items.push(mark.into());
         items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
         items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
-        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG).into());
+        let tag_row = items.len();
+        items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).into());
         items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").into());
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").danger());
@@ -877,7 +879,11 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        Some(items)
+        let tags = self.tag_rows(ids);
+        Some(items.into_iter().enumerate().map(|(i, it)| {
+            let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            MarkedNode::submenu(it, kids)
+        }).collect())
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
@@ -885,7 +891,7 @@ impl Shell {
         let d = |c: Cmd| Pick::Do(c);
         let mut items = vec![
             Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO),
-            Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG),
+            Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
         // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file
@@ -901,10 +907,16 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
-        let mut m = Menu::new(items, at.0, at.1, true).access_keys(true).min_width(220.0);
-        m.set_high_contrast(cx.high_contrast());
+        // Tag opens the tags beside it (a cascade under the button, at its right edge)
+        let tags = self.tag_rows(&ids);
+        let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
+            let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            MarkedNode::submenu(it, kids)
+        }).collect();
+        // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        let anchor = self.reader.tool_rect(Tool::More).unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
+        self.menu = Some(WinMenu::tree_around(nodes, anchor, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
@@ -933,24 +945,32 @@ impl Shell {
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
     pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
+        let items = self.tag_rows(&ids);
+        if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
+        // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
+        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m.into());
+        cx.request_redraw_all();
+    }
+
+    /// The tag flyout's rows for `ids`: a tick row per tag that keeps the menu open, its colour dot
+    /// and number key, checked where the first message has the tag; then Create tag and Manage
+    /// tags. The tag button's menu and the message menu's Tag submenu alike.
+    pub(super) fn tag_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
         let first = ids.first().and_then(|i| mail::email(i));
-        let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
+        let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
             if i < 9 { it = it.hint((i + 1).to_string()); }
             it.multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
-        if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
-        // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
-        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.menu = Some(m);
-        cx.request_redraw_all();
+        items
     }
 
     /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays.
@@ -1627,7 +1647,7 @@ impl Shell {
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
             "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
-            "menu": self.menu.as_ref().map(|m| m.items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
+            "menu": self.menu.as_ref().map(|m| m.root().items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
             "links": self.rx.links,
             "folder_counts": counts,
             "inbox_unread": self.accounts.get(self.active).map(|a| a.unread),
@@ -1673,6 +1693,14 @@ impl Shell {
                 } else { self.reader.web_slot().or(Some(self.reader.view())).map(|r| (r.x + 60.0, r.y + 40.0)).unwrap_or(self.pointer) };
                 self.context_menu(cx, at, from_list);
                 "ok".into()
+            }
+            "menu-pick" if matches!(self.menu, Some(WinMenu::Tree(_))) => {
+                let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
+                match m.pick_label(rest, std::time::Instant::now()) {
+                    Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
+                    None if self.menu.as_ref().is_some_and(|m| m.depth_open() > 1) => "ok submenu".into(),
+                    None => format!("no item {rest}"),
+                }
             }
             "menu-pick" => {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
