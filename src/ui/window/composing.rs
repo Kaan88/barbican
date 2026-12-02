@@ -4,6 +4,7 @@
 //! Discard, Close, and quitting with a composer open. The composer itself is `ui::composer`;
 //! the rules are `compose` and `autosave`, as in the old app.
 
+use crate::ui::textin::UndoPass;
 use super::*;
 use crate::compose::{self, ComposeKind, SendCheck};
 use crate::recipients::Sources;
@@ -633,7 +634,7 @@ impl Shell {
             for fld in k.shown_fields() {
                 let Some(r) = k.rect(CPart::Field(fld)) else { continue };
                 let (field, input) = &mut k.fields[fld as usize];
-                let out = field.on_event(cx, input, r, focused == Some(CPart::Field(fld)), event);
+                let out = field.on_event_pass(cx, input, r, focused == Some(CPart::Field(fld)), event);
                 match out {
                     FieldOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Field(fld))); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                     FieldOutcome::Edited => {
@@ -652,7 +653,7 @@ impl Shell {
                 for (i, part) in [CPart::OverName, CPart::OverAddr].into_iter().enumerate() {
                     let r = over_rects[i];
                     let (ff, input) = &mut ov[i];
-                    match ff.on_event(cx, input, r, focused == Some(part), event) {
+                    match ff.on_event_pass(cx, input, r, focused == Some(part), event) {
                         FieldOutcome::Focus => { self.focus.focus(Fid::Comp(part)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                         FieldOutcome::Edited => { k.over_error = None; cx.request_redraw_all(); return true; }
                         o if o.taken() => return true,
@@ -663,7 +664,7 @@ impl Shell {
             if k.find.is_some() {
                 let r = k.rect(CPart::Find).unwrap_or_default();
                 let (ff, input) = k.find.as_mut().unwrap();
-                match ff.on_event(cx, input, r, focused == Some(CPart::Find), event) {
+                match ff.on_event_pass(cx, input, r, focused == Some(CPart::Find), event) {
                     FieldOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Find)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                     FieldOutcome::Edited => { k.find_edited(); cx.request_redraw_all(); return true; }
                     o if o.taken() => return true,
@@ -932,7 +933,7 @@ impl Shell {
                             .radio(label == current).into()).collect();
                     let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(200.0);
                     m.set_high_contrast(cx.high_contrast());
-                    self.menu = Some(m);
+                    self.menu = Some(m.into());
                 }
             }
             CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
@@ -954,7 +955,7 @@ impl Shell {
                     let r = Rect::new(r.x + 8.0, r.y, r.w, r.h + 9.0);
                     let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).max_width(composer::FROM_MENU_W).min_width(composer::FROM_MENU_W);
                     m.set_high_contrast(cx.high_contrast());
-                    self.menu = Some(m);
+                    self.menu = Some(m.into());
                 }
             }
             CPart::Override => {
@@ -1153,7 +1154,7 @@ impl Shell {
         items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
         let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         self.focus.focus(Fid::Comp(CPart::Body));
         cx.request_redraw_all();
         true

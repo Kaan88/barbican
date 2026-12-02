@@ -35,7 +35,7 @@ struct Input {
 
 impl Input {
     fn new(label: &str, text: &str, timer: &'static str) -> Self {
-        let mut field = FramedField::new();
+        let mut field = FramedField::new().with_undo();
         field.field_mut().set_text(text);
         Self { label: label.into(), field, input: textin::input(timer), rect: Rect::default() }
     }
@@ -344,7 +344,7 @@ impl Dialog {
             _ => {}
         }
         for f in self.fields.iter_mut().filter(|f| f.rect.w > 0.0) {
-            elevation::draw_field_menu(&mut f.input, p, pal, window);
+            f.input.draw_menu(p, pal, window);
         }
     }
 

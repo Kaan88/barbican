@@ -51,12 +51,19 @@ impl Shell {
 
     pub(super) fn has_copy_targets(&self, ids: &[String]) -> bool { !self.copy_targets(ids).is_empty() }
 
+    /// The accounts `ids` can be copied to, as the rows of Copy to account's submenu (empty: no
+    /// other writable account, and the row is left out).
+    pub(super) fn copy_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
+        self.copy_targets(ids).into_iter().map(|(place, name)|
+            Item::new(Pick::Do(Cmd::CopyFolders(place)), menu::escape_access(&name)).icon(icons::FOLDER).into()).collect()
+    }
+
     fn copy_menu(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, items: Vec<MarkedItem<Pick>>) {
         let (x, y) = self.rx.copy_anchor;
         let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(240.0);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 
