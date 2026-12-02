@@ -6,6 +6,8 @@ use windows::Win32::System::Registry::*;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+/// Task Manager's "Startup apps" switches for the Run values (a value per app; none: on).
+const STARTUP_APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 /// The app id toasts, the taskbar and the Start menu shortcut share. The MSI writes the
 /// shortcut with this id and registers it under HKCU\Software\Classes\AppUserModelId.
@@ -104,6 +106,24 @@ pub fn other_of_profile_running() -> bool {
 }
 
 
+/// Lets the process `pid` (the running mdmail a mailto: link is handed to) bring its window to
+/// the front: Windows gives the foreground only to the process the user just started, and this
+/// one hands that right on.
+pub fn allow_foreground(pid: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    if pid != 0 { unsafe { let _ = AllowSetForegroundWindow(pid); } }
+}
+
+/// Flashes the window's taskbar button until it is activated, when it is not the foreground
+/// window (Windows kept the foreground from it).
+pub fn flash_unless_foreground(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, GetForegroundWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    let h = HWND(hwnd as *mut _);
+    if unsafe { GetForegroundWindow() } == h { return; }
+    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: h, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
+    unsafe { let _ = FlashWindowEx(&info); }
+}
+
 fn read_dword(key: &str, value: &str) -> Option<u32> {
     let (k, v) = (wide(key), wide(value));
     let mut data = 0u32;
@@ -136,14 +156,48 @@ pub fn apps_use_light_theme() -> Option<bool> {
 }
 
 /// The Run value mdmail starts at sign-in with.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_value(name: &str) -> Option<String> {
     read_string(RUN_KEY, Some(name))
 }
 
-/// Write (Some) or remove (None) the Run value. Only from the user's own toggle.
+/// Whether the user turned the Run value `name` off in Task Manager's Startup apps (Windows then
+/// does not start it, though the value is there).
+pub fn startup_disabled(name: &str) -> bool {
+    read_binary(STARTUP_APPROVED, name).is_some_and(|b| approved_off(&b))
+}
+
+/// A StartupApproved value says off: its first byte is odd (02 / 06 on, 03 / 07 off).
+pub fn approved_off(b: &[u8]) -> bool { b.first().is_some_and(|x| x & 1 == 1) }
+
+fn read_binary(key: &str, value: &str) -> Option<Vec<u8>> {
+    let (k, v) = (wide(key), wide(value));
+    let mut size = 0u32;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr()), RRF_RT_REG_BINARY, None, None, Some(&mut size)).is_err() { return None; }
+        let mut buf = vec![0u8; size as usize];
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr()), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)).ok().ok()?;
+        buf.truncate(size as usize);
+        Some(buf)
+    }
+}
+
+/// Write (Some) or remove (None) the Run value. Only from the user's own toggle. Turned on, a
+/// Startup apps switch the user had turned off goes too: the toggle is the newer word.
 pub fn set_run_value(name: &str, command: Option<&str>) -> Result<(), String> {
-    let (k, n) = (wide(RUN_KEY), wide(name));
+    set_string_in(RUN_KEY, name, command)?;
+    if command.is_some() { delete_value(STARTUP_APPROVED, name)?; }
+    Ok(())
+}
+
+fn delete_value(key: &str, name: &str) -> Result<(), String> {
+    let (k, n) = (wide(key), wide(name));
+    let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr())) };
+    if r.is_ok() || r == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(r.to_hresult().message().to_string()) }
+}
+
+/// Write (Some) or remove (None) the string value `name` of HKCU\`key`.
+fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), String> {
+    let (k, n) = (wide(key), wide(name));
     unsafe {
         match command {
             Some(cmd) => {
@@ -288,6 +342,30 @@ mod tests {
     fn monitor_work_areas_are_real_rectangles() {
         // a session without a display may list none; any listed monitor has a size
         assert!(super::monitor_work_areas().iter().all(|&(_, _, w, h)| w > 0 && h > 0));
+    }
+
+    #[test]
+    fn a_string_value_round_trips_in_a_throwaway_key() {
+        // never the real Run key: a key of this test's own, removed after
+        let key = format!(r"Software\mdmail-test-{}", std::process::id());
+        super::set_string_in(&key, "mdmail", Some(r#""C:\x\mdmail.exe" --autostart"#)).unwrap();
+        assert_eq!(super::read_string(&key, Some("mdmail")).as_deref(), Some(r#""C:\x\mdmail.exe" --autostart"#));
+        super::set_string_in(&key, "mdmail", None).unwrap();
+        assert!(super::read_string(&key, Some("mdmail")).is_none());
+        // removing what is not there is fine
+        super::set_string_in(&key, "mdmail", None).unwrap();
+        let k = super::wide(&key);
+        unsafe { let _ = super::RegDeleteKeyW(super::HKEY_CURRENT_USER, PCWSTR(k.as_ptr())); }
+    }
+
+    #[test]
+    fn task_managers_switch_reads_odd_as_off() {
+        assert!(!super::approved_off(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!super::approved_off(&[6, 0]));
+        assert!(super::approved_off(&[3, 0, 0, 0, 0x10, 0x20]));
+        assert!(super::approved_off(&[7]));
+        assert!(!super::approved_off(&[]));
+        assert!(!super::startup_disabled("mdmail-test-value-that-does-not-exist"));
     }
 
     #[test]

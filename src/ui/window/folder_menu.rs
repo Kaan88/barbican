@@ -42,7 +42,13 @@ pub enum FCmd {
 
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ask { Empty(String), Delete(String), TagDelete(String) }
+pub enum Ask {
+    Empty(String),
+    Delete(String),
+    TagDelete(String),
+    /// The first deletion under a Trash or Junk retention setting (`retention`).
+    Retention(crate::retention::Plan),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AskHit { Yes, No }
@@ -367,12 +373,15 @@ impl Shell {
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
+            Ask::Retention(p) => { let (t, x) = crate::retention::question(p); (t, x, "Delete") }
         }
     }
 
     /// The dialog's answer.
     fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
+        // retention keeps the answer either way (No: nothing goes until the setting changes)
+        if let Ask::Retention(p) = a { return self.retention_answer(cx, p, yes); }
         if !yes { return cx.request_redraw_all(); }
         match a {
             Ask::Empty(id) => {
@@ -398,6 +407,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
+            Ask::Retention(_) => {}
             Ask::TagDelete(id) => {
                 let mut defs = crate::tags::defs();
                 match crate::tags::remove(&mut defs, &id) {

@@ -6,6 +6,9 @@ use crate::ui::desk::{self, Desk, ToastDo};
 use crate::{desktop, notices, notify, reminders};
 use std::time::Instant;
 
+/// How often Trash and Junk retention looks (on a folder reload, at most this often).
+const RETENTION_EVERY: Duration = Duration::from_secs(30 * 60);
+
 /// How long a server notice stays on the status line (at least 3 s).
 const NOTICE_SHOWS: Duration = Duration::from_secs(5);
 
@@ -87,6 +90,98 @@ impl Shell {
         // the window's taskbar button may be a new one: the overlay again, once it is there
         self.timers.arm(Timer::Badge, cx.now());
         cx.request_redraw_all();
+    }
+
+    // ---------------- Trash and Junk retention ----------------
+
+    /// Deletes what Trash and Junk retention says is due (`retention`, on a worker), at most
+    /// every [`RETENTION_EVERY`]; the first time under a setting it asks.
+    pub(super) fn retention_check(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        if self.retention_at.is_some_and(|t| t.elapsed() < RETENTION_EVERY) { return; }
+        self.retention_at = Some(Instant::now());
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let prefs = settings::Settings::load();
+            let now = chrono::Utc::now().timestamp();
+            let Ok(plans) = crate::retention::scan(&c, &prefs, now) else { return };
+            for p in plans {
+                match crate::retention::load(&p.account).consent(&p.role, p.days) {
+                    crate::retention::Consent::Yes => Self::retention_delete(c.clone(), p),
+                    crate::retention::Consent::Ask => {
+                        let c = c.clone();
+                        post::hop(move |sh, cx| sh.retention_ask(cx, &c, p));
+                    }
+                    crate::retention::Consent::No => {}
+                }
+            }
+        });
+    }
+
+    /// The question before the first deletion under a setting (another dialog up: asked at a
+    /// later look).
+    fn retention_ask(&mut self, cx: &mut Cx<'_, Msg>, c: &Arc<crate::jmap::Client>, p: crate::retention::Plan) {
+        if !self.is_live(c) { return; }
+        if self.fm.ask.is_some() { self.retention_at = None; return; }
+        self.fm.ask = Some(super::folder_menu::Ask::Retention(p));
+        cx.request_redraw_all();
+    }
+
+    /// The dialog's answer: kept, and with yes the messages go.
+    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, p: crate::retention::Plan, yes: bool) {
+        crate::retention::answer(&p, yes);
+        if !yes {
+            self.status = format!("Nothing was deleted. {} keeps its mail until the retention in Settings > Reading changes.", p.name);
+        } else if let Session::Live { client, .. } = &self.session {
+            let c = client.clone();
+            std::thread::spawn(move || Self::retention_delete(c, p));
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Deletes the plan's messages (blocking: a worker) and says how many went.
+    fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
+        let prefs = settings::Settings::load();
+        let res = crate::retention::apply(&c, &p, &prefs, chrono::Utc::now().timestamp());
+        post::hop(move |sh, cx| {
+            if !sh.is_live(&c) { return; }
+            match res {
+                Ok(0) => {}
+                Ok(n) => { sh.status = crate::retention::said(&p, n); sh.reload_folders(); sh.sync_list(); }
+                Err(e) => sh.status = format!("Old mail in {} could not be deleted: {e}", p.name),
+            }
+            cx.request_redraw_all();
+        });
+    }
+
+    // ---------------- mailto: links ----------------
+
+    /// A mailto: link a later launch handed over (`instance`): the window comes forward (a
+    /// test's background window never does, and when Windows keeps the foreground from it its
+    /// taskbar button flashes) and the link's composer opens, or waits for the session.
+    pub(super) fn mailto_arrived(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
+        self.desk.note(format!("mailto {url}"));
+        self.show_main(cx);
+        #[cfg(windows)]
+        if !self.background {
+            if let Some(h) = hwnd_of(cx.window()) { crate::platform::win::flash_unless_foreground(h); }
+        }
+        self.mailto = Some(url);
+        self.mailto_pending(cx);
+    }
+
+    /// Opens the composer for the waiting mailto: link once there is a session (the demo's or
+    /// a live one); signed out, it waits and the status says so.
+    pub(super) fn mailto_pending(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(url) = self.mailto.clone() else { return };
+        if !self.has_folders() {
+            if self.signed_out() { self.status = "Sign in to write the message the mail link asked for.".into(); }
+            return cx.request_redraw_all();
+        }
+        self.mailto = None;
+        let m = crate::mailto::parse(&url).unwrap_or_default();
+        self.view = RailItem::Mail;
+        self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
     }
 
     pub(super) fn badge_timer(&mut self, cx: &mut Cx<'_, Msg>) {

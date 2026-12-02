@@ -735,12 +735,25 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
     Some(row("section", "", label, desc, "", false))
 }
 
+/// What a server part shows without a server (the demo, no session): its note, and for account
+/// security the API keys and Encryption at rest sections too, unavailable, with why.
+pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
+    let mut out = vec![offline_note(part)?];
+    if part == "security" {
+        out.push(row("section", "", "API keys", "Keys for scripts and integrations that talk to the server directly.", "", false));
+        out.push(row("value", "", "API keys", "They are created on your mail server. Sign in to an account to create and delete them.", "Needs a server", false));
+        out.push(row("section", "", "Encryption at rest", "Encrypt the mail the server stores for you with your public key (S/MIME or PGP).", "", false));
+        out.push(row("value", "", "Encryption at rest", "Your mail server encrypts what it stores. Sign in to an account to add a public key and turn it on.", "Needs a server", false));
+    }
+    Some(out)
+}
+
 /// Rows for server-backed pages; `None` for pages this module doesn't own. `prefs` are the
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     // the demo has folders, calendars, address books and addresses; the rest needs a server
-    if k.demo && matches!(tab, "security" | "vacation" | "filters" | "recover") { return offline_note(tab).map(|n| vec![n]); }
+    if k.demo && matches!(tab, "security" | "vacation" | "filters" | "recover") { return offline_rows(tab); }
     let mut out = vec![];
     if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
     let quota = if tab == "account" { quota_rows(&k.quota) } else { vec![] };

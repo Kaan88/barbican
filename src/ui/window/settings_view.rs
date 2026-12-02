@@ -45,6 +45,7 @@ impl Shell {
             if let Session::Demo { account } = &self.session {
                 let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
                 k.mailboxes = demo::mailboxes(*account);
+                k.quota = demo::mail_quota_objects(*account);
                 k.calendars = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
                     if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
                     c

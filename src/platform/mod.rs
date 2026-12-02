@@ -418,6 +418,28 @@ pub fn autostart_plan(enable: bool, exe: &std::path::Path) -> Autostart {
     }
 }
 
+/// Whether a Run value's command is the one `autostart_plan` writes (quotes and case aside the
+/// same program and argument).
+pub fn same_command(have: &str, want: &str) -> bool {
+    let norm = |s: &str| s.trim().to_lowercase().replace('/', "\\");
+    norm(have) == norm(want)
+}
+
+/// Whether mdmail really starts at sign-in now: its Run value starts this program and Task
+/// Manager's Startup apps has not turned it off (Windows), or its autostart file is there
+/// (Linux). Read only.
+pub fn autostart_active() -> bool {
+    match autostart_plan(true, &launcher_path()) {
+        Autostart::WindowsRun { name, command } => {
+            #[cfg(windows)]
+            { win::run_value(&name).is_some_and(|v| command.as_deref().is_some_and(|c| same_command(&v, c))) && !win::startup_disabled(&name) }
+            #[cfg(not(windows))]
+            { let _ = (name, command); false }
+        }
+        Autostart::DesktopFile { path, .. } => path.exists(),
+    }
+}
+
 /// Write the plan. Only ever called from the user's own toggle in Settings.
 pub fn apply_autostart(plan: &Autostart) -> Result<(), String> {
     match plan {

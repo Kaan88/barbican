@@ -27,8 +27,8 @@ G-025,identities,Identity order (preferredIdentityIds),identity-manager-modal.ts
 G-026,identities,Masked addresses (x:MaskedEmail); sub-address helper,masked-addresses-section.tsx; sub-address-helper.tsx,done,"src/masked.rs, src/subaddr.rs (masked addresses; sub-address helper in the composer)",G-026 (GAPS P1-6),3,M
 G-027,security,Account security: change password (x:AccountPassword),stores/account-security-store.ts; account-security-settings.tsx,done,src/security.rs (change_password_calls; keeps a working saved sign-in),G-027 (GAPS P1-7),3,M
 G-028,security,Account security: TOTP two-factor (x:AccountPassword otpAuth),account-security-settings.tsx,done,src/security.rs (TOTP enable/disable; a saved password is cleared when 2FA turns on),G-028 (GAPS P1-7),3,M
-G-029,security,Account security: app passwords (x:AppPassword) and API keys (x:ApiKey),account-security-settings.tsx,done,"src/security.rs (app passwords and API keys; shown once, copied as a secret)",G-029 (GAPS P1-7),3,M
-G-030,security,Account security: encryption at rest (x:PublicKey),account-security-settings.tsx,done,"src/security.rs (encryption at rest, public keys)",G-030 (GAPS P1-7),3,M
+G-029,security,Account security: app passwords (x:AppPassword) and API keys (x:ApiKey),account-security-settings.tsx,done,"src/security.rs (app passwords and API keys; shown once, copied as a secret); v30-desk: API keys waited for an advanced flag nothing set, now shown whenever the server offers them (no advanced mode here; Bulwark AdvancedOnly); found by the settings search (ui/settings_page.rs rows_of)",G-029 (GAPS P1-7),3,M
+G-030,security,Account security: encryption at rest (x:PublicKey),account-security-settings.tsx,done,"src/security.rs (encryption at rest, public keys); v30-desk: shown whenever the server offers it (was behind the unreachable advanced flag); demo: shown unavailable with why (server_settings::offline_rows)",G-030 (GAPS P1-7),3,M
 G-031,security,"App lock (PIN or Windows Hello, lock after) and session timeout",app-lock/; session/,wont-do,cut 2026-11-25 (docs/FEATURE-CUT.md): app lock cut; the Windows lock screen covers it; src/applock.rs to be removed,G-031 (GAPS P1-7),3,M
 G-032,templates,Templates: edit an existing template,template-manager-modal.tsx; template-form.tsx,done,"src/templates.rs, src/server_settings.rs (refuses stale saves; keeps the stored body when unchanged)",G-032 (GAPS P1-8),3,S/M
 G-033,templates,Templates: rich body,template-form.tsx,done,"src/templates.rs clean_html (HTML source editor, not WYSIWYG)",G-033 (GAPS P1-8),3,S/M
@@ -55,7 +55,7 @@ G-053,reader-safety,"Per-sender trust for remote content (trustedSenders, extern
 G-054,composer,Confirm before sending to external recipients,external-recipient-confirm.tsx,done,"src/compose.rs (Stage::External, external_warning), src/trust.rs",G-054 (GAPS P1-12),2,S
 G-055,popout,Pop-out windows: message and composer in their own windows,popout/,wont-do,cut 2026-11-25 (docs/FEATURE-CUT.md): single window; no pop-out reader or composer,G-055 (GAPS P1-13),6,M
 G-056,jmap,"Truncated bodies: a notice shows, but the full body is never fetched",lib/email (isTruncated),done,src/reader.rs; src/bodycache.rs (full-body refetch),G-056 (GAPS P1-14),1,S
-G-057,jmap,Quota is fetched but not shown (storage usage on the Account page),Account page,done,src/quota.rs; src/server_settings.rs,G-057 (GAPS P1-14),1,S
+G-057,jmap,Quota is fetched but not shown (storage usage on the Account page),Account page,done,"src/quota.rs; src/server_settings.rs quota_rows; ui/settings_page.rs draw_meters (v30-desk: the meter row was dropped by form_row; now the help line and a 220 px bar, settings-accounts mockup)",G-057 (GAPS P1-14),1,S
 G-058,composer,"cid: images in a re-opened draft: ROADMAP says placeholders, commit b9b3e99 says restored; re-check",composer draft reopen,done,src/compose.rs (draft cid restore),G-058 (GAPS P1-14),1,S
 G-059,settings-unwired,"Unwired: notificationSoundChoice, pushRelayUrl",settings-store.ts,partial,notificationSoundChoice done (src/notify.rs); pushRelayUrl still unwired; cut by docs/FEATURE-CUT.md: pushRelayUrl,G-059 (GAPS P2-1),6,S
 G-060,settings-unwired,Unwired: dateLocale (showOnboardingOnNewDevices wired by G-085),settings-store.ts,wont-do,cut 2026-11-25 (docs/FEATURE-CUT.md): OS date format; the tour (G-085) is cut too,G-060 (GAPS P2-1),6,S
@@ -87,7 +87,7 @@ G-085,onboarding,Tour and onboarding,tour/,wont-do,cut 2026-11-25 (docs/FEATURE-
 G-086,pro-org,Pro interface; organisation announcements and disclaimers,pro/; org/,wont-do,cut 2026-11-25 (docs/FEATURE-CUT.md): Pro interface and organisation announcements cut,G-086 (GAPS P3),7,M
 G-087,distribution,"Distribution: MSI, portable zip, deb and AppImage packaging and release workflows exist in Rust but have never run; the MSI has never been compiled",ROADMAP; wix/main.wxs,unverified,,G-087 (GAPS Roadmap items),7,M
 G-088,updater,"Auto-updater: download and install have never run end to end; needs a public asset mirror (BARBICAN_UPDATE_ASSET_BASE), BARBICAN_UPDATE_FEED, BARBICAN_UPDATE_PUBKEY and the signing secret",updater.rs,unverified,,G-088 (GAPS Roadmap items),7,S
-G-089,desktop,Tray: start at login implemented but not exercised,desktop.rs,unverified,,G-089 (GAPS Roadmap items),7,S
+G-089,desktop,Tray: start at login implemented but not exercised,desktop.rs,done,"src/desktop.rs start_at_login_shown, platform::autostart_active: the toggle shows whether the HKCU Run value starts this exe and Task Manager has not turned it off; turning it on writes the value and clears a Startup apps off (v30-desk; the real Run key is not written by tests)",G-089 (GAPS Roadmap items),7,S
 G-090,platform,"Linux platform layer never compiled; WebKitGTK, Secret Service and portal colour scheme unverified",platform/,unverified,,G-090 (GAPS Roadmap items),7,M
 G-091,rte,Rich-text composer: IME unverified with a real IME; pre-edit covers the text after the caret instead of pushing it aside,rte/layout.rs; IME TextInput,unverified,,G-091 (GAPS Roadmap items),6,S
 G-092,design,"Polish font pass: a side-by-side check of sizes and weights against Bulwark per view, through hidden automation",design/,wont-do,cut 2026-11-25 (docs/FEATURE-CUT.md): Barbican no longer copies Bulwark's look; no side-by-side font pass,G-092 (GAPS Roadmap items),6,M
@@ -99,7 +99,7 @@ G-097,reader,"Reader actions: view source, unsubscribe, read receipts, forward a
 G-098,reader,"Calendar invitations in mail, with trust warning",invite.rs,unverified,,G-098 (GAPS P0-5 (done)),0,-
 G-099,calendar,Event editor depth,cal_editor.rs,unverified,,G-099 (GAPS P0-6 (done)),0,-
 G-100,calendar,Reminders firing across accounts,reminders.rs,unverified,,G-100 (GAPS P0-7 (done)),0,-
-G-101,desktop,"mailto handling, single-instance handoff, default-app registration",main.rs; desktop.rs,unverified,,G-101 (GAPS P0-8 (done)),0,-
+G-101,desktop,"mailto handling, single-instance handoff, default-app registration",main.rs; desktop.rs,done,"src/instance.rs listen/forward (loopback handoff, token + greeting), ui/window/system.rs mailto_arrived/mailto_pending (v30-desk: the window never listened since the Slint removal); a cold start with a link opens its composer once the session is up",G-101 (GAPS P0-8 (done)),0,-
 G-102,productivity,Drag and drop and resizable panes,productivity.slint; panes.json,unverified,,G-102 (GAPS P0-9 (done)),0,-
 G-103,productivity,Command palette (Ctrl+K) and search everything,palette.rs,unverified,,G-103 (GAPS P1-1 (done)),0,-
 G-104,productivity,"Search quality: syntax chips, suggestions, highlights",palette.rs; gsearch.rs,unverified,,G-104 (GAPS P1-2 (done)),0,-
@@ -189,13 +189,13 @@ S-signatureReplyForwardEnabled,settings-composing,Signature on replies & forward
 S-signatureSeparatorEnabled,settings-composing,Signature delimiter,stores/settings-store.ts: signatureSeparatorEnabled,done,src/compose.rs:336,S-signatureSeparatorEnabled,0,S
 S-writingLanguage,settings-composing,Writing language,stores/settings-store.ts: writingLanguage,done,src/main.rs:1042,S-writingLanguage,0,S
 S-groupContactsByLetter,settings-contacts,Group by first letter,stores/settings-store.ts: groupContactsByLetter,done,src/contacts.rs:236,S-groupContactsByLetter,0,S
-S-showContactsDirectory,settings-contacts,Show the directory,stores/settings-store.ts: showContactsDirectory,done,src/contacts_x.rs:851,S-showContactsDirectory,0,S
+S-showContactsDirectory,settings-contacts,Show the directory,stores/settings-store.ts: showContactsDirectory,wont-do,hidden (settings::NOT_APPLICABLE): the Contacts view has no Directory list yet; the reader contacts_x::fetch_directory stays (N-002 waits for the owner),S-showContactsDirectory,0,S
 S-sortContactsByLastName,settings-contacts,Sort by last name,stores/settings-store.ts: sortContactsByLastName,done,src/contacts.rs:237,S-sortContactsByLastName,0,S
 S-filenameCollapseSeparators,settings-files,Collapse repeated separators,stores/settings-store.ts: filenameCollapseSeparators,done,src/dlnames.rs apply_transforms,S-filenameCollapseSeparators,4,S
 S-filenameLowercase,settings-files,Lowercase,stores/settings-store.ts: filenameLowercase,done,src/dlnames.rs apply_transforms,S-filenameLowercase,4,S
 S-filenameSpaceReplacement,settings-files,Spaces,stores/settings-store.ts: filenameSpaceReplacement,done,src/dlnames.rs apply_transforms,S-filenameSpaceReplacement,4,S
 S-filenameStripDiacritics,settings-files,Strip diacritics,stores/settings-store.ts: filenameStripDiacritics,done,"src/dlnames.rs apply_transforms (NFD, marks stripped)",S-filenameStripDiacritics,4,S
-S-postExportAction,settings-files,After export,stores/settings-store.ts: postExportAction,done,"src/files_x.rs / reader.rs: after a single .eml save, apply_routed archive or delete",S-postExportAction,4,S
+S-postExportAction,settings-files,After export,stores/settings-store.ts: postExportAction,done,"ui/window/reading.rs save_eml (reader More > Save as .eml...), then dlnames::post_export archive or delete (v30-desk: nothing called it)",S-postExportAction,4,S
 S-dateFormat,settings-general,Date format,stores/settings-store.ts: dateFormat,done,src/mail.rs:66,S-dateFormat,0,S
 S-dateLocale,settings-general,Date format region,stores/settings-store.ts: dateLocale,wont-do,cut 2026-11-25 (docs/FEATURE-CUT.md): follows the OS date format,S-dateLocale,6,S
 S-firstDayOfWeek,settings-general,First day of week,stores/settings-store.ts: firstDayOfWeek,done,src/calendar.rs:170,S-firstDayOfWeek,0,S
@@ -257,7 +257,7 @@ S-keyless-001,settings-account,Email address,settings-schema.json (page account)
 S-keyless-002,settings-account,Username,settings-schema.json (page account),missing,,S-keyless-002,3,S
 S-keyless-003,settings-account,Authentication,settings-schema.json (page account),done,"src/settings.rs, src/server_settings.rs (Settings > Account)",S-keyless-003,3,S
 S-keyless-004,settings-account,JMAP server,settings-schema.json (page account),done,"src/settings.rs, src/server_settings.rs (Settings > Account)",S-keyless-004,3,S
-S-keyless-005,settings-account,Storage usage,settings-schema.json (page account),done,"src/settings.rs, src/server_settings.rs (Settings > Account)",S-keyless-005,3,S
+S-keyless-005,settings-account,Storage usage,settings-schema.json (page account),done,"src/server_settings.rs quota_rows, ui/settings_page.rs form_row ""meter"" + draw_meters (Settings > Account & addresses)",S-keyless-005,3,S
 S-keyless-006,settings-account,Account type,settings-schema.json (page account),missing,,S-keyless-006,3,S
 S-keyless-007,settings-account,Your name,settings-schema.json (page account),done,"src/settings.rs, src/server_settings.rs (Settings > Account)",S-keyless-007,3,S
 S-keyless-008,settings-account,Your name,settings-schema.json (page account),done,"src/settings.rs, src/server_settings.rs (Settings > Account)",S-keyless-008,3,S
@@ -317,3 +317,5 @@ S-keyless-061,settings-about,Export settings,settings-schema.json (page about),d
 S-keyless-062,settings-about,Import settings,settings-schema.json (page about),done,src/settings.rs:471 backup.import -> src/main.rs:1761 Settings::import,S-keyless-062,6,S
 S-keyless-063,settings-about,Refresh cached data,settings-schema.json (page about),done,"src/cachedata.rs (refresh), Settings > About > Fix problems",S-keyless-063,6,S
 S-keyless-064,settings-about,Reset settings,settings-schema.json (page about),done,src/settings.rs:473 backup.reset -> src/main.rs:1772 Settings::reset,S-keyless-064,6,S
+S-retentionTrashDays,settings-reading,Trash retention (days),stores/settings-store.ts: retentionTrashDays (policy notice),done,src/retention.rs: client-side clean-up on sync (Stalwart expunge-trash-after is server-wide admin only); Trash-only messages received and first seen there more than N days ago; asks once per setting value; ui/window/system.rs retention_check (v30-desk). The folder header notice line is not drawn yet,S-retentionTrashDays,4,S
+S-retentionJunkDays,settings-reading,Junk retention (days),stores/settings-store.ts: retentionJunkDays (policy notice),done,"src/retention.rs (as Trash retention, for Junk)",S-retentionJunkDays,4,S

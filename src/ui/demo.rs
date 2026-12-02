@@ -620,6 +620,14 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
 /// The demo's mail storage (used, limit): the mockups' "2.1 GB of 10 GB".
 pub fn mail_quota(_account: usize) -> (u64, u64) { (2_100_000_000, 10_000_000_000) }
 
+/// The demo's mail quota as the server's Quota objects (Settings > Account > Storage usage), in
+/// the 1024-based units the page shows: the sidebar's "2.1 GB of 10 GB".
+pub fn mail_quota_objects(account: usize) -> Vec<serde_json::Value> {
+    let (used, total) = mail_quota(account);
+    let bin = |v: u64| (v as f64 / 1e9 * 1024f64.powi(3)).round() as u64;
+    vec![serde_json::json!({"id": "demo-quota", "resourceType": "octets", "scope": "account", "types": ["Email"], "used": bin(used), "hardLimit": bin(total)})]
+}
+
 /// The demo drive's quota: (used, total).
 pub fn files_quota(account: usize) -> Option<(u64, u64)> {
     files(account).map(|_| (2_100_000_000, 10_000_000_000))

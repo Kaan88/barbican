@@ -59,7 +59,11 @@ pub fn send(e: &Endpoint, url: &str) -> bool {
 
 /// Hand `url` to a running mdmail; true when one took it (this process can exit).
 pub fn forward(url: &str) -> bool {
-    read_endpoint().is_some_and(|e| send(&e, url))
+    let Some(e) = read_endpoint() else { return false };
+    // the running window may come to the front: this launch (the user's click) hands it the right
+    #[cfg(windows)]
+    crate::platform::win::allow_foreground(e.pid);
+    send(&e, url)
 }
 
 /// 128 random bits as hex; None when the system has no randomness to give (then this
@@ -169,6 +173,30 @@ mod tests {
         assert!(send(&e("secret", "mdmail hi"), "mailto:a@x.io?subject=Hand%20off"));
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "mailto:a@x.io?subject=Hand%20off");
         drop(idle);
+    }
+
+    #[test]
+    fn a_later_launch_hands_its_link_to_the_listening_instance() {
+        // the running instance: listens and writes instance.json (in the test's own folder)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        listen(move |u| { let _ = tx.lock().unwrap().send(u); });
+        let e = read_endpoint().expect("the instance file");
+        assert_eq!(e.pid, std::process::id());
+        // the later launch: its argument as the OS passes it ("%1", quoted), forwarded
+        let args = vec!["\"mailto:bob@barbican.test?subject=Lunch&cc=carol@barbican.test\"".to_string()];
+        let link = mailto_arg(&args).expect("a mailto argument");
+        assert!(forward(&link));
+        let got = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let m = crate::mailto::parse(&got).unwrap();
+        assert_eq!((m.to, m.cc, m.subject.as_str()), (vec!["bob@barbican.test".to_string()], vec!["carol@barbican.test".to_string()], "Lunch"));
+        // a launch without a link forwards nothing; a link that is not mailto: is not one
+        assert_eq!(mailto_arg(&["--minimized".to_string()]), None);
+        assert_eq!(mailto_arg(&["mailto".to_string(), "https://x.io".to_string()]), None);
+        // the instance quits: the file goes, and a later launch starts its own window
+        cleanup();
+        assert!(read_endpoint().is_none());
+        assert!(!forward(&link));
     }
 
     #[test]
