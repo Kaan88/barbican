@@ -6,7 +6,7 @@ use crate::ui::settings_page::{self as sp, Act, Page};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 
 /// The host timer of a settings text row's drag past its ends.
-const SETTINGS_TEXT_TIMER: &str = "mdmail.field.settings-row";
+pub(super) const SETTINGS_TEXT_TIMER: &str = "mdmail.field.settings-row";
 
 /// The settings that change how a message list row reads: a change builds the rows again.
 const LIST_KEYS: [&str; 12] = [
@@ -523,6 +523,12 @@ impl Shell {
             Self::settings_text_timer(cx, page);
             if moved { cx.request_redraw_all(); }
             return true;
+        }
+        // the multi-line editor's drag past its ends
+        if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
+            if let Some(l) = page.lines.as_mut() {
+                if l.area.on_timer(cx, area, name).taken() { return true; }
+            }
         }
         let r = page.find_rect;
         page.find.on_timer(cx, &mut page.find_input, r, name).taken()

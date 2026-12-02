@@ -124,13 +124,63 @@ impl Shell {
         v.map_or_else(|| "error no text box has the keyboard".into(), |v| v.to_string())
     }
 
-    /// A pages' text box has its edit menu open: it has the pointer (`popup::Popups`).
+    /// A shown page's text box has its edit menu open: it has the pointer (`popup::Popups`). A
+    /// page of a view not shown never counts (its menus are not drawn either).
     pub(super) fn text_menu_open(&self) -> bool {
-        self.cal.page.as_ref().is_some_and(|p| p.text_menu_open())
-            || self.files.page.as_ref().is_some_and(|p| p.text_menu_open())
-            || self.files.picker.as_ref().is_some_and(|p| p.text_menu_open())
-            || self.contacts.page.as_ref().is_some_and(|p| p.text_menu_open())
-            || self.settings_page.as_ref().is_some_and(|p| p.find_input.menu_open())
-            || self.admin.page.as_ref().is_some_and(|p| p.text_menu_open())
+        (self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Files && self.files.page.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Mail && self.files.picker.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Contacts && self.contacts.page.as_ref().is_some_and(|p| p.text_menu_open()))
+            || (self.view == RailItem::Settings && self.settings_page.as_ref().is_some_and(|p| p.find_input.menu_open() || p.lines.as_ref().is_some_and(|l| l.area.menu_open())))
+            || (self.admin_view() && self.admin.page.as_ref().is_some_and(|p| p.text_menu_open()))
+    }
+
+    /// The view changed (the rail, Ctrl+1..4, a notification, a worker): every text box of the
+    /// views left ends its drag, closes its edit menu and cancels its timer, so nothing of a view
+    /// not shown keeps the pointer (`popups().field_menu`) or wakes the window. Run after every
+    /// event and before every frame.
+    pub(super) fn text_view_check(&mut self, cx: &mut Cx<'_, Msg>) {
+        let (was, now) = (self.text_view, self.view);
+        if was == now { return; }
+        self.text_view = now;
+        let mut any = false;
+        if was == RailItem::Calendar {
+            if let Some(page) = self.cal.page.as_mut() {
+                any |= textin::cancel(cx, page);
+                if let Some(ed) = page.editor.as_mut() { any |= textin::cancel_area(cx, &mut ed.notes); }
+                if let Some(tp) = page.task_panel.as_mut() { any |= textin::cancel_area(cx, &mut tp.notes); }
+            }
+        }
+        if was == RailItem::Files {
+            if let Some(page) = self.files.page.as_mut() { any |= textin::cancel(cx, page); }
+        }
+        if was == RailItem::Mail {
+            if let Some(page) = self.files.picker.as_mut() { any |= textin::cancel(cx, page); }
+            if let Some(k) = self.composer.as_mut() {
+                for (_, i) in k.fields.iter_mut() { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); }
+                if let Some((_, i)) = k.find.as_mut() { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); }
+                if let Some(ov) = k.over.as_mut() { for (_, i) in ov.iter_mut() { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); } }
+                any |= textin::cancel_area(cx, &mut k.body);
+            }
+        }
+        if was == RailItem::Contacts {
+            if let Some(page) = self.contacts.page.as_mut() { any |= page.text_cancel(cx); }
+        }
+        if was == RailItem::Settings {
+            if let Some(page) = self.settings_page.as_mut() {
+                any |= page.find_input.cancel();
+                let _ = cx.cancel_timer(page.find_input.timer());
+                page.form.cancel_text_pointer();
+                let _ = cx.cancel_timer(super::settings_view::SETTINGS_TEXT_TIMER);
+                if let Some(l) = page.lines.as_mut() { any |= textin::cancel_area(cx, &mut l.area); }
+            }
+        }
+        if was == RailItem::Admin {
+            if let Some(page) = self.admin.page.as_mut() {
+                any |= textin::cancel(cx, page);
+                if let Some((ta, _, _)) = page.message_area() { any |= textin::cancel_area(cx, ta); }
+            }
+        }
+        if any { cx.request_redraw_all(); }
     }
 }

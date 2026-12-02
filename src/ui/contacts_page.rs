@@ -720,6 +720,20 @@ impl Page {
         self.search.on_timer(cx, &mut self.search_input, self.search_rect, name).taken()
     }
 
+    /// The view is left: every text box's drag and edit menu end, their timers are cancelled.
+    pub fn text_cancel<M: 'static>(&mut self, cx: &mut Cx<'_, M>) -> bool {
+        let mut any = false;
+        let mut one = |cx: &mut Cx<'_, M>, i: &mut FieldInput| { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); };
+        one(cx, &mut self.search_input);
+        one(cx, &mut self.group_add_input);
+        if let Some((_, _, i)) = self.name_edit.as_mut() { one(cx, i); }
+        if let Mode::Edit(ed) = &mut self.mode {
+            for inp in ed.inputs.iter_mut() { one(cx, &mut inp.i); }
+            any |= crate::ui::textin::cancel_area(cx, &mut ed.notes);
+        }
+        any
+    }
+
     /// A text box's edit menu is open (it has the pointer).
     pub fn text_menu_open(&self) -> bool {
         self.search_input.menu_open() || self.group_add_input.menu_open() || self.name_edit.as_ref().is_some_and(|(_, _, i)| i.menu_open())

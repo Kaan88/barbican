@@ -715,6 +715,13 @@ impl Shell {
                 self.focus.pointer_used();
                 let Some(page) = self.cal.page.as_mut() else { return false };
                 match page.text_at(x, y) {
+                    // the editor's fields take the keyboard without a left press (a guest chip's
+                    // remove button is never held by a right press)
+                    Some(at @ cp::TextKey::Ed(k)) => {
+                        if let Some(ed) = page.editor.as_mut() { ed.focus_text(k); }
+                        crate::ui::textin::after_press(cx, page, Some(at), true, event);
+                        Act::Redraw
+                    }
                     Some(at) => {
                         let a = page.press(x, y, 1);
                         crate::ui::textin::after_press(cx, page, Some(at), true, event);

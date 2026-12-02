@@ -201,11 +201,28 @@ pub fn cursor<F: Fields + ?Sized>(page: &mut F, x: f32, y: f32) -> Option<mdshar
     (over || slots.iter().any(|s| s.input.is_dragging())).then_some(Cursor::Text)
 }
 
-/// Ends every drag and closes every menu (the page is left, or the window lost the keyboard).
-pub fn cancel<F: Fields + ?Sized>(page: &mut F) -> bool {
+/// Ends every drag and closes every menu (the page is left): true when a menu closed.
+pub fn cancel_inputs<F: Fields + ?Sized>(page: &mut F) -> bool {
     let mut any = false;
     for s in page.text_slots() { any |= s.input.cancel(); }
     any
+}
+
+/// [`cancel_inputs`], and the inputs' host timers are cancelled (a drag's edge scroll, a menu's
+/// submenu delay): the page's view is no longer shown.
+pub fn cancel<M: 'static, F: Fields + ?Sized>(cx: &mut Cx<'_, M>, page: &mut F) -> bool {
+    let mut any = false;
+    for s in page.text_slots() {
+        any |= s.input.cancel();
+        let _ = cx.cancel_timer(s.input.timer());
+    }
+    any
+}
+
+/// A text area's drag and menu end and its timer is cancelled (its view is no longer shown).
+pub fn cancel_area<M: 'static>(cx: &mut Cx<'_, M>, ta: &mut mdshared_ui::textarea::TextArea) -> bool {
+    let _ = cx.cancel_timer(ta.timer());
+    ta.cancel()
 }
 
 #[cfg(test)]

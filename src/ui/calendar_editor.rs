@@ -1175,6 +1175,17 @@ impl Editor {
 pub enum TextKey { Title, Location, Guests, N, Count }
 
 impl Editor {
+    /// Field `k` takes the keyboard, as a left press on it would, but nothing else of a press
+    /// happens (a right press: it never holds a guest chip's remove button).
+    pub fn focus_text(&mut self, k: TextKey) {
+        match k {
+            TextKey::Title => self.focus = Foc::Title,
+            TextKey::Location => self.focus = Foc::Location,
+            TextKey::Guests => { self.focus = Foc::Guests; self.guest_tf.focus_text(); }
+            TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus = if k == TextKey::N { CFoc::N } else { CFoc::Count }; },
+        }
+    }
+
     /// Where `h` was last drawn (nothing when it was not).
     fn hit_rect(&self, h: &EHit) -> Rect { self.hits.iter().rev().find(|(k, _)| k == h).map(|(_, r)| *r).unwrap_or_default() }
 }
@@ -1199,6 +1210,8 @@ impl textin::Fields for Editor {
     }
 
     fn text_focus(&self) -> Option<TextKey> {
+        // while it saves, nothing edits (a menu's Paste included)
+        if self.busy { return None; }
         if let Some(c) = self.cust.as_ref() {
             return match c.focus { CFoc::N => Some(TextKey::N), CFoc::Count => Some(TextKey::Count), CFoc::Until => None };
         }
@@ -1316,6 +1329,52 @@ mod tests {
         assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(4000)).2, "");
         assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(4100)).2, "planning");
         assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(4200)).2, "Quarterly planning review");
+    }
+
+    #[test]
+    fn a_right_press_on_a_guest_chip_holds_nothing_and_a_saving_editor_edits_nothing() {
+        use crate::ui::textin::Fields;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "UTC".into(), None);
+        e.add_guest_text("ada@example.org").unwrap();
+        drawn(&mut e, &mut gfx);
+        let (f, lay) = (e.guest_frame, e.guest_layout.clone());
+        // a point on the chip's remove button
+        let at = (0..f.w as i32).flat_map(|i| (0..f.h as i32).map(move |j| (f.x + i as f32, f.y + j as f32)))
+            .find(|&(x, y)| matches!(lay.hit(&e.guest_tf, f, x, y), tokenfield::Hit::Remove(0))).expect("the chip's remove button");
+        assert_eq!(e.text_at(at.0, at.1), Some(TextKey::Guests));
+        // a right press only gives the guests the keyboard: the later release removes nothing
+        e.focus_text(TextKey::Guests);
+        e.release(at.0, at.1);
+        assert_eq!(e.guests.len(), 1, "a right press holds no remove button");
+        assert_eq!(e.text_focus(), Some(TextKey::Guests));
+        // (a left press there does remove it on release, as before)
+        e.press(at.0, at.1, 1);
+        e.release(at.0, at.1);
+        assert!(e.guests.is_empty());
+        // while it saves, no field has the keyboard (Shift+F10 and a menu's Paste reach nothing)
+        e.busy = true;
+        assert_eq!(e.text_focus(), None);
+    }
+
+    #[test]
+    fn leaving_the_page_closes_a_fields_edit_menu() {
+        use crate::ui::textin::{self, Field, Fields};
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        e.set_title("Quarterly planning review");
+        drawn(&mut e, &mut gfx);
+        let r = e.hit_rect(&EHit::Title);
+        {
+            let mut slots = e.text_slots();
+            let s = slots.iter_mut().find(|s| s.key == TextKey::Title).unwrap();
+            let Field::Framed(f) = &mut s.field else { panic!("a framed field") };
+            let area = f.input_area(s.r, 1.0);
+            s.input.secondary_press(f.field_mut(), &mut gfx, area, (r.cx(), r.cy()), std::time::Instant::now());
+        }
+        assert!(e.text_menu_open(), "a right press opened the title's menu");
+        assert!(textin::cancel_inputs(&mut e), "the menu was closed");
+        assert!(!e.text_menu_open());
     }
 
     #[test]

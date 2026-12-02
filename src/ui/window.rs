@@ -195,6 +195,8 @@ pub struct Shell {
     /// The folder whose list is loaded.
     open: Option<String>,
     view: RailItem,
+    /// The view the text boxes were last checked in (`window/textboxes.rs` `text_view_check`).
+    text_view: RailItem,
     side: Splitter,
     list: Splitter,
     saved: layout::Saved,
@@ -385,6 +387,7 @@ impl Shell {
             tree_scroll: 0.0,
             open: None,
             view: RailItem::Mail,
+            text_view: RailItem::Mail,
             side,
             list,
             saved,
@@ -1572,7 +1575,7 @@ impl Shell {
 
     /// The popups open now (`popup`): they own the pointer.
     fn popups(&self) -> Popups {
-        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) || self.text_menu_open() };
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
@@ -2127,6 +2130,8 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a view left: its text boxes' drags, menus and timers end
+        self.text_view_check(cx);
         // a context menu's target lasts as long as its menu (and the flyouts it opens)
         if self.menu.is_none() {
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
@@ -3470,6 +3475,8 @@ impl App for Shell {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        // a view left without an event (a worker's switch): its text boxes let go before the frame
+        self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
         self.web_before_draw(cx);
         let (w, h) = cx.size();
