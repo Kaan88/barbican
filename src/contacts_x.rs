@@ -508,6 +508,13 @@ fn decode_image(bytes: &[u8]) -> Option<Raster> {
     Some(Raster::new(rgba))
 }
 
+/// Checked address-book photos can be larger than web avatars. Fit them to the
+/// tile before they are retained by the sender cache.
+pub(crate) fn sender_thumbnail(bytes: &[u8], edge: u32) -> Option<Raster> {
+    let img = load_checked(bytes).ok()?;
+    Some(Raster::new(img.resize_to_fill(edge, edge, image::imageops::FilterType::Triangle).to_rgba8()))
+}
+
 pub(crate) fn photo_entry(c: &Value) -> Option<&Value> {
     c["media"].as_object()?.values().find(|x| x["kind"] == "photo")
 }

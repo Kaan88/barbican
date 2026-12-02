@@ -382,7 +382,7 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) 
         ["Email/query", {"accountId": src.account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
             "position": position, "limit": limit, "calculateTotal": true}, "0"],
         ["Email/get", {"accountId": src.account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
-            "properties": crate::jmap::EMAIL_LIST_PROPERTIES}, "1"],
+            "properties": crate::jmap::email_list_properties()}, "1"],
         ["Thread/get", {"accountId": src.account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
     ]))?;
     let total = r[0][1]["total"].as_u64().unwrap_or(0) as usize;
@@ -392,7 +392,15 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) 
         Some((row_id(&src.user, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
     }).collect()).unwrap_or_default();
     let key = src.key();
-    for m in emails.iter_mut() { tag_row(m, &src.user, shared, &key); }
+    let host = crate::avatars::host_of(&src.client.base);
+    for m in &mut emails {
+        let roles: Vec<_> = boxes.iter().filter_map(|b| {
+            let id = b["id"].as_str()?;
+            (m["mailboxIds"][id] == true).then(|| b["role"].as_str().unwrap_or("").to_owned())
+        }).collect();
+        crate::auth::prepare_sender_row(m, &host, &roles, false);
+        tag_row(m, &src.user, shared, &key);
+    }
     Ok((emails, total, threads, unread))
 }
 

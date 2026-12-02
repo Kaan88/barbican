@@ -11,12 +11,13 @@ use sha2::{Digest, Sha256};
 use crate::ui_types::Raster;
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+mod disk;
 
 const POSITIVE_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -51,17 +52,33 @@ pub struct Access {
     trusted: Vec<String>,
 }
 
+type AccessMemo = Option<(crate::settings::Snapshot, u64, bool, Arc<Access>)>;
+
 impl Access {
-    pub fn read() -> Self {
+    pub fn read() -> Arc<Self> {
+        static CACHE: Mutex<AccessMemo> = Mutex::new(None);
         let prefs = crate::settings::snapshot();
-        Self {
-            prefs: Prefs::from_settings(&prefs, crate::crashguard::safe_mode()),
-            policy: crate::trust::policy(&prefs, false),
-            trusted: crate::trustbook::view_list(&prefs),
-        }
+        let revision = crate::trustbook::view_revision();
+        let safe = crate::crashguard::safe_mode();
+        Self::memo(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner()), prefs, revision, safe)
     }
 
-    pub fn update(&self) {
+    fn memo(cache: &mut AccessMemo, prefs: crate::settings::Snapshot, revision: u64, safe: bool) -> Arc<Self> {
+        if let Some((old, rev, was_safe, access)) = cache.as_ref() {
+            if Arc::ptr_eq(old, &prefs) && *rev == revision && *was_safe == safe { return access.clone(); }
+        }
+        let flags = Prefs::from_settings(&prefs, safe);
+        let policy = crate::trust::policy(&prefs, false);
+        let access = Arc::new(Self {
+            prefs: flags,
+            policy,
+            trusted: if flags.any() && policy != crate::trust::ContentPolicy::Allow { crate::trustbook::view_list(&prefs) } else { vec![] },
+        });
+        *cache = Some((prefs, revision, safe, access.clone()));
+        access
+    }
+
+    pub fn update(self: &Arc<Self>) {
         let changed = LAST_ACCESS.with(|p| p.replace(Some(self.clone())).as_ref().is_some_and(|p| p != self));
         if changed { forget_memory(); }
     }
@@ -73,8 +90,12 @@ impl Access {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sender {
+    pub id: String,
     pub email: String,
     pub brand: Option<String>,
+    pub failed_dmarc: bool,
+    pub pass_hint: bool,
+    pub fail_hint: bool,
     pub junk: bool,
 }
 
@@ -85,7 +106,7 @@ pub struct Pic {
     pub brand_tip: Option<String>,
 }
 
-enum Slot { Pending, Answer(Option<Pic>, Instant) }
+enum Slot { Pending, Answer(Option<Pic>, Instant), Trace(Option<crate::auth::SenderAuth>, Instant) }
 
 #[derive(Clone)]
 pub struct ContactPhoto {
@@ -107,24 +128,30 @@ impl ContactPhoto {
 
 enum Source {
     Contact(ContactPhoto, Option<Arc<crate::jmap::Client>>),
-    Web { demo: bool, access: Access },
+    Web { demo: bool, access: Arc<Access> },
+    Trace { client: Arc<crate::jmap::Client>, account: String, id: String },
 }
 
 struct Job { key: String, generation: u64, source: Source }
 struct Answer { pic: Option<Pic>, ttl: Duration }
+enum WorkAnswer { Image(Answer), Trace(Option<crate::auth::SenderAuth>) }
+
+#[derive(Clone, Copy)]
+pub enum Surface { List, Reader }
 
 thread_local! {
     static SLOTS: RefCell<HashMap<String, Slot>> = RefCell::new(HashMap::new());
-    static LAST_ACCESS: RefCell<Option<Access>> = const { RefCell::new(None) };
+    static LAST_ACCESS: RefCell<Option<Arc<Access>>> = const { RefCell::new(None) };
+    static VISIBLE: RefCell<[HashSet<String>; 2]> = RefCell::new([HashSet::new(), HashSet::new()]);
+    static PAINTING: std::cell::Cell<Option<Surface>> = const { std::cell::Cell::new(None) };
 }
 /// The fetch queue (key, generation) and how many workers run, under one lock so a worker
 /// that finds the queue empty and stops can never miss a key pushed in the same moment.
 static WORK: Mutex<(VecDeque<Job>, usize)> = Mutex::new((VecDeque::new(), 0));
 /// Answers the workers fetched, waiting for the UI thread to take them ([`take_arrived`]).
-static ARRIVED: Mutex<Vec<(String, u64, Answer)>> = Mutex::new(Vec::new());
+static ARRIVED: Mutex<Vec<(String, u64, WorkAnswer)>> = Mutex::new(Vec::new());
 /// Bumped by "Refresh sender icons": answers of an older generation are dropped.
 static GEN: AtomicU64 = AtomicU64::new(0);
-static DISK: Mutex<()> = Mutex::new(());
 
 /// The queue lock; a poisoned lock is still a usable queue.
 fn work() -> std::sync::MutexGuard<'static, (VecDeque<Job>, usize)> {
@@ -230,10 +257,32 @@ pub fn candidates(email: &str, brand: Option<&str>, p: &Prefs) -> Vec<String> {
 /// The picture for a sender if one is ready; starts fetching what is not known yet. None while
 /// the best candidate is still on its way (the initials show meanwhile), or when there is none.
 /// Never panics: a failure here shows the initials instead of taking the app down.
-pub fn get(sender: &Sender, access: &Access, contacts_loading: bool) -> Option<Pic> {
-    let contact = || crate::contacts::sender_photo(&sender.email)
-        .map(|photo| (photo, crate::contacts::client()));
-    guarded(|| get_with(sender, access, contacts_loading, contact, enqueue)).flatten()
+pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
+    active: Option<&Arc<crate::jmap::Client>>, scope: &str) -> Option<Pic> {
+    guarded(|| {
+        if !eligible(sender, access) { return None; }
+        let contact = (!sender.failed_dmarc).then(|| crate::contacts::sender_photo(&sender.email)).flatten();
+        let web = !contacts_loading && access.web(&sender.email);
+        let source = crate::unified::parse_row(&sender.id);
+        let owner = match source {
+            Some((user, _, _)) => crate::unified::cached_client(user),
+            None => active.cloned(),
+        };
+        let scope = match (source, owner.as_ref()) {
+            (Some(_), None) => return None,
+            (Some(_), Some(c)) => account_scope(&c.state_key()),
+            (None, _) => scope.to_owned(),
+        };
+        let auth = if (sender.fail_hint && (contact.is_some() || web && access.prefs.gravatar))
+            || (sender.pass_hint && web && access.prefs.favicons && contact.is_none())
+        {
+            let c = owner?;
+            let account = source.and_then(|(_, a, _)| a).unwrap_or(&c.account).to_owned();
+            Some(trace(&scope, c, account, crate::unified::real_id(&sender.id))?)
+        } else { None };
+        let photo = || contact.map(|p| (p, crate::contacts::client()));
+        get_with(sender, auth.as_ref(), access, contacts_loading, photo, enqueue, &scope)
+    }).flatten()
 }
 
 /// Runs `f`, turning a panic into None (the avatar code must never end the app).
@@ -254,6 +303,7 @@ fn look(key: &str, start: impl FnOnce() -> bool) -> Look {
         Slot::Pending => Some(Look::Pending),
         _ => None,
     }));
+    if matches!(known, None | Some(Look::Pending)) { want(key); }
     match known {
         Some(l) => l,
         None if start() => {
@@ -264,14 +314,19 @@ fn look(key: &str, start: impl FnOnce() -> bool) -> Look {
     }
 }
 
+fn eligible(sender: &Sender, access: &Access) -> bool {
+    !sender.email.is_empty() && sender.email.len() <= 320 && (!sender.junk || access.prefs.in_junk)
+}
+
 fn get_with(
-    sender: &Sender, access: &Access, contacts_loading: bool,
+    sender: &Sender, auth: Option<&crate::auth::SenderAuth>, access: &Arc<Access>, contacts_loading: bool,
     contact: impl FnOnce() -> Option<(ContactPhoto, Option<Arc<crate::jmap::Client>>)>,
-    start: impl Fn(String, Source) -> bool,
+    start: impl Fn(String, Source) -> bool, scope: &str,
 ) -> Option<Pic> {
-    if sender.email.is_empty() || sender.email.len() > 320 || (sender.junk && !access.prefs.in_junk) { return None; }
-    if let Some((photo, client)) = contact() {
-        let key = photo.key.clone();
+    if !eligible(sender, access) { return None; }
+    let failed = sender.failed_dmarc || auth.is_some_and(|a| a.failed_dmarc);
+    if let Some((photo, client)) = (!failed).then(contact).flatten() {
+        let key = scoped(scope, &photo.key);
         match look(&key, || start(key.clone(), Source::Contact(photo, client))) {
             Look::Ready(pic) => return Some(pic),
             Look::Pending => return None,
@@ -279,7 +334,10 @@ fn get_with(
         }
     }
     if contacts_loading || !access.web(&sender.email) { return None; }
-    for key in candidates(&sender.email, sender.brand.as_deref(), &access.prefs) {
+    let brand = auth.and_then(|a| a.brand.as_deref()).or(sender.brand.as_deref());
+    let prefs = Prefs { gravatar: access.prefs.gravatar && !failed, ..access.prefs };
+    for key in candidates(&sender.email, brand, &prefs) {
+        let key = scoped(scope, &key);
         match look(&key, || start(key.clone(), Source::Web { demo: crate::ui::demo::enabled(), access: access.clone() })) {
             Look::Ready(pic) => return Some(pic),
             Look::Pending => return None,
@@ -289,22 +347,95 @@ fn get_with(
     None
 }
 
+fn scoped(scope: &str, key: &str) -> String {
+    if scope.is_empty() { key.to_owned() } else { format!("{scope}/{key}") }
+}
+
+fn trace(scope: &str, client: Arc<crate::jmap::Client>, account: String, id: &str) -> Option<crate::auth::SenderAuth> {
+    let key = format!("{scope}/trace:{:x}", Sha256::digest(format!("{account}\n{id}").as_bytes()));
+    let known = SLOTS.with(|s| match s.borrow().get(&key) {
+        Some(Slot::Trace(auth, until)) if *until > Instant::now() => Some(auth.clone()),
+        _ => None,
+    });
+    if let Some(auth) = known { return auth; }
+    look(&key, || enqueue(key.clone(), Source::Trace { client, account, id: id.into() }));
+    None
+}
+
+/// Keep queued requests for the most recently painted rows and reader cards.
+pub fn paint<R>(surface: Surface, draw: impl FnOnce() -> R) -> R {
+    VISIBLE.with(|v| v.borrow_mut()[surface as usize].clear());
+    PAINTING.with(|v| v.set(Some(surface)));
+    let out = draw();
+    PAINTING.with(|v| v.set(None));
+    prune_queue();
+    out
+}
+
+pub fn clear_surface(surface: Surface) {
+    let changed = VISIBLE.with(|v| {
+        let mut sets = v.borrow_mut();
+        !std::mem::take(&mut sets[surface as usize]).is_empty()
+    });
+    if changed { prune_queue(); }
+}
+
+fn want(key: &str) {
+    let Some(surface) = PAINTING.with(|v| v.get()) else { return };
+    VISIBLE.with(|v| v.borrow_mut()[surface as usize].insert(key.into()));
+    let mut w = work();
+    if let Some(i) = w.0.iter().position(|job| job.key == key) {
+        if let Some(job) = w.0.remove(i) { w.0.push_back(job); }
+    }
+}
+
+fn prune_queue() {
+    VISIBLE.with(|v| {
+        let sets = v.borrow();
+        let mut w = work();
+        SLOTS.with(|s| {
+            let mut slots = s.borrow_mut();
+            retain_wanted(&mut w.0, &sets[..], |key| { slots.remove(key); });
+        });
+    });
+}
+
+fn retain_wanted(queue: &mut VecDeque<Job>, sets: &[HashSet<String>], mut removed: impl FnMut(&str)) {
+    queue.retain(|job| {
+        let keep = sets.iter().any(|keys| keys.contains(&job.key));
+        if !keep { removed(&job.key); }
+        keep
+    });
+}
+
 /// Sign-out: answers still being fetched must not write the cache again.
 pub fn cancel_pending() { forget_memory(); }
+
+pub fn account_scope(owner: &str) -> String { disk::account_scope(owner) }
+
+pub fn sweep_startup() {
+    let _ = std::thread::Builder::new().name("sender-cache-sweep".into())
+        .spawn(|| disk::sweep(&crate::config_dir()));
+}
+
+pub fn signed_out(scope: Option<&str>, last: bool) {
+    cancel_pending();
+    disk::signed_out(&crate::config_dir(), scope, last);
+}
 
 /// "Refresh sender icons": forget every answer (memory and disk) so they are fetched again.
 pub fn refresh(config: &Path) -> crate::cachedata::Report {
     forget_memory();
-    crate::cachedata::clear_in(config)
+    disk::clear(config)
 }
 
 /// Forget this session's pictures (the disk folder is left alone: "Refresh cached data" clears
 /// that, src/cachedata.rs). Answers still being fetched are dropped when they arrive.
 pub fn forget_memory() {
     {
-        let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = work();
         GEN.fetch_add(1, Ordering::SeqCst);
-        work().0.clear();
+        w.0.clear();
     }
     SLOTS.with(|s| s.borrow_mut().clear());
     forget_hashes();
@@ -312,7 +443,9 @@ pub fn forget_memory() {
 
 fn enqueue(key: String, source: Source) -> bool {
     let mut work = work();
-    if work.0.len() >= MAX_PENDING { return false; }
+    if work.0.len() >= MAX_PENDING {
+        if let Some(old) = work.0.pop_front() { SLOTS.with(|s| s.borrow_mut().remove(&old.key)); }
+    }
     if work.1 < WORKERS && std::thread::Builder::new().name("sender-picture".into()).spawn(worker).is_ok() {
         work.1 += 1;
     }
@@ -323,7 +456,14 @@ fn enqueue(key: String, source: Source) -> bool {
 
 fn worker() {
     while let Some(job) = next_job() {
-        let answer = guarded(|| fetch(&job)).unwrap_or(Answer { pic: None, ttl: RETRY_TTL });
+        let answer = match &job.source {
+            Source::Trace { client, account, id } => {
+                let auth = guarded(|| (job.generation == GEN.load(Ordering::SeqCst))
+                    .then(|| client.sender_trace(account, id).ok()).flatten()).flatten();
+                WorkAnswer::Trace(auth)
+            }
+            _ => WorkAnswer::Image(guarded(|| fetch(&job)).unwrap_or(Answer { pic: None, ttl: RETRY_TTL })),
+        };
         let wake = {
             let mut arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
             let wake = arrived.is_empty();
@@ -336,8 +476,11 @@ fn worker() {
 
 /// The next key for a worker; when there is none the worker is counted out under the same lock.
 fn next_job() -> Option<Job> {
-    let mut work = work();
-    let job = work.0.pop_front();
+    take_job(&mut work())
+}
+
+fn take_job(work: &mut (VecDeque<Job>, usize)) -> Option<Job> {
+    let job = work.0.pop_back();
     if job.is_none() { work.1 = work.1.saturating_sub(1); }
     job
 }
@@ -355,12 +498,20 @@ pub fn take_arrived() -> bool {
             let mut slots = s.borrow_mut();
             if slots.len() > MAX_SLOTS {
                 let oldest = slots.iter().filter_map(|(k, v)| match v {
-                    Slot::Answer(_, end) => Some((k, end)),
+                    Slot::Answer(_, end) | Slot::Trace(_, end) => Some((k, end)),
                     Slot::Pending => None,
                 }).min_by_key(|(_, end)| *end).map(|(k, _)| k.clone());
                 if let Some(oldest) = oldest { slots.remove(&oldest); }
             }
-            slots.insert(key, Slot::Answer(answer.pic, Instant::now() + answer.ttl));
+            let now = Instant::now();
+            let slot = match answer {
+                WorkAnswer::Image(answer) => Slot::Answer(answer.pic, now + answer.ttl),
+                WorkAnswer::Trace(a) => {
+                    let ttl = if a.is_some() { POSITIVE_TTL } else { RETRY_TTL };
+                    Slot::Trace(a, now + ttl)
+                }
+            };
+            slots.insert(key, slot);
         });
     }
     any
@@ -375,16 +526,37 @@ pub fn svg_raster(bytes: &[u8]) -> Option<Raster> {
     let doc = usvg::roxmltree::Document::parse_with_options(text, usvg::roxmltree::ParsingOptions {
         nodes_limit: 2048, ..Default::default()
     }).ok()?;
+    let mut refs = 0;
     for node in doc.descendants().filter(|n| n.is_element()) {
         let tag = node.tag_name().name();
         if node.ancestors().take(33).count() > 32
             || !matches!(tag, "svg" | "g" | "title" | "desc" | "defs" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "linearGradient" | "radialGradient" | "stop")
-            || node.attributes().any(|a| a.name() == "href")
         {
             return None;
         }
+        for attr in node.attributes().filter(|a| a.name() == "href") {
+            refs += 1;
+            if refs > 32 || !matches!(tag, "linearGradient" | "radialGradient")
+                || !attr.value().strip_prefix('#').is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+            {
+                return None;
+            }
+        }
     }
     let tree = usvg::Tree::from_xmltree(&doc, &usvg::Options::default()).ok()?;
+    // Bound rasterizer work, not just XML input: shorthand and path parsing can
+    // expand small inputs. Charge each path for one pass over the tile too.
+    fn spend(g: &usvg::Group, budget: &mut usize) -> Option<()> {
+        for node in g.children() {
+            match node {
+                usvg::Node::Group(group) => spend(group, budget)?,
+                usvg::Node::Path(path) => *budget = budget.checked_sub(32 + path.data().segments().count())?,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    spend(tree.root(), &mut 4096)?;
     let s = tree.size();
     let scale = EDGE as f32 / s.width().max(s.height());
     if !scale.is_finite() { return None; }
@@ -397,16 +569,18 @@ pub fn svg_raster(bytes: &[u8]) -> Option<Raster> {
 
 // ---------------- fetching and the disk cache ----------------
 
-fn cache_path(key: &str) -> PathBuf {
-    // The prefix also versions the format and ignores older, unvalidated logos.
-    let name = format!("{:x}", Sha256::digest(format!("sender-v1:{key}").as_bytes()));
-    crate::config_dir().join("avatars").join(name)
-}
-
-/// The cache holds a bounded JSON metadata line followed by the original image, or zero
+/// The cache holds a bounded JSON metadata line followed by the image, or zero
 /// bytes for a definitive miss. A verified mark also expires with its certificate.
 #[derive(Default)]
 struct Meta { brand_tip: Option<String>, expires: Option<i64> }
+
+fn parse_meta(line: &[u8]) -> Option<Meta> {
+    let raw: Value = serde_json::from_slice(line).ok()?;
+    raw.is_object().then(|| Meta {
+        brand_tip: raw["tip"].as_str().map(String::from),
+        expires: raw["expires"].as_i64(),
+    })
+}
 
 fn ttl(key: &str, meta: &Meta, age: Duration, now: SystemTime) -> Duration {
     let max = if key.starts_with("bimi:") { BIMI_TTL } else { POSITIVE_TTL };
@@ -434,36 +608,13 @@ fn cached(path: &Path, key: &str, max: usize, now: SystemTime) -> Option<Answer>
     file.take(limit + 1).read_to_end(&mut data).ok()?;
     if data.len() as u64 > limit { return None; }
     let newline = data.iter().take(4096).position(|b| *b == b'\n')?;
-    let raw: Value = serde_json::from_slice(&data[..newline]).ok()?;
-    if !raw.is_object() { return None; }
-    let meta = Meta { brand_tip: raw["tip"].as_str().map(String::from), expires: raw["expires"].as_i64() };
+    let meta = parse_meta(&data[..newline])?;
+    if key.starts_with("bimi:") && meta.expires.is_none() { return None; }
     let ttl = ttl(key, &meta, age, now);
     if ttl.is_zero() { return None; }
     let bytes = &data[newline + 1..];
     if bytes.len() > max { return None; }
     Some(Answer { pic: Some(decode(key, &meta, bytes)?), ttl })
-}
-
-fn store(path: &Path, generation: u64, entry: Option<(&Meta, &[u8])>) {
-    use std::io::Write;
-    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    if generation != GEN.load(Ordering::SeqCst) { return; }
-    let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() { return; }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let write = || -> Option<()> {
-        let mut file = std::fs::File::create(&tmp).ok()?;
-        if let Some((meta, bytes)) = entry {
-            let header = serde_json::to_vec(&serde_json::json!({"tip": meta.brand_tip, "expires": meta.expires})).ok()?;
-            if header.len() >= 4096 { return None; }
-            file.write_all(&header).ok()?;
-            file.write_all(b"\n").ok()?;
-            file.write_all(bytes).ok()?;
-        }
-        drop(file);
-        std::fs::rename(&tmp, path).ok()
-    };
-    if write().is_none() { let _ = std::fs::remove_file(tmp); }
 }
 
 struct PublicDns;
@@ -524,34 +675,37 @@ fn get_capped(url: &str) -> Result<(Vec<u8>, String), Miss> {
 fn fetch(job: &Job) -> Answer {
     let current = || job.generation == GEN.load(Ordering::SeqCst)
         && match &job.source {
-            Source::Web { access, .. } => *access == Access::read(),
+            Source::Web { access, .. } => access == &Access::read(),
             Source::Contact(..) => true,
+            Source::Trace { .. } => false,
         };
-    let key = &job.key;
     let retry = Answer { pic: None, ttl: RETRY_TTL };
     if !current() { return retry; }
-    let path = cache_path(key);
-    let max = if matches!(&job.source, Source::Contact(..)) { crate::vcard::MAX_IMAGE_BYTES } else { MAX_BYTES };
+    let Some((scope, key)) = job.key.split_once('/') else { return retry; };
+    let root = crate::config_dir().join("avatars");
+    let path = disk::path(&root, scope, key);
+    let max = MAX_BYTES;
     if let Some(hit) = cached(&path, key, max, SystemTime::now()) { return hit; }
     if !current() { return retry; }
     let got = match &job.source {
         Source::Contact(photo, client) => crate::contacts_x::photo_media_bytes(client.as_deref(), &photo.media)
-            .map(|bytes| (Meta::default(), bytes)).ok_or(Miss::Transient),
+            .ok_or(Miss::Transient).and_then(|bytes| contact_png(&bytes)).map(|bytes| (Meta::default(), bytes)),
         Source::Web { demo, .. } => download(key, *demo, &current),
+        Source::Trace { .. } => return retry,
     };
     match got {
         Ok((meta, bytes)) if bytes.len() <= max => {
             if let Some(pic) = decode(key, &meta, &bytes) {
                 let ttl = ttl(key, &meta, Duration::ZERO, SystemTime::now());
                 if ttl.is_zero() { return retry; }
-                store(&path, job.generation, Some((&meta, &bytes)));
+                if current() { disk::store(&root, &path, job.generation, Some((&meta, &bytes))); }
                 return Answer { pic: Some(pic), ttl };
             }
         }
         Err(Miss::Transient) => return retry,
         _ => {}
     }
-    store(&path, job.generation, None);
+    if current() { disk::store(&root, &path, job.generation, None); }
     Answer { pic: None, ttl: NEGATIVE_TTL }
 }
 
@@ -574,10 +728,16 @@ fn download(key: &str, demo: bool, current: &dyn Fn() -> bool) -> Result<(Meta, 
 }
 
 fn bimi(net: &dyn crate::bimi::Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Result<(Meta, Vec<u8>), Miss> {
-    let (brand, svg) = crate::bimi::indicator(net, domain, roots, now).map_err(|_| Miss::Transient)?.ok_or(Miss::Definitive)?;
-    let brand_tip = crate::bimi::description(domain, &brand).map(|text| crate::admin::clean_cell(&text));
-    let expires = match brand { crate::bimi::Info::Verified { not_after, .. } => Some(not_after), _ => None };
-    Ok((Meta { brand_tip, expires }, svg))
+    let mark = crate::bimi::indicator(net, domain, roots, now).map_err(|_| Miss::Transient)?.ok_or(Miss::Definitive)?;
+    let tip = crate::admin::clean_cell(&crate::bimi::description(domain, &mark));
+    Ok((Meta { brand_tip: Some(tip), expires: Some(mark.not_after) }, mark.svg.into_bytes()))
+}
+
+fn contact_png(bytes: &[u8]) -> Result<Vec<u8>, Miss> {
+    let thumb = crate::contacts_x::sender_thumbnail(bytes, EDGE).ok_or(Miss::Definitive)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut png, image::ImageFormat::Png).map_err(|_| Miss::Definitive)?;
+    Ok(png.into_inner())
 }
 
 fn gravatar(url: &str) -> Result<(Meta, Vec<u8>), Miss> {
@@ -709,24 +869,24 @@ mod tests {
     #[test]
     fn fetch_gates_apply_before_contact_or_web_jobs() {
         use crate::trust::ContentPolicy::*;
-        let mut sender = Sender { email: "a@b.com".into(), brand: Some("b.com".into()), junk: true };
+        let mut sender = Sender { email: "a@b.com".into(), brand: Some("b.com".into()), junk: true, ..Default::default() };
         let mut access = Access { prefs: Prefs { favicons: true, ..Prefs::default() }, policy: Allow, trusted: vec![] };
         let never = |_, _| panic!("a fetch was queued");
-        assert!(get_with(&sender, &access, false, || panic!("Junk gate must run first"), never).is_none());
+        assert!(get_with(&sender, None, &Arc::new(access.clone()), false, || panic!("Junk gate must run first"), never, "").is_none());
         sender.junk = false;
         access.prefs.favicons = false;
-        assert!(get_with(&sender, &access, false, || None, never).is_none());
+        assert!(get_with(&sender, None, &Arc::new(access.clone()), false, || None, never, "").is_none());
         access.prefs.favicons = true;
         for policy in [Ask, Block] {
             access.policy = policy;
-            assert!(get_with(&sender, &access, false, || None, never).is_none());
+            assert!(get_with(&sender, None, &Arc::new(access.clone()), false, || None, never, "").is_none());
         }
         access.trusted.push(sender.email.clone());
         sender.junk = true;
         access.prefs.in_junk = true;
-        assert!(get_with(&sender, &access, true, || None, never).is_none(), "wait for the address book");
+        assert!(get_with(&sender, None, &Arc::new(access.clone()), true, || None, never, "").is_none(), "wait for the address book");
         let started = RefCell::new(vec![]);
-        get_with(&sender, &access, false, || None, |key, _| { started.borrow_mut().push(key); true });
+        get_with(&sender, None, &Arc::new(access), false, || None, |key, _| { started.borrow_mut().push(key); true }, "");
         assert_eq!(*started.borrow(), vec!["bimi:b.com"]);
     }
 
@@ -736,11 +896,11 @@ mod tests {
         let sender = Sender { email: "a@b.com".into(), ..Default::default() };
         let access = Access { prefs: Prefs::default(), policy: crate::trust::ContentPolicy::Block, trusted: vec![] };
         let started = RefCell::new(vec![]);
-        let got = get_with(&sender, &access, false, || Some((photo.clone(), None)), |key, src| {
+        let got = get_with(&sender, None, &Arc::new(access), false, || Some((photo.clone(), None)), |key, src| {
             assert!(matches!(src, Source::Contact(..)));
             started.borrow_mut().push(key);
             true
-        });
+        }, "");
         assert!(got.is_none());
         assert_eq!(*started.borrow(), vec![photo.key]);
     }
@@ -792,12 +952,9 @@ mod tests {
 
     #[test]
     fn idle_worker_is_counted_out_under_the_queue_lock() {
-        let mut w = WORK.lock().unwrap();
-        w.0.clear();
-        w.1 = 1;
-        drop(w);
-        assert!(next_job().is_none());
-        assert_eq!(WORK.lock().unwrap().1, 0);
+        let mut w = (VecDeque::new(), 1);
+        assert!(take_job(&mut w).is_none());
+        assert_eq!(w.1, 0);
     }
 
     #[test]
@@ -862,10 +1019,10 @@ mod tests {
 
     #[test]
     fn gravatar_on_asks_for_the_photo_once_and_falls_back_to_initials() {
-        let access = Access { prefs: Prefs { gravatar: true, ..Prefs::default() }, policy: crate::trust::ContentPolicy::Allow, trusted: vec![] };
+        let access = Arc::new(Access { prefs: Prefs { gravatar: true, ..Prefs::default() }, policy: crate::trust::ContentPolicy::Allow, trusted: vec![] });
         let sender = Sender { email: "jane@example.test".into(), ..Default::default() };
         let started = RefCell::new(vec![]);
-        let go = || get_with(&sender, &access, false, || None, |k, _| { started.borrow_mut().push(k); true });
+        let go = || get_with(&sender, None, &access, false, || None, |k, _| { started.borrow_mut().push(k); true }, "");
         assert!(go().is_none());
         assert!(go().is_none());
         assert_eq!(*started.borrow(), vec![format!("grav:{}", gravatar_hash("jane@example.test"))]);
@@ -954,6 +1111,73 @@ mod tests {
         assert!(svg_raster(external).is_none());
         let deep = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">{}{}</svg>"#, "<g>".repeat(40), "</g>".repeat(40));
         assert!(svg_raster(deep.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn svg_gradients_only_link_inside_the_document_and_render_work_is_bounded() {
+        let logo = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64">
+            <defs><linearGradient id="base"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <linearGradient id="copy" xlink:href="#base"/></defs>
+            <rect width="64" height="64" fill="url(#copy)"/></svg>"##;
+        let r = svg_raster(logo).unwrap();
+        assert_ne!(r.get_pixel(0, 0), r.get_pixel(63, 0));
+        let remote = std::str::from_utf8(logo).unwrap().replace("#base", "https://example.test/paint.svg#base");
+        assert!(svg_raster(remote.as_bytes()).is_none());
+        let complex = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">{}</svg>"#,
+            r#"<circle cx="32" cy="32" r="28"/>"#.repeat(200));
+        assert!(svg_raster(complex.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn large_contact_photos_become_png_thumbnails() {
+        let mut raw = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(2300, 150, image::Rgba([20, 40, 60, 255]))
+            .write_to(&mut raw, image::ImageFormat::Png).unwrap();
+        assert!(raster(raw.get_ref()).is_none(), "web dimensions still capped");
+        let png = contact_png(raw.get_ref()).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().dimensions(), (64, 64));
+        assert!(png.len() < raw.get_ref().len());
+    }
+
+    #[test]
+    fn dmarc_failure_skips_the_contact_and_gravatar() {
+        let access = Arc::new(Access {
+            prefs: Prefs { gravatar: true, ..Prefs::default() },
+            policy: crate::trust::ContentPolicy::Allow, trusted: vec![],
+        });
+        let mut sender = Sender { email: "me@gmail.com".into(), failed_dmarc: true, ..Default::default() };
+        let never = |_, _| panic!("DMARC failed");
+        let contact = || panic!("contact cannot vouch for a sender with failed DMARC");
+        assert!(get_with(&sender, None, &access, false, contact, never, "").is_none());
+        sender.failed_dmarc = false;
+        let result = crate::auth::SenderAuth { failed_dmarc: true, brand: None };
+        assert!(get_with(&sender, Some(&result), &access, false, contact, never, "").is_none());
+    }
+
+    #[test]
+    fn access_reuses_the_same_snapshot() {
+        let prefs = Arc::new(serde_json::Map::new());
+        let mut memo = None;
+        let a = Access::memo(&mut memo, prefs.clone(), 1, false);
+        let b = Access::memo(&mut memo, prefs.clone(), 1, false);
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = Access::memo(&mut memo, prefs, 2, false);
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn scrolling_prunes_old_requests_and_takes_newest_first() {
+        let access = Access::memo(&mut None, Arc::new(serde_json::Map::new()), 1, false);
+        let job = |key: &str| Job {
+            key: key.into(), generation: 0, source: Source::Web { demo: true, access: access.clone() },
+        };
+        let mut queue = (VecDeque::from([job("scrolled-out"), job("reader"), job("next row")]), 1);
+        let visible = ["reader", "next row"].map(|k| HashSet::from([k.into()]));
+        let mut dropped = vec![];
+        retain_wanted(&mut queue.0, &visible, |key| dropped.push(key.to_owned()));
+        assert_eq!(dropped, ["scrolled-out"]);
+        assert_eq!(take_job(&mut queue).unwrap().key, "next row");
+        assert_eq!(take_job(&mut queue).unwrap().key, "reader");
     }
 
     #[test]

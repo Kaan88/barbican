@@ -858,7 +858,7 @@ impl Client {
             q["anchorOffset"] = json!(1);
             q.as_object_mut().unwrap().remove("position");
         }
-        let props = json!(EMAIL_LIST_PROPERTIES);
+        let props = email_list_properties();
         if limit > self.max_get() {
             // the ids would not fit one Email/get (maxObjectsInGet): fetch them in chunks
             // the states come from the same request as the ids, so a later delta misses nothing
@@ -872,6 +872,7 @@ impl Client {
             let states = &r[1..];
             let ids = r[0][1]["ids"].as_array().cloned().unwrap_or_default();
             let mut emails = self.get_all("Email/get", &self.account, &ids, Some(&props))?;
+            for m in &mut emails { self.annotate_sender(m, false); }
             let order: HashMap<&str, usize> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
             emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
             let tids: Vec<Value> = emails.iter().filter_map(|m| m["threadId"].as_str().map(String::from)).collect::<std::collections::BTreeSet<_>>().into_iter().map(Value::from).collect();
@@ -900,9 +901,11 @@ impl Client {
             return self.list_page(filter.clone(), position, None, limit);
         }
         if let Some(err) = r.iter().find(|x| x[0] == "error") { return Err(method_error(&err[1])); }
+        let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
+        for m in &mut emails { self.annotate_sender(m, false); }
         Ok(ListPage {
             total: r[0][1]["total"].as_u64().unwrap_or(0) as usize,
-            emails: r[1][1]["list"].as_array().cloned().unwrap_or_default(),
+            emails,
             threads: thread_sizes(r[2][1]["list"].as_array().map(|v| v.as_slice()).unwrap_or(&[])),
             query_state: r[0][1]["queryState"].as_str().map(String::from),
             email_state: r[1][1]["state"].as_str().map(String::from),
@@ -921,7 +924,7 @@ impl Client {
         if self.max_calls() < 7 { return Ok(None); }
         let max = MAX.min(self.max_get());
         let acc = &self.account;
-        let props = json!(EMAIL_LIST_PROPERTIES);
+        let props = email_list_properties();
         let r = self.request(json!([
             ["Email/changes", {"accountId": acc, "sinceState": email_state, "maxChanges": max}, "c"],
             ["Email/queryChanges", {"accountId": acc, "filter": filter, "sort": list_sort(),
@@ -942,7 +945,11 @@ impl Client {
         if stalwart && went_back(query_state, new_query_state) { return Ok(None); }
         let mut emails: HashMap<String, Value> = HashMap::new();
         for m in r[2][1]["list"].as_array().into_iter().flatten().chain(r[3][1]["list"].as_array().into_iter().flatten()) {
-            if let Some(id) = m["id"].as_str() { emails.insert(id.to_string(), m.clone()); }
+            if let Some(id) = m["id"].as_str() {
+                let mut message = m.clone();
+                self.annotate_sender(&mut message, false);
+                emails.insert(id.to_string(), message);
+            }
         }
         let mut threads = thread_sizes(r[5][1]["list"].as_array().map(|v| v.as_slice()).unwrap_or(&[]));
         threads.extend(thread_sizes(r[6][1]["list"].as_array().map(|v| v.as_slice()).unwrap_or(&[])));
@@ -995,7 +1002,32 @@ impl Client {
         if crate::reader::displayed_truncated(&m) {
             if let Ok(values) = self.refetch_body_values(id) { apply_refetched_bodies(&mut m, values); }
         }
+        self.annotate_sender(&mut m, true);
         Ok(m)
+    }
+
+    pub fn annotate_sender(&self, m: &mut Value, full_body: bool) {
+        let present: Vec<String> = {
+            let roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+            roles.as_ref().into_iter().flat_map(|(_, r)| r)
+                .filter(|(_, id)| m["mailboxIds"][id.as_str()] == true)
+                .map(|(role, _)| role.clone()).collect()
+        };
+        crate::auth::prepare_sender_row(m, &crate::avatars::host_of(&self.base), &present, full_body);
+    }
+
+    /// The ordered trace for one visible row whose lightweight headers suggested DMARC.
+    pub fn sender_trace(&self, account: &str, id: &str) -> R<crate::auth::SenderAuth> {
+        let r = self.call(json!([["Email/get", {"accountId": account, "ids": [id],
+            "properties": ["from", "headers", "mailboxIds", "keywords"]}, "sender"]]))?;
+        if r[0][0] == "error" { return Err(method_error(&r[0][1])); }
+        let mut m = r[0][1]["list"][0].clone();
+        if !m.is_object() { return Err("Message not found.".into()); }
+        self.annotate_sender(&mut m, true);
+        Ok(crate::auth::SenderAuth {
+            brand: m["__senderAuth"]["brand"].as_str().map(String::from),
+            failed_dmarc: m["__senderAuth"]["failed"] == true,
+        })
     }
 
     /// The body values of a message again, up to TRUNCATED_BODY_REFETCH_MAX_BYTES (Bulwark
@@ -1018,9 +1050,11 @@ impl Client {
             ["Email/get", {"accountId": self.account, "ids": [email_id], "properties": ["threadId"]}, "a"],
             ["Thread/get", {"accountId": self.account, "#ids": {"resultOf": "a", "name": "Email/get", "path": "/list/*/threadId"}}, "b"],
             ["Email/get", {"accountId": self.account, "#ids": {"resultOf": "b", "name": "Thread/get", "path": "/list/*/emailIds"},
-                "properties": EMAIL_LIST_PROPERTIES}, "c"]
+                "properties": email_list_properties()}, "c"]
         ]))?;
-        Ok(r[2][1]["list"].as_array().cloned().unwrap_or_default())
+        let mut emails = r[2][1]["list"].as_array().cloned().unwrap_or_default();
+        for m in &mut emails { self.annotate_sender(m, false); }
+        Ok(emails)
     }
 
     // ------------------------------------------------------------------
@@ -1077,8 +1111,9 @@ impl Client {
         let subs = r[1][1]["list"].as_array().cloned().unwrap_or_default();
         let ids: Vec<Value> = subs.iter().filter_map(|s| s["emailId"].as_str().map(|x| json!(x))).collect();
         if ids.is_empty() { return Ok(vec![]); }
-        let mut emails = self.get_all("Email/get", &self.account, &ids, Some(&json!(EMAIL_LIST_PROPERTIES)))?;
+        let mut emails = self.get_all("Email/get", &self.account, &ids, Some(&email_list_properties()))?;
         for e in emails.iter_mut() {
+            self.annotate_sender(e, false);
             if let Some(s) = subs.iter().find(|s| s["emailId"] == e["id"]) {
                 e["receivedAt"] = s["sendAt"].clone();
                 e["submissionId"] = s["id"].clone();
@@ -2159,9 +2194,29 @@ pub fn keyword_path(k: &str) -> String {
 pub const MAILBOX_PROPERTIES: [&str; 11] = ["id", "name", "parentId", "role", "sortOrder", "totalEmails", "unreadEmails",
     "totalThreads", "unreadThreads", "myRights", "isSubscribed"];
 
-pub const EMAIL_LIST_PROPERTIES: [&str; 16] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt", "attachments",
-    // BIMI needs the order of Authentication-Results relative to Received, not either field alone.
-    "from", "to", "cc", "subject", "preview", "hasAttachment", "blobId", "headers"];
+const EMAIL_LIST_PROPERTIES: [&str; 16] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt", "attachments",
+    "from", "to", "cc", "subject", "preview", "hasAttachment", "blobId", "header:Authentication-Results:all"];
+
+pub fn email_list_properties() -> Value {
+    list_properties(crate::settings::bool_pref("senderFavicons", false) && !crate::crashguard::safe_mode())
+}
+
+fn list_properties(logos: bool) -> Value {
+    let mut props = EMAIL_LIST_PROPERTIES;
+    // BIMI needs Received and Authentication-Results in their original relative order.
+    if logos { props[15] = "headers"; }
+    json!(props)
+}
+
+#[test]
+fn list_only_requests_ordered_headers_with_web_logos_on() {
+    for (logos, last) in [(false, "header:Authentication-Results:all"), (true, "headers")] {
+        let props = list_properties(logos);
+        let props = props.as_array().unwrap();
+        assert_eq!(props.len(), EMAIL_LIST_PROPERTIES.len());
+        assert_eq!(props.last().unwrap(), last);
+    }
+}
 
 pub const EMAIL_FULL_PROPERTIES: [&str; 25] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
     "from", "to", "cc", "bcc", "replyTo", "sender", "subject", "messageId", "inReplyTo", "references",

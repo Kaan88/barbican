@@ -133,6 +133,7 @@ pub fn message(k: usize, mailbox: &str, now: i64) -> Value {
             {"name": "Authentication-Results", "value": "mail.example.com; dmarc=pass header.from=brand.example.test"},
             {"name": "X-Spam-Status", "value": "No, score=-0.3 required=5.0"},
         ]);
+        crate::auth::prepare_sender_row(&mut m, super::demo_senders::SERVER, &[], true);
     }
     if k == 0 && crate::ui::demo::mockup_banners() { m["from"][0]["email"] = json!("ada.fernwood@example.org"); }
     m

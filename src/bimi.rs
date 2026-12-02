@@ -448,15 +448,6 @@ fn parse_roots(text: &str) -> Vec<Vec<u8>> {
 
 // ---------------------------------------------------------------- the lookup (lookup.ts)
 
-/// What a lookup answers for a From domain.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Info {
-    /// Only the DNS record backs the logo: no badge.
-    SelfAsserted,
-    /// A VMC or CMC backs the logo.
-    Verified { mark_type: MarkType, organization: Option<String>, issuer: Option<String>, not_after: i64 },
-}
-
 /// A passing failure (DNS, network): asked again soon.
 #[derive(Debug)]
 pub struct Temporary(#[allow(dead_code)] pub String);
@@ -472,7 +463,7 @@ const SELECTOR: &str = "default";
 
 /// The receiver side of BIMI for one From domain, with the indicator used for the avatar.
 /// A verified mark uses the certificate's own SVG, never the URL beside it.
-pub fn indicator(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Result<Option<(Info, Vec<u8>)>, Temporary> {
+pub fn indicator(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Result<Option<Mark>, Temporary> {
     let Some(domain) = normalize_domain(domain) else { return Ok(None) };
     let org = crate::avatars::root_domain(&domain);
     let is_sub = org != domain;
@@ -483,10 +474,7 @@ pub fn indicator(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Re
     let mut record = pick_record(&net.txt(&format!("{SELECTOR}._bimi.{domain}"))?);
     if record.is_none() && is_sub { record = pick_record(&net.txt(&format!("{SELECTOR}._bimi.{org}"))?); }
     let Some(record) = record.filter(|r| !r.declined) else { return Ok(None) };
-    let Some(evidence) = &record.evidence_url else {
-        let Some(logo) = &record.logo_url else { return Ok(None) };
-        return Ok(net.get(logo, MAX_SVG_BYTES, false)?.map(|svg| (Info::SelfAsserted, svg)));
-    };
+    let Some(evidence) = &record.evidence_url else { return Ok(None) };
     let Some(pem) = net.get(evidence, MAX_PEM_BYTES, false)? else { return Ok(None) };
     let Ok(pem) = String::from_utf8(pem) else { return Ok(None) };
     let mut domains = vec![domain.clone()];
@@ -497,10 +485,7 @@ pub fn indicator(net: &dyn Net, domain: &str, roots: &[Vec<u8>], now: u64) -> Re
     };
     // an evidence document that does not validate fails BIMI outright; the self-published logo
     // next to it does not count instead
-    Ok(match validate(&pem, &opts, &mut fetch) {
-        Ok(m) => Some((Info::Verified { mark_type: m.mark_type, organization: m.organization, issuer: m.issuer, not_after: m.not_after }, m.svg.into_bytes())),
-        Err(_) => None,
-    })
+    Ok(validate(&pem, &opts, &mut fetch).ok())
 }
 
 /// The real network: the system resolver and the avatar code's capped, public-hosts-only GET.
@@ -527,13 +512,12 @@ impl Net for Live<'_> {
 }
 
 /// The line the badge says (Bulwark `email_viewer.brand_logo.verified` / `verified_by`).
-pub fn description(domain: &str, info: &Info) -> Option<String> {
-    let Info::Verified { organization, issuer, .. } = info else { return None };
-    let org = organization.clone().unwrap_or_else(|| domain.to_string());
-    Some(match issuer {
+pub fn description(domain: &str, mark: &Mark) -> String {
+    let org = mark.organization.as_deref().unwrap_or(domain);
+    match &mark.issuer {
         Some(i) => format!("{i} verified that this logo belongs to {org}."),
         None => format!("This logo is verified as belonging to {org}."),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -741,17 +725,15 @@ mod tests {
     fn lookup_gives_a_badge_only_for_a_verified_mark_under_an_enforced_policy() {
         let pem = chain(&[LEAF, INTER]);
         let go = |f: &Fake| indicator(f, "brand.example.test", &roots(), now()).unwrap();
-        let (verified, svg) = go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(pem.clone()))).unwrap();
-        assert!(String::from_utf8(svg).unwrap().contains("Example Brand"));
-        let Info::Verified { organization, issuer, mark_type, .. } = verified.clone() else { panic!("{verified:?}") };
-        assert_eq!((organization.as_deref(), issuer.as_deref(), mark_type), (Some("Example Brand Inc"), Some("Test Mark CA"), MarkType::Verified));
-        assert_eq!(description("brand.example.test", &verified).unwrap(), "Test Mark CA verified that this logo belongs to Example Brand Inc.");
+        let mark = go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(pem.clone()))).unwrap();
+        assert!(mark.svg.contains("Example Brand"));
+        assert_eq!((mark.organization.as_deref(), mark.issuer.as_deref(), mark.mark_type), (Some("Example Brand Inc"), Some("Test Mark CA"), MarkType::Verified));
+        assert_eq!(description("brand.example.test", &mark), "Test Mark CA verified that this logo belongs to Example Brand Inc.");
         // the policy must be enforced
         assert_eq!(go(&fake("v=DMARC1; p=none", BIMI_VMC, Some(pem.clone()))), None);
         assert_eq!(go(&fake("v=DMARC1; p=reject; pct=10", BIMI_VMC, Some(pem.clone()))), None);
-        // a logo only published in DNS earns no badge, whatever it is
-        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=BIMI1; l=https://brand.example.test/logo.svg;", None)), Some((Info::SelfAsserted, b"stand-in SVG".to_vec())));
-        assert!(description("brand.example.test", &Info::SelfAsserted).is_none());
+        // DNS-only logos earn no picture, even when the URL would return a logo.
+        assert_eq!(go(&fake("v=DMARC1; p=reject", "v=BIMI1; l=https://brand.example.test/logo.svg;", None)), None);
         // an evidence document that does not validate fails BIMI outright (the logo next to it does not count)
         assert_eq!(go(&fake("v=DMARC1; p=reject", BIMI_VMC, Some(chain(&[LEAF_EVIL, EVIL_ROOT])))), None);
         assert_eq!(go(&fake("v=DMARC1; p=reject", BIMI_VMC, None)), None, "unreachable evidence");
@@ -768,13 +750,13 @@ mod tests {
         // mail.example.test has no records of its own: example.test's DMARC and BIMI records apply
         let mut f = Fake::default();
         f.txt.insert("_dmarc.example.test".into(), vec!["v=DMARC1; p=quarantine".into()]);
-        f.txt.insert("default._bimi.example.test".into(), vec!["v=BIMI1; l=https://example.test/logo.svg".into()]);
-        f.get.insert("https://example.test/logo.svg".into(), vec![1]);
-        assert_eq!(indicator(&f, "mail.example.test", &roots(), now()).unwrap(), Some((Info::SelfAsserted, vec![1])));
+        f.txt.insert("default._bimi.example.test".into(), vec!["v=BIMI1; a=https://example.test/vmc.pem".into()]);
+        f.get.insert("https://example.test/vmc.pem".into(), chain(&[LEAF, INTER]).into_bytes());
+        assert!(indicator(&f, "brand.example.test", &roots(), now()).unwrap().is_some());
         // and an organisational domain at p=none stops a sub-domain that enforces
-        f.txt.insert("_dmarc.mail.example.test".into(), vec!["v=DMARC1; p=reject".into()]);
+        f.txt.insert("_dmarc.brand.example.test".into(), vec!["v=DMARC1; p=reject".into()]);
         f.txt.insert("_dmarc.example.test".into(), vec!["v=DMARC1; p=none".into()]);
-        assert_eq!(indicator(&f, "mail.example.test", &roots(), now()).unwrap(), None);
+        assert_eq!(indicator(&f, "brand.example.test", &roots(), now()).unwrap(), None);
     }
 
     #[test]

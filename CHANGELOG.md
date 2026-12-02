@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- The list and reader show contact photos and can show BIMI logos, Gravatar photos and website icons. Web pictures respect Remote content and are off by default; Junk uses initials unless you allow pictures there. Privacy & security can refresh the picture cache, label outside senders in both views and show spam scores for clean mail.
+- The list and reader show contact photos and can show verified BIMI logos, Gravatar photos and website icons. Web pictures respect Remote content and are off by default; Junk uses initials unless you allow pictures there. Failed DMARC hides contact and Gravatar photos. Privacy & security can refresh the picture cache, label outside senders in both views and opt in to a compact badge for clean spam scores.
 
 - While you write, mdmail suggests greetings and sign-offs in faint text after the cursor: "Hi " becomes "Hi Anna," ("Hi Anna and Ben,", "Hi all," for three or more or a group), and "Ki" becomes "Kind regards," with your name on the next line (left out when your signature below already has it); Turkish greetings and closings too. Tab takes it, Escape or typing on drops it. It learns which greeting and closing you use from the mail you send, all on this computer. Settings > Composing > "Suggest greetings and sign-offs". The @ list now opens right under the cursor.
 - The text caret is as tall as the text again (it was nearly a whole line tall in the message you write, the notes boxes and the settings editor) and blinks in every text box at the Windows blink rate, staying solid while you type. It does not blink with Reduce motion.

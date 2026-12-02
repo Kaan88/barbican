@@ -610,14 +610,16 @@ pub fn in_junk(m: &Value) -> bool {
 }
 
 /// Metadata only. No list rebuild, preload or message load starts a picture download.
-pub fn avatar_sender(m: &Value, server_host: &str, junk_folder: bool) -> crate::avatars::Sender {
-    let roles: Vec<String> = m["mailboxIds"].as_object().into_iter().flat_map(|ids| ids.iter())
-        .filter(|(_, present)| **present == true).map(|(id, _)| mailbox_role(id)).collect();
-    let origin = crate::auth::Origin::of(m, server_host, &roles);
+pub fn avatar_sender(m: &Value, junk_folder: bool) -> crate::avatars::Sender {
+    let meta = &m["__senderAuth"];
     crate::avatars::Sender {
+        id: m["id"].as_str().unwrap_or("").into(),
         email: m["from"][0]["email"].as_str().unwrap_or("").trim().to_string(),
-        brand: crate::auth::brand_domain(m, &origin),
-        junk: junk_folder || m["keywords"]["$junk"] == true || roles.iter().any(|role| role == "junk"),
+        brand: meta["brand"].as_str().map(String::from),
+        failed_dmarc: meta["failed"] == true,
+        pass_hint: meta["passHint"] == true,
+        fail_hint: meta["failHint"] == true,
+        junk: junk_folder || in_junk(m),
     }
 }
 
@@ -659,7 +661,6 @@ pub struct Mail {
 /// Everything a row needs that is shared across the list, read once per build.
 struct RowCtx {
     lp: ListPrefs,
-    host: String,
     junk: bool,
     tdefs: Vec<crate::tags::TagDef>,
     unified: bool,
@@ -669,14 +670,11 @@ struct RowCtx {
 impl RowCtx {
     fn new(p: &crate::settings::Settings, st: &ListState) -> RowCtx {
         let lp = list_prefs_from(p);
-        let host = crate::msgload::SHARED.with(|s| s.borrow().as_ref().and_then(|s| {
-            s.lock().ok()?.as_ref().map(|c| crate::avatars::host_of(&c.base))
-        })).unwrap_or_else(|| crate::ui::demo::avatar_host().to_string());
         let junk = filter_in_junk(&st.filter);
         let tdefs = crate::tags::parse(p.prefs.get("emailKeywords"));
         let unified = st.filter["unified"] == true;
         let mark = if unified { account_mark(p) } else { "none" };
-        RowCtx { lp, host, junk, tdefs, unified, mark }
+        RowCtx { lp, junk, tdefs, unified, mark }
     }
 }
 
@@ -721,8 +719,6 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let tint_from = tags.first().copied();
     let (tags, tag_names) = if ctx.lp.tag_chips { (tags, tag_names) } else { (vec![], vec![]) };
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
-    let host = if acct.is_empty() { None } else { crate::unified::cached_client(acct).map(|c| crate::avatars::host_of(&c.base)) };
-    let host = if acct.is_empty() { &ctx.host } else { host.as_deref().unwrap_or("") };
     let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
     let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tint_from.map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
     // one-time codes only for fresh mail (Bulwark: received within the last day)
@@ -767,7 +763,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         hl_subject: hl.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
         hl_preview: hl.map(|h| h.1).unwrap_or_default(),
         from_addresses: from_addresses(m),
-        avatar_sender: avatar_sender(m, host, ctx.junk),
+        avatar_sender: avatar_sender(m, ctx.junk),
     }
 }
 
@@ -2451,12 +2447,12 @@ mod tests {
         install_mailboxes("account", "scope", vec![json!({"id":"spam", "role":"junk"})]);
         let mut m = msg("a", "Alice", "2024-06-15T12:00:00Z");
         m["mailboxIds"] = json!({"inbox": true, "spam": true});
-        assert!(avatar_sender(&m, "", false).junk);
+        assert!(avatar_sender(&m, false).junk);
         m["mailboxIds"]["spam"] = json!(false);
-        assert!(!avatar_sender(&m, "", false).junk);
-        assert!(avatar_sender(&m, "", true).junk);
+        assert!(!avatar_sender(&m, false).junk);
+        assert!(avatar_sender(&m, true).junk);
         m["keywords"]["$junk"] = json!(true);
-        assert!(avatar_sender(&m, "", false).junk);
+        assert!(avatar_sender(&m, false).junk);
     }
 
     #[test]

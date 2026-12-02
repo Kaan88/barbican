@@ -78,7 +78,7 @@ impl Config {
             model: v["model"].as_str().unwrap_or(d.1).into(),
             lang: v["lang"].as_str().unwrap_or("English").into(),
             key: String::new(),
-            show_clean_spam: v["showCleanSpam"].as_bool().unwrap_or(true),
+            show_clean_spam: clean_spam_from(&v),
             actions: (v["actions"].as_i64().unwrap_or(1) as i32).clamp(0, 2),
             instructions: v["instructions"].as_str().unwrap_or("").into(),
             prompts: v["prompts"].as_str().unwrap_or("").into(),
@@ -266,6 +266,15 @@ impl Config {
             Ok((m["content"].as_str().unwrap_or("").trim().to_string(), calls))
         }
     }
+}
+
+fn clean_spam_from(v: &Value) -> bool { v["showCleanSpam"].as_bool().unwrap_or(false) }
+
+#[test]
+fn clean_spam_needs_an_explicit_opt_in() {
+    assert!(!clean_spam_from(&json!({})));
+    assert!(!clean_spam_from(&json!({"showCleanSpam": false})));
+    assert!(clean_spam_from(&json!({"showCleanSpam": true})));
 }
 
 pub const SYSTEM: &str = "You are the email assistant built into the mdmail mail client. \

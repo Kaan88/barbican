@@ -14,7 +14,7 @@
   .av.logo { background: white; }
   .av.logo::after { content: ""; width: 57%; aspect-ratio: 1; border-radius: 50%; background: black; }
   .verified { color: var(--success-ink); }
-  .score { background: var(--success-fill); border-color: var(--success-line); color: var(--success-ink); }
+  .rfrom .who .score { height: 18px; }
 </style>
 </head>
 <body>
@@ -102,10 +102,9 @@
               </svg>
               <span class="a">&lt;billing@brand.example.test&gt;</span><span class="chip warning"><i class="ic ic-globe"></i>External</span>
             </div>
-            <div class="a">to me</div>
+            <div class="hstack gap8"><span class="a">to me</span><span class="chip success score">Clean · -0.30</span></div>
           </div><span class="when">Wed 25 Nov, 07:30</span><span class="btn subtle icon"><i class="ic ic-star s14"></i></span></div>
         </div>
-        <div class="rbanners"><div class="infobar score"><i class="ic ic-check"></i><span class="ib-text"><span class="ib-title">Spam verdict: clean</span><span class="ib-msg">Score −0.30 / 5.00 threshold</span></span></div></div>
         <div class="rbody"><p>Hi Robin,</p><p>Invoice INV-20481 for 14.00 EUR is attached. No action is needed.</p><p>Thanks,<br>Example</p></div>
       </section></div>
     </main>

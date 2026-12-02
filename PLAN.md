@@ -1336,6 +1336,12 @@ Owner request: "Gmail-like but better smart completion for 'Hi [name]' and then 
 - The External chip updates in both views and uses the login and all sending identities/aliases through the app's own-domain rules. Show for clean mail too also shows a green clean verdict when spam headers are present; the setting is profile-local and needs no credential-store access to save.
 - Checked: `cargo test` (1,794 passed, six ignored; version-resource test passed), release build with zero warnings, privacy check clean. The background mockups demo uses a contact photo, the existing BIMI test certificate and a loopback Gravatar stub. All 34 mail mockshot screens pass (32 existing plus light/dark sender screens); direct demo checks cover blocked content, Junk, both labels, the clean score toggle and refresh in both themes. Captures: `../review/img/v30-senders/final/` and `behaviour/`. Live providers were outside this lane's verification. Windows provides the live TXT lookup; no toolkit change was needed.
 
+### Opus review fixes
+
+- JMAP lists use the old Authentication-Results projection with web sender logos off. Workers reduce ordered headers to an authentication result before handing rows to the UI. If a visible row only has a lightweight DMARC hint and needs a decision, a worker verifies its ordered trace through the signed-in JMAP server. A trusted DMARC failure for the From domain suppresses contact and Gravatar photos.
+- Require a VMC/CMC for every BIMI logo. Local gradient references are allowed under the SVG renderer's node, reference and path-work budgets. Larger contact photos use the Contacts decoder and only a 64 px PNG is stored. Startup sweeps expired and obsolete files off-thread; the profile cache is capped at 32 MiB and 2,048 entries. Sign-out removes that login's cache.
+- Workers prefer newly visible rows and discard queued work that left the viewport. Avatar preferences reuse the settings/trusted-sender snapshot. Clean mail scores are a small opt-in badge; the C# notes do not establish a Bulwark default, so an unset preference is off. Existing explicit choices are kept.
+
 ## v29-admin: the Stalwart admin view back (v29-admin, 2026-12-02)
 
 Owner: "I want the admin page from the Slint UI back." Same scope as the Slint admin (read-mostly; data layer `admin.rs` and `dashboard.rs` unchanged apart from the demo and small helpers).

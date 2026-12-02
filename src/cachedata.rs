@@ -91,8 +91,9 @@ pub fn forget_memory() {
 /// Call on the thread that owns the avatar cache. Invalidate in-flight requests
 /// before removing the disk cache so late results cannot repopulate it.
 pub fn refresh(config: &Path) -> Report {
-    forget_memory();
-    clear_in(config)
+    crate::bodycache::with(|c| c.clear());
+    crate::listcache::with(|c| c.clear());
+    crate::avatars::refresh(config)
 }
 
 #[cfg(test)]

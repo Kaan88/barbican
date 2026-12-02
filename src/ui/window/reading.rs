@@ -288,9 +288,9 @@ impl Shell {
 
     fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>) {
         if let Some(head) = self.reader.head.as_mut() {
-            let host = client.as_ref().map(|c| crate::avatars::host_of(&c.base)).unwrap_or_else(|| demo::avatar_host().into());
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
-            head.avatar_sender = mail::avatar_sender(&m, &host, junk);
+            head.avatar_sender = mail::avatar_sender(&m, junk);
+            head.avatar_sender.id = id.to_owned();
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
@@ -357,24 +357,22 @@ impl Shell {
     /// (phishing, long message, invitation, read receipt, mailing list).
     pub(crate) fn refresh_banners(&mut self) {
         let mut v: Vec<BannerView> = Vec::new();
+        self.reader.show_clean_spam = crate::ai::Config::load_local().show_clean_spam;
         if let Some(m) = self.rx.msg.clone() {
             let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let show_clean = crate::ai::Config::load_local().show_clean_spam;
-            if let Some(sp) = crate::spam::visible(headers, show_clean).filter(|_| !self.rx.closed.contains("spam")) {
+            if let Some(sp) = crate::spam::visible(headers, false).filter(|_| !self.rx.closed.contains("spam")) {
                 let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
                 let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &id) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Move to Junk") };
-                let (severity, title, actions) = match sp.verdict {
-                    "spam" => (Severity::Error, "Spam verdict: this message is likely spam", vec![(a.into(), l.into(), true)]),
-                    "suspicious" => (Severity::Warning, "Spam verdict: this message looks suspicious", vec![(a.into(), l.into(), true)]),
-                    _ => (Severity::Success, "Spam verdict: clean", Vec::new()),
-                };
+                let (severity, title) = if sp.verdict == "spam" {
+                    (Severity::Error, "Spam verdict: this message is likely spam")
+                } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity,
                     title: title.into(),
                     message: sp.detail,
-                    actions,
+                    actions: vec![(a.into(), l.into(), true)],
                     closable: true,
                 });
             }

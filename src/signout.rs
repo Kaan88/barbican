@@ -77,6 +77,8 @@ pub struct Who {
     pub user: String,
     /// The reminder runner's key for the account ([`crate::reminders::owner_key`]).
     pub owner: Option<String>,
+    /// The hash naming this account's avatar cache subdirectory.
+    pub avatar_scope: Option<String>,
     /// No other account stays signed in here: the device-wide account data goes too.
     pub last: bool,
     /// The mail view's WebView is running: its profile folder is locked, so it is emptied
@@ -96,6 +98,9 @@ pub fn targets(r: &Roots, who: &Who) -> Vec<PathBuf> {
     t.push(r.print.clone()); // the last printed message
     t.push(r.webview.clone()); // cookies, cache and local storage of the mail view
     t.extend(r.legacy_webview.clone()); // the same, where 0.1.0 kept it
+    if let Some(scope) = who.avatar_scope.as_deref().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        if !who.last { t.push(c.join("avatars").join(scope)); }
+    }
     if who.last {
         // the chats of every account, recent searches, Files favourites and recent files,
         // reminder state, sender pictures and the assistant's memory of the user
@@ -333,7 +338,23 @@ mod tests {
     }
 
     fn who(user: &str, last: bool, live: bool) -> Who {
-        Who { user: user.into(), owner: Some(format!("a|{user}")), last, webview_live: live }
+        Who { user: user.into(), owner: Some(format!("a|{user}")), avatar_scope: None, last, webview_live: live }
+    }
+
+    #[test]
+    fn one_signout_targets_only_its_avatar_subdirectory() {
+        let tmp = Tmp::new("avatar-account");
+        let roots = tmp.roots();
+        let mut one = who("one", false, false);
+        let a = crate::avatars::account_scope("one");
+        let b = crate::avatars::account_scope("two");
+        one.avatar_scope = Some(a.clone());
+        let path = |name: &str| roots.config.join("avatars").join(name);
+        fs::create_dir_all(path(&a)).unwrap();
+        fs::create_dir_all(path(&b)).unwrap();
+        wipe_with(&roots, &one, &remove_any, 1, Duration::ZERO);
+        assert!(!path(&a).exists());
+        assert!(path(&b).exists());
     }
 
     fn quick(r: &Roots, w: &Who) -> Report { wipe_with(r, w, &remove_any, 1, Duration::ZERO) }

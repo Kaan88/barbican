@@ -5,7 +5,9 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::infobar::{self, Severity};
 
 pub struct Look {
-    pub access: avatars::Access,
+    pub access: std::sync::Arc<avatars::Access>,
+    pub client: Option<std::sync::Arc<crate::jmap::Client>>,
+    pub scope: String,
     pub contacts_loading: bool,
     pub own_domains: Vec<String>,
     pub label: bool,
@@ -14,7 +16,7 @@ pub struct Look {
 
 impl Look {
     pub fn picture(&self, sender: &avatars::Sender) -> Option<avatars::Pic> {
-        avatars::get(sender, &self.access, self.contacts_loading)
+        avatars::get(sender, &self.access, self.contacts_loading, self.client.as_ref(), &self.scope)
     }
 
     pub fn external(&self, from: &[String]) -> bool {
@@ -51,6 +53,17 @@ pub fn chip(p: &mut Painter, cols: &Colours, x: f32, cy: f32, width: f32, hc: bo
     p.frame(r, 10.0, tone.fill, tone.line);
     p.icon(icons::GLOBE, 12.0, x + 14.0, cy, tone.ink);
     p.text(Face::Ui, CHIP_FONT, x + 25.0, cy, CHIP_LABEL, tone.ink, width - 32.0);
+}
+
+pub fn clean_width(p: &mut Painter, text: &str) -> f32 {
+    (16.0 + p.measure(Face::Ui, CHIP_FONT, text)).ceil()
+}
+
+pub fn clean_badge(p: &mut Painter, cols: &Colours, x: f32, cy: f32, width: f32, label: &str, hc: bool) {
+    let r = Rect::new(x, cy - 9.0, width, 18.0);
+    let tone = infobar::severity_colors_in(Severity::Success, &cols.pal, hc);
+    p.frame(r, 9.0, tone.fill, tone.line);
+    p.text_center(Face::Ui, CHIP_FONT, r, label, tone.ink);
 }
 
 /// Reserve the chip's room before drawing a long sender name. The sender column and

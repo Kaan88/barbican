@@ -2151,6 +2151,8 @@ impl Shell {
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
         crate::avatars::Access::read().update();
+        if !self.list_shown() { crate::avatars::clear_surface(crate::avatars::Surface::List); }
+        if !self.reader_shown() { crate::avatars::clear_surface(crate::avatars::Surface::Reader); }
         // a context menu's target lasts as long as its menu (and the flyouts it opens)
         if self.menu.is_none() {
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
@@ -2957,15 +2959,24 @@ impl Shell {
             self.retry_btns = vec![retry, again];
             return;
         }
+        let (client, owner) = match &self.session {
+            Session::Live { client, .. } => (Some(client.clone()), client.state_key()),
+            Session::Demo { account } => (None, format!("demo:{account}")),
+            _ => (None, String::new()),
+        };
         let senders = super::senders::Look {
             access: crate::avatars::Access::read(),
+            client,
+            scope: crate::avatars::account_scope(&owner),
             contacts_loading: self.contacts.sender_photos_loading(),
             own_domains: crate::trust::own_domains(&self.me()),
             label: settings::bool_pref(crate::trust::SENDER_LABEL_KEY, true),
             high_contrast: hc,
         };
         senders.access.update();
-        if self.list_shown() && meets(damage, f.list) { self.draw_list_pane(p, f, &senders); }
+        if self.list_shown() && meets(damage, f.list) {
+            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders));
+        }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             p.fill(f.reader, pal.page);
             states::reader_skeleton(p, &pal, f.reader);
@@ -2984,7 +2995,7 @@ impl Shell {
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
-            rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look, &senders);
+            crate::avatars::paint(crate::avatars::Surface::Reader, || rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look, &senders));
         }
         if !self.pane_off && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
@@ -3143,6 +3154,7 @@ impl App for Shell {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
+        crate::avatars::sweep_startup();
         cx.set_backdrop(Backdrop::Mica, &self.col.pal);
         crate::set_dark(self.dark());
         self.sync_light_page();

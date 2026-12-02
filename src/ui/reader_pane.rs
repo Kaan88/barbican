@@ -114,6 +114,7 @@ pub struct Head {
     pub flagged: bool,
     pub from_addresses: Vec<String>,
     pub avatar_sender: crate::avatars::Sender,
+    pub clean_score: Option<String>,
     /// The message's tags as chips: (colour, label).
     pub tags: Vec<(Rgb, String)>,
 }
@@ -139,6 +140,7 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
         from_addresses: crate::mail::from_addresses(m),
         avatar_sender: Default::default(), // filled once the open's client and folder are known
+        clean_score: m["headers"].as_array().and_then(|h| crate::spam::clean_badge(h)),
         tags: tag_chips(m),
     }
 }
@@ -411,6 +413,7 @@ pub struct Reader {
     /// The header's "Unsubscribe" link (a list message): its tooltip.
     pub unsub_tip: Option<String>,
     pub brand_tip: Option<String>,
+    pub show_clean_spam: bool,
     /// The conversation's other messages, oldest first, and whether all are shown.
     pub thread: Vec<ThreadRow>,
     pub thread_all: bool,
@@ -456,6 +459,7 @@ impl Reader {
             banners: Vec::new(),
             unsub_tip: None,
             brand_tip: None,
+            show_clean_spam: false,
             thread: Vec::new(),
             thread_all: false,
             still: None,
@@ -1250,7 +1254,15 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     p.text_right(Face::Ui, m.text_small, date_right, if date_below { from_y + 29.0 } else { y }, &head.date, pal.muted);
     let to_w = if date_below { (date_right - date_w - 8.0 - tx).max(1.0) } else { w - tx - pad };
-    if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, to_w); }
+    let score = head.clean_score.as_deref().filter(|_| rd.show_clean_spam);
+    let score_w = score.map_or(0.0, |s| super::senders::clean_width(p, s));
+    let score = score.filter(|_| to_w >= score_w + 8.0);
+    let text_w = if score.is_some() { (to_w - score_w - 8.0).max(1.0) } else { to_w };
+    let drawn = if head.to.is_empty() { 0.0 }
+        else { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, text_w).min(text_w) };
+    if let Some(score) = score {
+        super::senders::clean_badge(p, cols, tx + drawn + 8.0, from_y + 29.0, score_w, score, look.high_contrast);
+    }
     if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
     // the quick reply bar under the open message (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
     if quick {

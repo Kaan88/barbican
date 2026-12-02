@@ -1113,7 +1113,7 @@ impl Settings {
             }
             "spam" => {
                 out.push(row("section", "", "Spam score", "Shows the spam analysis of a message from its spam headers."));
-                out.push(toggle("spam.showClean", "Show for clean mail too", "When off, the badge only appears on suspicious or spam mail.", cfg.show_clean_spam));
+                out.push(toggle("spam.showClean", "Show for clean mail too", "Show a small spam score badge on clean mail. Spam and suspicious warnings still appear.", cfg.show_clean_spam));
             }
             _ => {
                 out = self.schema_rows(tab);
@@ -1260,7 +1260,7 @@ impl Settings {
             "ai.memoryText" => { Config::set_memory(value.as_str().unwrap_or("")); return; }
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
-            "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(true)); return; }
+            "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(false)); return; }
             "desktop.renderMode" => cfg.render_mode = crate::ai::render_mode_of(value.as_i64().unwrap_or(0)),
             // Bulwark's list is an array of lower-cased addresses; the page edits it as text
             "trustedSenders" => {
