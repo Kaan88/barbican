@@ -3266,6 +3266,8 @@ impl App for Shell {
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
                     Some(t) => {
                         if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
+                        // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
+                        if let Target::Part(_) = t { self.focus.focus(Fid::Reader); }
                         self.pressed = Some(t);
                     }
                     None => {
