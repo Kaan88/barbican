@@ -28,6 +28,25 @@ pub(super) struct AdminUi {
     hold: bool,
 }
 
+/// A held Enter, Space or Delete (a key repeat): the admin view takes it and does nothing.
+fn held_answer(name: Option<&KeyName>, repeat: bool) -> bool {
+    repeat && matches!(name, Some(KeyName::Enter | KeyName::Delete | KeyName::Space))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_keys_never_answer() {
+        assert!(held_answer(Some(&KeyName::Enter), true));
+        assert!(held_answer(Some(&KeyName::Delete), true));
+        assert!(!held_answer(Some(&KeyName::Enter), false), "the first press answers");
+        assert!(!held_answer(Some(&KeyName::Down), true), "a held arrow still moves");
+        assert!(!held_answer(None, true));
+    }
+}
+
 /// What a load brought.
 enum Loaded { Dash(Vec<crate::dashboard::DashRow>, String), Table(crate::admin::AdminPage) }
 
@@ -47,7 +66,8 @@ impl Shell {
     /// Reads again whether an admin key is kept (a session came up, Settings closed). Without
     /// one the view and the rail's button go.
     pub(super) fn admin_recheck(&mut self) {
-        self.admin.key = matches!(self.session, Session::Live { .. }) && !crate::admin::key().is_empty();
+        // the key for this session's own server and account, as every request reads it
+        self.admin.key = match &self.session { Session::Live { client, .. } => !crate::admin::key_for(client).is_empty(), _ => false };
         if !self.admin_on() {
             self.admin.page = None;
             if self.view == RailItem::Admin { self.view = RailItem::Mail; }
@@ -66,8 +86,9 @@ impl Shell {
 
     /// The rail's Admin.
     pub(super) fn open_admin(&mut self) {
-        if !self.admin_on() { return; }
+        // leaving Settings reads the key again: it may have just been removed there
         self.leave_settings();
+        if !self.admin_on() { return; }
         self.view = RailItem::Admin;
         self.search.clear();
         self.status.clear();
@@ -142,7 +163,7 @@ impl Shell {
                 // the dashboard's status line: no metrics, or why there are none (the layout stays)
                 let failed = !info.is_empty() && !info.starts_with("No metrics");
                 p.set_dash(rows, if failed { String::new() } else { info.clone() });
-                if failed { p.error = Some(info); }
+                if failed { p.set_error(info); }
             }
             Ok(Loaded::Table(t)) => p.set_table(t),
             Err(e) => p.set_error(e),
@@ -192,8 +213,10 @@ impl Shell {
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         sh.status = match res { Ok(()) => "Message deleted from the queue".into(), Err(e) => format!("Could not delete the message: {e}") };
+                        // the queue is read again even when the view was left meanwhile, so a
+                        // deleted row never stays on it
                         if let Some(p) = sh.admin.page.as_mut() { p.sel = None; }
-                        if sh.view == RailItem::Admin { sh.admin_load(); }
+                        if sh.admin.page.is_some() { sh.admin_load(); }
                         cx.request_redraw_all();
                     });
                 });
@@ -280,6 +303,9 @@ impl Shell {
                 if page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
             }
+            // a held Enter or Delete repeats: never a second answer (it would run an action or
+            // delete a queued message), as the other dialogs and chord keys have it
+            Event::Key(ref k) if (modal || keys_here || side_keys) && held_answer(k.name.as_ref(), k.repeat) => return true,
             Event::Key(ref k) if modal => {
                 let Some(name) = k.name.clone() else { return true };
                 page.dialog_key(&name, k.mods, k.text.as_deref())

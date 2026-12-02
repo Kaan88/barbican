@@ -29,6 +29,7 @@ use mdshared_ui::table::{self, Align, Column, Table};
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::theme::Palette;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// The mockup's sizes (docs/mockups/admin.html).
 pub const HEAD_H: f32 = 52.0;
@@ -45,6 +46,11 @@ const GUTTER: f32 = 44.0;
 const BAR_PITCH: f32 = 22.0;
 const XL_H: f32 = 20.0;
 const DIALOG_W: f32 = 460.0;
+/// A second Delete closer than this to the first is the same gesture (the composer's
+/// `DISCARD_SEPARATE`).
+pub const DELETE_SEPARATE: Duration = Duration::from_millis(300);
+/// How long a delete stays asked (the composer's `DISCARD_ARM`).
+pub const DELETE_ARM: Duration = Duration::from_secs(4);
 const FORM_W: f32 = 560.0;
 /// A row of the action form: label 16, 8, field 28, 10.
 const FIELD_PITCH: f32 = 62.0;
@@ -218,6 +224,9 @@ pub struct Page {
     pub sel: Option<usize>,
     /// The queued message a first Delete asked about.
     pub confirm: Option<String>,
+    /// When the delete was asked about: a second Delete closer than [`DELETE_SEPARATE`] is the
+    /// same gesture (ignored), one after [`DELETE_ARM`] asks again.
+    armed_at: Option<Instant>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     pointer: (f32, f32),
@@ -234,7 +243,7 @@ impl Page {
         Page {
             nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
             loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
-            scroll: 0.0, content_h: 0.0, body: Rect::default(), sel: None, confirm: None, hover: None, pressed: None, pointer: (0.0, 0.0),
+            scroll: 0.0, content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
             hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], tbl: Table::new(vec![]), tbl_for: String::new(),
         }
     }
@@ -277,7 +286,8 @@ impl Page {
 
     pub fn set_error(&mut self, e: String) {
         self.loading = false;
-        self.error = Some(e);
+        // an error can carry the server's words: one clean line
+        self.error = Some(admin::clean_cell(&e));
     }
 
     pub fn popup_open(&self) -> bool { self.dialog.is_some() }
@@ -328,6 +338,9 @@ impl Page {
                 if clicks >= 2 && self.nav.section() == "actions" { return self.open_action(i); }
                 Act::Redraw
             }
+            // the further clicks of a double or triple click are not presses of their own: they
+            // never confirm a delete, run an action or answer the dialog the first click opened
+            Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls if clicks > 1 => Act::None,
             Hit::Run(i) => { self.sel = Some(i); self.open_action(i) }
             Hit::Delete(i) => { self.sel = Some(i); self.delete_selected() }
             Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) => Act::None,
@@ -359,15 +372,25 @@ impl Page {
     }
 
     /// Delete on the selected queued message: the first asks, the second (the same message, the
-    /// very next press or key) deletes.
-    pub fn delete_selected(&mut self) -> Act {
+    /// very next press or key, at least [`DELETE_SEPARATE`] and at most [`DELETE_ARM`] later)
+    /// deletes.
+    pub fn delete_selected(&mut self) -> Act { self.delete_selected_at(Instant::now()) }
+
+    pub fn delete_selected_at(&mut self, now: Instant) -> Act {
         if self.nav.section() != "queue" { return Act::None; }
         let Some(r) = self.sel.and_then(|i| self.table.rows.get(i)).cloned() else { return Act::None };
         if self.confirm.as_deref() == Some(r.id.as_str()) {
-            self.confirm = None;
-            return Act::Delete(r.id);
+            let since = self.armed_at.map_or(DELETE_ARM, |t| now.saturating_duration_since(t));
+            // the same press or key bouncing: not a second answer
+            if since < DELETE_SEPARATE { return Act::None; }
+            if since < DELETE_ARM {
+                self.confirm = None;
+                self.armed_at = None;
+                return Act::Delete(r.id);
+            }
         }
         self.confirm = Some(r.id.clone());
+        self.armed_at = Some(now);
         let to = r.c1.split(", ").next().unwrap_or("").to_string();
         Act::Say(format!("Delete the message to {to} for good? Press Delete again to confirm."))
     }
@@ -633,7 +656,9 @@ impl Page {
         let clip = p.clip(body);
         let mut y = body.y - self.scroll;
         let skel = self.loading.then_some(self.skel).flatten();
-        let rows = if self.loading || self.dash.is_empty() { skeleton_layout(self.nav) } else { self.dash.clone() };
+        // the rows are lent out for the frame (put back below), not copied every frame
+        let lent = !(self.loading || self.dash.is_empty());
+        let rows = if lent { std::mem::take(&mut self.dash) } else { skeleton_layout(self.nav) };
         for (ri, row) in rows.iter().enumerate() {
             let total_w: f32 = row.cols.iter().map(|c| c.weight).sum::<f32>().max(0.01);
             let avail = inner_w - GAP * (row.cols.len().saturating_sub(1)) as f32;
@@ -668,6 +693,7 @@ impl Page {
         }
         self.content_h = (y + self.scroll - body.y - GAP + PAD).max(0.0);
         p.restore(clip);
+        if lent { self.dash = rows; }
         // the hover's crosshair and tooltip, over everything
         if let (Some(Hit::Plot(gi)), false) = (self.hover, self.loading) {
             if let Some(g) = self.geo.get(gi).copied() {
@@ -926,7 +952,7 @@ impl Page {
         }
         let chip_col = self.chip_col();
         let section = self.nav.section();
-        let rows = if self.loading { vec![] } else { self.table.rows.clone() };
+        let rows = if self.loading { vec![] } else { std::mem::take(&mut self.table.rows) };
         for (i, row) in rows.iter().enumerate() {
             let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * ROW_PITCH - self.scroll, area.w - 8.0, ROW_H);
             if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
@@ -977,6 +1003,8 @@ impl Page {
             }
         }
         p.restore(clip);
+        // the rows lent out for the frame go back
+        if !self.loading { self.table.rows = rows; }
         let h = self.content_h_table();
         self.draw_scroll(p, &pal, area, h);
     }
@@ -1233,8 +1261,17 @@ mod tests {
         let mut p = queue_page();
         p.sel = Some(0);
         let id = p.table.rows[0].id.clone();
-        assert!(matches!(p.key(&KeyName::Delete, Mods::default()), Act::Say(s) if s.contains("Press Delete again")));
-        assert_eq!(p.key(&KeyName::Delete, Mods::default()), Act::Delete(id.clone()));
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert!(matches!(p.delete_selected_at(t0), Act::Say(s) if s.contains("Press Delete again")));
+        // the same gesture bouncing (a held key, a double click) is not the second answer
+        assert_eq!(p.delete_selected_at(ms(100)), Act::None);
+        assert_eq!(p.confirm.as_deref(), Some(id.as_str()));
+        assert_eq!(p.delete_selected_at(ms(600)), Act::Delete(id.clone()));
+        // asked too long ago: asked again
+        assert!(matches!(p.delete_selected_at(ms(1000)), Act::Say(_)));
+        assert!(matches!(p.delete_selected_at(ms(1000 + 4100)), Act::Say(_)));
+        assert_eq!(p.delete_selected_at(ms(1000 + 4100 + 500)), Act::Delete(id.clone()));
         // any other key between the two asks again
         assert!(matches!(p.key(&KeyName::Delete, Mods::default()), Act::Say(_)));
         p.key(&KeyName::Down, Mods::default());
@@ -1254,6 +1291,25 @@ mod tests {
         q.sel = Some(0);
         assert_eq!(q.delete_selected(), Act::None);
         assert_eq!(q.delete_selected(), Act::None);
+    }
+
+    #[test]
+    fn extra_clicks_never_confirm_or_run() {
+        // the trash button: a double click's second press does not delete
+        let mut p = queue_page();
+        p.hits = vec![(Hit::Delete(0), Rect::new(0.0, 0.0, 20.0, 20.0))];
+        assert!(matches!(p.press(5.0, 5.0, 1), Act::Say(_)));
+        assert_eq!(p.press(5.0, 5.0, 2), Act::None);
+        assert!(p.confirm.is_some(), "still asked, not deleted");
+        // a triple click that opened an action's dialog does not answer it
+        let mut a = Page::new();
+        a.go(Nav::Sec(7), "");
+        a.set_table(admin::actions_page());
+        a.open_action(1);
+        a.dlg_hits = vec![(Hit::DlgOk, Rect::new(0.0, 0.0, 20.0, 20.0))];
+        assert_eq!(a.press(5.0, 5.0, 3), Act::None);
+        assert_eq!(a.dialog.as_ref().map(|d| d.stage()), Some("confirm"));
+        assert!(matches!(a.press(5.0, 5.0, 1), Act::Run(..)));
     }
 
     #[test]

@@ -148,7 +148,11 @@ impl Shell {
             Act::Server(key, value) => self.settings_server_edit(&key, value),
             Act::None | Act::Unused => {}
             Act::Redraw => {}
-            Act::Applied(key) => self.settings_applied(cx, &key),
+            Act::Applied(key) => {
+                // the rail's Admin follows the admin key at once
+                if key == "admin.key" { self.admin_recheck(); }
+                self.settings_applied(cx, &key)
+            }
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
             Act::Say(s) => self.status = s,
             Act::Button(key) => self.settings_button(cx, &key),
