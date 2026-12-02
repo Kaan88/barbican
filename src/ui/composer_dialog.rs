@@ -1,8 +1,8 @@
 //! Modal forms owned by the open composer.
-use chrono::{DateTime, Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use mdshared_ui::{
     controls::field::{self, FramedField},
-    datepicker::{Calendar, CalendarHit, CalendarOutcome, Date},
+    datepicker::{self, Calendar, CalendarHit, CalendarOutcome, Date, DatePicker, Labels, Outcome, Time, TimeList},
     gfx::{mix, Face, Painter, Rect},
     host::{Button, Cx, Event},
     keys::KeyName,
@@ -20,7 +20,14 @@ const PICK_PAGE: usize = 6;
 const MONDAY: u8 = 0;
 
 enum Kind {
-    Schedule { calendar: Calendar, today: Date, presets: Vec<(&'static str, String, DateTime<Local>)>, selected: Option<usize>, max: u64 },
+    Schedule {
+        calendar: Calendar,
+        today: Date,
+        presets: Vec<(&'static str, String, DateTime<Local>)>,
+        selected: Option<usize>,
+        max: u64,
+        clock: Box<DatePicker>,
+    },
     Templates(Option<Result<Vec<Value>, String>>),
     Fill(Value),
     Save,
@@ -53,6 +60,7 @@ enum Control {
     Preset(usize),
     Custom,
     Calendar,
+    Time,
     CalendarHit(CalendarHit),
 }
 
@@ -76,6 +84,9 @@ pub struct Dialog {
     hover: Option<Control>,
     parts: Vec<(Control, Rect)>,
     stops: Vec<Control>,
+    picker_rect: Rect,
+    window: Rect,
+    pointer: (f32, f32),
 }
 
 fn toolkit_date(date: NaiveDate) -> Date { Date::new(date.year(), date.month() as u8, date.day() as u8).unwrap() }
@@ -85,6 +96,7 @@ impl Dialog {
         Self {
             kind, fields, error: String::new(), page: 0, focus, keyboard: false,
             pressed: None, hover: None, parts: Vec::new(), stops: Vec::new(),
+            picker_rect: Rect::default(), window: Rect::default(), pointer: (0.0, 0.0),
         }
     }
 
@@ -93,10 +105,13 @@ impl Dialog {
         let today = toolkit_date(now.date_naive());
         let calendar = Calendar::new(Some(toolkit_date(initial.date_naive())), today);
         let h12 = crate::settings::h12();
-        Self::new(Kind::Schedule { calendar, today, presets: crate::schedule::preset_rows(now, h12), selected: None, max }, vec![
-            Input::new("Date", &initial.format("%Y-%m-%d").to_string(), "mdmail.field.schedule-date"),
-            Input::new("Time", &crate::cal_fmt::DateFmt::current().time(initial.naive_local()), "mdmail.field.schedule-time"),
-        ], Control::Cancel)
+        let clock = DatePicker::new(None)
+            .with_time(Time::new(initial.hour() as u8, initial.minute() as u8).unwrap())
+            .with_time_list(TimeList::new().with_twelve_hour(h12));
+        Self::new(Kind::Schedule {
+            calendar, today, presets: crate::schedule::preset_rows(now, h12), selected: None, max,
+            clock: Box::new(clock),
+        }, vec![Input::new("Date", &initial.format("%Y-%m-%d").to_string(), "mdmail.field.schedule-date")], Control::Cancel)
     }
 
     pub fn templates() -> Self { Self::new(Kind::Templates(None), Vec::new(), Control::Cancel) }
@@ -128,6 +143,20 @@ impl Dialog {
             Kind::Fill(_) => "Fill in template",
             Kind::Save => "Save as template",
         }
+    }
+
+    pub fn time_list_open(&self) -> bool {
+        matches!(&self.kind, Kind::Schedule { clock, .. } if clock.time_list_open())
+    }
+
+    pub fn custom_time(&self) -> Option<String> {
+        let Kind::Schedule { clock, .. } = &self.kind else { return None };
+        let time = clock.time()?;
+        Some(format!("{:02}:{:02}", time.hour(), time.minute()))
+    }
+
+    pub fn close_time_list(&mut self) {
+        if let Kind::Schedule { clock, .. } = &mut self.kind { clock.close(); }
     }
 
     fn values(&self) -> HashMap<String, String> {
@@ -187,18 +216,57 @@ impl Dialog {
                 }
                 Kind::Schedule { presets, selected, max, .. } => {
                     let preset = selected.and_then(|i| presets.get(i).map(|p| p.2));
-                    match crate::schedule::chosen(preset, self.fields[0].field.text(), self.fields[1].field.text(), *max, Local::now()) {
+                    let time = self.custom_time().unwrap_or_default();
+                    match crate::schedule::chosen(preset, self.fields[0].field.text(), &time, *max, Local::now()) {
                         Ok(when) => Action::SendAt(when.timestamp_millis()),
                         Err(error) => { self.error = error.into(); Action::Stay }
                     }
                 }
                 Kind::Templates(_) => Action::Stay,
             },
-            Control::Field(_) | Control::Calendar => Action::Stay,
+            Control::Field(_) | Control::Calendar | Control::Time => Action::Stay,
         }
     }
 
+    fn time_event(&mut self, event: &Event) -> bool {
+        let Kind::Schedule { clock, today, selected, .. } = &mut self.kind else { return false };
+        let open = clock.time_list_open();
+        let time_rect = clock.parts(self.picker_rect).1.unwrap_or_default();
+        let out = match event {
+            Event::PointerMove { x, y } if open => {
+                clock.time_list_pointer(*x, *y);
+                return true;
+            }
+            Event::Wheel { dy, .. } if open => {
+                clock.time_list_wheel(self.pointer.0, self.pointer.1, -*dy);
+                return true;
+            }
+            Event::Press { x, y, button: Button::Left, clicks, .. } if open || time_rect.contains(*x, *y) => {
+                if *clicks != 1 { return true; }
+                self.focus = Control::Time;
+                self.keyboard = false;
+                clock.press(self.picker_rect, self.window, *x, *y, *today, &Labels::english())
+            }
+            Event::Key(key) if open || self.focus == Control::Time => {
+                let Some(k) = key.name.as_ref() else { return open };
+                if key.repeat && matches!(k, KeyName::Enter | KeyName::Space | KeyName::Escape) { return true; }
+                self.keyboard = true;
+                let out = clock.time_key_in(k, key.mods, self.picker_rect);
+                if open && *k != KeyName::Tab && out == Outcome::Unused { return true; }
+                out
+            }
+            _ => return false,
+        };
+        if out == Outcome::Changed {
+            *selected = None;
+            self.error.clear();
+        }
+        out != Outcome::Unused
+    }
+
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Action {
+        if let Event::PointerMove { x, y } = event { self.pointer = (*x, *y); }
+        if self.time_event(event) { return Action::Stay; }
         for (i, f) in self.fields.iter_mut().enumerate().filter(|(_, f)| f.rect.w > 0.0) {
             match f.field.on_event(cx, &mut f.input, f.rect, self.focus == Control::Field(i), event) {
                 FieldOutcome::Focus => { self.focus = Control::Field(i); self.keyboard = false; return Action::Stay; }
@@ -265,6 +333,7 @@ impl Dialog {
             Kind::Fill(_) => ("Fill in template", 404.0, "Insert"),
             Kind::Save => ("Save as template", 190.0, "Save"),
         };
+        self.window = window;
         let card = overlay::dialog_card(560.0f32.min(window.w - 20.0), height, window.w, window.h);
         overlay::draw_backdrop(p, pal, window.w, window.h);
         let foot = elevation::dialog_card(p, pal, card);
@@ -286,16 +355,15 @@ impl Dialog {
                 }
                 let custom = Rect::new(x, y + 27.0 + presets.len() as f32 * 42.0, left_w, 40.0);
                 let date = self.fields[0].field.text();
-                let time = self.fields[1].field.text();
-                let detail = crate::schedule::parse_local(date, time).map(|at|
+                let time = self.custom_time().unwrap_or_default();
+                let detail = crate::schedule::parse_local(date, &time).map(|at|
                     crate::cal_fmt::DateFmt::current().stamp(at.naive_local(), false, true)
                 ).unwrap_or_default();
                 self.row(p, pal, custom, Control::Custom, "Custom", &detail, selected.is_none());
                 let cx = x + left_w + 20.0;
                 let right_w = w - left_w - 20.0;
                 self.month(p, pal, Rect::new(cx, y + 29.0, right_w, 230.0), calendar, today, hc);
-                self.draw_field(p, pal, 0, Rect::new(cx, y + 284.0, right_w * 0.55 - 4.0, 32.0), hc);
-                self.draw_field(p, pal, 1, Rect::new(cx + right_w * 0.55 + 4.0, y + 284.0, right_w * 0.45 - 4.0, 32.0), hc);
+                self.schedule_fields(p, pal, Rect::new(cx, y + 284.0, right_w, 32.0), hc);
                 let zone = if cfg!(windows) { "Windows" } else { "system" };
                 p.text(Face::Ui, 11.0, cx, y + 329.0, &format!("In the {zone} time zone"), pal.muted, right_w);
             }
@@ -346,6 +414,22 @@ impl Dialog {
         for f in self.fields.iter_mut().filter(|f| f.rect.w > 0.0) {
             f.input.draw_menu(p, pal, window);
         }
+        if let Kind::Schedule { clock, .. } = &mut self.kind { datepicker::draw_time_list(p, pal, clock, window); }
+    }
+
+    fn schedule_fields(&mut self, p: &mut Painter, pal: &Palette, r: Rect, hc: bool) {
+        self.picker_rect = r;
+        let Kind::Schedule { clock, .. } = &mut self.kind else { return };
+        let (date_r, Some(time_r)) = clock.parts(r) else { return };
+        p.text(Face::Ui, 12.0, time_r.x, time_r.y - 8.0, "Time", pal.muted, time_r.w);
+        let clip = p.clip(time_r);
+        datepicker::draw(p, pal, r, clock, &Labels::english(), datepicker::Look {
+            time_focused: self.focus == Control::Time, ring: self.keyboard, high_contrast: hc,
+            ..Default::default()
+        });
+        p.restore(clip);
+        self.draw_field(p, pal, 0, date_r, hc);
+        self.register(Control::Time, time_r, true);
     }
 
     fn draw_field(&mut self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, hc: bool) {
@@ -435,5 +519,41 @@ impl Dialog {
         self.ring(p, pal, c, r);
         self.register(c, r, true);
         *right -= w + 8.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::{host::KeyPress, keys::Mods};
+
+    fn key(dialog: &mut Dialog, name: KeyName, repeat: bool) -> bool {
+        dialog.time_event(&Event::Key(KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat }))
+    }
+
+    #[test]
+    fn schedule_time_list_picks_a_quarter_or_accepts_an_arbitrary_minute() {
+        let mut dialog = Dialog::schedule(Local::now(), 7 * 86400);
+        dialog.focus = Control::Time;
+        dialog.picker_rect = Rect::new(620.0, 490.0, 225.0, 32.0);
+        dialog.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let starting_time = dialog.custom_time();
+        assert!(key(&mut dialog, KeyName::Enter, false));
+        assert!(dialog.time_list_open());
+        assert!(key(&mut dialog, KeyName::Enter, true));
+        assert!(dialog.time_list_open());
+        key(&mut dialog, KeyName::Down, false);
+        key(&mut dialog, KeyName::Enter, false);
+        assert!(!dialog.time_list_open());
+        assert_ne!(dialog.custom_time(), starting_time);
+        assert!(dialog.custom_time().unwrap().ends_with(":15"));
+
+        key(&mut dialog, KeyName::Left, false);
+        for digit in ['1', '1', '2', '3'] { key(&mut dialog, KeyName::Char(digit), false); }
+        assert_eq!(dialog.custom_time().as_deref(), Some("11:23"));
+        key(&mut dialog, KeyName::Enter, false);
+        assert!(key(&mut dialog, KeyName::Escape, false));
+        assert!(!dialog.time_list_open());
+        assert_eq!(dialog.custom_time().as_deref(), Some("11:23"));
     }
 }

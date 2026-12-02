@@ -755,6 +755,7 @@ impl Shell {
         self.go_armed = None;
         let Some(k) = self.composer.as_mut() else { return false };
         if let Some(dialog) = k.dialog.as_mut() {
+            if matches!(event, Event::Focus(false) | Event::Resize { .. } | Event::Scale(_)) { dialog.close_time_list(); }
             if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
             let action = dialog.event(cx, event);
             self.composer_dialog_action(cx, action);
@@ -1779,7 +1780,9 @@ impl Shell {
                     "selection": k.body.selected_text(),
                     "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
-                    "dialog": k.dialog.as_ref().map(Dialog::title), "priority": k.priority,
+                    "dialog": k.dialog.as_ref().map(Dialog::title),
+                    "time_list": k.dialog.as_ref().is_some_and(Dialog::time_list_open),
+                    "custom_time": k.dialog.as_ref().and_then(Dialog::custom_time), "priority": k.priority,
                     "classification": k.classification.map(crate::classification::Label::name),
                     "mentions": k.mention.as_ref().map(|m| m.list.iter().map(|x| &x.label).collect::<Vec<_>>()),
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
