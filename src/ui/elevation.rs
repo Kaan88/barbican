@@ -25,14 +25,12 @@ pub const LOW: f32 = 1.0;
 pub const MID: f32 = 1.0;
 /// A panel over a dimmed window (the pickers).
 pub const HIGH: f32 = 1.0;
-/// The inline composer card on a light page: drawn at .4 of the old strength, which the old
-/// truncating shadow made about half as dark as the shadow at 1 (and the whole of it on a dark
-/// page, [`CARD_DARK`]); the toolkit's exact shadow at these factors keeps that look.
-/// RE-MEASURE at the toolkit's shadow fix batch (a strength other than 1 changes curve there):
-/// the test `the_toolkit_shadow_matches_the_box_share_mdmail_drew` says whether 0.5 still holds.
-pub const CARD: f32 = 0.5;
-/// The inline composer card on a dark page (see [`CARD`]).
-pub const CARD_DARK: f32 = 1.0;
+/// The inline composer card: .4 of the old strength. Since toolkit #195 a strength other than 1
+/// draws as the old shadow did at it, and the global scale takes its share of that: at
+/// `SHADOW_SCALE` this is 98% of the box share mdmail drew (measured 2026-12-03: light 0.337 of
+/// the shadow at 1 against 0.343, dark 0.681 against 0.694 on #202020), on both themes with one
+/// number again (at 752c30a it took 0.5 light / 1.0 dark).
+pub const CARD: f32 = 0.4;
 /// A menu (`menu::Look::shadow_strength`, the plain shadow).
 pub const MENU: f32 = 1.0;
 
@@ -51,7 +49,7 @@ pub fn low(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radiu
 pub fn mid(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, MID); }
 pub fn high(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, HIGH); }
 /// The inline composer card's shadow.
-pub fn card(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, if dark { CARD_DARK } else { CARD }); }
+pub fn card(p: &mut Painter, r: Rect, radius: f32, dark: bool) { cast(p, r, radius, dark, CARD); }
 
 /// A dialog card: the toolkit's card, footer and shadow (twice on a dark page), at the global
 /// scale. Returns the footer rectangle.
@@ -93,7 +91,7 @@ mod tests {
     #[test]
     fn every_shadow_is_a_factor_of_the_old_one_and_the_scale_is_the_one_knob() {
         assert!((0.0..=1.0).contains(&SHADOW_SCALE));
-        for k in [LOW, MID, HIGH, CARD, CARD_DARK, MENU] { assert!(k > 0.0 && k <= 1.0); }
+        for k in [LOW, MID, HIGH, CARD, MENU] { assert!(k > 0.0 && k <= 1.0); }
         // the toolkit scales a menu's own shadow by its global knob: no second SHADOW_SCALE here
         assert_eq!(menu_look().shadow_strength, MENU);
         assert!(menu_look().shadow && !menu_look().soft_shadow);
@@ -154,23 +152,31 @@ mod tests {
         }
     }
 
-    /// The toolkit's exact scale gives what mdmail's own box share gave (measured 2026-12-02:
-    /// light 0.708 against 0.701 of the shadow at 1, dark 0.688-0.693 against 0.701-0.757; the
-    /// composer card in light 14284 against 14260, in dark 14520 against 14660; a dark dialog's
-    /// double shadow 98%): dropping the box share changes no shadow by more than a few percent.
+    /// The toolkit's shadow at a strength `k` under the global scale gives what mdmail's own box
+    /// share gave at that `k` (the look shipped before v30-pin). Measured on 0ac7189 (toolkit
+    /// #195: a strength other than 1 draws the old shadow at it, the scale takes its share), as a
+    /// share of the box share, light bg 233 / 255 and dark bg 32 / 46:
+    /// popup (1): 1.009 / 1.009, 0.981 / 0.915; card (.4): 0.981 everywhere; menu soft (.5):
+    /// 0.981 everywhere; menu strong (2): 0.964 / 0.987, 0.917 / 0.947. A dark dialog's double
+    /// shadow 98%. Light 0.708 of the shadow at 1 at the scale, dark 0.688-0.693.
     #[test]
     fn the_toolkit_shadow_matches_the_box_share_mdmail_drew() {
         let close = |a: i64, b: i64, tol: f32, what: &str| {
             let r = a as f32 / b as f32;
             assert!((r - 1.0).abs() <= tol, "{what}: toolkit {a}, box share {b} ({r})");
         };
+        // (strength, what it is, tolerance): the popup step, the composer card, the menuShadow
+        // setting's soft and strong (`Shell::shadow_strength`)
+        let steps = [(MID, "popup", 0.03), (CARD, "card", 0.03), (0.5, "menu soft", 0.03), (2.0, "menu strong", 0.09)];
         for (dark, bgs) in [(false, LIGHT), (true, DARK)] {
-            for bg in bgs[..2].iter().copied() {
-                close(under(SHADOW_SCALE, bg, |p, r| mid(p, r, 8.0, dark)), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, 1.0, SHADOW_SCALE)), 0.03, &format!("popup dark {dark} bg {bg}"));
-                // the composer card: the old .4 step, at the factors that keep its look
-                close(under(SHADOW_SCALE, bg, |p, r| card(p, r, 8.0, dark)), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, 0.4, SHADOW_SCALE)), 0.03, &format!("card dark {dark} bg {bg}"));
+            for bg in [bgs[0], bgs[1]] {
+                for (k, what, tol) in steps {
+                    close(under(SHADOW_SCALE, bg, |p, r| p.shadow_with(r, 8.0, dark, k)), darkness(bg, |p, r| old_cast(p, r, 8.0, dark, k, SHADOW_SCALE)), tol, &format!("{what} dark {dark} bg {bg}"));
+                }
             }
         }
+        // the composer card as drawn
+        close(under(SHADOW_SCALE, 233, |p, r| card(p, r, 8.0, false)), darkness(233, |p, r| old_cast(p, r, 8.0, false, CARD, SHADOW_SCALE)), 0.03, "card()");
         // a dialog's shadow, twice on a dark page (the toolkit's dialog card and mdmail's old one)
         for bg in DARK {
             // the toolkit's dialog card casts its shadow twice on a dark page, under its frame
@@ -178,6 +184,19 @@ mod tests {
             let old = darkness(bg, |p, r| { old_cast(p, r, 10.0, true, 1.0, SHADOW_SCALE); old_cast(p, r, 10.0, true, 1.0, SHADOW_SCALE); });
             close(tk, old, 0.07, &format!("dialog bg {bg}"));
         }
+    }
+
+    /// A strength other than 1 is the old shadow at it, the scale on top (toolkit #195): the
+    /// card's .4 is about half the shadow at 1 in light and nearly all of it on a dark page, as it
+    /// always was; strong (2) is darker than normal on both.
+    #[test]
+    fn strengths_keep_their_old_shape_under_the_scale() {
+        let share = |dark: bool, bg: u8, k: f32| under(SHADOW_SCALE, bg, |p, r| p.shadow_with(r, 8.0, dark, k)) as f32 / under(1.0, bg, |p, r| p.shadow_with(r, 8.0, dark, 1.0)) as f32;
+        let card_light = share(false, 233, CARD);
+        assert!((card_light - 0.337).abs() < 0.02, "{card_light}");
+        let card_dark = share(true, 32, CARD);
+        assert!((card_dark - 0.681).abs() < 0.02, "{card_dark}");
+        assert!(share(false, 233, 2.0) > share(false, 233, 1.0) && share(true, 32, 2.0) > share(true, 32, 1.0));
     }
 
     #[test]

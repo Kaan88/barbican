@@ -1480,8 +1480,9 @@ impl Shell {
     }
 
     /// "none", "soft", "normal" or "strong" as the toolkit's shadow strength (1 is its own).
-    /// RE-MEASURE soft (0.5) and strong (2.0) at the toolkit's shadow fix batch: a strength
-    /// other than 1 takes another curve there.
+    /// Measured on toolkit 0ac7189 (#195: a strength other than 1 draws the old shadow at it, the
+    /// global scale on top): soft and strong are 98% and 92-99% of the box share mdmail drew for
+    /// them before v30-pin (`elevation` tests), so the mapping stays.
     fn shadow_strength(name: &str) -> f32 {
         match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
     }

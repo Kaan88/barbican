@@ -1516,6 +1516,16 @@ mod tests {
         assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
         // nothing left to redo: Ctrl+Y goes on
         assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::None);
+        // a caret move ends a typing step, even when it comes back: "a", Left, Right, "b", then
+        // Ctrl+Z takes only the "b" (toolkit #199 D13)
+        p.edit.as_mut().unwrap().field.field_mut().set_text("");
+        p.key(&KeyName::Char('a'), Mods::default(), Some("a"));
+        p.key(&KeyName::Left, Mods::default(), None);
+        p.key(&KeyName::Right, Mods::default(), None);
+        p.key(&KeyName::Char('b'), Mods::default(), Some("b"));
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "ab");
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Redraw);
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "a");
     }
 
     #[test]

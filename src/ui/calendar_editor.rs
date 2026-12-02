@@ -1629,6 +1629,17 @@ mod tests {
         assert!(e.start.time_list_open());
         k(&mut e, KeyName::Escape);
         assert!(!e.start.time_list_open(), "Escape closes the list, not the editor");
+        // the time changing under an open list closes it (toolkit #194: no stale pick)
+        k(&mut e, KeyName::Enter);
+        assert!(e.start.time_list_open());
+        e.start.set_time(Some(Time::new(11, 0).unwrap()));
+        assert!(!e.start.time_list_open(), "a new time closes the list");
+        // and the all-day switch (the time goes) closes the end's list
+        e.focus = Foc::EndTime;
+        k(&mut e, KeyName::Enter);
+        assert!(e.end.time_list_open());
+        e.end.set_time(None);
+        assert!(!e.end.time_list_open());
     }
 
     fn people() -> Rc<Sources> {
