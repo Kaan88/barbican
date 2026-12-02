@@ -325,6 +325,9 @@ impl Editor {
     pub fn duplicate(event: Value, occ: Option<(String, NaiveDateTime, NaiveDateTime)>, cals: &[Value], me: Vec<String>) -> Editor {
         let one = occ.as_ref().is_some_and(|o| !o.0.is_empty());
         let mut e = Editor::edit(event, String::new(), occ, cals, me);
+        // a copy of someone else's meeting starts without its guests (no invitations sent from it
+        // by surprise); a copy of the user's own keeps them
+        if !e.organizer { e.guests.clear(); e.sync_tokens(); }
         let writable = |id: &str| cals.iter().any(|c| c["id"] == id && ce::writable(c, false));
         if e.cals.get(e.cal).is_some_and(|c| !writable(&c.0)) {
             e.cals.remove(e.cal);

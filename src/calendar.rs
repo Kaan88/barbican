@@ -92,12 +92,10 @@ pub fn hex_color(s: &str) -> Option<Color> {
     (s.len() == 6).then(|| u32::from_str_radix(&s, 16).ok()).flatten().map(|v| Color::from_argb_encoded(0xff000000 | v))
 }
 
-/// A colour as the calendar draws it (snapped to the meaning tints as a calendar's own is).
-pub fn shown_color(hex: &str) -> Option<Color> { hex_color(hex).map(snap) }
-
-/// An event's colour of its own (JSCalendar `color`, as `#rrggbb`), as drawn; None: its
+/// An event's colour of its own (JSCalendar `color`, as `#rrggbb`), drawn as the user picked it
+/// (not snapped to the meaning tints, which would make several picks look the same); None: its
 /// calendar's colour.
-pub fn event_color(e: &Value) -> Option<Color> { e["color"].as_str().and_then(shown_color) }
+pub fn event_color(e: &Value) -> Option<Color> { e["color"].as_str().and_then(hex_color) }
 
 /// Bulwark sharedCalendarColorKey: `${localAccount}|${account}|${id}`.
 pub fn shared_color_key(user: &str, account: &str, id: &str) -> String { format!("{user}|{account}|{id}") }

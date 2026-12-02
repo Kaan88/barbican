@@ -87,3 +87,13 @@ kind = "present"
 rect = [955, 55, 1005, 80]
 token = "--accent"
 min = 100
+
+# v28-cal: an event that overlaps nothing keeps the whole day column (Wednesday's Lunch, 12:30,
+# beside no other event; the review found it cut to half width). The mock draws it full width too.
+[[probe]]
+id = "CAL.lone-event-full"
+pkg = "CAL"
+kind = "not-color"
+at = [720, 470]
+token = "--page"
+tol = 3

@@ -40,3 +40,15 @@ token = "--line"
 ctol = 3
 expect = 940
 tol = 1
+
+# v28-cal: the view switcher stays in the Tasks view, Tasks its fifth segment, selected (the
+# review: the tick icon hid the switcher). The mock has no switcher here, so on the mock this
+# looks at the New task button's accent; the probe is the app's.
+[[probe]]
+id = "CAL.tasks-seg"
+pkg = "CAL"
+kind = "present"
+rect = [1176, 58, 1220, 78]
+token = "--accent"
+min = 100
+on_mock = { rect = [70, 52, 170, 72] }

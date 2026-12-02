@@ -242,7 +242,7 @@ pub fn is_overdue(t: &Value, today: NaiveDate) -> bool {
     t["due"].as_str().and_then(parse_local).is_some_and(|d| d.date() < today)
 }
 
-/// "Today", "Tomorrow", "Overdue · 03 Nov", "20 Nov" (+ time; the date as `f` writes it) with a
+/// "Today", "Tomorrow", "Overdue · 3 Nov", "20 Nov" (+ time; the date as `f` writes it) with a
 /// tone (0 dim, 1 today, 2 overdue).
 pub fn due_label(t: &Value, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (String, i32) {
     let Some(due) = t["due"].as_str().and_then(parse_local) else { return (String::new(), 0) };
@@ -1019,7 +1019,7 @@ mod tests {
         let (gb, us) = (crate::cal_fmt::DateFmt::default(), crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::Us, false));
         assert_eq!(due_label(&t("2026-11-16T00:00:00", "needs-action"), today, &gb), ("Today".into(), 1));
         assert_eq!(due_label(&t("2026-11-17T00:00:00", "needs-action"), today, &gb), ("Tomorrow".into(), 0));
-        assert_eq!(due_label(&t("2026-11-03T00:00:00", "needs-action"), today, &gb), ("Overdue · 03 Nov".into(), 2));
+        assert_eq!(due_label(&t("2026-11-03T00:00:00", "needs-action"), today, &gb), ("Overdue · 3 Nov".into(), 2));
         assert_eq!(due_label(&t("2026-11-03T00:00:00", "completed"), today, &us), ("Nov 3".into(), 0));
         assert!(is_overdue(&t("2026-11-15T00:00:00", "in-process"), today));
         assert!(!is_overdue(&t("2026-11-15T00:00:00", "cancelled"), today));

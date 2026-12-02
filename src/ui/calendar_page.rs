@@ -1705,7 +1705,7 @@ impl Page {
                 let cal = self.color_for(&o.calendar);
                 let mut items: Vec<MarkedItem<CtxAct>> = vec![Item::new(CtxAct::Color(id.clone(), None), "Calendar colour").two_line(self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.clone()).unwrap_or_default()).lead(Lead::Round { text: String::new(), fill: cal })];
                 for (name, hex) in EVENT_COLORS {
-                    let fill = crate::calendar::shown_color(hex).map(rgb_of).unwrap_or(cal);
+                    let fill = crate::calendar::hex_color(hex).map(rgb_of).unwrap_or(cal);
                     let label = if own == Some(fill) { format!("{name} (now)") } else { name.to_string() };
                     items.push(Item::new(CtxAct::Color(id.clone(), Some(hex.to_string())), label).two_line("").lead(Lead::Round { text: String::new(), fill }));
                 }
@@ -1984,6 +1984,13 @@ mod tests {
         let f = ed.form();
         assert_eq!((f.title.as_str(), f.start, f.repeat), ("Standup", at, 0));
         assert_eq!(f.calendar, "a", "a read-only calendar's event is copied into one the user can add to");
+        // someone else's meeting: no guests on the copy; the user's own: its guests stay
+        let theirs = serde_json::json!({"id": "m", "title": "Q3", "start": "2026-11-26T09:30:00", "duration": "PT1H", "calendarIds": {"a": true}, "participants": {
+            "o": {"calendarAddress": "mailto:ada@x.org", "roles": {"owner": true, "attendee": true}},
+            "g": {"calendarAddress": "mailto:basil@x.org", "roles": {"attendee": true}},
+            "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}}}});
+        assert!(ced::Editor::duplicate(theirs.clone(), None, &cals, vec!["me@x.org".into()]).form().attendees.is_empty());
+        assert!(!ced::Editor::duplicate(theirs, None, &cals, vec!["ada@x.org".into()]).form().attendees.is_empty());
     }
 
     #[test]

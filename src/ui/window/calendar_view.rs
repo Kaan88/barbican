@@ -387,6 +387,7 @@ impl Shell {
         let cal = self.cal.cals.iter().find(|c| c["id"] == o.calendar.as_str());
         let mut counts = [0usize; 3];
         let mut guests = vec![];
+        let me = self.cal_me();
         if let Some(ps) = master["participants"].as_object() {
             for p in ps.values() {
                 let email = calendar::participant_email(p);
@@ -394,12 +395,13 @@ impl Shell {
                 let (label, tone) = calendar::guest_status(p);
                 let owner = p["roles"]["owner"] == true;
                 match p["participationStatus"].as_str().unwrap_or("needs-action") { "accepted" => counts[0] += 1, "tentative" => counts[1] += 1, "declined" => {}, _ => counts[2] += 1 }
-                guests.push((if owner { format!("{name} (organizer)") } else { name }, label.to_string(), tone));
+                let you = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
+                guests.push((if owner { format!("{name} (organizer)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
         let repeat = master["recurrenceRules"].as_array().and_then(|a| a.first()).map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
-        let mine = if o.kind == 0 { calendar::my_rsvp(master, &self.cal_me()) } else { None };
+        let mine = if o.kind == 0 { calendar::my_rsvp(master, &me) } else { None };
         Some(Details {
             id: id.to_string(), title: o.title.clone(), when: page.fmt.when(o), repeat, location: o.location.clone(),
             calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color: page.ev_colors.get(&o.base).copied().unwrap_or_else(|| page.color_for(&o.calendar)),
@@ -723,7 +725,7 @@ impl Shell {
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }
-                if name == KeyName::Escape && !self.status.is_empty() && !page.modal() { self.status.clear(); cx.request_redraw_all(); return true; }
+                if name == KeyName::Escape && !self.status.is_empty() && !page.modal() && !page.ctx_open() { self.status.clear(); cx.request_redraw_all(); return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if keys_here && page.wants_text() => {

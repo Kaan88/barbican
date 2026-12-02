@@ -1,8 +1,9 @@
 //! How the calendar writes dates and times: one formatter for the head's titles, the agenda's day
 //! headings, the details, the month cells and the task chips, so one screen never mixes
 //! "Thursday 26 November" with "Friday, November 27". It follows General > Date format region
-//! (`dateLocale`: the short forms are `settings::date_pattern`'s, the same the reader and Files
-//! use) and the time format (`timeFormat`). Ranges take an en dash.
+//! (`dateLocale`: the short forms are `settings::date_pattern`'s, the reader's and Files', with
+//! no leading zero on the day, as a calendar writes it) and the time format (`timeFormat`).
+//! Ranges take an en dash.
 use crate::calendar::Occ;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 
@@ -13,6 +14,9 @@ pub enum Region { #[default] Gb, Us, Iso }
 impl Region {
     pub fn of(locale: &str) -> Region { match locale { "en-US" => Region::Us, "iso" => Region::Iso, _ => Region::Gb } }
     fn locale(self) -> &'static str { match self { Region::Gb => "en-GB", Region::Us => "en-US", Region::Iso => "iso" } }
+
+    /// `settings::date_pattern` of this region, the day without a leading zero.
+    fn pattern(self, year: bool, weekday: bool) -> String { crate::settings::date_pattern(self.locale(), year, weekday).replace("%d", "%-d") }
 }
 
 /// The en dash a range is written with, spaced.
@@ -33,13 +37,13 @@ impl DateFmt {
     pub fn time_range(&self, a: NaiveDateTime, b: NaiveDateTime) -> String { format!("{}{DASH}{}", self.time(a), self.time(b)) }
 
     /// "Thu 26 Nov", "Thu Nov 26", "Thu 11-26".
-    pub fn day(&self, d: NaiveDate) -> String { d.format(&crate::settings::date_pattern(self.region.locale(), false, true)).to_string() }
+    pub fn day(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(false, true)).to_string() }
 
     /// "26 Nov", "Nov 26", "11-26".
-    pub fn day_month(&self, d: NaiveDate) -> String { d.format(&crate::settings::date_pattern(self.region.locale(), false, false)).to_string() }
+    pub fn day_month(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(false, false)).to_string() }
 
     /// "26 Nov 2026", "Nov 26, 2026", "2026-11-26".
-    pub fn date(&self, d: NaiveDate) -> String { d.format(&crate::settings::date_pattern(self.region.locale(), true, false)).to_string() }
+    pub fn date(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(true, false)).to_string() }
 
     /// A date without its year when it is in `this_year`: "26 Nov", else "26 Nov 2027".
     pub fn date_near(&self, d: NaiveDate, this_year: i32) -> String { if d.year() == this_year { self.day_month(d) } else { self.date(d) } }
@@ -103,8 +107,8 @@ mod tests {
         assert_eq!((gb.long_day(thu), us.long_day(thu), iso.long_day(thu)), ("Thursday 26 November".into(), "Thursday, November 26".into(), "Thursday 2026-11-26".into()));
         assert_eq!((gb.long_day_year(thu), us.long_day_year(thu)), ("Thursday 26 November 2026".into(), "Thursday, November 26, 2026".into()));
         assert_eq!((gb.day(thu), us.day(thu), iso.day(thu)), ("Thu 26 Nov".into(), "Thu Nov 26".into(), "Thu 11-26".into()));
-        assert_eq!((gb.day_month(d(2026, 11, 3)), us.day_month(d(2026, 11, 3))), ("03 Nov".into(), "Nov 3".into()));
-        assert_eq!((gb.date_near(d(2027, 1, 4), 2026), gb.date_near(d(2026, 1, 4), 2026)), ("04 Jan 2027".into(), "04 Jan".into()));
+        assert_eq!((gb.day_month(d(2026, 11, 3)), us.day_month(d(2026, 11, 3))), ("3 Nov".into(), "Nov 3".into()));
+        assert_eq!((gb.date_near(d(2027, 1, 4), 2026), gb.date_near(d(2026, 1, 4), 2026)), ("4 Jan 2027".into(), "4 Jan".into()));
         let (a, b) = (thu.and_hms_opt(10, 0, 0).unwrap(), thu.and_hms_opt(13, 30, 0).unwrap());
         assert_eq!(gb.time_range(a, b), "10:00 \u{2013} 13:30");
         assert_eq!(us.time_range(a, b), format!("{}{DASH}{}", crate::calendar::fmt_time(a, true), crate::calendar::fmt_time(b, true)));
