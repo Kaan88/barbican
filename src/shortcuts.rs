@@ -297,8 +297,8 @@ pub const MAIL_HELP: &[Section] = &[
     ]),
     // the reader's own keys while it shows a conversation (`window/thread_web.rs`)
     Section("Conversation", &[
-        Entry("n / j", "Next message"),
-        Entry("p / k", "Previous message"),
+        Entry("n", "Next message"),
+        Entry("p", "Previous message"),
         Entry("Enter / o", "Expand or collapse"),
         Entry(";", "Expand all"),
         Entry(":", "Collapse all"),

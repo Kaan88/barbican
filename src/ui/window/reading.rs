@@ -709,6 +709,8 @@ impl Shell {
 
     /// A toolbar button.
     pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        // while the keyboard's ring is on a conversation card, the answers and actions are its
+        if self.ring_tool(cx, t) { return; }
         let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));

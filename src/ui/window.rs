@@ -1990,7 +1990,17 @@ impl Shell {
         }
         // a conversation's keys: the next / previous card, expand or collapse, all (`window/thread_web.rs`)
         if self.conv_key(cx, name, mods) { return; }
+        // the action keys answer or act on the card the ring is on
+        if self.ring_key(cx, name, mods) { return; }
         if self.mail_key(cx, name, mods, false) { return; }
+        // j / k: the next / previous email (as the toolbar's Older / Newer), in a conversation too
+        if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) {
+            match name {
+                KeyName::Char('j') => return self.step_message(cx, true),
+                KeyName::Char('k') => return self.step_message(cx, false),
+                _ => {}
+            }
+        }
         match name {
             KeyName::Backspace if self.reading => self.back_to_list(cx),
             // the page scrolls itself (in a conversation the pane scrolls it)

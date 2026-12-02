@@ -243,8 +243,9 @@ impl Shell {
         if self.reader.conv.is_none() || mods.ctrl || mods.alt { return false; }
         let single = settings::bool_pref("singleKeyShortcuts", true);
         let step = match name {
-            KeyName::Char('j' | 'n') if single => Some(true),
-            KeyName::Char('k' | 'p') if single => Some(false),
+            // n / p walk the messages (Gmail); j / k stay the next / previous email
+            KeyName::Char('n') if single => Some(true),
+            KeyName::Char('p') if single => Some(false),
             _ => None,
         };
         if let Some(fwd) = step {
@@ -272,6 +273,44 @@ impl Shell {
             _ => {}
         }
         cx.request_redraw_all();
+        true
+    }
+
+    /// The card the keyboard's ring is on, when it is not the list's own message: the action keys
+    /// (r, Shift+R, f, e, #, u, s, !) and the toolbar act on it while the ring shows.
+    pub(super) fn ring_card(&self) -> Option<(usize, String)> {
+        let c = self.reader.conv.as_ref().filter(|_| self.reader.kb_focus)?;
+        let crate::ui::thread_view::Entry::Card(i) = c.focus_entry() else { return None };
+        let k = c.cards.get(i).filter(|k| i != c.main && !k.draft)?;
+        Some((i, k.id.clone()))
+    }
+
+    /// A mail key while the ring is on a card: answered or acted on for that message. True: taken.
+    pub(super) fn ring_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) -> bool {
+        if mods.ctrl || mods.alt || !settings::bool_pref("singleKeyShortcuts", true) { return false; }
+        let Some((i, id)) = self.ring_card() else { return false };
+        let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
+        match crate::ui::actions::key_do(&text) {
+            Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
+            Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
+            None => return false,
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// A toolbar button while the ring is on a card: that message's. True: taken.
+    pub(super) fn ring_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) -> bool {
+        let Some((i, id)) = self.ring_card() else { return false };
+        let m = self.card_message(&id).unwrap_or_default();
+        let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
+        let unread = m["keywords"]["$seen"].as_bool() != Some(true);
+        let junk = mail::message_role(&id) == "junk";
+        match crate::ui::actions::tool_action(t, flagged, unread, junk) {
+            Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
+            Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
+            None => return false,
+        }
         true
     }
 
