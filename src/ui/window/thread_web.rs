@@ -117,6 +117,8 @@ impl Shell {
     /// the newest (with the open message and the unread ones) expanded, the rest collapsed and the
     /// long runs folded; the first layout goes to the newest (or first unread) card.
     pub(super) fn conv_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str, thread: &[Value]) {
+        let shown = self.conv_visible(id, thread);
+        let thread = shown.as_slice();
         if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); mail::set_conv_messages(Vec::new()); return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
         // each card acts from its own mailbox (`mail::CONV`), so the thread's mailboxes are kept
@@ -149,6 +151,20 @@ impl Shell {
     fn card_bg(&self) -> String {
         let c = rp::card_fill(&self.col.pal);
         format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+    }
+
+    /// The messages a conversation shows (Gmail): outside Trash and Junk, those only in Trash or
+    /// Junk are left out (a card deleted from its menu does not come back with the next sync);
+    /// opened from Trash or Junk, all of them. The list's own message always shows.
+    fn conv_visible(&self, open: &str, thread: &[Value]) -> Vec<Value> {
+        let viewing = mail::mailbox_role(self.open.as_deref().unwrap_or(""));
+        if viewing == "trash" || viewing == "junk" { return thread.to_vec(); }
+        let real = crate::unified::real_id(open);
+        thread.iter().filter(|m| {
+            if m["id"] == real || m["id"] == open { return true; }
+            let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+            roles.is_empty() || !roles.iter().all(|r| r == "trash" || r == "junk")
+        }).cloned().collect()
     }
 
     /// Who the reply bar answers: the people Reply all to the newest message goes to, worked out
@@ -445,6 +461,7 @@ impl Shell {
     pub(super) fn conv_merged(&mut self, cx: &mut Cx<'_, Msg>, open: &str, thread: Vec<Value>) {
         // still the same conversation on screen
         if self.reader.guard.current() != Some(open) || self.reader.conv.is_none() || thread.is_empty() { return; }
+        let thread = self.conv_visible(open, &thread);
         let (cards, _) = cards_of(open, &thread);
         mail::set_conv_messages(thread);
         let anchor_id = self.anchor_id();
