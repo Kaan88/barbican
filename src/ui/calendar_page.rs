@@ -1030,8 +1030,15 @@ impl Page {
             Ask::Delete(_) => ("Delete this event?", "It is removed from the calendar. Guests are told if you organize it.", vec![]),
         };
         let w = self.win;
+        if opts.is_empty() {
+            let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes));
+            self.hits.push((Hit::ConfirmYes, del));
+            self.hits.push((Hit::ConfirmNo, cancel));
+            return;
+        }
         p.fill_a(w, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        let body_h = if opts.is_empty() { 96.0 } else { 100.0 + opts.len() as f32 * 36.0 };
+        let body_h = 100.0 + opts.len() as f32 * 36.0;
         let c0 = overlay::dialog_card(420.0, body_h + overlay::DIALOG_FOOTER, w.w, w.h);
         let card = Rect::new(c0.x + w.x, c0.y + w.y, c0.w, c0.h);
         let foot = crate::ui::elevation::dialog_card(p, pal, card);
@@ -1050,17 +1057,8 @@ impl Page {
         }
         let cw = overlay::dialog_button_w(p, "Cancel");
         let cancel = Rect::new(foot.right() - overlay::DIALOG_PAD - cw, by, cw, 32.0);
-        if opts.is_empty() {
-            let dw = overlay::dialog_button_w(p, "Delete");
-            let del = Rect::new(cancel.x - 8.0 - dw, by, dw, 32.0);
-            overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ConfirmNo), false);
-            overlay::draw_dialog_button(p, pal, del, "Delete", true, self.hover == Some(Hit::ConfirmYes), self.pressed == Some(Hit::ConfirmYes));
-            self.hits.push((Hit::ConfirmYes, del));
-            self.hits.push((Hit::ConfirmNo, cancel));
-        } else {
-            overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
-            self.hits.push((Hit::ScopeCancel, cancel));
-        }
+        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
+        self.hits.push((Hit::ScopeCancel, cancel));
     }
 
     // ---------------- sidebar ----------------

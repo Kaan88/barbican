@@ -1143,10 +1143,10 @@ mod role_tests {
         use super::confirm_action;
         let ids = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
-        assert!(confirm_action(&ids(&["a", "b"]), "delete", false).is_err());
+        assert!(confirm_action(&ids(&["a", "b"]), "delete", true).is_err());
         // another selection asks anew (and arms for itself)
-        assert!(confirm_action(&ids(&["a", "c"]), "delete", false).is_err());
-        assert!(confirm_action(&ids(&["c", "a"]), "delete", false).is_ok(), "the same selection, in any order");
+        assert!(confirm_action(&ids(&["a", "c"]), "delete", true).is_err());
+        assert!(confirm_action(&ids(&["c", "a"]), "delete", true).is_ok(), "the same selection, in any order");
         // a single delete for good asks too
         assert!(confirm_action(&ids(&["a"]), "delete", true).unwrap_err().contains("for good"));
         assert!(confirm_action(&ids(&["a"]), "delete", true).is_ok());
@@ -1650,33 +1650,29 @@ const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
 // The armed question: when it was asked, and of what (the action and the selection's ids).
 thread_local! { static CONFIRM_BULK: std::cell::RefCell<Option<(std::time::Instant, String)>> = const { std::cell::RefCell::new(None) }; }
 
+pub fn permanent_delete_armed() -> bool { CONFIRM_BULK.with(|x| x.borrow().is_some()) }
+
+pub fn cancel_permanent_delete() { CONFIRM_BULK.with(|x| *x.borrow_mut() = None); }
+
 /// Put text on the clipboard (platform layer).
 pub fn copy_to_clipboard(text: &str) -> bool {
     crate::platform::copy_text(text)
 }
 
-/// Whether a delete asks first: always with Settings > Accessibility > Confirm before deleting;
-/// with confirmBulkDelete (on by default) for several messages and for any delete for good.
-/// Both off: no delete asks.
-fn delete_asks(n: usize, destroys: bool) -> bool {
-    crate::a11y::A11y::load().confirm_delete || (crate::settings::bool_pref("confirmBulkDelete", true) && (n > 1 || destroys))
-}
-
-/// confirmBulkDelete (several messages, or any delete for good), and Settings > Accessibility >
-/// Confirm before deleting / archiving (also single messages): asks once for the whole
-/// selection `ids` (Press ... again). `destroys`: the delete is for good. Ok: go ahead now;
-/// Err: the question to show.
-pub fn confirm_action(ids: &[String], action: &str, destroys: bool) -> Result<(), String> {
-    let n = ids.len();
-    let ask = match action {
-        "delete" => delete_asks(n, destroys),
+/// Whether a reversible mail action opens the ordinary confirmation dialog.
+pub fn ordinary_action_asks(action: &str, n: usize) -> bool {
+    match action {
+        "delete" => crate::a11y::A11y::load().confirm_delete || (n > 1 && crate::settings::bool_pref("confirmBulkDelete", true)),
         "archive" => crate::a11y::A11y::load().confirm_archive,
         _ => false,
-    };
-    let what = if n > 1 { format!("{n} messages") } else { "this message".into() };
-    let (verb, key) = if action == "archive" { ("Archive", "Archive") } else { ("Delete", "Delete") };
-    let good = if action == "delete" && destroys { " for good" } else { "" };
-    ask_once(&arm_key(action, ids), ask, || format!("{verb} {what}{good}? Press {key} again to confirm."))
+    }
+}
+
+/// A permanent delete always asks for a second press.
+pub fn confirm_action(ids: &[String], action: &str, destroys: bool) -> Result<(), String> {
+    let what = if ids.len() > 1 { format!("{} messages", ids.len()) } else { "this message".into() };
+    ask_once(&arm_key(action, ids), action == "delete" && destroys,
+        || format!("Delete {what} for good? Press Delete again to confirm."))
 }
 
 /// What a confirmation is about: the action and the selection, in any order.
@@ -1714,15 +1710,15 @@ pub fn confirm_groups(groups: &[(String, Vec<String>)], action: &str) -> Result<
     let ids: Vec<String> = groups.iter().flat_map(|g| g.1.iter().cloned()).collect();
     let n = ids.len();
     if action == "delete" {
-        let gone: usize = groups.iter().filter(|g| delete_destroys(&g.0)).map(|g| g.1.len()).sum();
+        let permanent: Vec<String> = groups.iter().filter(|g| delete_destroys(&g.0)).flat_map(|g| g.1.iter().cloned()).collect();
+        let gone = permanent.len();
         if gone > 0 {
+            if gone == n { return confirm_action(&ids, action, true); }
             let moved = n - gone;
             let them = |k: usize| if k == 1 { "1 message".to_string() } else { format!("{k} messages") };
-            return ask_once(&arm_key(action, &ids), delete_asks(n, true), || if moved > 0 {
-                format!("Delete {} for good and move {moved} to Trash? Press Delete again to confirm.", them(gone))
-            } else {
-                format!("Delete {} for good? Press Delete again to confirm.", them(gone))
-            });
+            let key = format!("{}|{}", arm_key(action, &ids), arm_key("permanent", &permanent));
+            return ask_once(&key, true,
+                || format!("Delete {} for good and move {moved} to Trash? Press Delete again to confirm.", them(gone)));
         }
     }
     confirm_action(&ids, action, false)
@@ -1769,10 +1765,8 @@ pub struct ApplyPlan {
 /// folder, `open` the open message, `selection` everything the user acted on (the next message
 /// to open skips all of it). UI thread.
 pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> ApplyPlan {
-    // in Trash delete is permanent; in Junk only with permanentlyDeleteJunk (Bulwark)
     let current_role = acting_role(folder, ids);
-    let junk_permanent = crate::settings::bool_pref("permanentlyDeleteJunk", false);
-    let permanent = action == "delete" && (current_role == "trash" || (current_role == "junk" && junk_permanent));
+    let permanent = action == "delete" && delete_destroys(&current_role);
     // rows of a shared/group account (unified inbox) go out with that account's id
     let shared = ids.first().and_then(|i| shared_account(i));
     let next_snapshot = next_after(open, selection);

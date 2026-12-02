@@ -448,7 +448,13 @@ impl Shell {
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }
-                if name == KeyName::Escape && !self.status.is_empty() && !picker { self.status.clear(); cx.request_redraw_all(); return true; }
+                if name == KeyName::Delete && k.repeat && page.confirm.is_some() { return true; }
+                if name == KeyName::Escape && !self.status.is_empty() && !picker {
+                    page.confirm = None;
+                    self.status.clear();
+                    cx.request_redraw_all();
+                    return true;
+                }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if keys_here => {

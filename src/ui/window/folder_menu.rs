@@ -21,7 +21,6 @@ use crate::ui::folder_tree::{self, Section};
 use folder_tree::PENDING;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
-use mdshared_ui::overlay;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
 
 /// A choice of a sidebar menu.
@@ -42,7 +41,12 @@ pub enum FCmd {
 
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ask { Empty(String), Delete(String), TagDelete(String) }
+pub enum Ask {
+    Empty(String), Delete(String), TagDelete(String),
+    Contact(String), Group(String),
+    Draft(u64),
+    Mail { ids: Vec<String>, action: String, generation: u64 },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AskHit { Yes, No }
@@ -69,9 +73,6 @@ pub struct FolderUi {
     /// The id of the next folder the demo makes.
     demo_next: u32,
 }
-
-/// The confirm dialog's width.
-const ASK_W: f32 = 420.0;
 
 impl Shell {
     // ---------------- menus ----------------
@@ -357,9 +358,10 @@ impl Shell {
 
     // ---------------- the confirm dialog ----------------
 
-    fn ask_open(&mut self, a: Ask) {
+    pub(super) fn ask_open(&mut self, a: Ask) {
         self.fm.ask = Some(a);
         self.fm.ask_hover = None;
+        self.fm.ask_hits.clear();
     }
 
     /// The dialog's words: title, text, the button.
@@ -377,11 +379,25 @@ impl Shell {
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
+            Ask::Contact(id) => {
+                let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
+                (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
+            }
+            Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
+            Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::Mail { ids, action, .. } => {
+                let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
+                if action == "archive" {
+                    (format!("Archive {what}?"), "You can find archived messages in Archive.".into(), "Archive")
+                } else {
+                    (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
+                }
+            }
         }
     }
 
     /// The dialog's answer.
-    fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
+    pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
         if !yes { return cx.request_redraw_all(); }
         match a {
@@ -415,6 +431,14 @@ impl Shell {
                     Err(e) => self.status = e,
                 }
             }
+            Ask::Contact(id) => self.contacts_delete(cx, id),
+            Ask::Group(id) => self.contacts_delete_group(cx, id),
+            Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::Mail { ids, action, generation } if generation == mail::list_generation() => {
+                let ids = ids.into_iter().filter(|id| mail::email(id).is_some()).collect();
+                self.act_with_confirm(cx, ids, &action, true);
+            }
+            Ask::Draft(_) | Ask::Mail { .. } => {}
         }
         cx.request_redraw_all();
     }
@@ -423,25 +447,9 @@ impl Shell {
         self.fm.ask_hits.clear();
         let Some(a) = self.fm.ask.clone() else { return };
         let (title, text, yes) = self.ask_words(&a);
-        let pal = self.col.pal;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        let lines: Vec<&str> = text.lines().collect();
-        let card = overlay::dialog_card(ASK_W, 76.0 + 20.0 * lines.len() as f32 + overlay::DIALOG_FOOTER, w, h);
-        let foot = crate::ui::elevation::dialog_card(p, &pal, card);
-        let tw = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 17.0, card.x + overlay::DIALOG_PAD, card.y + 34.0, &title, pal.text, tw);
-        for (k, line) in lines.iter().enumerate() {
-            p.text(Face::Ui, self.m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0 + 20.0 * k as f32, line, pal.muted, tw);
-        }
-        // Cancel, then the action at the bottom right (the review's one rule for dialogs)
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let yw = overlay::dialog_button_w(p, yes);
-        let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, 32.0);
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(ok.x - 8.0 - cw, by, cw, 32.0);
-        overlay::draw_dialog_button(p, &pal, cancel, "Cancel", false, self.fm.ask_hover == Some(AskHit::No), false);
-        overlay::draw_dialog_button(p, &pal, ok, yes, true, self.fm.ask_hover == Some(AskHit::Yes), false);
+        let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
+            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -457,7 +465,7 @@ impl Shell {
                     let h = hit(self, *x, *y);
                     if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
                 }
-                Event::Press { x, y, button: Button::Left, .. } => match hit(self, *x, *y) {
+                Event::Press { x, y, button: Button::Left, clicks: 1 } => match hit(self, *x, *y) {
                     Some(AskHit::Yes) => self.ask_answer(cx, true),
                     Some(AskHit::No) => self.ask_answer(cx, false),
                     None => {}

@@ -739,8 +739,10 @@ impl Shell {
             CPart::Send => self.compose_send(cx, None),
             CPart::Close => self.compose_close(cx),
             CPart::Discard => {
-                let now = std::time::Instant::now();
-                if self.composer.as_mut().is_some_and(|k| k.arm_discard(now)) { self.compose_discard(cx); }
+                if let Some(k) = &self.composer {
+                    if k.is_blank() { self.compose_discard(cx); }
+                    else { self.ask_open(super::folder_menu::Ask::Draft(crate::autosave::gen())); }
+                }
             }
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },

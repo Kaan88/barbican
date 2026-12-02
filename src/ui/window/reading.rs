@@ -566,6 +566,10 @@ impl Shell {
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
     pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
+        self.act_with_confirm(cx, ids, action, false);
+    }
+
+    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
         if ids.is_empty() { return; }
         let folder = self.open.clone().unwrap_or_default();
         // a view over several mailboxes (Starred): each group of messages acts from its own
@@ -573,6 +577,20 @@ impl Shell {
         // Spam is Not spam)
         let open = self.reader.guard.current().unwrap_or("").to_string();
         let groups = mail::role_groups(&folder, &ids);
+        let permanent = action == "delete" && groups.iter().any(|(role, _)| mail::delete_destroys(role));
+        if permanent && confirmed {
+            self.status = "The messages changed. Review the selection and try again.".into();
+            return cx.request_redraw_all();
+        }
+        if let Err(q) = mail::confirm_groups(&groups, action) {
+            self.rx.last = format!("asked: {q}");
+            self.status = q;
+            return cx.request_redraw_all();
+        }
+        if !permanent && !confirmed && mail::ordinary_action_asks(action, ids.len()) {
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: action.into(), generation: mail::list_generation() });
+            return cx.request_redraw_all();
+        }
         if groups.len() > 1 {
             // star / read flip once, from the whole selection, for every group alike
             let resolved = mail::resolve_toggle(&ids, action);
@@ -580,11 +598,6 @@ impl Shell {
             // one question for the whole selection, then every group unasked; the next message
             // to open is worked out from the whole selection
             let groups = actions::group_actions(groups, action);
-            if let Err(q) = mail::confirm_groups(&groups, action) {
-                self.rx.last = format!("asked: {q}");
-                self.status = q;
-                return cx.request_redraw_all();
-            }
             self.status.clear();
             // where every row sits before any group moves (each group's own capture sees the
             // list after the groups before it took their rows out)
@@ -606,14 +619,10 @@ impl Shell {
             for (p, g) in planned { self.applied(cx, p, &g, &open, seq); }
             return cx.request_redraw_all();
         }
-        match actions::run_local(&ids, action, &folder, &open, &ids) {
-            Err(q) => { self.rx.last = format!("asked: {q}"); self.status = q; }
-            Ok(mut p) => {
-                self.status.clear();
-                let seq = self.record_undo(p.undo.take());
-                self.applied(cx, p, &ids, &open, seq);
-            }
-        }
+        let mut p = actions::run_confirmed(&ids, action, &folder, &open, &ids);
+        self.status.clear();
+        let seq = self.record_undo(p.undo.take());
+        self.applied(cx, p, &ids, &open, seq);
         cx.request_redraw_all();
     }
 

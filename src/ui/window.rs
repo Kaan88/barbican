@@ -674,6 +674,8 @@ impl Shell {
 
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
+        self.fm.ask = None;
+        mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader.clear(0);
         self.reading = false;
@@ -1799,6 +1801,13 @@ impl Shell {
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         let Some(name) = k.name.clone() else { return };
+        if self.view == RailItem::Mail {
+            match name {
+                KeyName::Delete | KeyName::Char('#') if k.repeat && mail::permanent_delete_armed() => return,
+                KeyName::Escape => mail::cancel_permanent_delete(),
+                _ => {}
+            }
+        }
         if self.late_key(cx, &k) { return; }
         let focused = self.focus.focused();
         let plain = k.mods == Mods::default();
