@@ -96,6 +96,7 @@ pub enum Act {
     /// Save a file where the user says.
     Download(String),
     Zip(Vec<String>),
+    CancelZip,
     /// Open a file (a double click or Enter).
     Open(String),
     /// Make a folder of this name in the folder on screen.
@@ -190,6 +191,7 @@ pub struct Page {
     pub separate_quota: bool,
     /// A running job ("Uploading…").
     pub busy: Option<String>,
+    pub zip_progress: Option<f32>,
     pub hover: Option<Hit>,
     /// The Details panel is open (the Info button).
     pub details: bool,
@@ -237,7 +239,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -357,6 +359,7 @@ impl Page {
     /// The toolbar for the state the page is in.
     pub fn tools(&self) -> Vec<Tool> {
         if self.pick { return vec![Tool::Cancel, Tool::Attach]; }
+        if self.zip_progress.is_some() { return vec![Tool::Cancel]; }
         // nothing to act on: no file storage, a load running or failed
         if self.note.is_some() { return vec![Tool::Refresh]; }
         let sel = self.selected();
@@ -415,6 +418,8 @@ impl Page {
             (Tool::Refresh, _) => Act::Refresh,
             (Tool::Attach, _) if self.picked.is_empty() => Act::Say("Select files to attach.".into()),
             (Tool::Attach, _) => Act::Attach(self.picked.clone()),
+            (Tool::Cancel, _) if self.zip_progress.is_some() => Act::CancelZip,
+            (Tool::Cancel, _) if !self.pick && self.moving.is_none() => Act::None,
             (Tool::Cancel, _) if self.moving.is_some() => { self.moving = None; Act::Redraw }
             (Tool::Cancel, _) => Act::Cancel,
             _ => Act::None,
@@ -613,13 +618,14 @@ impl Page {
         match h {
             Some(Hit::Nav(i)) => { self.nav_at = i; Act::Redraw }
             Some(Hit::Row(i)) => {
+                let Some(row) = self.rows.get(i) else { self.pressed = None; return Act::None };
                 if self.pick {
                     self.sel = Some(i);
                     if clicks >= 2 { return self.activate(i); }
                     self.toggle_pick(i);
                 } else {
                     let plain = !mods.ctrl && !mods.shift && !mods.alt;
-                    let many = self.selected_keys.len() > 1 && self.selected_keys.contains(&self.rows[i].id);
+                    let many = self.selected_keys.len() > 1 && self.selected_keys.contains(&row.id);
                     if clicks == 1 && plain && many && !self.in_trash() && self.busy.is_none() {
                         self.deferred = Some(i);
                     } else {
@@ -632,6 +638,7 @@ impl Page {
                 }
                 Act::Redraw
             }
+            Some(Hit::Check(i)) if self.rows.get(i).is_none() => { self.pressed = None; Act::None }
             Some(Hit::Check(i)) if self.pick => { self.sel = Some(i); self.toggle_pick(i); Act::Redraw }
             Some(Hit::Check(i)) => { self.select(i, mods, true); Act::Redraw }
             // the name's own input puts the caret where the press is (`ui::textin`)
@@ -698,7 +705,8 @@ impl Page {
         if self.pick || self.moving.is_some() || self.edit.is_some() { return Act::None; }
         match self.hit(x, y) {
             Some(Hit::Row(i) | Hit::Check(i)) => {
-                if !self.selected_keys.contains(&self.rows[i].id) { self.select(i, Mods::default(), false); }
+                let Some(row) = self.rows.get(i) else { return Act::None };
+                if !self.selected_keys.contains(&row.id) { self.select(i, Mods::default(), false); }
                 self.sel = Some(i);
                 Act::Menu(Rect::new(x, y, 0.0, 0.0), self.row_menu()) }
             _ => Act::None,
@@ -813,6 +821,7 @@ impl Page {
             KeyName::F(2) if !self.pick && !self.in_trash() => self.tool(Tool::Rename),
             KeyName::Delete if !self.pick => self.tool(Tool::Delete),
             KeyName::F(5) => Act::Refresh,
+            KeyName::Escape if self.zip_progress.is_some() => Act::CancelZip,
             KeyName::Escape if self.pick => Act::Cancel,
             _ => Act::Unused,
         }
@@ -1030,7 +1039,21 @@ impl Page {
         if let Some(b) = &self.busy {
             let foot = Rect::new(main.x + PAD, main.bottom() - FOOT_H, main.w - 2.0 * PAD, FOOT_H);
             p.fill(Rect::new(main.x, foot.y, main.w, 1.0), pal.line);
-            p.text(Face::Ui, small, foot.x, foot.cy(), b, pal.muted, foot.w);
+            if let Some(fraction) = self.zip_progress {
+                let button_w = button::width(p, "Cancel", button::Kind::Secondary);
+                let cancel = Rect::new(foot.right() - button_w, foot.y + 2.0, button_w, foot.h - 4.0);
+                let bar = Rect::new(foot.x, foot.bottom() - 4.0, (cancel.x - foot.x - 10.0).max(0.0), 3.0);
+                let hit = Hit::Tool(Tool::Cancel);
+                p.text(Face::Ui, small, foot.x, foot.cy() - 2.0, b, pal.muted, bar.w);
+                p.rbox(bar, 1.5, pal.line);
+                p.rbox(Rect::new(bar.x, bar.y, bar.w * fraction.clamp(0.0, 1.0), 3.0), 1.5, pal.accent);
+                button::draw(p, pal, cancel, "Cancel", button::Kind::Secondary, button::Look {
+                    hovered: self.hover == Some(hit), pressed: self.pressed == Some(hit), ..Default::default()
+                });
+                self.hits.push((hit, cancel));
+            } else {
+                p.text(Face::Ui, small, foot.x, foot.cy(), b, pal.muted, foot.w);
+            }
         }
         if self.busy.is_none() && self.selected_keys.len() > 1 {
             let foot = Rect::new(main.x + 8.0, main.bottom() - FOOT_H, main.w - 16.0, FOOT_H);

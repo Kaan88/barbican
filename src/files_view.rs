@@ -509,18 +509,20 @@ fn utf8_prefix(b: &[u8]) -> String {
 /// Decode a raster image within the limits and scale it to fit `edge` (never up).
 pub fn decode_image(bytes: &[u8], edge: u32) -> Result<Raster, String> {
     let open = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
-    let (w, h) = open()?.into_dimensions().map_err(|e| e.to_string())?;
+    let reader = open()?;
+    let icon = reader.format() == Some(image::ImageFormat::Ico);
+    let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
     if w == 0 || h == 0 { return Err("The picture is empty.".into()); }
-    if (w as u64) * (h as u64) > MAX_PIXELS { return Err("The picture is too large to preview.".into()); }
+    if (icon && (w > 256 || h > 256)) || (w as u64) * (h as u64) > MAX_PIXELS { return Err("The picture is too large to preview.".into()); }
     let mut r = open()?;
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(w);
     lim.max_image_height = Some(h);
-    lim.max_alloc = Some(512 * 1024 * 1024);
+    lim.max_alloc = Some(256 * 1024 * 1024);
     r.limits(lim);
     let img = r.decode().map_err(|e| e.to_string())?;
     let img = if w > edge || h > edge { img.thumbnail(edge, edge) } else { img };
-    let t = img.to_rgba8();
+    let t = img.into_rgba8();
     Ok(Raster::new(t))
 }
 
@@ -640,8 +642,9 @@ pub fn owners(c: &Client) -> HashMap<String, String> {
 /// Fetch and scale down an image file's thumbnail (blocking). `Err(true)`: the file is not a
 /// picture that can be drawn (not worth asking for again); `Err(false)`: the download failed.
 pub fn fetch_thumb(c: &Client, acc: &str, blob: &str, name: &str, mime: &str) -> Result<Raster, bool> {
-    match c.download_from(acc, blob, name, mime) {
-        Ok(b) => thumbnail(name, mime, &b).ok_or(true),
+    match c.download_prefix(acc, blob, mime, MAX_THUMB_BYTES as usize) {
+        Ok(b) if b.len() as u64 <= MAX_THUMB_BYTES => thumbnail(name, mime, &b).ok_or(true),
+        Ok(_) => Err(true),
         Err(_) => Err(false),
     }
 }
@@ -792,13 +795,13 @@ pub const CUT_NOTE: &str = "Only the beginning of the file is shown. Download it
 /// (Email/parse); everything else is downloaded and decoded here.
 pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -> Shown {
     (|| -> Result<Shown, String> {
-        if kind == Kind::Eml { return Ok(eml_preview(&crate::reader::parse_eml_in(c, acc, blob)?)); }
-        let cap = match kind {
-            Kind::Image | Kind::Pdf => MAX_IMAGE_BYTES,
-            Kind::Html => MAX_HTML_BYTES,
-            _ => MAX_TEXT_BYTES,
+        if kind == Kind::Eml { return Ok(eml_preview(&crate::reader::parse_eml_preview(c, acc, blob)?)); }
+        let bytes = match kind {
+            Kind::Text | Kind::Markdown => c.download_prefix(acc, blob, mime, TEXT_SHOW_BYTES)?,
+            Kind::Pdf => c.download_capped(acc, blob, "application/pdf", MAX_IMAGE_BYTES as usize)?,
+            Kind::Html => c.download_capped(acc, blob, "text/html", MAX_HTML_BYTES as usize)?,
+            _ => c.download_capped(acc, blob, mime, MAX_IMAGE_BYTES as usize)?,
         };
-        let bytes = c.download_capped(acc, blob, mime, cap as usize)?;
         Ok(preview_bytes(&bytes, mime, kind))
     })().unwrap_or_else(Shown::Error)
 }
@@ -829,6 +832,14 @@ fn files_allow_remote() -> bool {
     crate::trust::loads_on_open(crate::trust::policy(&crate::settings::snapshot(), false), false)
 }
 
+fn binary_text(bytes: &[u8], mime: &str) -> bool {
+    let unicode = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff])
+        || charset(mime).is_some_and(|name| name.starts_with("utf-16"));
+    if unicode { return false; }
+    let sample = &bytes[..bytes.len().min(8192)];
+    sample.contains(&0) || sample.iter().filter(|b| matches!(**b, 1..=8 | 11..=12 | 14..=31)).count() * 8 > sample.len()
+}
+
 pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
     match kind {
         Kind::Image => decode_image(bytes, SHOW_EDGE).map(Shown::Image).unwrap_or_else(Shown::Error),
@@ -839,6 +850,7 @@ pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
             Shown::Doc { page: doc_page_with_remote(&body, files_allow_remote(), ""), body, head: None }
         }
         Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
+        _ if binary_text(bytes, mime) => Shown::Error("This file contains binary data. Download it to open it.".into()),
         _ => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Text(text, cut) }
     }
 }

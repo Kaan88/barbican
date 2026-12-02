@@ -19,6 +19,7 @@ struct UploadQuestion {
     focus: usize,
     sample: Option<LocalFileSample>,
     sample_stamp: Arc<()>,
+    wait_enter_release: bool,
 }
 
 struct LocalFileSample {
@@ -59,11 +60,16 @@ pub(super) struct FilesUi {
     upload: Option<UploadQuestion>,
     undo: Vec<(String, String)>,
     undo_rect: Option<Rect>,
+    retired_undo_rect: Option<Rect>,
     undo_pressed: bool,
     undo_until: Option<std::time::Instant>,
     preview: Option<FilePreview>,
     preview_web: Option<crate::ui::webview::MailWeb>,
     preview_seq: u64,
+    preview_web_place: crate::ui::webview::Place,
+    preview_web_starts: u32,
+    thumb_retry: std::collections::HashMap<String, std::time::Instant>,
+    zip_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     thumb_work: Option<String>,
 }
 
@@ -72,9 +78,14 @@ impl Shell {
     pub(super) fn files_reset(&mut self, cx: &mut Cx<'_, Msg>) {
         self.files_close_preview(cx);
         self.timers.cancel(Timer::FilesUndo);
+        self.timers.cancel(Timer::FilesThumb);
+        self.files_cancel_zip();
+        let web = self.files.preview_web.take();
+        let seq = self.files.preview_seq;
+        let starts = self.files.preview_web_starts;
         files::reset();
         let view = self.files.page.is_some();
-        self.files = FilesUi::default();
+        self.files = FilesUi { preview_web: web, preview_seq: seq, preview_web_starts: starts, ..Default::default() };
         if view { self.files.page = Some(Page::new(false)); }
     }
 
@@ -253,6 +264,7 @@ impl Shell {
             Act::Upload => self.files_upload(cx),
             Act::Download(k) => self.files_download(cx, &k),
             Act::Zip(keys) => self.files_zip(cx, &keys),
+            Act::CancelZip => self.files_cancel_zip(),
             Act::NewFile(name) => self.files_new_text(cx, &name),
             Act::Open(k) => {
                 let Some(n) = files::node(&k) else { return };
@@ -264,6 +276,10 @@ impl Shell {
                 match &self.session {
                     // a type Windows runs is never opened from here: saved only
                     _ if crate::platform::risky_attachment(&name) => self.status = format!("{name} could run code: download it instead."),
+                    _ if crate::automation::enabled() => {
+                        files::note_recent(&k);
+                        self.status = format!("Automation: external open requested for {name}.");
+                    }
                     Session::Live { client, .. } => {
                         files::note_recent(&k);
                         self.status = format!("Opening {name}\u{2026}");
@@ -358,7 +374,9 @@ impl Shell {
             let c = client.clone();
             let ops: Vec<_> = items.into_iter().filter_map(|(key, _)| files::delete_op(&key).map(|op| (key, op))).collect();
             std::thread::spawn(move || {
+                let attempted = ops.len();
                 let mut undo = Vec::new();
+                let mut purged = 0;
                 let mut errors = Vec::new();
                 let mut trash_folders = std::collections::BTreeMap::new();
                 for (key, mut op) in ops {
@@ -373,19 +391,21 @@ impl Shell {
                     }
                     match files::delete(&c, &op) {
                         Ok(Some(batch)) => undo.push((key, batch)),
-                        Ok(None) => {}
+                        Ok(None) => purged += 1,
                         Err(e) => errors.push(e),
                     }
                 }
-                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_deleted(cx, total, undo, errors); } });
+                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_deleted(cx, total, attempted, purged, undo, errors); } });
             });
         } else {
             let mut undo = vec![];
+            let mut purged = 0;
             for (i, (key, permanent)) in items.into_iter().enumerate() {
                 let Some(node) = files::node(&key) else { continue };
                 let id = files::raw_id(&node);
                 if permanent {
                     demo_set(&json!({"destroy": [id]}));
+                    purged += 1;
                     continue;
                 }
                 let trash = files::with_nodes(|ns| ns.iter().find(|n| n["name"] == files::TRASH_NAME && n["parentId"].is_null()).map(files::raw_id));
@@ -401,20 +421,25 @@ impl Shell {
                 demo_set(&json!({"update": {id: {"parentId": batch}}}));
                 undo.push((key, batch));
             }
-            self.files_deleted(cx, total, undo, vec![]);
+            self.files_deleted(cx, total, purged + undo.len(), purged, undo, vec![]);
         }
     }
 
-    fn files_deleted(&mut self, cx: &mut Cx<'_, Msg>, total: usize, undo: Vec<(String, String)>, errors: Vec<String>) {
-        self.files.undo_until = (!undo.is_empty()).then(|| std::time::Instant::now() + Timer::FilesUndo.delay());
+    fn files_deleted(&mut self, cx: &mut Cx<'_, Msg>, requested: usize, attempted: usize, purged: usize, undo: Vec<(String, String)>, errors: Vec<String>) {
+        self.timers.cancel(Timer::FilesUndo);
+        let now = cx.now();
+        self.files.undo_until = (!undo.is_empty()).then(|| now + Timer::FilesUndo.delay());
+        if self.files.undo_until.is_some() { self.timers.arm(Timer::FilesUndo, now); }
+        let trashed = undo.len();
         self.files.undo = undo;
-        let done = total.saturating_sub(errors.len());
-        let label = if done == 1 { "item" } else { "items" };
-        let message = if self.files.undo.len() == done && errors.is_empty() {
-            format!("Moved {done} {label} to Trash")
-        } else { operation_result("Deleted", total, &errors) };
-        if let Some(until) = self.files.undo_until { self.timers.arm(Timer::FilesUndo, until); }
-        self.files_done(cx, message);
+        let count = |n: usize| format!("{n} {}", if n == 1 { "item" } else { "items" });
+        let mut parts = vec![];
+        if trashed > 0 { parts.push(format!("Moved {} to Trash", count(trashed))); }
+        if purged > 0 { parts.push(format!("Deleted {} for good", count(purged))); }
+        if let Some(error) = errors.first() { parts.push(format!("Failed to delete {} ({error})", count(errors.len()))); }
+        let skipped = requested.saturating_sub(attempted);
+        if skipped > 0 { parts.push(format!("Skipped {}", count(skipped))); }
+        self.files_done(cx, parts.join(" · "));
     }
 
     fn files_can_undo(&self) -> bool {
@@ -455,6 +480,7 @@ impl Shell {
             self.files.upload = Some(UploadQuestion {
                 cwd, job, asking: transfer::Asking::new(conflicts), original: children,
                 all: false, hits: vec![], pressed: None, focus: 2, sample: None, sample_stamp: Arc::new(()),
+                wait_enter_release: native_enter_held(),
             });
             self.files_busy("Upload waiting for your choices".into());
             self.files_inspect_conflict();
@@ -587,22 +613,55 @@ impl Shell {
         };
         let name = download_name(&name);
         let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { return };
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.files.zip_cancel = Some(cancel.clone());
+        if let Some(page) = self.files.page.as_mut() { page.zip_progress = Some(0.0); }
         self.files_busy(format!("Downloading {name}…"));
-        if let Session::Live { client, .. } = &self.session {
-            let c = client.clone();
-            std::thread::spawn(move || {
-                let (said, _) = transfer::download_zip(&c, &plan, &path, &name, &cancel, &mut |_, _| {});
-                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, said); } });
-            });
-        } else {
-            let mut fetch = |f: &transfer::ZipFile, out: &mut dyn std::io::Write| {
-                let data = demo_file_bytes(&f.blob, &f.name);
-                out.write_all(&data).map_err(|e| e.to_string())?;
-                Ok(data.len() as u64)
+        let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+        std::thread::spawn(move || {
+            let mut last = std::time::Instant::now();
+            let mut progress = |fraction: f32, file: &str| {
+                if last.elapsed() < std::time::Duration::from_millis(100) && fraction < 1.0 { return; }
+                last = std::time::Instant::now();
+                let job = cancel.clone();
+                let message = format!("Downloading ZIP · {:.0}% · {file}", fraction * 100.0);
+                post::hop(move |sh, cx| {
+                    if job.load(std::sync::atomic::Ordering::Relaxed) || !sh.files_same_zip(&job) { return; }
+                    if let Some(page) = sh.files.page.as_mut() { page.zip_progress = Some(fraction); page.busy = Some(message); }
+                    cx.request_redraw_all();
+                });
             };
-            let result = transfer::save_zip(&plan, &path, &cancel, &mut fetch, &mut |_, _| {});
-            self.files_done(cx, result.map(|()| format!("Saved {name}")).unwrap_or_else(|e| format!("Could not save {name}: {e}")));
+            let message = if let Some(client) = client {
+                transfer::download_zip(&client, &plan, &path, &name, &cancel, &mut progress).0
+            } else {
+                let mut fetch = |f: &transfer::ZipFile, out: &mut dyn std::io::Write| {
+                    let data = demo_file_bytes(&f.blob, &f.name);
+                    out.write_all(&data).map_err(|e| e.to_string())?;
+                    Ok(data.len() as u64)
+                };
+                match transfer::save_zip(&plan, &path, &cancel, &mut fetch, &mut progress) {
+                    Ok(()) => format!("Saved {name}"),
+                    Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => "Download cancelled".into(),
+                    Err(e) => format!("Could not save {name}: {e}"),
+                }
+            };
+            post::hop(move |sh, cx| {
+                if !sh.files_same_zip(&cancel) { return; }
+                sh.files.zip_cancel = None;
+                if let Some(page) = sh.files.page.as_mut() { page.zip_progress = None; }
+                sh.files_done(cx, message);
+            });
+        });
+    }
+
+    fn files_same_zip(&self, job: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.files.zip_cancel.as_ref().is_some_and(|current| Arc::ptr_eq(current, job))
+    }
+
+    fn files_cancel_zip(&mut self) {
+        if let Some(cancel) = &self.files.zip_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.files_busy("Cancelling ZIP…".into());
         }
     }
 
@@ -801,6 +860,7 @@ impl Shell {
                         }
                         None
                     }
+                    Some(KeyName::Enter) if u.wait_enter_release => None,
                     Some(KeyName::Space | KeyName::Enter) => Some([ConflictButton::All, ConflictButton::Skip, ConflictButton::Keep, ConflictButton::Replace][u.focus]),
                     _ => None,
                 },
@@ -818,6 +878,9 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
+        if let Event::PointerMove { x, y } = *event {
+            if self.files.retired_undo_rect.is_some_and(|r| !r.contains(x, y)) { self.files.retired_undo_rect = None; }
+        }
         if let Event::Key(k) = event {
             if k.mods.ctrl && !k.repeat && matches!(k.name, Some(KeyName::Char('z' | 'Z')))
                 && self.focus.focused() != Some(Fid::Search)
@@ -827,7 +890,7 @@ impl Shell {
             }
         }
         match *event {
-            Event::Press { x, y, button: Button::Left, .. } if self.files.undo_rect.is_some_and(|r| r.contains(x, y)) && self.files_can_undo() => {
+            Event::Press { x, y, button: Button::Left, .. } if self.files.undo_rect.or(self.files.retired_undo_rect).is_some_and(|r| r.contains(x, y)) => {
                 self.files.undo_pressed = true;
                 return true;
             }
@@ -841,11 +904,15 @@ impl Shell {
         false
     }
 
+    pub(super) fn files_enter_released(&mut self) {
+        if let Some(question) = self.files.upload.as_mut() { question.wait_enter_release = false; }
+    }
+
     pub(super) fn files_undo_expired(&mut self, cx: &mut Cx<'_, Msg>) {
         self.files.undo.clear();
         self.files.undo_until = None;
-        self.files.undo_rect = None;
-        self.files.undo_pressed = false;
+        // Keep the last drawn hit rect until the next frame and consume a release
+        // whose press already belonged to the Undo button.
         cx.request_redraw_all();
     }
 
@@ -853,6 +920,7 @@ impl Shell {
         if self.view == RailItem::Files && !self.signed_out() {
             self.draw_upload_question(p, f);
             self.draw_files_preview(p, f);
+            self.draw_files_status(p, f);
         }
     }
 
@@ -974,7 +1042,6 @@ impl Shell {
         if !self.files.loaded && !self.files.loading && !self.files.no_storage && self.files.error.is_none() { self.files_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
         if let Some(page) = self.files.page.as_mut() { page.side_on = focused && self.focus.is_focused(Fid::FilesSide); page.draw(p, &pal, side, f.content, &m, on); }
-        self.draw_files_status(p, f);
         if let Some(page) = self.files.page.as_ref() { page.draw_drag(p, &pal, &m); }
     }
 
@@ -992,8 +1059,11 @@ impl Shell {
     }
 
     fn draw_files_status(&mut self, p: &mut Painter, f: &Frame) {
-        self.files.undo_rect = None;
+        let prior = self.files.undo_rect.take();
         let undo = self.files_can_undo();
+        if !undo && prior.is_some_and(|r| r.contains(self.pointer.0, self.pointer.1)) {
+            self.files.retired_undo_rect = prior;
+        }
         if self.status.is_empty() && !undo { return; }
         let label = if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.as_str() };
         let pal = self.col.pal;
@@ -1008,6 +1078,7 @@ impl Shell {
             let btn = Rect::new(r.right() - 60.0, r.y, 58.0, r.h);
             p.text_center(Face::Semibold, m.text_small, btn, "Undo", pal.accent);
             self.files.undo_rect = Some(btn);
+            self.files.retired_undo_rect = None;
         }
     }
 
@@ -1090,6 +1161,17 @@ impl Shell {
 fn demo_blob_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn native_enter_held() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RETURN};
+        // SAFETY: only samples the current key state.
+        unsafe { GetAsyncKeyState(VK_RETURN.0.into()) < 0 }
+    }
+    #[cfg(not(windows))]
+    { false }
 }
 
 fn operation_result(verb: &str, total: usize, errors: &[String]) -> String {

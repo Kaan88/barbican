@@ -2,12 +2,19 @@
 
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
-use crate::ui::webview::{MailWeb, Place, WebEvent};
+use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use mdshared_ui::controls::button;
 use mdshared_ui::gfx::Wrap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control { Close, Previous, Next, Download, Details, Fit, ZoomIn, ZoomOut, Rotate, Image(usize) }
+
+#[derive(Default)]
+struct TextLayout {
+    width: f32,
+    height: f32,
+    lines: Vec<(std::ops::Range<usize>, f32, f32)>,
+}
 
 pub(super) struct FilePreview {
     key: String,
@@ -18,8 +25,13 @@ pub(super) struct FilePreview {
     shown: Option<Shown>,
     slot: Rect,
     use_web: bool,
+    start_web: bool,
+    navigation_posted: bool,
     web_error: Option<String>,
     still: Option<crate::ui_types::Raster>,
+    covered_still: Option<crate::ui_types::Raster>,
+    text_layout: TextLayout,
+    fallback_text: Option<String>,
     shot: Option<(u64, std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
     scroll: f32,
     scroll_limit: f32,
@@ -87,16 +99,16 @@ impl FilePreview {
             Some(Shown::Image(image)) => files_page::draw_raster(p, image, body, self.zoom),
             Some(Shown::Text(text, cut)) => {
                 let note = if *cut { model::CUT_NOTE } else if text.is_empty() { "This file is empty." } else { "" };
-                self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll);
+                self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll, &mut self.text_layout);
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
             Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
                 p.fill(body, [255, 255, 255]);
-                if let Some(still) = &self.still { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
+                if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
             }
             Some(Shown::Doc { body: html, head, .. }) => {
-                let text = model::doc_text(html, head.as_ref());
-                self.scroll_limit = Self::draw_text(p, body, &text, "WebView2 could not display this document.", &mut self.scroll);
+                let text = self.fallback_text.get_or_insert_with(|| model::doc_text(html, head.as_ref()));
+                self.scroll_limit = Self::draw_text(p, body, text, "WebView2 could not display this document.", &mut self.scroll, &mut self.text_layout);
             }
             Some(Shown::Pdf(_)) => p.text_center(Face::Ui, 14.0, body, "WebView2 could not display this PDF. Download it to open it.", pal.text),
             None => p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted),
@@ -142,15 +154,44 @@ impl FilePreview {
         }
     }
 
-    fn draw_text(p: &mut Painter, area: Rect, text: &str, note: &str, scroll: &mut f32) -> f32 {
+    fn draw_text(p: &mut Painter, area: Rect, text: &str, note: &str, scroll: &mut f32, layout: &mut TextLayout) -> f32 {
         let pal = &mdshared_ui::theme::DARK;
         let col = area.inset(16.0);
         let view_h = (col.h - if note.is_empty() { 0.0 } else { 26.0 }).max(0.0);
-        let clip = p.clip(Rect::new(col.x, col.y, col.w, view_h));
-        let height = p.paragraph_height_wrapped(Face::Ui, 14.0, col.w, text, Wrap::Anywhere);
-        let limit = (height - view_h).max(0.0);
+        if layout.width != col.w {
+            layout.width = col.w;
+            layout.height = 0.0;
+            layout.lines.clear();
+            // Break pathological single lines into bounded layout jobs. Prefer an existing
+            // newline so ordinary text keeps its original line breaks.
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = (start + 4096).min(text.len());
+                while !text.is_char_boundary(end) { end -= 1; }
+                if end < text.len() {
+                    if let Some(i) = text[start..end].rfind('
+').filter(|i| *i >= 2048) {
+                        end = start + i + 1;
+                    }
+                }
+                let chunk = &text[start..end];
+                for line in p.paragraph_lines_wrapped(Face::Ui, 14.0, col.w, chunk, pal.text, Wrap::Anywhere) {
+                    let range = start + line.range.start..start + line.range.end;
+                    layout.lines.push((range, layout.height + line.y, line.height));
+                }
+                layout.height += p.paragraph_height_wrapped(Face::Ui, 14.0, col.w, chunk, Wrap::Anywhere);
+                start = end;
+            }
+        }
+        let limit = (layout.height - view_h).max(0.0);
         *scroll = scroll.min(limit);
-        p.paragraph_wrapped(Face::Ui, 14.0, col.x, col.y - *scroll, col.w, text, pal.text, Wrap::Anywhere);
+        let clip = p.clip(Rect::new(col.x, col.y, col.w, view_h));
+        let first = layout.lines.partition_point(|(_, y, height)| y + height < *scroll);
+        for (range, y, height) in layout.lines[first..].iter().take_while(|(_, y, _)| *y <= *scroll + view_h) {
+            let line = text[range.clone()].trim_end_matches('
+');
+            p.text(Face::Ui, 14.0, col.x, col.y + y + height / 2.0 - *scroll, line, pal.text, col.w);
+        }
         p.restore(clip);
         if !note.is_empty() { p.text(Face::Ui, 12.0, col.x, col.bottom() - 8.0, note, pal.muted, col.w); }
         limit
@@ -183,12 +224,15 @@ impl Shell {
         });
         if !order.iter().any(|id| id == key) { order.push(key.into()); }
         self.files_close_preview(cx);
+        self.status.clear();
         files::note_recent(key);
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         let sub = model::preview_sub(&name, &mime, size);
         self.files.preview = Some(FilePreview {
-            key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, web_error: None, still: None, shot: None,
+            key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false,
+            web_error: None, still: None, covered_still: None, text_layout: TextLayout::default(),
+            fallback_text: None, shot: None,
             scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
         });
         let kind = match kind {
@@ -225,27 +269,42 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn files_preview_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, mut shown: Shown) {
+    fn files_preview_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, shown: Shown) {
         let Some(preview) = self.files.preview.as_mut().filter(|p| p.seq == seq && self.view == RailItem::Files) else { return };
-        match &mut shown {
-            Shown::Doc { page, .. } => {
-                if let Ok(mut web) = MailWeb::create_file(cx, seq, None) {
-                    web.set_links_off(true);
-                    web.show(page, false, crate::mailview::FILE_BG);
-                    self.files.preview_web = Some(web);
-                    preview.use_web = true;
-                }
-            }
-            Shown::Pdf(bytes) => {
-                match MailWeb::create_file(cx, seq, Some(std::mem::take(bytes))) {
-                    Ok(web) => { self.files.preview_web = Some(web); preview.use_web = true; }
+        if matches!(shown, Shown::Doc { .. } | Shown::Pdf(_)) {
+            if self.files.preview_web.is_none() {
+                match MailWeb::create_file(cx) {
+                    Ok(web) => {
+                        self.files.preview_web = Some(web);
+                        self.files.preview_web_starts += 1;
+                    }
                     Err(error) => preview.web_error = Some(error),
                 }
             }
-            _ => {}
+            preview.use_web = self.files.preview_web.is_some();
+            preview.start_web = preview.use_web;
         }
         preview.shown = Some(shown);
         cx.request_redraw_all();
+    }
+
+    fn files_start_web(&mut self, cx: &mut Cx<'_, Msg>, seq: u64) {
+        let Some(preview) = self.files.preview.as_mut().filter(|p| p.seq == seq && p.start_web) else { return };
+        preview.navigation_posted = false;
+        let Some(web) = self.files.preview_web.as_mut() else { return };
+        if self.files.preview_web_place != Place::Shown || !web.file_visible()
+            || (!cx.focused() && !crate::automation::enabled()) { return; }
+        preview.start_web = false;
+        let result = match preview.shown.as_mut() {
+            Some(Shown::Doc { page, .. }) => web.show_file(seq, Some(page), None),
+            Some(Shown::Pdf(bytes)) => web.show_file(seq, None, Some(std::mem::take(bytes))),
+            _ => return,
+        };
+        if let Err(error) = result {
+            self.files_web_event(cx, webview::file_tag(seq), WebEvent::FileNavigationFailed(error));
+        } else {
+            cx.request_redraw_all();
+        }
     }
 
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
@@ -254,6 +313,16 @@ impl Shell {
             WebEvent::Shell => if let Some(web) = self.files.preview_web.as_mut() { web.shell_loaded(); },
             WebEvent::Ready(seq) => if let Some(web) = self.files.preview_web.as_mut() { web.reveal(seq, false); },
             WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => self.files_close_preview(cx),
+            WebEvent::Key { name, repeat: false, .. } if matches!(name, KeyName::Left | KeyName::Right) => {
+                self.files_preview_control(cx, if name == KeyName::Left { Control::Previous } else { Control::Next });
+            }
+            WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. }))) => {
+                match webview::link_action(&url, false) {
+                    LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}"),
+                    LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, &url, false); }
+                    _ => self.follow_link_with(cx, &url, false),
+                }
+            }
             WebEvent::Preview(seq, result) => {
                 let Some(preview) = self.files.preview.as_mut() else { return; };
                 if preview.shot.as_ref().is_none_or(|shot| shot.0 != seq) { return; }
@@ -267,8 +336,8 @@ impl Shell {
                     Err(error) => { let _ = reply.send(format!("error could not capture Files preview: {error}")); }
                 }
             }
-            WebEvent::PdfFailed(error) => {
-                if let Some(web) = self.files.preview_web.take() { web.forget(cx); }
+            WebEvent::FileNavigationFailed(error) => {
+                if let Some(web) = self.files.preview_web.as_mut() { web.clear_file(); }
                 if let Some(preview) = self.files.preview.as_mut() { preview.use_web = false; preview.web_error = Some(error); }
             }
             _ => {}
@@ -277,7 +346,7 @@ impl Shell {
     }
 
     pub(super) fn files_close_preview(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some(web) = self.files.preview_web.take() { web.forget(cx); }
+        if let Some(web) = self.files.preview_web.as_mut() { web.focus(false); web.clear_file(); }
         if let Some(preview) = self.files.preview.take() {
             if let Some((_, _, reply)) = preview.shot { let _ = reply.send("error Files preview closed before capture".into()); }
             self.focus.focus(Fid::Files);
@@ -286,7 +355,7 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn files_shot_waits(&mut self, path: std::path::PathBuf, reply: &std::sync::mpsc::Sender<String>) -> bool {
-        let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web && p.shot.is_none()) else { return false };
+        let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web && !p.start_web && p.shot.is_none()) else { return false };
         let Some(seq) = self.files.preview_web.as_mut().and_then(|web| web.preview().ok()) else { return false };
         preview.shot = Some((seq, path, reply.clone()));
         true
@@ -296,15 +365,45 @@ impl Shell {
         if let Some(preview) = self.files.preview.as_mut() { preview.still = None; }
     }
 
+    fn files_preview_covered(&self) -> bool {
+        !self.status.is_empty() || self.files_can_undo() || self.popups().any()
+    }
+
     pub(in crate::ui::window) fn files_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.view != RailItem::Files || self.signed_out() {
             self.files_close_preview(cx);
+            return;
+        }
+        let covered = self.files_preview_covered();
+        if let Some(preview) = self.files.preview.as_mut() {
+            if !covered { preview.covered_still = None; }
+            else if self.files.preview_web_place == Place::Shown && !preview.start_web && preview.covered_still.is_none() {
+                preview.covered_still = self.files.preview_web.as_ref().and_then(|w| w.capture(cx))
+                    .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
+            }
         }
     }
 
     pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let (Some(web), Some(preview)) = (&self.files.preview_web, &self.files.preview) {
-            web.place(cx, preview.slot, if preview.use_web { Place::Shown } else { Place::Hidden });
+        let covered = self.files_preview_covered();
+        if let Some(web) = &self.files.preview_web {
+            let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
+            let use_web = self.files.preview.as_ref().is_some_and(|p| p.use_web);
+            let place = webview::placement(slot, use_web, covered);
+            if place != Place::Shown && self.files.preview_web_place == Place::Shown {
+                web.focus(false);
+            }
+            web.place(cx, slot, place);
+            self.files.preview_web_place = place;
+            if place == Place::Shown && (cx.focused() || crate::automation::enabled()) {
+                if let Some(p) = self.files.preview.as_mut().filter(|p| p.start_web && !p.navigation_posted) {
+                    p.navigation_posted = true;
+                    let seq = p.seq;
+                    // The host applies the child placement after draw returns. A posted callback
+                    // starts navigation only once the native visibility adapter confirms it.
+                    post::hop(move |sh, cx| sh.files_start_web(cx, seq));
+                }
+            }
         }
         self.files_next_thumb(cx);
     }
@@ -313,6 +412,8 @@ impl Shell {
         if self.view != RailItem::Files || self.files.thumb_work.is_some() { return; }
         let prefs = model::settings();
         if !prefs.show_thumbnails { return; }
+        let now = cx.now();
+        self.files.thumb_retry.retain(|_, at| *at > now);
         let Some(page) = self.files.page.as_mut() else { return };
         let ids = page.visible_images();
         let visible = self.files.preview.as_ref().filter(|p| p.image()).map(|p| {
@@ -322,7 +423,7 @@ impl Shell {
         let Some((cache_key, node)) = ids.iter().filter_map(|id| {
             let node = files::node(id)?;
             let cache_key = model::thumb_key(&node)?;
-            (!page.thumbs.contains(&cache_key) && model::node_can_thumb(&node, &prefs)).then_some((cache_key, node))
+            (!page.thumbs.contains(&cache_key) && !self.files.thumb_retry.contains_key(&cache_key) && model::node_can_thumb(&node, &prefs)).then_some((cache_key, node))
         }).next() else { return };
         let name = node["name"].as_str().unwrap_or("").to_string();
         let blob = node["blobId"].as_str().unwrap_or("").to_string();
@@ -332,11 +433,17 @@ impl Shell {
             self.files.thumb_work = Some(cache_key.clone());
             let c = client.clone();
             std::thread::spawn(move || {
-                let image = model::fetch_thumb(&c, &account, &blob, &name, &mime).ok();
+                let result = model::fetch_thumb(&c, &account, &blob, &name, &mime);
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) || sh.files.thumb_work.as_deref() != Some(&cache_key) { return; }
                     sh.files.thumb_work = None;
-                    if let Some(page) = sh.files.page.as_mut() {
+                    if matches!(result, Err(false)) {
+                        let now = cx.now();
+                        sh.files.thumb_retry.insert(cache_key, now + Timer::FilesThumb.delay());
+                        let delay = sh.files.thumb_retry.values().min().unwrap().saturating_duration_since(now);
+                        sh.timers.arm_in(Timer::FilesThumb, now, delay);
+                    } else if let Some(page) = sh.files.page.as_mut() {
+                        let image = result.ok();
                         let bytes = image.as_ref().map_or(0, model::raster_bytes);
                         page.thumbs.insert(cache_key, image, bytes);
                     }
@@ -364,6 +471,7 @@ impl Shell {
             "prev" => self.files_preview_control(cx, Control::Previous),
             "state" => return self.files.preview.as_ref().map(|p| json!({
                 "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error,
+                "web_started": p.use_web && !p.start_web, "views": self.files.preview_web_starts,
                 "kind": match p.shown { None => "loading", Some(Shown::Image(_)) => "image", Some(Shown::Text(..)) => "text",
                     Some(Shown::Doc { .. }) => "document", Some(Shown::Pdf(_)) => "pdf", Some(Shown::Error(_)) => "error" }
             }).to_string()).unwrap_or_else(|| "closed".into()),

@@ -1001,11 +1001,23 @@ pub fn parse_eml(c: &Client, blob: &str) -> Result<Value, String> { parse_eml_in
 
 /// Email/parse of a blob of account `acc` (a .eml in Files, src/files_view.rs).
 pub fn parse_eml_in(c: &Client, acc: &str, blob: &str) -> Result<Value, String> {
+    parse_eml_limited(c, acc, blob, crate::jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES, true)
+}
+
+pub fn parse_eml_preview(c: &Client, acc: &str, blob: &str) -> Result<Value, String> {
+    parse_eml_limited(c, acc, blob, crate::files_view::TEXT_SHOW_BYTES as u64, false)
+}
+
+fn parse_eml_limited(c: &Client, acc: &str, blob: &str, limit: u64, full_header: bool) -> Result<Value, String> {
+    let mut properties = json!(["size", "sentAt", "from", "to", "cc", "subject", "textBody", "htmlBody", "bodyValues", "attachments"]);
+    if full_header {
+        properties.as_array_mut().unwrap().extend(["bcc", "replyTo", "preview", "hasAttachment", "messageId",
+            "inReplyTo", "references", "headers", "blobId"].into_iter().map(Value::from));
+    }
     let r = c.call(json!([["Email/parse", {"accountId": acc, "blobIds": [blob],
-        "properties": ["size", "sentAt", "from", "to", "cc", "bcc", "replyTo", "subject", "preview", "textBody", "htmlBody", "bodyValues",
-            "hasAttachment", "attachments", "messageId", "inReplyTo", "references", "headers", "blobId"],
+        "properties": properties,
         "bodyProperties": crate::jmap::BODY_PROPERTIES,
-        "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": crate::jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES}, "p"]]))?;
+        "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": limit}, "p"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
     if r[0][1]["notParsable"].as_array().is_some_and(|a| a.iter().any(|x| x == blob)) { return Err("The attachment is not a readable message.".into()); }
     let mut m = r[0][1]["parsed"][blob].clone();

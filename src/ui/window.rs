@@ -3734,6 +3734,7 @@ impl App for Shell {
             }
             Some(Timer::Toast) => self.toast_tick(cx),
             Some(Timer::FilesUndo) => self.files_undo_expired(cx),
+            Some(Timer::FilesThumb) => cx.request_redraw_all(),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
@@ -3766,6 +3767,11 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
+            if event.state == winit::event::ElementState::Released
+                && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
+            self.files_enter_released();
+        }
         // the host reduces no move: the window's place is saved after one
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
             self.timers.arm(Timer::SaveLayout, cx.now());

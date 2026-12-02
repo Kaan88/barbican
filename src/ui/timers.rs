@@ -49,6 +49,7 @@ pub enum Timer {
     Toast,
     /// The Files Trash operation is no longer offered for Undo.
     FilesUndo,
+    FilesThumb,
     /// Undo send: the status line and the held message go when the delay is over.
     Undo,
     /// A send that has had no answer for a minute gives the composer back.
@@ -68,7 +69,7 @@ pub enum Timer {
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 21] = [Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 22] = [Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -90,6 +91,7 @@ impl Timer {
             Timer::Undo => "mdmail.undo",
             Timer::Toast => "mdmail.toast",
             Timer::FilesUndo => "mdmail.files-undo",
+            Timer::FilesThumb => "mdmail.files-thumb",
             Timer::SendWait => "mdmail.send-wait",
             Timer::QuitWait => "mdmail.quit-wait",
             Timer::Prefetch => "mdmail.prefetch",
@@ -121,6 +123,7 @@ impl Timer {
             // the caller names the delay (the toast stack's next deadline)
             Timer::Toast => Duration::from_secs(6),
             Timer::FilesUndo => Duration::from_secs(15),
+            Timer::FilesThumb => Duration::from_secs(30),
             Timer::SendWait => Duration::from_secs(60),
             Timer::QuitWait => Duration::from_secs(15),
             Timer::Prefetch => Duration::from_millis(250),
@@ -136,7 +139,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::Tip | Timer::CalPeek => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek => Policy::Once,
         }
     }
 }

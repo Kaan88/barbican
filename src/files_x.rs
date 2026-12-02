@@ -186,6 +186,27 @@ fn local_time(iso: Option<&str>) -> chrono::NaiveDateTime {
         .unwrap_or_else(|| chrono::Local::now().naive_local())
 }
 
+struct ProgressWriter<'a> {
+    inner: &'a mut dyn std::io::Write,
+    bytes: u64,
+    total: u64,
+    path: &'a str,
+    notify: &'a mut dyn FnMut(f32, &str),
+}
+
+impl std::io::Write for ProgressWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(data)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        if self.total > 0 {
+            (self.notify)((self.bytes as f32 / self.total as f32).min(0.99), self.path);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
 /// Write the plan's zip into `out`: empty folders first, then each file as `fetch` streams it
 /// (Bulwark buildZip, files-zip.ts:86-115). `progress(fraction, current path)`.
 pub fn write_zip<W: std::io::Write>(plan: &ZipPlan, out: W, cancel: &AtomicBool,
@@ -197,8 +218,12 @@ pub fn write_zip<W: std::io::Write>(plan: &ZipPlan, out: W, cancel: &AtomicBool,
     for f in &plan.files {
         if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
         progress(if plan.total_bytes > 0 { done as f32 / plan.total_bytes as f32 } else { 0.0 }, &f.path);
-        z.add_file(&f.path, local_time(f.modified.as_deref()), Some(cancel), &mut |w| fetch(f, w).map(|_| ()))?;
-        done += f.size;
+        z.add_file(&f.path, local_time(f.modified.as_deref()), Some(cancel), &mut |w| {
+            let mut stream = ProgressWriter { inner: w, bytes: done, total: plan.total_bytes, path: &f.path, notify: progress };
+            fetch(f, &mut stream)?;
+            done = stream.bytes;
+            Ok(())
+        })?;
     }
     if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
     progress(1.0, "");
