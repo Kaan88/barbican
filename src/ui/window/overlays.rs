@@ -518,7 +518,7 @@ impl Shell {
         p.frame(fr, m.radius, pal.field, pal.line);
         p.icon(icons::SEARCH, 14.0, fr.x + 14.0, fr.cy(), pal.muted);
         let ta = Rect::new(fr.x + 28.0, fr.y, fr.w - 36.0, fr.h);
-        s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, true);
+        s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, crate::ui::caret::on(true, fr));
         s.hits.push((SheetHit::Field, fr));
         // tabs after the title; on a narrow card they get a row of their own under it
         let (mut x, ty) = if below { (card.x + pad - 10.0, top + 2.0 + SHEET_TABS_ROW) } else { (card.x + pad + tw + 20.0, top + 2.0) };

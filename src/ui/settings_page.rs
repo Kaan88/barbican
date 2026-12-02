@@ -739,6 +739,11 @@ impl Page {
 
     fn row_rect_of(&self, i: usize) -> Option<Rect> { self.form_index(i).map(|f| self.form.rect_of_row(f)) }
 
+    /// Whether the keyboard is on a text row of the form (one with a caret).
+    fn text_focused(&self) -> bool {
+        self.form.focus_id().and_then(|id| self.rows.get(id as usize)).is_some_and(|r| matches!(r.kind.as_str(), "text" | "password"))
+    }
+
     /// The address row the keyboard is on.
     fn focused_identity(&self) -> Option<usize> {
         let id = self.form.focus_id()? as usize;
@@ -874,7 +879,7 @@ impl Page {
         l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
         let colors = AreaColors::from_palette(pal);
         let area = Area::new(l.rect, Face::Ui, text, p.scale);
-        l.area.draw(p, area, &colors, true, caret_on);
+        super::caret::draw_area(p, &mut l.area, area, &colors, true, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
         let sw = button::width(p, "Save", button::Kind::Primary);
@@ -904,7 +909,7 @@ impl Page {
         let fr = Rect::new(area.x + 6.0, area.y + 6.0, (area.w - 16.0).max(0.0), 28.0);
         self.find_rect = fr;
         let look = field::Look { focused: self.find_focus, ..field::Look::default() };
-        field::draw(p, pal, fr, &mut self.find, look, caret_on && self.find_focus);
+        field::draw(p, pal, fr, &mut self.find, look, super::caret::on(caret_on && self.find_focus, fr));
         let nav = Rect::new(area.x, fr.bottom() + 6.0, area.w, (area.bottom() - fr.bottom() - 6.0).max(0.0));
         self.nav_area = nav;
         self.nav.clear();
@@ -1009,6 +1014,7 @@ impl Page {
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
+        let caret_on = super::caret::on(caret_on && self.text_focused(), body);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         self.draw_identities(p, pal, body);
     }

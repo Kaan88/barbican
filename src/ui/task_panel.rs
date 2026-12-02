@@ -391,7 +391,7 @@ impl TaskPanel {
         let mut y = top + 4.0 - self.scroll;
         // title
         let tr = Rect::new(x0, y, iw, 40.0);
-        field::draw(p, pal, tr, &mut self.title, field::Look { focused: self.focus == PFoc::Title, ..Default::default() }, self.focus == PFoc::Title && focused);
+        field::draw(p, pal, tr, &mut self.title, field::Look { focused: self.focus == PFoc::Title, ..Default::default() }, crate::ui::caret::on(self.focus == PFoc::Title && focused, tr));
         self.hits.push((PHit::Title, tr));
         y += 40.0 + 8.0;
         // done
@@ -458,7 +458,7 @@ impl TaskPanel {
         }
         if self.adding {
             let fr = Rect::new(x0, y, iw, ROW);
-            field::draw(p, pal, fr, &mut self.step_field, field::Look { focused: self.focus == PFoc::Step, ..Default::default() }, self.focus == PFoc::Step && focused);
+            field::draw(p, pal, fr, &mut self.step_field, field::Look { focused: self.focus == PFoc::Step, ..Default::default() }, crate::ui::caret::on(self.focus == PFoc::Step && focused, fr));
             self.hits.push((PHit::StepField, fr));
             y += ROW + 4.0;
         } else {
@@ -475,7 +475,8 @@ impl TaskPanel {
         p.frame(nr, 6.0, pal.field, if self.focus == PFoc::Notes && focused { pal.accent } else { mix(pal.line, pal.text, 0.3) });
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(pal);
-        self.notes.draw(p, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, self.focus == PFoc::Notes && focused, true);
+        let on = self.focus == PFoc::Notes && focused;
+        super::caret::draw_area(p, &mut self.notes, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, on, super::caret::on(on, nr));
         self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), false);
         self.hits.push((PHit::Notes, nr));
         y += NOTES_H + 16.0;

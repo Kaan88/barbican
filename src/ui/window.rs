@@ -3001,6 +3001,8 @@ impl App for Shell {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // a key, typed text or a press: the caret is solid from here and blinks again later
+        if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(cx.anim()); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
@@ -3321,6 +3323,9 @@ impl App for Shell {
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
         cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
+        // the caret of the boxes drawn below: its blink's phase this frame (`ui::caret`)
+        let typing = cx.focused() || self.background;
+        super::caret::begin(cx.anim(), self.blink, typing);
         let f = self.frame(cx);
         let pal = self.col.pal;
         // what changed since the last frame is saved to blend from, before this one draws
@@ -3355,7 +3360,8 @@ impl App for Shell {
                 splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
             }
             if meets(damage, f.content) {
-                let (focused, hc) = (cx.focused(), cx.high_contrast());
+                // a background (automation) window never has the keyboard but is drawn as if it had
+                let (focused, hc) = (cx.focused() || self.background, cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
@@ -3409,6 +3415,8 @@ impl App for Shell {
         }
         // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
         if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
+        // the boxes that showed a caret are drawn again when its blink next changes
+        if let Some(r) = super::caret::end(cx.anim(), self.blink, damage) { cx.animating(r); }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {
             if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {

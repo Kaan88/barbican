@@ -939,7 +939,7 @@ impl Page {
         let sr = Rect::new(head.x + 8.0, head.cy() - 16.0, (sort.x - 8.0 - head.x - 8.0).max(60.0), 32.0);
         self.search_rect = sr;
         let on = focused && self.kb == Kb::Search;
-        field::draw(p, &pal, sr, &mut self.search, field::Look { focused: on, ..Default::default() }, on);
+        field::draw(p, &pal, sr, &mut self.search, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, sr));
         self.hits.push((Hit::Search, sr));
         for (rect, icon, h) in [(sort, icons::SORT, Hit::SortBtn), (more, icons::MORE, Hit::MoreBtn)] {
             button::draw_with_icon(p, &pal, rect, Some(icon), "", button::Kind::Subtle, self.look(h));
@@ -1044,7 +1044,7 @@ impl Page {
             let fr = Rect::new(x + 96.0, y, (w - 96.0 - ok_w - cn_w - 24.0).clamp(80.0, 380.0), 32.0);
             self.name_rect = fr;
             let on = focused && self.kb == Kb::Name;
-            if let Some((_, f, _)) = self.name_edit.as_mut() { field::draw(p, &pal, fr, f, field::Look { focused: on, ..Default::default() }, on); }
+            if let Some((_, f, _)) = self.name_edit.as_mut() { field::draw(p, &pal, fr, f, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, fr)); }
             self.hits.push((Hit::NameField, fr));
             let okr = Rect::new(fr.right() + 8.0, fr.y + 1.0, ok_w, 30.0);
             let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, 30.0);
@@ -1262,7 +1262,7 @@ impl Page {
         let fr = Rect::new(x, y, w, 32.0);
         self.gadd_rect = fr;
         let on = focused && self.kb == Kb::GroupAdd;
-        field::draw(p, &pal, fr, &mut self.group_add, field::Look { focused: on, ..Default::default() }, on);
+        field::draw(p, &pal, fr, &mut self.group_add, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, fr));
         self.hits.push((Hit::GroupAdd, fr));
         y += 32.0 + 14.0;
         // the members
