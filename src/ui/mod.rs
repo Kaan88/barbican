@@ -29,6 +29,7 @@ pub mod contacts_page;
 pub mod files_page;
 pub mod calendar_page;
 pub mod calendar_editor;
+pub mod cal_dialogs;
 pub mod demo_cal;
 pub mod task_panel;
 pub mod demo;

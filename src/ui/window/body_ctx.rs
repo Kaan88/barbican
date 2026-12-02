@@ -172,6 +172,9 @@ impl Shell {
             Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).danger(),
             Item::new(Pick::Body(BodyCmd::CardPhish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into(),
         ];
+        if self.has_copy_targets(ids) {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep().into());
+        }
         if let Some(addr) = m["from"][0]["email"].as_str() {
             let who = m["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());

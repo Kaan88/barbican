@@ -1,0 +1,11 @@
+mock = "mail-folder-actions"
+theme = "dark"
+steps = ["open 0", "rclick 126 375", "menu-pick import messages", "sleep 0.25"]
+
+[[probe]]
+id = "F.import-source-menu"
+kind = "present"
+rect = [140, 390, 314, 447]
+token = "--popup"
+ctol = 3
+min = 3500

@@ -121,6 +121,12 @@ pub fn set_active(user: &str, c: Arc<Client>) {
 
 pub fn active_user() -> String { ACTIVE.lock().unwrap().clone() }
 
+/// The server turned this remembered login down (it must sign in again): marked so, or its
+/// pooled session says so.
+pub fn login_rejected(user: &str) -> bool {
+    with_rejections(|r| r.is_rejected(user)) || cached_client(user).is_some_and(|c| c.is_rejected())
+}
+
 /// The remembered login (what the account switcher lists and a toast carries) of a connected
 /// client. It can differ from the session's own `username`: Stalwart answers with the principal
 /// name, which need not be the address that was typed to sign in.
@@ -180,6 +186,12 @@ pub fn client(user: &str) -> Option<Arc<Client>> {
 /// Client for a remembered user only if already connected (never blocks).
 pub fn cached(user: &str) -> Option<Arc<Client>> {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
+}
+
+/// Sessions already connected, including logins that were not remembered.
+pub fn connected() -> Vec<(String, Arc<Client>)> {
+    POOL.lock().unwrap().as_ref().into_iter().flat_map(|p| p.iter())
+        .filter(|(_, c)| !c.is_rejected()).map(|(login, c)| (login.clone(), c.clone())).collect()
 }
 
 /// Connect every remembered account in background threads; with `on_change`, also watch

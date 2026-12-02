@@ -29,6 +29,9 @@ mod tips;
 mod toasts;
 mod undoing;
 mod folder_menu;
+mod folder_settings;
+mod mail_transfer;
+mod copy_account;
 mod textboxes;
 mod thread_web;
 mod winmenu;
@@ -62,7 +65,7 @@ use mdshared_ui::splitter::{self, Axis, Side, Splitter};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::{glyph, pane, platform, window_state};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -84,6 +87,7 @@ fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fid {
     EmptyAction,
+    TransferCancel,
     GTitle, GRail, GSide, GList, GReader, GSign,
     Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
     /// A part of the sign-in form.
@@ -330,6 +334,11 @@ pub struct Shell {
     desk: super::desk::Desk,
     /// The live session's reminder runner.
     reminders: Option<crate::reminders::Runner>,
+    /// The reminder runners of the other signed-in logins, by login (G-100): their reminders
+    /// ring too, each with the login's own acknowledged state.
+    other_reminders: HashMap<String, crate::reminders::Runner>,
+    /// Which runner rang which reminder (`reminders::ring_once`): a shared calendar's rings once.
+    rang: HashMap<String, (String, i64)>,
     /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
     ov: overlays::Overlays,
     /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
@@ -475,6 +484,8 @@ impl Shell {
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
             reminders: None,
+            other_reminders: HashMap::new(),
+            rang: HashMap::new(),
             ov: Default::default(),
             mailto: crate::instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
             retention_at: None,
@@ -730,6 +741,7 @@ impl Shell {
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         self.fm.ask = None;
+        self.cancel_folder_drag();
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader.clear(0);
@@ -1671,6 +1683,7 @@ impl Shell {
         self.tip_hide();
         self.drop_hover(cx);
         self.pressed = None;
+        self.cancel_folder_drag();
         self.reader.release();
         if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
         cx.request_redraw_all();
@@ -1774,17 +1787,22 @@ impl Shell {
     }
 
     /// A press on tree row `i`: a section or the chevron folds, a folder opens.
-    fn press_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize, x: f32, clicks: u32) {
+    fn press_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize, x: f32, y: f32, clicks: u32) {
         let Some(row) = self.tree.outline.visible().get(i).cloned() else { return };
         let area = self.side_parts(self.frame(cx).side).tree;
         let chev = if top_system(&row) { tail_chevron(area, &self.m) } else { Rect::new(area.x + 6.0 + (row.depth.max(1) - 1) as f32 * self.m.indent, 0.0, 20.0, 1.0) };
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
+        if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
             Key::Section(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
         }
+        self.finish_tree_press(cx);
+    }
+
+    fn finish_tree_press(&mut self, cx: &mut Cx<'_, Msg>) {
         self.follow_selection(cx);
         self.focus.focus(Fid::Tree);
         self.focus.pointer_used();
@@ -1819,6 +1837,9 @@ impl Shell {
     }
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
+        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount)) {
+            self.rx.copy_anchor = self.menu.as_ref().map(|m| (m.rect().x, m.rect().y)).unwrap_or(self.pointer);
+        }
         self.menu = None;
         // one of the message's actions from the body's menu: that menu is done (`window/body_ctx.rs`)
         self.body_other_pick(&a);
@@ -1871,9 +1892,9 @@ impl Shell {
     /// Keys for the open account menu.
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {
         let Some(name) = k.name.clone() else { return };
-        // a held Enter or Space chooses once (a tick row that keeps the menu open would flip on
-        // every repeat), and a held digit toggles its tag once
-        if k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char('0'..='9')) { return; }
+        // a held key chooses nothing twice: Enter, Space (a tick row that keeps the menu open
+        // would flip on every repeat), a digit (its tag) or an access letter
+        if k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_)) { return; }
         // the tag flyout's number hints: 1 to 9 toggle that tag (the innermost open level)
         if let KeyName::Char(c) = &name {
             if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
@@ -2716,6 +2737,7 @@ impl Shell {
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
+        if self.fm.transfer.as_ref().is_some_and(|job| job.cancellable()) { f.add_in_group(Fid::GReader, Fid::TransferCancel); }
         f.end_frame();
     }
 
@@ -2911,6 +2933,7 @@ impl Shell {
             }
             // carried mail over it: the drop target lights up (the toolkit's fade)
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
+            self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
                 p.rbox_a(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
@@ -3237,6 +3260,19 @@ fn folder_icon(code: &str) -> &'static str {
         "\u{E74D}" => icons::DELETE,
         "\u{E787}" => icons::CLOCK,
         "\u{E734}" => icons::STAR,
+        "\u{EB51}" => icons::HEART,
+        "\u{E8A4}" => mdshared_ui::glyph::BOOKMARK,
+        "\u{E8EC}" => icons::TAG,
+        "\u{E7C1}" => icons::FLAG,
+        "\u{E821}" => icons::BRIEFCASE,
+        "\u{E716}" => icons::PEOPLE,
+        "\u{EA8F}" => icons::BELL,
+        "\u{E945}" => icons::LIGHTNING,
+        "\u{E774}" => icons::GLOBE,
+        "\u{E72E}" => icons::LOCK,
+        "\u{E7B3}" => icons::EYE,
+        "\u{E8BD}" => icons::MESSAGE,
+        "\u{E119}" => icons::MAIL,
         _ => icons::FOLDER,
     }
 }
@@ -3362,6 +3398,10 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        if self.menu.is_none() && !composer_modal && self.transfer_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         if !composer_modal && self.menu_event(cx, &event) {
             self.after(cx);
             return;
@@ -3450,7 +3490,9 @@ impl App for Shell {
                 let in_text = self.signed_out() && matches!(t, Some(Target::Sign(signin::Part::Field(_))));
                 let in_body = self.reader_shown() && self.reader.shown == rp::Shown::Ready && self.reader.view().contains(x, y) && t.is_none();
                 let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting || self.text_cursor_at(x, y);
-                cx.set_cursor(if grip { Cursor::ResizeEw } else if text { Cursor::Text } else { Cursor::Default });
+                // an event's edge in the calendar's time grid: a drag there resizes it
+                let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
+                cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else { Cursor::Default });
             }
             Event::PointerLeave => {
                 self.avatar_over = None;
@@ -3484,7 +3526,7 @@ impl App for Shell {
                     Some(Target::SideGrip) => { self.side.press(body, Axis::Horizontal, x, y); }
                     Some(Target::ListGrip) if clicks == 2 => { self.list.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
                     Some(Target::ListGrip) => { self.list.press(f.content, Axis::Horizontal, x, y); }
-                    Some(Target::TreeRow(i)) => self.press_row(cx, i, x, clicks),
+                    Some(Target::TreeRow(i)) => self.press_row(cx, i, x, y, clicks),
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete)))
                         if clicks > 1 && mail::permanent_delete_armed() => { self.pressed = None; }
@@ -3510,6 +3552,9 @@ impl App for Shell {
             Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
                     Some(Target::TreeRow(i)) => self.tree_menu(cx, i, (x, y)),
+                    Some(Target::Strip(i)) => {
+                        if let Some(key) = self.tree.strip().get(i).cloned() { self.tree_menu_key(cx, key, (x, y)); }
+                    }
                     // the row is targeted for the menu (alone, when it is not in the selection):
                     // the selection and the reader stay as they are
                     Some(Target::ListRow(r)) => {
@@ -3759,6 +3804,7 @@ impl App for Shell {
         self.sync_toasts(cx);
         let toast_page = self.toast_page(&f, w, h);
         self.draw_toasts(p, cx.anim(), toast_page);
+        self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
         self.draw_tip(p, w, h);

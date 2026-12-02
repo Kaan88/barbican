@@ -462,7 +462,7 @@ impl Shell {
         let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
         let junk = mail::message_role(&id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
-        let items = vec![
+        let mut items = vec![
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
@@ -475,6 +475,9 @@ impl Shell {
             Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep(),
             Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"),
         ];
+        if self.has_copy_targets(std::slice::from_ref(&id)) {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep());
+        }
         self.mail_menu(cx, (r.x, r.bottom()), vec![id], items);
     }
 

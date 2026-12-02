@@ -362,6 +362,8 @@ fn key_for_label(label: &str) -> Option<&'static str> {
     match label {
         "Light or dark" => Some("theme"),
         "Check spelling and grammar while I type" => Some("proofreading"),
+        // Bulwark's persisted calendar viewMode (S-keyless-049)
+        "Calendar opens in" => Some(crate::calendar::VIEW_MODE_KEY),
         // Settings > Files: fields of Bulwark's `filesSettings` object (src/files_view.rs)
         l => crate::files_view::row_key(l),
     }
@@ -399,6 +401,7 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "toastDuration" => vec![(json!(5), "5 seconds"), (json!(10), "10 seconds"), (json!(20), "20 seconds"), (json!(60), "1 minute"), (json!(0), "Until I close them")],
         "hoverActionsMode" => vec![(json!("inline"), "In the row"), (json!("floating"), "Floating in a corner")],
         "hoverActionsCorner" => vec![(json!("top-right"), "Top right"), (json!("top-left"), "Top left"), (json!("bottom-right"), "Bottom right"), (json!("bottom-left"), "Bottom left")],
+        crate::calendar::VIEW_MODE_KEY => vec![(json!("month"), "Month"), (json!("week"), "Week"), (json!("day"), "Day"), (json!("agenda"), "Agenda")],
         "calendarDayStartHour" => (0..13).map(|h| (json!(h), ["0:00","1:00","2:00","3:00","4:00","5:00","6:00","7:00","8:00","9:00","10:00","11:00","12:00"][h as usize])).collect(),
         "calendarDayEndHour" => (13..=24).map(|h| (json!(h), ["13:00","14:00","15:00","16:00","17:00","18:00","19:00","20:00","21:00","22:00","23:00","24:00"][(h - 13) as usize])).collect(),
         // Bulwark ReadReceiptResponse (privacy-settings.tsx)
@@ -478,7 +481,8 @@ pub fn default_bool(key: &str) -> bool {
 pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
-const ROW_TEXT: [(&str, &str, &str); 19] = [
+const ROW_TEXT: [(&str, &str, &str); 20] = [
+    (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
     ("density", "Message list density", "How tall the rows of the message list are and how much each one shows."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
@@ -620,7 +624,7 @@ const COMPOSING: [Group; 4] = [
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
 ];
 const CALENDAR: [Group; 3] = [
-    ("Views", "", &["calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
     ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
@@ -808,7 +812,16 @@ impl Settings {
     pub fn export(&self) -> Value {
         let desktop: Value = std::fs::read_to_string(crate::config_dir().join("settings.json")).ok()
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-        json!({"app": "mdmail", "version": 1, "settings": Value::Object(self.prefs.clone()), "desktop": desktop})
+        let scope = crate::mail::folder_scope();
+        let mut prefs = self.prefs.clone();
+        for key in crate::folders::APPEARANCE_KEYS {
+            if let Some(map) = crate::folders::appearance_map(self.prefs.get(key), &scope) {
+                prefs.insert(key.into(), map.clone());
+            } else {
+                prefs.remove(key);
+            }
+        }
+        json!({"app": "mdmail", "version": 1, "settings": prefs, "desktop": desktop})
     }
 
     /// Accepts a mdmail export (`app: mdmail`), Bulwark's export with a `settings` object,
@@ -825,7 +838,7 @@ impl Settings {
             let mut o = v.as_object().cloned().ok_or_else(not_export)?;
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
-            let known = o.keys().filter(|k| kinds.contains_key(k.as_str())).count();
+            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())).count();
             if !o.contains_key("explicitSettings") && (known == 0 || known * 2 < o.len()) { return Err(not_export()); }
             o
         };
@@ -835,7 +848,17 @@ impl Settings {
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
         if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); migrate_inbox_type(&mut imported); }
-        let (kept, dropped) = self.checked(imported);
+        let (mut kept, mut dropped) = self.checked(imported);
+        let scope = crate::mail::folder_scope();
+        for key in crate::folders::APPEARANCE_KEYS {
+            if let Some(map) = kept.remove(key) {
+                if scope.is_empty() {
+                    dropped += 1;
+                } else {
+                    kept.insert(key.into(), crate::folders::with_appearance_map(self.prefs.get(key), &scope, map));
+                }
+            }
+        }
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);
         self.save();
@@ -890,6 +913,7 @@ impl Settings {
                 // tags, pinned folders, calendar colours
                 _ if k == "emailKeywords" => v.as_array().is_some_and(|a| a.iter().all(|t| t["id"].is_string())),
                 _ if k == crate::folders::KEY_PINNED => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                _ if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 _ if k == "nestedTags" => v.is_boolean(),
@@ -1737,6 +1761,41 @@ mod cache_tests {
 
     /// What the scope's prefs file holds now.
     fn on_disk(scope: &CacheScope) -> Map<String, Value> { file_prefs(scope.file()) }
+
+    #[test]
+    fn folder_appearance_follows_the_account_in_settings_sidebar_and_backup() {
+        let _files = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = CacheScope::new();
+        let install = |account| crate::mail::install_mailboxes(account, account, vec![
+            json!({"id": "a", "name": "Folder", "unreadEmails": 2, "totalEmails": 4}),
+        ]);
+        install("one");
+        crate::ctxmenu::set_icon("a", "Star");
+        crate::ctxmenu::set_count_mode("a", "none");
+        let backup = Settings::load().export();
+        assert_eq!(backup["settings"]["folderIcons"], json!({"a": "Star"}));
+        assert_eq!(backup["settings"]["folderCountModes"], json!({"a": "none"}));
+        let look = || {
+            let f = crate::mail::folder_rows().into_iter().find(|f| f.id.as_str() == "a").unwrap();
+            (f.icon.to_string(), f.count.to_string())
+        };
+        assert_eq!(look(), ("\u{E734}".into(), String::new()));
+        install("two");
+        assert_ne!(look().0, "\u{E734}");
+        assert_eq!(look().1, "2");
+        let mut prefs = Settings::load();
+        assert_eq!(prefs.import(&json!({"folderIcons": {"a": "Heart"}, "folderCountModes": {"a": "all"}})), Ok(0));
+        assert_eq!(look(), ("\u{EB51}".into(), "2 / 4".into()));
+        assert_eq!(prefs.import(&json!({"app": "mdmail", "version": 1, "settings": {
+            "folderIcons": {"a": "Flag", "c": "Heart"}, "folderCountModes": {"a": "unread", "c": "all"}
+        }})), Ok(0));
+        let imported = Settings::load().export();
+        assert_eq!(imported["settings"]["folderIcons"], json!({"a": "Flag", "c": "Heart"}));
+        assert_eq!(imported["settings"]["folderCountModes"], json!({"a": "unread", "c": "all"}));
+        assert_eq!(look(), ("\u{E7C1}".into(), "2".into()));
+        install("one");
+        assert_eq!(look(), ("\u{E734}".into(), String::new()));
+    }
 
     #[test]
     fn a_prefs_file_with_the_old_plugin_keys_loads_and_saves() {

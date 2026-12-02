@@ -155,19 +155,26 @@ pub struct Report { pub copied: Vec<String>, pub failed: Vec<(String, String)> }
 
 /// Run a plan. `side` gives the server of a login (None: that login is not connected).
 pub fn run<'a>(plan: &Plan, dest: &Dest, dst: &dyn Side, side: &dyn Fn(&str) -> Option<&'a dyn Side>, keep_original: bool) -> Report {
+    run_with_progress(plan, dest, dst, side, keep_original, |_, _| true)
+}
+
+/// `advance` reports the number handled and the total; false stops before the next message.
+pub fn run_with_progress<'a>(plan: &Plan, dest: &Dest, dst: &dyn Side, side: &dyn Fn(&str) -> Option<&'a dyn Side>,
+    keep_original: bool, mut advance: impl FnMut(usize, usize) -> bool) -> Report {
     let mut rep = Report { failed: plan.skipped.clone(), ..Report::default() };
+    let total = rep.failed.len() + plan.groups.iter().map(|g| g.ids.len()).sum::<usize>();
     for g in &plan.groups {
-        let Some(src) = side(&g.from.login) else {
-            rep.failed.extend(g.ids.iter().map(|i| (i.clone(), "The source account is not connected".to_string())));
-            continue;
-        };
         for id in &g.ids {
-            match copy_one(src, dst, g.route, &g.from, dest, id, keep_original) {
+            if !advance(rep.copied.len() + rep.failed.len(), total) { return rep; }
+            let result = side(&g.from.login).ok_or_else(|| "The source account is not connected".to_string())
+                .and_then(|src| copy_one(src, dst, g.route, &g.from, dest, id, keep_original));
+            match result {
                 Ok(_) => rep.copied.push(id.clone()),
                 Err(e) => rep.failed.push((id.clone(), e)),
             }
         }
     }
+    advance(total, total);
     rep
 }
 
@@ -416,6 +423,24 @@ mod tests {
         assert!(rep.failed.iter().any(|f| f.0 == "e3" && f.1.contains("not connected")));
         assert!(rep.failed.iter().any(|f| f.0 == "e4" && f.1.contains("already")));
         assert_eq!(summary(&rep, true), "1 of 4 messages copied; 3 failed, first error: The message is already in that account");
+    }
+
+    #[test]
+    fn copy_progress_can_cancel_before_the_next_message() {
+        let (source, destination) = (Fake::new(), Fake::new());
+        let items = [("e1".into(), place("a@x", "A")), ("e2".into(), place("a@x", "A"))];
+        let to = dest();
+        let plan = plan(&items, &to.place);
+        let side = |_: &str| Some(&source as &dyn Side);
+        let mut progress = Vec::new();
+        let report = run_with_progress(&plan, &to, &destination, &side, true, |done, total| {
+            progress.push((done, total));
+            done == 0
+        });
+        assert_eq!(progress, [(0, 2), (1, 2)]);
+        assert_eq!(report.copied, ["e1"]);
+        assert_eq!(*source.log.borrow(), ["Email/get A", "download A b1"]);
+        assert_eq!(*destination.log.borrow(), ["upload B 3", "Email/import B"]);
     }
 
     #[test]

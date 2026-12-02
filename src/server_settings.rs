@@ -493,7 +493,13 @@ pub fn set_account(cache: &Shared, key: &str) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     if k.account == key { return; }
     k.account = key.to_string();
+    k.mailboxes.clear();
     clear_vacation(&mut k);
+}
+
+fn store_mailboxes(cache: &Shared, account: &str, boxes: Vec<Value>) {
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if k.account == account { k.mailboxes = boxes; }
 }
 
 fn clear_vacation(k: &mut Cache) {
@@ -633,9 +639,9 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 drop(k);
                 // folders for the rule editor's move / copy targets
                 let boxes = c.mailboxes().unwrap_or_default();
-                cache.lock().unwrap_or_else(|e| e.into_inner()).mailboxes = boxes;
+                store_mailboxes(cache, &c.state_key(), boxes);
             }
-            "organize" => { cache.lock().unwrap_or_else(|e| e.into_inner()).mailboxes = c.mailboxes()?; }
+            "organize" => store_mailboxes(cache, &c.state_key(), c.mailboxes()?),
             "recover" => {
                 // Stalwart's deleted-item archive (x:ArchivedItem), as Bulwark's Recover deleted items
                 let acc = c.account.clone();
@@ -863,6 +869,16 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "organize" => {
+            let icons = crate::folders::appearance_map(prefs.prefs.get(crate::folders::KEY_ICONS), &k.account);
+            let counts = crate::folders::appearance_map(prefs.prefs.get(crate::folders::KEY_COUNT_MODES), &k.account);
+            if !k.mailboxes.is_empty() {
+                out.push(row("section", "", "Standard folder roles", "Choose the folder that serves each role.", "", false));
+                for (role, label) in crate::folders::STANDARD_ROLES {
+                    let name = k.mailboxes.iter().find(|m| m["role"] == role)
+                        .and_then(|m| m["name"].as_str()).unwrap_or("None");
+                    out.push(row("button", &format!("folder.role:{role}"), label, "", name, false));
+                }
+            }
             out.push(row("section", "", "Your folders", "Create, rename and delete your folders.", "", false));
             out.push(row("text", "server.folder.newname", "New folder", "Type a name, then press Create.", &k.new_folder, false));
             out.push(row("button", "server.folder.create", "", "", "Create", false));
@@ -876,6 +892,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 if role.is_empty() {
                     out.push(row("button", &format!("server.folder.delete:{id}"), "", "", "Delete", false));
                 }
+                let subscribed = m["isSubscribed"] != false;
+                out.push(row("button", &format!("folder.subscribe:{id}"), "Subscription", "", if subscribed { "Unsubscribe" } else { "Subscribe" }, false));
+                let icon = icons.and_then(|v| v[id].as_str()).unwrap_or("Default icon");
+                out.push(row("button", &format!("folder.icon:{id}"), "Folder icon", "", icon, false));
+                let count = counts.and_then(|v| v[id].as_str())
+                    .and_then(crate::folders::CountMode::parse).map_or("Default", |mode| mode.label());
+                out.push(row("button", &format!("folder.counter:{id}"), "Counter", "", count, false));
             }
         }
         "account" | "composing" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
@@ -2297,6 +2320,34 @@ mod tests {
             assert_eq!(crate::settings::LIVE_USES.with(|n| n.get()), before, "the rows went through the live settings");
             assert_eq!(r.iter().find(|r| r.key.as_str() == "server.vacation.block").map(|r| r.on), Some(on));
         }
+    }
+
+    #[test]
+    fn folder_settings_drop_late_reads_and_show_only_the_current_accounts_appearance() {
+        use crate::folders::{with_appearance_map, KEY_COUNT_MODES, KEY_ICONS};
+        let cache = Shared::default();
+        let a = fake("A", &Log::default(), |_, _| json!({"list": [{"id": "a", "name": "Folder A"}]}));
+        let b = fake("B", &Log::default(), |_, _| json!({"list": [{"id": "a", "name": "Folder B"}]}));
+        let a_key = a.state_key();
+        let b_key = b.state_key();
+        let icons = with_appearance_map(None, &a_key, json!({"a": "Star"}));
+        let counts = with_appearance_map(None, &a_key, json!({"a": "none"}));
+        let prefs = crate::settings::Settings::with_prefs([
+            (KEY_ICONS.into(), with_appearance_map(Some(&icons), &b_key, json!({"a": "Heart"}))),
+            (KEY_COUNT_MODES.into(), with_appearance_map(Some(&counts), &b_key, json!({"a": "all"}))),
+        ].into_iter().collect());
+        let value = |key| rows("organize", &cache, &prefs).unwrap().into_iter().find(|r| r.key == key).map(|r| r.text);
+        set_account(&cache, &a_key);
+        load("organize", &a, &cache);
+        assert_eq!(value("folder.icon:a"), Some("Star".into()));
+        assert_eq!(value("folder.counter:a"), Some("No counter".into()));
+        set_account(&cache, &b_key);
+        assert_eq!(value("folder.icon:a"), None);
+        load("organize", &a, &cache);
+        assert_eq!(value("folder.icon:a"), None);
+        load("organize", &b, &cache);
+        assert_eq!(value("folder.icon:a"), Some("Heart".into()));
+        assert_eq!(value("folder.counter:a"), Some("Unread and total".into()));
     }
 
     #[test]

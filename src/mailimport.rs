@@ -4,6 +4,7 @@
 //! from the mbox status headers and its arrival time from its Date.
 use crate::jmap::Client;
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One message to import: its bytes, keywords and arrival time (RFC 3339).
 #[derive(Debug, Clone, PartialEq)]
@@ -371,30 +372,45 @@ pub fn import(c: &dyn Server, mailbox: &str, items: &mut dyn Iterator<Item = Ite
     // what the folder holds already, so a retried import does not file messages twice
     let mut have = c.message_ids_in(mailbox);
     loop {
-        let chunk: Vec<Item> = (&mut *items).take(batch).collect();
-        if chunk.is_empty() { break; }
-        processed += chunk.len();
-        let ids: Vec<Option<String>> = chunk.iter().map(|it| message_id(&it.bytes)).collect();
         let mut entries = Map::new();
-        for (i, (mut it, id)) in chunk.into_iter().zip(ids).enumerate() {
-            if let Some(id) = id { if !have.insert(id) { out.already += 1; continue; } }
+        let mut pending = Map::new();
+        let mut count = 0;
+        for (i, mut it) in (&mut *items).take(batch).enumerate() {
+            count += 1;
+            let id = message_id(&it.bytes);
+            if id.as_ref().is_some_and(|id| have.contains(id) || pending.values().any(|v| v == id)) {
+                out.already += 1;
+                continue;
+            }
             if it.bytes.len() > c.max_upload() { out.errors.push("A message is larger than the server takes.".into()); continue; }
             let bytes = std::mem::take(&mut it.bytes);
             match c.upload(bytes) {
-                Ok(blob) => { entries.insert(format!("m{i}"), import_entry(&blob, mailbox, &it)); }
+                Ok(blob) => {
+                    let key = format!("m{i}");
+                    if let Some(id) = id { pending.insert(key.clone(), Value::String(id)); }
+                    entries.insert(key, import_entry(&blob, mailbox, &it));
+                }
                 Err(e) => out.errors.push(e),
             }
         }
+        if count == 0 { break; }
+        processed += count;
         if !entries.is_empty() {
-            let count = entries.len();
             match c.call(json!([["Email/import", {"accountId": c.account(), "emails": entries}, "i"]])) {
                 Ok(r) => {
-                    out.imported += r[0][1]["created"].as_object().map(|o| o.len()).unwrap_or(0);
-                    if let Some(bad) = r[0][1]["notCreated"].as_object() {
-                        out.errors.extend(bad.values().map(crate::jmap::set_error));
+                    let result = &r[0][1];
+                    for key in entries.keys() {
+                        if result["created"][key]["id"].is_string() {
+                            out.imported += 1;
+                            if let Some(Value::String(id)) = pending.remove(key) { have.insert(id); }
+                        } else {
+                            let error = result["notCreated"].get(key).map(crate::jmap::set_error)
+                                .unwrap_or_else(|| "The server did not confirm the import.".into());
+                            out.errors.push(error);
+                        }
                     }
                 }
-                Err(e) => out.errors.extend(std::iter::repeat_n(e, count)),
+                Err(e) => out.errors.extend(std::iter::repeat_n(e, entries.len())),
             }
         }
         progress(processed);
@@ -439,7 +455,8 @@ pub fn target_for(keep: bool, file_name: &str, parent: &str, boxes: &mut Vec<Val
 }
 
 /// Import selected files on the caller's worker. Report message count and byte percentage.
-pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], keep_folders: bool, mut progress: impl FnMut(usize, u64)) -> Result<String, String> {
+pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], keep_folders: bool,
+    cancel: &AtomicBool, mut progress: impl FnMut(usize, u64)) -> Result<String, String> {
     if !may_add(c, mailbox)? { return Err("You can't add messages to this folder.".into()); }
     let total_bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>().max(1);
     let (mut unreadable, mut too_big, mut done_bytes) = (0usize, 0usize, 0u64);
@@ -450,7 +467,9 @@ pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], kee
     let mut boxes: Vec<Value> = if keep_folders {
         c.mailboxes().map_err(|e| format!("Could not read the folders: {e}"))?
     } else { vec![] };
+    let mut cancelled = false;
     for f in files {
+        if cancel.load(Ordering::Relaxed) { cancelled = true; break; }
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let Ok(file) = std::fs::File::open(f) else { unreadable += 1; continue };
         let mailbox = match target_for(keep_folders, &name, &mailbox, &mut boxes, &mut |n| c.create_mailbox(n, Some(&mailbox))) {
@@ -458,7 +477,13 @@ pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], kee
             Err(e) => { acc.errors.push(format!("Could not make the folder: {e}")); continue }
         };
         let r = std::cell::RefCell::new(Reader::new(&name, std::io::BufReader::with_capacity(1 << 20, file), MAX_EML));
-        let mut it = std::iter::from_fn(|| { let i = r.borrow_mut().next_item(); if i.is_some() { found.set(found.get() + 1); } i });
+        // Finish filing messages already uploaded in this batch; do not start another.
+        let mut it = std::iter::from_fn(|| {
+            if cancel.load(Ordering::Relaxed) { cancelled = true; return None; }
+            let item = r.borrow_mut().next_item();
+            if item.is_some() { found.set(found.get() + 1); }
+            item
+        }).fuse();
         let base = acc.imported + acc.already + acc.errors.len();
         let o = import(&*c, &mailbox, &mut it, &mut |n| {
             let pct = ((done_bytes + r.borrow().read) * 100 / total_bytes).min(100);
@@ -470,6 +495,10 @@ pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], kee
         acc.imported += o.imported;
         acc.already += o.already;
         acc.errors.extend(o.errors);
+    }
+    if cancelled {
+        return Ok(format!("Import cancelled. {}", summary(acc.imported, acc.already,
+            acc.errors.len() + unreadable + too_big, acc.errors.first().map(String::as_str))));
     }
     if found.get() == 0 && unreadable + too_big == 0 && acc.errors.is_empty() {
         return Ok("No messages found in those files.".into());

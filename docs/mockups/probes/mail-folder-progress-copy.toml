@@ -1,0 +1,11 @@
+mock = "mail-folder-actions"
+theme = "dark"
+steps = ["open 0", "fask preview-progress-copy"]
+
+[[probe]]
+id = "F.copy-progress"
+kind = "present"
+rect = [815, 98, 1240, 136]
+token = "--accent"
+ctol = 3
+min = 240

@@ -48,6 +48,10 @@ pub enum Cmd {
     Compose(Kind),
     Mail(String),
     Move,
+    CopyAccount,
+    CopyFolders(crate::copymsg::Place),
+    CopyTo(crate::copymsg::Dest),
+    CopyLoading(u64),
     Tag,
     /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
     ManageTags,
@@ -106,6 +110,7 @@ pub struct Rx {
     pub web_focus: bool,
     /// The messages the open mail menu acts on.
     pub menu_for: Vec<String>,
+    pub copy_anchor: (f32, f32),
     pub place: Option<Place>,
     /// The picker's row under the pointer.
     pub hover_pick: Option<usize>,
@@ -469,6 +474,31 @@ impl Shell {
                     crate::invite::answer(c, &ev, &mine, &st).map(|_| ())
                 });
             }
+            // a cancellation: asked in the banner first (G-002), then planned again on the
+            // calendar as it is now and removed, telling nobody (Bulwark handleRemoveCancelled)
+            ("invite", "remove") => step(Banner::Invite, Step::Confirm),
+            ("invite", "keep") => step(Banner::Invite, Step::Idle),
+            // the second press of a double click on "Remove from calendar" is not a confirmation
+            ("invite", "confirm-remove") if !crate::reader::invite_confirm_ready(std::time::Instant::now(), mdshared_ui::platform::double_click_time()) => {
+                self.rx.last.push_str(" (inside a double click: ignored)");
+            }
+            ("invite", "confirm-remove") => {
+                let input = crate::reader::invite_change_input();
+                self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _| {
+                    let (ev, sender, _) = input.ok_or("The cancellation is not read yet.")?;
+                    crate::invite::remove_cancelled(c, &ev, sender.as_deref()).map(|_| ())
+                });
+            }
+            // a counter proposal to an event the user organises (G-001, Bulwark handleApplyProposal):
+            // the stored event read again, changed, and the attendees told by the server
+            ("invite", "apply") => {
+                let input = crate::reader::invite_change_input();
+                self.on_server(&id, Banner::Invite, "Proposed changes applied.", move |c, _| {
+                    let (ev, sender, mine) = input.ok_or("The proposal is not read yet.")?;
+                    let zone = iana_time_zone::get_timezone().unwrap_or_default();
+                    crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
+                });
+            }
             ("phish", "confirm") => {
                 let setup = crate::phish::setup_from_settings();
                 self.on_server(&id, Banner::Phishing, "Reported as phishing.", move |c, m| {
@@ -496,7 +526,10 @@ impl Shell {
             if matches!(b, Banner::Phishing) && matches!(self.session, Session::Demo { .. }) { self.phishing_done_demo(id); }
             return;
         };
-        let (c, m, id, done) = (client.clone(), crate::reader::open_message(), id.to_string(), done.to_string());
+        // an invitation is answered, removed or applied as the login it came to (a unified row
+        // of another signed-in login is that login's), not the one on screen
+        let c = match b { Banner::Invite => crate::reader::open_client().1.unwrap_or_else(|| client.clone()), _ => client.clone() };
+        let (m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
         crate::reader::set_banner_step(&id, b, Step::Busy);
         std::thread::spawn(move || {
             let res = work(&c, &m);
@@ -507,6 +540,9 @@ impl Shell {
                 let open = crate::reader::set_banner_step(&id, b, s);
                 // the report moved the message to Junk on the server: this side follows
                 if ok && matches!(b, Banner::Phishing) { sh.phishing_done(cx, &id); }
+                // an answer, a removal or an applied proposal changed the calendar: the open
+                // calendar and the reminders read it again
+                if ok && matches!(b, Banner::Invite) { sh.calendar_changed(cx); }
                 if open { sh.refresh_banners(); cx.request_redraw_all(); }
             });
         });
@@ -879,6 +915,9 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
+        if self.has_copy_targets(ids) {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep().into());
+        }
         let tags = self.tag_rows(ids);
         Some(items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
@@ -906,6 +945,9 @@ impl Shell {
         if self.reader.conv.is_some() {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
+        }
+        if self.has_copy_targets(&ids) {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
         let tags = self.tag_rows(&ids);
@@ -1033,6 +1075,10 @@ impl Shell {
             }
             Cmd::Mail(a) => self.act(cx, ids, &a),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
+            Cmd::CopyAccount => self.copy_account_menu(cx, ids),
+            Cmd::CopyFolders(place) => self.copy_folder_menu(cx, ids, place),
+            Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),
+            Cmd::CopyLoading(_) => {}
             Cmd::ManageTags => {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
@@ -1775,6 +1821,13 @@ impl Shell {
                     }
                     None => format!("no banner {key} with action {act}"),
                 }
+            }
+            // the demo's invitation as a cancellation or a counter proposal (its banner's buttons)
+            "invite-demo" => {
+                if !crate::reader::demo_invite(rest.trim()) { return Some("usage: invite-demo cancel|counter (the demo's open invitation)".into()); }
+                self.refresh_banners();
+                cx.request_redraw_all();
+                "ok".into()
             }
             "att" if rest == "confirm" => { self.risky_answer(cx, 1); format!("ok {} asked={}", self.rx.last, self.rx.risky.is_some()) }
             "att" if rest == "cancel" => { self.risky_close(); cx.request_redraw_all(); "ok".into() }

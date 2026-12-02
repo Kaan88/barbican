@@ -1,0 +1,39 @@
+mock = "mail-context-menu"
+theme = "light"
+demo = "mockups"
+steps = ["open 0", "sleep 1.5", "ctx at 421 545", "sleep 0.5"]
+
+[[probe]]
+id = "B6.menu-left"
+pkg = "B6"
+kind = "edge"
+axis = "x"
+line = 420
+from = 400
+to = 440
+token = "--popup"
+ctol = 0
+expect = 421
+tol = 3
+
+[[probe]]
+id = "B6.menu-right"
+pkg = "B6"
+kind = "edge"
+axis = "x"
+line = 420
+from = 674
+to = 640
+token = "--popup"
+ctol = 0
+expect = 662
+tol = 4
+
+[[probe]]
+id = "B6.delete-ink"
+pkg = "B6"
+kind = "present"
+rect = [455, 640, 540, 720]
+token = "--danger"
+ctol = 40
+min = 20

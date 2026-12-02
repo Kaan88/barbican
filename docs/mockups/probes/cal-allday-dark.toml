@@ -1,0 +1,52 @@
+# Calendar week: the all-day strip capped at three rows (+3 more, the gutter's +2) and an event's resize grip. (v31-calhook)
+mock = "cal-allday"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal demo allday", "sleep 1"]
+
+[[probe]]
+id = "CAL.head-bottom"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 60
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+# G-003: five all-day events on Thursday, the strip stays three rows (156 to 228)
+[[probe]]
+id = "ALLDAY.strip-bottom"
+pkg = "ALLDAY"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 200
+to = 250
+token = "--line"
+ctol = 3
+expect = 228
+tol = 1
+
+# the third row of the full day is "+3 more" (muted text, no chip fill)
+[[probe]]
+id = "ALLDAY.more-row"
+pkg = "ALLDAY"
+kind = "present"
+rect = [750, 207, 870, 225]
+token = "--muted"
+ctol = 40
+min = 8
+
+# the gutter's "+2" and chevron under "all day"
+[[probe]]
+id = "ALLDAY.gutter-switch"
+pkg = "ALLDAY"
+kind = "present"
+rect = [290, 205, 338, 226]
+token = "--muted"
+ctol = 40
+min = 8

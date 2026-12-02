@@ -48,7 +48,8 @@ impl Shell {
             let srv = crate::server_settings::demo_identities();
             if let Session::Demo { account } = &self.session {
                 let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
-                k.mailboxes = demo::mailboxes(*account);
+                k.account = mail::folder_scope();
+                k.mailboxes = mail::mailboxes();
                 k.quota = demo::mail_quota_objects(*account);
                 k.calendars = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
                     if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
@@ -121,7 +122,6 @@ impl Shell {
         let (c, srv) = (client.clone(), self.srv.clone());
         // through the write queue: a read never lands after a later write and puts back old data
         server_queue(Box::new(move || {
-            crate::server_settings::set_account(&srv, &c.state_key());
             // every server part of the page; the first failure is the page's error
             let ok = load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
@@ -294,6 +294,7 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
             "signout" => { self.leave_settings(); self.sign_out(cx); }
             // Composing > Edit signatures: a signature is edited with its address
             "signatures.open" => {
@@ -668,11 +669,14 @@ impl Shell {
                 self.settings_act(cx, a);
                 format!("ok {}", self.status)
             }
-            // presses the row's control where it is drawn (after a frame)
+            // presses the row's control where it is drawn (after a frame); folder controls
+            // also accept their key so a probe does not depend on the account's folder order
             "press" => {
-                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings press N".into() };
+                let Some(i) = arg.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                    return "usage: settings press N|KEY".into();
+                };
                 // an address row: its Edit button
-                if let Some(r) = page.rows.get(i).filter(|r| r.kind == "identity") {
+                if let Some(r) = page.rows.get(i).filter(|r| r.kind == "identity" || r.key.starts_with("folder.")) {
                     let a = Act::Button(r.key.clone());
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
