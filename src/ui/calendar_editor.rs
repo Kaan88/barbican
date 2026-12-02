@@ -25,7 +25,7 @@ use mdshared_ui::controls::button;
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time};
+use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
@@ -38,6 +38,10 @@ use crate::ui::textin::{self, Field, Slot};
 use mdshared_ui::toggle::{self, Toggle};
 use serde_json::{Map, Value};
 use std::rc::Rc;
+
+/// The list of times under a start or end time: every quarter of an hour (a 15 minute step), on
+/// the 24-hour clock the field shows.
+fn time_list() -> TimeList { TimeList::new().with_step(15) }
 
 const W: f32 = 760.0;
 const ROW: f32 = 32.0;
@@ -255,7 +259,7 @@ impl Editor {
             title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), guest_in: textin::input("mdmail.field.cal-guests"),
             guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
             cals: list, cal: 0, all_day: Toggle::new(false),
-            start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()),
+            start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
             tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
             me, first_weekday: 0, focus: Foc::Title, drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
             area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, pending: None,
@@ -413,8 +417,8 @@ impl Editor {
 
     fn set_times(&mut self, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) {
         self.all_day = Toggle::new(all_day);
-        self.start = DatePicker::new(Some(date_of(start.date())));
-        self.end = DatePicker::new(Some(date_of(end.date())));
+        self.start = DatePicker::new(Some(date_of(start.date()))).with_time_list(time_list());
+        self.end = DatePicker::new(Some(date_of(end.date()))).with_time_list(time_list());
         if !all_day {
             self.start.set_time(Some(time_of(start)));
             self.end.set_time(Some(time_of(end)));
@@ -696,11 +700,18 @@ impl Editor {
 
     // ---------------- input ----------------
 
+    /// The wheel over an open time list scrolls it. True: it moved.
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool { self.start.time_list_wheel(x, y, dy) | self.end.time_list_wheel(x, y, dy) }
+
+    /// Where the pointer last was.
+    pub fn pointer(&self) -> (f32, f32) { self.ptr }
+
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.ptr = (x, y);
         let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         let open = self.start.is_open() || self.end.is_open();
-        let changed = h != self.hover || open;
+        let listed = self.start.time_list_pointer(x, y) | self.end.time_list_pointer(x, y);
+        let changed = h != self.hover || open || listed;
         self.hover = h;
         changed
     }
@@ -731,13 +742,14 @@ impl Editor {
         // an open calendar takes the press first
         let today = Self::today_date(self.area_today());
         let labels = self.labels();
+        let before_start = self.start_dt();
         for which in 0..2 {
             let (pk, r) = if which == 0 { (&mut self.start, self.start_r) } else { (&mut self.end, self.end_r) };
             if pk.is_open() {
                 let before = pk.date();
                 let o = pk.press(r, self.area, x, y, today, &labels);
-                let changed = o == Outcome::Changed && pk.date() != before;
-                if changed && which == 0 { self.after_start(before); }
+                // a day from the calendar, or a time from the time list (the end keeps its distance)
+                if o == Outcome::Changed && which == 0 { if self.start.date() != before { self.after_start(before); } else { self.after_start_time(before_start); } }
                 if o != Outcome::ClosedOutside { return Act::Redraw; }
             }
         }
@@ -912,7 +924,12 @@ impl Editor {
         let labels = self.labels();
         let td = date_of(today);
         // a calendar open takes the keys
-        if self.start.is_open() { let b = self.start.date(); let o = self.start.key(name, mods, self.start_r, self.area, td, &labels); if o == Outcome::Changed { self.after_start(b); } if o != Outcome::Unused { return Act::Redraw; } }
+        if self.start.is_open() {
+            let (b, bt) = (self.start.date(), self.start_dt());
+            let o = self.start.key(name, mods, self.start_r, self.area, td, &labels);
+            if o == Outcome::Changed { if self.start.date() != b { self.after_start(b); } else { self.after_start_time(bt); } }
+            if o != Outcome::Unused { return Act::Redraw; }
+        }
         if self.end.is_open() { let o = self.end.key(name, mods, self.end_r, self.area, td, &labels); if o != Outcome::Unused { return Act::Redraw; } }
         if *name == KeyName::Escape && self.focus == Foc::Guests && !self.sug.is_empty() { self.sug.clear(); return Act::Redraw; }
         if *name == KeyName::Escape { return self.finish(EdAct::Close); }
@@ -920,9 +937,10 @@ impl Editor {
         if *name == KeyName::Tab { self.tab(mods.shift); return Act::Redraw; }
         match self.focus {
             Foc::StartDate => { let b = self.start.date(); let o = self.start.key(name, mods, self.start_r, self.area, td, &labels); if o == Outcome::Changed { self.after_start(b); } }
-            Foc::StartTime => { let before = self.start_dt(); let o = self.start.time_key(name, mods); if o == Outcome::Changed { self.after_start_time(before); } }
+            // Enter, Space or Alt+Down open the time list (typing and the arrows as before)
+            Foc::StartTime => { let before = self.start_dt(); let o = self.start.time_key_in(name, mods, self.start_r); if o == Outcome::Changed { self.after_start_time(before); } }
             Foc::EndDate => { self.end.key(name, mods, self.end_r, self.area, td, &labels); }
-            Foc::EndTime => { self.end.time_key(name, mods); }
+            Foc::EndTime => { self.end.time_key_in(name, mods, self.end_r); }
             Foc::Title => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Title, name, mods, typed); } }
             Foc::Location => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Location, name, mods, typed); } }
             Foc::Notes => { self.text_key(Foc::Notes, name, mods, typed); }
@@ -1008,7 +1026,7 @@ impl Editor {
         // when
         self.icon_row(p, pal, x0, y, icons::CLOCK);
         let mut x = x0 + 32.0;
-        let pick_w = if self.all_day.on() { 150.0 } else { 150.0 + datepicker::TIME_GAP + datepicker::TIME_W };
+        let pick_w = if self.all_day.on() { 150.0 } else { 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W };
         self.start_r = Rect::new(x, y, pick_w, ROW);
         datepicker::draw(p, pal, self.start_r, &mut self.start, &labels, datepicker::Look { date_focused: self.focus == Foc::StartDate && focused, time_focused: self.focus == Foc::StartTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::Start, self.start_r));
@@ -1125,6 +1143,15 @@ impl Editor {
             if pk.is_open() && self.cust.is_none() {
                 let hov = pk.calendar_layout().zip(pk.calendar()).and_then(|(l, c)| l.hit(c, if labels.first_weekday < 7 { labels.first_weekday } else { 0 }, self.ptr.0, self.ptr.1));
                 datepicker::draw_popup(p, pal, pk, &labels, td, hov.filter(|h| matches!(h, CalendarHit::Day(_) | CalendarHit::Previous | CalendarHit::Next)), false);
+            }
+        }
+        // the time list of a start or end time (toolkit #186), placed and drawn by the toolkit
+        if self.cust.is_none() {
+            let now = chrono::Local::now().time();
+            let now = Time::new(chrono::Timelike::hour(&now) as u8, chrono::Timelike::minute(&now) as u8).unwrap_or(Time::new(9, 0).unwrap());
+            for pk in [&mut self.start, &mut self.end] {
+                pk.set_now(now);
+                datepicker::draw_time_list(p, pal, pk, self.area);
             }
         }
         if !self.sug.is_empty() && self.cust.is_none() {
@@ -1569,6 +1596,29 @@ mod tests {
         assert_eq!(f.repeat, 2);
         let (d, _) = ce::build_data(&f, None, None);
         assert_eq!(d["recurrenceRules"][0]["frequency"], "weekly");
+    }
+
+    /// The start time's list (toolkit #186): Enter opens it on the time, Down and Enter pick the
+    /// next quarter, and the end keeps its hour after the start; Escape closes it.
+    #[test]
+    fn the_start_time_list_picks_a_quarter_and_moves_the_end() {
+        let mut e = Editor::new_event(dt("2026-12-07T09:00:00"), dt("2026-12-07T10:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        e.area = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        e.start_r = Rect::new(100.0, 200.0, 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W, 32.0);
+        e.end_r = Rect::new(100.0, 240.0, 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W, 32.0);
+        e.focus = Foc::StartTime;
+        let k = |e: &mut Editor, n: KeyName| { e.key(&n, Mods::default(), None, NaiveDate::default()); };
+        k(&mut e, KeyName::Enter);
+        assert!(e.start.time_list_open(), "Enter opens the list");
+        k(&mut e, KeyName::Down);
+        k(&mut e, KeyName::Enter);
+        assert!(!e.start.time_list_open());
+        assert_eq!(e.start_dt(), dt("2026-12-07T09:15:00"));
+        assert_eq!(e.end_dt(), dt("2026-12-07T10:15:00"), "the end keeps its distance");
+        k(&mut e, KeyName::Enter);
+        assert!(e.start.time_list_open());
+        k(&mut e, KeyName::Escape);
+        assert!(!e.start.time_list_open(), "Escape closes the list, not the editor");
     }
 
     fn people() -> Rc<Sources> {

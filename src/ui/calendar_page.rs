@@ -1226,6 +1226,8 @@ impl Page {
     /// month moves a week at a time, a sideways scroll moves the Day and Week views a day at a
     /// time, and the agenda grows by 30 days at its end. Off, they move only with the arrows.
     pub fn wheel(&mut self, dx: f32, dy: f32) -> Act {
+        // an open time list in the editor scrolls under the wheel (the pointer's place)
+        if let Some(ed) = self.editor.as_mut().filter(|_| self.ask.is_none()) { let (x, y) = ed.pointer(); return if ed.wheel(x, y, dy) { Act::Redraw } else { Act::None }; }
         if self.editor.is_some() || self.ask.is_some() { return Act::None; }
         let peeked = self.unpeek();
         if self.view == View::Tasks {
