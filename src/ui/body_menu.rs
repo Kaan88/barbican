@@ -35,7 +35,7 @@ pub const MAX_REPORT: usize = MAX_SEL * 4 + MAX_DATA_IMG + 64 * 1024;
 /// The largest picture fetched or decoded (bytes).
 pub const MAX_IMG_BYTES: usize = 20 * 1024 * 1024;
 /// The most pixels a picture may have to be copied (its RGBA copy is 4 bytes a pixel).
-pub const MAX_PIXELS: u64 = 40_000_000;
+pub const MAX_PIXELS: u64 = 16_000_000;
 
 /// The page side: attached to each message document by the shell (`fix` calls `menuAttach`).
 /// Reads go through prototype members saved before any message exists (as in the shell: a
@@ -190,9 +190,39 @@ pub fn web_link(u: &str) -> Option<String> {
     Some(u.to_string())
 }
 
-/// The host of a web link, for the Open link row (`idna` form as the URL has it).
+/// The host of a web link, for the Open link row, as the URL has it: an international name in
+/// its ASCII (`xn--`) form, so a look-alike of another script shows as what it is.
 pub fn link_host(u: &str) -> Option<String> {
     reqwest::Url::parse(u).ok()?.host_str().map(|h| h.trim_matches(['[', ']']).to_string())
+}
+
+/// Second-level labels under which a country's names are registered (`example.co.uk`).
+const SECOND_LEVEL: [&str; 12] = ["co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "nic"];
+
+/// How many labels at a host's right end make the name someone registered: two
+/// (`example.ru`), or three under a country's second level (`example.co.uk`, `example.com.au`).
+/// Without the public suffix list this is the common case, never fewer than two labels.
+pub fn registrable_labels(labels: &[&str]) -> usize {
+    let n = labels.len();
+    if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) { 3 } else { n.min(2) }
+}
+
+/// A host for a row's hint: its right end, where the name that was registered is (the left end
+/// can say anything: `www.paypal.com.secure-login.example.ru` belongs to `example.ru`). The
+/// registrable name always shows whole, then as many labels to its left as fit in `max`
+/// characters, an ellipsis on the left for the rest.
+pub fn host_hint(host: &str, max: usize) -> String {
+    let host = host.trim_end_matches('.');
+    if host.chars().count() <= max || host.parse::<std::net::IpAddr>().is_ok() { return host.to_string(); }
+    let labels: Vec<&str> = host.split('.').collect();
+    let keep = registrable_labels(&labels);
+    let mut shown = labels[labels.len() - keep..].join(".");
+    for l in labels[..labels.len() - keep].iter().rev() {
+        let next = format!("{l}.{shown}");
+        if next.chars().count() + 1 > max { break; }
+        shown = next;
+    }
+    format!("\u{2026}{shown}")
 }
 
 /// A plain address: no white space, control, format or special characters.
@@ -379,7 +409,7 @@ pub fn entries(hit: &Hit, ctx: Ctx) -> Vec<Entry> {
     match &hit.link {
         Some(Link::Web(u)) => {
             // where it goes, before it is chosen
-            let host = link_host(u).map(|h| short(&h, 32)).unwrap_or_default();
+            let host = link_host(u).map(|h| host_hint(&h, 32)).unwrap_or_default();
             let mut g = vec![off(row(BodyCmd::OpenLink, "&Open link", glyph::OPEN_WITH, &host)), off(row(BodyCmd::CopyLink, "Copy link a&ddress", glyph::LINK, ""))];
             if !hit.link_text.trim().is_empty() { g.push(row(BodyCmd::CopyLinkText, "Copy link te&xt", glyph::COPY, "")); }
             groups.push(g);
@@ -472,31 +502,71 @@ fn user_agent() -> String { WEB_UA.get().cloned().unwrap_or_else(|| "mdmail".int
 /// proxy the connection goes to exactly the checked addresses, through the system's proxy (its
 /// script too) when it has one. At most [`MAX_IMG_BYTES`]; the type from the bytes.
 pub fn fetch_image(url: &str) -> Result<(Vec<u8>, &'static str), String> {
+    use crate::feed_guard::{plan_hop, system_resolve, MAX_REDIRECTS};
     use std::io::Read;
-    let url = web_link(url).ok_or("not a web address")?;
+    let start = web_link(url).ok_or("not a web address")?;
     let ua = user_agent();
-    let bytes = crate::feed_guard::follow(&url, &crate::feed_guard::system_resolve, |hop| {
+    let mut url = reqwest::Url::parse(&start).map_err(|_| "not a web address".to_string())?;
+    // one proxy decision per scheme, host and port (a proxy script can be slow to ask)
+    let mut proxies: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+    for hop_no in 0..=MAX_REDIRECTS {
+        let key = format!("{}://{}:{}", url.scheme(), url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(0));
+        let proxy = proxies.entry(key).or_insert_with(|| crate::platform::proxy_for(url.as_str())).clone();
+        // through a proxy the name is the proxy's to resolve (a proxy-only network resolves
+        // nothing here): only what the address itself says is checked, an IP address or a local
+        // name; with no proxy every address the name resolves to is checked and the connection
+        // pinned to them
+        let hop = match &proxy {
+            Some(_) => plan_hop(&url, &any_public),
+            None => plan_hop(&url, &system_resolve),
+        }.map_err(|r| picture_refusal(&r, hop_no > 0))?;
         let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(20)).user_agent(ua.as_str())
             .redirect(reqwest::redirect::Policy::none()).no_proxy();
-        match crate::platform::proxy_for(hop.url.as_str()) {
-            // the proxy resolves the name itself: the check above has refused local answers
-            Some(p) => b = b.proxy(reqwest::Proxy::all(&p).map_err(|e| e.to_string())?),
+        match &proxy {
+            Some(p) => b = b.proxy(reqwest::Proxy::all(p).map_err(|e| e.to_string())?),
             None => if let Some(pin) = &hop.pin { b = b.resolve_to_addrs(&hop.host, pin); },
         }
         // a picture's address never sends a name and password
         let resp = b.build().map_err(|e| e.to_string())?.get(hop.url.clone()).send().map_err(|e| e.to_string())?;
         if crate::redirect::is_redirect(resp.status().as_u16()) {
-            return Ok(crate::feed_guard::Step::Redirect(resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from)));
+            let loc = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::trim).filter(|l| !l.is_empty())
+                .ok_or_else(|| picture_refusal(&crate::feed_guard::Refusal::BadRedirect, true))?;
+            let next = hop.url.join(loc).map_err(|_| picture_refusal(&crate::feed_guard::Refusal::BadRedirect, true))?;
+            if !next.username().is_empty() || next.password().is_some() { return Err(picture_refusal(&crate::feed_guard::Refusal::BadRedirect, true)); }
+            if hop_no == MAX_REDIRECTS { return Err(picture_refusal(&crate::feed_guard::Refusal::TooManyRedirects, true)); }
+            url = next;
+            continue;
         }
         if !resp.status().is_success() { return Err(format!("the server answered {}", resp.status())); }
         if resp.content_length().is_some_and(|n| n as usize > MAX_IMG_BYTES) { return Err("the picture is too large".into()); }
         let mut body = Vec::new();
         resp.take(MAX_IMG_BYTES as u64 + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
         if body.len() > MAX_IMG_BYTES { return Err("the picture is too large".into()); }
-        Ok(crate::feed_guard::Step::Done(body))
-    }).map_err(|e| e.replace("The calendar address", "The picture's address").replace("the calendar address", "the picture's address"))?;
-    let ext = sniff_ext(&bytes).ok_or("not a picture")?;
-    Ok((bytes, ext))
+        let ext = sniff_ext(&body).ok_or("not a picture")?;
+        return Ok((body, ext));
+    }
+    Err(picture_refusal(&crate::feed_guard::Refusal::TooManyRedirects, true))
+}
+
+/// The resolver used behind a proxy: a name is not looked up here (the proxy does that), so it
+/// counts as public; IP addresses and local names are still refused by what they say.
+fn any_public(_: &str, _: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+    Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))])
+}
+
+/// A refusal of the address guard in the picture's words (the guard's own are a calendar's).
+pub fn picture_refusal(r: &crate::feed_guard::Refusal, redirected: bool) -> String {
+    use crate::feed_guard::{Refusal, MAX_REDIRECTS};
+    let what = if redirected { "the picture's address redirected to" } else { "the picture's address is" };
+    match r {
+        Refusal::BadUrl | Refusal::NotHttp if redirected => "the picture's address redirected to an address mdmail cannot use".into(),
+        Refusal::BadUrl | Refusal::NotHttp => "the picture's address is not a web address".into(),
+        Refusal::Local(h) => format!("{what} {h}, this computer or a local network: mdmail does not fetch it"),
+        Refusal::ResolvesLocal(h) => format!("{what} {h}, which points to this computer or a local network: mdmail does not fetch it"),
+        Refusal::Unresolved(h) => format!("could not find the picture's server ({h})"),
+        Refusal::BadRedirect => "the picture's address redirected to an address mdmail cannot use".into(),
+        Refusal::TooManyRedirects => format!("the picture's address redirected more than {MAX_REDIRECTS} times"),
+    }
 }
 
 /// The raster type of some bytes by their signature.
@@ -557,6 +627,10 @@ pub struct BodyUi {
     pub refocus: bool,
     /// The menu is the native text body's (a plain-text message the reader draws).
     pub native: bool,
+    /// A remote picture being fetched: its number and the message it is of (a result for an
+    /// older fetch, or after the user moved to another message, is dropped).
+    pub fetch: Option<(u64, String)>,
+    pub fetches: u64,
     /// What the last command did (the automation probe).
     pub last: String,
     /// The last hit reported (the probe), and the rows it got.
@@ -687,7 +761,7 @@ mod tests {
     /// A huge picture is refused by its header, before anything is decoded.
     #[test]
     fn a_picture_too_large_to_copy_is_refused_before_decoding() {
-        assert!(pixels_ok(6000, 6000) && !pixels_ok(12_000, 12_000) && !pixels_ok(0, 10));
+        assert!(pixels_ok(4000, 4000) && !pixels_ok(4001, 4000) && !pixels_ok(12_000, 12_000) && !pixels_ok(0, 10));
         // a PNG header claiming 12000 x 12000 grey (a few bytes of file)
         let mut png = Vec::new();
         image::GrayImage::new(1, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -752,6 +826,48 @@ mod tests {
         // text from the message cannot make an access key
         let amp = parse(&rep(",\"sel\":\"R&D\"")).unwrap();
         assert!(entries(&amp, ALL)[2].label.contains("R&&D"));
+    }
+
+    /// The host hint keeps the registered name at the right end; an international name shows in
+    /// its ASCII form.
+    #[test]
+    fn the_host_hint_shows_the_registered_name() {
+        let h = host_hint("www.paypal.com.secure-login-verify.example.ru", 32);
+        assert_eq!(h, "\u{2026}secure-login-verify.example.ru");
+        assert!(h.ends_with("example.ru") && h.chars().count() <= 32);
+        // the registered name alone is longer than the room: it still shows whole
+        assert_eq!(host_hint("a.b.this-registered-name-is-quite-long-really.ru", 20).trim_start_matches('\u{2026}'), "this-registered-name-is-quite-long-really.ru");
+        assert_eq!(host_hint("login.secure.accounts.example.co.uk", 24), "\u{2026}accounts.example.co.uk");
+        assert_eq!(host_hint("news.example.net", 32), "news.example.net");
+        let idn = link_host("https://www.p\u{0430}ypal.com.b\u{00fc}cher-login.example.ru/x").unwrap();
+        assert!(idn.starts_with("www.xn--") && idn.ends_with(".example.ru"), "{idn}");
+        let hint = host_hint(&idn, 32);
+        assert!(hint.starts_with('\u{2026}') && hint.ends_with(".example.ru") && hint.contains("xn--bcher-login"), "{hint}");
+        // on the Open link row
+        let web = parse(&rep(",\"href\":\"https://www.paypal.com.secure-login-verify.example.ru/a\",\"lt\":\"PayPal\"")).unwrap();
+        assert_eq!(entries(&web, ALL)[0].hint, "\u{2026}secure-login-verify.example.ru");
+    }
+
+    /// The guard's refusals read as the picture's, never the calendar's.
+    #[test]
+    fn fetch_refusals_speak_of_the_picture() {
+        use crate::feed_guard::Refusal;
+        for r in [Refusal::BadUrl, Refusal::NotHttp, Refusal::Local("10.0.0.1".into()), Refusal::ResolvesLocal("x.example".into()),
+            Refusal::Unresolved("x.example".into()), Refusal::BadRedirect, Refusal::TooManyRedirects] {
+            for redirected in [false, true] {
+                let m = picture_refusal(&r, redirected);
+                assert!(m.contains("picture") && !m.to_lowercase().contains("calendar"), "{m}");
+            }
+        }
+        // behind a proxy a name is not looked up, but addresses and local names still are refused
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(crate::feed_guard::plan_hop(&u("https://img.example.com/a.png"), &any_public).is_ok());
+        for local in ["http://127.0.0.1/a.png", "http://10.1.2.3/a.png", "http://[::1]/a.png", "http://localhost/a.png", "http://printer.local/a.png", "http://169.254.169.254/x"] {
+            assert!(crate::feed_guard::plan_hop(&u(local), &any_public).is_err(), "{local}");
+        }
+        // with no proxy a name resolving to a local address is refused
+        let local_dns = |_: &str, _: u16| -> std::io::Result<Vec<std::net::IpAddr>> { Ok(vec!["192.168.1.5".parse().unwrap()]) };
+        assert!(crate::feed_guard::plan_hop(&u("https://img.example.com/a.png"), &local_dns).is_err());
     }
 
     /// Links off (a message reported as phishing): Open, Copy address and Compose are off and say why.

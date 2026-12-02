@@ -1372,3 +1372,12 @@ Owner: "still no context menu on mail body". WebView2's menu is off in the reade
 8. The page's keyboard always goes to the window while the menu is up (`focus(false)` for every page menu), so the arrows, Enter and Escape are the menu's.
 9. Links off (reported as phishing): Open link, Copy link address and Compose to are off with "Links are off" as their hint. Open link's hint is the link's host. Add to contacts while a contact is being edited asks first ("A contact is being edited": Discard it and add this address / Cancel).
 - For v29-thread, two more `Card` arms: `body_page_show` (the card's latest revealed show), `body_page_links_off` and `body_page_remote` (the card's own state; until wired a card's links count as off and its remote content as blocked).
+
+### v29-bodymenu recheck fixes (Opus recheck: all 9 fixed; A to fix)
+
+- A. Open link's host hint shows the right end (`host_hint`): the registered name always whole (two labels, or three under a country's second level such as `co.uk`; there is no public suffix list in the app), then as many labels to its left as fit in 32 characters, an ellipsis on the left (`www.paypal.com.secure-login-verify.example.ru` shows `…secure-login-verify.example.ru`). International names show in their ASCII (`xn--`) form, so a look-alike shows as what it is.
+- B. Behind a proxy the name is not looked up here (a proxy-only network resolves nothing locally): only what the address itself says is checked (an IP address, a local name such as localhost or .local); with no proxy every address the name resolves to is checked and the connection pinned, as before. The fetch walks its redirects itself (`fetch_image`, `feed_guard::plan_hop` per hop, one proxy decision per scheme, host and port).
+- C. Every guard refusal reads as the picture's (`picture_refusal`), never the calendar's.
+- D. The message rows' labels (star, read) come from the menu's own message (`menu_message`: the list's copy, or the open message only when it is that one); Report phishing asks only for the menu's message and only while it is the open one (`phish_target`), else says to open it.
+- E. While a remote picture is fetched the status says "Getting the picture…"; when the user moves to another message (or starts another fetch) the result is dropped and no save dialog opens (`fetch_current`).
+- Copy image: at most 16,000,000 pixels.

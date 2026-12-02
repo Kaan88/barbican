@@ -25,6 +25,15 @@ use crate::ui::actions::Kind;
 use crate::ui::body_menu::{self as bm, BodyCmd, BodyPage, Hit, ImgSrc, Link};
 use crate::ui::webview::{Place, WebEvent};
 
+/// The status while a remote picture is fetched for Copy image or Save image as.
+const FETCHING: &str = "Getting the picture\u{2026}";
+
+/// Whether a fetched picture still counts: it is the latest fetch (`n`), of message `of`, and
+/// that message is still the one shown (`shown`).
+fn fetch_current(pending: Option<&(u64, String)>, n: u64, of: &str, shown: &str) -> bool {
+    pending.is_some_and(|(m, id)| *m == n && id == of) && shown == of
+}
+
 /// A link's text as a contact's name: one to four capitalised words of letters (a mail link's
 /// text is often "Write to us", which is no name).
 fn name_of(text: &str, address: &str) -> String {
@@ -333,6 +342,8 @@ impl Shell {
         }
         let src = img.src.clone();
         let done = move |sh: &mut Shell, res: Result<(Vec<u8>, &'static str), String>| {
+            sh.body.fetch = None;
+            if sh.status == FETCHING { sh.status.clear(); }
             let (bytes, ext) = match res { Ok(b) => b, Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not get the picture: {e}"); return; } };
             if save { sh.body_save_image(&src, bytes, ext); } else { sh.body_copy_image(bytes); }
         };
@@ -340,10 +351,24 @@ impl Shell {
             ImgSrc::Data { b64, .. } => { let r = bm::data_bytes(b64); done(self, r); }
             ImgSrc::Remote(u) => {
                 let u = u.clone();
+                // the save dialog waits for the bytes: say so; moving to another message drops it
+                self.body.fetches += 1;
+                let n = self.body.fetches;
+                let id = self.body_page_msg_id(page);
+                self.body.fetch = Some((n, id.clone()));
                 self.body.last = "fetching the picture".into();
+                self.status = FETCHING.into();
+                let page = page.clone();
                 std::thread::spawn(move || {
                     let r = bm::fetch_image(&u);
-                    post::hop(move |sh, cx| { done(sh, r); cx.request_redraw_all(); });
+                    post::hop(move |sh, cx| {
+                        if fetch_current(sh.body.fetch.as_ref(), n, &id, &sh.body_page_msg_id(&page)) { done(sh, r); } else {
+                            if sh.body.fetch.as_ref().is_some_and(|f| f.0 == n) { sh.body.fetch = None; }
+                            if sh.status == FETCHING { sh.status.clear(); }
+                            sh.body.last = "picture dropped: the message changed".into();
+                        }
+                        cx.request_redraw_all();
+                    });
                 });
             }
         }
@@ -452,7 +477,17 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{name_of, report_current};
+    use super::{fetch_current, name_of, report_current};
+
+    /// A picture fetched for message A is dropped once the user moved to B, or a newer fetch began.
+    #[test]
+    fn a_slow_picture_is_dropped_when_the_message_changed() {
+        let pending = (2, "A".to_string());
+        assert!(fetch_current(Some(&pending), 2, "A", "A"));
+        assert!(!fetch_current(Some(&pending), 2, "A", "B"), "moved to another message");
+        assert!(!fetch_current(Some(&pending), 1, "A", "A"), "an older fetch");
+        assert!(!fetch_current(None, 2, "A", "A"));
+    }
 
     #[test]
     fn a_link_text_is_a_name_only_when_it_looks_like_one() {
