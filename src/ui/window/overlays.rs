@@ -99,6 +99,7 @@ impl Shell {
             settings_tab: self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default(),
             settings_tabs,
             has_mail: self.view == RailItem::Mail && open.is_some(),
+            conversation: self.view == RailItem::Mail && self.reader.conv.is_some(),
             mail_unread: unread,
             mail_flagged: flagged,
             in_junk: role == "junk",
@@ -299,6 +300,8 @@ impl Shell {
         }
         match id {
             "mail:reply" => self.reader_tool(cx, Tool::Reply),
+            "mail:expand-all" => self.conv_all(cx, true),
+            "mail:collapse-all" => self.conv_all(cx, false),
             "mail:reply-all" => self.reader_tool(cx, Tool::ReplyAll),
             "mail:forward" => self.reader_tool(cx, Tool::Forward),
             "mail:archive" => self.reader_tool(cx, Tool::Archive),
