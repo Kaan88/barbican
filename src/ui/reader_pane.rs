@@ -1,12 +1,12 @@
-//! The reader pane (U4b, U5): the open message's header (subject, sender, To, Cc, date), the
-//! older messages of its conversation collapsed above it, its banners (toolkit `infobar`), its
-//! body and its attachment cards. A plain-text body is the toolkit's `seltext` inside a
+//! The reader pane (U4b, U5): the open message's header (subject, sender, To, Cc, date), its
+//! conversation as cards in date order (v29-thread, `thread_view`: each collapsed or expanded in
+//! place), its banners (toolkit `infobar`), its body and its attachment cards. A plain-text body is the toolkit's `seltext` inside a
 //! `scrollarea`; an HTML body is the WebView2 child's (`webview`): the pane lays out its slot
 //! (`Reader::web_slot`) and draws a still of the page there when the page is parked (under a
 //! popup, in a screenshot). Where there is no HTML view the text of the HTML shows, with a note.
 //!
 //! The toolbar's buttons and the pane's other parts (banner buttons, attachment cards, the
-//! collapsed conversation rows, Reply all's menu half) are hit-tested here; what they do is the
+//! conversation's cards and dividers, Reply all's menu half) are hit-tested here; what they do is the
 //! window's (`window/reading.rs`).
 //!
 //! Two safety rules of the old reader are kept here (PLAN.md, "What U2/U3 must rebuild"):
@@ -19,6 +19,7 @@
 use super::icons;
 use super::list::draw_tile;
 use super::metrics::{Colours, Metrics};
+use super::thread_view::{self as tv, Conv, Entry};
 use crate::ui_types::Raster;
 use mdshared_ui::controls::{button, menu_button};
 use mdshared_ui::gfx::{Face, Line, Painter, Rect, Rgb};
@@ -26,6 +27,8 @@ use mdshared_ui::infobar::{self, InfoBar, Severity};
 use mdshared_ui::scrollarea::ScrollArea;
 use mdshared_ui::seltext::{self, SelectableText};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------------- the open-sequence guard ----------------
@@ -250,15 +253,86 @@ pub struct BannerView {
     pub closable: bool,
 }
 
-/// An older message of the open conversation, collapsed (the mockup's rows).
+/// The body of an expanded card other than the open message's (v29-thread): its own header,
+/// text or page, quote fold and attachments, loaded when the card expands. The open message
+/// keeps the reader's own body (banners, attachment previews, the main page).
+pub struct CardBody {
+    pub state: Shown,
+    pub head: Head,
+    pub atts: Vec<AttRow>,
+    pub text: SelectableText,
+    lines: Vec<Line>,
+    lines_for: Option<(u32, usize)>,
+    quote_full: String,
+    quote_at: Option<usize>,
+    pub quote_open: bool,
+    /// The body shows in a page of its own (`window/thread_web.rs`), else as text.
+    pub html: bool,
+    /// The page's height once its shell measured it (CSS px), and whether it is on screen.
+    pub page_h: Option<f32>,
+    pub page_shown: bool,
+    /// The page's remote content is blocked: the card offers "Show images".
+    pub images_blocked: bool,
+    /// The whole message (answers, the menu, attachments, the page).
+    pub msg: Option<Arc<Value>>,
+    /// The page's picture while it is parked under a popup, or for a screenshot.
+    pub still: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl CardBody {
+    /// A card opening: the list's header at once, the body on its way.
+    pub fn loading(head: Head) -> CardBody {
+        CardBody {
+            state: Shown::Loading, head, atts: Vec::new(), text: SelectableText::new(), lines: Vec::new(), lines_for: None,
+            quote_full: String::new(), quote_at: None, quote_open: false, html: false, page_h: None, page_shown: false,
+            images_blocked: false, msg: None, still: None,
+        }
+    }
+
+    /// The message landed: its header, attachments and text (`html`: the page shows it instead,
+    /// with its remote content `blocked`).
+    pub fn landed(&mut self, m: Arc<Value>, me: &[String], hide_inline: bool, html: bool, blocked: bool) {
+        self.head = head_of(&m, me);
+        self.atts = atts_of(&m, hide_inline);
+        let (text, _) = body_of(&m);
+        self.set_text(&text);
+        self.html = html;
+        self.images_blocked = html && blocked;
+        self.page_h = None;
+        self.page_shown = false;
+        self.msg = Some(m);
+        self.state = Shown::Ready;
+    }
+
+    pub fn failed(&mut self, e: String) { self.state = Shown::Failed(e); }
+
+    fn set_text(&mut self, text: &str) {
+        self.quote_open = false;
+        self.lines_for = None;
+        match fold_text(text) {
+            Some(at) => { self.quote_full = text.to_string(); self.quote_at = Some(at); self.text.set_text(text[..at].trim_end()); }
+            None => { self.quote_full.clear(); self.quote_at = None; self.text.set_text(text); }
+        }
+    }
+
+    /// Shows or folds the quoted history of a text body. False: it has none.
+    pub fn toggle_quote(&mut self) -> bool {
+        let Some(at) = self.quote_at else { return false };
+        self.quote_open = !self.quote_open;
+        let t = if self.quote_open { self.quote_full.clone() } else { self.quote_full[..at].trim_end().to_string() };
+        self.text.set_text(&t);
+        self.lines_for = None;
+        true
+    }
+}
+
+/// Where an expanded card's page goes this frame (on screen, cut to the view and the card), and
+/// how far the page's top is scrolled out above it (the page is told to scroll that far).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ThreadRow {
+pub struct CardSlot {
     pub id: String,
-    pub sender: String,
-    pub initials: String,
-    pub date: String,
-    pub preview: String,
-    pub unread: bool,
+    pub slot: Rect,
+    pub top: f32,
 }
 
 /// What a point of the pane is, besides a toolbar button.
@@ -273,9 +347,10 @@ pub enum Part {
     Att(u16),
     AttSave(u16),
     DownloadAll,
-    /// A collapsed message of the conversation (opens it), and "N more messages".
+    /// Card `i` of the conversation: a collapsed row, or an expanded card's header (expands or
+    /// collapses it in place); and the "N more messages" divider over card `i`.
     Thread(u16),
-    ThreadMore,
+    ThreadMore(u16),
     /// Reply all's menu half.
     ReplyMenu,
     /// The selection summary's button `n` (the order of `list_head::SelAct::ALL`).
@@ -283,10 +358,14 @@ pub enum Part {
     /// The star tile beside the sender, and the attachment card `n`'s "more" button.
     Star,
     AttMore(u16),
-    /// In a conversation, the open message's reply and more buttons, and the quick reply bar.
-    CardReply,
-    CardMore,
+    /// In a conversation, card `i`'s reply and more buttons, and the quick reply bar.
+    CardReply(u16),
+    CardMore(u16),
     QuickReply,
+    /// An expanded card's "Show quoted text", its attachment `k`, its "Show images".
+    CardQuote(u16),
+    CardAtt(u16, u16),
+    CardImages(u16),
     /// The "•••" pill under a text body: shows or folds the quoted history.
     Quote,
 }
@@ -368,6 +447,12 @@ struct Geo {
     /// The width and text the lines were made for (a long body is laid out once, not every
     /// frame: the toolkit caches the shaping, but the lines' stops are one per char).
     lines_for: Option<(u32, usize)>,
+    /// Each line of the conversation: its first card, its top and the bottom of its header
+    /// (content px), and the content's height.
+    cards: Vec<(usize, f32, f32)>,
+    content_h: f32,
+    /// The other expanded cards' text bodies (content px), for selecting.
+    card_bodies: Vec<(String, Rect)>,
 }
 
 pub struct Reader {
@@ -404,9 +489,33 @@ pub struct Reader {
     pub banners: Vec<BannerView>,
     /// The header's "Unsubscribe" link (a list message): its tooltip.
     pub unsub_tip: Option<String>,
-    /// The conversation's other messages, oldest first, and whether all are shown.
-    pub thread: Vec<ThreadRow>,
-    pub thread_all: bool,
+    /// The open message's conversation as cards (two or more messages); None: one message.
+    pub conv: Option<Conv>,
+    /// The bodies of the other expanded cards, by message id.
+    pub cards: HashMap<String, CardBody>,
+    /// How far each card is on its way open this frame (0..1), from the window's animator; a card
+    /// not in it is where its state says.
+    pub card_frac: HashMap<usize, f32>,
+    /// How far each card's row is in (rows a divider let out grow in); a card not in it is in.
+    pub row_frac: HashMap<usize, f32>,
+    /// A card held at its place in the view (index, px under the view's top) while heights above
+    /// it change: the one clicked, or the one the conversation opened on. A scroll lets go.
+    pub anchor: Option<(usize, f32)>,
+    /// The conversation just opened: the first layout goes to its newest (or first unread) card.
+    pub open_scroll: bool,
+    /// The keyboard walks the cards (its card shows a ring).
+    pub kb_focus: bool,
+    /// Who the reply bar answers: the people Reply all to the newest message goes to.
+    pub quick_who: String,
+    /// In a conversation the open message's page is as tall as itself: how far its top is
+    /// scrolled out above the view.
+    pub page_top: f32,
+    /// The other cards' pages this frame.
+    pub card_slots: Vec<CardSlot>,
+    /// The cards' pages show their stills (a popup over them, a screenshot).
+    pub card_stills: bool,
+    /// The card whose text is being selected (None: the open message's).
+    pub sel_card: Option<String>,
     /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
     pub still: Option<(u32, u32, Vec<u8>)>,
     pub show_still: bool,
@@ -448,8 +557,18 @@ impl Reader {
             html: false,
             banners: Vec::new(),
             unsub_tip: None,
-            thread: Vec::new(),
-            thread_all: false,
+            conv: None,
+            cards: HashMap::new(),
+            card_frac: HashMap::new(),
+            row_frac: HashMap::new(),
+            anchor: None,
+            open_scroll: false,
+            kb_focus: false,
+            quick_who: String::new(),
+            page_top: 0.0,
+            card_slots: Vec::new(),
+            card_stills: false,
+            sel_card: None,
             still: None,
             show_still: false,
             web_waiting: false,
@@ -477,8 +596,20 @@ impl Reader {
         self.quote_full.clear();
         self.html = false;
         self.banners.clear();
-        self.thread.clear();
-        self.thread_all = false;
+        self.conv = None;
+        self.cards.clear();
+        self.card_frac.clear();
+        self.row_frac.clear();
+        self.anchor = None;
+        self.open_scroll = false;
+        self.kb_focus = false;
+        self.quick_who.clear();
+        self.page_top = 0.0;
+        self.card_slots.clear();
+        self.card_stills = false;
+        self.sel_card = None;
+        self.geo.cards.clear();
+        self.geo.card_bodies.clear();
         self.still = None;
         self.show_still = false;
         self.web_waiting = false;
@@ -593,8 +724,21 @@ impl Reader {
         Some((cx as f32 - self.geo.body.x, cy as f32 - self.geo.body.y))
     }
 
-    /// A press in the view: starts a selection in the body. True when it was the body's.
+    /// A press in the view: starts a selection in the body (the open message's, or an expanded
+    /// card's text). True when it was a body's.
     pub fn press(&mut self, x: f32, y: f32, mods: mdshared_ui::keys::Mods, clicks: u32) -> bool {
+        if let Some((cx, cy)) = self.scroll.to_content(self.geo.view, x, y) {
+            let (cx, cy) = (cx as f32, cy as f32);
+            if let Some((id, r)) = self.geo.card_bodies.iter().find(|(_, r)| r.contains(cx, cy)).cloned() {
+                let Some(b) = self.cards.get_mut(&id) else { return false };
+                if b.lines.is_empty() { return false; }
+                b.text.press(&b.lines, cx - r.x, cy - r.y, mods, clicks.min(3) as u8);
+                self.sel_card = Some(id);
+                self.selecting = true;
+                return true;
+            }
+        }
+        self.sel_card = None;
         if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() { return false; }
         let Some((bx, by)) = self.in_body(x, y) else { return false };
         self.body.press(&self.geo.lines, bx, by, mods, clicks.min(3) as u8);
@@ -605,6 +749,12 @@ impl Reader {
     pub fn drag(&mut self, x: f32, y: f32) -> bool {
         if !self.selecting { return false; }
         let Some((cx, cy)) = self.scroll.viewport().to_content_clamped(self.geo.view, x, y) else { return false };
+        if let Some(id) = self.sel_card.clone() {
+            let Some(r) = self.geo.card_bodies.iter().find(|(i, _)| *i == id).map(|(_, r)| *r) else { return false };
+            let Some(b) = self.cards.get_mut(&id) else { return false };
+            b.text.drag(&b.lines, cx as f32 - r.x, cy as f32 - r.y);
+            return true;
+        }
         let (bx, by) = (cx as f32 - self.geo.body.x, cy as f32 - self.geo.body.y);
         self.body.drag(&self.geo.lines, bx, by);
         true
@@ -613,11 +763,74 @@ impl Reader {
     pub fn release(&mut self) -> bool {
         let was = self.selecting;
         self.selecting = false;
-        self.body.release();
+        match self.sel_card.as_ref().and_then(|id| self.cards.get_mut(id)) {
+            Some(b) => b.text.release(),
+            None => self.body.release(),
+        }
         was
     }
 
-    pub fn wheel(&mut self, dx: f32, dy: f32) -> bool { self.scroll.wheel(f64::from(dx), f64::from(dy), false) }
+    /// The text under the keyboard's Ctrl+C / Ctrl+A: the card being selected, else the body.
+    pub fn selection_text(&mut self) -> &mut SelectableText {
+        match self.sel_card.clone().and_then(|id| self.cards.get_mut(&id)) {
+            Some(b) => &mut b.text,
+            None => &mut self.body,
+        }
+    }
+
+    /// The wheel scrolls the pane; a held card lets go.
+    pub fn wheel(&mut self, dx: f32, dy: f32) -> bool {
+        self.anchor = None;
+        self.open_scroll = false;
+        self.scroll.wheel(f64::from(dx), f64::from(dy), false)
+    }
+
+    /// A scroll key (arrows, pages, Home, End); a held card lets go.
+    pub fn scroll_key(&mut self, name: mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+        self.anchor = None;
+        self.open_scroll = false;
+        self.scroll.key(name, mods)
+    }
+
+    // ---------------- the conversation ----------------
+
+    /// How far card `i`'s row is in (a divider that unfolded lets its rows grow in): 0..1.
+    pub fn row(&self, i: usize) -> f32 { self.row_frac.get(&i).copied().unwrap_or(1.0) }
+
+    /// How far card `i` is open this frame (0 collapsed, 1 expanded).
+    pub fn frac(&self, i: usize) -> f32 {
+        self.card_frac.get(&i).copied().unwrap_or_else(|| if self.conv.as_ref().is_some_and(|c| c.is_open(i)) { 1.0 } else { 0.0 })
+    }
+
+    /// Card `i`'s top and its header's bottom on screen, as last drawn (a divider's for its first card).
+    pub fn card_screen(&self, i: usize) -> Option<(f32, f32)> {
+        let &(_, top, head) = self.geo.cards.iter().find(|(c, ..)| *c == i)?;
+        let oy = self.scroll.offset().1 as f32;
+        Some((self.geo.view.y + top - oy, self.geo.view.y + head - oy))
+    }
+
+    /// Holds card `i` where it is in the view now: its header stays put while it opens or closes
+    /// and while bodies above it load.
+    pub fn anchor_card(&mut self, i: usize) {
+        let oy = self.scroll.offset().1 as f32;
+        if let Some(&(_, top, _)) = self.geo.cards.iter().find(|(c, ..)| *c == i) { self.anchor = Some((i, top - oy)); }
+    }
+
+    /// Scrolls the least that brings card `i`'s header into view (the keyboard went there), and
+    /// holds it there.
+    pub fn reveal_card(&mut self, i: usize) {
+        let Some(&(_, top, head)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return };
+        let oy = self.scroll.offset().1 as f32;
+        let off = tv::reveal(top - 8.0, head + 8.0, oy, self.geo.view.h, self.geo.content_h);
+        self.scroll.set_offset((0.0, f64::from(off)));
+        self.anchor = Some((i, top - off));
+    }
+
+    /// The ids of the expanded cards other than the open message's.
+    pub fn other_open(&self) -> Vec<String> {
+        let Some(c) = self.conv.as_ref() else { return Vec::new() };
+        c.opened().into_iter().filter(|&i| i != c.main).filter_map(|i| c.cards.get(i).map(|k| k.id.clone())).collect()
+    }
 }
 
 /// Clamps a point to a view and turns it into content px (a drag past the view's edge keeps
@@ -815,7 +1028,7 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
 }
 
 /// A card's fill (the mockups' `--card-fill`: the field on light, the bar on dark).
-fn card_fill(pal: &mdshared_ui::theme::Palette) -> Rgb { if pal.dark { pal.bar } else { pal.field } }
+pub fn card_fill(pal: &mdshared_ui::theme::Palette) -> Rgb { if pal.dark { pal.bar } else { pal.field } }
 
 /// Where the quoted history of a received text message starts, as a byte offset: a reply's
 /// "On ... wrote:" line (or the first "> " line), Outlook's "-----Original Message-----" and its
@@ -1008,27 +1221,42 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     rd.geo.view = view;
     rd.geo.parts.clear();
     rd.geo.web = None;
-    // the content, in its own px: subject, (toolbar), the conversation's older messages, the
-    // sender, the banners, (a note), the body, the attachments
+    rd.geo.cards.clear();
+    rd.geo.card_bodies.clear();
+    rd.card_slots.clear();
+    rd.page_top = 0.0;
+    // the content, in its own px: subject, (toolbar), the conversation's cards (the open message's
+    // with its sender, banners, (a note), body and attachments), the reply bar
     let w = view.w;
-    let conv = !rd.thread.is_empty();
+    let conv = rd.conv.is_some();
     let pad = if conv { 20.0 } else { 24.0 };
-    let web = rd.html && rd.shown == Shown::Ready;
+    // (kit .tmsg.collapsed: 10 + 28 + 10 and the 1 px border = 50 high, 8 apart; .tmore 16 high)
+    let row_h = 50.0;
+    let main_i = rd.conv.as_ref().map(|c| c.main).unwrap_or(0);
+    // in a conversation the open message's card opens and closes like the others: its body shows
+    // while it is open (or on its way), its page only once the card stands still
+    let main_frac = if conv { rd.frac(main_i) } else { 1.0 };
+    let web = rd.html && rd.shown == Shown::Ready && main_frac > 0.0;
+    let web_live = web && main_frac >= 1.0;
     // the subject sits 18 px under the toolbar (kit .rhead padding), as the mock measures
     let mut y = 18.0;
     let subject_y = y;
     y += if conv { 41.0 } else { 32.0 };
     let bar_y = y;
     if !top { y += m.toolbar_h + 4.0; }
-    // the conversation, collapsed: all of it when short or opened, else the first, "N more" and
-    // the last two
-    // (kit .tmsg.collapsed: 10 + 28 + 10 and the 1 px border = 50 high, 8 apart; .tmore 16 high)
-    let row_h = 50.0;
-    let n_thread = rd.thread.len();
-    let entries: Vec<Option<usize>> = if n_thread <= 3 || rd.thread_all { (0..n_thread).map(Some).collect() }
-        else { vec![Some(0), None, Some(n_thread - 1)] };
-    let thread_y = y;
-    for e in &entries { y += if e.is_some() { row_h + 8.0 } else { 16.0 + 8.0 }; }
+    let entries: Vec<Entry> = rd.conv.as_ref().map(|c| c.entries()).unwrap_or_default();
+    let main_at = entries.iter().position(|e| *e == Entry::Card(main_i)).unwrap_or(entries.len());
+    // the body's column: in a conversation 59 px into the card, as the mock has it (x 742)
+    let bx = if conv { pad + 59.0 } else { m.body_x.min((w / 4.0).max(pad)) };
+    let bw = (w - bx - if conv { pad + 15.0 } else { pad }).max(80.0);
+    // the cards above the open message's: where each starts and how tall it is now
+    let mut places: Vec<(f32, f32)> = vec![(0.0, 0.0); entries.len()];
+    let mut layouts: HashMap<usize, CardLayout> = HashMap::new();
+    for (k, e) in entries.iter().enumerate().take(main_at) {
+        let h = entry_height(p, m, rd, *e, bw, &mut layouts);
+        places[k] = (y, h);
+        y += h + 8.0 * rd.row(e.first());
+    }
     let card_top = y;
     // in a conversation the open message is a card too: its head 14 in, 32 avatar
     let from_y = if conv { y + 15.0 } else { y };
@@ -1037,10 +1265,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if !head.cc.is_empty() { lines_h += 18.0; }
     let av_h = if conv { 32.0 } else { m.reader_avatar };
     y += if conv { 15.0 + lines_h.max(av_h) + 6.0 + 4.0 } else { lines_h.max(av_h) + 16.0 };
-    // the banners (toolkit infobar)
-    // in the body's column, as the mock has them (x 742)
-    let bx = if conv { pad + 59.0 } else { m.body_x.min((w / 4.0).max(pad)) };
-    let bw = (w - bx - if conv { pad + 15.0 } else { pad }).max(80.0);
+    let head_bottom = if conv { from_y + lines_h.max(av_h) + 6.0 } else { y };
+    // the banners (toolkit infobar), in the body's column
     // a bar draws two buttons: one with more (the invitation's Accept, Maybe, Decline) gets a
     // row of its own buttons inside it (a toolkit ask)
     let row_of = |b: &BannerView| b.actions.len() > 2;
@@ -1072,7 +1298,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let att_h = if rd.atts.is_empty() { 0.0 } else { 30.0 + rd.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0) };
     let body_y = y;
     let face = Face::Ui;
-    let body_h = if web {
+    let body_h = if web && conv {
+        // in a conversation the page is as tall as itself and the conversation scrolls it
+        match super::webview::page_height() { Some(h) => (h + 1.0).clamp(24.0, PAGE_MAX), None => 240.0 }
+    } else if web {
         // sized to the page once the shell measured it, so the attachments follow a short mail;
         // a longer page (or one not measured yet) takes the room the view has left and scrolls itself
         let fill = (view.h - body_y - att_h - 40.0).max(240.0);
@@ -1080,7 +1309,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         match super::webview::page_height() { Some(h) if h + 1.0 < fill => (h + 1.0).max(24.0), _ => fill }
     } else {
         match rd.shown {
-            Shown::Ready if !rd.body.text().is_empty() => {
+            Shown::Ready if !rd.body.text().is_empty() && main_frac > 0.0 => {
                 rd.fresh = false;
                 p.paragraph_height(face, m.text_body, body_w, rd.body.text())
             }
@@ -1093,13 +1322,33 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     y += body_h + pill_h + if conv { if att_h > 0.0 { 10.0 } else { 0.0 } } else { 20.0 };
     let att_y = y;
     y += att_h;
-    // the open message's card ends 14 + 1 under its content, the quick reply bar (62 high) follows
-    let card_h = y + if conv { 15.0 } else { 0.0 } - card_top;
-    let reply_y = card_top + card_h + 8.0;
+    // the open message's card ends 14 + 1 under its content (part way while it opens or closes)
+    let card_full = y + if conv { 15.0 } else { 0.0 } - card_top;
+    let card_h = if conv { tv::between(row_h, card_full, main_frac) } else { card_full };
+    // the cards under it, then the quick reply bar (62 high)
+    let mut ya = card_top + card_h + 8.0;
+    for (k, e) in entries.iter().enumerate().skip(main_at + 1) {
+        let h = entry_height(p, m, rd, *e, bw, &mut layouts);
+        places[k] = (ya, h);
+        ya += h + 8.0 * rd.row(e.first());
+    }
+    let reply_y = ya;
     let quick = conv && look.quick_reply;
-    let content_h = if quick { reply_y + 62.0 + 20.0 } else if conv { card_top + card_h + 20.0 } else { y + 16.0 };
+    let content_h = if quick { reply_y + 62.0 + 20.0 } else if conv { reply_y + 12.0 } else { y + 16.0 };
     rd.scroll.set_view((f64::from(view.w), f64::from(view.h)));
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
+    rd.geo.content_h = content_h;
+    // where each card is (the keyboard, the anchors): its top and its header's bottom
+    for (k, e) in entries.iter().enumerate() {
+        let (t, h) = if k == main_at { (card_top, card_h) } else { places[k] };
+        let head_end = match e {
+            Entry::Card(i) if k == main_at && main_frac > 0.0 => head_bottom.min(t + h),
+            Entry::Card(i) => layouts.get(i).map(|l| t + l.head_h.min(h)).unwrap_or(t + h),
+            Entry::More { .. } => t + h,
+        };
+        rd.geo.cards.push((e.first(), t, head_end));
+    }
+    if conv { settle_scroll(rd, view.h, content_h); }
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
     // in from there, so the slot starts that much to the left
     // a page wider than that column (a fixed-width newsletter) takes the reader's full width
@@ -1115,11 +1364,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the tags as chips after the subject (kit .chip: 20 high, a 7 px dot and the name)
     let chip_ws: Vec<f32> = head.tags.iter().map(|(_, n)| 8.0 + 7.0 + 5.0 + p.measure(Face::Ui, 11.5, n).min(90.0) + 8.0).collect();
     let chips_w: f32 = chip_ws.iter().map(|w| w + 6.0).sum::<f32>() + if chip_ws.is_empty() { 0.0 } else { 4.0 };
-    let count = if n_thread > 0 { format!("{} messages", n_thread + 1) } else { String::new() };
+    let n_conv = rd.conv.as_ref().map(|c| c.len()).unwrap_or(0);
+    let count = if n_conv > 1 { format!("{n_conv} messages") } else { String::new() };
     let count_w = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 16.0 };
     let sw = p.text(Face::Semibold, m.text_subject, 24.0, subject_y + 14.0, &head.subject, pal.text, w - 48.0 - star_w - count_w - chips_w);
-    // (the kit puts the count right after the chip in a conversation, 13 px muted)
-    if !count.is_empty() && !conv { p.text_right(Face::Ui, m.text_small, w - pad - star_w, subject_y + 14.0, &count, pal.muted); }
     let mut cx0 = 24.0 + sw + 10.0;
     for ((c, name), cw) in head.tags.iter().zip(&chip_ws) {
         let chip = Rect::new(cx0, subject_y + 14.0 - 10.0, *cw, 20.0);
@@ -1128,6 +1376,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         p.text(Face::Ui, 11.5, chip.x + 20.0, chip.cy(), name, pal.muted, cw - 28.0);
         cx0 += cw + 6.0;
     }
+    // (the kit puts the count right after the chip in a conversation, 13 px muted)
     if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
@@ -1136,87 +1385,172 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         // on screen for the hits
         rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
     }
-    // the conversation's older messages
-    let mut ty = thread_y;
-    for e in &entries {
-        match e {
-            Some(i) => {
-                let t = &rd.thread[*i];
-                let r = Rect::new(pad, ty, w - 2.0 * pad, row_h);
-                let hot = rd.hover_part == Some(Part::Thread(*i as u16));
-                p.frame(r, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
-                let av = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
-                draw_tile(p, cols, av, &t.sender, &t.initials);
-                let dw = p.measure(Face::Ui, m.text_small, &t.date);
-                let nf = Face::Semibold;
-                let nw = p.text(nf, m.text, av.right() + 12.0, r.cy(), &t.sender, pal.text, 180.0);
-                let px = av.right() + 12.0 + nw + 12.0;
-                p.text(Face::Ui, m.text, px, r.cy(), &t.preview, pal.muted, (r.right() - dw - 15.0 - 12.0 - px).max(0.0));
-                p.text_right(Face::Ui, m.text_small, r.right() - 15.0, r.cy(), &t.date, pal.muted);
-                rd.geo.parts.push((Part::Thread(*i as u16), to_screen(r)));
-                ty += row_h + 8.0;
-            }
-            None => {
-                // "N more messages" between two hairlines (kit .tmore)
-                let r = Rect::new(pad, ty, w - 2.0 * pad, 16.0);
-                let hot = rd.hover_part == Some(Part::ThreadMore);
-                let label = format!("{} more messages", n_thread - 2);
-                let lw = p.measure(Face::Ui, m.text_small, &label);
-                let tr = Rect::new(r.cx() - lw / 2.0 - 4.0, r.y, lw + 8.0, r.h);
-                if hot { p.rbox(tr, m.radius, pal.hover); }
-                p.text_center(Face::Ui, m.text_small, tr, &label, pal.muted);
-                p.fill(Rect::new(tr.x + 4.0 - 8.0 - 120.0, r.cy(), 120.0, 1.0), pal.line);
-                p.fill(Rect::new(tr.right() - 4.0 + 8.0, r.cy(), 120.0, 1.0), pal.line);
-                rd.geo.parts.push((Part::ThreadMore, to_screen(r)));
-                ty += 16.0 + 8.0;
-            }
-        }
-    }
-    // the open message's card in a conversation (kit .tmsg)
-    if conv { p.frame(Rect::new(pad, card_top, w - 2.0 * pad, card_h), m.radius + 2.0, card_fill(&pal), pal.line); }
-    // the sender's row
-    let av = if conv { Rect::new(pad + 15.0, from_y, 32.0, 32.0) } else { Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar) };
-    draw_tile(p, cols, av, &head.from, &head.initials);
-    let tx = body_x;
-    // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
-    // in a conversation the card has reply and more there instead (the star stays on the toolbar)
-    let date_right = if conv {
-        let more = Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0);
-        let reply = Rect::new(more.x - 4.0 - 32.0, from_y, 32.0, 32.0);
-        for (r, part, glyph) in [(reply, Part::CardReply, icons::REPLY), (more, Part::CardMore, icons::MORE)] {
-            if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
-            p.icon(glyph, 14.0, r.cx(), r.cy(), pal.muted);
-            rd.geo.parts.push((part, to_screen(r)));
-        }
-        reply.x - 12.0
+    let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused };
+    // the cards above the open message's
+    for k in 0..main_at { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); }
+    let main_card = Rect::new(pad, card_top, w - 2.0 * pad, card_h);
+    // the open message's card, collapsed: a row like the others
+    if conv && main_frac <= 0.0 {
+        draw_row(p, cols, m, rd, main_i, main_card, &geo_c, to_screen);
     } else {
-        let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
-        if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
-        p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted });
-        rd.geo.parts.push((Part::Star, to_screen(star)));
-        star.x - 12.0
-    };
-    let date_w = p.measure(Face::Ui, m.text_small, &head.date);
-    let tw = (date_right - tx - date_w - 12.0).max(40.0);
-    let nw = p.text(Face::Semibold, m.text, tx, from_y + 10.0, &head.from, pal.text, tw);
-    // a list message's quiet "Unsubscribe" link, right after the address (muted, the accent on hover)
-    let link_w = if rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
-    let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
-    let mut after = tx + nw;
-    if !head.email.is_empty() && head.email != head.from {
-        let ew = p.text(Face::Ui, m.text_small, tx + nw + 8.0, from_y + 10.0, &format!("<{}>", head.email), pal.muted, (tw - nw - 8.0 - reserve).max(20.0));
-        after = tx + nw + 8.0 + ew;
+        // part way open or closed: its content is cut at the card's edge
+        let cclip = conv.then(|| p.clip(main_card));
+        // (kit .tmsg)
+        if conv { p.frame(main_card, m.radius + 2.0, card_fill(&pal), pal.line); }
+        // the sender's row
+        let av = if conv { Rect::new(pad + 15.0, from_y, 32.0, 32.0) } else { Rect::new(pad, from_y, m.reader_avatar, m.reader_avatar) };
+        draw_tile(p, cols, av, &head.from, &head.initials);
+        let tx = body_x;
+        // the star tile (kit `.btn.subtle.icon`, 32 square) at the right of the sender row: it stars or unstars;
+        // in a conversation the card has reply and more there instead (the star stays on the toolbar)
+        let date_right = if conv {
+            card_buttons(p, m, &pal, rd, main_i, Rect::new(w - pad - 15.0 - 32.0, from_y, 32.0, 32.0), to_screen)
+        } else {
+            let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
+            if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
+            p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted });
+            rd.geo.parts.push((Part::Star, to_screen(star)));
+            star.x - 12.0
+        };
+        let date_w = p.measure(Face::Ui, m.text_small, &head.date);
+        let tw = (date_right - tx - date_w - 12.0).max(40.0);
+        let nw = p.text(Face::Semibold, m.text, tx, from_y + 10.0, &head.from, pal.text, tw);
+        // a list message's quiet "Unsubscribe" link, right after the address (muted, the accent on hover)
+        let link_w = if rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
+        let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
+        let mut after = tx + nw;
+        if !head.email.is_empty() && head.email != head.from {
+            let ew = p.text(Face::Ui, m.text_small, tx + nw + 8.0, from_y + 10.0, &format!("<{}>", head.email), pal.muted, (tw - nw - 8.0 - reserve).max(20.0));
+            after = tx + nw + 8.0 + ew;
+        }
+        if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
+            let r = Rect::new(after + 10.0, from_y + 8.0, link_w, 18.0);
+            let hot = rd.hover_part == Some(Part::Unsub);
+            p.text(Face::Ui, m.text_small, r.x, from_y + 10.0, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
+            rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
+        }
+        p.text_right(Face::Ui, m.text_small, date_right, from_y + 10.0, &head.date, pal.muted);
+        if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
+        if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
+        // in a conversation a click on the header collapses the card (its buttons come first)
+        if conv { rd.geo.parts.push((Part::Thread(main_i as u16), to_screen(Rect::new(pad, card_top, w - 2.0 * pad, (head_bottom - card_top).min(card_h))))); }
+        // the banners: the bar's two buttons, and a third beside them (the invitation's Decline)
+        for (i, (bar, r)) in bars.iter().zip(&bar_rects).enumerate() {
+            let hover = match rd.hover_part {
+                Some(Part::Banner(b, a)) if b as usize == i => Some(infobar::Hit::Action(u32::from(a))),
+                Some(Part::BannerClose(b)) if b as usize == i => Some(infobar::Hit::Close),
+                _ => None,
+            };
+            infobar::draw_infobar_with(p, &pal, *r, bar, infobar::Look { hover, high_contrast: look.high_contrast, ..Default::default() });
+            let parts = bar.parts(p, *r);
+            for (id, ar) in &parts.actions { rd.geo.parts.push((Part::Banner(i as u8, *id as u8), to_screen(*ar))); }
+            if let Some(c) = parts.close { rd.geo.parts.push((Part::BannerClose(i as u8), to_screen(c))); }
+            if row_of(&rd.banners[i]) {
+                // right-aligned at the foot of the bar, the first one the primary
+                let acts = &rd.banners[i].actions;
+                let kinds: Vec<button::Kind> = (0..acts.len()).map(|k| if k == 0 { button::Kind::Primary } else { button::Kind::Secondary }).collect();
+                let widths: Vec<f32> = acts.iter().zip(&kinds).map(|((_, l, _), k)| button::width(p, l, *k)).collect();
+                let mut x = r.right() - 12.0 - widths.iter().sum::<f32>() - 8.0 * (acts.len() as f32 - 1.0);
+                let y = r.bottom() - 12.0 - button::HEIGHT;
+                for (k, ((_, label, enabled), kind)) in acts.iter().zip(&kinds).enumerate() {
+                    let br = Rect::new(x, y, widths[k], button::HEIGHT);
+                    let hot = rd.hover_part == Some(Part::Banner(i as u8, k as u8));
+                    button::draw(p, &pal, br, label, *kind, button::Look { hovered: hot, disabled: !enabled, ..Default::default() });
+                    rd.geo.parts.push((Part::Banner(i as u8, k as u8), to_screen(br)));
+                    x += widths[k] + 8.0;
+                }
+            }
+        }
+        // the note over an HTML message shown as text (no HTML view on this system)
+        if note {
+            let r = Rect::new(body_x, note_y, w - body_x - pad, 30.0);
+            p.rbox(r, m.radius, pal.bar);
+            p.icon(icons::INFO, 14.0, r.x + 16.0, r.cy(), pal.accent);
+            p.text(Face::Ui, m.text_small, r.x + 30.0, r.cy(), "This message is HTML: its text is shown here (no HTML view on this system).", pal.muted, r.w - 38.0);
+        }
+        // the body
+        let body_r = rd.geo.body;
+        match &rd.shown {
+            Shown::Ready if web => {
+                p.fill(body_r, if conv { card_fill(&pal) } else { pal.page });
+                if rd.web_waiting && !rd.show_still {
+                    if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_r.y + 2.0, body_w, line, phase); }
+                }
+                if web_live {
+                    let sr = to_screen(body_r);
+                    let (x0, y0) = (sr.x.max(view.x), sr.y.max(view.y));
+                    let (x1, y1) = (sr.right().min(view.right()), sr.bottom().min(view.bottom()));
+                    rd.geo.web = (x1 - x0 > 1.0 && y1 - y0 > 1.0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0));
+                    // the page scrolls itself to the part of it the view shows
+                    if conv { rd.page_top = (y0 - sr.y).max(0.0); }
+                }
+            }
+            Shown::Ready => {
+                if rd.body.text().is_empty() {
+                    p.text(Face::Ui, m.text, body_x, body_y + 10.0, "This message has no text.", pal.muted, body_w);
+                } else {
+                    seltext::draw(p, &pal, body_r, face, m.text_body, &rd.body, look.focused);
+                    let key = (body_w.to_bits(), rd.body.text().len());
+                    if rd.geo.lines_for != Some(key) {
+                        rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
+                        rd.body.set_lines(&rd.geo.lines);
+                        rd.geo.lines_for = Some(key);
+                    }
+                    // the quoted reply, as the mock has it: a bar and small muted text (drawn over the plain lines)
+                    let shown_quote = if rd.quote_at.is_some() { if rd.quote_open { rd.quote_at } else { None } } else { quote_start(rd.body.text()) };
+                    if let Some(q) = shown_quote { draw_quote_lines(p, &pal, m, body_r, rd.body.text(), &rd.geo.lines, q, if conv { card_fill(&pal) } else { pal.page }); }
+                }
+            }
+            Shown::Loading => {
+                if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_y + 2.0, body_w, line, phase); }
+            }
+            Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
+            _ => {}
+        }
+        // the quoted history's pill (a text body that has one)
+        if pill_h > 0.0 && rd.shown == Shown::Ready {
+            let r = quote_pill(p, m, &pal, rd.hover_part, body_x, pill_y, rd.quote_open, Part::Quote);
+            rd.geo.parts.push((Part::Quote, to_screen(r)));
+        }
+        // the attachment cards: a click opens one, its arrow saves it
+        if !rd.atts.is_empty() {
+            let total: u64 = rd.atts.iter().map(|a| a.bytes).sum();
+            let n = rd.atts.len();
+            p.icon(icons::CLIP, 14.0, ax + 7.0, att_y + 10.0, pal.muted);
+            let label = if n == 1 { "1 attachment".to_string() } else { format!("{n} attachments") };
+            let lw = p.text(Face::Semibold, m.text, ax + 20.0, att_y + 10.0, &label, pal.text, 200.0);
+            p.text(Face::Ui, m.text_small, ax + 28.0 + lw, att_y + 10.0, &crate::human_size(total), pal.muted, 120.0);
+            if n > 1 {
+                let dl = "Download all";
+                let dw = p.measure(Face::Semibold, m.text_small, dl) + 16.0;
+                let dr = Rect::new(w - pad - dw, att_y, dw, 20.0);
+                if rd.hover_part == Some(Part::DownloadAll) { p.rbox(dr, m.radius, pal.hover); }
+                p.text_center(Face::Semibold, m.text_small, dr, dl, pal.accent);
+                rd.geo.parts.push((Part::DownloadAll, to_screen(dr)));
+            }
+            for (i, a) in rd.atts.iter().enumerate() {
+                let (c, r) = (i % cols_n, i / cols_n);
+                let card = Rect::new(ax + c as f32 * (m.att_w + 12.0), att_y + 30.0 + r as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
+                let hot = rd.hover_part == Some(Part::Att(i as u16));
+                att_card(p, cols, m, card, a, hot, true);
+                // the buttons (kit `.btn.xs.icon`): download, then more, 28 wide each
+                let more = Rect::new(card.right() - 6.0 - 28.0, card.cy() - 14.0, 28.0, 28.0);
+                let save = Rect::new(more.x - 4.0 - 28.0, card.cy() - 14.0, 28.0, 28.0);
+                if rd.hover_part == Some(Part::AttSave(i as u16)) { p.rbox(save, m.radius, pal.line); }
+                p.icon(mdshared_ui::glyph::DOWNLOAD, 14.0, save.cx(), save.cy(), pal.muted);
+                if rd.hover_part == Some(Part::AttMore(i as u16)) { p.rbox(more, m.radius, pal.line); }
+                p.icon(icons::MORE, 14.0, more.cx(), more.cy(), pal.muted);
+                rd.geo.parts.push((Part::AttSave(i as u16), to_screen(save)));
+                rd.geo.parts.push((Part::AttMore(i as u16), to_screen(more)));
+                rd.geo.parts.push((Part::Att(i as u16), to_screen(card)));
+            }
+        }
+        if let Some(c) = cclip { p.restore(c); }
+        if conv { focus_mark(p, &pal, m, rd, main_i, main_card); }
     }
-    if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
-        let r = Rect::new(after + 10.0, from_y + 8.0, link_w, 18.0);
-        let hot = rd.hover_part == Some(Part::Unsub);
-        p.text(Face::Ui, m.text_small, r.x, from_y + 10.0, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
-        rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
-    }
-    p.text_right(Face::Ui, m.text_small, date_right, from_y + 10.0, &head.date, pal.muted);
-    if !head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 29.0, &format!("to {}", head.to), pal.muted, w - tx - pad); }
-    if !head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, from_y + 47.0, &format!("cc {}", head.cc), pal.muted, w - tx - pad); }
-    // the quick reply bar under the open message (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
+    // the cards under it
+    for k in main_at + 1..entries.len() { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); }
+    // the quick reply bar under the conversation (kit: 12 / 14 padding, 28 avatar, 36 field, reply all)
     if quick {
         let r = Rect::new(pad, reply_y, w - 2.0 * pad, 62.0);
         p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
@@ -1226,157 +1560,320 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         let btn = Rect::new(r.right() - 15.0 - 32.0, r.cy() - 16.0, 32.0, 32.0);
         let field = Rect::new(me.right() + 10.0, r.cy() - 18.0, (btn.x - 10.0 - me.right() - 10.0).max(40.0), 36.0);
         p.frame(field, m.radius, pal.field, pal.line);
-        // the bar does Reply all: it names everyone the answer goes to
-        let who = reply_names(&head.from, &head.to, &head.cc);
-        let who = if who.is_empty() { String::new() } else { format!(" {who}") };
+        // the bar does Reply all to the newest message: it names everyone that answer goes to
+        // (the window works them out as the composer will: `compose::reply_all_recipients`)
+        let who = if rd.quick_who.is_empty() { String::new() } else { format!(" {}", rd.quick_who) };
         p.text(Face::Ui, m.text, field.x + 12.0, field.cy(), &format!("Reply to{who}\u{2026}"), pal.faint, field.w - 24.0);
         if rd.hover_part == Some(Part::QuickReply) { p.rbox(btn, m.radius, pal.hover); }
         p.icon(icons::REPLY_ALL, 16.0, btn.cx(), btn.cy(), pal.muted);
         rd.geo.parts.push((Part::QuickReply, to_screen(Rect::new(me.x, r.y, r.w - 30.0, r.h))));
         rd.geo.parts.push((Part::QuickReply, to_screen(btn)));
     }
-    // the banners: the bar's two buttons, and a third beside them (the invitation's Decline)
-    for (i, (bar, r)) in bars.iter().zip(&bar_rects).enumerate() {
-        let hover = match rd.hover_part {
-            Some(Part::Banner(b, a)) if b as usize == i => Some(infobar::Hit::Action(u32::from(a))),
-            Some(Part::BannerClose(b)) if b as usize == i => Some(infobar::Hit::Close),
-            _ => None,
-        };
-        infobar::draw_infobar_with(p, &pal, *r, bar, infobar::Look { hover, high_contrast: look.high_contrast, ..Default::default() });
-        let parts = bar.parts(p, *r);
-        for (id, ar) in &parts.actions { rd.geo.parts.push((Part::Banner(i as u8, *id as u8), to_screen(*ar))); }
-        if let Some(c) = parts.close { rd.geo.parts.push((Part::BannerClose(i as u8), to_screen(c))); }
-        if row_of(&rd.banners[i]) {
-            // right-aligned at the foot of the bar, the first one the primary
-            let acts = &rd.banners[i].actions;
-            let kinds: Vec<button::Kind> = (0..acts.len()).map(|k| if k == 0 { button::Kind::Primary } else { button::Kind::Secondary }).collect();
-            let widths: Vec<f32> = acts.iter().zip(&kinds).map(|((_, l, _), k)| button::width(p, l, *k)).collect();
-            let mut x = r.right() - 12.0 - widths.iter().sum::<f32>() - 8.0 * (acts.len() as f32 - 1.0);
-            let y = r.bottom() - 12.0 - button::HEIGHT;
-            for (k, ((_, label, enabled), kind)) in acts.iter().zip(&kinds).enumerate() {
-                let br = Rect::new(x, y, widths[k], button::HEIGHT);
-                let hot = rd.hover_part == Some(Part::Banner(i as u8, k as u8));
-                button::draw(p, &pal, br, label, *kind, button::Look { hovered: hot, disabled: !enabled, ..Default::default() });
-                rd.geo.parts.push((Part::Banner(i as u8, k as u8), to_screen(br)));
-                x += widths[k] + 8.0;
-            }
-        }
-    }
-    // the note over an HTML message shown as text (no HTML view on this system)
-    if note {
-        let r = Rect::new(body_x, note_y, w - body_x - pad, 30.0);
-        p.rbox(r, m.radius, pal.bar);
-        p.icon(icons::INFO, 14.0, r.x + 16.0, r.cy(), pal.accent);
-        p.text(Face::Ui, m.text_small, r.x + 30.0, r.cy(), "This message is HTML: its text is shown here (no HTML view on this system).", pal.muted, r.w - 38.0);
-    }
-    // the body
-    let body_r = rd.geo.body;
-    match &rd.shown {
-        Shown::Ready if web => {
-            p.fill(body_r, pal.page);
-            if rd.web_waiting && !rd.show_still {
-                if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_r.y + 2.0, body_w, line, phase); }
-            }
-            let sr = to_screen(body_r);
-            let (x0, y0) = (sr.x.max(view.x), sr.y.max(view.y));
-            let (x1, y1) = (sr.right().min(view.right()), sr.bottom().min(view.bottom()));
-            rd.geo.web = (x1 - x0 > 1.0 && y1 - y0 > 1.0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0));
-        }
-        Shown::Ready => {
-            if rd.body.text().is_empty() {
-                p.text(Face::Ui, m.text, body_x, body_y + 10.0, "This message has no text.", pal.muted, body_w);
-            } else {
-                seltext::draw(p, &pal, body_r, face, m.text_body, &rd.body, look.focused);
-                let key = (body_w.to_bits(), rd.body.text().len());
-                if rd.geo.lines_for != Some(key) {
-                    rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
-                    rd.body.set_lines(&rd.geo.lines);
-                    rd.geo.lines_for = Some(key);
-                }
-                // the quoted reply, as the mock has it: a bar and small muted text (drawn over the plain lines)
-                let shown_quote = if rd.quote_at.is_some() { if rd.quote_open { rd.quote_at } else { None } } else { quote_start(rd.body.text()) };
-                if let Some(q) = shown_quote {
-                    let text = rd.body.text().to_string();
-                    let mut top: Option<(f32, f32)> = None;
-                    for l in rd.geo.lines.iter().filter(|l| l.range.start >= q) {
-                        let r = Rect::new(body_r.x, body_r.y + l.y, body_w, l.height);
-                        p.fill(r, pal.page);
-                        let line = text.get(l.range.clone()).unwrap_or("").trim_end();
-                        let line = line.trim_start_matches('>').trim_start();
-                        p.text(Face::Ui, m.text_small, body_r.x + 14.0, r.cy(), line, pal.muted, body_w - 14.0);
-                        top = Some(match top { Some((a, b)) => (a.min(r.y), b.max(r.bottom())), None => (r.y, r.bottom()) });
-                    }
-                    if let Some((a, b)) = top { p.fill(Rect::new(body_r.x, a + 3.0, 2.0, (b - a - 6.0).max(0.0)), pal.line); }
-                }
-            }
-        }
-        Shown::Loading => {
-            if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_y + 2.0, body_w, line, phase); }
-        }
-        Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
-        _ => {}
-    }
-    // the quoted history's pill (a text body that has one)
-    if pill_h > 0.0 && rd.shown == Shown::Ready {
-        let label = if rd.quote_open { "\u{2022}\u{2022}\u{2022}  Hide quoted text" } else { "\u{2022}\u{2022}\u{2022}  Show quoted text" };
-        let r = Rect::new(body_x, pill_y, p.measure(Face::Ui, m.text_small, label) + 20.0, 20.0);
-        let hot = rd.hover_part == Some(Part::Quote);
-        if hot { p.rbox(r, 10.0, pal.hover); }
-        p.text_center(Face::Ui, m.text_small, r, label, pal.muted);
-        rd.geo.parts.push((Part::Quote, to_screen(r)));
-    }
-    // the attachment cards: a click opens one, its arrow saves it
-    if !rd.atts.is_empty() {
-        let total: u64 = rd.atts.iter().map(|a| a.bytes).sum();
-        let n = rd.atts.len();
-        p.icon(icons::CLIP, 14.0, ax + 7.0, att_y + 10.0, pal.muted);
-        let label = if n == 1 { "1 attachment".to_string() } else { format!("{n} attachments") };
-        let lw = p.text(Face::Semibold, m.text, ax + 20.0, att_y + 10.0, &label, pal.text, 200.0);
-        p.text(Face::Ui, m.text_small, ax + 28.0 + lw, att_y + 10.0, &crate::human_size(total), pal.muted, 120.0);
-        if n > 1 {
-            let dl = "Download all";
-            let dw = p.measure(Face::Semibold, m.text_small, dl) + 16.0;
-            let dr = Rect::new(w - pad - dw, att_y, dw, 20.0);
-            if rd.hover_part == Some(Part::DownloadAll) { p.rbox(dr, m.radius, pal.hover); }
-            p.text_center(Face::Semibold, m.text_small, dr, dl, pal.accent);
-            rd.geo.parts.push((Part::DownloadAll, to_screen(dr)));
-        }
-        for (i, a) in rd.atts.iter().enumerate() {
-            let (c, r) = (i % cols_n, i / cols_n);
-            let card = Rect::new(ax + c as f32 * (m.att_w + 12.0), att_y + 30.0 + r as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
-            let hot = rd.hover_part == Some(Part::Att(i as u16));
-            p.frame(card, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
-            let side = (card.h - 14.0).min(36.0);
-            let tile = Rect::new(card.x + 8.0, card.cy() - side / 2.0, side, side);
-            match &a.thumb {
-                Some(t) => p.image(t.as_raw(), t.width(), t.height(), tile, 6.0, 1.0),
-                None => {
-                    p.rbox(tile, 6.0, a.kind.colour());
-                    p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), [255, 255, 255]);
-                }
-            }
-            // the buttons (kit `.btn.xs.icon`): download, then more, 28 wide each
-            let more = Rect::new(card.right() - 6.0 - 28.0, card.cy() - 14.0, 28.0, 28.0);
-            let save = Rect::new(more.x - 4.0 - 28.0, card.cy() - 14.0, 28.0, 28.0);
-            let tw = (save.x - tile.right() - 14.0).max(10.0);
-            p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0, &a.name, pal.text, tw);
-            p.text(Face::Ui, m.text_small, tile.right() + 10.0, card.cy() + 9.0, &a.size, pal.muted, tw);
-            if rd.hover_part == Some(Part::AttSave(i as u16)) { p.rbox(save, m.radius, pal.line); }
-            p.icon(mdshared_ui::glyph::DOWNLOAD, 14.0, save.cx(), save.cy(), pal.muted);
-            if rd.hover_part == Some(Part::AttMore(i as u16)) { p.rbox(more, m.radius, pal.line); }
-            p.icon(icons::MORE, 14.0, more.cx(), more.cy(), pal.muted);
-            rd.geo.parts.push((Part::AttSave(i as u16), to_screen(save)));
-            rd.geo.parts.push((Part::AttMore(i as u16), to_screen(more)));
-            rd.geo.parts.push((Part::Att(i as u16), to_screen(card)));
-        }
-    }
     s.restore(p);
     // the page's still while the view is parked (a popup over it, a screenshot)
     if let (true, Some(slot), Some((iw, ih, px))) = (web && rd.show_still, rd.geo.web, rd.still.as_ref()) {
         p.image(px, *iw, *ih, slot, 0.0, 1.0);
     }
+    // and the other cards' pages
+    if rd.card_stills {
+        for cs in &rd.card_slots {
+            if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { p.image(px, *iw, *ih, cs.slot, 0.0, 1.0); }
+        }
+    }
     p.restore(clip);
     mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);
+}
+
+/// The tallest page a card gives room to (CSS px).
+const PAGE_MAX: f32 = 60_000.0;
+
+/// What the cards of a conversation are drawn in: the content's width, the card's inset, the
+/// body column, the view on screen and whether the pane has the keyboard.
+struct CardGeo { w: f32, pad: f32, bx: f32, bw: f32, view: Rect, focused: bool }
+
+/// Where the parts of an expanded card (not the open message's) go, from its top.
+#[derive(Clone, Debug, Default)]
+struct CardLayout {
+    head_h: f32,
+    lines_h: f32,
+    images_y: Option<f32>,
+    body_y: f32,
+    body_h: f32,
+    pill_y: Option<f32>,
+    att_y: Option<f32>,
+    cols_n: usize,
+    full: f32,
+}
+
+fn card_layout(p: &mut Painter, m: &Metrics, b: &CardBody, bw: f32) -> CardLayout {
+    let lines_h: f32 = 20.0 + 18.0 + if b.head.cc.is_empty() { 0.0 } else { 18.0 };
+    let head_h = 15.0 + lines_h.max(32.0) + 6.0;
+    let mut y = head_h + 4.0;
+    let ready = b.state == Shown::Ready;
+    let images_y = (ready && b.html && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
+    let body_y = y;
+    let body_h = match &b.state {
+        Shown::Ready if b.html => b.page_h.map(|h| (h + 1.0).clamp(24.0, PAGE_MAX)).unwrap_or(120.0),
+        Shown::Ready if !b.text.text().is_empty() => p.paragraph_height(Face::Ui, m.text_body, bw, b.text.text()),
+        Shown::Loading => 3.0 * p.paragraph_height(Face::Ui, m.text_body, bw, "Ag"),
+        _ => 22.0,
+    };
+    y += body_h;
+    let pill_y = (ready && !b.html && b.quote_at.is_some()).then(|| { let v = y + 8.0; y += 28.0; v });
+    let cols_n = ((bw + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
+    let att_y = (!b.atts.is_empty()).then(|| { let v = y + 10.0; y += 10.0 + 30.0 + b.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0); v });
+    CardLayout { head_h, lines_h, images_y, body_y, body_h, pill_y, att_y, cols_n, full: y + 15.0 }
+}
+
+/// How tall a line of the conversation (not the open message's card) is this frame.
+fn entry_height(p: &mut Painter, m: &Metrics, rd: &Reader, e: Entry, bw: f32, layouts: &mut HashMap<usize, CardLayout>) -> f32 {
+    let Entry::Card(i) = e else { return 16.0 };
+    let frac = rd.frac(i);
+    if frac <= 0.0 { return 50.0 * rd.row(i); }
+    let Some(b) = rd.conv.as_ref().and_then(|c| c.cards.get(i)).and_then(|c| rd.cards.get(&c.id)) else { return 50.0 };
+    let l = card_layout(p, m, b, bw);
+    let h = tv::between(50.0, l.full, frac);
+    layouts.insert(i, l);
+    h
+}
+
+/// A line of the conversation: a card (collapsed, or expanded with its own body) or a divider.
+#[allow(clippy::too_many_arguments)]
+fn draw_entry(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, e: Entry, (y, h): (f32, f32), layouts: &HashMap<usize, CardLayout>, g: &CardGeo, to_screen: impl Fn(Rect) -> Rect + Copy) {
+    let pal = cols.pal;
+    match e {
+        Entry::More { first, n } => {
+            // "N more messages" between two hairlines (kit .tmore)
+            let r = Rect::new(g.pad, y, g.w - 2.0 * g.pad, 16.0);
+            let hot = rd.hover_part == Some(Part::ThreadMore(first as u16));
+            let label = format!("{n} more messages");
+            let lw = p.measure(Face::Ui, m.text_small, &label);
+            let tr = Rect::new(r.cx() - lw / 2.0 - 4.0, r.y, lw + 8.0, r.h);
+            if hot { p.rbox(tr, m.radius, pal.hover); }
+            p.text_center(Face::Ui, m.text_small, tr, &label, pal.muted);
+            p.fill(Rect::new(tr.x + 4.0 - 8.0 - 120.0, r.cy(), 120.0, 1.0), pal.line);
+            p.fill(Rect::new(tr.right() - 4.0 + 8.0, r.cy(), 120.0, 1.0), pal.line);
+            if rd.kb_focus && rd.conv.as_ref().is_some_and(|c| c.focus_entry() == e) { mdshared_ui::focus::draw_ring(p, &pal, tr, m.radius); }
+            rd.geo.parts.push((Part::ThreadMore(first as u16), to_screen(r)));
+        }
+        Entry::Card(i) => {
+            let r = Rect::new(g.pad, y, g.w - 2.0 * g.pad, h);
+            match layouts.get(&i) {
+                Some(l) => draw_card(p, cols, m, rd, i, r, l, g, to_screen),
+                None => draw_row(p, cols, m, rd, i, r, g, to_screen),
+            }
+        }
+    }
+}
+
+/// A collapsed card: avatar, sender, snippet and date (a draft says so in place of the snippet).
+#[allow(clippy::too_many_arguments)]
+fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: usize, r: Rect, _g: &CardGeo, to_screen: impl Fn(Rect) -> Rect) {
+    let pal = cols.pal;
+    let Some(t) = rd.conv.as_ref().and_then(|c| c.cards.get(i)).cloned() else { return };
+    if r.h < 0.5 { return; }
+    // a row an unfolded divider let out grows in: drawn at its whole height, cut to what shows
+    let (cut, r) = (r.h < 49.5, Rect::new(r.x, r.y, r.w, 50.0));
+    let cl = cut.then(|| p.clip(Rect::new(r.x - 4.0, r.y, r.w + 8.0, rd.row(i) * 50.0)));
+    let hot = rd.hover_part == Some(Part::Thread(i as u16));
+    p.frame(r, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
+    let av = Rect::new(r.x + 15.0, r.cy() - 14.0, 28.0, 28.0);
+    draw_tile(p, cols, av, &t.sender, &t.initials);
+    let dw = p.measure(Face::Ui, m.text_small, &t.date);
+    let nw = p.text(Face::Semibold, m.text, av.right() + 12.0, r.cy(), &t.sender, pal.text, 180.0);
+    let mut px = av.right() + 12.0 + nw + 12.0;
+    if t.draft { px += p.text(Face::Semibold, m.text, px, r.cy(), "Draft", pal.danger, 80.0) + 10.0; }
+    if t.unread { p.rbox(Rect::new(r.x + 5.0, r.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    p.text(Face::Ui, m.text, px, r.cy(), &t.preview, pal.muted, (r.right() - dw - 15.0 - 12.0 - px).max(0.0));
+    p.text_right(Face::Ui, m.text_small, r.right() - 15.0, r.cy(), &t.date, pal.muted);
+    if let Some(c) = cl { p.restore(c); } else { focus_mark(p, &pal, m, rd, i, r); }
+    rd.geo.parts.push((Part::Thread(i as u16), to_screen(r)));
+}
+
+/// The keyboard's ring on card `i` while it walks the conversation.
+fn focus_mark(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metrics, rd: &Reader, i: usize, r: Rect) {
+    if rd.kb_focus && rd.conv.as_ref().is_some_and(|c| c.focus_entry() == Entry::Card(i)) { mdshared_ui::focus::draw_ring(p, pal, r, m.radius + 2.0); }
+}
+
+
+/// A card's reply and more buttons at `more` (its right one); answers where the date ends.
+fn card_buttons(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, rd: &mut Reader, i: usize, more: Rect, to_screen: impl Fn(Rect) -> Rect) -> f32 {
+    let reply = Rect::new(more.x - 4.0 - 32.0, more.y, 32.0, 32.0);
+    for (r, part, glyph) in [(reply, Part::CardReply(i as u16), icons::REPLY), (more, Part::CardMore(i as u16), icons::MORE)] {
+        if rd.hover_part == Some(part) { p.rbox(r, m.radius, pal.hover); }
+        p.icon(glyph, 14.0, r.cx(), r.cy(), pal.muted);
+        rd.geo.parts.push((part, to_screen(r)));
+    }
+    reply.x - 12.0
+}
+
+/// An expanded card other than the open message's: its header, its body (text, or the slot of
+/// its own page) with the quote pill, and its attachments, cut at the card's edge while it opens
+/// or closes.
+#[allow(clippy::too_many_arguments)]
+fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: usize, r: Rect, l: &CardLayout, g: &CardGeo, to_screen: impl Fn(Rect) -> Rect + Copy) {
+    let pal = cols.pal;
+    let Some(id) = rd.conv.as_ref().and_then(|c| c.cards.get(i)).map(|c| c.id.clone()) else { return };
+    let Some(mut b) = rd.cards.remove(&id) else { return };
+    let still = rd.frac(i) >= 1.0;
+    let cl = p.clip(r);
+    p.frame(r, m.radius + 2.0, card_fill(&pal), pal.line);
+    let (top, tx) = (r.y + 15.0, g.bx);
+    let av = Rect::new(r.x + 15.0, top, 32.0, 32.0);
+    draw_tile(p, cols, av, &b.head.from, &b.head.initials);
+    let date_right = card_buttons(p, m, &pal, rd, i, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
+    let date_w = p.measure(Face::Ui, m.text_small, &b.head.date);
+    let tw = (date_right - tx - date_w - 12.0).max(40.0);
+    let nw = p.text(Face::Semibold, m.text, tx, top + 10.0, &b.head.from, pal.text, tw);
+    if !b.head.email.is_empty() && b.head.email != b.head.from {
+        p.text(Face::Ui, m.text_small, tx + nw + 8.0, top + 10.0, &format!("<{}>", b.head.email), pal.muted, (tw - nw - 8.0).max(20.0));
+    }
+    p.text_right(Face::Ui, m.text_small, date_right, top + 10.0, &b.head.date, pal.muted);
+    if !b.head.to.is_empty() { p.text(Face::Ui, m.text_small, tx, top + 29.0, &format!("to {}", b.head.to), pal.muted, g.w - tx - g.pad); }
+    if !b.head.cc.is_empty() { p.text(Face::Ui, m.text_small, tx, top + 47.0, &format!("cc {}", b.head.cc), pal.muted, g.w - tx - g.pad); }
+    // a click on the header collapses the card (its buttons come first)
+    rd.geo.parts.push((Part::Thread(i as u16), to_screen(Rect::new(r.x, r.y, r.w, l.head_h.min(r.h)))));
+    // its page's remote pictures are blocked: a quiet line offers them
+    if let Some(iy) = l.images_y {
+        let br = Rect::new(tx, r.y + iy, g.bw, 30.0);
+        p.rbox(br, m.radius, pal.bar);
+        p.icon(icons::INFO, 14.0, br.x + 16.0, br.cy(), pal.accent);
+        let label = "Show images";
+        let lw = p.measure(Face::Semibold, m.text_small, label) + 16.0;
+        let lr = Rect::new(br.right() - 8.0 - lw, br.cy() - 11.0, lw, 22.0);
+        p.text(Face::Ui, m.text_small, br.x + 30.0, br.cy(), "Remote images are blocked.", pal.muted, (lr.x - br.x - 38.0).max(0.0));
+        if rd.hover_part == Some(Part::CardImages(i as u16)) { p.rbox(lr, m.radius, pal.hover); }
+        p.text_center(Face::Semibold, m.text_small, lr, label, pal.accent);
+        rd.geo.parts.push((Part::CardImages(i as u16), to_screen(lr)));
+    }
+    let body_r = Rect::new(tx, r.y + l.body_y, g.bw, l.body_h);
+    match &b.state {
+        Shown::Ready if b.html => {
+            let slot = Rect::new(tx - WEB_MARGIN, body_r.y, g.bw + WEB_MARGIN, body_r.h);
+            p.fill(slot, card_fill(&pal));
+            if !b.page_shown {
+                let line = p.paragraph_height(Face::Ui, m.text_body, g.bw, "Ag");
+                let sk = p.clip(body_r);
+                super::skeleton::body(p, &pal, tx, body_r.y + 2.0, g.bw, line, rd.skeleton.unwrap_or(0.5));
+                p.restore(sk);
+            }
+            if still {
+                // on screen: cut to the view and to the card, the page scrolled to the part that shows
+                let sr = to_screen(slot);
+                let cr = to_screen(r);
+                let (x0, y0) = (sr.x.max(g.view.x), sr.y.max(g.view.y).max(cr.y));
+                let (x1, y1) = (sr.right().min(g.view.right()), sr.bottom().min(g.view.bottom()).min(cr.bottom()));
+                if x1 - x0 > 1.0 && y1 - y0 > 1.0 { rd.card_slots.push(CardSlot { id: id.clone(), slot: Rect::new(x0, y0, x1 - x0, y1 - y0), top: (y0 - sr.y).max(0.0) }); }
+            }
+        }
+        Shown::Ready if b.text.text().is_empty() => { p.text(Face::Ui, m.text, tx, body_r.y + 10.0, "This message has no text.", pal.muted, g.bw); }
+        Shown::Ready => {
+            seltext::draw(p, &pal, body_r, Face::Ui, m.text_body, &b.text, g.focused && rd.sel_card.as_deref() == Some(id.as_str()));
+            let key = (g.bw.to_bits(), b.text.text().len());
+            if b.lines_for != Some(key) {
+                b.lines = seltext::lines(p, &pal, g.bw, Face::Ui, m.text_body, &b.text);
+                b.text.set_lines(&b.lines);
+                b.lines_for = Some(key);
+            }
+            let shown_quote = if b.quote_at.is_some() { if b.quote_open { b.quote_at } else { None } } else { quote_start(b.text.text()) };
+            if let Some(q) = shown_quote { draw_quote_lines(p, &pal, m, body_r, b.text.text(), &b.lines, q, card_fill(&pal)); }
+            rd.geo.card_bodies.push((id.clone(), body_r));
+        }
+        Shown::Loading => {
+            let line = p.paragraph_height(Face::Ui, m.text_body, g.bw, "Ag");
+            let sk = p.clip(body_r);
+            super::skeleton::body(p, &pal, tx, body_r.y + 2.0, g.bw, line, rd.skeleton.unwrap_or(0.5));
+            p.restore(sk);
+        }
+        Shown::Failed(e) => { p.text(Face::Ui, m.text, tx, body_r.y + 10.0, &format!("Could not load the message: {e}"), pal.danger, g.bw); }
+        _ => {}
+    }
+    if let Some(py) = l.pill_y {
+        let pr = quote_pill(p, m, &pal, rd.hover_part, tx, r.y + py, b.quote_open, Part::CardQuote(i as u16));
+        rd.geo.parts.push((Part::CardQuote(i as u16), to_screen(pr)));
+    }
+    if let Some(ay) = l.att_y {
+        let ay = r.y + ay;
+        let n = b.atts.len();
+        p.icon(icons::CLIP, 14.0, tx + 7.0, ay + 10.0, pal.muted);
+        let label = if n == 1 { "1 attachment".to_string() } else { format!("{n} attachments") };
+        let lw = p.text(Face::Semibold, m.text, tx + 20.0, ay + 10.0, &label, pal.text, 200.0);
+        let total: u64 = b.atts.iter().map(|a| a.bytes).sum();
+        p.text(Face::Ui, m.text_small, tx + 28.0 + lw, ay + 10.0, &crate::human_size(total), pal.muted, 120.0);
+        for (k, a) in b.atts.iter().enumerate() {
+            let (c, row) = (k % l.cols_n, k / l.cols_n);
+            let card = Rect::new(tx + c as f32 * (m.att_w + 12.0), ay + 30.0 + row as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
+            let hot = rd.hover_part == Some(Part::CardAtt(i as u16, k as u16));
+            att_card(p, cols, m, card, a, hot, false);
+            rd.geo.parts.push((Part::CardAtt(i as u16, k as u16), to_screen(card)));
+        }
+    }
+    p.restore(cl);
+    focus_mark(p, &pal, m, rd, i, r);
+    rd.cards.insert(id, b);
+}
+
+/// The "•••  Show quoted text" pill at (x, y); answers its rectangle.
+#[allow(clippy::too_many_arguments)]
+fn quote_pill(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, hover: Option<Part>, x: f32, y: f32, open: bool, part: Part) -> Rect {
+    let label = if open { "\u{2022}\u{2022}\u{2022}  Hide quoted text" } else { "\u{2022}\u{2022}\u{2022}  Show quoted text" };
+    let r = Rect::new(x, y, p.measure(Face::Ui, m.text_small, label) + 20.0, 20.0);
+    if hover == Some(part) { p.rbox(r, 10.0, pal.hover); }
+    p.text_center(Face::Ui, m.text_small, r, label, pal.muted);
+    r
+}
+
+/// An attachment card: the picture's thumbnail or the kind's tile, the name and the size (with
+/// `buttons`, room is left at the right for its save and more buttons).
+fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow, hot: bool, buttons: bool) {
+    let pal = cols.pal;
+    p.frame(card, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
+    let side = (card.h - 14.0).min(36.0);
+    let tile = Rect::new(card.x + 8.0, card.cy() - side / 2.0, side, side);
+    match &a.thumb {
+        Some(t) => p.image(t.as_raw(), t.width(), t.height(), tile, 6.0, 1.0),
+        None => {
+            p.rbox(tile, 6.0, a.kind.colour());
+            p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), [255, 255, 255]);
+        }
+    }
+    let end = if buttons { card.right() - 6.0 - 28.0 - 4.0 - 28.0 } else { card.right() - 8.0 };
+    let tw = (end - tile.right() - 14.0).max(10.0);
+    p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0, &a.name, pal.text, tw);
+    p.text(Face::Ui, m.text_small, tile.right() + 10.0, card.cy() + 9.0, &a.size, pal.muted, tw);
+}
+
+/// The quoted reply in a text body, as the mock has it: a bar and small muted text drawn over
+/// the plain lines from byte `q` on.
+#[allow(clippy::too_many_arguments)]
+fn draw_quote_lines(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metrics, body_r: Rect, text: &str, lines: &[Line], q: usize, bg: Rgb) {
+    let mut top: Option<(f32, f32)> = None;
+    for l in lines.iter().filter(|l| l.range.start >= q) {
+        let r = Rect::new(body_r.x, body_r.y + l.y, body_r.w, l.height);
+        p.fill(r, bg);
+        let line = text.get(l.range.clone()).unwrap_or("").trim_end();
+        let line = line.trim_start_matches('>').trim_start();
+        p.text(Face::Ui, m.text_small, body_r.x + 14.0, r.cy(), line, pal.muted, body_r.w - 14.0);
+        top = Some(match top { Some((a, b)) => (a.min(r.y), b.max(r.bottom())), None => (r.y, r.bottom()) });
+    }
+    if let Some((a, b)) = top { p.fill(Rect::new(body_r.x, a + 3.0, 2.0, (b - a - 6.0).max(0.0)), pal.line); }
+}
+
+/// A conversation's scroll for this frame: the first layout after it opened goes to its newest
+/// (or first unread) card; an anchored card stays where it was in the view.
+fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
+    let top_of = |rd: &Reader, i: usize| rd.geo.cards.iter().find(|(c, ..)| *c == i).map(|(_, t, _)| *t);
+    if rd.open_scroll && rd.shown != Shown::Loading {
+        rd.open_scroll = false;
+        let target = rd.conv.as_ref().map(|c| c.focus).unwrap_or(0);
+        if let Some(t) = top_of(rd, target) {
+            let off = tv::open_offset(t, 120.0, 12.0, view_h, content_h);
+            rd.scroll.set_offset((0.0, f64::from(off)));
+            rd.anchor = Some((target, t - off));
+        }
+    } else if let Some((i, sy)) = rd.anchor {
+        if let Some(t) = top_of(rd, i) { rd.scroll.set_offset((0.0, f64::from(tv::anchored(t, sy, view_h, content_h)))); }
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ mod tips;
 mod toasts;
 mod undoing;
 mod folder_menu;
+mod thread_web;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
@@ -1984,17 +1985,19 @@ impl Shell {
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
-            if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.body.key(name, mods) { mail::copy_to_clipboard(&t); }
+            if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             return;
         }
+        // a conversation's keys: the next / previous card, expand or collapse, all (`window/thread_web.rs`)
+        if self.conv_key(cx, name, mods) { return; }
         if self.mail_key(cx, name, mods, false) { return; }
         match name {
             KeyName::Backspace if self.reading => self.back_to_list(cx),
-            // the page scrolls itself
-            KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html => {
+            // the page scrolls itself (in a conversation the pane scrolls it)
+            KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html && self.reader.conv.is_none() => {
                 if let Some(w) = &self.web { w.scroll(&format!("{name:?}")); }
             }
-            _ => { self.reader.scroll.key(name.clone(), mods); }
+            _ => { self.reader.scroll_key(name.clone(), mods); }
         }
     }
 
@@ -2915,6 +2918,8 @@ impl Shell {
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
+            // how far each card of a conversation is open (`window/thread_web.rs`)
+            self.conv_motion(anim);
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
         if !self.pane_off && !self.comp_full() {

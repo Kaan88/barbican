@@ -10,6 +10,8 @@ pub const FILE_BG: &str = "#ffffff";
 /// (with `fade`, a 120 ms fade over the old one, which goes once the new one is opaque) and drops
 /// the old one; cancel(seq) drops a pending frame; dim(on) fades the frame on screen while the
 /// next loads.
+/// conv(on): the page is in a conversation (v29-thread): as tall as itself, it shows no vertical
+/// scrollbar, passes the wheel on (`wheel:dy`) and is scrolled by at(y) to the part on screen.
 ///
 /// A page under the dark conversion (dark_mail.rs) is ready once that pass ran.
 ///
@@ -21,7 +23,7 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,going=[];
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,going=[],conv=false,atY=0;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
@@ -31,6 +33,10 @@ if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0}
 else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k==='F9'||arrows&&(k==='ArrowLeft'||k==='ArrowRight')}
 if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
 document.addEventListener('keydown',kd,true);
+// in a conversation the reader scrolls: a vertical wheel over the page goes to it
+function wh(e){try{if(!conv||Math.abs(e.deltaY)<=Math.abs(e.deltaX))return;e.preventDefault();
+var k=e.deltaMode===1?40:e.deltaMode===2?400:1;post('wheel:'+Math.round(e.deltaY*k))}catch(x){}}
+document.addEventListener('wheel',wh,{passive:false,capture:true});
 // A message can name its own elements (<img name="URL">, <form><input name="setAttribute">):
 // named access beats the built-in members of `document` and of forms, so nothing here reads a
 // member of a message's document or element directly. Everything goes through the prototypes
@@ -47,7 +53,7 @@ gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').
 function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
 function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
-addL.call(d,'keydown',kd,true);addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
+addL.call(d,'keydown',kd,true);addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'mdmail-dark-pending')}catch(e){return false}}
 // the page's height, for the reader to size the body's slot to (webview.rs page_height): the
 // bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
@@ -77,13 +83,16 @@ function watch(f,s){var last=-1,hist=[],timer=0,bad={};
 // smaller height the clamp kept out is taken then, unless that same height already overflowed
 function settle(){timer=0;if(seq!==s||cur!==f)return;var h=height(f,0,true);if(h>0&&h<last&&!bad[h]){var was=last;last=h;
 hist=[{h:h,t:Date.now(),from:was}];post('resize:'+s+':'+h+':'+wide(f))}}
-function m(first){if(seq!==s||cur!==f)return;var h=height(f,last),now=Date.now(),rep=false,top=h;for(var i=0;i<hist.length;i++){if(now-hist[i].t<400){if(hist[i].h===h&&hist[i].h!==last)rep=true;top=Math.max(top,hist[i].h)}}if(rep)h=top;if(timer)clearTimeout(timer);timer=setTimeout(settle,500);if(h===last)return;
+function m(first){if(seq!==s||cur!==f)return;var h=height(f,last,conv),now=Date.now(),rep=false,top=h;for(var i=0;i<hist.length;i++){if(now-hist[i].t<400){if(hist[i].h===h&&hist[i].h!==last)rep=true;top=Math.max(top,hist[i].h)}}if(rep)h=top;if(timer)clearTimeout(timer);timer=setTimeout(settle,500);if(h===last)return;
 // a settled height that grew again overflowed: not tried again
 if(hist.length===1&&hist[0].from&&h>last)bad[last]=1;
 hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
 m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}
 // the view itself resized (the slot took the new height or width): what overflows it now counts
-try{addL.call(gView.call(f.contentDocument),'resize',function(){requestAnimationFrame(function(){m(false)})})}catch(e){}}
+// (in a conversation the view is cut to what shows, every scroll: that is no new height)
+try{addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)requestAnimationFrame(function(){m(false)})})}catch(e){}}
+// a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
+function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
 window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
@@ -96,7 +105,7 @@ if(d&&laidOut(d)){fix(d);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350)
 requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
-var old=cur;cur=f;
+var old=cur;cur=f;ov(f);
 if(fade){f.style.opacity='0';f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
@@ -104,6 +113,8 @@ var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){re
 setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
 else{f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
+conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
+at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}},
 keep:function(){if(nxt)nxt._keep=1},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
@@ -126,16 +137,29 @@ pub const LIGHT_PAGE: &str = "#fbfbfb";
 
 thread_local! { static LIGHT_PAGE_NOW: std::cell::RefCell<String> = std::cell::RefCell::new(LIGHT_PAGE.into()); }
 
+thread_local! { static CONV_BG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+
+/// In a conversation (v29-thread) a message's page sits in a card: a page that takes the reader's
+/// colour takes the card's fill instead (`Some`), so no darker box shows inside the card. True
+/// when it changed.
+pub fn set_conv_bg(hex: Option<String>) -> bool { CONV_BG.with(|c| { let ch = *c.borrow() != hex; if ch { *c.borrow_mut() = hex; } ch }) }
+
+fn conv_bg() -> Option<String> { CONV_BG.with(|c| c.borrow().clone()) }
+
 /// The page colour of the light theme in use (Light, Warm and Cool differ); true when it changed.
 pub fn set_light_page(hex: &str) -> bool { LIGHT_PAGE_NOW.with(|p| { let ch = *p.borrow() != hex; if ch { *p.borrow_mut() = hex.to_string(); } ch }) }
 
 /// The light page colour now: under a mail shown light.
-pub fn light_page() -> String { LIGHT_PAGE_NOW.with(|p| p.borrow().clone()) }
+pub fn light_page() -> String {
+    // (a light mail in the dark app keeps the light page: the card's fill is dark then)
+    if !crate::DARK.with(|d| d.get()) { if let Some(c) = conv_bg() { return c; } }
+    LIGHT_PAGE_NOW.with(|p| p.borrow().clone())
+}
 
 /// The reader's background in the current theme: the page colour (`pal.page`, tokens.css --page),
 /// so a mail's body sits on the same colour as the reader's header around it.
 pub fn reader_bg() -> String {
-    if crate::DARK.with(|d| d.get()) { "#202020".into() } else { light_page() }
+    if crate::DARK.with(|d| d.get()) { conv_bg().unwrap_or_else(|| "#202020".into()) } else { light_page() }
 }
 
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page
