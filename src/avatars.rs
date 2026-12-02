@@ -79,7 +79,8 @@ impl Access {
     }
 
     pub fn update(self: &Arc<Self>) {
-        let changed = LAST_ACCESS.with(|p| p.replace(Some(self.clone())).as_ref().is_some_and(|p| p != self));
+        let changed = LAST_ACCESS.with(|p| p.replace(Some(self.clone())).as_ref()
+            .is_some_and(|p| !Arc::ptr_eq(p, self) && p != self));
         if changed { forget_memory(); }
     }
 
@@ -261,7 +262,6 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
     active: Option<&Arc<crate::jmap::Client>>, scope: &str) -> Option<Pic> {
     guarded(|| {
         if !eligible(sender, access) { return None; }
-        let contact = (!sender.failed_dmarc).then(|| crate::contacts::sender_photo(&sender.email)).flatten();
         let web = !contacts_loading && access.web(&sender.email);
         let source = crate::unified::parse_row(&sender.id);
         let owner = match source {
@@ -273,8 +273,15 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
             (Some(_), Some(c)) => account_scope(&c.state_key()),
             (None, _) => scope.to_owned(),
         };
+        // A secondary login's rows don't borrow photos from the active login's book.
+        let own_book = source.is_none() || active.zip(owner.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        let contact = (own_book && !sender.failed_dmarc).then(|| crate::contacts::sender_photo(&sender.email)).flatten();
+        let contact_missing = contact.as_ref().is_none_or(|p| {
+            let key = scoped(&scope, &p.key);
+            SLOTS.with(|s| matches!(s.borrow().get(&key), Some(Slot::Answer(None, end)) if *end > Instant::now()))
+        });
         let auth = if (sender.fail_hint && (contact.is_some() || web && access.prefs.gravatar))
-            || (sender.pass_hint && web && access.prefs.favicons && contact.is_none())
+            || (sender.pass_hint && web && access.prefs.favicons && contact_missing)
         {
             let c = owner?;
             let account = source.and_then(|(_, a, _)| a).unwrap_or(&c.account).to_owned();
@@ -418,9 +425,9 @@ pub fn sweep_startup() {
         .spawn(|| disk::sweep(&crate::config_dir()));
 }
 
-pub fn signed_out(scope: Option<&str>, last: bool) {
+pub fn signed_out() {
     cancel_pending();
-    disk::signed_out(&crate::config_dir(), scope, last);
+    disk::sign_out_barrier();
 }
 
 /// "Refresh sender icons": forget every answer (memory and disk) so they are fetched again.

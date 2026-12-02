@@ -359,6 +359,8 @@ pub fn prepare_sender_row(m: &mut Value, host: &str, roles: &[String], full_body
     } else {
         m.as_object_mut().unwrap().remove("__senderAuth");
     }
+    if roles.iter().any(|role| role == "junk") { m["__senderJunk"] = Value::Bool(true); }
+    else { m.as_object_mut().unwrap().remove("__senderJunk"); }
     if !full_body { m.as_object_mut().unwrap().remove("headers"); }
 }
 

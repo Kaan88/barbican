@@ -315,7 +315,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
             oauth::revoke(&base, &t);
         });
     }
-    crate::avatars::signed_out(avatar_scope.as_deref(), last);
+    crate::avatars::signed_out();
     // a chat answer still coming must not write the account's file again
     CHAT_USER.lock().unwrap().clear();
     bodycache::with(|b| b.clear());

@@ -233,6 +233,10 @@ impl Shell {
                 let r = self.reader.part_rect(rp::Part::VerifiedBrand)?;
                 over("verified-brand".into(), self.reader.brand_tip.clone()?, r)
             }
+            Target::Part(rp::Part::CardVerifiedBrand(i)) => {
+                let r = self.reader.part_rect(rp::Part::CardVerifiedBrand(i))?;
+                over(format!("verified-brand:{i}"), self.reader.card_brand_tips.get(&i)?.clone(), r)
+            }
             Target::ListHead(p) => over(format!("head:{p:?}"), self.head_tip(p)?, self.head_rect(p)?),
             Target::Comp(p) => {
                 let r = self.composer.as_ref()?.rect(p)?;

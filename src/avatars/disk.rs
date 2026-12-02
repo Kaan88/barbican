@@ -109,14 +109,8 @@ pub(super) fn clear(config: &Path) -> crate::cachedata::Report {
 
 /// The sign-out worker invalidated jobs first. Wait for any pre-invalidation
 /// write to finish before the sign-out wipe (and its retry list) sees the files.
-pub(super) fn signed_out(config: &Path, scope: Option<&str>, last: bool) {
-    let mut index = index();
-    if last {
-        crate::cachedata::clear_in(config);
-    } else if let Some(scope) = scope.filter(|s| hex_name(s, 64)) {
-        let _ = crate::signout::remove_any(&config.join("avatars").join(scope));
-    }
-    *index = None;
+pub(super) fn sign_out_barrier() {
+    *index() = None;
 }
 
 pub(super) fn store(root: &Path, path: &Path, generation: u64, entry: Option<(&Meta, &[u8])>) {
@@ -127,7 +121,7 @@ pub(super) fn store(root: &Path, path: &Path, generation: u64, entry: Option<(&M
     if std::fs::create_dir_all(dir).is_err() { return; }
     if [root, dir].into_iter().any(|p| !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) { return; }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let write = || -> Option<()> {
+    let mut write = || -> Option<()> {
         let mut file = std::fs::File::create(&tmp).ok()?;
         if let Some((meta, bytes)) = entry {
             let header = serde_json::to_vec(&json!({"tip": meta.brand_tip, "expires": meta.expires})).ok()?;

@@ -8,6 +8,8 @@ pub struct Look {
     pub access: std::sync::Arc<avatars::Access>,
     pub client: Option<std::sync::Arc<crate::jmap::Client>>,
     pub scope: String,
+    pub pictures: bool,
+    pub junk_folder: bool,
     pub contacts_loading: bool,
     pub own_domains: Vec<String>,
     pub label: bool,
@@ -16,6 +18,12 @@ pub struct Look {
 
 impl Look {
     pub fn picture(&self, sender: &avatars::Sender) -> Option<avatars::Pic> {
+        if !self.pictures { return None; }
+        let in_junk;
+        let sender = if self.junk_folder && !sender.junk {
+            in_junk = avatars::Sender { junk: true, ..sender.clone() };
+            &in_junk
+        } else { sender };
         avatars::get(sender, &self.access, self.contacts_loading, self.client.as_ref(), &self.scope)
     }
 
@@ -69,10 +77,11 @@ pub fn clean_badge(p: &mut Painter, cols: &Colours, x: f32, cy: f32, width: f32,
 /// Reserve the chip's room before drawing a long sender name. The sender column and
 /// the mark/time columns keep their original positions.
 pub fn row_sender(p: &mut Painter, cols: &Colours, line: Rect, face: Face, size: f32, name: &str,
-    ink: mdshared_ui::gfx::Rgb, external: bool, hc: bool) {
+    ink: mdshared_ui::gfx::Rgb, external: bool, hc: bool) -> f32 {
     let chip_w = if external { chip_width(p) } else { 0.0 };
     let reserve = if chip_w > 0.0 && line.w >= chip_w + 16.0 { chip_w + 6.0 } else { 0.0 };
     let w = (line.w - reserve).max(0.0);
     let drawn = p.text(face, size, line.x, line.cy(), name, ink, w).min(w);
     if reserve > 0.0 { chip(p, cols, line.x + drawn + 6.0, line.cy(), chip_w, hc); }
+    drawn + reserve
 }
