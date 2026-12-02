@@ -162,7 +162,7 @@ pub enum Act {
     SetCalendar(String, String),
     /// Give an event a colour of its own (`None`: its calendar's again).
     SetColor(String, Option<String>),
-    /// More > Importâ€¦: pick a .ics file (the window reads it and opens the import dialog).
+    /// More > Import…: pick a .ics file (the window reads it and opens the import dialog).
     ImportPick,
     /// The import dialog's Import: the ticked events (indexes) into calendar `target`.
     ImportRun { target: String, keep_alerts: bool, picked: Vec<usize> },
@@ -262,7 +262,8 @@ fn resized(r: &Resize, mins: i64, hours: (i32, i32)) -> (NaiveDateTime, NaiveDat
         let s = (r.start + Duration::minutes(mins)).max(lo).min(r.end - q);
         (s, r.end)
     } else {
-        let hi = g1.max(r.end).min(day + Duration::days(1));
+        // the shown hours' end, never past midnight, but an event already ending later keeps its end
+        let hi = g1.min(day + Duration::days(1)).max(r.end);
         let e = (r.end + Duration::minutes(mins)).min(hi).max(r.start + q);
         (r.start, e)
     }
@@ -672,6 +673,7 @@ impl Page {
         self.sel = None;
         self.details = None;
         self.drag = None;
+        self.resize = None;
         self.ask = None;
         self.ctx = None;
         self.rsvp_focus = false;
@@ -1406,7 +1408,7 @@ impl Page {
 
     // ---------------- keys ----------------
 
-    /// More > Subscribe to a calendarâ€¦: the subscription dialog, empty.
+    /// More > Subscribe to a calendar…: the subscription dialog, empty.
     /// The head's More menu: Bulwark's toolbar More menu, Import and Subscribe then Refresh (Import
     /// and Subscribe not over Tasks).
     pub fn open_more(&mut self) -> Act {
@@ -2008,7 +2010,8 @@ impl Page {
                 if self.resizable(o) {
                     let (s0, e0) = span_mins(o);
                     if !(cut && s0 < m0) && r.h >= 24.0 { self.hits.push((Hit::Resize(o.id.clone(), true), Rect::new(r.x, r.y - 1.0, r.w, 6.0))); }
-                    if !(cut && e0 > m1) {
+                    // an event that ends after midnight is drawn cut at the day's end: no bottom edge there
+                    if !(cut && e0 > m1) && e0 <= 24 * 60 {
                         self.hits.push((Hit::Resize(o.id.clone(), false), Rect::new(r.x, r.bottom() - 5.0, r.w, 7.0)));
                         // the grip under the pointer, and while dragged (Bulwark's handle on hover)
                         let hot = live.is_some() || matches!(&self.hover, Some(Hit::Event(i)) | Some(Hit::Resize(i, _)) if *i == o.id);
@@ -3314,6 +3317,11 @@ mod tests {
         assert_eq!(resized(&r(false), 600, (8, 20)), (at(10, 0), at(20, 0)));
         assert_eq!(resized(&r(true), -600, (8, 20)), (at(8, 0), at(11, 0)));
         assert_eq!(resized(&r(false), 2000, (0, 24)), (at(10, 0), day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap()));
+        // an event that already ends after midnight is not cut back to it
+        let late = Resize { start: at(23, 0), end: at(23, 0) + Duration::hours(2), ..r(false) };
+        assert_eq!(resized(&late, 0, (0, 24)).1, late.end);
+        assert_eq!(resized(&late, 30, (8, 20)).1, late.end, "nor moved past its end");
+        assert_eq!(resized(&late, -45, (0, 24)).1, at(23, 0) + Duration::minutes(75));
     }
 
     #[test]
@@ -3345,6 +3353,22 @@ mod tests {
         p.pointer_move(edge.cx(), y0 + p.hour_h);
         assert!(matches!(p.release(edge.cx(), y0 + p.hour_h), Act::Redraw) && p.has_ask());
         assert!(matches!(p.answer(0), Act::Resize(_, _, _, 0)));
+        // a press on an edge, then another view: the resize is gone, nothing lands
+        p.occs[0].rid = None;
+        drawn(&mut p);
+        p.press(edge.cx(), y0, 1);
+        p.pointer_move(edge.cx(), y0 + p.hour_h);
+        p.set_view(View::Week);
+        assert!(p.resize.is_none());
+        assert!(!matches!(p.release(edge.cx(), y0 + p.hour_h), Act::Resize(..)));
+        p.set_view(View::Day);
+        // an event past midnight has a top edge and no bottom one
+        p.occs.push(ev("late", day, 23, 0, 120));
+        p.scroll = 10_000.0;
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| *h == Hit::Resize("late".into(), false)));
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Resize("late".into(), true)));
+        p.occs.pop();
         // a read-only calendar's event and the month have no edges
         p.cals[0].writable = false;
         drawn(&mut p);

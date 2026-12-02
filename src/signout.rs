@@ -177,12 +177,17 @@ pub fn wipe(who: Who) {
 
 /// Drop one account's entries from the reminder state (other accounts keep theirs).
 fn forget_owner(file: &Path, owner: &str) {
+    // the reminder runners and the webcal refreshes write the same file: one writer at a time
+    let _g = crate::reminders::state_guard();
     let Some(mut v) = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
     let mut changed = false;
     for k in ["acked", "lastCheck"] {
         if let Some(o) = v.get_mut(k).and_then(|x| x.as_object_mut()) { changed |= o.remove(owner).is_some(); }
     }
-    if changed { let _ = std::fs::write(file, v.to_string()); }
+    if changed {
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, file).is_err() { let _ = std::fs::remove_file(&tmp); }
+    }
 }
 
 /// What [`forget_keyring`] found.

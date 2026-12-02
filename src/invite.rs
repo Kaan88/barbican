@@ -541,7 +541,7 @@ pub struct Proposal {
     pub id: String,
     pub patch: serde_json::Map<String, Value>,
     pub changes: Vec<(String, String, String)>,
-    /// Other changes the proposal asks for ("Title", "Location"â€¦), shown and not applied.
+    /// Other changes the proposal asks for ("Title", "Location"…), shown and not applied.
     pub ignored: Vec<String>,
     /// The sender is one of the stored event's participants.
     pub from_participant: bool,

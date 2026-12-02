@@ -130,6 +130,18 @@ fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> 
 
 fn day_text(d: NaiveDate) -> String { d.format("%Y-%m-%d").to_string() }
 
+/// The status while the calendar is read again; the read's end takes it away.
+const REREAD: &str = "Reading the calendar again\u{2026}";
+/// An edit, a subscription or an unsubscribe asked for while the web calendars are read.
+const FEEDS_BUSY: &str = "The web calendars are being read. Try again in a moment.";
+
+/// An .ics file's bytes for the import (a worker): 10 MB at most (Bulwark MAX_FILE_SIZE).
+fn import_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let m = std::fs::metadata(path).map_err(|e| format!("Could not read the file: {e}"))?;
+    if m.len() > 10 * 1024 * 1024 { return Err("This file is too large to import (10 MB at most).".into()); }
+    std::fs::read(path).map_err(|e| format!("Could not read the file: {e}"))
+}
+
 impl Shell {
     /// The Calendar screen is the view and has its page (it draws its own sidebar).
     pub(super) fn cal_on(&self) -> bool { self.view == RailItem::Calendar && self.cal.page.is_some() && !self.signed_out() }
@@ -222,6 +234,7 @@ impl Shell {
                                 Err(e) => sh.cal.error = Some(e),
                             }
                             sh.cal_sync();
+                            if sh.status == REREAD { sh.status.clear(); }
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
                             else { sh.cal_feeds(None); }
@@ -435,17 +448,26 @@ impl Shell {
             Act::Say(t) => self.status = t,
             Act::Range => self.cal_expand(),
             Act::Refresh => {
-                self.status = "Reading the calendar again\u{2026}".into();
+                self.status = REREAD.into();
                 // Bulwark refreshCalendar: the subscriptions too, every one of them
                 if !self.cal_feeds(Some(String::new())) { self.cal_load(true); }
             }
             Act::ImportPick => self.cal_import_pick(),
             Act::ImportRun { target, keep_alerts, picked } => self.cal_import_run(cx, target, keep_alerts, picked),
+            // one subscription job at a time: a refresh writing back what an edit or an
+            // unsubscribe changed meanwhile would undo it (`cal_extra::merge_refreshed` keeps the
+            // file right; this keeps the calendar's own state right)
+            Act::SubscribeRun { .. } if self.cal.feeds_busy => {
+                if let Some(g) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()) { g.failed(FEEDS_BUSY.into()); }
+            }
+            Act::SubEdit(_) | Act::Unsubscribe(_) if self.cal.feeds_busy => self.status = FEEDS_BUSY.into(),
             Act::SubscribeRun { id, url, name, color, interval } => self.cal_subscribe_run(id, url, name, color, interval),
+            Act::SubRefresh(_) if self.cal.feeds_busy => self.status = "The web calendars are being read already.".into(),
             Act::SubRefresh(cal) => {
                 let sub = self.cal.sub_recs.iter().find(|s| s["calendarId"] == cal.as_str()).and_then(|s| s["id"].as_str()).map(String::from);
                 match sub {
-                    Some(id) => { self.status = "Reading the calendar again\u{2026}".into(); self.cal_feeds(Some(id)); }
+                    // the line says so only while it runs (`cal_feeds` says how it went)
+                    Some(id) => if self.cal_feeds(Some(id)) { self.status = REREAD.into(); },
                     None => self.status = if matches!(self.session, Session::Demo { .. }) { "Demo: the web calendar would be read again.".into() } else { "This calendar has no subscription here.".into() },
                 }
             }
@@ -643,7 +665,7 @@ impl Shell {
         v.into_iter().map(|(_, id, name, c)| (id, name, c)).collect()
     }
 
-    /// More > Importâ€¦: a .ics file is picked and read (by the server, Bulwark parseCalendarEvents;
+    /// More > Import…: a .ics file is picked and read (by the server, Bulwark parseCalendarEvents;
     /// the demo reads it here), then the import dialog shows what is in it.
     fn cal_import_pick(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
@@ -652,32 +674,22 @@ impl Shell {
         // Bulwark MAX_FILE_SIZE (10 MB) and its .ics / .ical / .ifb check
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !matches!(ext.as_str(), "ics" | "ical" | "ifb" | "icalendar") { self.status = "Choose an iCalendar file (.ics).".into(); return; }
-        let bytes = match std::fs::metadata(&path) {
-            Ok(m) if m.len() > 10 * 1024 * 1024 => { self.status = "This file is too large to import (10 MB at most).".into(); return; }
-            Ok(_) => match std::fs::read(&path) { Ok(b) => b, Err(e) => { self.status = format!("Could not read the file: {e}"); return; } },
-            Err(e) => { self.status = format!("Could not read the file: {e}"); return; }
-        };
         if self.cal_import_targets().is_empty() { self.status = "There is no calendar of yours to import into.".into(); return; }
-        match self.cal_live() {
-            Some(c) => {
-                self.status = "Reading the calendar file\u{2026}".into();
-                std::thread::spawn(move || {
-                    let res = cal_extra::parse_ics(&c, bytes);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        match res {
-                            Ok(list) => sh.cal_import_show(&file, list),
-                            Err(e) => sh.status = e,
-                        }
-                        cx.request_redraw_all();
-                    });
-                });
-            }
-            None => {
-                let list = demo_cal::read_ics(&String::from_utf8_lossy(&bytes));
-                self.cal_import_show(&file, list);
-            }
-        }
+        let live = self.cal_live();
+        let demo = live.is_none();
+        self.status = "Reading the calendar file\u{2026}".into();
+        // the file (up to 10 MB) is read on a worker, and the server reads its events there too
+        std::thread::spawn(move || {
+            let res = import_file(&path).and_then(|bytes| match &live {
+                Some(c) => cal_extra::parse_ics(c, bytes),
+                None => Ok(demo_cal::read_ics(&String::from_utf8_lossy(&bytes))),
+            });
+            post::hop(move |sh, cx| {
+                match &live { Some(c) if !sh.is_live(c) => return, None if !demo || !matches!(sh.session, Session::Demo { .. }) => return, _ => {} }
+                match res { Ok(list) => sh.cal_import_show(&file, list), Err(e) => sh.status = e }
+                cx.request_redraw_all();
+            });
+        });
     }
 
     fn cal_import_show(&mut self, file: &str, list: Vec<Value>) {
@@ -741,10 +753,12 @@ impl Shell {
     fn cal_subscribe_run(&mut self, id: String, url: String, name: String, color: String, interval: i64) {
         match self.cal_live() {
             Some(c) => {
+                self.cal.feeds_busy = true;
                 std::thread::spawn(move || {
                     let res = cal_extra::save_subscription(&c, &id, &url, &name, &color, interval);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        sh.cal.feeds_busy = false;
                         sh.cal_dialog_done(cx, res);
                     });
                 });
@@ -775,10 +789,12 @@ impl Shell {
         match (self.cal_live(), sub) {
             (Some(c), Some(id)) => {
                 self.status = "Unsubscribing\u{2026}".into();
+                self.cal.feeds_busy = true;
                 std::thread::spawn(move || {
                     let res = cal_extra::remove_subscription(&c, &id);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        sh.cal.feeds_busy = false;
                         sh.status = match res { Ok(()) => "Unsubscribed.".into(), Err(e) => format!("Could not unsubscribe: {e}") };
                         sh.cal_load(true);
                         cx.request_redraw_all();
@@ -802,9 +818,11 @@ impl Shell {
     pub(super) fn cal_feeds(&mut self, which: Option<String>) -> bool {
         let Some(c) = self.cal_live() else { return false };
         if self.cal.feeds_busy { return false; }
-        let recs = cal_extra::subscriptions(&c);
+        // the subscriptions as the calendar's last read had them (that read runs on a worker): the
+        // file is not read on the UI thread at every reminder tick
+        let recs = &self.cal.sub_recs;
         let ids: Vec<String> = match &which {
-            None => cal_extra::due_subscriptions(&recs, "", chrono::Utc::now().timestamp_millis()).iter().filter_map(|s| s["id"].as_str().map(String::from)).collect(),
+            None => cal_extra::due_subscriptions(recs, "", chrono::Utc::now().timestamp_millis()).iter().filter_map(|s| s["id"].as_str().map(String::from)).collect(),
             Some(id) if id.is_empty() => recs.iter().filter_map(|s| s["id"].as_str().map(String::from)).collect(),
             Some(id) => vec![id.clone()],
         };
@@ -1164,7 +1182,7 @@ impl Shell {
                 }
                 _ => return "usage: cal move ID YYYY-MM-DDTHH:MM [scope]".into(),
             },
-            // the head's More menu; Importâ€¦ (after `pick PATH`); Subscribeâ€¦
+            // the head's More menu; Import… (after `pick PATH`); Subscribe…
             "more" => self.cal.page.as_mut().unwrap().open_more(),
             "import" => Act::ImportPick,
             "subscribe" => self.cal.page.as_mut().unwrap().open_subscribe(),
@@ -1272,7 +1290,7 @@ mod tests {
     use super::*;
 
     /// Against the local Stalwart (alice and bob): the paths the calendar hookups call, on events
-    /// of its own only (uids `v31cal-<stamp>-â€¦`), all removed at the end. Sends nothing outside
+    /// of its own only (uids `v31cal-<stamp>-…`), all removed at the end. Sends nothing outside
     /// @barbican.test. `cargo test live_calhook -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1345,10 +1363,14 @@ mod tests {
         let uid = format!("{tag}counter");
         cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": uid, "title": "Counter probe", "start": "2030-06-13T10:00:00", "duration": "PT1H", "timeZone": tz,
             "calendarIds": {calendar::server_ref(&alice, &target).1: true}, "participants": people}), false).expect("alice's meeting");
-        let counter = json!({"uid": uid, "title": "Counter probe", "start": "2030-06-13T14:00:00", "duration": "PT1H", "timeZone": tz, "participants": people});
+        // a proposal that also renames the meeting: only its time is taken
+        let counter = json!({"uid": uid, "title": "Renamed by the proposal", "start": "2030-06-13T14:00:00", "duration": "PT1H", "timeZone": tz, "participants": people});
+        let forged = crate::invite::apply_proposal(&alice, &counter, Some("alice@barbican.test"), &["alice@barbican.test".into()], &tz);
+        check(forged.is_err() && mine(&alice).first().is_some_and(|e| e["start"] == "2030-06-13T10:00:00"), &format!("counter: From the organiser's own address is refused ({forged:?})"));
         let r = crate::invite::apply_proposal(&alice, &counter, Some("bob@barbican.test"), &["alice@barbican.test".into()], &tz);
         let back = mine(&alice);
-        check(r.is_ok() && back.first().is_some_and(|e| e["start"] == "2030-06-13T14:00:00"), &format!("counter: applied ({r:?}), start now {:?}", back.first().map(|e| e["start"].clone())));
+        check(r.is_ok() && back.first().is_some_and(|e| e["start"] == "2030-06-13T14:00:00" && e["title"] == "Counter probe"),
+            &format!("counter: the time applied, the title not ({r:?}): {:?} {:?}", back.first().map(|e| e["start"].clone()), back.first().map(|e| e["title"].clone())));
         let r = crate::invite::apply_proposal(&alice, &counter, Some("bob@barbican.test"), &["alice@barbican.test".into()], &tz);
         check(r.is_err(), &format!("counter: applying again has nothing to change ({r:?})"));
         clean(&alice);

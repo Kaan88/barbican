@@ -59,6 +59,7 @@ pub fn is_blocked_v6(a: Ipv6Addr) -> bool {
     if g[0] == 0x64 && g[1] == 0xff9b && g[2] == 1 { return true; }   // 64:ff9b:1::/48 local NAT64
     // forms that carry an IPv4 address are judged by it
     if (lead(5) && g[5] == 0xffff) || lead(6) { return is_blocked_v4(v4_from(g[6], g[7])); } // mapped, compatible
+    if lead(4) && g[4] == 0xffff && g[5] == 0 { return is_blocked_v4(v4_from(g[6], g[7])); } // ::ffff:0:a.b.c.d, translated (RFC 2765)
     if g[0] == 0x64 && g[1] == 0xff9b && g[2..6].iter().all(|x| *x == 0) { return is_blocked_v4(v4_from(g[6], g[7])); } // NAT64
     if g[0] == 0x2002 { return is_blocked_v4(v4_from(g[1], g[2])); } // 6to4
     false
@@ -261,8 +262,13 @@ pub fn follow(start: &str, resolve: Resolver, mut fetch: impl FnMut(&Hop) -> Res
     let origin = first.origin();
     let creds = (!first.username().is_empty() || first.password().is_some()).then(|| (decode(first.username()), decode(first.password().unwrap_or(""))));
     let mut url = first;
+    // an address reached over https is never left for plain http: the feed would come unencrypted
+    // with no warning, the warning being for an http:// address the user typed
+    let mut was_https = false;
     for hop_no in 0..=MAX_REDIRECTS {
         let mut hop = plan_hop(&url, resolve).map_err(|r| if hop_no == 0 { r.message() } else { redirect_message(r) })?;
+        if was_https && url.scheme() == "http" { return Err(format!("The calendar address redirected to {}, which is not encrypted (http://). mdmail does not follow it from https://.", url.host_str().unwrap_or(""))); }
+        was_https |= url.scheme() == "https";
         // the sign-in details of the address never go to another origin
         hop.auth = if url.origin() == origin { creds.clone() } else { None };
         match fetch(&hop)? {
@@ -442,6 +448,27 @@ mod tests {
     fn go(l: &str) -> Step { Step::Redirect(Some(l.into())) }
 
     #[test]
+    fn an_https_feed_is_never_followed_down_to_http() {
+        let (r, seen) = run("https://a.example.org/x.ics", &public, vec![go("http://b.example.org/x.ics"), Step::Done(b"plain".to_vec())]);
+        assert!(r.unwrap_err().contains("not encrypted"));
+        assert_eq!(seen.len(), 1, "the http address is not requested");
+        // nor after a hop: https, https, then http
+        let (r, seen) = run("https://a.example.org/x.ics", &public, vec![go("/y.ics"), go("http://a.example.org/z.ics"), Step::Done(b"plain".to_vec())]);
+        assert!(r.is_err() && seen.len() == 2);
+        // a typed http:// address (warned when it was typed) may redirect within http, or up to https
+        let (r, _) = run("http://a.example.org/x.ics", &public, vec![go("http://b.example.org/y.ics"), Step::Done(b"ok".to_vec())]);
+        assert_eq!(r.unwrap(), b"ok");
+        let (r, _) = run("http://a.example.org/x.ics", &public, vec![go("https://b.example.org/y.ics"), Step::Done(b"ok".to_vec())]);
+        assert_eq!(r.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn an_ipv4_translated_address_is_judged_by_its_ipv4() {
+        assert!(blocked("::ffff:0:127.0.0.1") && blocked("::ffff:0:10.1.2.3") && blocked("::ffff:0:192.168.0.1"));
+        assert!(!blocked("::ffff:0:93.184.216.34"));
+    }
+
+    #[test]
     fn every_redirect_hop_is_checked() {
         // a feed that redirects to another public host (relative and absolute) is followed
         let (r, seen) = run("https://a.example.org/x.ics", &public, vec![go("/y.ics"), go("https://b.example.org/z.ics"), Step::Done(b"ok".to_vec())]);
@@ -466,8 +493,8 @@ mod tests {
         }
         assert!(run("https://a.example.org/x.ics", &public, vec![Step::Redirect(None)]).0.is_err());
         assert!(run("https://a.example.org/x.ics", &public, vec![go("  ")]).0.is_err());
-        // https to http is allowed (plain http is accepted with a warning), the hop is checked all the same
-        assert!(run("https://a.example.org/x.ics", &public, vec![go("http://b.example.org/x"), Step::Done(vec![])]).0.is_ok());
+        // https down to http is refused (an_https_feed_is_never_followed_down_to_http)
+        assert!(run("https://a.example.org/x.ics", &public, vec![go("http://b.example.org/x"), Step::Done(vec![])]).0.is_err());
     }
 
     #[test]

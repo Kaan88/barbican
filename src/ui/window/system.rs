@@ -497,14 +497,19 @@ impl Shell {
     /// and acknowledged state, read as the session's is. A login signed out since loses its runner.
     fn fetch_other_reminders(&mut self, session: &Arc<jmap::Client>, force: bool) {
         let active = crate::unified::login_of(session);
-        let users: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).filter(|u| *u != active).collect();
+        // the account list the window holds (read from the keychain when the session came up, not
+        // on every fetch); a login the server turned down has no runner until it signs in again
+        let users: Vec<String> = self.accounts.iter().map(|a| a.name.clone()).filter(|u| *u != active && !crate::unified::login_rejected(u)).collect();
         self.other_reminders.retain(|u, _| users.contains(u));
         for user in users {
             let session = session.clone();
             std::thread::spawn(move || {
-                let Some(c) = crate::unified::client(&user) else { return };
-                if !c.has(crate::calendar::CAL) { return; }
-                post::hop(move |sh, _| sh.fetch_other(user, c, session, force));
+                let c = crate::unified::client(&user);
+                post::hop(move |sh, _| match c {
+                    Some(c) if c.has(crate::calendar::CAL) => sh.fetch_other(user, c, session, force),
+                    // turned down meanwhile: its runner goes (a login that only failed to connect keeps it)
+                    _ => if crate::unified::login_rejected(&user) { sh.other_reminders.remove(&user); },
+                });
             });
         }
     }
@@ -512,7 +517,9 @@ impl Shell {
     /// One other login's read (UI thread, its client connected): its runner made the first time.
     fn fetch_other(&mut self, user: String, c: Arc<jmap::Client>, session: Arc<jmap::Client>, force: bool) {
         // signed out, switched, or this login is the session's now
+        // and still one of the signed-in logins, not turned down (the list may have changed since)
         if !self.is_live(&session) || crate::unified::login_of(&session) == user { return; }
+        if !self.accounts.iter().any(|a| a.name == user) || crate::unified::login_rejected(&user) { self.other_reminders.remove(&user); return; }
         let r = match self.other_reminders.entry(user.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => match reminders::Runner::start(&c) { Some(r) => v.insert(r), None => return },
@@ -538,10 +545,17 @@ impl Shell {
         let mut wake = 60_000;
         // the open calendar's webcal feeds are read again as their intervals pass (G-006)
         if self.view == RailItem::Calendar { self.cal_feeds(None); }
-        if let Some(tick) = self.reminders.as_mut().map(|r| r.tick(now, enabled, tasks)) {
+        // a reminder of a calendar two signed-in logins share rings once (`reminders::ring_once`)
+        let once = |rang: &mut HashMap<String, (String, i64)>, r: &reminders::Runner, v: Vec<reminders::Due>| {
+            let items = v.into_iter().map(|d| (r.ring_key(&d), d)).collect();
+            reminders::ring_once(rang, &r.owner, items, now)
+        };
+        if let Some(r) = self.reminders.as_mut() {
+            let tick = r.tick(now, enabled, tasks);
             wake = tick.wake_ms;
+            let (show, missed) = (once(&mut self.rang, r, tick.show), once(&mut self.rang, r, tick.missed));
             let (owner, login) = (self.reminder_owner().unwrap_or_default(), self.reminder_login());
-            self.deliver_reminders(cx, &tick.show, &tick.missed, now, &owner, &login);
+            self.deliver_reminders(cx, &show, &missed, now, &owner, &login);
         }
         let mut users: Vec<String> = self.other_reminders.keys().cloned().collect();
         users.sort();
@@ -550,6 +564,7 @@ impl Shell {
             let tick = r.tick(now, enabled, tasks);
             let owner = r.owner.clone();
             wake = wake.min(tick.wake_ms);
+            let tick = reminders::Tick { show: once(&mut self.rang, r, tick.show), missed: once(&mut self.rang, r, tick.missed), ..tick };
             // another login's reminder says whose it is
             let named = |v: &[reminders::Due]| v.iter().map(|d| reminders::Due { calendar: other_login_label(&d.calendar, &user), ..d.clone() }).collect::<Vec<_>>();
             self.deliver_reminders(cx, &named(&tick.show), &named(&tick.missed), now, &owner, &user);

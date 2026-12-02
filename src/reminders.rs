@@ -411,7 +411,58 @@ pub fn when_label(d: &Due, now_ms: i64) -> String {
 /// File name of the state in the config folder.
 pub const STATE_FILE: &str = "calendar.json";
 
-fn state_path() -> std::path::PathBuf { crate::config_dir().join(STATE_FILE) }
+fn state_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_STATE.with(|t| t.borrow().clone()) { return p; }
+    crate::config_dir().join(STATE_FILE)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own state file (the process's throwaway one is shared by every test).
+    static TEST_STATE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every read-modify-write of calendar.json takes this lock: the reminder runners (one per
+/// signed-in login) and the webcal refreshes write it from several threads.
+static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn state_lock() -> std::sync::MutexGuard<'static, ()> { STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// The lock for a writer of calendar.json outside this module (the sign-out's wipe).
+pub fn state_guard() -> std::sync::MutexGuard<'static, ()> { state_lock() }
+
+/// The state as the file has it (the lock held). A file that is there but not readable JSON is
+/// moved aside (calendar.json.bad) rather than read as empty and written over.
+fn read_state() -> Value {
+    let path = state_path();
+    let Ok(text) = std::fs::read_to_string(&path) else { return json!({}) };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+            json!({})
+        }
+    }
+}
+
+/// Writes the whole state at once (the lock held): a temporary file renamed over the old one,
+/// so a reader never sees half of it.
+fn write_state(v: &Value) {
+    let path = state_path();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() { let _ = std::fs::remove_file(&tmp); }
+}
+
+/// Change the state: read, `f`, written back, under the one lock. `f`'s answer is returned.
+pub fn update_state<R>(f: impl FnOnce(&mut Value) -> R) -> R {
+    let _g = state_lock();
+    let mut v = read_state();
+    let r = f(&mut v);
+    write_state(&v);
+    r
+}
 
 /// The key the state is kept under for a login (server and user name).
 pub fn owner_key(base: &str, user: &str) -> String {
@@ -419,23 +470,19 @@ pub fn owner_key(base: &str, user: &str) -> String {
 }
 
 pub fn load_state() -> Value {
-    std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(|v: &Value| v.is_object()).unwrap_or(json!({}))
-}
-
-pub fn save_state(v: &Value) {
-    let _ = std::fs::create_dir_all(crate::config_dir());
-    let _ = std::fs::write(state_path(), v.to_string());
+    let _g = state_lock();
+    read_state()
 }
 
 /// Mark reminders as dealt with (shown, dismissed or listed as missed); entries older than the
 /// missed window are dropped.
 pub fn acknowledge(owner: &str, keys: &[(String, i64)], now_ms: i64) {
-    let mut st = load_state();
-    let mut acked = st["acked"][owner].as_object().cloned().unwrap_or_default();
-    for (k, fire) in keys { acked.insert(k.clone(), json!(fire)); }
-    acked.retain(|_, v| v.as_i64().is_some_and(|f| f > now_ms - MISSED_WINDOW_MS - 86_400_000));
-    st["acked"][owner] = Value::Object(acked);
-    save_state(&st);
+    update_state(|st| {
+        let mut acked = st["acked"][owner].as_object().cloned().unwrap_or_default();
+        for (k, fire) in keys { acked.insert(k.clone(), json!(fire)); }
+        acked.retain(|_, v| v.as_i64().is_some_and(|f| f > now_ms - MISSED_WINDOW_MS - 86_400_000));
+        st["acked"][owner] = Value::Object(acked);
+    });
 }
 
 pub fn acked(owner: &str) -> std::collections::HashSet<String> {
@@ -443,9 +490,7 @@ pub fn acked(owner: &str) -> std::collections::HashSet<String> {
 }
 
 pub fn set_last_check(owner: &str, ms: i64) {
-    let mut st = load_state();
-    st["lastCheck"][owner] = json!(ms);
-    save_state(&st);
+    update_state(|st| st["lastCheck"][owner] = json!(ms));
 }
 
 pub fn last_check(owner: &str) -> Option<i64> { load_state()["lastCheck"][owner].as_i64() }
@@ -546,6 +591,17 @@ pub fn missed_row(d: &Due) -> (String, String) {
 
 // ---------------- the runner ----------------
 
+/// A reminder two signed-in logins both see (a calendar shared between them) rings once: the
+/// runner (`owner`) that rang it first keeps it, its own snoozes come back, the other's copy is
+/// left out. `rang`: ring key -> (owner, fire time), forgotten two days after.
+pub fn ring_once(rang: &mut HashMap<String, (String, i64)>, owner: &str, items: Vec<(String, Due)>, now_ms: i64) -> Vec<Due> {
+    rang.retain(|_, (_, fire)| *fire > now_ms - 2 * 86_400_000);
+    items.into_iter().filter_map(|(k, d)| match rang.get(&k) {
+        Some((o, _)) if o != owner => None,
+        _ => { rang.insert(k, (owner.to_string(), d.fire_ms)); Some(d) }
+    }).collect()
+}
+
 /// Bumped by [`stop`] (sign-out): a runner of an older generation does nothing more, so it never
 /// writes its state again after the account's files were wiped.
 static RUN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -576,6 +632,10 @@ pub struct Tick {
 #[derive(Default)]
 pub struct Runner {
     pub owner: String,
+    /// The login's server and its own calendar account: what a reminder of a shared calendar is
+    /// known by whichever login reads it ([`Runner::ring_key`]).
+    base: String,
+    primary: String,
     gen: u64,
     events: Vec<Value>,
     cals: Vec<Value>,
@@ -591,7 +651,8 @@ pub struct Runner {
 impl Runner {
     /// A runner for this login; None when it has no calendars.
     pub fn start(c: &Client) -> Option<Runner> {
-        c.has(CAL).then(|| Runner { owner: owner_key(&c.base, &c.username), gen: RUN_GEN.load(std::sync::atomic::Ordering::SeqCst), ..Default::default() })
+        c.has(CAL).then(|| Runner { owner: owner_key(&c.base, &c.username), base: c.base.trim_end_matches('/').to_lowercase(), primary: c.account_for(CAL),
+            gen: RUN_GEN.load(std::sync::atomic::Ordering::SeqCst), ..Default::default() })
     }
 
     /// Stopped by a sign-out since it started.
@@ -651,6 +712,13 @@ impl Runner {
         out
     }
 
+    /// What a reminder is whichever signed-in login reads it: the server, the account the event
+    /// is in (a shared one's own, not this login's name for it), the event, the alert, the time.
+    pub fn ring_key(&self, d: &Due) -> String {
+        let (acc, raw) = calendar::split_ns(&d.event);
+        format!("{}|{}|{raw}|{}|{}", self.base, acc.unwrap_or_else(|| self.primary.clone()), d.alert, d.fire_ms)
+    }
+
     /// "Snooze N minutes" on a reminder on screen.
     pub fn snooze(&mut self, key: &str, mins: i64, now: i64) { self.snoozed.insert(key.to_string(), now + mins * 60_000); }
 
@@ -666,6 +734,66 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test's own calendar.json, for as long as the guard lives.
+    pub(crate) struct OwnState(std::path::PathBuf);
+    impl OwnState {
+        pub(crate) fn new(name: &str) -> OwnState {
+            let dir = crate::config_dir().join("state-tests");
+            let _ = std::fs::create_dir_all(&dir);
+            let p = dir.join(format!("{name}-{}.json", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(p.with_extension("json.bad"));
+            TEST_STATE.with(|t| *t.borrow_mut() = Some(p.clone()));
+            OwnState(p)
+        }
+    }
+    impl Drop for OwnState { fn drop(&mut self) { TEST_STATE.with(|t| *t.borrow_mut() = None); } }
+
+    #[test]
+    fn a_shared_calendars_reminder_rings_once_for_two_logins() {
+        let due = |event: &str| Due { key: format!("{event}:a1:100"), event: event.into(), alert: "a1".into(), fire_ms: 100, start_ms: None, title: "Standup".into(), calendar: String::new(), task: false };
+        let bob = Runner { owner: "s|bob".into(), base: "https://s".into(), primary: "B".into(), ..Default::default() };
+        let alice = Runner { owner: "s|alice".into(), base: "https://s".into(), primary: "A".into(), ..Default::default() };
+        // bob reads his own event by its id, alice reads it in bob's account shared with her
+        let (b, a) = (due("e1"), due(&calendar::ns("A", "B", "e1")));
+        assert_eq!(bob.ring_key(&b), alice.ring_key(&a));
+        let mut rang = HashMap::new();
+        assert_eq!(ring_once(&mut rang, &bob.owner, vec![(bob.ring_key(&b), b.clone())], 100).len(), 1);
+        assert!(ring_once(&mut rang, &alice.owner, vec![(alice.ring_key(&a), a.clone())], 100).is_empty(), "alice's copy stays quiet");
+        assert_eq!(ring_once(&mut rang, &bob.owner, vec![(bob.ring_key(&b), b.clone())], 200).len(), 1, "bob's snooze comes back");
+        // alice's own event of the same id in her own account is another reminder
+        let own = due("e1");
+        assert_eq!(ring_once(&mut rang, &alice.owner, vec![(alice.ring_key(&own), own)], 100).len(), 1);
+        // forgotten two days later
+        assert_eq!(ring_once(&mut rang, &alice.owner, vec![(alice.ring_key(&a), a)], 100 + 2 * 86_400_000 + 1).len(), 1);
+    }
+
+    #[test]
+    fn the_state_is_written_whole_and_nothing_is_lost_between_threads() {
+        let own = OwnState::new("threads");
+        let path = own.0.clone();
+        // eight writers at once, each its own keys: every one is there at the end
+        let hs: Vec<_> = (0..8).map(|t| { let path = path.clone(); std::thread::spawn(move || {
+            TEST_STATE.with(|s| *s.borrow_mut() = Some(path));
+            for i in 0..20 { acknowledge("o", &[(format!("k{t}-{i}"), 4_000_000_000_000)], 4_000_000_000_000); set_last_check(&format!("o{t}"), i); }
+        }) }).collect();
+        for h in hs { h.join().unwrap(); }
+        assert_eq!(acked("o").len(), 160);
+        assert!((0..8).all(|t| last_check(&format!("o{t}")) == Some(19)));
+        assert!(!path.with_extension("json.tmp").exists(), "no temporary file left");
+    }
+
+    #[test]
+    fn a_damaged_state_file_is_moved_aside_not_written_over() {
+        let own = OwnState::new("damaged");
+        std::fs::write(&own.0, "{\"acked\": {\"o\": {\"k\": 1").unwrap();
+        assert_eq!(load_state(), json!({}));
+        let bad = own.0.with_extension("json.bad");
+        assert!(std::fs::read_to_string(&bad).unwrap().starts_with("{\"acked\""), "kept for whoever looks");
+        set_last_check("o", 5);
+        assert_eq!(last_check("o"), Some(5));
+    }
 
     #[test]
     fn fetch_ahead_covers_long_default_alerts() {

@@ -664,17 +664,25 @@ fn owner(c: &Client) -> String { format!("{}|{}", c.base.trim_end_matches('/').t
 
 /// Subscriptions of this login (kept in calendar.json, Bulwark ICalSubscription).
 pub fn subscriptions(c: &Client) -> Vec<Value> {
-    let o = owner(c);
-    crate::reminders::load_state()["subscriptions"].as_array().cloned().unwrap_or_default().into_iter().filter(|s| s["owner"] == o.as_str()).collect()
+    subs_of(&crate::reminders::load_state(), &owner(c))
 }
 
-fn save_subscriptions(c: &Client, mine: Vec<Value>) {
+fn subs_of(st: &Value, owner: &str) -> Vec<Value> {
+    st["subscriptions"].as_array().cloned().unwrap_or_default().into_iter().filter(|s| s["owner"] == owner).collect()
+}
+
+/// Change this login's subscriptions as calendar.json has them now, under its lock (`f` gets
+/// them; the other logins' stay as they are). Never from a copy read before a network round:
+/// an unsubscribe or an edit in between would be undone.
+fn update_subscriptions<R>(c: &Client, f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
     let o = owner(c);
-    let mut st = crate::reminders::load_state();
-    let mut all: Vec<Value> = st["subscriptions"].as_array().cloned().unwrap_or_default().into_iter().filter(|s| s["owner"] != o.as_str()).collect();
-    all.extend(mine);
-    st["subscriptions"] = Value::Array(all);
-    crate::reminders::save_state(&st);
+    crate::reminders::update_state(|st| {
+        let (mut mine, mut rest): (Vec<Value>, Vec<Value>) = st["subscriptions"].as_array().cloned().unwrap_or_default().into_iter().partition(|s| s["owner"] == o.as_str());
+        let r = f(&mut mine);
+        rest.extend(mine);
+        st["subscriptions"] = Value::Array(rest);
+        r
+    })
 }
 
 /// The calendars of these subscriptions.
@@ -836,42 +844,54 @@ pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &st
     if name.is_empty() { return Err("Give the calendar a name.".into()); }
     let plain = crate::feed_guard::is_plain_http(&url);
     let acc = c.account_for(CAL);
-    let mut subs = subscriptions(c);
-    let res: Result<String, String> = (|| {
-        if let Some(s) = subs.iter_mut().find(|s| s["id"] == id) {
+    let current = subscriptions(c).into_iter().find(|s| s["id"] == id);
+    let msg = match current {
+        Some(s) => {
             let url_changed = s["url"] != url.as_str();
             let cal = s["calendarId"].as_str().unwrap_or("").to_string();
             let (cacc, craw) = calendar::server_ref(c, &cal);
             c.call(json!([["Calendar/set", {"accountId": cacc, "update": {craw: {"name": name, "color": color}}}, "u"]]))?;
-            s["url"] = json!(url); s["name"] = json!(name); s["color"] = json!(color); s["refreshInterval"] = json!(interval);
-            if url_changed { let s2 = s.clone(); refresh_feed(c, &s2)?; s["lastRefreshed"] = json!(chrono::Utc::now().timestamp_millis()); }
-            return Ok("Subscription saved.".into());
+            let mut next = s.clone();
+            next["url"] = json!(url);
+            if url_changed { refresh_feed(c, &next)?; }
+            let now = chrono::Utc::now().timestamp_millis();
+            // written on the record as it is now (a refresh may have run meanwhile)
+            let kept = update_subscriptions(c, |subs| match subs.iter_mut().find(|x| x["id"] == id) {
+                Some(x) => {
+                    x["url"] = json!(url); x["name"] = json!(name); x["color"] = json!(color); x["refreshInterval"] = json!(interval);
+                    if url_changed { x["lastRefreshed"] = json!(now); if let Some(o) = x.as_object_mut() { o.remove("error"); } }
+                    true
+                }
+                None => false,
+            });
+            if !kept { return Err("This subscription was removed meanwhile.".into()); }
+            "Subscription saved.".to_string()
         }
-        let r = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"c": {"name": name, "color": color, "isVisible": true, "isSubscribed": true}}}, "c"]]))?;
-        let cal = r[0][1]["created"]["c"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["c"]))?;
-        let sub = json!({"id": calendar::new_uid(), "url": url, "calendarId": cal, "accountId": acc, "owner": owner(c), "name": name, "color": color,
-            "refreshInterval": interval, "lastRefreshed": chrono::Utc::now().timestamp_millis()});
-        match refresh_feed(c, &sub) {
-            Ok(n) => { subs.push(sub); Ok(format!("Subscribed: {n} event{} added.", if n == 1 { "" } else { "s" })) }
-            Err(e) => {
-                let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [cal], "onDestroyRemoveEvents": true}, "d"]]));
-                Err(e)
+        None if !id.is_empty() => return Err("This subscription is no longer here.".into()),
+        None => {
+            let r = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"c": {"name": name, "color": color, "isVisible": true, "isSubscribed": true}}}, "c"]]))?;
+            let cal = r[0][1]["created"]["c"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["c"]))?;
+            let sub = json!({"id": calendar::new_uid(), "url": url, "calendarId": cal, "accountId": acc, "owner": owner(c), "name": name, "color": color,
+                "refreshInterval": interval, "lastRefreshed": chrono::Utc::now().timestamp_millis()});
+            match refresh_feed(c, &sub) {
+                Ok(n) => { update_subscriptions(c, |subs| subs.push(sub)); format!("Subscribed: {n} event{} added.", if n == 1 { "" } else { "s" }) }
+                Err(e) => {
+                    let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [cal], "onDestroyRemoveEvents": true}, "d"]]));
+                    return Err(e);
+                }
             }
         }
-    })();
-    let msg = res?;
-    save_subscriptions(c, subs);
+    };
     // an address that is not encrypted is accepted, with the warning
     Ok(if plain { format!("{msg} Warning: {}", crate::feed_guard::PLAIN_HTTP_WARNING) } else { msg })
 }
 
 /// Unsubscribe: the subscription's calendar and its events go. Blocking.
 pub fn remove_subscription(c: &Client, id: &str) -> Result<(), String> {
-    let subs = subscriptions(c);
-    let Some(s) = subs.iter().find(|s| s["id"] == id).cloned() else { return Ok(()) };
+    let Some(s) = subscriptions(c).into_iter().find(|s| s["id"] == id) else { return Ok(()) };
     let (acc, raw) = calendar::server_ref(c, s["calendarId"].as_str().unwrap_or(""));
     let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [raw], "onDestroyRemoveEvents": true}, "d"]]));
-    save_subscriptions(c, subs.into_iter().filter(|x| x["id"] != s["id"]).collect());
+    update_subscriptions(c, |subs| subs.retain(|x| x["id"] != s["id"]));
     Ok(())
 }
 
@@ -882,6 +902,21 @@ pub fn due_subscriptions(subs: &[Value], id: &str, now_ms: i64) -> Vec<Value> {
     } else { s["id"] == id }).cloned().collect()
 }
 
+/// The results of a refresh (id, the address it read, the error) written on the subscriptions as
+/// they are now: one removed since is not brought back, one whose address changed since keeps
+/// its own state; only `lastRefreshed` and `error` change.
+pub fn merge_refreshed(subs: &mut [Value], results: &[(String, String, Option<String>)], now_ms: i64) {
+    for (id, url, err) in results {
+        let Some(s) = subs.iter_mut().find(|s| s["id"] == id.as_str()) else { continue };
+        if s["url"] != url.as_str() { continue; }
+        s["lastRefreshed"] = json!(now_ms);
+        match err {
+            None => { if let Some(o) = s.as_object_mut() { o.remove("error"); } }
+            Some(e) => s["error"] = json!(e),
+        }
+    }
+}
+
 /// Refresh subscription `id` now, or (id empty) every one whose interval has passed, recording
 /// when and any error. Returns the last one's message ("Team refreshed (2 new)"), `None` when
 /// nothing was due. Blocking.
@@ -889,25 +924,21 @@ pub fn refresh_subscriptions(c: &Client, id: &str) -> Option<String> {
     let now = chrono::Utc::now().timestamp_millis();
     let due = due_subscriptions(&subscriptions(c), id, now);
     if due.is_empty() { return None; }
-    let mut subs = subscriptions(c);
     let mut msg = String::new();
+    let mut results = vec![];
     for d in due {
         let r = refresh_feed(c, &d);
-        if let Some(s) = subs.iter_mut().find(|s| s["id"] == d["id"]) {
-            s["lastRefreshed"] = json!(now);
-            match &r { Ok(_) => { if let Some(o) = s.as_object_mut() { o.remove("error"); } } Err(e) => s["error"] = json!(e) }
-        }
-        msg = match r { Ok(n) => format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or("")), Err(e) => format!("{}: {e}", d["name"].as_str().unwrap_or("")) };
+        msg = match &r { Ok(n) => format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or("")), Err(e) => format!("{}: {e}", d["name"].as_str().unwrap_or("")) };
+        results.push((d["id"].as_str().unwrap_or("").to_string(), d["url"].as_str().unwrap_or("").to_string(), r.err()));
     }
-    save_subscriptions(c, subs);
+    update_subscriptions(c, |subs| merge_refreshed(subs, &results, now));
     Some(msg)
 }
 
 /// After the calendars loaded: drop subscriptions whose calendar is gone (deleted elsewhere).
 pub fn prune_subscriptions(c: &Client, cals: &[Value]) {
-    let subs = subscriptions(c);
-    let kept: Vec<Value> = subs.iter().filter(|s| cals.iter().any(|x| x["id"] == s["calendarId"])).cloned().collect();
-    if kept.len() != subs.len() && !cals.is_empty() { save_subscriptions(c, kept); }
+    if cals.is_empty() { return; }
+    update_subscriptions(c, |subs| subs.retain(|s| cals.iter().any(|x| x["id"] == s["calendarId"])));
 }
 
 #[cfg(test)]
@@ -918,6 +949,28 @@ mod tests {
     /// the tests that set them take turns.
     static CARDS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn cards_lock() -> std::sync::MutexGuard<'static, ()> { CARDS_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    #[test]
+    fn a_refresh_writes_back_only_its_own_result_on_records_still_there() {
+        // as the file is when the refresh ends: "gone" was unsubscribed and "moved" got a new
+        // address while the network round ran; "kept" is as it was
+        let mut now = vec![
+            json!({"id": "kept", "url": "https://a.example/k.ics", "name": "Kept", "lastRefreshed": 1, "error": "old"}),
+            json!({"id": "moved", "url": "https://b.example/new.ics", "name": "Moved", "lastRefreshed": 5}),
+        ];
+        let results = vec![
+            ("kept".to_string(), "https://a.example/k.ics".to_string(), None),
+            ("moved".to_string(), "https://b.example/old.ics".to_string(), Some("404".to_string())),
+            ("gone".to_string(), "https://c.example/g.ics".to_string(), None),
+        ];
+        merge_refreshed(&mut now, &results, 99);
+        assert_eq!(now.len(), 2, "an unsubscribed record is not brought back");
+        assert_eq!(now[0]["lastRefreshed"], 99);
+        assert!(now[0].get("error").is_none() && now[0]["name"] == "Kept");
+        assert_eq!(now[1], json!({"id": "moved", "url": "https://b.example/new.ics", "name": "Moved", "lastRefreshed": 5}), "the old address's result is dropped");
+        merge_refreshed(&mut now, &[("kept".into(), "https://a.example/k.ics".into(), Some("timed out".into()))], 120);
+        assert_eq!((now[0]["lastRefreshed"].as_i64(), now[0]["error"].as_str()), (Some(120), Some("timed out")));
+    }
 
     #[test]
     fn agenda_titles_lose_marker_and_day_filter_toggles() {

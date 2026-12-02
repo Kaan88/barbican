@@ -121,6 +121,12 @@ pub fn set_active(user: &str, c: Arc<Client>) {
 
 pub fn active_user() -> String { ACTIVE.lock().unwrap().clone() }
 
+/// The server turned this remembered login down (it must sign in again): marked so, or its
+/// pooled session says so.
+pub fn login_rejected(user: &str) -> bool {
+    with_rejections(|r| r.is_rejected(user)) || cached_client(user).is_some_and(|c| c.is_rejected())
+}
+
 /// The remembered login (what the account switcher lists and a toast carries) of a connected
 /// client. It can differ from the session's own `username`: Stalwart answers with the principal
 /// name, which need not be the address that was typed to sign in.

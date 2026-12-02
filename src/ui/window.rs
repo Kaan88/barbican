@@ -331,6 +331,8 @@ pub struct Shell {
     /// The reminder runners of the other signed-in logins, by login (G-100): their reminders
     /// ring too, each with the login's own acknowledged state.
     other_reminders: HashMap<String, crate::reminders::Runner>,
+    /// Which runner rang which reminder (`reminders::ring_once`): a shared calendar's rings once.
+    rang: HashMap<String, (String, i64)>,
     /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
     ov: overlays::Overlays,
     /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
@@ -477,6 +479,7 @@ impl Shell {
             desk: Shell::desk_new(),
             reminders: None,
             other_reminders: HashMap::new(),
+            rang: HashMap::new(),
             ov: Default::default(),
             mailto: crate::instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
             retention_at: None,
