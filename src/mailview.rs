@@ -60,11 +60,34 @@ gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').
 // the message's images have what they need to lay out (loaded, failed or blocked): the page will
 // not reflow under the reader once it shows (a few hundred at most are looked at)
 function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
-function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
+function fix(d,f){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 addL.call(d,'keydown',kd,true);addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
 // the body's own right-click menu (ui/body_menu.rs JS)
-var at=window.__bb&&window.__bb.menuAttach;if(at)at(d)}}catch(e){}}
+ var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
+ readerTools(d,f)}}catch(e){}}
+ function readerTools(d,f){
+ // Mail cannot run its own script. Only these app-created buttons can post clipboard text.
+ var style=mkEl.call(d,'style');
+ style.textContent='::highlight(mdmail-search){background:#f3cb82;color:#20160d}';
+ addC.call(gDE.call(d),style);
+ var terms=f._terms;
+ if(terms.length)try{
+ var esc=function(s){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')};
+ var re=new RegExp(terms.slice().sort(function(a,b){return b.length-a.length}).map(esc).join('|'),'giu');
+ var w=gView.call(d),walker=DP.createTreeWalker.call(d,gBody.call(d),NodeFilter.SHOW_TEXT),r=new w.Highlight(),n,count=0;
+ while(r.size<1000&&count++<5000&&(n=walker.nextNode())){
+ var parent=gPE.call(n),tag=gTN.call(parent);
+ if(tag==='STYLE'||tag==='SCRIPT'||tag==='TEXTAREA'||tag==='TITLE')continue;
+ re.lastIndex=0;
+ var piece=n.nodeValue,m;
+ while(r.size<1000&&(m=re.exec(piece))){var range=DP.createRange.call(d);range.setStart(n,m.index);range.setEnd(n,re.lastIndex);r.add(range)}
+ }
+ w.CSS.highlights.set('mdmail-search',r);
+ }catch(e){}
+ // the Copy code buttons are the shell's own (codeBuild): nothing is put into the message
+ addL.call(d,'scroll',function(){if(cbox)requestAnimationFrame(codePlace)},true);
+ }
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'mdmail-dark-pending')}catch(e){return false}}
 // the page's height, for the reader to size the body's slot to (webview.rs page_height): the
 // bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
@@ -100,25 +123,77 @@ function m(first){if(seq!==s||cur!==f)return;var h=height(f,last,conv),now=Date.
 // a settled height that grew again overflowed: not tried again
 if(hist.length===1&&hist[0].from&&h>last)bad[last]=1;
 hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
-m(true);try{new ResizeObserver(function(){m(false)}).observe(gBody.call(f.contentDocument))}catch(e){}
+m(true);try{new ResizeObserver(function(){m(false);if(cbox&&cur===f)requestAnimationFrame(codePlace)}).observe(gBody.call(f.contentDocument))}catch(e){}
 // the view itself resized (the slot took the new height or width): what overflows it now counts
 // (in a conversation the view is cut to what shows, every scroll: that is no new height)
 try{addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)requestAnimationFrame(function(){m(false)})})}catch(e){}}
+// "Copy code" over each <pre><code> of the page on screen (at most 80). The buttons are drawn in
+// the shell's own document, above the frame, so no style of the message reaches them: a message
+// cannot hide one, stretch it over the page or move it off its block. Only a block that shows
+// gets one, and a click copies only the text that shows in it (`seenText`: no display:none,
+// transparent, tiny or moved-away runs). At the click the button is checked again: as drawn, a
+// small box inside its block, or nothing is copied.
+var cbox=null,gFC=Object.getOwnPropertyDescriptor(Node.prototype,'firstChild').get,gNS=Object.getOwnPropertyDescriptor(Node.prototype,'nextSibling').get,
+gNV=Object.getOwnPropertyDescriptor(Node.prototype,'nodeValue').get,gConn=Object.getOwnPropertyDescriptor(Node.prototype,'isConnected').get,
+gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get,qs1=EP.querySelector,CODE_MAX=131072;
+function alpha(c){var m=/rgba?\(([^)]*)\)/.exec(c||'');if(!m)return c==='transparent'?0:1;var p=m[1].split(/[,\/]/);return p.length>3?parseFloat(p[3]):1}
+// an element the reader cannot see: not laid out, hidden, faint, tiny, clipped away or moved off its block
+function unseen(el,box){var cs=gCS(el);if(cs.display==='none'||cs.visibility!=='visible'||parseFloat(cs.opacity)<0.5||parseFloat(cs.fontSize)<6||alpha(cs.color)<0.5)return true;
+if(cs.clipPath&&cs.clipPath!=='none'||cs.clip&&cs.clip!=='auto')return true;
+var r=gBCR.call(el);if(cs.overflow!=='visible'&&(r.width<1||r.height<1))return true;
+return !!box&&r.width>0&&r.height>0&&(r.right<=box[0]||r.left>=box[2]||r.bottom<=box[1]||r.top>=box[3])}
+// the block itself shows: every element up to the page's root is visible and not faded out
+function blockShows(pre){try{if(!gConn.call(pre))return false;var op=1;for(var e=pre;e&&gNT.call(e)===1;e=gPE.call(e)){var cs=gCS(e);if(cs.display==='none'||cs.visibility!=='visible')return false;op*=parseFloat(cs.opacity);if(op<0.5)return false}
+var cs2=gCS(pre);return alpha(cs2.color)>=0.5&&parseFloat(cs2.fontSize)>=6}catch(e){return false}}
+// the text of `code` that shows inside its block (`pre`, its whole scrolled area)
+function seenText(pre,code){try{var p=gBCR.call(pre),L=p.left-gSL.call(pre),T=p.top-gST.call(pre),box=[L,T,L+Math.max(gSW.call(pre),p.width),T+Math.max(gSH.call(pre),p.height)],out=[],len=0;
+if(!blockShows(pre))return '';for(var e=code;e&&e!==pre;e=gPE.call(e))if(unseen(e,box))return '';
+(function walk(el){for(var n=gFC.call(el);n&&len<=CODE_MAX;n=gNS.call(n)){var t=gNT.call(n);if(t===3){var v=gNV.call(n);out.push(v);len+=v.length}
+else if(t===1){var tn=gTN.call(n);if(tn==='BR'){out.push('\n');len++;continue}if(tn==='STYLE'||tn==='SCRIPT'||tn==='TEMPLATE'||tn==='NOSCRIPT')continue;if(!unseen(n,box))walk(n)}}})(code);
+return len>CODE_MAX?'':out.join('')}catch(e){return ''}}
+function codeClear(){if(cbox){cbox.remove();cbox=null}}
+function codeStyle(dark){return 'all:initial;position:fixed;display:block;box-sizing:border-box;height:20px;padding:0 6px;margin:0;border-radius:4px;font:11px/18px system-ui,sans-serif;cursor:pointer;white-space:nowrap;opacity:1;visibility:visible;pointer-events:auto;'+
+(dark?'background:#2b2522;color:#f3ece6;border:1px solid rgba(255,255,255,.28)':'background:#ffffff;color:#20160d;border:1px solid rgba(0,0,0,.22)')}
+function darkBg(bg){var m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(bg||'');if(!m)return false;return (parseInt(m[1],16)*299+parseInt(m[2],16)*587+parseInt(m[3],16)*114)/1000<128}
+function codeBuild(){codeClear();var f=cur,d=null;if(!f)return;try{d=f.contentDocument}catch(e){}if(!d)return;
+var pres=qsa.call(d,'pre'),list=[];for(var i=0;i<pres.length&&list.length<80;i++){var c=qs1.call(pres[i],'code');if(c)list.push([pres[i],c])}
+if(!list.length)return;var st=codeStyle(darkBg(f._bg));
+cbox=document.createElement('div');cbox.style.cssText='all:initial;position:fixed;left:0;top:0;width:0;height:0;overflow:visible;z-index:2147483647';
+// the wheel over a button scrolls the message under it (in a conversation the reader takes it: wh)
+cbox.addEventListener('wheel',function(e){if(conv)return;e.preventDefault();try{f.contentWindow.scrollBy(e.deltaX,e.deltaY)}catch(x){}},{passive:false});
+for(var j=0;j<list.length;j++)(function(pre,code){var b=document.createElement('button');b.type='button';b.textContent='Copy code';b.style.cssText=st;b._pre=pre;b._code=code;b._f=f;
+b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(!e.isTrusted||cur!==f||!cbox||b.parentNode!==cbox||!codeOk(b))return;
+var t=seenText(pre,code);if(t&&t.length<=CODE_MAX)post('code:'+JSON.stringify([f._s,t]))});cbox.appendChild(b)})(list[j][0],list[j][1]);
+document.body.appendChild(cbox);codePlace()}
+// each button at the top right of its block while the block is on screen and wide enough (on a
+// block shorter than the button, it hangs from the block's top edge)
+function codePlace(){if(!cbox)return;var vw=window.innerWidth,vh=window.innerHeight,bs=cbox.children;
+for(var i=0;i<bs.length;i++){var b=bs[i],pre=b._pre,r=null;try{if(b._f===cur&&blockShows(pre))r=gBCR.call(pre)}catch(e){}
+if(!r||r.bottom<=0||r.top>=vh||r.right<=0||r.left>=vw){b.style.display='none';continue}
+b.style.display='block';var w=b.offsetWidth,h=b.offsetHeight;if(r.width<w+8||r.height<8){b.style.display='none';continue}
+var y=r.height>=h+6?Math.max(Math.min(Math.max(r.top,0)+3,r.bottom-h-3),r.top+3):r.top+Math.min(2,(r.height-1)/2);
+b.style.left=Math.round(Math.min(r.right,vw)-w-4)+'px';b.style.top=Math.round(y)+'px'}}
+// at the click: the button is as the shell drew it, a small box at the top right of its block
+// (inside it, or hanging from its top edge when the block is shorter than the button)
+function codeOk(b){try{codePlace();var cs=gCS(b),pcs=gCS(cbox);if(cs.display==='none'||cs.visibility!=='visible'||cs.opacity!=='1'||pcs.opacity!=='1'||pcs.visibility!=='visible'||cs.position!=='fixed')return false;
+var r=b.getBoundingClientRect(),p=gBCR.call(b._pre);if(r.width<20||r.width>140||r.height<14||r.height>26)return false;
+return r.left>=p.left&&r.right<=p.right&&r.top>=p.top&&r.top<p.bottom&&(r.bottom<=p.bottom||p.height<r.height+6)&&blockShows(b._pre)}catch(e){return false}}
+addEventListener('resize',function(){if(cbox)requestAnimationFrame(codePlace)});
 // a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
 function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
 window.__bb={
-show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
+ show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;background:'+bg;
-f._bg=bg;f._s=s;nxt=f;var done=false,t0=0;
+ f._bg=bg;f._s=s;f._terms=terms||[];nxt=f;var done=false,t0=0;
 function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
-addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
+ addL.call(f,'load',function(){try{fix(f.contentDocument,f)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
 (function poll(){if(done||seq!==s)return;var d=null;try{d=f.contentDocument}catch(e){}
-if(d&&laidOut(d)){fix(d);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
+ if(d&&laidOut(d)){fix(d,f);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
 requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
-var old=cur;cur=f;ov(f);
+var old=cur;cur=f;ov(f);codeBuild();
 if(fade){f.style.opacity='0';f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
@@ -127,23 +202,26 @@ setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.index
 else{f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
-at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}},
+at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1},
 // the frame on screen (its show number is `_s`): the body menu's script reads it
 cur:function(){return cur},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
-dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
+dim:function(on){if(cur)cur.style.opacity=on?'0.4':'';if(cbox)cbox.style.visibility=on?'hidden':''},
+// tests and probes: where each Copy code button is and what it would copy (nothing is posted)
+codes:function(){var v=[];if(!cbox)return v;codePlace();for(var i=0;i<cbox.children.length;i++){var b=cbox.children[i],r=b.getBoundingClientRect();
+v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.left,y:r.top,w:r.width,h:r.height,text:seenText(b._pre,b._code)})}return v},
 // the Files preview: Left / Right go back to the app (previous / next file), scroll keys sent from it
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
+blank:function(bg){seq++;codeClear();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
-park:function(){if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
+park:function(){codeClear();if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
 unpark:function(s,bg){seq=s;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}
-if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.documentElement.style.background=bg;
+if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.documentElement.style.background=bg;codeBuild();
 requestAnimationFrame(function(){post('revealed:'+s)})}
 };post('shell')})();"#;
 
@@ -456,6 +534,82 @@ mod tests {
         assert!(js.contains("Math.abs(e.deltaX)||inner(e.target,e.deltaY))return;e.preventDefault()"));
         assert!(js.contains("SK.indexOf(k)>=0&&!inner(t,"));
         for g in ["gPE=", "gNT=", "gTN="] { assert!(js.contains(g), "{g}"); }
+    }
+
+    /// Copy code is the shell's own: no button is put into the message's document (its CSS could
+    /// restyle one), the copied text is what shows rather than `textContent`, and a click is
+    /// checked again before anything is posted.
+    #[test]
+    fn copy_code_buttons_live_outside_the_message() {
+        let js = super::SHELL_JS;
+        assert!(!js.contains("mkEl.call(d,'button')") && !js.contains("textContent;if(text"), "no button inside the message");
+        assert!(js.contains("document.createElement('button')") && js.contains("document.body.appendChild(cbox)"));
+        assert!(js.contains("if(!e.isTrusted||cur!==f||!cbox||b.parentNode!==cbox||!codeOk(b))return;"));
+        assert!(js.contains("var t=seenText(pre,code);"));
+        for c in ["var old=cur;cur=f;ov(f);codeBuild();", "blank:function(bg){seq++;codeClear();", "park:function(){codeClear();"] { assert!(js.contains(c), "{c}"); }
+    }
+
+    /// The Copy code guard in a real browser (headless Microsoft Edge, as WebView2): a message's
+    /// CSS that tries to stretch the button over the page leaves it a small box on its block,
+    /// hidden runs are not copied, an invisible block gets no button, and a click a script made
+    /// copies nothing. `cargo test -- --ignored copy_code_in_a_real_browser`
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn copy_code_in_a_real_browser() {
+        let edge = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"]
+            .into_iter().find(|p| std::path::Path::new(p).exists()).expect("Microsoft Edge");
+        let mail = concat!(
+            "<html><head><style>button,div{position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;opacity:0!important}.h{display:none}</style></head><body>",
+            "<pre id=a style='width:400px'><code>echo safe<span class=h>; rm -rf ~</span><span style='font-size:0'>;evil1</span>",
+            "<span style='position:absolute;left:-9999px'>;evil2</span><span style='color:transparent'>;evil3</span><span style='opacity:0'>;evil4</span><br>done</code></pre>",
+            "<pre style='opacity:0;position:fixed;left:0;top:0;width:100%;height:100%;margin:0'><code>invisible block</code></pre>",
+            "<pre style='width:400px;height:200px'><code>tall block</code></pre><pre style='width:300px;margin:0'><code>one line</code></pre></body></html>");
+        let page = format!(r#"<!doctype html><html><body style="margin:0"><script>window.__posted=[];window.ipc={{postMessage:function(m){{window.__posted.push(m)}}}};</script>
+<script>{shell}</script><script>
+__bb.show(1,{mail},'#ffffff',{sb},[]);
+(function wait(){{if(window.__posted.indexOf('ready:1')<0)return setTimeout(wait,20);__bb.reveal(1,false);
+setTimeout(function(){{var codes=__bb.codes(),bs=document.querySelectorAll('button');for(var i=0;i<bs.length;i++)bs[i].click();
+bs[2].style.opacity='0.3';var faded=__bb.codes()[2].ok;bs[2].style.opacity='';bs[2].style.width='600px';var wide=__bb.codes()[2].ok;
+console.log('RESULT'+JSON.stringify({{codes:codes,faded:faded,wide:wide,posted:window.__posted.filter(function(m){{return m.indexOf('code:')===0}})}})+'END')}},300)}})();
+</script></body></html>"#, shell = super::SHELL_JS, mail = serde_json::Value::from(mail), sb = serde_json::Value::from(super::sandbox(false)));
+        let dir = std::env::temp_dir().join(format!("mdmail-copycode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("page.html");
+        std::fs::write(&file, page).unwrap();
+        // Edge's launcher hands the page to a process of its own and returns: the page's
+        // console.log reaches the profile's debug log
+        let profile = dir.join("profile");
+        std::process::Command::new(edge).args(["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+            "--window-size=800,600", "--virtual-time-budget=8000", "--enable-logging", "--v=0"])
+            .arg(format!("--user-data-dir={}", profile.display())).arg("--dump-dom").arg(format!("file:///{}", file.display().to_string().replace('\\', "/")))
+            .status().expect("run Edge");
+        let t0 = std::time::Instant::now();
+        let log = loop {
+            let log = std::fs::read(profile.join("chrome_debug.log")).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+            if log.contains("END\"") || t0.elapsed() > std::time::Duration::from_secs(60) { break log; }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        let json = log.split("RESULT").nth(1).and_then(|r| r.split("END\"").next()).unwrap_or_else(|| panic!("no result: {log}")).to_string();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let codes = v["codes"].as_array().unwrap();
+        assert_eq!(codes.len(), 4, "{v}");
+        let first = &codes[0];
+        assert_eq!(first["shown"], true, "{v}");
+        assert_eq!(first["ok"], true, "{v}");
+        assert!(first["w"].as_f64().unwrap() <= 160.0 && first["h"].as_f64().unwrap() <= 32.0, "a small box: {v}");
+        assert!(first["x"].as_f64().unwrap() > 0.0 && first["x"].as_f64().unwrap() < 400.0, "on its block: {v}");
+        assert_eq!(first["text"], "echo safe\ndone", "only what shows");
+        assert_eq!(codes[1]["shown"], false, "an invisible block gets no button: {v}");
+        assert_eq!(codes[1]["text"], "");
+        assert_eq!(codes[2]["shown"], true);
+        assert_eq!(codes[2]["text"], "tall block");
+        // a one-line block: the button hangs from its top edge, still accepted
+        assert_eq!((codes[3]["shown"].clone(), codes[3]["ok"].clone(), codes[3]["text"].clone()), (true.into(), true.into(), "one line".into()), "{v}");
+        assert_eq!(v["posted"], serde_json::json!([]), "a scripted click copies nothing");
+        // a button whose look or box was changed is refused
+        assert_eq!((v["faded"].clone(), v["wide"].clone()), (false.into(), false.into()), "{v}");
     }
 
     #[test]

@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "tool more", "menu-pick View source", "sleep 0.6"]
+
+[[probe]]
+id = "reader.source"
+kind = "present"
+rect = [735, 175, 1090, 320]
+token = "--text"
+min = 12

@@ -1,0 +1,10 @@
+mock = "mail-reader-attachments"
+theme = "dark"
+steps = ["open 0", "sleep 0.8"]
+
+[[probe]]
+id = "attachments.page"
+kind = "present"
+rect = [697, 90, 1260, 750]
+token = "--page"
+min = 5000

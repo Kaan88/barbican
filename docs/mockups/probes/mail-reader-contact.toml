@@ -1,0 +1,12 @@
+mock = "contacts-editor"
+demo = "mockups"
+theme = "dark"
+steps = ["open 0", "hover 1240 67", "tool more", "menu-pick Add sender", "contacts state ?? Ada"]
+
+[[probe]]
+id = "reader.contact-editor"
+kind = "present"
+rect = [310, 95, 1210, 510]
+token = "--text"
+ctol = 25
+min = 25

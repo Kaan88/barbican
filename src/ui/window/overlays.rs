@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::contacts;
+use crate::gsearch::{self, Hit as SearchHit, Scope};
 use crate::palette as cmds;
 use crate::shortcuts as keys;
 use mdshared_ui::overlay;
@@ -22,10 +23,20 @@ enum PAct {
     Cmd(String),
     Folder(String),
     Contact(String),
+    Hit(SearchHit),
 }
 
 /// The host timer of the palette query box's drag (edge scrolling) and its menu's submenu delay.
 pub(super) const PALETTE_TIMER: &str = "mdmail.field.palette";
+const GLOBAL_SEARCH_TIMER: &str = "mdmail.field.palette.search";
+
+#[derive(Default)]
+struct GlobalSearch {
+    request: Arc<()>,
+    pending: usize,
+    failed: usize,
+    hits: Vec<SearchHit>,
+}
 
 /// The open palette.
 pub(super) struct PaletteHost {
@@ -33,6 +44,7 @@ pub(super) struct PaletteHost {
     acts: Vec<PAct>,
     /// How many contacts the entries were made from (they fill in when the Contacts load lands).
     contacts_seen: usize,
+    global: Option<GlobalSearch>,
 }
 
 /// What the sheet's pointer can hit.
@@ -128,7 +140,6 @@ impl Shell {
             }
         };
         for c in cmds::commands(&self.palette_ctx()) {
-            if c.id == "search-everything" { continue; }
             let g = group_of(&c.group, &mut groups);
             entries.push(PEntry::new(entries.len() as u32, c.label.clone()).icon(path_of(c.icon)).hint(c.shortcut.clone()).group(g));
             acts.push(PAct::Cmd(c.id));
@@ -168,7 +179,7 @@ impl Shell {
         w.set_entries(entries);
         w.set_footer(None);
         w.open("");
-        self.ov.pal = Some(PaletteHost { w, acts, contacts_seen: contacts::cards().len() });
+        self.ov.pal = Some(PaletteHost { w, acts, contacts_seen: contacts::cards().len(), global: None });
         cx.request_redraw_all();
     }
 
@@ -183,7 +194,7 @@ impl Shell {
         let Some(h) = self.ov.pal.as_mut() else { return false };
         // the contacts landed after it opened: their entries come in, the query stays
         let have = contacts::cards().len();
-        if have != h.contacts_seen {
+        if h.global.is_none() && have != h.contacts_seen {
             let query = h.w.query().to_string();
             let (entries, acts, groups) = self.palette_entries();
             if let Some(h) = self.ov.pal.as_mut() {
@@ -196,6 +207,7 @@ impl Shell {
         }
         let (now, mods) = (cx.now(), cx.mods());
         let Some(h) = self.ov.pal.as_mut() else { return false };
+        let before = h.w.query().to_string();
         // the query box has a field's whole mouse editing and its edit menu (the toolkit's
         // pointer route, measured with the window's own Gfx)
         let Some(gfx) = cx.gfx() else { return true };
@@ -239,15 +251,23 @@ impl Shell {
             Some(at) => cx.timer_at(PALETTE_TIMER, at),
             None => { cx.cancel_timer(PALETTE_TIMER); }
         }
+        let changed = h.global.is_some() && h.w.query() != before;
         match out {
             PO::Chosen(id) => {
-                let act = self.ov.pal.as_ref().and_then(|h| h.acts.get(id as usize).cloned());
+                let act = self.ov.pal.as_ref().and_then(|h| match h.global.as_ref() {
+                    Some(search) => {
+                        let kind = SEARCH_KINDS.get(id as usize / gsearch::ROWS_PER_KIND)?.0;
+                        search.hits.iter().filter(|hit| hit.kind == kind).nth(id as usize % gsearch::ROWS_PER_KIND).cloned().map(PAct::Hit)
+                    }
+                    None => h.acts.get(id as usize).cloned(),
+                });
                 self.ov.pal = None;
                 if let Some(a) = act { self.palette_run(cx, a); }
             }
             PO::Closed => self.ov.pal = None,
             PO::Submitted | PO::None | PO::Redraw | PO::QueryChanged | PO::Unused => {}
         }
+        if changed { self.schedule_global_search(cx); }
         cx.request_redraw_all();
         true
     }
@@ -255,6 +275,7 @@ impl Shell {
     /// The palette query box's timer (its drag past the ends, its edit menu's submenu): true when
     /// it was that.
     pub(super) fn palette_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == GLOBAL_SEARCH_TIMER { self.run_global_search(cx); return true; }
         if name != PALETTE_TIMER { return false; }
         let now = cx.now();
         let Some(h) = self.ov.pal.as_mut() else { return true };
@@ -277,6 +298,7 @@ impl Shell {
                 self.open_contacts();
                 if let Some(p) = self.contacts.page.as_mut() { p.select(&id); }
             }
+            PAct::Hit(hit) => self.open_global_hit(cx, hit),
             PAct::Cmd(id) => self.palette_command(cx, &id),
         }
         cx.request_redraw_all();
@@ -330,6 +352,14 @@ impl Shell {
             "go:settings" => self.go_view(cx, RailItem::Settings),
             "compose" => { self.go_view(cx, RailItem::Mail); self.compose_new(cx, "", "", "", "", ""); }
             "search" => { self.go_view(cx, RailItem::Mail); self.focus.focus(Fid::Search); self.focus.key_used(); }
+            "search-everything" => {
+                let mut w = TPalette::new();
+                w.set_literal(true);
+                w.set_placeholder("Search mail, contacts, calendar and files…");
+                w.open("");
+                self.ov.pal = Some(PaletteHost { w, acts: vec![], contacts_seen: 0, global: Some(GlobalSearch::default()) });
+                self.draw_global_rows();
+            }
             "theme" => {
                 let to = if self.dark() { "light" } else { "dark" };
                 settings::Settings::put("theme", Some(serde_json::Value::String(to.into())));
@@ -343,6 +373,123 @@ impl Shell {
             }
             "sign-out" => self.menu_chose(cx, Pick::Acct(Acct::SignOut)),
             _ => {}
+        }
+    }
+
+    fn schedule_global_search(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(host) = self.ov.pal.as_mut().filter(|host| host.global.is_some()) else { return };
+        host.global = Some(GlobalSearch::default());
+        self.draw_global_rows();
+        cx.cancel_timer(GLOBAL_SEARCH_TIMER);
+        cx.timer_at(GLOBAL_SEARCH_TIMER, cx.now() + std::time::Duration::from_millis(250));
+    }
+
+    fn run_global_search(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(host) = self.ov.pal.as_ref().filter(|h| h.global.is_some()) else { return };
+        let query = host.w.query().trim().to_string();
+        if query.is_empty() { return; }
+        let p = gsearch::parse(&query);
+        let kind_has_query = |kind| (p.scope == Scope::All || p.scope == kind) && gsearch::has_remote_query(&p, kind);
+        if let Session::Demo { account } = self.session {
+            let mut hits = Vec::new();
+            if kind_has_query(Scope::Mail) {
+                hits.extend(demo::search(account, &query, self.demo_now, None).into_iter().take(gsearch::REMOTE_LIMIT).map(|(folder, i)| {
+                    let m = demo::message(account, &folder, i, self.demo_now);
+                    let subtitle = mail::folder_rows().into_iter().find(|f| f.id == folder).map_or(folder.clone(), |f| f.name);
+                    SearchHit { kind: Scope::Mail, id: m["id"].as_str().unwrap_or_default().into(), title: m["subject"].as_str().unwrap_or_default().into(),
+                        subtitle, date: m["receivedAt"].as_str().unwrap_or_default().into(), place: folder }
+                }));
+            }
+            if kind_has_query(Scope::Contacts) {
+                hits.extend(super::contacts_view::demo_contacts(account).into_iter().flat_map(|(_, cards)| cards)
+                    .filter_map(|card| {
+                        let hit = gsearch::contact_hit(&card)?;
+                        gsearch::matches_terms(&p.terms, &[&hit.title, &hit.subtitle]).then_some(hit)
+                    }));
+            }
+            if kind_has_query(Scope::Calendar) {
+                hits.extend(super::super::demo_cal::data(account, self.cal_today().0).into_iter().flat_map(|cal| cal.events)
+                    .filter_map(|event| {
+                        let hit = gsearch::event_hit(&event)?;
+                        gsearch::matches_terms(&p.terms, &[&hit.title, &hit.subtitle]).then_some(hit)
+                    }));
+            }
+            if kind_has_query(Scope::Files) { hits.extend(gsearch::filter_files(&demo::files(account).unwrap_or_default(), &p)); }
+            if let Some(search) = self.ov.pal.as_mut().and_then(|h| h.global.as_mut()) { search.hits = gsearch::rank(hits, &p); }
+            self.draw_global_rows();
+            cx.request_redraw_all();
+            return;
+        }
+        let Session::Live { client, .. } = &self.session else { return };
+        let client = client.clone();
+        let kinds: Vec<_> = [
+            (Scope::Mail, "urn:ietf:params:jmap:mail"), (Scope::Contacts, "urn:ietf:params:jmap:contacts"),
+            (Scope::Calendar, "urn:ietf:params:jmap:calendars"), (Scope::Files, "urn:ietf:params:jmap:filenode"),
+        ].into_iter().filter(|(kind, capability)| kind_has_query(*kind) && client.has(capability)).map(|(kind, _)| kind).collect();
+        let roles: std::collections::HashMap<_, _> = ["inbox", "trash", "junk"].into_iter()
+            .filter_map(|role| mail::role_folder(role).map(|id| (role.to_string(), id))).collect();
+        let names: std::collections::HashMap<_, _> = mail::folder_rows().into_iter().map(|f| (f.id, f.name)).collect();
+        let preferred = vec![self.open.clone().unwrap_or_default(), roles.get("inbox").cloned().unwrap_or_default()];
+        let Some(search) = self.ov.pal.as_mut().and_then(|h| h.global.as_mut()) else { return };
+        search.pending = kinds.len();
+        let request = search.request.clone();
+        self.draw_global_rows();
+        for kind in kinds {
+            let (c, p, roles, names, preferred, request) = (client.clone(), p.clone(), roles.clone(), names.clone(), preferred.clone(), request.clone());
+            std::thread::spawn(move || {
+                let found = match kind {
+                    Scope::Mail => gsearch::search_mail(&c, &p, &roles, &preferred, |id| names.get(id).cloned().unwrap_or_default()),
+                    Scope::Contacts => gsearch::search_contacts(&c, &p),
+                    Scope::Calendar => gsearch::search_events(&c, &p),
+                    Scope::Files => gsearch::file_nodes(&c).map(|nodes| gsearch::filter_files(&nodes, &p)),
+                    Scope::All => return,
+                };
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    let Some(search) = sh.ov.pal.as_mut().and_then(|h| h.global.as_mut()).filter(|s| Arc::ptr_eq(&s.request, &request)) else { return };
+                    search.pending -= 1;
+                    match found { Ok(hits) => search.hits.extend(gsearch::rank(hits, &p)), Err(_) => search.failed += 1 }
+                    sh.draw_global_rows();
+                    cx.request_redraw_all();
+                });
+            });
+        }
+        cx.request_redraw_all();
+    }
+
+    fn draw_global_rows(&mut self) {
+        let Some(host) = self.ov.pal.as_mut() else { return };
+        let Some(search) = host.global.as_ref() else { return };
+        let mut entries = Vec::new();
+        host.acts.clear();
+        for (group, (kind, title, icon)) in SEARCH_KINDS.into_iter().enumerate() {
+            let mut hits = search.hits.iter().filter(|h| h.kind == kind).take(gsearch::ROWS_PER_KIND).peekable();
+            if hits.peek().is_none() { continue; }
+            entries.push(PEntry::heading(u32::MAX - entries.len() as u32, title));
+            for (index, hit) in hits.enumerate() {
+                let id = (group * gsearch::ROWS_PER_KIND + index) as u32;
+                entries.push(PEntry::new(id, &hit.title).icon(icon).hint(&hit.subtitle));
+            }
+        }
+        let note = if host.w.query().trim().is_empty() { Some("Try a word, from:, subject: or in:files.") }
+            else if search.pending > 0 { Some("Searching…") } else if search.failed > 0 { Some("Some sources could not be searched.") }
+            else if entries.is_empty() { Some("No results.") } else { None };
+        host.w.set_entries(entries);
+        host.w.set_message(note.map(String::from));
+    }
+
+    fn open_global_hit(&mut self, cx: &mut Cx<'_, Msg>, hit: SearchHit) {
+        match hit.kind {
+            Scope::Mail => {
+                self.go_view(cx, RailItem::Mail);
+                if self.composer.is_some() && !self.park(cx) { return; }
+                if !hit.place.is_empty() { self.open_folder(cx, &hit.place); }
+                if mail::list_loading() { self.desk.open_when_listed = Some(hit.id); } else { self.show_message(cx, &hit.id); }
+            }
+            Scope::Contacts => self.open_global_contact(&hit.id),
+            Scope::Calendar => self.open_global_event(&hit.id, &hit.place),
+            Scope::Files => self.open_global_file(hit.id, hit.place),
+            Scope::All => {}
         }
     }
 
@@ -650,6 +797,11 @@ impl Shell {
         textin::draw_menus(s, p, &pal, Rect::new(0.0, 0.0, w, h));
     }
 }
+
+const SEARCH_KINDS: [(Scope, &str, &str); 4] = [
+    (Scope::Mail, "Mail", icons::MAIL), (Scope::Contacts, "Contacts", icons::USER),
+    (Scope::Calendar, "Calendar", icons::CALENDAR), (Scope::Files, "Files", icons::FOLDER),
+];
 
 impl textin::Fields for Sheet {
     /// One field: the filter.

@@ -15,6 +15,7 @@ fn glyph(action: &str) -> &'static str {
         "archive" => icons::ARCHIVE,
         "delete" => icons::DELETE,
         "spam" | "notspam" => icons::SPAM,
+        "phish" => icons::SHIELD,
         "star" | "unstar" => icons::STAR,
         "read" | "unread" => icons::UNREAD,
         a if a.starts_with("tag:") || a.starts_with("untag:") => icons::TAG,
@@ -99,7 +100,9 @@ impl Shell {
                 self.applied_quiet(cx, p, &ids, &open);
             }
         }
-        self.status = "Action undone".into();
+        self.status = if u.action == "phish" && !self.demo {
+            "Restoring message. The phishing report was already sent.".into()
+        } else { "Action undone".into() };
         cx.request_redraw_all();
     }
 
@@ -112,13 +115,20 @@ impl Shell {
     /// A move undone: the rows back in the list (when it is the one they left), the folder
     /// counts back, and every message back in its folders on the server.
     fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) {
-        if mail::restore_rows(u.generation, &u.rows) {
+        let phish = u.action == "phish";
+        let listed: Vec<_> = u.rows.iter().filter(|(index, _)| *index != usize::MAX).cloned().collect();
+        if mail::restore_rows(u.generation, &listed) {
             self.mlist.rebuild(mail::list_rows());
             // the rows came back above what the list kept in view: the first of them shows
             if let Some(r) = u.ids().first().and_then(|id| self.mlist.index_of(id)) { self.mlist.reveal(r); }
         }
         actions::undo_counts(&u.deltas);
         self.folders_changed(cx);
+        if phish && self.demo {
+            for id in u.ids() { self.demo_out.gone.remove(&id); }
+            self.clear_phishing_mark(cx, &u.ids());
+            return;
+        }
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
         // a message listed with no folder known is left where it is (an empty set is refused)
@@ -138,6 +148,14 @@ impl Shell {
         let kept_before = u.kept.clone();
         crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| {
             let acct = account.unwrap_or_else(|| c.account.clone());
+            if phish {
+                let junk = c.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
+                let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
+                let current = c.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
+                if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
+                    return Err("A reported message is no longer in Junk.".into());
+                }
+            }
             let (_, bad) = c.update("Email/set", &acct, patches)?;
             if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
         }, move |res| {
@@ -145,6 +163,11 @@ impl Shell {
                 if !sh.is_live(&c) { return; }
                 match res {
                     Ok(()) => {
+                        if phish {
+                            crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
+                            sh.clear_phishing_mark(cx, &restored);
+                            sh.status = "Message restored. The phishing report was already sent.".into();
+                        }
                         // kept until a sync begun from now on lands, then the server's list decides
                         mail::undo_written(&restored, &kept_before);
                         sh.writes_ok(); sh.reload_folders(); sh.sync_list();
@@ -163,6 +186,18 @@ impl Shell {
                 cx.request_redraw_all();
             });
         });
+    }
+
+    fn clear_phishing_mark(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String]) {
+        mail::patch_local(ids, |m| {
+            if let Some(keywords) = m["keywords"].as_object_mut() { keywords.remove(crate::phish::KEYWORD); }
+        });
+        self.mlist.rebuild(mail::list_rows());
+        if let Some(id) = self.reader.guard.current().filter(|id| ids.iter().any(|i| i == *id)).map(String::from) {
+            self.open_message(cx, &id);
+        } else {
+            self.conv_refresh(cx);
+        }
     }
 
     /// The automation channel: `undo` (Ctrl+Z), `undo list` (the stack and the Undo toasts up),

@@ -28,6 +28,7 @@ pub(super) struct FilesUi {
     separate_quota: bool,
     /// A reload was asked for while one ran.
     again: bool,
+    search_file: Option<(String, String)>,
 }
 
 impl Shell {
@@ -51,6 +52,24 @@ impl Shell {
         self.focus.focus(Fid::Files);
     }
 
+    pub(super) fn open_global_file(&mut self, id: String, place: String) {
+        self.open_files();
+        self.files.search_file = Some((id, place));
+        self.select_global_file();
+    }
+
+    fn select_global_file(&mut self) {
+        if !self.files.loaded || self.view != RailItem::Files { return; }
+        let Some((id, place)) = self.files.search_file.take() else { return };
+        if let Some(page) = self.files.page.as_mut() {
+            page.open(&place);
+            if id != place {
+                page.sel = page.rows.iter().position(|row| row.id == id);
+                page.details = page.sel.is_some();
+            }
+        }
+    }
+
     /// The composer's "From Files".
     pub(super) fn open_file_picker(&mut self, cx: &mut Cx<'_, Msg>) {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { return cx.request_redraw_all(); }
@@ -67,7 +86,7 @@ impl Shell {
     }
 
     /// Reads the file storage (once, or `again`), then shows it.
-    fn files_load(&mut self, again: bool) {
+    pub(super) fn files_load(&mut self, again: bool) {
         match &self.session {
             // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the files come after it, as a server's would
             Session::Demo { account } if !self.files.loaded && !super::preload::demo_latency().is_zero() => {
@@ -158,6 +177,7 @@ impl Shell {
             p.separate_quota = self.files.separate_quota;
             p.refresh();
         }
+        self.select_global_file();
     }
 
     /// A change went through (or failed): the status, then the storage read again (the demo's
@@ -248,8 +268,6 @@ impl Shell {
             Act::Restore(k) => { let what = name_of(&k); self.files_set(cx, files::restore_plan(&k), format!("Restored {what}")); }
             Act::Delete(k) if files::deletes_permanently(&k) => self.files_delete(cx, &k, true),
             Act::Delete(k) => self.ask_open(super::folder_menu::Ask::File(k)),
-            // public links wait for the plugin system (files_page::public_link_available)
-            Act::PublicLink(_) => self.status = "Public links come with plugins.".into(),
             Act::Attach(keys) => self.files_attach(cx, keys),
             Act::Cancel => { self.files.picker = None; self.focus.focus(Fid::Comp(super::super::composer::Part::Body)); }
         }

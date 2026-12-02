@@ -148,20 +148,21 @@ impl Stack {
 pub fn undoable(action: &str, permanent: bool) -> bool {
     match action {
         "delete" => !permanent,
-        "archive" | "spam" | "notspam" | "star" | "unstar" | "read" | "unread" => true,
+        "archive" | "spam" | "notspam" | "phish" | "star" | "unstar" | "pin" | "unpin" | "read" | "unread" => true,
         a => a.starts_with("move:") || a.starts_with("tag:") || a.starts_with("untag:"),
     }
 }
 
 /// Whether the action moves the messages to another folder.
 pub fn moves(action: &str) -> bool {
-    matches!(action, "archive" | "delete" | "spam" | "notspam") || action.starts_with("move:")
+    matches!(action, "archive" | "delete" | "spam" | "notspam" | "phish") || action.starts_with("move:")
 }
 
 /// The keywords a move changes besides the folders.
 fn move_keywords(action: &str, read_after: bool) -> Vec<&'static str> {
     match action {
         "spam" | "notspam" => vec!["$junk", "$notjunk"],
+        "phish" => vec!["$junk", "$notjunk", "$phishing", "$seen"],
         "delete" if read_after => vec!["$seen"],
         _ => vec![],
     }
@@ -215,6 +216,8 @@ pub fn keyword_undo(u: &MailUndo) -> Vec<(String, Vec<String>)> {
     let back = match u.action.as_str() {
         "star" => "unstar".to_string(),
         "unstar" => "star".to_string(),
+        "pin" => "unpin".to_string(),
+        "unpin" => "pin".to_string(),
         "read" => "unread".to_string(),
         "unread" => "read".to_string(),
         a => match a.split_once(':') { Some(("tag", t)) => format!("untag:{t}"), Some((_, t)) => format!("tag:{t}"), None => return vec![] },
@@ -238,11 +241,14 @@ pub fn toast_text(action: &str, n: usize) -> String {
         "archive" => format!("{who} archived"),
         "delete" => format!("{who} moved to Trash"),
         "spam" => format!("{who} marked as spam"),
+        "phish" => format!("{who} reported as phishing"),
         "notspam" => format!("{who} marked as not spam"),
         "read" => format!("{who} marked as read"),
         "unread" => format!("{who} marked as unread"),
         "star" => format!("{who} starred"),
         "unstar" => format!("{who} unstarred"),
+        "pin" => format!("{who} pinned"),
+        "unpin" => format!("{who} unpinned"),
         a => {
             if let Some(f) = a.strip_prefix("move:") {
                 let name = folder_name(f);

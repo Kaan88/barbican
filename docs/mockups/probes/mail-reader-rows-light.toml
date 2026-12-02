@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "light"
+steps = ["open 0", "reader-pref showRowActionButton on", "hover 550 312", "sleep 0.5"]
+
+[[probe]]
+id = "reader.row-icons"
+kind = "present"
+rect = [579, 143, 657, 203]
+token = "--muted"
+min = 4

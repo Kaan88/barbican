@@ -163,6 +163,39 @@ impl Shell {
         self.open_composer(cx, "New message", "", o, true);
     }
 
+    /// A new message with the open message attached as .eml. `source`: the message's own client
+    /// (its login and account); the blob is carried into the active login's account when that
+    /// differs (`reader::carry_blob`). None (the demo): attached as it is.
+    pub(super) fn compose_forward_attachment(&mut self, cx: &mut Cx<'_, Msg>, subject: &str, mut attachment: jmap::Attachment, source: Option<Arc<jmap::Client>>) {
+        if self.composer_busy(cx) { return; }
+        let (me, _) = self.compose_login();
+        let mut outgoing = compose::start(ComposeKind::New, None, &me, &self.me());
+        outgoing.subject = subject.into();
+        self.open_composer(cx, "Forward as attachment", "", outgoing, true);
+        let Some((from, c)) = source.zip(match &self.session {
+            Session::Live { client, .. } => Some(client.clone()),
+            _ => None,
+        }) else {
+            compose::add_attachments(vec![attachment]);
+            return;
+        };
+        if Arc::ptr_eq(&from, &c) {
+            compose::add_attachments(vec![attachment]);
+            return;
+        }
+        let gen = crate::autosave::gen();
+        self.dock.upload_started(gen);
+        std::thread::spawn(move || {
+            let part = serde_json::json!({"blobId": attachment.blob_id, "name": attachment.name, "type": attachment.mime});
+            let result = crate::reader::carry_blob(&from, &c, &c.account, &part);
+            let (files, error) = match result {
+                Ok(blob) => { attachment.blob_id = blob; (vec![attachment], None) }
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            post::hop(move |sh, cx| if sh.is_live(&c) { sh.attachments_landed(cx, gen, files, error); });
+        });
+    }
+
     /// Reply, reply all or forward of message `m`.
     pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, m: &serde_json::Value) {
         if self.composer_busy(cx) { return; }

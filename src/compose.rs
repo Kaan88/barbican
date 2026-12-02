@@ -2268,4 +2268,23 @@ mod parked_state_tests {
         reset();
         ST.with(|s| s.borrow_mut().identities.clear());
     }
+
+    /// The reader shows the files inside a winmail.dat, but a forward, a reply's draft and a
+    /// reopened draft carry the winmail.dat itself, by its real blob id (the stand-ins have none).
+    #[test]
+    fn forwarding_a_winmail_dat_message_carries_the_original_winmail_dat_blob() {
+        reset();
+        let mut m = serde_json::json!({"id": "M1", "blobId": "BMSG", "subject": "Notes", "sentAt": "2026-12-01T10:00:00Z",
+            "from": [{"name": "Ann", "email": "ann@barbican.test"}], "to": [{"email": "me@barbican.test"}]});
+        crate::tnef::demo_message(&mut m);
+        assert_eq!(crate::tnef::shown_attachments(&m)[0]["name"], "Notes.txt", "the reader lists the file inside");
+        assert!(crate::tnef::shown_attachments(&m)[0]["blobId"].is_null());
+        assert_eq!(m["attachments"][0]["blobId"], "demo-tnef", "the server's list is kept");
+        start(ComposeKind::Forward, Some(&m), "me@barbican.test", &[]);
+        let atts = ST.with(|s| s.borrow().attachments.clone());
+        assert_eq!(atts.len(), 1);
+        assert_eq!((atts[0].blob_id.as_str(), atts[0].name.as_str()), ("demo-tnef", "winmail.dat"));
+        assert_eq!(draft_body(&m).attachments.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), ["demo-tnef"]);
+        reset();
+    }
 }

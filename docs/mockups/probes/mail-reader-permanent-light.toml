@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "light"
+steps = ["reader-pref fixture on", "folder a0-trash", "open 0", "sleep 1.3", "web-key r|Delete", "drag-state ?? \"ask\":\"None\"", "web-key |Delete", "drag-state ?? Cancel"]
+
+[[probe]]
+id = "reader.permanent-confirm"
+kind = "present"
+rect = [450, 340, 830, 460]
+token = "--popup"
+min = 2000

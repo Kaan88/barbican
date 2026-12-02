@@ -771,8 +771,8 @@ the draft-18 shape).
 * Composer "From Files" (Bulwark file-picker-dialog): a modal picker over the composer with its
   own folder, check boxes, Attach (n). The FileNode's blob goes on the message as it is; a file
   of another account is copied first with Blob/copy. Nothing is uploaded again.
-* Public links: not built (they wait for plugins). `files_page::public_link_available()` is the
-  hook; "Get public link" shows and `Act::PublicLink` is sent only when it says yes.
+* Public links: cut (owner 2026-12-02: the Stalwart fork's file sharing is scrapped). The
+  dormant "Get public link" hook was removed in v31-nolinks; sharing with users (shareWith) stays.
 * Demo: account 1 has folders, files and a trash item; account 2 an empty drive; account 3 no
   file storage. Changes are applied to the nodes in memory (`demo_set`, a FileNode/set applier).
 
@@ -1064,7 +1064,7 @@ Round 2 (merged origin/main with contacts; this section replaces the old "left" 
 - While an inline reply is open a press in the list is refused with "Send or close the reply first." (no silent draft save, no second composer). Open: switching messages with the list keys is not guarded beyond that.
 - Priority (G-077): `Outgoing.priority` (jmap.rs, one field and the two headers). Footer flag cycles Normal, High, Low. Not done: restoring the priority of a re-opened draft, and classification labels.
 - @mentions (G-075): logic in compose.rs (port of recipient-mentions.ts), list over the body. Body is plain text, so the sent text has "@Name" but no mailto link or chip. Not done: mentions of the directory.
-- G-079 (link to a file from Files) skipped: no share-link API in the code, and the owner decided public links wait for the plugin system.
+- G-079 (link to a file from Files) skipped: no share-link API in the code. Owner 2026-12-02: public links are cut, so G-079 is won't-do.
 - Probe compose-inline passes (665 vs 666). Shots: barbican-wt/review/img/v27-compose. Not verified by eye: light theme, hover and the @ list in the running app.
 
 ## v27-contacts: Contacts screen, Files sidebar keys
@@ -1628,6 +1628,24 @@ ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c fir
 - Confirm all Trash, Spam and Archive assignments and removals, and name any role a target gives up. Before writing a new Trash or Spam holder, revoke that account's consent and retention history for the affected roles; ask again before deleting from the new holder. A first write explicitly refused without updates restores retention, while an uncertain or partial write leaves it off. After export also waits for its confirmation to settle.
 - Keep folder icons and counters by account, projecting the selected account's plain mailbox-ID maps for settings sync and backup. On upgrade, migrate flat maps to the remembered sync owner, or the first connected account when there is no owner. Delayed folder reads cannot repopulate another account's Settings rows.
 - Import and copy run independently of interactive writes. The nonmodal progress card can cancel before the next message; an import finishes filing messages already uploaded in its current batch. The saved-ID follow-up rechecks membership on each of up to two retries when mail changed since the read.
+
+## v31-reader — Reader, sender, search and row actions
+
+- Reader and attached messages decode bounded `winmail.dat` containers, unwrap their attachments and prefer the normal MIME body when present. Reader More adds source, forward as `.eml`, Save to Files, quick Sieve rules, confirmed Block sender, and a prefilled Contacts editor. Body context menus reuse their existing message commands.
+- Reporting phishing in a row, selection, reader or conversation uses the shared Cancel-default confirmation. Undo restores mailbox memberships and keywords; a delivered report cannot be recalled. Reader and expanded-card Delete use the same confirmation, including when only part of a selection is permanently deleted. Repeated keys cannot accept it.
+- Mail search uses server snippets and local highlights. Ctrl+K > Search everything queries Mail, Contacts, Calendar and Files for the active login. Rows support `$pinned`, configurable hover actions, an optional Actions button, and verification-code copy. HTML `<pre>` blocks offer Copy code. Settings > Accessibility is the single home for row controls.
+- Already merged: External sender, BIMI and sender pictures, read receipts, and search chips and suggestions. Printing and swipe remain cut; this lane does not restore list tabs, custom columns or structured-mail cards. Rules and phishing writes run on the active login’s own mail. The toolkit revision stays pinned; mdmail draws its own highlighted text runs.
+- Loopback Stalwart verified source bytes, forwarded drafts, TNEF extraction, mail snippets, pinned-first sorting, Files, phishing delivery and Undo, rule creation, and cleanup of tagged mail, files and rules. Isolated background demos also checked result navigation in all four search scopes and held Delete in the HTML reader and an expanded Trash card.
+
+### v31-reader round 2 (review fixes)
+
+- winmail.dat: `attachments` stays the server's list (real blob ids) for forward, reply, drafts and export; the files inside it go in a display-only `_tnefAttachments` (`tnef::shown_attachments`), used by the reader's chips, cards, Download all, thumbnails and headers. A prefetch no longer downloads or caches a winmail.dat message (the open decodes it), and Download all decodes each winmail.dat once (`tnef::Batch`).
+- Copy code: the buttons are drawn in the reader shell's own document over each visible `<pre><code>` block, so mail CSS cannot restyle, hide or stretch them. A click must be trusted and is checked again (as drawn, a small box at the block's top right, the block showing). Only the text that shows is copied (no display:none, transparent, tiny, clipped or moved-away runs), and the toast previews it. Covered by a headless Edge test (`copy_code_in_a_real_browser`, `--ignored`).
+- Own client per row: `Shell::row_client` reaches a unified-inbox row through its own login (`unified::cached`) and the shared account it came from. The reader, conversation cards, the conversation refresh and Load full message now read through it, and so do mark read, View source, Forward as attachment, Save to Files, attachment open, save, Download all, thumbnails and Save as .eml. Across logins a blob is downloaded and uploaded; within one login it goes through Blob/copy (`reader::carry_blob`). When that login is not connected, the blob items are not offered.
+- Shift+F10 and the Menu key on the list act as a right-click on the cursor row (`MessageList::context_key`, the same as v30-pin's); Enter and Space on the Actions button stay row-specific.
+- Actions (`act_in`: star, read, move, delete, tag and the rest) on another login's unified-inbox row are refused with a reason: they were written through the active login, where the row's bare id is some other message of that account. Routing them per login is still to do. Invitations in a shared account's message now answer as that account.
+- Phishing: another login's row gives its own reason; the selection bar's More menu offers it only once an address is set; a report goes out only for the active login's own rows, and only when the message has the same blob as the confirmed one. The unused `phishflow::jobs` and `reader::ask_phishing` were removed.
+
 ## v30-pin: toolkit pin to markdown-shared-rs main 752c30a, #180-#192 adopted (v30-pin, 2026-12-02)
 
 Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181 Form row marks, #182 K-caret, #183 cascade marked rows / keeps_open, #184 tip_shortcut, #185 drag card_image, #186 DatePicker time list, #187 exact shadow scale, #188 RowControls more_items_full / more_reported, #189 PropGrid links, #190 TextArea menu accessor, #191 Dropdown/MenuButton input_event, #192 Event::MenuKey). The pin alone built with no change and no warning (commit 36e8820).

@@ -105,7 +105,10 @@ pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: b
         None => {
             let mut m = c.email_body(unified::real_id(id))?;
             if prefetch && inline_bytes(&m) > PREFETCH_INLINE_MAX { return Err("large inline images".into()); }
+            // a winmail.dat costs a download and a parse: decoded when the message is opened
+            if prefetch && crate::tnef::has_tnef(&m) { return Err("winmail.dat".into()); }
             inline_cid_images(c, &mut m);
+            crate::tnef::expand_message(c, &mut m);
             // a group inbox message: replies must not mark the login's own message of that id
             if let Some(a) = shared { m["__jmap"] = json!(a); }
             // the body is prepared (joined once, sanitised) here, off the UI thread, and cached
@@ -237,7 +240,7 @@ pub fn header_of(c: &jmap::Client, id: &str, m: &Value, thread: Option<&[Value]>
     let cc = names("cc");
     if !cc.is_empty() { to = format!("{to}  ·  Cc: {cc}"); }
     let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
-    let atts: Vec<Value> = m["attachments"].as_array().cloned().unwrap_or_default().into_iter()
+    let atts: Vec<Value> = crate::tnef::shown_attachments(m).as_array().cloned().unwrap_or_default().into_iter()
         .filter(|a| !(hide_inline && mail::is_inline_image(a)))
         .collect();
     let att_rows: Vec<Att> = atts.iter().enumerate().map(|(i, a)| Att {
@@ -339,6 +342,28 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prefetch neither downloads a winmail.dat nor caches the message unexpanded; the open
+    /// decodes it and keeps the server's attachment list.
+    #[test]
+    fn a_prefetch_leaves_winmail_dat_to_the_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let seen = downloads.clone();
+        let c = jmap::Client::fake("https://tnef-prefetch.test", "A1", &[], move |req| {
+            let call = &req[0];
+            if call[0] == "blob/download" { seen.fetch_add(1, Ordering::SeqCst); return Ok(vec![json!(["blob/download", {"text": "not tnef"}, "d"])]); }
+            Ok(vec![json!(["Email/get", {"list": [{"id": "T1", "blobId": "BT", "threadId": "th", "textBody": [], "htmlBody": [], "bodyValues": {},
+                "attachments": [{"name": "winmail.dat", "type": "application/ms-tnef", "blobId": "BW", "size": 9}]}]}, "g"])])
+        });
+        assert!(fetch(&c, "T1", None, false, true).is_err());
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        assert!(!bodycache::with(|b| b.contains(&c.state_key(), "T1")), "nothing half-made is cached");
+        let (m, _) = fetch(&c, "T1", None, false, false).unwrap();
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(m["attachments"][0]["blobId"], "BW");
+        bodycache::with(|b| b.remove(&c.state_key(), "T1"));
+    }
 
     #[test]
     fn unread_state_comes_from_the_list_first() {

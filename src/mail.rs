@@ -635,6 +635,7 @@ pub struct Mail {
     pub header: String,
     pub threads: i32,
     pub flagged: bool,
+    pub pinned: bool,
     pub answered: bool,
     pub draft: bool,
     pub checked: bool,
@@ -745,6 +746,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         header: header.into(),
         threads: st.threads.get(m["__tkey"].as_str().or(m["threadId"].as_str()).unwrap_or("")).copied().unwrap_or(1) as i32,
         flagged: kw["$flagged"].as_bool() == Some(true),
+        pinned: kw["$pinned"] == true,
         answered: kw["$answered"].as_bool() == Some(true),
         draft: kw["$draft"].as_bool() == Some(true),
         checked,
@@ -775,7 +777,7 @@ fn build_rows_from(st: &ListState, start: usize, mut last: String, ctx: &RowCtx)
     st.emails[start..].iter().enumerate().map(|(j, m)| {
         let i = start + j;
         let t = parse_time(&m["receivedAt"]);
-        let g = t.as_ref().map(group_label).unwrap_or_default();
+        let g = if m["keywords"]["$pinned"] == true { "Pinned".into() } else { t.as_ref().map(group_label).unwrap_or_default() };
         let header = if st.unread_first.is_some() {
             // Bulwark unread-first Inbox: the unread section, then everything else
             if i == 0 && st.section > 0 { "Unread".to_string() } else if i == st.section { "Everything else".to_string() } else { String::new() }
@@ -790,7 +792,9 @@ fn header_at(st: &ListState, i: usize, ctx: &RowCtx) -> String {
         return if i == 0 && st.section > 0 { "Unread".into() } else if i == st.section { "Everything else".into() } else { String::new() };
     }
     if !ctx.lp.group_by_date { return String::new(); }
-    let g = |idx: usize| st.emails.get(idx).and_then(|m| parse_time(&m["receivedAt"])).as_ref().map(group_label).unwrap_or_default();
+    let g = |idx: usize| st.emails.get(idx).map(|m| {
+        if m["keywords"]["$pinned"] == true { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
+    }).unwrap_or_default();
     let cur = g(i);
     let prev = if i > 0 { g(i - 1) } else { String::new() };
     if cur != prev { cur } else { String::new() }
@@ -861,9 +865,9 @@ fn refresh_marked_of(rows: &mut [Mail], st: &ListState, ids: &[String], p: &crat
 fn append_rows_of(rows: &mut Vec<Mail>, st: &ListState, start: usize, p: &crate::settings::Settings) -> bool {
     if rows.len() != start { return false; }
     let ctx = RowCtx::new(p, st);
-    let last = if start == 0 { String::new() } else {
-        st.emails.get(start - 1).and_then(|m| parse_time(&m["receivedAt"])).as_ref().map(group_label).unwrap_or_default()
-    };
+    let last = st.emails.get(start.wrapping_sub(1)).map(|m| {
+        if m["keywords"]["$pinned"] == true { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
+    }).unwrap_or_default();
     rows.extend(build_rows_from(st, start, last, &ctx));
     true
 }
@@ -1201,6 +1205,7 @@ pub fn showing_unified() -> bool { LIST.with(|l| l.borrow().filter["unified"] ==
 /// (which also empties the model itself) or when the unified folder is turned off. The generation
 /// bump is what a load-more, a sync or a reload started before now checks.
 pub fn forget_list() {
+    crate::search_ui::highlight_query("");
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         let generation = l.generation + 1;
@@ -1659,6 +1664,18 @@ pub fn mark_phishing_local(id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"][crate::phish::KEYWORD] = json!(true));
 }
 
+pub fn sort_demo_pins() {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        let section = l.section.min(l.emails.len());
+        let (unread, rest) = l.emails.split_at_mut(section);
+        for group in [unread, rest] {
+            group.sort_by(|a, b| (a["keywords"]["$pinned"] != true).cmp(&(b["keywords"]["$pinned"] != true))
+                .then_with(|| b["receivedAt"].as_str().cmp(&a["receivedAt"].as_str())));
+        }
+    });
+}
+
 /// A separate press before the permanent delete question expires.
 const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
 const CONFIRM_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
@@ -1807,6 +1824,8 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     match action {
         "star" => patch_local(ids, |m| m["keywords"]["$flagged"] = json!(true)),
         "unstar" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$flagged"); } }),
+        "pin" => patch_local(ids, |m| m["keywords"]["$pinned"] = json!(true)),
+        "unpin" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$pinned"); } }),
         "read" => patch_local(ids, |m| m["keywords"]["$seen"] = json!(true)),
         "unread" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$seen"); } }),
         a if a.starts_with("tag:") => { let k = format!("$label:{}", &a[4..]); patch_local(ids, |m| m["keywords"][k.as_str()] = json!(true)) }
@@ -1831,6 +1850,8 @@ pub fn action_keyword(action: &str) -> Option<(String, bool)> {
     Some(match action {
         "star" => ("$flagged".into(), true),
         "unstar" => ("$flagged".into(), false),
+        "pin" => ("$pinned".into(), true),
+        "unpin" => ("$pinned".into(), false),
         "read" => ("$seen".into(), true),
         "unread" => ("$seen".into(), false),
         a if a.starts_with("tag:") => (format!("$label:{}", &a[4..]), true),
@@ -1991,6 +2012,8 @@ pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
         "notspam" => c.mark_spam(ids, false),
         "star" => check(c.set_keyword(ids, "$flagged", true)?),
         "unstar" => check(c.set_keyword(ids, "$flagged", false)?),
+        "pin" => check(c.set_keyword(ids, "$pinned", true)?),
+        "unpin" => check(c.set_keyword(ids, "$pinned", false)?),
         "read" => check(c.set_keyword(ids, "$seen", true)?),
         "unread" => check(c.set_keyword(ids, "$seen", false)?),
         a if a.starts_with("tag:") => check(c.set_keyword(ids, &format!("$label:{}", &a[4..]), true)?),

@@ -28,6 +28,14 @@ impl ContactsUi {
 }
 
 impl Shell {
+    pub(super) fn open_global_contact(&mut self, id: &str) {
+        self.open_contacts();
+        if let Some(page) = self.contacts.page.as_mut() {
+            if page.editing() { self.status = "Save or close the contact you’re editing first.".into(); }
+            else { page.select(id); }
+        }
+    }
+
     /// Another session or account: nothing of the last one's contacts is kept.
     pub(super) fn contacts_reset(&mut self) {
         contacts::install(vec![], vec![]);
@@ -674,7 +682,7 @@ fn apply_patch(card: &mut Value, patch: &Value) {
 /// The demo account's address books and cards (the mockups' people, example.com / example.org):
 /// two books, a group of six, two more groups. The second account has none, the third has no
 /// contacts at all.
-fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> {
+pub(super) fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> {
     if account == 2 { return None; }
     if account == 1 { return Some((vec![json!({"id": "b-personal", "name": "Personal", "isDefault": true})], vec![])); }
     let books = vec![json!({"id": "b-personal", "name": "Personal", "isDefault": true}), json!({"id": "b-work", "name": "Work"})];

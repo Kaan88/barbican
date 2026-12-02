@@ -8,9 +8,6 @@
 //! Trash / Restore, Refresh), the rows (name, size, modified), a quota line at the foot. Pick
 //! mode: the same folders, files get a check box, and the footer has Cancel and Attach (n); it
 //! keeps its own folder, so the Files view's place is left alone (Bulwark).
-//!
-//! Public share links wait for the plugin system: [`public_link_available`] is the hook, and
-//! the "Get public link" tool appears (and [`Act::PublicLink`] is sent) only when it says yes.
 
 use crate::ui::textin::UndoPass;
 use super::icons;
@@ -51,13 +48,9 @@ const TILE_H: f32 = 168.0;
 const GRID_GAP: f32 = 10.0;
 const PAD: f32 = 16.0;
 
-/// Whether a "Get public link" item is offered. Public links wait for the plugin system: a
-/// plugin that can make them answers here (and the window handles [`Act::PublicLink`]).
-pub fn public_link_available() -> bool { false }
-
 /// A toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { Upload, NewFolder, Download, Rename, Move, Delete, Trash, Restore, PublicLink, Refresh, Attach, Cancel, Open, Star, More, Sort, SortName, SortModified, SortSize }
+pub enum Tool { Upload, NewFolder, Download, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, Sort, SortName, SortModified, SortSize }
 
 impl Tool {
     pub fn label(self) -> &'static str {
@@ -70,7 +63,6 @@ impl Tool {
             Tool::Delete => "Delete",
             Tool::Trash => "Trash",
             Tool::Restore => "Restore",
-            Tool::PublicLink => "Get public link",
             Tool::Refresh => "Refresh",
             Tool::Attach => "Attach",
             Tool::Cancel => "Cancel",
@@ -84,7 +76,7 @@ impl Tool {
         }
     }
     pub fn parse(s: &str) -> Option<Tool> {
-        [Tool::Upload, Tool::NewFolder, Tool::Download, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::PublicLink, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
+        [Tool::Upload, Tool::NewFolder, Tool::Download, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
             .into_iter().find(|t| t.label().eq_ignore_ascii_case(s) || format!("{t:?}").eq_ignore_ascii_case(s))
     }
 }
@@ -111,7 +103,6 @@ pub enum Act {
     Delete(String),
     Restore(String),
     Refresh,
-    PublicLink(String),
     /// Pick mode: attach these files (keys).
     Attach(Vec<String>),
     /// Pick mode: closed without a pick.
@@ -314,7 +305,6 @@ impl Page {
             if !self.in_list() { v.extend([Tool::Upload, Tool::NewFolder]); }
             if file { v.push(Tool::Download); }
             if sel.is_some() { v.extend([Tool::Rename, Tool::Move, Tool::Delete]); }
-            if sel.is_some() && public_link_available() { v.push(Tool::PublicLink); }
         }
         v.extend([Tool::Trash, Tool::Refresh]);
         v
@@ -355,7 +345,6 @@ impl Page {
             }
             (Tool::Delete, Some((k, _, _))) => { self.confirm = None; Act::Delete(k) }
             (Tool::Restore, Some((k, _, _))) => Act::Restore(k),
-            (Tool::PublicLink, Some((k, _, _))) if public_link_available() => Act::PublicLink(k),
             (Tool::Trash, _) => { if self.in_trash() { self.open("") } else { self.open(files::TRASH_LOC) } Act::Redraw }
             (Tool::Refresh, _) => Act::Refresh,
             (Tool::Attach, _) if self.picked.is_empty() => Act::Say("Select files to attach.".into()),
@@ -380,7 +369,6 @@ impl Page {
         v.push(MenuEntry { sep: true, ..MenuEntry::new(Tool::Rename, "Rename") });
         v.push(MenuEntry::new(Tool::Move, "Move to\u{2026}"));
         v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Unstar" } else { "Star" }));
-        if public_link_available() { v.push(MenuEntry::new(Tool::PublicLink, "Get public link")); }
         v.push(MenuEntry { danger: true, sep: true, ..MenuEntry::new(Tool::Delete, "Delete") });
         v
     }
@@ -1491,7 +1479,6 @@ mod tests {
         assert!(!p.tools().contains(&Tool::Download));
         p.sel = Some(1);
         assert!(p.tools().contains(&Tool::Download) && p.tools().contains(&Tool::Move));
-        assert!(!p.tools().contains(&Tool::PublicLink), "public links wait for the plugin system");
         assert_eq!(p.tool(Tool::Download), Act::Download("f2".into()));
         assert_eq!(p.tool(Tool::Delete), Act::Delete("f2".into()));
     }
