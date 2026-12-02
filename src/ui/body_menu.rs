@@ -10,12 +10,16 @@
 //! CSP admits only our hashed scripts). Everything in that report comes from the message, so it
 //! is untrusted: [`parse`] caps every length, keeps web links to http/https, mail links to
 //! `mailto:` that `crate::mailto` reads, pictures to `data:image/...;base64` of a raster type or
-//! an http/https address, and drops anything else. Nothing in it is ever run: links go through
-//! the click path (`WebEvent::Link`, `webview::link_action`, links off in a reported message),
-//! text goes to the clipboard, a search or a quote.
+//! an http/https address, refuses bidi and invisible format characters in addresses and strips
+//! them from text, and drops anything else. A report that cannot be read whole (too long, broken
+//! text) still opens the menu without what could not be read. Nothing in it is ever run: links go
+//! through the click path (`WebEvent::Link`, `webview::link_action`, links off in a reported
+//! message), text goes to the clipboard, a search or a quote.
 //!
 //! The pieces that are not the window's: the hit ([`Hit`]), the menu's rows ([`entries`]), the
-//! commands ([`BodyCmd`]), which page asked ([`BodyPage`]), and the picture bytes.
+//! commands ([`BodyCmd`]), which page asked ([`BodyPage`]), and the picture bytes (inline ones
+//! decoded, remote ones fetched through `feed_guard`: no local or private address, the system's
+//! proxy, the page's own user agent).
 use serde_json::Value;
 
 /// The longest selection taken (characters): more is cut there.
@@ -26,15 +30,20 @@ pub const MAX_URL: usize = 4096;
 pub const MAX_LINK_TEXT: usize = 1000;
 /// The longest inline picture (`data:` URL, characters).
 pub const MAX_DATA_IMG: usize = 8 * 1024 * 1024;
-/// The longest report read at all (bytes): the selection, the picture and some room.
+/// The longest report read whole (bytes); a longer one is read without its selection and picture.
 pub const MAX_REPORT: usize = MAX_SEL * 4 + MAX_DATA_IMG + 64 * 1024;
 /// The largest picture fetched or decoded (bytes).
 pub const MAX_IMG_BYTES: usize = 20 * 1024 * 1024;
+/// The most pixels a picture may have to be copied (its RGBA copy is 4 bytes a pixel).
+pub const MAX_PIXELS: u64 = 40_000_000;
 
 /// The page side: attached to each message document by the shell (`fix` calls `menuAttach`).
 /// Reads go through prototype members saved before any message exists (as in the shell: a
 /// message can name its elements to shadow members). `menuKey` (Shift+F10, from the app),
 /// `ctxAt` and `selectText` (the automation channel) and `selectAll` are called by the app only.
+/// The report's keys come in a fixed order (point first, picture last), so the app can still read
+/// its head when the rest cannot be read; a report over the budget drops its picture, then its
+/// selection; a cut never leaves half a surrogate pair.
 pub const JS: &str = r#"(function(){
 var B=window.__bb;if(!B)return;
 var DP=Document.prototype,EP=Element.prototype,NP=Node.prototype,EvP=Event.prototype,MP=MouseEvent.prototype,SP=Selection.prototype,RP=Range.prototype;
@@ -49,9 +58,10 @@ gISrc=g(HTMLImageElement.prototype,'currentSrc'),gINW=g(HTMLImageElement.prototy
 gText=g(HTMLElement.prototype,'innerText'),gTC=g(NP,'textContent'),gCD=g(HTMLIFrameElement.prototype,'contentDocument'),
 gTrusted=g(EvP,'isTrusted'),gTarget=g(EvP,'target'),prevent=EvP.preventDefault,gX=g(MP,'clientX'),gY=g(MP,'clientY'),gBtn=g(MP,'button'),
 addL=EventTarget.prototype.addEventListener,stringify=JSON.stringify,now=Date.now,
-MAXSEL=1000000,MAXURL=4096,MAXTXT=1000,MAXIMG=8388608,lastR=0;
+MAXSEL=1000000,MAXURL=4096,MAXTXT=1000,MAXIMG=8388608,MAXREP=9500000,lastR=0;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
-function cut(s,n){s=typeof s==='string'?s:'';return s.length>n?s.slice(0,n):s}
+// a cut that ends in the first half of a surrogate pair drops that half (a lone one is no text)
+function cut(s,n){s=typeof s==='string'?s:'';if(s.length<=n)return s;s=s.slice(0,n);var c=s.charCodeAt(s.length-1);return c>=0xD800&&c<=0xDBFF?s.slice(0,-1):s}
 function el(n){try{return !n?null:gType.call(n)===1?n:gPar.call(n)}catch(e){return null}}
 // the frame on screen and its document (a report from another frame is not sent)
 function doc(){var c=B.cur&&B.cur();if(!c)return null;try{return [c,gCD.call(c)]}catch(e){return null}}
@@ -60,13 +70,14 @@ function selText(d){try{var s=gSel.call(d);return !s||gColl.call(s)?'':selStr.ca
 function anchor(d){try{var s=gSel.call(d);if(s&&!gColl.call(s)&&gCount.call(s)>0){var r=rBCR.call(rangeAt.call(s,0));return [r.left,r.bottom]}
 var a=gActive.call(d);if(a&&a!==gBody.call(d)){var q=eBCR.call(a);return [q.left+4,q.bottom]}}catch(e){}return [16,16]}
 function hit(d,t,x,y,k){var cd=doc();if(!cd||cd[1]!==d)return;
-var o={s:cd[0]._s||0,x:x,y:y,k:k?1:0,sel:'',tr:0,href:'',lt:'',img:'',ok:0,q:0},e0=el(t),v=selText(d);
-if(v.length>MAXSEL){v=v.slice(0,MAXSEL);o.tr=1}o.sel=v;
+var o={s:cd[0]._s||0,x:x,y:y,k:k?1:0,href:'',lt:'',q:0,ok:0,tr:0,sel:'',img:''},e0=el(t),v=selText(d);
 if(e0){try{var a=closest.call(e0,'a[href],area[href]');if(a){var h=gTag.call(a)==='AREA'?gArHref.call(a):gAHref.call(a);
 if(typeof h==='string'&&h.length<=MAXURL)o.href=h;var lt='';try{lt=gText.call(a)}catch(e){lt=gTC.call(a)}o.lt=cut(lt,MAXTXT)}}catch(e){}
-try{var im=closest.call(e0,'img');if(im){var src=gISrc.call(im);if(typeof src==='string'&&src.length<=MAXIMG)o.img=src;o.ok=gIDone.call(im)&&gINW.call(im)>0?1:0}}catch(e){}
-try{o.q=closest.call(e0,'blockquote,details,.gmail_quote')?1:0}catch(e){}}
-post('ctx:'+stringify(o))}
+try{o.q=closest.call(e0,'blockquote,details,.gmail_quote')?1:0}catch(e){}
+try{var im=closest.call(e0,'img');if(im){var src=gISrc.call(im);if(typeof src==='string'&&src.length<=MAXIMG)o.img=src;o.ok=gIDone.call(im)&&gINW.call(im)>0?1:0}}catch(e){}}
+if(v.length>MAXSEL){v=cut(v,MAXSEL);o.tr=1}o.sel=v;
+var j=stringify(o);if(j.length>MAXREP){o.img='';j=stringify(o);if(j.length>MAXREP){o.sel='';o.tr=1;j=stringify(o)}}
+post('ctx:'+j)}
 // a right button that just went down or up: the menu is the pointer's (else the keyboard's: the Menu key)
 function md(e){try{if(gTrusted.call(e)&&gBtn.call(e)===2)lastR=now()}catch(x){}}
 function cm(e){try{if(!gTrusted.call(e))return;prevent.call(e);var t=gTarget.call(e),d=gOwner.call(t)||t,kb=now()-lastR>1500,
@@ -95,8 +106,9 @@ pub enum BodyPage {
 pub enum Link {
     /// http or https.
     Web(String),
-    /// `mailto:`, with the first address it writes to.
-    Mail { url: String, address: String },
+    /// `mailto:`, with the first address it writes to, how many other recipients it has, and
+    /// whether it fills in a subject or a text.
+    Mail { url: String, address: String, more: usize, subject: bool, body: bool },
 }
 
 /// Where a picture's bytes are.
@@ -134,6 +146,8 @@ pub struct Hit {
     pub image: Option<Img>,
     /// In a quoted block (the history of a reply).
     pub quoted: bool,
+    /// The report could not be read whole: what it holds is its head only.
+    pub partial: bool,
 }
 
 impl Hit {
@@ -150,34 +164,53 @@ fn take_chars(s: &str, n: usize) -> String {
     match s.char_indices().nth(n) { Some((i, _)) => s[..i].to_string(), None => s.to_string() }
 }
 
-/// Text from the page with the control characters (but tabs and line breaks) taken out.
+/// Bidi controls and invisible format characters: they can make an address or a label read as
+/// something else (U+202E turns text around), so addresses with them are refused and text loses them.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// Text from the page with the control and format characters (but tabs and line breaks) taken out.
 fn clean_text(s: &str, max: usize) -> String {
-    take_chars(s, max).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r')).collect()
+    take_chars(s, max).chars().filter(|c| !is_format_char(*c) && (!c.is_control() || matches!(c, '\n' | '\t' | '\r'))).collect()
 }
 
 fn ci_prefix<'a>(s: &'a str, p: &str) -> Option<&'a str> {
     (s.len() >= p.len() && s.is_char_boundary(p.len()) && s[..p.len()].eq_ignore_ascii_case(p)).then(|| &s[p.len()..])
 }
 
-/// A web link the menu may offer: http or https with a host, no white space or control
+/// A web link the menu may offer: http or https with a host, no white space, control or format
 /// characters, at most [`MAX_URL`] long. Anything else (javascript:, data:, file:, ms-...) is None.
 pub fn web_link(u: &str) -> Option<String> {
     let u = u.trim();
-    if u.is_empty() || u.len() > MAX_URL || u.chars().any(|c| c.is_control() || c.is_whitespace()) { return None; }
+    if u.is_empty() || u.len() > MAX_URL || u.chars().any(|c| c.is_control() || c.is_whitespace() || is_format_char(c)) { return None; }
     let rest = ci_prefix(u, "https://").or_else(|| ci_prefix(u, "http://"))?;
     if rest.is_empty() || rest.starts_with(['/', '?', '#', '@']) { return None; }
     Some(u.to_string())
 }
 
-/// A mail link: `mailto:` that `crate::mailto` reads, with a plausible first address.
+/// The host of a web link, for the Open link row (`idna` form as the URL has it).
+pub fn link_host(u: &str) -> Option<String> {
+    reqwest::Url::parse(u).ok()?.host_str().map(|h| h.trim_matches(['[', ']']).to_string())
+}
+
+/// A plain address: no white space, control, format or special characters.
+fn plain_address(a: &str) -> bool {
+    a.len() <= 320 && a.contains('@') && !a.chars().any(|c| c.is_whitespace() || c.is_control() || is_format_char(c) || "<>\"'()[],;:\\".contains(c))
+}
+
+/// A mail link: `mailto:` that `crate::mailto` reads, with a plain first address and no format
+/// characters in any address (also once percent-decoded).
 pub fn mail_link(u: &str) -> Option<Link> {
     let u = u.trim();
-    if u.len() > MAX_URL || u.chars().any(|c| c.is_control()) { return None; }
+    if u.len() > MAX_URL || u.chars().any(|c| c.is_control() || is_format_char(c)) { return None; }
     ci_prefix(u, "mailto:")?;
     let m = crate::mailto::parse(u)?;
     let address = m.to.first()?.trim().to_string();
-    let ok = address.len() <= 320 && address.contains('@') && !address.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"'()[],;:\\".contains(c));
-    ok.then(|| Link::Mail { url: u.to_string(), address })
+    let all: Vec<&String> = m.to.iter().chain(&m.cc).chain(&m.bcc).collect();
+    if !plain_address(&address) || all.iter().any(|a| a.chars().any(is_format_char)) { return None; }
+    Some(Link::Mail { url: u.to_string(), address, more: all.len() - 1, subject: !m.subject.trim().is_empty(), body: !m.body.trim().is_empty() })
 }
 
 /// The raster types a picture may be copied or saved as (no SVG: it can carry script), and the
@@ -209,11 +242,8 @@ pub fn image_src(s: &str) -> Option<ImgSrc> {
     web_link(s).map(ImgSrc::Remote)
 }
 
-/// Reads the page's report (`ctx:` + JSON). None: not a report (too long, not an object, no show
-/// number). Every value is checked: what fails its check is left out, never passed on.
-pub fn parse(json: &str) -> Option<Hit> {
-    if json.len() > MAX_REPORT { return None; }
-    let v: Value = serde_json::from_str(json).ok()?;
+/// Reads a report object (all of it, or its head).
+fn read(v: &Value, partial: bool) -> Option<Hit> {
     let o = v.as_object()?;
     let seq = o.get("s")?.as_u64()?;
     let num = |k: &str| o.get(k).and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(0.0).clamp(0.0, 100_000.0) as f32;
@@ -235,24 +265,43 @@ pub fn parse(json: &str) -> Option<Hit> {
         link_text,
         image,
         quoted: flag("q"),
+        partial,
     })
 }
 
-/// A short form for a label: white space collapsed, at most `n` characters, an ellipsis when cut.
+/// Reads the page's report (`ctx:` + JSON). Every value is checked: what fails its check is left
+/// out, never passed on. A report that cannot be read whole (over [`MAX_REPORT`], or broken text
+/// such as half a surrogate pair) is read by its head: the point and the link without the
+/// selection and picture, else the point alone, so the menu still opens. None: not a report.
+pub fn parse(json: &str) -> Option<Hit> {
+    if json.len() <= MAX_REPORT {
+        if let Some(h) = serde_json::from_str::<Value>(json).ok().and_then(|v| read(&v, false)) { return Some(h); }
+    }
+    // the keys come in a fixed order: `,"q":` follows the link, `,"href":` the point. A quote
+    // inside a string is escaped, so these never match inside a value.
+    for key in [",\"q\":", ",\"href\":"] {
+        let Some(at) = json.find(key).filter(|at| *at <= 64 * 1024) else { continue };
+        if let Some(h) = serde_json::from_str::<Value>(&format!("{}}}", &json[..at])).ok().and_then(|v| read(&v, true)) { return Some(h); }
+    }
+    None
+}
+
+/// A short form for a label: white space collapsed, format characters out, at most `n`
+/// characters, an ellipsis when cut.
 pub fn short(s: &str, n: usize) -> String {
-    let t = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = s.chars().filter(|c| !is_format_char(*c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     if t.chars().count() <= n { t } else { format!("{}\u{2026}", t.chars().take(n.saturating_sub(1)).collect::<String>().trim_end()) }
 }
 
 /// The search for a selection: one quoted phrase (the search's own quoting), its quotes taken
 /// out, at most 100 characters. None for an empty selection.
 pub fn search_query(sel: &str) -> Option<String> {
-    let t: String = sel.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| *c != '"').take(100).collect();
+    let t: String = short(sel, usize::MAX).chars().filter(|c| *c != '"').take(100).collect();
     let t = t.trim();
     (!t.is_empty()).then(|| format!("\"{t}\""))
 }
 
-/// What a row of the menu does.
+/// What a row of the menu does (the message's own actions are the message menu's, `Pick::Do`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyCmd {
     Copy,
@@ -265,12 +314,13 @@ pub enum BodyCmd {
     ComposeTo,
     CopyAddress,
     AddContact,
+    /// Add to contacts over a contact being edited (the question's answer).
+    AddContactDiscard,
     CopyImage,
     SaveImage,
     CopyImageAddress,
-    Reply,
-    ReplyAll,
-    Forward,
+    /// A question's Cancel: nothing.
+    Dismiss,
 }
 
 impl BodyCmd {
@@ -289,7 +339,12 @@ pub struct Ctx {
     pub remote_allowed: bool,
     /// There is a message to answer.
     pub can_answer: bool,
+    /// The message's links are off (reported as phishing): its links neither open nor copy.
+    pub links_off: bool,
 }
+
+/// The hint of a row a message's links being off turns off.
+pub const LINKS_OFF_HINT: &str = "Links are off";
 
 /// One row of the menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -298,13 +353,13 @@ pub struct Entry {
     /// With its access key (`&`); text from the message is escaped (`&&`).
     pub label: String,
     pub icon: &'static str,
-    pub hint: &'static str,
+    pub hint: String,
     pub sep: bool,
     pub enabled: bool,
 }
 
-fn row(cmd: BodyCmd, label: impl Into<String>, icon: &'static str, hint: &'static str) -> Entry {
-    Entry { cmd, label: label.into(), icon, hint, sep: false, enabled: true }
+fn row(cmd: BodyCmd, label: impl Into<String>, icon: &'static str, hint: &str) -> Entry {
+    Entry { cmd, label: label.into(), icon, hint: hint.into(), sep: false, enabled: true }
 }
 
 /// Whether a picture's bytes can be had: inline always; a remote one only when the message's
@@ -314,24 +369,30 @@ pub fn image_ready(img: &Img, remote_allowed: bool) -> bool {
 }
 
 /// The menu for a hit: the link's rows, the picture's, the selection's; with none of them,
-/// Select all and the answers (Bulwark has no print or source view in this app yet, so neither
-/// is offered).
+/// Select all (the window adds the message's own actions under it).
 pub fn entries(hit: &Hit, ctx: Ctx) -> Vec<Entry> {
     use crate::ui::icons;
     use mdshared_ui::glyph;
     let esc = mdshared_ui::menu::escape_access;
+    let off = |e: Entry| if ctx.links_off { Entry { enabled: false, hint: LINKS_OFF_HINT.into(), ..e } } else { e };
     let mut groups: Vec<Vec<Entry>> = Vec::new();
     match &hit.link {
-        Some(Link::Web(_)) => {
-            let mut g = vec![row(BodyCmd::OpenLink, "&Open link", glyph::OPEN_WITH, ""), row(BodyCmd::CopyLink, "Copy link a&ddress", glyph::LINK, "")];
+        Some(Link::Web(u)) => {
+            // where it goes, before it is chosen
+            let host = link_host(u).map(|h| short(&h, 32)).unwrap_or_default();
+            let mut g = vec![off(row(BodyCmd::OpenLink, "&Open link", glyph::OPEN_WITH, &host)), off(row(BodyCmd::CopyLink, "Copy link a&ddress", glyph::LINK, ""))];
             if !hit.link_text.trim().is_empty() { g.push(row(BodyCmd::CopyLinkText, "Copy link te&xt", glyph::COPY, "")); }
             groups.push(g);
         }
-        Some(Link::Mail { address, .. }) => groups.push(vec![
-            row(BodyCmd::ComposeTo, format!("&Compose to {}", esc(&short(address, 40))), icons::EDIT, ""),
-            row(BodyCmd::CopyAddress, "Copy a&ddress", glyph::COPY, ""),
-            row(BodyCmd::AddContact, "Add to co&ntacts", icons::USER, ""),
-        ]),
+        Some(Link::Mail { address, more, subject, body, .. }) => {
+            let label = match more { 0 => format!("&Compose to {}", esc(&short(address, 40))), n => format!("&Compose to {} +{n} more", esc(&short(address, 32))) };
+            let hint = match (subject, body) { (true, true) => "with subject and text", (true, false) => "with subject", (false, true) => "with text", _ => "" };
+            groups.push(vec![
+                off(row(BodyCmd::ComposeTo, label, icons::EDIT, hint)),
+                row(BodyCmd::CopyAddress, "Copy a&ddress", glyph::COPY, ""),
+                row(BodyCmd::AddContact, "Add to co&ntacts", icons::USER, ""),
+            ]);
+        }
         None => {}
     }
     if let Some(img) = &hit.image {
@@ -352,15 +413,7 @@ pub fn entries(hit: &Hit, ctx: Ctx) -> Vec<Entry> {
         g.push(row(BodyCmd::SelectAll, "Select a&ll", glyph::SELECT_ALL, "Ctrl+A"));
         groups.push(g);
     }
-    if groups.is_empty() {
-        let mut g = vec![row(BodyCmd::SelectAll, "Select a&ll", glyph::SELECT_ALL, "Ctrl+A")];
-        if ctx.can_answer {
-            g.push(Entry { sep: true, ..row(BodyCmd::Reply, "&Reply", icons::REPLY, "R") });
-            g.push(row(BodyCmd::ReplyAll, "Reply &all", icons::REPLY_ALL, "Shift+R"));
-            g.push(row(BodyCmd::Forward, "&Forward", icons::FWD, "F"));
-        }
-        groups.push(g);
-    }
+    if groups.is_empty() { groups.push(vec![row(BodyCmd::SelectAll, "Select a&ll", glyph::SELECT_ALL, "Ctrl+A")]); }
     let mut out = Vec::new();
     for (i, mut g) in groups.into_iter().enumerate() {
         if i > 0 { if let Some(first) = g.first_mut() { first.sep = true; } }
@@ -373,8 +426,11 @@ pub fn entries(hit: &Hit, ctx: Ctx) -> Vec<Entry> {
     out
 }
 
+/// Whether the menu has nothing special under the pointer (then the message's actions follow).
+pub fn plain(hit: &Hit) -> bool { hit.link.is_none() && hit.image.is_none() && !hit.has_selection() }
+
 /// A save name for a picture: the address's last part when it is a plain file name with the
-/// right extension, else `image.EXT`.
+/// picture's real extension, else `image.EXT`.
 pub fn image_name(src: &ImgSrc, ext: &str) -> String {
     if let ImgSrc::Remote(u) = src {
         let path = u.split(['?', '#']).next().unwrap_or("");
@@ -386,34 +442,60 @@ pub fn image_name(src: &ImgSrc, ext: &str) -> String {
     format!("image.{ext}")
 }
 
-/// An inline picture's bytes and extension.
-pub fn data_bytes(mime: &str, b64: &str) -> Result<(Vec<u8>, &'static str), String> {
+/// An inline picture's bytes and its real type (from the bytes, not the address's claim);
+/// base64 with or without its padding.
+pub fn data_bytes(b64: &str) -> Result<(Vec<u8>, &'static str), String> {
+    use base64::engine::{general_purpose::GeneralPurpose, general_purpose::GeneralPurposeConfig, DecodePaddingMode};
     use base64::Engine;
-    let ext = image_ext(mime).ok_or("not a picture type the app saves")?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+    const LAX: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    let bytes = LAX.decode(b64.trim_end_matches('=')).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_IMG_BYTES { return Err("the picture is too large".into()); }
+    let ext = sniff_ext(&bytes).ok_or("not a picture")?;
     Ok((bytes, ext))
 }
 
-/// A remote picture's bytes (the message's remote content loads: the page already has it),
-/// on a worker: http/https only, at most [`MAX_IMG_BYTES`], a raster type.
+/// The page's own user agent (the reader's WebView2 sets it once made), for a picture fetched
+/// again: the server sees what it saw when the page loaded it.
+static WEB_UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The view's user agent, once known.
+pub fn set_user_agent(ua: &str) {
+    let ua: String = ua.chars().filter(|c| !c.is_control()).take(512).collect();
+    if !ua.trim().is_empty() { let _ = WEB_UA.set(ua); }
+}
+
+fn user_agent() -> String { WEB_UA.get().cloned().unwrap_or_else(|| "mdmail".into()) }
+
+/// A remote picture's bytes (the message's remote content loads: the page already has it), on a
+/// worker: every address, the first and each redirect, is checked by `feed_guard` (no loopback,
+/// private, link-local or unique-local address, for a name every address it resolves to); with no
+/// proxy the connection goes to exactly the checked addresses, through the system's proxy (its
+/// script too) when it has one. At most [`MAX_IMG_BYTES`]; the type from the bytes.
 pub fn fetch_image(url: &str) -> Result<(Vec<u8>, &'static str), String> {
     use std::io::Read;
     let url = web_link(url).ok_or("not a web address")?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("mdmail")
-        .build().map_err(|e| e.to_string())?;
-    let resp = client.get(&url).send().map_err(|e| e.to_string())?;
-    if !resp.status().is_success() { return Err(format!("the server answered {}", resp.status())); }
-    if !matches!(resp.url().scheme(), "http" | "https") { return Err("redirected off the web".into()); }
-    if resp.content_length().is_some_and(|n| n as usize > MAX_IMG_BYTES) { return Err("the picture is too large".into()); }
-    let mime = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_string();
-    let mut bytes = Vec::new();
-    resp.take(MAX_IMG_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_IMG_BYTES { return Err("the picture is too large".into()); }
-    let ext = image_ext(&mime).or_else(|| sniff_ext(&bytes)).ok_or("not a picture")?;
+    let ua = user_agent();
+    let bytes = crate::feed_guard::follow(&url, &crate::feed_guard::system_resolve, |hop| {
+        let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(20)).user_agent(ua.as_str())
+            .redirect(reqwest::redirect::Policy::none()).no_proxy();
+        match crate::platform::proxy_for(hop.url.as_str()) {
+            // the proxy resolves the name itself: the check above has refused local answers
+            Some(p) => b = b.proxy(reqwest::Proxy::all(&p).map_err(|e| e.to_string())?),
+            None => if let Some(pin) = &hop.pin { b = b.resolve_to_addrs(&hop.host, pin); },
+        }
+        // a picture's address never sends a name and password
+        let resp = b.build().map_err(|e| e.to_string())?.get(hop.url.clone()).send().map_err(|e| e.to_string())?;
+        if crate::redirect::is_redirect(resp.status().as_u16()) {
+            return Ok(crate::feed_guard::Step::Redirect(resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from)));
+        }
+        if !resp.status().is_success() { return Err(format!("the server answered {}", resp.status())); }
+        if resp.content_length().is_some_and(|n| n as usize > MAX_IMG_BYTES) { return Err("the picture is too large".into()); }
+        let mut body = Vec::new();
+        resp.take(MAX_IMG_BYTES as u64 + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
+        if body.len() > MAX_IMG_BYTES { return Err("the picture is too large".into()); }
+        Ok(crate::feed_guard::Step::Done(body))
+    }).map_err(|e| e.replace("The calendar address", "The picture's address").replace("the calendar address", "the picture's address"))?;
+    let ext = sniff_ext(&bytes).ok_or("not a picture")?;
     Ok((bytes, ext))
 }
 
@@ -429,16 +511,26 @@ pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Decodes picture bytes to RGBA for the clipboard, within limits (a small file that claims a
-/// huge size is refused before it is allocated).
+/// Whether a picture of `w` x `h` may be copied: at most [`MAX_PIXELS`] (its RGBA copy is
+/// 4 bytes a pixel, the decoder's own buffer up to as much again).
+pub fn pixels_ok(w: u32, h: u32) -> bool { w > 0 && h > 0 && (w as u64) * (h as u64) <= MAX_PIXELS }
+
+/// Decodes picture bytes to RGBA for the clipboard: the size is read from the header first and a
+/// picture over [`MAX_PIXELS`] is refused before anything is allocated; the decoder's allocations
+/// are capped at the decoded picture plus its RGBA copy.
 pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
+    let (w, h) = reader()?.into_dimensions().map_err(|e| e.to_string())?;
+    if !pixels_ok(w, h) { return Err(format!("the picture is too large to copy ({w} x {h})")); }
+    let mut r = reader()?;
     let mut lim = image::Limits::default();
-    lim.max_image_width = Some(12_000);
-    lim.max_image_height = Some(12_000);
-    lim.max_alloc = Some(256 * 1024 * 1024);
+    lim.max_image_width = Some(w);
+    lim.max_image_height = Some(h);
+    // the decoded picture (up to 16 bytes a pixel) and slack; the RGBA copy is made after
+    lim.max_alloc = Some((w as u64) * (h as u64) * 16 + 16 * 1024 * 1024);
     r.limits(lim);
-    let img = r.decode().map_err(|e| e.to_string())?.to_rgba8();
+    let img = r.decode().map_err(|e| e.to_string())?;
+    let img = img.into_rgba8();
     Ok((img.width(), img.height(), img.into_raw()))
 }
 
@@ -458,6 +550,9 @@ pub fn copy_image(w: u32, h: u32, rgba: Vec<u8>) -> Result<(), String> {
 pub struct BodyUi {
     /// The menu on screen is the body's, for this page and hit.
     pub open: Option<(BodyPage, Hit)>,
+    /// The show and the message the menu was opened on: a command acts only while they are
+    /// still on screen.
+    pub at: Option<(u64, String)>,
     /// The page had the keyboard when the menu opened: it gets it back when the menu goes.
     pub refocus: bool,
     /// The menu is the native text body's (a plain-text message the reader draws).
@@ -473,9 +568,9 @@ pub struct BodyUi {
 mod tests {
     use super::*;
 
-    fn rep(extra: &str) -> String { format!("{{\"s\":3,\"x\":40,\"y\":50,\"k\":0,\"sel\":\"\",\"tr\":0,\"lt\":\"\",\"ok\":0,\"q\":0{extra}}}") }
+    fn rep(extra: &str) -> String { format!("{{\"s\":3,\"x\":40,\"y\":50,\"k\":0,\"lt\":\"\",\"q\":0,\"ok\":0,\"tr\":0,\"sel\":\"\"{extra}}}") }
     fn cmds(h: &Hit, ctx: Ctx) -> Vec<BodyCmd> { entries(h, ctx).into_iter().map(|e| e.cmd).collect() }
-    const ALL: Ctx = Ctx { remote_allowed: false, can_answer: true };
+    const ALL: Ctx = Ctx { remote_allowed: false, can_answer: true, links_off: false };
 
     #[test]
     fn a_report_is_validated_value_by_value() {
@@ -484,15 +579,17 @@ mod tests {
         assert_eq!((h.x, h.y), (40.0, 50.0));
         assert_eq!(h.link, Some(Link::Web("https://example.com/a?b=1".into())));
         assert_eq!(h.link_text, "Read it online");
+        assert!(!h.partial);
         // schemes outside the allowlist are no link at all
         for bad in ["javascript:alert(1)", "JAVASCRIPT:x", "data:text/html,hi", "file:///C:/x", "ms-settings:", "vbscript:x", "http://", "https:///x", "about:blank", "blob:https://x/1", " java\tscript:x"] {
             let h = parse(&rep(&format!(",\"href\":{}", serde_json::Value::from(bad)))).unwrap();
             assert_eq!(h.link, None, "{bad}");
             assert!(h.link_text.is_empty());
         }
-        // white space or control characters inside an address: refused
+        // white space, control or format characters inside an address: refused
         assert_eq!(web_link("https://exa mple.com"), None);
         assert_eq!(web_link("https://example.com/\u{0}x"), None);
+        assert_eq!(web_link("https://example.com/\u{202E}gpj.exe"), None);
         assert_eq!(web_link(&format!("https://example.com/{}", "a".repeat(MAX_URL))), None);
         // not a report
         for bad in ["", "[]", "{}", "{\"s\":-1}", "{\"s\":\"3\"}", "nonsense"] { assert!(parse(bad).is_none(), "{bad}"); }
@@ -502,13 +599,56 @@ mod tests {
     }
 
     #[test]
-    fn mail_links_need_an_address() {
+    fn a_report_that_cannot_be_read_whole_still_opens_a_menu() {
+        // half a surrogate pair in the selection (JSON.stringify writes it escaped): the head is read
+        let broken = "{\"s\":3,\"x\":40,\"y\":50,\"k\":0,\"href\":\"https://example.com/\",\"lt\":\"Go\",\"q\":1,\"ok\":0,\"tr\":1,\"sel\":\"ab\\ud83d\",\"img\":\"\"}";
+        assert!(serde_json::from_str::<Value>(broken).is_err());
+        let h = parse(broken).unwrap();
+        assert!(h.partial && h.selection.is_empty());
+        assert_eq!((h.seq, h.x, h.y), (3, 40.0, 50.0));
+        assert_eq!(h.link, Some(Link::Web("https://example.com/".into())));
+        // broken in the link text: the point alone
+        let broken = "{\"s\":3,\"x\":40,\"y\":50,\"k\":1,\"href\":\"https://example.com/\",\"lt\":\"\\ud83d\",\"q\":0}";
+        let h = parse(broken).unwrap();
+        assert!(h.partial && h.link.is_none() && h.keyboard);
+        // over the size read whole: the head, without the selection and picture
+        let big = format!("{{\"s\":4,\"x\":1,\"y\":2,\"k\":0,\"href\":\"\",\"lt\":\"\",\"q\":0,\"ok\":1,\"tr\":0,\"sel\":\"{}\",\"img\":\"\"}}", "a".repeat(MAX_REPORT));
+        let h = parse(&big).unwrap();
+        assert!(h.partial && h.seq == 4 && h.selection.is_empty());
+        assert_eq!(cmds(&h, ALL), [BodyCmd::SelectAll]);
+        // the script's cut never leaves half a pair, and keeps the key order the head reading needs
+        assert!(JS.contains("return c>=0xD800&&c<=0xDBFF?s.slice(0,-1):s"));
+        assert!(JS.contains("var o={s:cd[0]._s||0,x:x,y:y,k:k?1:0,href:'',lt:'',q:0,ok:0,tr:0,sel:'',img:''}"));
+        assert!(JS.contains("if(j.length>MAXREP){o.img=''"));
+    }
+
+    #[test]
+    fn mail_links_need_a_plain_address() {
         let h = parse(&rep(",\"href\":\"mailto:editor@news.example.net?subject=Feedback\"")).unwrap();
-        assert_eq!(h.link, Some(Link::Mail { url: "mailto:editor@news.example.net?subject=Feedback".into(), address: "editor@news.example.net".into() }));
+        assert_eq!(h.link, Some(Link::Mail { url: "mailto:editor@news.example.net?subject=Feedback".into(), address: "editor@news.example.net".into(), more: 0, subject: true, body: false }));
         assert_eq!(mail_link("mailto:"), None);
         assert_eq!(mail_link("mailto:?subject=x"), None);
         assert_eq!(mail_link("mailto:not-an-address"), None);
         assert_eq!(mail_link("mailto:a<b>@x.y"), None);
+        // bidi and invisible characters, raw or percent-encoded, in any address
+        assert_eq!(mail_link("mailto:moc.elpmaxe@\u{202E}ada"), None);
+        assert_eq!(mail_link("mailto:ada%E2%80%AE@example.com"), None);
+        assert_eq!(mail_link("mailto:ada@example.com?cc=b%E2%80%8B@example.com"), None);
+        assert_eq!(mail_link("mailto:a@x.example,b@x.example?cc=c@x.example&body=hi"),
+            Some(Link::Mail { url: "mailto:a@x.example,b@x.example?cc=c@x.example&body=hi".into(), address: "a@x.example".into(), more: 2, subject: false, body: true }));
+        // the labels show the others and what it fills in
+        let h = Hit { link: mail_link("mailto:a@x.example,b@x.example?subject=s&body=hi"), ..Hit::default() };
+        let e = entries(&h, ALL);
+        assert_eq!((e[0].label.as_str(), e[0].hint.as_str()), ("&Compose to a@x.example +1 more", "with subject and text"));
+    }
+
+    #[test]
+    fn format_characters_leave_text_and_labels() {
+        let h = parse(&rep(",\"sel\":\"a\\u202eb\\u200bc\\u2066d\"")).unwrap();
+        assert_eq!(h.selection, "abcd");
+        assert_eq!(short("x\u{202E}yz\u{FEFF}", 9), "xyz");
+        let h = parse(&rep(",\"href\":\"https://e.example/\",\"lt\":\"Pay\\u202e here\"")).unwrap();
+        assert_eq!(h.link_text, "Pay here");
     }
 
     #[test]
@@ -521,10 +661,43 @@ mod tests {
         let big = format!("data:image/png;base64,{}", "A".repeat(MAX_DATA_IMG));
         assert_eq!(image_src(&big), None);
         assert_eq!(image_name(&ImgSrc::Remote("https://x.example/p/hero.png?w=1".into()), "png"), "hero.png");
+        assert_eq!(image_name(&ImgSrc::Remote("https://x.example/p/hero.png".into()), "gif"), "image.gif", "the name follows the real type");
         assert_eq!(image_name(&ImgSrc::Remote("https://x.example/p/..\\evil.png".into()), "png"), "image.png");
         assert_eq!(image_name(&ImgSrc::Remote("https://x.example/p/a.exe".into()), "png"), "image.png");
         assert_eq!(image_name(&ImgSrc::Data { mime: "image/jpeg".into(), b64: String::new() }, "jpg"), "image.jpg");
-        assert!(data_bytes("image/svg+xml", "PHN2Zz4=").is_err());
+    }
+
+    /// A small PNG (1x1), its base64 with and without padding; the type comes from the bytes.
+    #[test]
+    fn inline_pictures_are_typed_by_their_bytes() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert_eq!(data_bytes(&b64).unwrap().1, "png");
+        assert_eq!(data_bytes(b64.trim_end_matches('=')).unwrap().0, png, "padding is not needed");
+        // claimed as a JPEG, sniffed as a PNG; not a picture at all is refused
+        let h = parse(&rep(&format!(",\"img\":\"data:image/jpeg;base64,{b64}\",\"ok\":1"))).unwrap();
+        let Some(Img { src: ImgSrc::Data { b64: got, .. }, .. }) = h.image else { panic!() };
+        assert_eq!(data_bytes(&got).unwrap().1, "png");
+        assert!(data_bytes("PGh0bWw+").is_err());
+        assert_eq!(decode_rgba(&png).unwrap().0, 3);
+    }
+
+    /// A huge picture is refused by its header, before anything is decoded.
+    #[test]
+    fn a_picture_too_large_to_copy_is_refused_before_decoding() {
+        assert!(pixels_ok(6000, 6000) && !pixels_ok(12_000, 12_000) && !pixels_ok(0, 10));
+        // a PNG header claiming 12000 x 12000 grey (a few bytes of file)
+        let mut png = Vec::new();
+        image::GrayImage::new(1, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png[16..20].copy_from_slice(&12_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&12_000u32.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        let err = decode_rgba(&png).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 
     #[test]
@@ -543,18 +716,21 @@ mod tests {
 
     #[test]
     fn the_menu_follows_what_was_clicked() {
-        // nothing special: select all and the answers
+        // nothing special: select all (the window adds the message's actions)
         let none = parse(&rep("")).unwrap();
-        assert_eq!(cmds(&none, ALL), [BodyCmd::SelectAll, BodyCmd::Reply, BodyCmd::ReplyAll, BodyCmd::Forward]);
-        assert_eq!(cmds(&none, Ctx { can_answer: false, ..ALL }), [BodyCmd::SelectAll]);
+        assert_eq!(cmds(&none, ALL), [BodyCmd::SelectAll]);
+        assert!(plain(&none));
         // a selection
         let sel = parse(&rep(",\"sel\":\"the lake house\"")).unwrap();
         let e = entries(&sel, ALL);
         assert_eq!(e.iter().map(|e| e.cmd.clone()).collect::<Vec<_>>(), [BodyCmd::Copy, BodyCmd::ReplyQuote, BodyCmd::Search, BodyCmd::SelectAll]);
         assert_eq!(e[2].label, "&Search mail for \u{201c}the lake house\u{201d}");
-        // a web link, a mail link
-        let web = parse(&rep(",\"href\":\"https://example.com\",\"lt\":\"Example\"")).unwrap();
-        assert_eq!(cmds(&web, ALL), [BodyCmd::OpenLink, BodyCmd::CopyLink, BodyCmd::CopyLinkText]);
+        assert!(!plain(&sel));
+        // a web link shows where it goes; a mail link
+        let web = parse(&rep(",\"href\":\"https://news.example.net/read?x=1\",\"lt\":\"Example\"")).unwrap();
+        let e = entries(&web, ALL);
+        assert_eq!(e.iter().map(|e| e.cmd.clone()).collect::<Vec<_>>(), [BodyCmd::OpenLink, BodyCmd::CopyLink, BodyCmd::CopyLinkText]);
+        assert_eq!(e[0].hint, "news.example.net");
         let mail = parse(&rep(",\"href\":\"mailto:a@b.example\"")).unwrap();
         assert_eq!(cmds(&mail, ALL), [BodyCmd::ComposeTo, BodyCmd::CopyAddress, BodyCmd::AddContact]);
         // a picture: inline ones can be copied and saved; a blocked remote one cannot be had
@@ -578,10 +754,22 @@ mod tests {
         assert!(entries(&amp, ALL)[2].label.contains("R&&D"));
     }
 
+    /// Links off (a message reported as phishing): Open, Copy address and Compose are off and say why.
+    #[test]
+    fn links_off_turn_the_link_rows_off() {
+        let off = Ctx { links_off: true, ..ALL };
+        let web = parse(&rep(",\"href\":\"https://example.com\",\"lt\":\"Example\"")).unwrap();
+        let e = entries(&web, off);
+        assert_eq!(e.iter().map(|e| (e.cmd.clone(), e.enabled, e.hint.as_str())).collect::<Vec<_>>(),
+            [(BodyCmd::OpenLink, false, LINKS_OFF_HINT), (BodyCmd::CopyLink, false, LINKS_OFF_HINT), (BodyCmd::CopyLinkText, true, "")]);
+        let mail = parse(&rep(",\"href\":\"mailto:a@b.example\"")).unwrap();
+        assert!(!entries(&mail, off)[0].enabled);
+    }
+
     #[test]
     fn only_the_copies_keep_the_keyboard_in_the_body() {
         assert!(BodyCmd::Copy.stays() && BodyCmd::SelectAll.stays() && BodyCmd::CopyLink.stays());
-        assert!(!BodyCmd::OpenLink.stays() && !BodyCmd::ReplyQuote.stays() && !BodyCmd::Search.stays() && !BodyCmd::ComposeTo.stays());
+        assert!(!BodyCmd::OpenLink.stays() && !BodyCmd::ReplyQuote.stays() && !BodyCmd::Search.stays() && !BodyCmd::ComposeTo.stays() && !BodyCmd::AddContact.stays());
     }
 
     /// Every saved prototype the script calls (`name.call(`) is defined in it (as the shell's own

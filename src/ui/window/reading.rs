@@ -777,10 +777,20 @@ impl Shell {
     /// The context menu of the open message (`from_list`: of the list's selection) at a point.
     pub(super) fn context_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), from_list: bool) {
         let ids = self.targets(from_list);
-        let Some(first) = ids.first().and_then(|i| mail::email(i)).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone())) else { return };
+        let Some(items) = self.message_menu_items(&ids, from_list) else { return };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`).
+    pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedItem<Pick>>> {
+        let first = ids.first().and_then(|i| mail::email(i)).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()))?;
         let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
         let unread = first["keywords"]["$seen"].as_bool() != Some(true);
-        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids) == "junk";
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
         // the mockup's order (kit mail-context-menu): answer / mark / file / delete, Delete in the error ink
@@ -806,11 +816,7 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.menu = Some(m);
-        cx.request_redraw_all();
+        Some(items)
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {

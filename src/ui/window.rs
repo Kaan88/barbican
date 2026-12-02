@@ -1728,6 +1728,8 @@ impl Shell {
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
         self.menu = None;
+        // one of the message's actions from the body's menu: that menu is done (`window/body_ctx.rs`)
+        self.body_other_pick(&a);
         self.drop_hover(cx);
         let a = match a {
             Pick::Acct(a) => a,

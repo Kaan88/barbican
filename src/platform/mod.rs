@@ -440,9 +440,69 @@ pub fn apply_autostart(plan: &Autostart) -> Result<(), String> {
     }
 }
 
+/// The proxy the system uses for `url` (`http://host:port`), None for a direct connection: on
+/// Windows the user's proxy settings, a proxy script and automatic detection included (WinHTTP,
+/// as WebView2 follows them). Blocking (a proxy script may be fetched): call it on a worker.
+pub fn proxy_for(url: &str) -> Option<String> {
+    #[cfg(windows)]
+    { win::proxy_for(url) }
+    #[cfg(not(windows))]
+    { let _ = url; None }
+}
+
+/// The proxy for a URL from a Windows proxy list: `host:port` entries separated by `;` or white
+/// space, each maybe for one scheme (`http=`, `https=`; `socks=` and others are not used). An
+/// https URL takes an `https=` or a plain entry, an http URL an `http=` or a plain one.
+pub fn pick_proxy(list: &str, https: bool) -> Option<String> {
+    let entries: Vec<&str> = list.split([';', ' ', '\t', '\r', '\n']).map(str::trim).filter(|e| !e.is_empty()).collect();
+    let want = if https { "https=" } else { "http=" };
+    let pick = entries.iter().find_map(|e| e.strip_prefix(want))
+        .or_else(|| entries.iter().copied().find(|e| !e.contains('=')))?;
+    let hp = pick.trim().trim_start_matches("http://");
+    let ok = !hp.is_empty() && hp.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '_'));
+    ok.then(|| format!("http://{hp}"))
+}
+
+/// Whether `host` is in a Windows proxy bypass list (`;` separated, `*` wildcards, `<local>` for
+/// names without a dot).
+pub fn bypassed(host: &str, list: &str) -> bool {
+    fn glob(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => glob(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    list.split([';', ' ', '\t']).map(str::trim).filter(|e| !e.is_empty()).any(|e| {
+        let e = e.to_ascii_lowercase();
+        let e = e.trim_start_matches("http://").trim_start_matches("https://");
+        if e == "<local>" { return !host.contains('.') && !host.contains(':'); }
+        glob(e.as_bytes(), host.as_bytes())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_is_picked_for_the_scheme_and_bypassed_by_the_list() {
+        assert_eq!(pick_proxy("proxy.example:8080", true), Some("http://proxy.example:8080".into()));
+        assert_eq!(pick_proxy("http=h1:80;https=h2:443", true), Some("http://h2:443".into()));
+        assert_eq!(pick_proxy("http=h1:80;https=h2:443", false), Some("http://h1:80".into()));
+        assert_eq!(pick_proxy("http=h1:80", true), None, "only an http proxy: https goes direct");
+        assert_eq!(pick_proxy("socks=s:1080", true), None);
+        assert_eq!(pick_proxy("a:1; b:2", true), Some("http://a:1".into()));
+        assert_eq!(pick_proxy("", true), None);
+        assert_eq!(pick_proxy("h:1/x", true), None);
+        assert!(bypassed("intranet", "<local>"));
+        assert!(!bypassed("news.example.net", "<local>"));
+        assert!(bypassed("img.example.com", "*.example.com;<local>"));
+        assert!(bypassed("10.1.2.3", "10.*"));
+        assert!(!bypassed("example.org", "*.example.com"));
+    }
 
     #[test]
     fn clipboard_text_is_utf16_with_a_nul() {

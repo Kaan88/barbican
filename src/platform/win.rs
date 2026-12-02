@@ -297,3 +297,55 @@ mod tests {
         assert!(super::run_value("mdmail-test-value-that-does-not-exist").is_none());
     }
 }
+
+/// The proxy WinHTTP finds for `url` (`http://host:port`), as WebView2 would: the user's proxy
+/// settings, their proxy script or automatic detection first (WPAD), then the fixed proxy and
+/// its bypass list. None: a direct connection. Blocking.
+pub fn proxy_for(url: &str) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+    use windows::Win32::Networking::WinHttp::*;
+    let https = url.trim().to_ascii_lowercase().starts_with("https:");
+    let host = reqwest::Url::parse(url).ok()?.host_str()?.trim_matches(['[', ']']).to_string();
+    // a string WinHTTP gave the caller: read, then freed with GlobalFree
+    fn take(p: PWSTR) -> Option<String> {
+        if p.is_null() { return None; }
+        // SAFETY: a NUL-terminated string WinHTTP allocated for the caller, freed once here.
+        let s = unsafe { p.to_string() }.ok();
+        unsafe { let _ = GlobalFree(Some(HGLOBAL(p.0 as _))); }
+        s.filter(|s| !s.trim().is_empty())
+    }
+    let mut ie = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    // SAFETY: fills the struct; its strings are taken (and freed) right after.
+    let have = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut ie) }.is_ok();
+    let (auto, script, manual, bypass) = if have { (ie.fAutoDetect.as_bool(), take(ie.lpszAutoConfigUrl), take(ie.lpszProxy), take(ie.lpszProxyBypass)) } else { (false, None, None, None) };
+    if auto || script.is_some() {
+        let agent = wide("mdmail");
+        // SAFETY: a WinHTTP session for the proxy lookup only, closed below.
+        let session = unsafe { WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), 0) };
+        if !session.is_null() {
+            let script_w = script.as_deref().map(wide);
+            let mut opts = WINHTTP_AUTOPROXY_OPTIONS {
+                dwFlags: (if auto { WINHTTP_AUTOPROXY_AUTO_DETECT } else { 0 }) | (if script_w.is_some() { WINHTTP_AUTOPROXY_CONFIG_URL } else { 0 }),
+                dwAutoDetectFlags: if auto { WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A } else { 0 },
+                lpszAutoConfigUrl: script_w.as_ref().map(|w| PCWSTR(w.as_ptr())).unwrap_or(PCWSTR::null()),
+                fAutoLogonIfChallenged: true.into(),
+                ..Default::default()
+            };
+            let mut info = WINHTTP_PROXY_INFO::default();
+            let url_w = wide(url);
+            // SAFETY: the session, the URL and the options live across the call; the answer's strings are taken below.
+            let ok = unsafe { WinHttpGetProxyForUrl(session, PCWSTR(url_w.as_ptr()), &mut opts, &mut info) }.is_ok();
+            // SAFETY: the session opened above.
+            unsafe { let _ = WinHttpCloseHandle(session); }
+            if ok {
+                let (list, byp) = (take(info.lpszProxy), take(info.lpszProxyBypass));
+                if info.dwAccessType != WINHTTP_ACCESS_TYPE_NAMED_PROXY || byp.as_deref().is_some_and(|b| super::bypassed(&host, b)) { return None; }
+                return list.and_then(|l| super::pick_proxy(&l, https));
+            }
+        }
+    }
+    let manual = manual?;
+    if bypass.as_deref().is_some_and(|b| super::bypassed(&host, b)) { return None; }
+    super::pick_proxy(&manual, https)
+}

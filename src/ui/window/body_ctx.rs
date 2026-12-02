@@ -1,19 +1,25 @@
 //! The message body's menu in the window (v29-bodymenu): a right-click (or Shift+F10, the Menu
 //! key) in the message opens the app's own menu at the pointer, with what was under it
-//! (`ui/body_menu.rs` builds the rows from the page's validated report).
+//! (`ui/body_menu.rs` builds the rows from the page's validated report). With nothing special
+//! under the pointer (no link, picture or selection) the message's own actions follow (the
+//! message menu's rows, `message_menu_items`), in a page and in a plain-text body alike.
 //!
 //! It is the window's menu (`Shell.menu`, `Pick::Body`): the same rows, shadow and fade as the
 //! other right-click menus, and the page is parked under it with its still, as under any popup.
 //! The menu takes the keyboard while it is up; when it goes without a choice, or after a copy,
 //! the page gets it back (if it had it).
 //!
+//! A report counts only for the page on screen now: its show is the latest one asked for and
+//! revealed, and the reader still shows the message it was opened on; a command checks that
+//! again, so a menu of message A never acts with message B's state.
+//!
 //! Pages: [`BodyPage::Reader`] is the reader's page; [`BodyPage::Card`] is for the conversation
-//! view's per-message pages (v29-thread), which wire their slot, script and focus here
+//! view's per-message pages (v29-thread), which wire their slot, show, script and focus here
 //! (`body_page_*`, the `Card` arms).
 //!
 //! Links go the way a click goes (`WebEvent::Link`: `webview::link_action`, nothing while the
-//! message's links are off). A remote picture is fetched only when the message's remote content
-//! loads (it is on screen already); a blocked one is never fetched.
+//! message's links are off; the rows say so). A remote picture is fetched only when the
+//! message's remote content loads (it is on screen already); a blocked one is never fetched.
 use super::*;
 use crate::ui::actions::Kind;
 use crate::ui::body_menu::{self as bm, BodyCmd, BodyPage, Hit, ImgSrc, Link};
@@ -27,6 +33,12 @@ fn name_of(text: &str, address: &str) -> String {
     let ok = !t.is_empty() && t.len() <= 80 && !t.eq_ignore_ascii_case(address) && (1..=4).contains(&words.len())
         && words.iter().all(|w| w.chars().next().is_some_and(char::is_uppercase) && w.chars().all(|c| c.is_alphabetic() || matches!(c, '.' | '-' | '\'')));
     if ok { words.join(" ") } else { String::new() }
+}
+
+/// Whether a report is of the page on screen now: its show is the latest asked for (`latest`),
+/// that show is revealed, and the view agrees (`view`, the view's own latest show).
+pub(super) fn report_current(seq: u64, latest: u64, revealed: u64, view: u64) -> bool {
+    seq != 0 && seq == latest && revealed == latest && view == latest
 }
 
 impl Shell {
@@ -44,12 +56,18 @@ impl Shell {
         }
     }
 
-    /// The report is of the page on screen now (not of one it replaced).
-    fn body_page_current(&self, page: &BodyPage, hit: &Hit) -> bool {
+    /// The show on screen in the page, when it is the latest one asked for (None while the next
+    /// message's page is loading, or on another page).
+    fn body_page_show(&self, page: &BodyPage) -> Option<u64> {
         match page {
-            BodyPage::Reader => hit.seq != 0 && hit.seq == self.rx.revealed,
-            // v29-thread: the card's show number
-            BodyPage::Card(_) => false,
+            BodyPage::Reader => {
+                let view = self.web.as_ref().map(|w| w.seq()).unwrap_or(0);
+                // the reader shows the message the page is of (not the next one, loading)
+                let same = self.rx.msg.as_ref().and_then(|m| m["id"].as_str()) == self.reader.guard.current();
+                (same && report_current(self.rx.seq, self.rx.seq, self.rx.revealed, view)).then_some(self.rx.seq)
+            }
+            // v29-thread: the card's latest show, once revealed
+            BodyPage::Card(_) => None,
         }
     }
 
@@ -58,6 +76,28 @@ impl Shell {
         match page {
             BodyPage::Reader => self.rx.msg.as_ref().map(|m| m.as_ref().clone()),
             BodyPage::Card(id) => mail::email(id),
+        }
+    }
+
+    fn body_page_msg_id(&self, page: &BodyPage) -> String {
+        self.body_page_msg(page).and_then(|m| m["id"].as_str().map(String::from)).unwrap_or_default()
+    }
+
+    /// The message's links are off (reported as phishing).
+    fn body_page_links_off(&self, page: &BodyPage) -> bool {
+        match page {
+            BodyPage::Reader => crate::mailview::links_off(),
+            // v29-thread: the card's own state
+            BodyPage::Card(_) => true,
+        }
+    }
+
+    /// The message's remote content loads.
+    fn body_page_remote(&self, page: &BodyPage) -> bool {
+        match page {
+            BodyPage::Reader => crate::current_state().is_some_and(|s| s.2),
+            // v29-thread: the card's own state
+            BodyPage::Card(_) => false,
         }
     }
 
@@ -78,17 +118,27 @@ impl Shell {
         }
     }
 
+    /// The menu's page still shows what it was opened on (the same show and message; a text body:
+    /// the same message).
+    fn body_still(&self, page: &BodyPage) -> bool {
+        let Some((seq, id)) = self.body.at.clone() else { return false };
+        if self.body_page_msg_id(page) != id { return false; }
+        self.body.native || self.body_page_show(page) == Some(seq)
+    }
+
     // ---------------- opening ----------------
 
-    /// A page reported a right-click (or Shift+F10, the Menu key): its menu at the point.
+    /// A page reported a right-click (or Shift+F10, the Menu key): its menu at the point. A report
+    /// of a page that is not the latest one on screen (the next message is loading) opens nothing.
     pub(crate) fn body_hit(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit) {
         self.body.seen = Some(hit.clone());
-        if self.menu.is_some() || self.modal_open() || self.signed_out() || !self.body_page_current(&page, &hit) { return; }
+        if self.menu.is_some() || self.modal_open() || self.signed_out() || self.body_page_show(&page) != Some(hit.seq) { return; }
         let Some(slot) = self.body_page_slot(&page) else { return };
         let at = (slot.x + hit.x.min(slot.w), slot.y + hit.y.min(slot.h));
-        let ctx = bm::Ctx { remote_allowed: crate::current_state().is_some_and(|s| s.2), can_answer: self.body_page_msg(&page).is_some() };
+        let ctx = bm::Ctx { remote_allowed: self.body_page_remote(&page), can_answer: self.body_page_msg(&page).is_some(), links_off: self.body_page_links_off(&page) };
         let refocus = self.rx.web_focus;
-        self.body_open(cx, page, hit, at, ctx, false, refocus);
+        let seq = hit.seq;
+        self.body_open(cx, page, hit, at, ctx, false, refocus, seq);
     }
 
     /// The text of a plain-text message (drawn by the reader, not in a page): its menu.
@@ -96,30 +146,40 @@ impl Shell {
         if self.menu.is_some() { return; }
         let hit = Hit::text(self.reader.body.selected_text(), keyboard);
         self.body.seen = Some(hit.clone());
-        let ctx = bm::Ctx { remote_allowed: false, can_answer: self.rx.msg.is_some() };
-        self.body_open(cx, BodyPage::Reader, hit, at, ctx, true, false);
+        let ctx = bm::Ctx { remote_allowed: false, can_answer: self.rx.msg.is_some(), links_off: crate::mailview::links_off() };
+        self.body_open(cx, BodyPage::Reader, hit, at, ctx, true, false, 0);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn body_open(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: (f32, f32), ctx: bm::Ctx, native: bool, refocus: bool) {
+    fn body_open(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: (f32, f32), ctx: bm::Ctx, native: bool, refocus: bool, seq: u64) {
         let rows = bm::entries(&hit, ctx);
         if rows.is_empty() { return; }
-        self.body.rows = rows.iter().map(|e| (e.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), e.enabled)).collect();
-        let items: Vec<Item<Pick>> = rows.into_iter().map(|e| {
+        let mut items: Vec<MarkedItem<Pick>> = rows.into_iter().map(|e| {
             let mut it = Item::new(Pick::Body(e.cmd), e.label).icon(e.icon).enabled(e.enabled);
             if !e.hint.is_empty() { it = it.hint(e.hint); }
             if e.sep { it = it.sep(); }
-            it
+            it.into()
         }).collect();
-        let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(220.0);
+        // nothing special under the pointer: the message's own actions under Select all
+        let id = self.body_page_msg_id(&page);
+        let ids: Vec<String> = if id.is_empty() { Vec::new() } else { vec![id.clone()] };
+        let first_msg = items.len();
+        if bm::plain(&hit) && !ids.is_empty() {
+            if let Some(more) = self.message_menu_items(&ids, false) { items.extend(more); }
+        }
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
+        if let Some(it) = m.items.get_mut(first_msg) { it.separator_before = true; }
         m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for.clear();
+        self.body.rows = m.items.iter().map(|i| (i.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), i.enabled)).collect();
+        self.rx.menu_for = ids;
         self.menu = Some(m);
         self.body.open = Some((page.clone(), hit));
+        self.body.at = Some((seq, id));
         self.body.native = native;
         self.body.refocus = refocus;
-        // the menu has the keyboard (its arrows, Enter, Escape); the page gets it back after
-        if !native && refocus { self.body_page_focus(&page, false); }
+        // the menu has the keyboard (its arrows, Enter, Escape), never the page under it; the
+        // page gets it back after if it had it
+        if !native { self.body_page_focus(&page, false); }
         self.focus.focus(Fid::Reader);
         cx.request_redraw_all();
     }
@@ -140,12 +200,23 @@ impl Shell {
         }
     }
 
+    /// A row of another kind was chosen in the body's menu (one of the message's actions): the
+    /// menu is done, and the keyboard goes where that action takes it.
+    pub(super) fn body_other_pick(&mut self, a: &Pick) {
+        if !matches!(a, Pick::Body(_)) && self.body.open.take().is_some() {
+            self.body.refocus = false;
+            self.body.native = false;
+            self.body.at = None;
+        }
+    }
+
     /// After every event: the body's menu went without a choice (Escape, a click beside it): the
     /// page gets the keyboard back; another menu took its place: it is forgotten.
     pub(super) fn body_after(&mut self, _cx: &mut Cx<'_, Msg>) {
         if self.body.open.is_none() { return; }
         if self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i.id, Pick::Body(_)))) { return; }
         let Some((page, _)) = self.body.open.take() else { return };
+        self.body.at = None;
         let refocus = std::mem::take(&mut self.body.refocus) && !std::mem::take(&mut self.body.native);
         if self.menu.is_none() && refocus && self.body_page_slot(&page).is_some() { self.body_page_focus(&page, true); }
     }
@@ -154,22 +225,32 @@ impl Shell {
 
     pub(super) fn body_chose(&mut self, cx: &mut Cx<'_, Msg>, c: BodyCmd) {
         let Some((page, hit)) = self.body.open.take() else { return };
+        // the page moved on (another message, another show) while the menu was up: nothing acts
+        if !self.body_still(&page) {
+            self.body.at = None;
+            self.body.native = false;
+            self.body.refocus = false;
+            self.body.last = "stale".into();
+            self.status = "The message changed: open the menu again.".into();
+            return cx.request_redraw_all();
+        }
+        let at = self.body.at.take();
         let native = std::mem::take(&mut self.body.native);
         let refocus = std::mem::take(&mut self.body.refocus) && c.stays() && !native;
         let link = hit.link.clone();
+        let links_off = self.body_page_links_off(&page);
         match &c {
             BodyCmd::Copy => {
                 let note = if hit.cut { Some(format!("Copied the first {} characters of the selection.", bm::MAX_SEL)) } else { None };
                 self.body_copy(&hit.selection, note);
             }
-            BodyCmd::ReplyQuote | BodyCmd::Reply | BodyCmd::ReplyAll | BodyCmd::Forward => {
+            BodyCmd::ReplyQuote => {
                 let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".into(); return cx.request_redraw_all() };
-                let kind = match c { BodyCmd::ReplyAll => Kind::ReplyAll, BodyCmd::Forward => Kind::Forward, _ => Kind::Reply };
-                if c == BodyCmd::ReplyQuote { crate::compose::quote_only_next(Some(&hit.selection)); }
-                self.compose_answer(cx, kind, &m);
+                crate::compose::quote_only_next(Some(&hit.selection));
+                self.compose_answer(cx, Kind::Reply, &m);
                 // a reply that could not start (a draft is saving) does not keep the quote for the next
                 crate::compose::quote_only_next(None);
-                self.body.last = format!("{} {}", kind.label(), if c == BodyCmd::ReplyQuote { "quoting the selection" } else { "" }).trim().to_string();
+                self.body.last = "Reply quoting the selection".into();
             }
             BodyCmd::Search => {
                 if let Some(q) = bm::search_query(&hit.selection) {
@@ -190,58 +271,105 @@ impl Shell {
                     self.web_event(cx, WebEvent::Link(u));
                 }
             }
-            BodyCmd::CopyLink => if let Some(Link::Web(u)) = &link { self.body_copy(u, None); },
+            BodyCmd::CopyLink => if let Some(Link::Web(u)) = &link {
+                if links_off { self.status = "The links of this message are turned off.".into(); } else { self.body_copy(u, None); }
+            },
             BodyCmd::CopyLinkText => self.body_copy(&hit.link_text, None),
             BodyCmd::CopyAddress => if let Some(Link::Mail { address, .. }) = &link { self.body_copy(address, None); },
-            BodyCmd::AddContact => if let Some(Link::Mail { address, .. }) = &link {
+            BodyCmd::AddContact | BodyCmd::AddContactDiscard => if let Some(Link::Mail { address, .. }) = &link {
+                // a contact being edited is not replaced without asking
+                let editing = self.contacts.page.as_ref().is_some_and(|p| p.editing());
+                if editing && c == BodyCmd::AddContact {
+                    self.body_ask_discard(cx, page, hit.clone(), at);
+                    return;
+                }
                 let name = name_of(&hit.link_text, address);
                 self.open_contacts();
                 if let Some(p) = self.contacts.page.as_mut() { p.start_new_for(&name, address); }
                 self.body.last = format!("add contact {address} name={name}");
             },
             BodyCmd::CopyImageAddress => if let Some(ImgSrc::Remote(u)) = hit.image.as_ref().map(|i| &i.src) { self.body_copy(u, None); },
-            BodyCmd::CopyImage | BodyCmd::SaveImage => self.body_image(&hit, c == BodyCmd::SaveImage),
+            BodyCmd::CopyImage | BodyCmd::SaveImage => self.body_image(&page, &hit, c == BodyCmd::SaveImage),
+            BodyCmd::Dismiss => self.body.last = "cancelled".into(),
         }
         if refocus && self.body_page_slot(&page).is_some() { self.body_page_focus(&page, true); }
         cx.request_redraw_all();
     }
 
+    /// "A contact is being edited": discard it and add this address, or keep it.
+    fn body_ask_discard(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: Option<(u64, String)>) {
+        let (x, y) = self.pointer;
+        let items: Vec<MarkedItem<Pick>> = vec![
+            Item::new(Pick::Body(BodyCmd::AddContactDiscard), "A contact is being edited").heading(),
+            Item::new(Pick::Body(BodyCmd::AddContactDiscard), "&Discard it and add this address").icon(icons::USER).danger(),
+            Item::new(Pick::Body(BodyCmd::Dismiss), "Cancel").icon(icons::CROSS).hint("Esc").into(),
+        ];
+        let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(260.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(m);
+        self.body.open = Some((page, Hit { link_text: String::new(), ..hit }));
+        self.body.at = at;
+        self.body.refocus = false;
+        self.body.last = "ask: a contact is being edited".into();
+        cx.request_redraw_all();
+    }
+
     fn body_copy(&mut self, text: &str, note: Option<String>) {
+        if text.is_empty() { return; }
         let ok = bm::copy_text(text);
         self.body.last = if ok { format!("copied {} chars", text.chars().count()) } else { "copy failed".into() };
         self.status = if ok { note.unwrap_or_else(|| "Copied".into()) } else { "Could not copy to the clipboard.".into() };
     }
 
     /// Copy image, Save image as: an inline picture's bytes, or a remote one fetched on a worker
-    /// (only when the message's remote content loads: a blocked picture is never fetched).
-    fn body_image(&mut self, hit: &Hit, save: bool) {
+    /// (only when the message's remote content loads: a blocked picture is never fetched). The
+    /// type is the bytes' own; the save dialog is asked once the bytes are here, with that type.
+    fn body_image(&mut self, page: &BodyPage, hit: &Hit, save: bool) {
         let Some(img) = hit.image.clone() else { return };
-        if !bm::image_ready(&img, crate::current_state().is_some_and(|s| s.2)) {
+        if !bm::image_ready(&img, self.body_page_remote(page)) {
             self.status = "This picture is not loaded: its remote content is blocked.".into();
             self.body.last = "image blocked".into();
             return;
         }
-        let guess = match &img.src {
-            ImgSrc::Data { mime, .. } => bm::image_ext(mime).unwrap_or("png"),
-            ImgSrc::Remote(u) => u.split(['?', '#']).next().and_then(|p| p.rsplit_once('.')).and_then(|(_, e)| bm::image_ext(&format!("image/{}", e.to_ascii_lowercase()))).unwrap_or("png"),
-        };
-        let path = if save {
-            match crate::automation::save_file(&bm::image_name(&img.src, guess), "Image", &[guess]) {
-                Some(p) => Some(p),
-                None => { self.body.last = "save cancelled".into(); return; }
-            }
-        } else { None };
         let src = img.src.clone();
+        let done = move |sh: &mut Shell, res: Result<(Vec<u8>, &'static str), String>| {
+            let (bytes, ext) = match res { Ok(b) => b, Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not get the picture: {e}"); return; } };
+            if save { sh.body_save_image(&src, bytes, ext); } else { sh.body_copy_image(bytes); }
+        };
+        match &img.src {
+            ImgSrc::Data { b64, .. } => { let r = bm::data_bytes(b64); done(self, r); }
+            ImgSrc::Remote(u) => {
+                let u = u.clone();
+                self.body.last = "fetching the picture".into();
+                std::thread::spawn(move || {
+                    let r = bm::fetch_image(&u);
+                    post::hop(move |sh, cx| { done(sh, r); cx.request_redraw_all(); });
+                });
+            }
+        }
+    }
+
+    fn body_save_image(&mut self, src: &ImgSrc, bytes: Vec<u8>, ext: &'static str) {
+        let Some(path) = crate::automation::save_file(&bm::image_name(src, ext), "Image", &[ext]) else { self.body.last = "save cancelled".into(); return };
         std::thread::spawn(move || {
-            let bytes = match &src { ImgSrc::Data { mime, b64 } => bm::data_bytes(mime, b64), ImgSrc::Remote(u) => bm::fetch_image(u) };
-            let res = bytes.and_then(|(b, _)| match &path {
-                Some(p) => crate::platform::save_from_internet(p, &b).map(|()| format!("Saved {}", p.display())).map_err(|e| e.to_string()),
-                None => bm::decode_rgba(&b).and_then(|(w, h, px)| bm::copy_image(w, h, px)).map(|()| "Image copied".to_string()),
-            });
+            let res = crate::platform::save_from_internet(&path, &bytes).map(|()| format!("Saved {}", path.display())).map_err(|e| e.to_string());
             post::hop(move |sh, cx| {
                 match res {
                     Ok(said) => { sh.body.last = said.to_lowercase(); sh.status = said; }
-                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not {} the picture: {e}", if save { "save" } else { "copy" }); }
+                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not save the picture: {e}"); }
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    fn body_copy_image(&mut self, bytes: Vec<u8>) {
+        std::thread::spawn(move || {
+            let res = bm::decode_rgba(&bytes).and_then(|(w, h, px)| bm::copy_image(w, h, px));
+            post::hop(move |sh, cx| {
+                match res {
+                    Ok(()) => { sh.body.last = "image copied".into(); sh.status = "Image copied".into(); }
+                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not copy the picture: {e}"); }
                 }
                 cx.request_redraw_all();
             });
@@ -282,7 +410,7 @@ impl Shell {
                 let Some(m) = self.menu.as_ref() else { return "no menu".into() };
                 let found = m.items.iter().find(|i| i.label.replace('&', "").starts_with(arg)).map(|i| (i.id.clone(), i.enabled));
                 match found {
-                    Some((id @ Pick::Body(_), true)) => { self.menu_chose(cx, id); format!("ok {}", self.body.last) }
+                    Some((id, true)) => { self.menu_chose(cx, id); format!("ok {}", self.body.last) }
                     Some((_, false)) => "disabled".into(),
                     _ => format!("no row {arg}"),
                 }
@@ -295,15 +423,18 @@ impl Shell {
         let ours = self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i.id, Pick::Body(_))));
         let hit = self.body.seen.as_ref().map(|h| json!({
             "seq": h.seq, "x": h.x, "y": h.y, "keyboard": h.keyboard, "selection": h.selection.chars().take(200).collect::<String>(),
-            "selection_chars": h.selection.chars().count(), "cut": h.cut,
-            "link": h.link.as_ref().map(|l| match l { Link::Web(u) => json!({"web": u}), Link::Mail { url, address } => json!({"mail": url, "address": address}) }),
+            "selection_chars": h.selection.chars().count(), "cut": h.cut, "partial": h.partial,
+            "link": h.link.as_ref().map(|l| match l { Link::Web(u) => json!({"web": u}), Link::Mail { url, address, more, .. } => json!({"mail": url, "address": address, "more": more}) }),
             "link_text": h.link_text, "quoted": h.quoted,
             "image": h.image.as_ref().map(|i| json!({"src": match &i.src { ImgSrc::Data { mime, b64 } => format!("data:{mime} ({} chars)", b64.len()), ImgSrc::Remote(u) => u.clone() }, "loaded": i.loaded})),
         }));
+        let rows: Vec<Value> = self.menu.as_ref().filter(|_| ours)
+            .map(|m| m.items.iter().map(|i| json!({"label": i.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), "enabled": i.enabled, "hint": i.hint})).collect())
+            .unwrap_or_else(|| self.body.rows.iter().map(|(l, on)| json!({"label": l, "enabled": on})).collect());
         json!({
             "open": ours,
             "menu_rect": self.menu.as_ref().filter(|_| ours).map(|m| { let r = m.rect(); [r.x, r.y, r.w, r.h] }),
-            "rows": self.body.rows.iter().map(|(l, on)| json!({"label": l, "enabled": on})).collect::<Vec<_>>(),
+            "rows": rows,
             "hit": hit,
             "native": self.body.native,
             "refocus": self.body.refocus,
@@ -311,6 +442,7 @@ impl Shell {
             "links": self.rx.links,
             "status": self.status,
             "web_focus": self.rx.web_focus,
+            "seq": self.rx.seq,
             "revealed": self.rx.revealed,
             "slot": self.body_page_slot(&BodyPage::Reader).map(|r| [r.x, r.y, r.w, r.h]),
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
@@ -320,7 +452,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::name_of;
+    use super::{name_of, report_current};
 
     #[test]
     fn a_link_text_is_a_name_only_when_it_looks_like_one() {
@@ -330,5 +462,16 @@ mod tests {
         assert_eq!(name_of("", "e@example.net"), "");
         assert_eq!(name_of("Click Here Now Please Today", "e@example.net"), "");
         assert_eq!(name_of("Mary-Jane O'Neil", "m@example.net"), "Mary-Jane O'Neil");
+    }
+
+    /// While message B's page loads, message A's page (still revealed) takes right-clicks: its
+    /// reports are of show 4 while show 5 is asked for, and open nothing.
+    #[test]
+    fn only_the_latest_revealed_show_opens_a_menu() {
+        assert!(report_current(4, 4, 4, 4));
+        assert!(!report_current(4, 5, 4, 5), "B asked for, A still revealed");
+        assert!(!report_current(5, 5, 4, 5), "B not revealed yet");
+        assert!(!report_current(4, 4, 4, 5), "the view has moved on");
+        assert!(!report_current(0, 0, 0, 0));
     }
 }

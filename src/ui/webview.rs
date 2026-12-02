@@ -180,7 +180,7 @@ mod imp {
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     };
     use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationStartingEventHandler};
@@ -246,6 +246,11 @@ mod imp {
             let mut t = 0i64;
             c4.add_DownloadStarting(&dl, &mut t)?;
             core.Settings()?.SetAreDefaultContextMenusEnabled(false)?;
+            // the page's user agent: a picture the body menu fetches again goes out as the page did
+            if let Ok(s2) = core.Settings()?.cast::<ICoreWebView2Settings2>() {
+                let mut ua = PWSTR::null();
+                if s2.UserAgent(&mut ua).is_ok() { crate::ui::body_menu::set_user_agent(&take_pwstr(ua)); }
+            }
         }
         Ok(())
     }
