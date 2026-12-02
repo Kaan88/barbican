@@ -126,12 +126,13 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
     out
 }
 
-/// After a desktop setting changed (Settings page).
-pub fn setting_changed(key: &str, on: bool) -> Result<(), String> {
+/// After a desktop setting changed. `by_user`: the user flipped its toggle on the Settings page
+/// (only then may Start at login undo a Startup apps "off"); false for an import or a reset.
+pub fn setting_changed(key: &str, on: bool, by_user: bool) -> Result<(), String> {
     match key {
         "desktop.startAtLogin" => {
             let plan = platform::autostart_plan(on, &platform::launcher_path());
-            platform::apply_autostart(&plan)?;
+            platform::apply_autostart(&plan, by_user)?;
         }
         "desktop.updateChannel" | "desktop.autoUpdate" if on && updater::enabled() => updater::check(true),
         _ => {}

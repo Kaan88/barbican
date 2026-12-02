@@ -441,13 +441,13 @@ pub fn autostart_active() -> bool {
 }
 
 /// Write the plan. Only ever called from the user's own toggle in Settings.
-pub fn apply_autostart(plan: &Autostart) -> Result<(), String> {
+pub fn apply_autostart(plan: &Autostart, by_user: bool) -> Result<(), String> {
     match plan {
         Autostart::WindowsRun { name, command } => {
             #[cfg(windows)]
-            { win::set_run_value(name, command.as_deref()) }
+            { win::set_run_value(name, command.as_deref(), by_user) }
             #[cfg(not(windows))]
-            { let _ = (name, command); Err("not on Windows".into()) }
+            { let _ = (name, command, by_user); Err("not on Windows".into()) }
         }
         Autostart::DesktopFile { path, contents } => match contents {
             Some(c) => {

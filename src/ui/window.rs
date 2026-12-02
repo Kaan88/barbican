@@ -2979,7 +2979,10 @@ impl Shell {
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
-        if !self.selection_bar() { self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0)); }
+        if !self.selection_bar() {
+            self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+            self.draw_retention_note(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+        }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let (px, py) = self.content_pointer();

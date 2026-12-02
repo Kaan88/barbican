@@ -46,8 +46,9 @@ pub enum Ask {
     Empty(String),
     Delete(String),
     TagDelete(String),
-    /// The first deletion under a Trash or Junk retention setting (`retention`).
-    Retention(crate::retention::Plan),
+    /// Turning Trash or Junk retention on (role, days): deleting for good from then on. Asked only
+    /// after the user's own act (the setting changed in Settings, the folder note's "Turn on").
+    Retention(String, i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
+    ask_at: Option<std::time::Instant>,
     ask_hover: Option<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
@@ -78,6 +81,24 @@ pub struct FolderUi {
 
 /// The confirm dialog's width.
 const ASK_W: f32 = 420.0;
+/// How long a question that deletes for good takes no input after it comes up (a press or key
+/// meant for what was there before must not answer it).
+pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A question whose yes cannot be undone and that the user did not ask for by that very press
+/// (retention): Enter is Cancel, Cancel is the default, input settles first, a double click's
+/// second press is nothing.
+fn careful(a: &Ask) -> bool { matches!(a, Ask::Retention(..)) }
+
+/// What a key or press does to a careful question: None = nothing.
+pub fn careful_answer(enter: bool, escape: bool, settled: bool, clicks: u32, on_yes: bool, on_no: bool) -> Option<bool> {
+    if !settled { return None; }
+    if enter || escape { return Some(false); }
+    if clicks > 1 { return None; }
+    if on_yes { return Some(true); }
+    if on_no { return Some(false); }
+    None
+}
 
 impl Shell {
     // ---------------- menus ----------------
@@ -353,8 +374,9 @@ impl Shell {
 
     // ---------------- the confirm dialog ----------------
 
-    fn ask_open(&mut self, a: Ask) {
+    pub(super) fn ask_open(&mut self, a: Ask) {
         self.fm.ask = Some(a);
+        self.fm.ask_at = Some(std::time::Instant::now());
         self.fm.ask_hover = None;
     }
 
@@ -373,15 +395,15 @@ impl Shell {
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
-            Ask::Retention(p) => { let (t, x) = crate::retention::question(p); (t, x, "Delete") }
+            Ask::Retention(role, days) => { let (t, x) = crate::retention::question(role, *days); (t, x, "Turn on") }
         }
     }
 
     /// The dialog's answer.
     fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
-        // retention keeps the answer either way (No: nothing goes until the setting changes)
-        if let Ask::Retention(p) = a { return self.retention_answer(cx, p, yes); }
+        // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
+        if let Ask::Retention(role, days) = a { return self.retention_answer(cx, &role, days, yes); }
         if !yes { return cx.request_redraw_all(); }
         match a {
             Ask::Empty(id) => {
@@ -407,7 +429,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
-            Ask::Retention(_) => {}
+            Ask::Retention(..) => {}
             Ask::TagDelete(id) => {
                 let mut defs = crate::tags::defs();
                 match crate::tags::remove(&mut defs, &id) {
@@ -440,8 +462,11 @@ impl Shell {
         let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, 32.0);
         let cw = overlay::dialog_button_w(p, "Cancel");
         let cancel = Rect::new(ok.x - 8.0 - cw, by, cw, 32.0);
-        overlay::draw_dialog_button(p, &pal, cancel, "Cancel", false, self.fm.ask_hover == Some(AskHit::No), false);
-        overlay::draw_dialog_button(p, &pal, ok, yes, true, self.fm.ask_hover == Some(AskHit::Yes), false);
+        // a careful question: Cancel is the default (the accent button, with the keyboard's ring)
+        let safe = careful(&a);
+        overlay::draw_dialog_button(p, &pal, cancel, "Cancel", safe, self.fm.ask_hover == Some(AskHit::No), false);
+        overlay::draw_dialog_button(p, &pal, ok, yes, !safe, self.fm.ask_hover == Some(AskHit::Yes), false);
+        if safe { focus::draw_ring(p, &pal, cancel, self.m.radius); }
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -450,6 +475,27 @@ impl Shell {
     /// The sidebar menus' turn at an event, before the window's own handling: the confirm dialog
     /// (modal), the rename field (it has the keyboard), a mail drag. True: taken.
     pub(super) fn folder_ui_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.fm.ask.as_ref().is_some_and(careful) {
+            let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+            let settled = self.fm.ask_at.is_none_or(|t| t.elapsed() >= ASK_SETTLE);
+            let answer = match event {
+                Event::PointerMove { x, y } => {
+                    let h = hit(self, *x, *y);
+                    if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
+                    None
+                }
+                Event::Press { x, y, button: Button::Left, clicks, .. } => {
+                    let h = hit(self, *x, *y);
+                    careful_answer(false, false, settled, *clicks, h == Some(AskHit::Yes), h == Some(AskHit::No))
+                }
+                Event::Key(k) if !k.repeat => careful_answer(k.name == Some(KeyName::Enter), k.name == Some(KeyName::Escape), settled, 1, false, false),
+                Event::Key(_) | Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => None,
+                _ => return false,
+            };
+            if let Some(yes) = answer { self.ask_answer(cx, yes); }
+            cx.request_redraw_all();
+            return true;
+        }
         if self.fm.ask.is_some() {
             let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
             match event {
@@ -707,4 +753,25 @@ fn name_taken(parent: Option<&str>, name: &str, except: Option<&str>) -> Option<
     let taken = mail::mailboxes().iter().any(|m| m["parentId"].as_str() == parent && m["id"].as_str() != except
         && m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
     taken.then(|| "A folder with that name is already there.".to_string())
+}
+
+#[cfg(test)]
+mod careful_tests {
+    use super::*;
+
+    #[test]
+    fn a_question_that_deletes_for_good_is_hard_to_answer_yes_by_accident() {
+        // before it has settled: nothing, not even its own buttons
+        assert_eq!(careful_answer(true, false, false, 1, false, false), None);
+        assert_eq!(careful_answer(false, false, false, 1, true, false), None);
+        // Enter is Cancel, Escape is Cancel (and nothing is kept: `retention_answer`)
+        assert_eq!(careful_answer(true, false, true, 1, false, false), Some(false));
+        assert_eq!(careful_answer(false, true, true, 1, false, false), Some(false));
+        // a double click's second press is nothing; a single click on yes is yes
+        assert_eq!(careful_answer(false, false, true, 2, true, false), None);
+        assert_eq!(careful_answer(false, false, true, 1, true, false), Some(true));
+        assert_eq!(careful_answer(false, false, true, 1, false, true), Some(false));
+        assert_eq!(careful_answer(false, false, true, 1, false, false), None);
+        assert!(careful(&Ask::Retention("trash".into(), 30)) && !careful(&Ask::Empty("t".into())));
+    }
 }

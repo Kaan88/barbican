@@ -94,8 +94,9 @@ impl Shell {
 
     // ---------------- Trash and Junk retention ----------------
 
-    /// Deletes what Trash and Junk retention says is due (`retention`, on a worker), at most
-    /// every [`RETENTION_EVERY`]; the first time under a setting it asks.
+    /// Deletes what Trash and Junk retention says is due where the user turned it on here
+    /// (`retention`, on a worker), at most every [`RETENTION_EVERY`]. It never asks anything:
+    /// turning it on is the user's own act (`retention_set_here`, `retention_offer`).
     pub(super) fn retention_check(&mut self) {
         let Session::Live { client, .. } = &self.session else { return };
         if self.retention_at.is_some_and(|t| t.elapsed() < RETENTION_EVERY) { return; }
@@ -103,55 +104,69 @@ impl Shell {
         let c = client.clone();
         std::thread::spawn(move || {
             let prefs = settings::Settings::load();
+            let consent = crate::retention::consent();
             let now = chrono::Utc::now().timestamp();
-            let Ok(plans) = crate::retention::scan(&c, &prefs, now) else { return };
-            for p in plans {
-                match crate::retention::load(&p.account).consent(&p.role, p.days) {
-                    crate::retention::Consent::Yes => Self::retention_delete(c.clone(), p),
-                    crate::retention::Consent::Ask => {
-                        let c = c.clone();
-                        post::hop(move |sh, cx| sh.retention_ask(cx, &c, p));
-                    }
-                    crate::retention::Consent::No => {}
+            let plans = match crate::retention::scan(&c, &prefs, &consent, now) {
+                Ok(p) => p,
+                Err(e) if e == crate::retention::CLOCK_REFUSED => {
+                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.status = e; cx.request_redraw_all(); } });
+                    return;
                 }
-            }
+                Err(_) => return,
+            };
+            for p in plans { Self::retention_delete(c.clone(), p); }
         });
     }
 
-    /// The question before the first deletion under a setting (another dialog up: asked at a
-    /// later look).
-    fn retention_ask(&mut self, cx: &mut Cx<'_, Msg>, c: &Arc<crate::jmap::Client>, p: crate::retention::Plan) {
-        if !self.is_live(c) { return; }
-        if self.fm.ask.is_some() { self.retention_at = None; return; }
-        self.fm.ask = Some(super::folder_menu::Ask::Retention(p));
-        cx.request_redraw_all();
-    }
-
-    /// The dialog's answer: kept, and with yes the messages go.
-    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, p: crate::retention::Plan, yes: bool) {
-        crate::retention::answer(&p, yes);
-        if !yes {
-            self.status = format!("Nothing was deleted. {} keeps its mail until the retention in Settings > Reading changes.", p.name);
-        } else if let Session::Live { client, .. } = &self.session {
-            let c = client.clone();
-            std::thread::spawn(move || Self::retention_delete(c, p));
-        }
-        cx.request_redraw_all();
-    }
-
-    /// Deletes the plan's messages (blocking: a worker) and says how many went.
+    /// Deletes the plan's messages (blocking: a worker) and says how many went and, when it
+    /// stopped early, why; the folders and the list are read again.
     fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
         let prefs = settings::Settings::load();
-        let res = crate::retention::apply(&c, &p, &prefs, chrono::Utc::now().timestamp());
+        let res = crate::retention::apply(&c, &p, &prefs, &crate::retention::consent(), chrono::Utc::now().timestamp());
         post::hop(move |sh, cx| {
             if !sh.is_live(&c) { return; }
             match res {
-                Ok(0) => {}
-                Ok(n) => { sh.status = crate::retention::said(&p, n); sh.reload_folders(); sh.sync_list(); }
+                Ok(d) if d.deleted == 0 && d.stopped.is_none() => return,
+                // nothing went for a passing reason (writes waiting, the mail moved): the next look
+                Ok(d) if d.deleted == 0 => { sh.retention_at = None; return; }
+                Ok(d) => { sh.status = crate::retention::said(&p, &d); sh.reload_folders(); sh.sync_list(); }
                 Err(e) => sh.status = format!("Old mail in {} could not be deleted: {e}", p.name),
             }
             cx.request_redraw_all();
         });
+    }
+
+    /// The days of `role` were set in mdmail's Settings: 0 turns deleting off at once; a number
+    /// that is not the one the user said yes to asks (Cancel by default).
+    pub(super) fn retention_set_here(&mut self, cx: &mut Cx<'_, Msg>, role: &str) {
+        let days = crate::retention::days_for(&settings::Settings::load(), role);
+        if days == 0 { crate::retention::set_consent(role, None); return cx.request_redraw_all(); }
+        if crate::retention::consent().get(role) == Some(&days) { return; }
+        // another number than the one said yes to: off until this one gets its yes
+        crate::retention::set_consent(role, None);
+        self.ask_open(super::folder_menu::Ask::Retention(role.to_string(), days));
+        cx.request_redraw_all();
+    }
+
+    /// The Trash / Junk note's "Turn on": the same question.
+    pub(super) fn retention_offer(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some((role, crate::retention::Note::Offer(days))) = self.retention_note() else { return };
+        self.ask_open(super::folder_menu::Ask::Retention(role.to_string(), days));
+        cx.request_redraw_all();
+    }
+
+    /// The answer: yes turns deleting on for these days (and looks now); no keeps nothing.
+    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, role: &str, days: i64, yes: bool) {
+        let name = crate::retention::name_of(role);
+        if yes && crate::retention::days_for(&settings::Settings::load(), role) == days {
+            crate::retention::set_consent(role, Some(days));
+            self.status = format!("{name} retention is on: messages there longer than {days} {} are deleted when mdmail syncs.", if days == 1 { "day" } else { "days" });
+            self.retention_at = None;
+            self.retention_check();
+        } else {
+            self.status = format!("Nothing is deleted from {name}. Its note offers this again.");
+        }
+        cx.request_redraw_all();
     }
 
     // ---------------- mailto: links ----------------

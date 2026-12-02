@@ -51,6 +51,10 @@ pub fn send(e: &Endpoint, url: &str) -> bool {
     let mut r = BufReader::new(s);
     let mut hello = String::new();
     if r.read_line(&mut hello).is_err() || hello.trim() != e.greet { return false; }
+    // it is our mdmail: its window may come to the front (this launch is the user's click and
+    // hands that right on); never whatever else holds a stale port
+    #[cfg(windows)]
+    crate::platform::win::allow_foreground(e.pid);
     let _ = r.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
     if writeln!(w, "{}\n{}", e.token, url.replace(['\r', '\n'], "")).is_err() { return false; }
     let mut line = String::new();
@@ -59,11 +63,7 @@ pub fn send(e: &Endpoint, url: &str) -> bool {
 
 /// Hand `url` to a running mdmail; true when one took it (this process can exit).
 pub fn forward(url: &str) -> bool {
-    let Some(e) = read_endpoint() else { return false };
-    // the running window may come to the front: this launch (the user's click) hands it the right
-    #[cfg(windows)]
-    crate::platform::win::allow_foreground(e.pid);
-    send(&e, url)
+    read_endpoint().is_some_and(|e| send(&e, url))
 }
 
 /// 128 random bits as hex; None when the system has no randomness to give (then this

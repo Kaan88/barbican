@@ -181,11 +181,17 @@ fn read_binary(key: &str, value: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Write (Some) or remove (None) the Run value. Only from the user's own toggle. Turned on, a
-/// Startup apps switch the user had turned off goes too: the toggle is the newer word.
-pub fn set_run_value(name: &str, command: Option<&str>) -> Result<(), String> {
-    set_string_in(RUN_KEY, name, command)?;
-    if command.is_some() { delete_value(STARTUP_APPROVED, name)?; }
+/// Write (Some) or remove (None) the Run value. `by_user`: the user just turned the toggle on,
+/// so a Startup apps "off" they had set goes too (the toggle is the newer word); a settings
+/// import or anything else leaves that choice alone.
+pub fn set_run_value(name: &str, command: Option<&str>, by_user: bool) -> Result<(), String> {
+    set_run_in(RUN_KEY, STARTUP_APPROVED, name, command, by_user)
+}
+
+/// [`set_run_value`] on given keys (tests use throwaway ones).
+fn set_run_in(run: &str, approved: &str, name: &str, command: Option<&str>, by_user: bool) -> Result<(), String> {
+    set_string_in(run, name, command)?;
+    if command.is_some() && by_user { delete_value(approved, name)?; }
     Ok(())
 }
 
@@ -356,6 +362,30 @@ mod tests {
         super::set_string_in(&key, "mdmail", None).unwrap();
         let k = super::wide(&key);
         unsafe { let _ = super::RegDeleteKeyW(super::HKEY_CURRENT_USER, PCWSTR(k.as_ptr())); }
+    }
+
+    #[test]
+    fn only_the_users_own_flip_undoes_a_startup_apps_off() {
+        // throwaway keys of this test, never the real Run / StartupApproved
+        let run = format!(r"Software\mdmail-test-run-{}", std::process::id());
+        let approved = format!(r"Software\mdmail-test-approved-{}", std::process::id());
+        let off = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let put_off = || unsafe {
+            let (k, n) = (super::wide(&approved), super::wide("mdmail"));
+            let _ = super::RegSetKeyValueW(super::HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), super::REG_BINARY.0, Some(off.as_ptr() as *const _), off.len() as u32);
+        };
+        put_off();
+        // an import (or anything but the toggle) writes the Run value and leaves the user's "off"
+        super::set_run_in(&run, &approved, "mdmail", Some("x --autostart"), false).unwrap();
+        assert!(super::read_binary(&approved, "mdmail").is_some_and(|b| super::approved_off(&b)));
+        // the user's own flip on: the "off" goes
+        super::set_run_in(&run, &approved, "mdmail", Some("x --autostart"), true).unwrap();
+        assert!(super::read_binary(&approved, "mdmail").is_none());
+        super::set_run_in(&run, &approved, "mdmail", None, true).unwrap();
+        for key in [&run, &approved] {
+            let k = super::wide(key);
+            unsafe { let _ = super::RegDeleteKeyW(super::HKEY_CURRENT_USER, PCWSTR(k.as_ptr())); }
+        }
     }
 
     #[test]

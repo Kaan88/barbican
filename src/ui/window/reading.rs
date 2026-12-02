@@ -1397,12 +1397,15 @@ impl Shell {
         let name = crate::dlnames::eml_save_name(&m);
         let Some(path) = crate::automation::save_file(&name, "Email message", &["eml"]) else { self.rx.last = "save cancelled".into(); return };
         let shown = path.display().to_string();
+        // the session the message is from: After export acts only while it is still the one shown
+        let from = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
         let done = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>, res: Result<(), String>| {
+            let same = match &from { Some(c) => sh.is_live(c), None => matches!(sh.session, Session::Demo { .. }) };
             match res {
                 Ok(()) => {
                     sh.rx.last = format!("saved {}", shown);
                     sh.status = format!("Saved {}", shown);
-                    if let Some(a) = crate::dlnames::post_export() {
+                    if let Some(a) = crate::dlnames::post_export().filter(|_| same) {
                         sh.rx.last.push_str(&format!(" then {a}"));
                         sh.act(cx, vec![id], a);
                     }

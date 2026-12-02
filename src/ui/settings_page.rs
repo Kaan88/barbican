@@ -566,7 +566,7 @@ impl Page {
         }
         // Start with Windows: registered first, so a refusal leaves the setting as it was
         if needs_system(&r.key) {
-            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true)) { self.load(); return Act::Say(e); }
+            if let Err(e) = crate::desktop::setting_changed(&r.key, v == FormValue::Bool(true), true) { self.load(); return Act::Say(e); }
         }
         let mut cfg = self.config();
         settings::with_live(|s| {
@@ -577,7 +577,7 @@ impl Page {
         // Bulwark's desktop page: autostart is registered, a channel change checks again
         let said = if r.key.starts_with("desktop.") && !needs_system(&r.key) && self.store {
             let on = !matches!(v, FormValue::Bool(false));
-            crate::desktop::setting_changed(&r.key, on).err()
+            crate::desktop::setting_changed(&r.key, on, true).err()
         } else { None };
         if let Some(e) = said { self.load(); return Act::Say(e); }
         // a change can bring rows in or take them out (Start in the tray under Start with Windows)
