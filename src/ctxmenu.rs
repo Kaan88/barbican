@@ -276,11 +276,6 @@ pub struct Moved {
     pub touched: Vec<String>,
 }
 
-/// The toast while a transfer of `n` messages runs.
-pub fn transfer_toast(n: usize, keep_original: bool) -> String {
-    format!("{} {n} message{}…", if keep_original { "Copying" } else { "Moving" }, if n == 1 { "" } else { "s" })
-}
-
 /// Copy (`keep_original`) or move `ids` into folder `spec` ("login", unit separator, mailbox id)
 /// of another account (Bulwark crossAccountMoveEmails). Resolves the rows and their accounts
 /// (`active`: the open account's client); `Transfer::run` then does the work.
@@ -394,15 +389,28 @@ pub fn reorder_update(order: &[String], id: &str, up: bool) -> Option<Value> {
     Some(Value::Object(upd))
 }
 
-/// Giving folder `fid` the role `role` ("none" for no role) takes the Inbox, Sent or Drafts role
-/// from where mail goes: the question to ask first, None when there is nothing to ask.
-pub fn role_confirm_label(list: &[Value], fid: &str, role: &str) -> Option<String> {
-    let r = Some(role).filter(|r| *r != "none");
-    if !crate::folders::role_needs_confirm(list, fid, r) { return None; }
-    let own = list.iter().find(|m| m["id"] == fid).and_then(|m| m["role"].as_str()).unwrap_or("");
-    Some(if matches!(own, "inbox" | "sent" | "drafts") && own != role {
-        format!("Take the {own} role away from this folder")
-    } else { format!("Move the {role} role here from the folder that has it") })
+/// The consequences of a role change, including displaced roles and consent that will reset.
+pub fn role_confirm_label(list: &[Value], fid: &str, role: Option<&str>, account: &str, consent: &crate::retention::Consent) -> Option<String> {
+    use crate::folders::{role_name, role_of};
+    if !crate::folders::role_needs_confirm(list, fid, role) { return None; }
+    let previous_holder = role.is_some() && list.iter().any(|m| m["id"] != fid && m["role"].as_str() == role);
+    let mut text = match (role_of(list, fid), role) {
+        (Some(old), Some(new)) => format!("Replace the {} role with {} here.", role_name(old), role_name(new)),
+        (Some(old), None) => format!("Remove the {} role from this folder.", role_name(old)),
+        (None, Some(new)) if previous_holder => format!("Move the {} role here.", role_name(new)),
+        (None, Some(new)) => format!("Give this folder the {} role.", role_name(new)),
+        (None, None) => return None,
+    };
+    if let Some(role) = role.filter(|_| previous_holder) {
+        text.push_str(&format!("\nThe previous {} folder will lose that role.", role_name(role)));
+    }
+    for role in crate::folders::changed_retention_roles(list, fid, role) {
+        if let Some(days) = consent.get(&crate::retention::consent_key(account, role)) {
+            let unit = if *days == 1 { "day" } else { "days" };
+            text.push_str(&format!("\n{} retention will turn off.\nIf re-enabled, messages in that folder will be\ndeleted after {days} {unit}.", role_name(role)));
+        }
+    }
+    Some(text)
 }
 
 /// Pin or unpin folder `fid` in the folder list.
@@ -427,14 +435,24 @@ pub fn toggle_mute(fid: &str) -> &'static str {
 
 /// Folder `fid`'s unread count mode ("fcount:" entries).
 pub fn set_count_mode(fid: &str, mode: &str) {
+    let scope = mail::folder_scope();
+    if scope.is_empty() { return; }
     let mode = crate::folders::CountMode::parse(mode);
-    crate::settings::update_pref(crate::folders::KEY_COUNT_MODES, |v| crate::folders::encode_count_mode(v, fid, mode));
+    crate::settings::update_pref(crate::folders::KEY_COUNT_MODES, |v| {
+        let map = crate::folders::encode_count_mode(crate::folders::appearance_map(v, &scope), fid, mode);
+        crate::folders::with_appearance_map(v, &scope, map)
+    });
 }
 
 /// Folder `fid`'s icon ("ficon:" entries; "default" for none).
 pub fn set_icon(fid: &str, icon: &str) {
+    let scope = mail::folder_scope();
+    if scope.is_empty() { return; }
     let icon = Some(icon).filter(|n| *n != "default");
-    crate::settings::update_pref(crate::folders::KEY_ICONS, |v| crate::folders::encode_icon(v, fid, icon));
+    crate::settings::update_pref(crate::folders::KEY_ICONS, |v| {
+        let map = crate::folders::encode_icon(crate::folders::appearance_map(v, &scope), fid, icon);
+        crate::folders::with_appearance_map(v, &scope, map)
+    });
 }
 
 // ---- the composer's editor (Bulwark: composer-selection-menu plus the browser's own editing menu)

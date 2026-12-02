@@ -252,21 +252,27 @@ pub fn move_saved(c: &Client, source: &str, ids: &[String], role: &str) -> Resul
     let mut moved = 0;
     let run = (|| {
         for group in ids.chunks(c.max_get().min(c.max_set()).max(1)) {
-            let answer = c.call(json!([["Email/get", {"accountId": c.account, "ids": group,
-                "properties": ["id", "mailboxIds"]}, "r"]]))?;
-            let state = answer[0][1]["state"].as_str().ok_or("The server did not confirm the mail state.")?;
-            let messages = answer[0][1]["list"].as_array().ok_or("The server did not return the messages.")?;
-            let update: serde_json::Map<_, _> = messages.iter().filter_map(|m| {
-                let id = m["id"].as_str()?;
-                (m["mailboxIds"][source] == true && group.iter().any(|want| want == id))
-                    .then(|| (id.to_string(), json!({"mailboxIds": { dest: true }})))
-            }).collect();
-            if update.is_empty() { continue; }
-            let answer = c.call(json!([["Email/set", {"accountId": c.account, "ifInState": state, "update": update}, "u"]]))?;
-            let updated = answer[0][1]["updated"].as_object().map_or(0, |o| o.len());
-            moved += updated;
-            if updated != update.len() {
-                return Err("The server did not move every saved message.".into());
+            for attempt in 0..=2 {
+                let answer = c.call(json!([["Email/get", {"accountId": c.account, "ids": group,
+                    "properties": ["id", "mailboxIds"]}, "r"]]))?;
+                let state = answer[0][1]["state"].as_str().ok_or("The server did not confirm the mail state.")?;
+                let messages = answer[0][1]["list"].as_array().ok_or("The server did not return the messages.")?;
+                let update: serde_json::Map<_, _> = messages.iter().filter_map(|m| {
+                    let id = m["id"].as_str()?;
+                    (m["mailboxIds"][source] == true && group.iter().any(|want| want == id))
+                        .then(|| (id.to_string(), json!({"mailboxIds": { dest: true }})))
+                }).collect();
+                if update.is_empty() { break; }
+                let answer = c.request(json!([["Email/set", {"accountId": c.account, "ifInState": state, "update": update}, "u"]]))?;
+                let reply = answer.first().ok_or("The server did not confirm the move.")?;
+                if reply[0] == "error" {
+                    if attempt < 2 && reply[1]["type"] == "stateMismatch" { continue; }
+                    return Err(crate::jmap::method_error(&reply[1]));
+                }
+                let updated = update.keys().filter(|id| reply[1]["updated"].get(*id).is_some()).count();
+                moved += updated;
+                if updated != update.len() { return Err("The server did not move every saved message.".into()); }
+                break;
             }
         }
         Ok::<(), String>(())
@@ -488,6 +494,48 @@ mod tests {
 
     fn kw(k: &[&str]) -> Vec<String> { k.iter().map(|s| s.to_string()).collect() }
     const AT: &str = "2020-05-05T10:11:12Z";
+
+    #[test]
+    fn capped_mail_download_calls_it_a_message() {
+        let client = Client::fake("https://example.test", "A", &[], |_| Ok(vec![json!(["blob/download", {"text": "1234"}, "d"])]));
+        assert_eq!(client.download_capped("A", "blob", "message/rfc822", 3), Err("Message is too large to export.".into()));
+        assert_eq!(client.download_capped("A", "blob", "image/jpeg", 3), Err("Photo is too large.".into()));
+    }
+
+    #[test]
+    fn moving_saved_retries_twice_and_rechecks_source_membership() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = reads.clone();
+        let client = Client::fake("https://example.test", "A", &[], move |request| {
+            let call = &request[0];
+            let args = &call[1];
+            let body = match call[0].as_str().unwrap() {
+                "Mailbox/get" => json!({"list": [{"id": "dst", "role": "archive"}]}),
+                "Email/get" => {
+                    let n = count.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(args["ids"], json!(["a", "b"]));
+                    json!({"state": n.to_string(), "list": [
+                        {"id": "a", "mailboxIds": { "src": n == 0 }},
+                        {"id": "b", "mailboxIds": { "src": true }},
+                        {"id": "unsaved", "mailboxIds": { "src": true }}
+                    ]})
+                }
+                "Email/set" => {
+                    let n = count.load(Ordering::Relaxed) - 1;
+                    let update = if n == 0 { json!({"a": {"mailboxIds": {"dst": true}}, "b": {"mailboxIds": {"dst": true}}}) }
+                        else { json!({"b": {"mailboxIds": {"dst": true}}}) };
+                    assert_eq!(args["update"], update);
+                    assert_eq!(args["ifInState"], n.to_string());
+                    if n < 2 { return Ok(vec![json!(["error", {"type": "stateMismatch"}, call[2]])]); }
+                    json!({"updated": {"b": null}})
+                }
+                method => panic!("Unexpected {method}"),
+            };
+            Ok(vec![json!([call[0], body, call[2]])])
+        });
+        assert_eq!(move_saved(&client, "src", &["a".into(), "b".into()], "archive"), Ok(1));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn envelope_line_is_utc_asctime() {

@@ -863,9 +863,8 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "organize" => {
-            let prefs = crate::settings::Settings::load();
-            let icons = prefs.prefs.get(crate::folders::KEY_ICONS);
-            let counts = prefs.prefs.get(crate::folders::KEY_COUNT_MODES);
+            let icons = crate::folders::appearance_map(prefs.prefs.get(crate::folders::KEY_ICONS), &k.account);
+            let counts = crate::folders::appearance_map(prefs.prefs.get(crate::folders::KEY_COUNT_MODES), &k.account);
             if !k.mailboxes.is_empty() {
                 out.push(row("section", "", "Standard folder roles", "Choose the folder that serves each role.", "", false));
                 for (role, label) in crate::folders::STANDARD_ROLES {

@@ -24,6 +24,10 @@
   .ask-card h3 { margin: 0 0 10px; font-size: 17px; }
   .ask-card footer { display: flex; gap: 8px; justify-content: flex-end; border-top: 1px solid var(--line); padding: 14px 16px; }
   .ask-card .focused { outline: 2px solid var(--accent); }
+  .transfer { position: absolute; top: 64px; right: 24px; width: 340px; padding: 12px; box-sizing: border-box; background: var(--popup); border: 1px solid var(--popup-line); border-radius: 8px; box-shadow: var(--shadow-dialog); }
+  .transfer .summary { display: flex; justify-content: space-between; align-items: center; }
+  .transfer .track { height: 4px; margin-top: 10px; border-radius: 2px; background: var(--line); }
+  .transfer .track span { display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--accent); }
 </style>
 <div class="mk"><a href="index.html">&larr; All mockups</a><span class="mk-t">Mail: folder actions</span></div>
 <div class="stage"><div class="win" id="win">
@@ -58,11 +62,21 @@ if (/settings|icon|counter|role/.test(scene)) {
     layer += menu(748, 118, 200, row("Default icon", "folder") + entries.map(([n, i]) => row(n, i)).join(""));
   } else if (scene.includes("counter")) {
     layer += menu(748, 470, 200, ["Default", "Unread only", "Unread and total", "No counter"].map(x => row(x, "list")).join(""));
+  } else if (scene.includes("role-retention")) {
+    layer += `<div class="ask-scrim"><div class="ask-card"><div class="body">
+      <h3>Change folder role?</h3><span>Replace the Archive role with Trash here.<br>The previous Trash folder will lose that role.<br>
+      Trash retention will turn off.<br>If re-enabled, messages in that folder will be<br>deleted after 30 days.</span></div>
+      <footer><span class="btn focused">Cancel</span><span class="btn">Change role</span></footer></div></div>`;
   } else if (scene.includes("role-confirm")) {
     layer += `<div class="ask-scrim"><div class="ask-card"><div class="body">
-      <h3>Change folder role?</h3><span>Move the inbox role here from the folder that has it.<br>This changes where the server puts mail for this role.</span></div>
+      <h3>Change folder role?</h3><span>Move the Inbox role here.<br>The previous Inbox folder will lose that role.</span></div>
       <footer><span class="btn focused">Cancel</span><span class="btn">Change role</span></footer></div></div>`;
   }
+} else if (scene.includes("progress")) {
+  const text = scene.includes("import") ? "Importing · 8 messages processed (40%)"
+    : scene.includes("copy") ? "Copying · 8 of 20 messages processed" : "Exporting · 8 of 20 messages processed";
+  layer = `<div class="transfer"><div class="summary"><span>${text}</span><span class="btn sm">Cancel</span></div>
+    <div class="track"><span></span></div></div>`;
 } else if (scene.includes("copy")) {
   layer = menu(420, 288, 240, '<div class="mhead">Copy to account</div>' +
     row("Robin (work)", "folder") + row("Support desk", "folder"));

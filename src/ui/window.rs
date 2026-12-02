@@ -85,6 +85,7 @@ fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fid {
     EmptyAction,
+    TransferCancel,
     GTitle, GRail, GSide, GList, GReader, GSign,
     Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
     /// A part of the sign-in form.
@@ -1785,6 +1786,10 @@ impl Shell {
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
         }
+        self.finish_tree_press(cx);
+    }
+
+    fn finish_tree_press(&mut self, cx: &mut Cx<'_, Msg>) {
         self.follow_selection(cx);
         self.focus.focus(Fid::Tree);
         self.focus.pointer_used();
@@ -2703,6 +2708,7 @@ impl Shell {
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
+        if self.fm.transfer.as_ref().is_some_and(|job| job.cancellable()) { f.add_in_group(Fid::GReader, Fid::TransferCancel); }
         f.end_frame();
     }
 
@@ -3360,6 +3366,10 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        if self.menu.is_none() && !composer_modal && self.transfer_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         if !composer_modal && self.menu_event(cx, &event) {
             self.after(cx);
             return;
@@ -3751,6 +3761,7 @@ impl App for Shell {
         self.sync_toasts(cx);
         let toast_page = self.toast_page(&f, w, h);
         self.draw_toasts(p, cx.anim(), toast_page);
+        self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
         self.draw_tip(p, w, h);

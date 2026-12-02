@@ -793,6 +793,11 @@ impl Client {
     /// Give a folder a standard role (None removes its role), taking the role off the folder that
     /// held it first: one request per update, in order (Bulwark setMailboxRole).
     pub fn set_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> R<()> {
+        let retention = crate::folders::changed_retention_roles(list, id, role);
+        crate::retention::change_roles(&self.state_key(), &retention, || self.write_mailbox_role(list, id, role))
+    }
+
+    fn write_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> R<()> {
         let mut cleared: Vec<String> = vec![];
         let mut result = Ok(());
         for p in crate::folders::role_patches(list, id, role) {
@@ -1206,19 +1211,22 @@ impl Client {
         std::io::copy(&mut resp, out).map_err(|x| x.to_string())
     }
 
-    /// A bounded variant for small contact photos. Stop reading as soon as the cap is exceeded.
+    /// Stop reading a contact photo or mail export as soon as its size cap is exceeded.
     pub fn download_capped(&self, account: &str, blob_id: &str, mime: &str, max: usize) -> R<Vec<u8>> {
         use std::io::Read;
+        let (name, too_large) = if mime == "message/rfc822" {
+            ("message.eml", "Message is too large to export.")
+        } else { ("photo", "Photo is too large.") };
         #[cfg(test)]
         if self.fake.is_some() {
-            let bytes = self.download_from(account, blob_id, "photo", mime)?;
-            return if bytes.len() <= max { Ok(bytes) } else { Err("Photo is too large.".into()) };
+            let bytes = self.download_from(account, blob_id, name, mime)?;
+            return if bytes.len() <= max { Ok(bytes) } else { Err(too_large.into()) };
         }
-        let resp = self.download_response(account, blob_id, "photo", mime)?;
-        if resp.content_length().is_some_and(|n| n > max as u64) { return Err("Photo is too large.".into()); }
+        let resp = self.download_response(account, blob_id, name, mime)?;
+        if resp.content_length().is_some_and(|n| n > max as u64) { return Err(too_large.into()); }
         let mut bytes = Vec::new();
         resp.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
-        if bytes.len() > max { return Err("Photo is too large.".into()); }
+        if bytes.len() > max { return Err(too_large.into()); }
         Ok(bytes)
     }
 

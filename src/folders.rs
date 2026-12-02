@@ -1,7 +1,7 @@
 //! Folder preferences and tree logic (Bulwark folder settings, sidebar and notification mutes).
 //!
-//! The values live in prefs.json under Bulwark's own keys and formats, so a settings export moves
-//! between the two apps: `folderIcons` {mailboxId: icon name}, `folderCountModes` {mailboxId:
+//! Folder appearance is scoped locally by client state key. Export and sync send just that
+//! account's maps in Bulwark's formats: `folderIcons` {mailboxId: icon name}, `folderCountModes` {mailboxId:
 //! "unread" | "all" | "none"} and `notificationMutes` {accounts: [accountId], mailboxes:
 //! {"accountId/mailboxId": bool}} (lib/notification-mutes.ts, lib/folder-counts.ts,
 //! stores/settings-store.ts:946-947). Pinned folders have no Bulwark key; they use mdmail's own
@@ -16,8 +16,25 @@ pub const STANDARD_ROLES: [(&str, &str); 6] = [
 
 pub const KEY_ICONS: &str = "folderIcons";
 pub const KEY_COUNT_MODES: &str = "folderCountModes";
+pub const APPEARANCE_KEYS: [&str; 2] = [KEY_ICONS, KEY_COUNT_MODES];
 pub const KEY_MUTES: &str = "notificationMutes";
 pub const KEY_PINNED: &str = "pinnedFolders";
+
+/// No unscoped fallback: old flat maps don't say which login owns a reused mailbox ID.
+pub fn appearance_map<'a>(value: Option<&'a Value>, scope: &str) -> Option<&'a Value> {
+    if scope.is_empty() { return None; }
+    value?.get(crate::retention::account_id(scope)).filter(|map| map.is_object())
+}
+
+pub fn with_appearance_map(value: Option<&Value>, scope: &str, map: Value) -> Value {
+    let mut accounts = value.and_then(Value::as_object).cloned().unwrap_or_default();
+    accounts.retain(|_, value| value.is_object());
+    if !scope.is_empty() {
+        let key = crate::retention::account_id(scope);
+        if map.is_object() { accounts.insert(key, map); } else { accounts.remove(&key); }
+    }
+    json!(accounts)
+}
 
 // ---------------- count modes (lib/folder-counts.ts) ----------------
 
@@ -127,15 +144,29 @@ pub fn sibling_key(m: &Value, pinned: bool) -> (bool, i64, i64, String) {
 /// Whether the standard role has no mute entry in Bulwark's menu (mailbox-context-menu.tsx:316).
 pub fn mute_hidden(role: &str) -> bool { matches!(role, "trash" | "junk" | "sent" | "drafts") }
 
-/// Roles that decide where mail is received, sent and saved.
-fn guarded(role: Option<&str>) -> bool { matches!(role, Some("inbox" | "sent" | "drafts")) }
+pub fn role_of<'a>(list: &'a [Value], id: &str) -> Option<&'a str> {
+    list.iter().find(|m| m["id"] == id).and_then(|m| m["role"].as_str()).filter(|r| !r.is_empty())
+}
 
-/// Whether giving folder `id` this role (None: no role) asks first: taking inbox, sent or drafts
-/// from the folder that has it, or giving up one of them on the folder itself.
+pub fn role_name(role: &str) -> &str {
+    STANDARD_ROLES.iter().find(|(r, _)| *r == role).map_or(role, |(_, name)| name)
+}
+
+/// Assigning Trash, Spam or Archive always asks. Clearing a standard role, replacing any
+/// existing role, or moving a standard delivery role from another folder also asks.
 pub fn role_needs_confirm(list: &[Value], id: &str, role: Option<&str>) -> bool {
-    let own = list.iter().find(|m| m["id"].as_str() == Some(id)).and_then(|m| m["role"].as_str()).filter(|r| !r.is_empty());
-    (guarded(role) && list.iter().any(|m| m["role"].as_str() == role && m["id"].as_str() != Some(id)))
-        || (guarded(own) && own != role)
+    let own = role_of(list, id);
+    if own == role { return false; }
+    own.is_some() && (role.is_some() || STANDARD_ROLES.iter().any(|(r, _)| Some(*r) == own))
+        || matches!(role, Some("trash" | "junk" | "archive"))
+        || matches!(role, Some("inbox" | "sent" | "drafts")) && list.iter().any(|m| m["role"].as_str() == role)
+}
+
+/// Retention roles whose holder would change, including a role displaced on the target.
+pub fn changed_retention_roles(list: &[Value], id: &str, role: Option<&str>) -> Vec<&'static str> {
+    let own = role_of(list, id);
+    if own == role { return vec![]; }
+    crate::retention::ROLES.iter().map(|r| r.0).filter(|r| Some(*r) == own || Some(*r) == role).collect()
 }
 
 /// Unread messages in a folder and everything below it.
@@ -406,13 +437,22 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_cannot_lose_inbox_sent_or_drafts_unasked() {
+    fn standard_roles_are_guarded_when_replaced_or_removed() {
         let l = boxes();
         assert!(role_needs_confirm(&l, "in", None), "No role on the Inbox");
         assert!(role_needs_confirm(&l, "in", Some("archive")), "another role on the Inbox");
         assert!(!role_needs_confirm(&l, "in", Some("inbox")), "same role: nothing changes");
-        assert!(!role_needs_confirm(&l, "b", None), "archive may be dropped freely");
+        assert!(role_needs_confirm(&l, "b", None), "Archive removal is confirmed");
         assert!(!role_needs_confirm(&l, "a", None));
+        for role in ["trash", "junk", "archive"] {
+            let folders = [json!({"id": "plain"}), json!({"id": "system", "role": role})];
+            assert!(role_needs_confirm(&folders, "plain", Some(role)));
+            assert!(role_needs_confirm(&folders[..1], "plain", Some(role)), "even if the role has no holder");
+            assert!(role_needs_confirm(&folders, "system", None));
+            assert!(!role_needs_confirm(&folders, "system", Some(role)));
+        }
+        let custom = [json!({"id": "x", "role": "important"})];
+        assert!(role_needs_confirm(&custom, "x", Some("sent")), "always name the role the target loses");
     }
 
     #[test]
@@ -452,7 +492,7 @@ mod tests {
         let mut l = boxes();
         assert!(role_needs_confirm(&l, "a", Some("inbox")));
         assert!(!role_needs_confirm(&l, "in", Some("inbox")), "the holder itself keeps it");
-        assert!(!role_needs_confirm(&l, "a", Some("archive")));
+        assert!(role_needs_confirm(&l, "a", Some("archive")));
         assert!(!role_needs_confirm(&l, "a", Some("sent")), "nobody holds sent here");
         assert_eq!(subtree_unread(&l, "a"), 0);
         l[2]["unreadEmails"] = json!(3);

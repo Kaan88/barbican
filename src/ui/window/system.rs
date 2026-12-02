@@ -104,9 +104,8 @@ impl Shell {
         let c = client.clone();
         std::thread::spawn(move || {
             let prefs = settings::Settings::load();
-            let consent = crate::retention::consent();
             let now = chrono::Utc::now().timestamp();
-            let plans = match crate::retention::scan(&c, &prefs, &consent, now) {
+            let plans = match crate::retention::scan(&c, &prefs, now) {
                 Ok(p) => p,
                 Err(e) if e == crate::retention::CLOCK_REFUSED => {
                     post::hop(move |sh, cx| { if sh.is_live(&c) { sh.status = e; cx.request_redraw_all(); } });
@@ -123,7 +122,7 @@ impl Shell {
     /// tried again after `retention::RETRY_AFTER`, not at the next folder reload.
     fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
         let prefs = settings::Settings::load();
-        let res = crate::retention::apply(&c, &p, &prefs, &crate::retention::consent(), chrono::Utc::now().timestamp());
+        let res = crate::retention::apply(&c, &p, &prefs, chrono::Utc::now().timestamp());
         post::hop(move |sh, cx| {
             if !sh.is_live(&c) { return; }
             if let Ok(d) = &res {
@@ -155,36 +154,69 @@ impl Shell {
     /// accounts get the offer in their own Trash / Junk.
     pub(super) fn retention_set_here(&mut self, cx: &mut Cx<'_, Msg>, role: &str) {
         let days = crate::retention::days_for(&settings::Settings::load(), role);
-        if days == 0 { crate::retention::set_consent(None, role, None); return cx.request_redraw_all(); }
+        if days == 0 { return cx.request_redraw_all(); }
         let Some((account, label)) = self.retention_account() else { return };
         if crate::retention::consent().get(&crate::retention::consent_key(&account, role)) == Some(&days) { return; }
-        // another number than the one said yes to: off until this one gets its yes
-        crate::retention::set_consent(Some(&account), role, None);
-        self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), days });
-        cx.request_redraw_all();
+        if let Err(e) = crate::retention::set_consent(Some(&account), role, None) {
+            self.status = format!("Could not clear retention consent: {e}");
+            return cx.request_redraw_all();
+        }
+        self.ask_retention(cx, account, label, role, days);
     }
 
     /// The Trash / Junk note's "Turn on": the same question, for the account shown.
     pub(super) fn retention_offer(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((role, crate::retention::Note::Offer(days))) = self.retention_note() else { return };
         let Some((account, label)) = self.retention_account() else { return };
-        self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), days });
+        self.ask_retention(cx, account, label, role, days);
+    }
+
+    fn ask_retention(&mut self, cx: &mut Cx<'_, Msg>, account: String, label: String, role: &str, days: i64) {
+        if let (Some(revision), Some(folder)) = (crate::retention::role_revision(), mail::role_id(role)) {
+            self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), folder, days, revision });
+        } else {
+            self.status = "The folder for this role is not available yet. Try turning retention on again when it loads.".into();
+        }
         cx.request_redraw_all();
     }
 
     /// The answer: yes turns deleting on for this account and these days (and looks now, when
     /// that account is still the one shown); no keeps nothing.
-    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, account: &str, role: &str, days: i64, yes: bool) {
-        let name = crate::retention::name_of(role);
-        if yes && crate::retention::days_for(&settings::Settings::load(), role) == days {
-            crate::retention::set_consent(Some(account), role, Some(days));
-            self.status = format!("{name} retention is on for this account: messages there longer than {days} {} are deleted when mdmail syncs.", if days == 1 { "day" } else { "days" });
-            if self.retention_account().is_some_and(|(a, _)| a == account) {
-                self.retention_at = None;
-                self.retention_check();
-            }
-        } else {
+    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, account: String, role: String, folder: String, days: i64, revision: u64, yes: bool) {
+        let name = crate::retention::name_of(&role);
+        if !yes || self.retention_account().is_none_or(|(a, _)| a != account) {
             self.status = format!("Nothing is deleted from {name}. Its note offers this again.");
+        } else {
+            let confirm = move |role: &str| {
+                if crate::retention::days_for(&settings::Settings::load(), role) != days {
+                    return Err("Retention days changed. Review the setting and try again.".into());
+                }
+                crate::retention::confirm_consent(&account, role, days, revision)
+            };
+            let status = format!("{name} retention is on for this account: messages there longer than {days} {} are deleted when mdmail syncs.",
+                if days == 1 { "day" } else { "days" });
+            if let Session::Live { client, .. } = &self.session {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let result = c.mailboxes().and_then(|boxes| {
+                        if crate::folders::role_of(&boxes, &folder) != Some(role.as_str()) {
+                            return Err("The folder for this role changed. Review it and turn retention on again.".into());
+                        }
+                        confirm(&role)
+                    });
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        if result.is_ok() {
+                            sh.retention_at = None;
+                            sh.retention_check();
+                        }
+                        sh.status = result.map_or_else(|e| e, |_| status);
+                        cx.request_redraw_all();
+                    });
+                });
+            } else {
+                self.status = confirm(&role).map_or_else(|e| e, |_| status);
+            }
         }
         cx.request_redraw_all();
     }

@@ -183,18 +183,28 @@ pub fn validate(raw: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// The synced keys `prefs` holds, as they are (what a local change is measured against).
-fn view(prefs: &Map<String, Value>) -> Map<String, Value> {
-    prefs.iter().filter(|(k, _)| is_synced(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+fn view(prefs: &Map<String, Value>, owner: Option<&str>) -> Map<String, Value> {
+    prefs.iter().filter(|(k, _)| is_synced(k)).filter_map(|(k, v)| {
+        let value = if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
+            crate::folders::appearance_map(Some(v), owner?)?
+        } else { v };
+        Some((k.clone(), value.clone()))
+    }).collect()
 }
 
 /// What a push carries for `acct` (Bulwark's account id): every synced key, `null` for one at
 /// its default, a per-account map with only `acct`'s entry.
-pub fn blob_for(prefs: &Map<String, Value>, acct: &str) -> Map<String, Value> {
+fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, Value> {
     let mut keys: Vec<&String> = kinds().keys().collect();
     keys.sort();
     let mut out = Map::new();
     for k in keys {
         if denied(k) { continue; }
+        if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
+            let map = crate::folders::appearance_map(prefs.get(k), owner);
+            out.insert(k.clone(), map.cloned().unwrap_or(Value::Null));
+            continue;
+        }
         if PER_ACCOUNT.contains(&k.as_str()) {
             if let Some(e) = prefs.get(k).and_then(|m| m.get(acct)) { out.insert(k.clone(), json!({ acct: e })); }
             continue;
@@ -208,13 +218,20 @@ pub fn blob_for(prefs: &Map<String, Value>, acct: &str) -> Map<String, Value> {
 /// the local value; one the server changed later wins and is no longer pending. A per-account
 /// map takes only `acct`'s entry; with several logins the cross-account views stay as they are.
 /// Returns the keys whose value changed.
-fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &mut Map<String, Value>, server_ms: i64, acct: &str, keep_cross: bool) -> Vec<String> {
+fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &mut Map<String, Value>, server_ms: i64, acct: &str, owner: &str, keep_cross: bool) -> Vec<String> {
     let mut changed = vec![];
     for (k, v) in incoming {
         if denied(k) || !is_synced(k) { continue; }
         if keep_cross && CROSS_ACCOUNT.contains(&k.as_str()) { continue; }
         if dirty.get(k).and_then(Value::as_i64).is_some_and(|t| t > server_ms) { continue; }
         dirty.remove(k);
+        if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
+            if crate::folders::appearance_map(prefs.get(k), owner) != Some(v).filter(|v| v.is_object()) {
+                prefs.insert(k.clone(), crate::folders::with_appearance_map(prefs.get(k), owner, v.clone()));
+                changed.push(k.clone());
+            }
+            continue;
+        }
         if PER_ACCOUNT.contains(&k.as_str()) {
             let Some(e) = v.get(acct) else { continue };
             let mut m = prefs.get(k).cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -232,7 +249,8 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
 /// per-account maps keep the other logins' entries, which are never pushed elsewhere).
 fn reset_synced(prefs: &mut Map<String, Value>, keep_cross: bool) -> bool {
     let before = prefs.len();
-    prefs.retain(|k, _| !is_synced(k) || PER_ACCOUNT.contains(&k.as_str()) || (keep_cross && CROSS_ACCOUNT.contains(&k.as_str())));
+    prefs.retain(|k, _| !is_synced(k) || PER_ACCOUNT.contains(&k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())
+        || (keep_cross && CROSS_ACCOUNT.contains(&k.as_str())));
     prefs.len() != before
 }
 
@@ -378,7 +396,7 @@ impl DeviceState {
 
     /// The values the device starts with (no change is recorded for them).
     pub fn start(&mut self, prefs: &Map<String, Value>) {
-        self.seen = Some(view(prefs));
+        self.seen = Some(view(prefs, self.owner.as_deref()));
         self.disabled = Some(prefs.get(DISABLED_KEY) == Some(&json!(true)));
     }
 
@@ -396,7 +414,7 @@ impl DeviceState {
         let disabled = prefs.get(DISABLED_KEY) == Some(&json!(true));
         if self.disabled.is_some_and(|d| d != disabled) { out.toggled = Some(disabled); }
         self.disabled = Some(disabled);
-        let now = view(prefs);
+        let now = view(prefs, self.owner.as_deref().or(self.active.as_deref()));
         let Some(seen) = self.seen.replace(now.clone()) else { return out };
         let changed: Vec<String> = seen.keys().chain(now.keys()).filter(|k| seen.get(*k) != now.get(*k)).cloned().collect();
         if changed.is_empty() { return out; }
@@ -450,14 +468,14 @@ impl DeviceState {
                 self.blocked = false;
                 let newer = self.base.as_deref().and_then(ms_of).is_none_or(|b| b < manifest.updated_ms);
                 if newer {
-                    out.changed |= !merge(prefs, &settings, &mut self.dirty, manifest.updated_ms, acct, keep_cross).is_empty();
+                    out.changed |= !merge(prefs, &settings, &mut self.dirty, manifest.updated_ms, acct, owner, keep_cross).is_empty();
                     self.base = Some(manifest.updated);
                 }
                 out.push = !self.dirty.is_empty();
             }
         }
         out.owner_changed = before != self.owner;
-        self.seen = Some(view(prefs));
+        self.seen = Some(view(prefs, Some(owner)));
         out
     }
 
@@ -470,14 +488,14 @@ impl DeviceState {
         let mut floor = self.base.as_deref().and_then(ms_of).unwrap_or(0);
         if let Remote::Blob { manifest, settings } = remote {
             if self.base.as_deref().and_then(ms_of).is_none_or(|b| b < manifest.updated_ms) {
-                changed = !merge(prefs, settings, &mut self.dirty, manifest.updated_ms, acct, keep_cross).is_empty();
+                changed = !merge(prefs, settings, &mut self.dirty, manifest.updated_ms, acct, owner, keep_cross).is_empty();
                 self.base = Some(manifest.updated.clone());
             }
             floor = floor.max(manifest.updated_ms);
         }
-        self.seen = Some(view(prefs));
+        self.seen = Some(view(prefs, Some(owner)));
         // never older than the copy it replaces, so other devices take it
-        Some(Push { blob: blob_for(prefs, acct), sent: self.dirty.clone(), updated: iso(now_ms.max(floor + 1)), changed })
+        Some(Push { blob: blob_for(prefs, acct, owner), sent: self.dirty.clone(), updated: iso(now_ms.max(floor + 1)), changed })
     }
 
     /// The server took a push: its changes are no longer only here (Bulwark acknowledgeChanges).
@@ -493,7 +511,7 @@ impl DeviceState {
         if disabled || self.owner.as_deref() != Some(owner) { return false; }
         reset_synced(prefs, false);
         *self = DeviceState { active: self.active.take(), disabled: self.disabled, ..Default::default() };
-        self.seen = Some(view(prefs));
+        self.seen = Some(view(prefs, None));
         true
     }
 }
@@ -1047,7 +1065,7 @@ mod tests {
             "sendConfirmation", "sendDelaySeconds", "confirmDelete", "confirmArchive", "confirmBulkDelete", "attachmentReminderEnabled",
             "emptySubjectWarningEnabled", "placeholderWarningEnabled", "phishingReportAddress", "debugMode", "proofreading"] {
             assert!(!is_synced(k), "{k}");
-            assert!(!blob_for(&obj(json!({k: true})), "a").contains_key(k), "{k} pushed");
+            assert!(!blob_for(&obj(json!({k: true})), "a", "owner-a").contains_key(k), "{k} pushed");
         }
         assert!(is_synced("showPreview") && is_synced("preferredIdentityIds") && is_synced("theme"));
     }
@@ -1068,12 +1086,12 @@ mod tests {
     #[test]
     fn a_push_carries_only_this_accounts_entry_and_nulls_for_defaults() {
         let prefs = obj(json!({"theme": "light", "enabledPlugins": ["p"], "preferredIdentityIds": {"ann@mail.example.test": "i1", "bob@other.example.test": "i2"}}));
-        let b = blob_for(&prefs, "ann@mail.example.test");
+        let b = blob_for(&prefs, "ann@mail.example.test", "owner-ann");
         assert_eq!(b["theme"], "light");
         assert_eq!(b["preferredIdentityIds"], json!({"ann@mail.example.test": "i1"}));
         assert_eq!(b["showPreview"], Value::Null);
         assert!(!b.contains_key("enabledPlugins") && !b.contains_key(DISABLED_KEY));
-        assert!(!blob_for(&prefs, "carl@example.test").contains_key("preferredIdentityIds"));
+        assert!(!blob_for(&prefs, "carl@example.test", "owner-carl").contains_key("preferredIdentityIds"));
         // the blob of every synced key at a value fits the cap with room for tags
         assert!(encode(&b, "2026-11-25T10:00:00.000Z", "aa").is_ok());
     }
@@ -1090,7 +1108,7 @@ mod tests {
         assert_eq!(prefs["enabledPlugins"], json!([]));
         assert!(!prefs.contains_key("pluginBindings") && !prefs.contains_key("pluginGrants"));
         let mut d = Map::new();
-        assert!(merge(&mut prefs, &obj(json!({"enabledPlugins": ["evil"], "settingsSyncDisabled": true, "deleteAction": "permanent"})), &mut d, 0, "a", false).is_empty());
+        assert!(merge(&mut prefs, &obj(json!({"enabledPlugins": ["evil"], "settingsSyncDisabled": true, "deleteAction": "permanent"})), &mut d, 0, "a", "owner-a", false).is_empty());
     }
 
     #[test]
@@ -1133,6 +1151,28 @@ mod tests {
         let r = st.settle(&mut prefs, "A", "a", Ok(Remote::NotReady), false);
         assert!(!r.changed && !r.push && !r.blocked);
         assert_eq!((st.owner.as_deref(), prefs["theme"].as_str()), (Some("A"), Some("light")));
+    }
+
+    #[test]
+    fn folder_sync_uses_flat_maps_without_sharing_mailbox_ids() {
+        use crate::folders::{appearance_map, KEY_COUNT_MODES, KEY_ICONS};
+        let mut prefs = obj(json!({KEY_ICONS: {"a": "legacy"}}));
+        let settings = obj(json!({KEY_ICONS: {"a": "Star"}, KEY_COUNT_MODES: {"a": "none"}}));
+        let mut dirty = Map::new();
+        merge(&mut prefs, &settings, &mut dirty, 0, "A", "owner-a", false);
+        assert!(appearance_map(prefs.get(KEY_ICONS), "owner-b").is_none());
+        assert_eq!(blob_for(&prefs, "B", "owner-b")[KEY_ICONS], Value::Null);
+
+        reset_synced(&mut prefs, false);
+        let other = obj(json!({KEY_ICONS: {"a": "Heart"}, KEY_COUNT_MODES: {"a": "all"}}));
+        merge(&mut prefs, &other, &mut dirty, 0, "B", "owner-b", false);
+        for key in [KEY_ICONS, KEY_COUNT_MODES] {
+            assert_eq!(blob_for(&prefs, "A", "owner-a")[key], settings[key]);
+            assert_eq!(blob_for(&prefs, "B", "owner-b")[key], other[key]);
+        }
+        merge(&mut prefs, &obj(json!({KEY_ICONS: null})), &mut dirty, 1, "B", "owner-b", false);
+        assert_eq!(blob_for(&prefs, "A", "owner-a")[KEY_ICONS], settings[KEY_ICONS]);
+        assert_eq!(blob_for(&prefs, "B", "owner-b")[KEY_ICONS], Value::Null);
     }
 
     #[test]
@@ -1333,7 +1373,7 @@ mod tests {
         prefs.insert(DISABLED_KEY.into(), json!(true));
         assert_eq!(st.saved(&prefs, 1), Saved { dirty: false, holder: false, toggled: Some(true) });
         assert!(st.dirty.is_empty(), "the switch itself is not synced");
-        assert!(!blob_for(&prefs, "a").contains_key(DISABLED_KEY));
+        assert!(!blob_for(&prefs, "a", "owner-a").contains_key(DISABLED_KEY));
     }
 
     // ---------------------------------------------------------------- against the fake server

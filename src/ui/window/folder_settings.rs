@@ -30,6 +30,8 @@ impl Shell {
         }
         if kind != "folder.role" && !boxes.iter().any(|m| m["id"] == id) { return; }
         let prefs = settings::Settings::load();
+        let scope = mail::folder_scope();
+        let appearance = |key| folders::appearance_map(prefs.prefs.get(key), &scope).and_then(|v| v[id].as_str());
         let f = Pick::Folder;
         let items = match kind {
             "folder.subscribe" => {
@@ -47,14 +49,14 @@ impl Shell {
                 return;
             }
             "folder.icon" => {
-                let current = prefs.prefs.get(folders::KEY_ICONS).and_then(|v| v[id].as_str()).unwrap_or("default");
+                let current = appearance(folders::KEY_ICONS).unwrap_or("default");
                 std::iter::once(("Default icon", "default", icons::FOLDER))
                     .chain(folders::ICON_CHOICES.into_iter().map(|(name, glyph)| (name, name, folder_icon(glyph))))
                     .map(|(label, name, glyph)| Item::new(f(FCmd::Icon(id.into(), name.into())), label)
                         .icon(glyph).radio(current == name)).collect()
             }
             "folder.counter" => {
-                let current = prefs.prefs.get(folders::KEY_COUNT_MODES).and_then(|v| v[id].as_str()).and_then(CountMode::parse);
+                let current = appearance(folders::KEY_COUNT_MODES).and_then(CountMode::parse);
                 std::iter::once(("Default", None))
                     .chain(CountMode::ALL.into_iter().map(|mode| (mode.label(), Some(mode))))
                     .map(|(label, mode)| Item::new(f(FCmd::Counter(id.into(), mode.map_or("", CountMode::name).into())), label)
@@ -90,7 +92,8 @@ impl Shell {
         let current = role_holder(&boxes, &role);
         if current == target.as_deref() { return; }
         let Some(id) = target.as_deref().or(current) else { return };
-        let label = crate::ctxmenu::role_confirm_label(&boxes, id, if target.is_some() { &role } else { "none" });
+        let account = self.retention_account().map(|(a, _)| a).unwrap_or_default();
+        let label = crate::ctxmenu::role_confirm_label(&boxes, id, target.as_ref().map(|_| role.as_str()), &account, &crate::retention::consent());
         let assignments = role_assignments(&boxes, &role, target.as_deref());
         if let Some(label) = label {
             self.ask_open(Ask::FolderRole { role, target, assignments, label });
@@ -103,10 +106,16 @@ impl Shell {
         if self.demo {
             let boxes = mail::mailboxes();
             if let Some(id) = target.as_deref().or_else(|| role_holder(&boxes, &role)) {
-                let patches = folders::role_patches(&boxes, id, target.as_ref().map(|_| role.as_str()));
-                mail::patch_mailboxes(|boxes| for (id, patch) in patches {
-                    if let Some(m) = boxes.iter_mut().find(|m| m["id"] == id) { m["role"] = patch["role"].clone(); }
+                let new_role = target.as_ref().map(|_| role.as_str());
+                let account = self.retention_account().map(|(a, _)| a).unwrap_or_default();
+                let result = crate::retention::change_roles(&account, &folders::changed_retention_roles(&boxes, id, new_role), || {
+                    let patches = folders::role_patches(&boxes, id, new_role);
+                    mail::patch_mailboxes(|boxes| for (id, patch) in patches {
+                        if let Some(m) = boxes.iter_mut().find(|m| m["id"] == id) { m["role"] = patch["role"].clone(); }
+                    });
+                    Ok(())
                 });
+                if let Err(e) = result { self.status = e; return; }
                 self.folders_changed(cx);
                 self.refresh_folder_settings();
             }

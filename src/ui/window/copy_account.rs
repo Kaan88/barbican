@@ -1,7 +1,9 @@
 //! Copy a frozen menu selection to a folder in another connected account.
 use super::*;
+use super::mail_transfer::{progress_for, JobKind};
 use super::reading::Cmd;
 use crate::{copymsg, unified};
+use std::sync::atomic::Ordering;
 
 type Clients = std::collections::HashMap<String, Arc<jmap::Client>>;
 
@@ -135,25 +137,35 @@ impl Shell {
         }
         let plan = copymsg::plan(&items, &dest.place);
         let login = dest.place.login.clone();
-        self.status = crate::ctxmenu::transfer_toast(ids.len(), true);
-        crate::writeq::other(crate::writeq::global(), &dst, move |c| {
-            let connected = |login: &str, candidate: &jmap::Client| {
-                unified::cached(login).is_some_and(|current| std::ptr::eq(current.as_ref(), candidate) && !current.is_rejected())
-            };
-            if !connected(&dest.place.login, c) { return Err("The destination account is no longer connected.".into()); }
-            let side = |login: &str| clients.get(login).filter(|client| connected(login, client))
-                .map(|c| c.as_ref() as &dyn copymsg::Side);
-            let mut report = copymsg::run(&plan, &dest, c, &side, true);
-            report.failed.extend((0..missing).map(|_| (String::new(), "The source account is not connected.".into())));
-            Ok(copymsg::summary(&report, true))
-        }, move |res| {
+        let Some(cancel) = self.start_transfer(JobKind::Copy) else { return cx.request_redraw_all() };
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let res = (|| {
+                let connected = |login: &str, candidate: &Arc<jmap::Client>| {
+                    unified::cached(login).is_some_and(|current| Arc::ptr_eq(&current, candidate) && !current.is_rejected())
+                };
+                if !connected(&dest.place.login, &dst) { return Err("The destination account is no longer connected."); }
+                let side = |login: &str| clients.get(login).filter(|client| connected(login, client))
+                    .map(|c| c.as_ref() as &dyn copymsg::Side);
+                let mut progress = progress_for(&cancel);
+                let mut cancelled = false;
+                let mut report = copymsg::run_with_progress(&plan, &dest, dst.as_ref(), &side, true, |done, total| {
+                    progress(done + missing, total + missing);
+                    cancelled = done < total && cancel.load(Ordering::Relaxed);
+                    !cancelled
+                });
+                report.failed.extend((0..missing).map(|_| (String::new(), "The source account is not connected.".into())));
+                let summary = copymsg::summary(&report, true);
+                Ok(if cancelled { format!("Copy cancelled. {summary}") } else { summary })
+            })();
             post::hop(move |sh, cx| {
                 crate::ctxmenu::folders_changed(&login);
+                if !sh.finish_transfer(&cancel) { return; }
+                cx.request_redraw_all();
                 if !sh.is_live(&active) { return; }
                 sh.status = res.unwrap_or_else(|e| format!("Could not copy: {e}"));
                 sh.reload_folders_from(true);
                 sh.sync_list();
-                cx.request_redraw_all();
             });
         });
     }

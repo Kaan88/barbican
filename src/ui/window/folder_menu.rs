@@ -46,7 +46,7 @@ pub enum FCmd {
     ExportAs(String, bool),
     Import(String),
     ImportFiles(String, bool),
-    CancelExport,
+    CancelTransfer,
 }
 
 /// What the confirm dialog asks about.
@@ -65,7 +65,7 @@ pub enum Ask {
     /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
     /// deleting for good from then on. Asked only after the user's own act (the days set in
     /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
-    Retention { account: String, label: String, role: String, days: i64 },
+    Retention { account: String, label: String, role: String, folder: String, days: i64, revision: u64 },
 }
 
 impl Ask {
@@ -115,9 +115,9 @@ struct FolderDrop { id: String, zone: &'static str }
 pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
-/// for retention).
+/// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
-    matches!(a, Ask::Retention { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
+    matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -167,8 +167,8 @@ impl Shell {
                     v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages…").icon(icons::FOLDER).sep()
                         .enabled(m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none()).into());
                 }
-                if matches!(self.fm.transfer, Some(super::mail_transfer::Job::Export(_))) {
-                    v.push(Item::new(f(FCmd::CancelExport), "Cancel export").into());
+                if let Some(job) = &self.fm.transfer {
+                    v.push(Item::new(f(FCmd::CancelTransfer), job.cancel_label()).enabled(job.cancellable()).into());
                 } else {
                     v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages…").icon(mdshared_ui::glyph::DOWNLOAD)
                         .enabled(self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0).into());
@@ -267,7 +267,7 @@ impl Shell {
             FCmd::Import(id) => self.folder_transfer_menu(cx, &id, false, self.fm.folder_menu_at),
             FCmd::ExportAs(id, mbox) => self.export_folder(cx, id, mbox),
             FCmd::ImportFiles(id, keep) => self.import_folder(id, keep),
-            FCmd::CancelExport => self.cancel_folder_export(),
+            FCmd::CancelTransfer => self.cancel_transfer(),
         }
         cx.request_redraw_all();
     }
@@ -501,8 +501,7 @@ impl Shell {
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
-            Ask::FolderRole { label, .. } => ("Change folder role?".into(),
-                format!("{label}.\nThis changes where the server puts mail for this role."), "Change role"),
+            Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
                 else { format!("Move {} exported messages to Trash?", ids.len()) },
@@ -525,7 +524,9 @@ impl Shell {
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
         // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
-        if let Ask::Retention { account, role, days, .. } = a { return self.retention_answer(cx, &account, &role, days, yes); }
+        if let Ask::Retention { account, role, folder, days, revision, .. } = a {
+            return self.retention_answer(cx, account, role, folder, days, revision, yes);
+        }
         if !yes { return cx.request_redraw_all(); }
         match a {
             Ask::Empty(id) => {
@@ -712,7 +713,10 @@ impl Shell {
                 }
                 match self.fm.reorder.release() {
                     Release::Click(id) if matches!(self.target(cx, x, y), Some(Target::TreeRow(i))
-                        if self.tree.outline.visible().get(i).is_some_and(|r| r.id == Key::Folder(id.clone()))) => self.open_folder(cx, &id),
+                        if self.tree.outline.visible().get(i).is_some_and(|r| r.id == Key::Folder(id.clone()))) => {
+                            self.open_folder(cx, &id);
+                            self.finish_tree_press(cx);
+                        }
                     Release::Drop { source, target } => self.reorder_folder(cx, source, target),
                     _ => {}
                 }
@@ -952,6 +956,28 @@ impl Shell {
                 cx.request_redraw_all();
                 "ok".into()
             }
+            "fask" if self.demo && rest == "preview-retention-role" => {
+                let boxes = mail::mailboxes();
+                let Some(archive) = boxes.iter().find(|m| m["role"] == "archive").and_then(|m| m["id"].as_str()) else { return "no Archive folder".into() };
+                let consent = [(crate::retention::consent_key("demo", "trash"), 30)].into_iter().collect();
+                let Some(label) = crate::ctxmenu::role_confirm_label(&boxes, archive, Some("trash"), "demo", &consent) else { return "no question".into() };
+                self.ask_open(Ask::FolderRole { role: "trash".into(), target: Some(archive.into()), assignments: vec![], label });
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            "fask" if self.demo && rest.starts_with("preview-progress-") => {
+                use super::mail_transfer::JobKind;
+                let kind = match rest {
+                    "preview-progress-import" => JobKind::Import,
+                    "preview-progress-copy" => JobKind::Copy,
+                    "preview-progress-export" => JobKind::Export,
+                    _ => return "unknown transfer".into(),
+                };
+                self.preview_transfer(kind);
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            "fask" if self.demo && rest == "transfer-state" => self.transfer_state(),
             "fask" => match (rest, self.fm.ask.is_some()) {
                 (_, false) => "no question".into(),
                 ("yes", true) => { self.ask_answer(cx, true); format!("ok {}", self.status) }
@@ -1004,7 +1030,7 @@ mod careful_tests {
 
     #[test]
     fn turning_retention_on_is_hard_to_answer_yes_by_accident() {
-        let a = Ask::Retention { account: "k".into(), label: "ann@example.com".into(), role: "trash".into(), days: 30 };
+        let a = Ask::Retention { account: "k".into(), label: "ann@example.com".into(), role: "trash".into(), folder: "t".into(), days: 30, revision: 0 };
         // Cancel is the default: Enter (and Escape) answer Cancel; a repeat answers nothing
         assert_eq!(a.default_choice(), Choice::Cancel);
         assert!(matches!(Choice::Cancel.on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel))));
@@ -1020,6 +1046,8 @@ mod careful_tests {
     fn changing_a_delivery_role_or_moving_exported_mail_defaults_to_cancel() {
         let role = Ask::FolderRole { role: "inbox".into(), target: Some("p".into()), assignments: vec![], label: String::new() };
         let after = Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "delete", summary: String::new() };
+        assert!(settling(&after, Some(Duration::from_millis(100))));
+        assert!(!settling(&after, Some(ASK_SETTLE)));
         for ask in [role, after] {
             assert_eq!(ask.default_choice(), Choice::Cancel);
             assert_eq!(ask.default_choice().on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel)));

@@ -61,15 +61,37 @@ pub fn role_of_key(key: &str) -> Option<&'static str> { ROLES.iter().find(|r| r.
 /// The read-change-write lock of every retention file, and the one-look-at-a-time flag.
 static FILES: Mutex<()> = Mutex::new(());
 static LOOKING: AtomicBool = AtomicBool::new(false);
+/// A pending consent prompt is stale if a retention role changed while it was open.
+static ROLE_REVISION: Mutex<u64> = Mutex::new(0);
 
 fn lock() -> std::sync::MutexGuard<'static, ()> { FILES.lock().unwrap_or_else(|e| e.into_inner()) }
 
-fn dir() -> std::path::PathBuf { crate::config_dir().join("retention") }
+#[cfg(test)]
+thread_local! { static TEST_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) }; }
 
-fn write_json(path: &std::path::Path, v: &Value) {
-    if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+fn dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DIR.with(|d| d.borrow().clone()) { return dir; }
+    crate::config_dir().join("retention")
+}
+
+fn write_json(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, v.to_string()).is_ok() { let _ = std::fs::rename(&tmp, path); }
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(v.to_string().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+fn read_checked(path: &std::path::Path) -> std::io::Result<Value> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_json(path: &std::path::Path) -> Value {
@@ -90,14 +112,19 @@ pub fn account_id(account: &str) -> String {
 /// The answer's key: the account and the folder's role.
 pub fn consent_key(account: &str, role: &str) -> String { format!("{}|{role}", account_id(account)) }
 
-/// The user's answers (read once, then kept: only `set_consent` changes them). Never held
-/// together with the files' lock.
-static CONSENT: Mutex<Option<Consent>> = Mutex::new(None);
+/// The user's answers (read once, then kept). When both locks are needed, take FILES first.
+static CONSENT: Mutex<Option<(std::path::PathBuf, Consent)>> = Mutex::new(None);
 
 pub fn consent() -> Consent {
-    if let Some(c) = CONSENT.lock().unwrap_or_else(|e| e.into_inner()).clone() { return c; }
-    let read = { let _g = lock(); consent_from(&read_json(&dir().join("consent.json"))) };
-    CONSENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(read).clone()
+    let file = dir().join("consent.json");
+    let cached = || CONSENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .filter(|(path, _)| *path == file).map(|(_, c)| c.clone());
+    if let Some(c) = cached() { return c; }
+    let _g = lock();
+    if let Some(c) = cached() { return c; }
+    let c = consent_from(&read_json(&file));
+    *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((file, c.clone()));
+    c
 }
 
 fn consent_from(v: &Value) -> Consent {
@@ -106,20 +133,58 @@ fn consent_from(v: &Value) -> Consent {
 
 /// The user said yes (Some(days)) or no longer (None) for `role` of `account`; `account` None:
 /// every account's answer for `role` goes (the days were set to 0).
-pub fn set_consent(account: Option<&str>, role: &str, days: Option<i64>) {
-    let c = {
+pub fn set_consent(account: Option<&str>, role: &str, days: Option<i64>) -> std::io::Result<()> {
+    edit_consent(|c| match (account, days) {
+        (Some(a), Some(d)) if d > 0 => { c.insert(consent_key(a, role), d); }
+        (Some(a), _) => { c.remove(&consent_key(a, role)); }
+        (None, _) => c.retain(|k, _| !k.ends_with(&format!("|{role}"))),
+    })
+}
+
+fn edit_consent(edit: impl FnOnce(&mut Consent)) -> std::io::Result<()> {
+    let _g = lock();
+    let file = dir().join("consent.json");
+    let before = consent_from(&read_checked(&file)?);
+    let mut c = before.clone();
+    edit(&mut c);
+    if c != before { write_json(&file, &json!(c))?; }
+    *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((file, c));
+    Ok(())
+}
+
+pub fn role_revision() -> Option<u64> { ROLE_REVISION.try_lock().ok().map(|rev| *rev) }
+
+pub fn confirm_consent(account: &str, role: &str, days: i64, expected: u64) -> Result<(), String> {
+    let changed = "Folder roles changed. Review the folder and turn retention on again.";
+    let rev = ROLE_REVISION.try_lock().map_err(|_| changed.to_string())?;
+    if *rev != expected { return Err(changed.into()); }
+    set_consent(Some(account), role, Some(days)).map_err(|e| format!("Could not save retention consent: {e}"))
+}
+
+/// Revoke consent and old first-seen records before exposing new role assignments to retention.
+/// If the revocation cannot be saved, leave the roles alone. A failed server write does not
+/// restore consent, since the server may have applied part of the change.
+pub fn change_roles<T>(account: &str, roles: &[&str], change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if roles.is_empty() { return change(); }
+    if LOOKING.swap(true, Ordering::SeqCst) {
+        return Err("Retention is checking folders. Try changing the role again when it finishes.".into());
+    }
+    let _looking = Looking;
+    let mut rev = ROLE_REVISION.lock().unwrap_or_else(|e| e.into_inner());
+    *rev = rev.wrapping_add(1);
+    edit_consent(|c| for role in roles { c.remove(&consent_key(account, role)); })
+        .map_err(|e| format!("Could not clear retention consent: {e}"))?;
+    let file = file_for(account);
+    {
         let _g = lock();
-        let f = dir().join("consent.json");
-        let mut c = consent_from(&read_json(&f));
-        match (account, days) {
-            (Some(a), Some(d)) if d > 0 => { c.insert(consent_key(a, role), d); }
-            (Some(a), _) => { c.remove(&consent_key(a, role)); }
-            (None, _) => c.retain(|k, _| !k.ends_with(&format!("|{role}"))),
+        let mut ledger = Ledger::from_json(&read_checked(&file).map_err(|e| format!("Could not read retention history: {e}"))?);
+        let before = ledger.seen.len();
+        ledger.seen.retain(|key, _| !roles.iter().any(|role| key.split_once(':').is_some_and(|(r, _)| r == *role)));
+        if ledger.seen.len() != before {
+            write_json(&file, &ledger.to_json()).map_err(|e| format!("Could not clear retention history: {e}"))?;
         }
-        write_json(&f, &json!(c));
-        c
-    };
-    *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    }
+    change()
 }
 
 /// The folders whose days are 0 (or not set) and that still hold a yes: those answers go.
@@ -130,7 +195,7 @@ pub fn yes_to_forget(prefs: &crate::settings::Settings, consent: &Consent) -> Ve
 /// After any save of the settings (the page, settings sync, an import, a reset): a folder whose
 /// days went to 0 loses every account's yes, so a later value, even the same number, asks again.
 pub fn settings_saved(prefs: &crate::settings::Settings) {
-    for role in yes_to_forget(prefs, &consent()) { set_consent(None, role, None); }
+    for role in yes_to_forget(prefs, &consent()) { let _ = set_consent(None, role, None); }
 }
 
 /// The days deletion is on for `role` of `account`: the setting's, when the user said yes to
@@ -205,7 +270,7 @@ pub fn file_for(account: &str) -> std::path::PathBuf { dir().join(format!("{}.js
 /// The record, read under the files' lock (held for the read only).
 fn load(account: &str) -> Ledger { let _g = lock(); Ledger::from_json(&read_json(&file_for(account))) }
 /// The record written under the files' lock (held for the write only).
-fn save(account: &str, l: &Ledger) { let _g = lock(); write_json(&file_for(account), &l.to_json()); }
+fn save(account: &str, l: &Ledger) { let _g = lock(); let _ = write_json(&file_for(account), &l.to_json()); }
 
 /// The folder holds `ids` now (`now`, unix seconds): new ones are first seen now, ones that left
 /// are forgotten (moved out and back, they start again).
@@ -366,9 +431,14 @@ pub const CLOCK_REFUSED: &str = "Trash and Spam retention is paused: this comput
 /// user turned deletion on (blocking: a worker). Nothing when another look runs. Only folders
 /// this account said yes to at the current days are looked at (nothing is asked of the server
 /// otherwise); the others drop their record, so turned on later, every message starts then.
-pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Vec<Plan>, String> {
+pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, now: i64) -> Result<Vec<Plan>, String> {
+    scan_with(c, prefs, consent, now)
+}
+
+fn scan_with(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent: impl FnOnce() -> Consent, now: i64) -> Result<Vec<Plan>, String> {
     if LOOKING.swap(true, Ordering::SeqCst) { return Ok(vec![]); }
     let _looking = Looking;
+    let consent = &consent();
     let account = c.state_key();
     let mut l = load(&account);
     let before = l.clone();
@@ -416,14 +486,18 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent:
 /// days, the role still that folder, the clock, no mail writes waiting for the account; the
 /// messages are read and chosen again, anything changed since the last look is left, and the
 /// destroy is refused by the server if the mail changed after that read.
-pub fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Done, String> {
+pub fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, now: i64) -> Result<Done, String> {
+    apply_with(c, p, prefs, consent, now)
+}
+
+fn apply_with(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, consent: impl FnOnce() -> Consent, now: i64) -> Result<Done, String> {
     let wait = |why: &str| Ok(Done { deleted: 0, stopped: Some(why.into()) });
-    if c.state_key() != p.account || enabled(prefs, consent, &p.account, &p.role) != Some(p.days) { return wait("retention changed"); }
+    if LOOKING.swap(true, Ordering::SeqCst) { return wait("another look runs"); }
+    let _looking = Looking;
+    if c.state_key() != p.account || enabled(prefs, &consent(), &p.account, &p.role) != Some(p.days) { return wait("retention changed"); }
     let lane = crate::writeq::key(c);
     let may_go = || crate::writeq::global().pending_for(&lane) == 0;
     if !may_go() { return wait("mail changes are still being sent"); }
-    if LOOKING.swap(true, Ordering::SeqCst) { return wait("another look runs"); }
-    let _looking = Looking;
     let l = load(&p.account);
     if !clock_ok(now, l.last_look, c.server_now()) { return wait(CLOCK_REFUSED); }
     if roles_now(c)?.get(&p.role) != Some(&p.folder) { return wait("the folder changed"); }
@@ -467,9 +541,27 @@ mod tests {
         crate::settings::Settings::with_prefs(pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect())
     }
     fn yes_for(account: &str, pairs: &[(&str, i64)]) -> Consent { pairs.iter().map(|(r, d)| (consent_key(account, r), *d)).collect() }
+
+    fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Vec<Plan>, String> {
+        scan_with(c, prefs, || consent.clone(), now)
+    }
+
+    fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Done, String> {
+        apply_with(c, p, prefs, || consent.clone(), now)
+    }
     /// The tests that look or delete run one at a time (`LOOKING` is the process's).
     static SERIAL: Mutex<()> = Mutex::new(());
     fn serial() -> std::sync::MutexGuard<'static, ()> { SERIAL.lock().unwrap_or_else(|e| e.into_inner()) }
+    struct ConsentDir;
+    impl ConsentDir {
+        fn new(name: &str) -> Self {
+            TEST_DIR.with(|d| *d.borrow_mut() = Some(crate::config_dir().join(name)));
+            Self
+        }
+    }
+    impl Drop for ConsentDir {
+        fn drop(&mut self) { TEST_DIR.with(|d| *d.borrow_mut() = None); }
+    }
 
     #[test]
     fn only_messages_in_trash_alone_and_older_than_the_days_by_both_clocks() {
@@ -572,6 +664,7 @@ mod tests {
 
     #[test]
     fn days_going_to_zero_from_anywhere_forget_every_yes() {
+        let _dir = ConsentDir::new("retention-test-days");
         let (a, b) = ("acct-a", "acct-b");
         let yes = yes_for(a, &[("trash", 30), ("junk", 7)]).into_iter().chain(yes_for(b, &[("trash", 30)])).collect::<Consent>();
         // Trash went to 0 (sync, import, reset, the page): both accounts' Trash yes go; Spam stays
@@ -581,10 +674,47 @@ mod tests {
         assert!(yes_to_forget(&prefs(&[]), &Consent::new()).is_empty());
         // what every save of the settings runs (`Settings::save`): the stored yes is gone, so the
         // same number later asks again
-        set_consent(Some(a), "trash", Some(30));
+        set_consent(Some(a), "trash", Some(30)).unwrap();
         settings_saved(&prefs(&[]));
         assert!(!consent().contains_key(&consent_key(a, "trash")));
         assert_eq!(enabled(&prefs(&[("retentionTrashDays", 30)]), &consent(), a, "trash"), None);
+    }
+
+    #[test]
+    fn reassigning_trash_and_spam_revokes_only_that_accounts_consent_and_history() {
+        let _serial = serial();
+        let _dir = ConsentDir::new("retention-test-role");
+        let a = crate::jmap::Client::fake("https://example.test", "role-change", &[], |request| {
+            let call = &request[0];
+            assert_eq!(call[0], "Mailbox/set");
+            let updated: serde_json::Map<_, _> = call[1]["update"].as_object().unwrap().keys()
+                .map(|id| (id.clone(), Value::Null)).collect();
+            Ok(vec![json!(["Mailbox/set", {"updated": updated}, call[2]])])
+        });
+        let a_key = a.state_key();
+        let other = "role-change-other";
+        let old_revision = role_revision().unwrap();
+        for who in [a_key.as_str(), other] {
+            set_consent(Some(who), "trash", Some(30)).unwrap();
+            set_consent(Some(who), "junk", Some(7)).unwrap();
+        }
+        let mut record = Ledger::default();
+        record.seen.insert(seen_key("trash", "t"), seen(&[("old", NOW - 40 * DAY)]));
+        record.seen.insert(seen_key("junk", "j"), seen(&[("old", NOW - 40 * DAY)]));
+        save(&a_key, &record);
+        let boxes = [json!({"id": "t", "role": "trash"}), json!({"id": "j", "role": "junk"})];
+        let label = crate::ctxmenu::role_confirm_label(&boxes, "j", Some("trash"), &a_key, &consent()).unwrap();
+        assert!(label.contains("Replace the Spam role with Trash"));
+        assert!(label.contains("deleted after 30 days") && label.contains("deleted after 7 days"));
+        a.set_mailbox_role(&boxes, "j", Some("trash")).unwrap();
+        let stored = consent_from(&read_json(&dir().join("consent.json")));
+        assert_eq!(stored, yes_for(other, &[("trash", 30), ("junk", 7)]));
+        assert_eq!(consent(), stored);
+        assert!(load(&a_key).seen.is_empty());
+        assert!(confirm_consent(&a_key, "trash", 30, old_revision).is_err());
+        confirm_consent(&a_key, "trash", 30, role_revision().unwrap()).unwrap();
+        assert_eq!(consent().get(&consent_key(&a_key, "trash")), Some(&30));
+        for role in ["trash", "junk"] { set_consent(None, role, None).unwrap(); }
     }
 
     #[test]

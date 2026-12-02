@@ -176,15 +176,15 @@ pub fn folder_rows() -> Vec<Folder> {
     let colorful = prefs.bool("colorfulSidebarIcons", false);
     let totals = prefs.bool("showFolderTotalCount", false);
     let style = crate::a11y::A11y::from(&prefs.prefs, crate::a11y::System::default()).unread_style;
-    // per-folder settings kept under Bulwark's keys (src/folders.rs)
-    let modes = crate::folders::decode_count_modes(prefs.prefs.get(crate::folders::KEY_COUNT_MODES));
-    let icons = crate::folders::decode_icons(prefs.prefs.get(crate::folders::KEY_ICONS));
     let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
     let mutes = crate::folders::Mutes::decode(prefs.prefs.get(crate::folders::KEY_MUTES));
     BOXES.with(|b| {
         let b = b.borrow();
         let account = b.account.as_str();
         let scope = b.scope.as_str();
+        let map = |key| crate::folders::appearance_map(prefs.prefs.get(key), scope);
+        let modes = crate::folders::decode_count_modes(map(crate::folders::KEY_COUNT_MODES));
+        let icons = crate::folders::decode_icons(map(crate::folders::KEY_ICONS));
         let mut children: HashMap<String, Vec<&Value>> = HashMap::new();
         for m in &b.list {
             children.entry(m["parentId"].as_str().unwrap_or("").to_string()).or_default().push(m);
@@ -331,6 +331,8 @@ pub fn pinned_ids() -> HashSet<String> {
 }
 /// The pin key of one of the active account's folders.
 pub fn pin_key_of(id: &str) -> String { BOXES.with(|b| crate::folders::pin_key(&b.borrow().scope, id)) }
+
+pub fn folder_scope() -> String { BOXES.with(|b| b.borrow().scope.clone()) }
 /// Whether a folder is pinned / its notifications muted, from the saved settings (not the sidebar
 /// rows, which lack a folder under a collapsed parent).
 pub fn is_pinned(id: &str) -> bool {
