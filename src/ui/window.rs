@@ -80,6 +80,7 @@ fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
 /// What has the keyboard: the panes F6 moves between (`G*`) and the stops inside them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fid {
+    EmptyAction,
     GTitle, GRail, GSide, GList, GReader, GSign,
     Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
     /// A part of the sign-in form.
@@ -476,8 +477,8 @@ impl Shell {
             f.reader = f.content;
             f.list_grip = Rect::default();
         }
-        // signed out: the title row has no search
-        if self.signed_out() { f.search = None; }
+        // Contacts and Settings have a search field beside their own lists.
+        if self.signed_out() || matches!(self.view, RailItem::Contacts | RailItem::Settings) { f.search = None; }
         // parked drafts: their dock takes its height off the bottom of the mail view's panes
         if self.dock_shown() {
             let d = dock::DOCK_H.min(f.content.h);
@@ -500,7 +501,10 @@ impl Shell {
     fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && !self.comp_full() }
 
     /// Whether the reader is drawn.
-    fn reader_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading) && self.composer.is_none() }
+    fn reader_shown(&self) -> bool {
+        self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading)
+            && self.composer.is_none() && !(self.searching.is_some() && self.list_flags().0)
+    }
 
     /// The live session's client, when `c` is still it (a worker's answer for a session that
     /// ended or was replaced meanwhile is dropped).
@@ -690,6 +694,8 @@ impl Shell {
 
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
+        self.fm.ask = None;
+        mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader.clear(0);
         self.reading = false;
@@ -908,7 +914,7 @@ impl Shell {
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
-            let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+            let hits = self.demo_search(&text, true);
             return self.load_list(cx, filter, hits);
         }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
@@ -1146,10 +1152,16 @@ impl Shell {
                 if record && !self.demo { crate::search_ui::searched(&text); }
                 self.searching = Some(text.clone());
                 let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
-                let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+                let hits = self.demo_search(&text, settings::str_pref("searchDefaultScope", "all") == "folder");
                 self.load_list(cx, filter, hits);
             }
         }
+    }
+
+    fn demo_search(&self, text: &str, folder_only: bool) -> Option<DemoList> {
+        let Session::Demo { account } = self.session else { return None };
+        let folder = self.open.as_deref().filter(|f| folder_only && !matches!(*f, "__scheduled" | mail::STARRED | crate::unified::FOLDER_ID));
+        Some(self.demo_tabbed(DemoList::Search(demo::search(account, text, self.demo_now, folder))))
     }
 
     /// Escape in the search field: the text goes, and with it the results.
@@ -1693,7 +1705,19 @@ impl Shell {
             Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
-            Target::EmptyAction => { if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); } }
+            Target::EmptyAction => {
+                if let Some(text) = self.searching.as_deref() {
+                    if mail::showing_unified() { return; }
+                    let parsed = crate::gsearch::parse(text);
+                    let query = if parsed.include_trash_and_junk || parsed.mailbox_role.is_some() {
+                        crate::search_ui::without_all_operators(text)
+                    } else {
+                        format!("{text} is:anything")
+                    };
+                    self.search.field_mut().set_text(&query);
+                    self.run_search(cx, false);
+                } else if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); }
+            }
             Target::ListHead(p) => self.head_part(cx, p),
             _ => {}
         }
@@ -1824,6 +1848,13 @@ impl Shell {
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         let Some(name) = k.name.clone() else { return };
+        if self.view == RailItem::Mail {
+            match name {
+                KeyName::Delete | KeyName::Char('#') if k.repeat && mail::permanent_delete_armed() => return,
+                KeyName::Escape => mail::cancel_permanent_delete(),
+                _ => {}
+            }
+        }
         if self.late_key(cx, &k) { return; }
         let focused = self.focus.focused();
         let plain = k.mods == Mods::default();
@@ -1845,7 +1876,7 @@ impl Shell {
             KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat => { self.ctrl_z(cx, focused); }
             // Escape on the form that "Add account" opened: back to the account that was shown
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
-            KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            KeyName::Char('/') if plain && focused != Some(Fid::Search) && self.frame(cx).search.is_some() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
             // Bulwark's "c": a new message (a single key: off with singleKeyShortcuts)
             KeyName::Char('c') if plain && !k.repeat && settings::bool_pref("singleKeyShortcuts", true) && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
                 self.compose_new(cx, "", "", "", "", "");
@@ -1881,6 +1912,7 @@ impl Shell {
                 Some(Fid::Compose) if matches!(name, KeyName::Enter | KeyName::Space) => self.activate(cx, Target::Compose),
                 Some(Fid::Fold) if matches!(name, KeyName::Enter | KeyName::Space) => self.toggle_fold(cx),
                 Some(Fid::ListHead(p)) if matches!(name, KeyName::Enter | KeyName::Space) => self.activate(cx, Target::ListHead(p)),
+                Some(Fid::EmptyAction) if matches!(name, KeyName::Enter | KeyName::Space) && self.empty_btn.is_some() => self.activate(cx, Target::EmptyAction),
                 _ => {}
             },
         }
@@ -2551,6 +2583,8 @@ impl Shell {
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
+        let empty_action = list && self.list_flags().0
+            && if self.searching.is_some() { !mail::showing_unified() } else { self.empty_btn.is_some() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
         let files_side = ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() && !folded;
         let cal_on = self.cal_on();
@@ -2582,6 +2616,7 @@ impl Shell {
         // the list and the reader only where they are drawn
         for p in head_stops { if keep(Fid::ListHead(p)) { f.add_in_group(Fid::GList, Fid::ListHead(p)); } }
         if list && keep(Fid::List) { f.add_in_group(Fid::GList, Fid::List); }
+        if empty_action { f.add_in_group(Fid::GList, Fid::EmptyAction); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
@@ -2624,6 +2659,7 @@ impl Shell {
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
             Fid::ListHead(p) => self.head_rect(p),
+            Fid::EmptyAction => self.empty_btn,
             Fid::PageTools => self.page_tool().map(|t| t.2),
             // the form's fields and buttons draw their own focus
             _ => None,
@@ -3025,16 +3061,21 @@ impl Shell {
             }
         } else if empty {
             let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
-            let (glyph, heading, text) = if self.searching.is_some() {
-                (icons::SEARCH, "No results".to_string(), "Nothing matches your search.".to_string())
+            let (glyph, heading, text, extra) = if self.searching.is_some() && mail::showing_unified() {
+                (icons::SEARCH, "No results", "Try different words.".into(), states::Extra::None)
+            } else if let Some(query) = &self.searching {
+                let parsed = crate::gsearch::parse(query);
+                let scoped = parsed.include_trash_and_junk || parsed.mailbox_role.is_some();
+                let (icon, label) = if scoped { (icons::CROSS, "Clear filters") } else { (icons::SEARCH, "Include Spam and Trash") };
+                let hint = if scoped || !self.result_chips().is_empty() { "Try different words or clear your filters." } else { "Try different words or include Spam and Trash." };
+                (icons::SEARCH, "No results", hint.into(), states::Extra::Button { icon, label })
             } else if folder == "Inbox" {
-                (states::CHECK_CIRCLE, "All done".to_string(), "Nothing left in the Inbox. New mail shows up here.".to_string())
+                let extra = if self.tree.archive_id().is_some() { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive" } } else { states::Extra::None };
+                (states::CHECK_CIRCLE, "All done", "Nothing left in the Inbox. New mail shows up here.".into(), extra)
             } else {
-                (icons::FOLDER, "Nothing here".to_string(), format!("{} has no messages.", if folder.is_empty() { "This folder".to_string() } else { folder.clone() }))
+                (icons::FOLDER, "Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { &folder }), states::Extra::None)
             };
-            let go = folder == "Inbox" && self.searching.is_none() && self.tree.archive_id().is_some();
-            let extra = if go { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive" } } else { states::Extra::None };
-            self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, &heading, &text, extra);
+            self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, heading, &text, extra);
             if self.pane_off && self.searching.is_none() { return; }
         }
         if self.pane_off {
@@ -3056,8 +3097,7 @@ fn motion_policy(pref: &str) -> mdshared_ui::anim::Policy {
 /// An avatar's letters: the first letters of the first two words ("Robin Ashgrove" -> "RA"),
 /// else `app::initials` (two letters of one word, "?" for none).
 fn initials(name: &str) -> String {
-    let words: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-    if words.len() == 2 { words.iter().flat_map(|c| c.to_uppercase()).collect() } else { app::initials(name) }
+    app::initials(name)
 }
 
 /// A top-level system folder row (Inbox, Starred, Drafts, ...: not under "Folders").
@@ -3173,6 +3213,7 @@ impl App for Shell {
         self.tip_event(cx, &event);
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
+        if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
         if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
@@ -3328,6 +3369,8 @@ impl App for Shell {
                     Some(Target::ListGrip) => { self.list.press(f.content, Axis::Horizontal, x, y); }
                     Some(Target::TreeRow(i)) => self.press_row(cx, i, x, clicks),
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
+                    Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete)))
+                        if clicks > 1 && mail::permanent_delete_armed() => { self.pressed = None; }
                     Some(t) => {
                         if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next

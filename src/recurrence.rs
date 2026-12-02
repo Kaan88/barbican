@@ -206,7 +206,7 @@ impl Rule {
         if let Some(c) = self.count {
             s += &format!(" · {c} occurrence{}", if c == 1 { "" } else { "s" });
         } else if let Some(u) = self.until {
-            s += &format!(" · until {}", u.format("%b %-d, %Y"));
+            s += &format!(" · until {}", crate::cal_fmt::DateFmt::current().date(u.date()));
         }
         s
     }
@@ -515,7 +515,7 @@ mod tests {
     fn summaries() {
         assert_eq!(Rule::parse(&json!({"frequency": "weekly", "interval": 2, "byDay": [{"day": "we"}, {"day": "mo"}], "count": 12})).summary(), "Every 2 weeks on Mon, Wed · 12 occurrences");
         assert_eq!(Rule::parse(&json!({"frequency": "monthly", "byDay": [{"day": "th", "nthOfPeriod": 3}]})).summary(), "Monthly on the third Thursday");
-        assert_eq!(Rule::parse(&json!({"frequency": "yearly", "byMonth": ["3"], "byMonthDay": [15], "until": "2030-03-15T23:59:59"})).summary(), "Yearly in March on day 15 · until Mar 15, 2030");
+        assert_eq!(Rule::parse(&json!({"frequency": "yearly", "byMonth": ["3"], "byMonthDay": [15], "until": "2030-03-15T23:59:59"})).summary(), "Yearly in March on day 15 · until 15 Mar 2030");
         assert!(Rule::parse(&json!({"frequency": "daily"})).is_simple());
         assert!(!Rule::parse(&json!({"frequency": "daily", "count": 3})).is_simple());
     }

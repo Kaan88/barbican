@@ -2,6 +2,7 @@
 # Not checkable from pixels: group labels in sentence case (look at the composite).
 mock = "settings-shell"
 theme = "dark"
+demo = "mockups"
 steps = ["settings open", "settings tab general", "sleep 0.8"]
 
 [[probe]]

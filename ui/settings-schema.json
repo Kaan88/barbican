@@ -83,7 +83,7 @@
     {
      "kind": "info",
      "label": "Sub-addressing",
-     "desc": "Use tags like user+tag@domain.com to organize incoming mail",
+     "desc": "Use tags like user+tag@domain.com to organise incoming mail",
      "key": ""
     },
     {
@@ -168,8 +168,8 @@
     },
     {
      "kind": "toggle",
-     "label": "Show avatars in the Junk folder",
-     "desc": "Show profile images and favicons for senders in the junk folder. Disabled by default to avoid lending visual legitimacy to phishing attempts.",
+     "label": "Show avatars in Spam",
+     "desc": "Show profile images and favicons for senders in Spam. Off by default to avoid making phishing messages look legitimate.",
      "key": "showAvatarsInJunk",
      "default": false
     },
@@ -181,7 +181,7 @@
     {
      "kind": "text",
      "label": "Report phishing to",
-     "desc": "The address \"Report phishing\" sends a message to (your organisation's security team or a reporting service such as the Anti-Phishing Working Group). Leave it empty to turn reporting off. The reported message moves to Junk and its links stay off.",
+     "desc": "The address \"Report phishing\" sends a message to (your organisation's security team or a reporting service such as the Anti-Phishing Working Group). Leave it empty to turn reporting off. The reported message moves to Spam and its links stay off.",
      "key": "phishingReportAddress",
      "default": ""
     },
@@ -667,7 +667,7 @@
     },
     {
      "kind": "toggle",
-     "label": "Colorful sidebar icons",
+     "label": "Colourful sidebar icons",
      "desc": "Give folder and tag icons colors (blue Inbox, red Spam, green Sent and so on). Turn this off for gray icons.",
      "key": "colorfulSidebarIcons",
      "default": false
@@ -727,7 +727,7 @@
      "options": [
       [
        "dot",
-       "Colored dot"
+       "Coloured dot"
       ],
       [
        "tint",
@@ -1406,11 +1406,11 @@
       ],
       [
        "star",
-       "Toggle star"
+       "Star / Unstar"
       ],
       [
        "spam",
-       "Mark as spam"
+       "Report spam"
       ]
      ],
      "default": "archive"
@@ -1439,11 +1439,11 @@
       ],
       [
        "star",
-       "Toggle star"
+       "Star / Unstar"
       ],
       [
        "spam",
-       "Mark as spam"
+       "Report spam"
       ]
      ],
      "default": "delete"
@@ -1477,7 +1477,7 @@
     {
      "kind": "select",
      "label": "Archive in",
-     "desc": "How to organize emails when archiving",
+     "desc": "How to organise emails when archiving",
      "key": "archiveMode",
      "options": [
       [
@@ -1497,15 +1497,15 @@
     },
     {
      "kind": "toggle",
-     "label": "Confirm before deleting several messages or deleting permanently",
-     "desc": "Ask before moving several selected messages to Trash, and before deleting any message permanently.",
+     "label": "Confirm before deleting several messages",
+     "desc": "Ask before moving several selected messages to Trash. Permanent deletion always requires a second Delete.",
      "key": "confirmBulkDelete",
      "default": true
     },
     {
      "kind": "toggle",
-     "label": "Permanently delete Junk",
-     "desc": "Permanently delete emails from the Junk/Spam folder instead of moving them to Trash",
+     "label": "Permanently delete mail in Spam",
+     "desc": "Delete messages from Spam permanently instead of moving them to Trash.",
      "key": "permanentlyDeleteJunk",
      "default": false
     },
@@ -1518,7 +1518,7 @@
     },
     {
      "kind": "text",
-     "label": "Junk retention (days)",
+     "label": "Spam retention (days)",
      "desc": "Shown as a note in that folder. Your server's retention policy decides; 0 hides the note.",
      "key": "retentionJunkDays",
      "default": ""
@@ -1958,7 +1958,7 @@
     {
      "kind": "section",
      "label": "Your folders",
-     "desc": "Click a folder icon to customize it"
+     "desc": "Click a folder icon to customise it"
     },
     {
      "kind": "section",
@@ -2131,8 +2131,8 @@
     },
     {
      "kind": "select",
-     "label": "Organize invitations as",
-     "desc": "The calendar address used as organizer when you invite people to events.",
+     "label": "Organise invitations as",
+     "desc": "The calendar address used as organiser when you invite people to events.",
      "key": "",
      "options": [
       [
@@ -2158,7 +2158,7 @@
     {
      "kind": "toggle",
      "label": "Light event colors",
-     "desc": "Show events as a light tint of their calendar color with a colored bar at the start, as in Outlook and on printouts, instead of solid blocks.",
+     "desc": "Show events in a light tint of their calendar colour with a coloured bar at the start, instead of solid blocks.",
      "key": "calendarTintedEvents",
      "default": true
     },
@@ -2174,7 +2174,7 @@
       ],
       [
        "text",
-       "Colored text"
+       "Coloured text"
       ],
       [
        "dot",
@@ -2285,7 +2285,7 @@
     {
      "kind": "section",
      "label": "Calendar management",
-     "desc": "Create, rename, and customize your calendars."
+     "desc": "Create, rename and customise your calendars."
     }
    ]
   },
@@ -2421,8 +2421,8 @@
     },
     {
      "kind": "toggle",
-     "label": "Colored icons",
-     "desc": "Use colorful icons instead of monochrome",
+     "label": "Coloured icons",
+     "desc": "Use colours for file-type icons",
      "key": ""
     },
     {
@@ -2433,8 +2433,8 @@
     },
     {
      "kind": "section",
-     "label": "Behavior",
-     "desc": "Configure file browser behavior"
+     "label": "Behaviour",
+     "desc": "Choose how the file browser works"
     },
     {
      "kind": "toggle",
@@ -2445,7 +2445,7 @@
     {
      "kind": "section",
      "label": "Downloads",
-     "desc": "Customize how downloaded emails and attachments are named."
+     "desc": "Customise how downloaded emails and attachments are named."
     },
     {
      "kind": "select",

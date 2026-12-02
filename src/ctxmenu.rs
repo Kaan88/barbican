@@ -155,7 +155,7 @@ pub fn phish_items(ids: &[String]) -> Result<Vec<CtxItem>, String> {
         crate::phishflow::Ask::Confirm { address, count, left_out } => {
             let mut v = vec![header(&format!("Report to {address}?"))];
             if !left_out.is_empty() { v.push(header(&left_out)); }
-            v.push(danger(G_PHISH, &if count == 1 { "Report and move to Junk".to_string() } else { format!("Report {count} messages and move to Junk") }, "", "do:phish-go"));
+            v.push(danger(G_PHISH, &if count == 1 { "Report and move to Spam".to_string() } else { format!("Report {count} messages and move to Spam") }, "", "do:phish-go"));
             v.push(it("\u{E711}", "Cancel", "Esc", ""));
             Ok(v)
         }

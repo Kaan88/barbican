@@ -144,6 +144,9 @@ impl Shell {
         if was == now { return; }
         self.text_view = now;
         let mut any = false;
+        // the title row's search (Contacts and Settings have none, its menu would be stranded there)
+        any |= self.search_input.cancel();
+        let _ = cx.cancel_timer(self.search_input.timer());
         if was == RailItem::Calendar {
             if let Some(page) = self.cal.page.as_mut() {
                 any |= textin::cancel(cx, page);

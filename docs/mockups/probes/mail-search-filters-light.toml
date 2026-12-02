@@ -1,0 +1,12 @@
+mock = "mail-search-filters"
+theme = "light"
+demo = "mockups"
+steps = ["search contract from:hana has:attachment after:2020-01-01", "sleep 1", "key Ctrl+Shift+F", "sleep 0.5"]
+
+[[probe]]
+id = "B8.title-h"
+pkg = "B8"
+kind = "ink-height"
+rect = [299, 50, 345, 72]
+expect = 11
+tol = 1

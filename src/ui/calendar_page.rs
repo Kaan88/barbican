@@ -257,6 +257,7 @@ pub struct Page {
     grid_body: Rect,
     content: Rect,
     ask: Option<Ask>,
+    confirm_focus: super::confirm::Choice,
     drag: Option<Drag>,
     menu: Option<MenuState>,
     sections_open: [bool; 4],
@@ -343,10 +344,10 @@ impl Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
-            grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
+            grid_body: Rect::default(), content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
-            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
+            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
         }
     }
 
@@ -482,7 +483,12 @@ impl Page {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
             TAct::Close => { self.task_panel = None; self.task_sel = None; Act::Redraw }
-            TAct::Delete(id) => { if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); } self.ask = Some(Ask::Delete(id)); Act::Redraw }
+            TAct::Delete(id) => {
+                if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
+                self.confirm_focus = super::confirm::Choice::Cancel;
+                self.ask = Some(Ask::Delete(id));
+                Act::Redraw
+            }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
         }
     }
@@ -781,6 +787,7 @@ impl Page {
         let Some(o) = self.occ(&id).cloned() else { return Act::None };
         if o.kind != 0 { return Act::Say("Delete it from its own view.".into()); }
         if !self.writable(&o.calendar) { return Act::Say("This calendar is read-only.".into()); }
+        self.confirm_focus = super::confirm::Choice::Cancel;
         self.ask = Some(if o.rid.is_some() { Ask::Scope(ScopeFor::Delete(id)) } else { Ask::Delete(id) });
         Act::Redraw
     }
@@ -847,6 +854,11 @@ impl Page {
 
     // ---------------- keys ----------------
 
+    pub fn new_event(&self) -> Act {
+        let start = self.anchor.and_hms_opt(9, 0, 0).unwrap();
+        Act::New(start, start + Duration::hours(1), false)
+    }
+
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.key(name, mods, typed, self.today); return self.editor_act(a); } }
         if let Some(m) = self.ctx.as_mut() {
@@ -861,12 +873,22 @@ impl Page {
         }
         if let Some(a) = &self.ask {
             let scope = matches!(a, Ask::Scope(_) | Ask::SaveScope);
+            if !scope {
+                use super::confirm::{Choice, Key};
+                return match self.confirm_focus.on_key(name, false) {
+                    Some(Key::Move(choice)) => { self.confirm_focus = choice; Act::Redraw }
+                    Some(Key::Answer(Choice::Cancel)) => { self.cancel_ask(); Act::Redraw }
+                    Some(Key::Answer(Choice::Action)) => match self.ask.take() {
+                        Some(Ask::Delete(id)) => Act::Delete(id, 2), _ => Act::Redraw,
+                    },
+                    None => Act::None,
+                };
+            }
             return match name {
                 KeyName::Escape => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
-                KeyName::Enter if !scope => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), _ => Act::Redraw },
-                KeyName::Char('1') if scope => self.answer_scope(0),
-                KeyName::Char('2') if scope => self.answer_scope(1),
-                KeyName::Char('3') if scope => self.answer_scope(2),
+                KeyName::Char('1') => self.answer_scope(0),
+                KeyName::Char('2') => self.answer_scope(1),
+                KeyName::Char('3') => self.answer_scope(2),
                 _ => Act::None,
             };
         }
@@ -909,7 +931,7 @@ impl Page {
                 'm' => { self.set_view(View::Month); Act::Range }
                 'a' => { self.set_view(View::Agenda); Act::Range }
                 'l' => { self.set_view(View::Tasks); Act::Range }
-                'c' => { let t = self.anchor.and_hms_opt(9, 0, 0).unwrap(); Act::New(t, t + Duration::hours(1), false) }
+                'c' => self.new_event(),
                 _ => Act::Unused,
             },
             KeyName::Enter => match self.sel.clone() { Some(id) => Act::Edit(id), None => Act::Unused },
@@ -926,7 +948,8 @@ impl Page {
 
     /// Draws the sidebar in `side` and the page in `r` (the content area). `win`: the whole
     /// window, for the dialogs.
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
+    pub fn draw(&mut self, p: &mut Painter, cols: &super::metrics::Colours, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
+        let pal = &cols.pal;
         self.hits.clear();
         self.cols.clear();
         self.win = win;
@@ -944,7 +967,7 @@ impl Page {
         } else {
             let clip = p.clip(body);
             match self.view {
-                View::Day | View::Week => self.draw_grid(p, pal, body, m, focused),
+                View::Day | View::Week => self.draw_grid(p, cols, body, m, focused),
                 View::Month => self.draw_month(p, pal, body, m),
                 View::Agenda => self.draw_agenda(p, pal, body, m),
                 View::Tasks => self.draw_tasks(p, pal, body, m, focused),
@@ -1032,11 +1055,22 @@ impl Page {
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
-            Ask::Delete(_) => ("Delete this event?", "It is removed from the calendar. Guests are told if you organize it.", vec![]),
+            Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
         };
         let w = self.win;
+        if opts.is_empty() {
+            let title = if let Ask::Delete(id) = &ask {
+                self.occ(id).map(|o| o.title.as_str()).or_else(|| self.tasks.iter().find(|t| &t.id == id).map(|t| t.title.as_str()))
+                    .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
+            } else { title.into() };
+            let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes), self.confirm_focus);
+            self.hits.push((Hit::ConfirmYes, del));
+            self.hits.push((Hit::ConfirmNo, cancel));
+            return;
+        }
         p.fill_a(w, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        let body_h = if opts.is_empty() { 96.0 } else { 100.0 + opts.len() as f32 * 36.0 };
+        let body_h = 100.0 + opts.len() as f32 * 36.0;
         let c0 = overlay::dialog_card(420.0, body_h + overlay::DIALOG_FOOTER, w.w, w.h);
         let card = Rect::new(c0.x + w.x, c0.y + w.y, c0.w, c0.h);
         let foot = crate::ui::elevation::dialog_card(p, pal, card);
@@ -1055,17 +1089,8 @@ impl Page {
         }
         let cw = overlay::dialog_button_w(p, "Cancel");
         let cancel = Rect::new(foot.right() - overlay::DIALOG_PAD - cw, by, cw, 32.0);
-        if opts.is_empty() {
-            let dw = overlay::dialog_button_w(p, "Delete");
-            let del = Rect::new(cancel.x - 8.0 - dw, by, dw, 32.0);
-            overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ConfirmNo), false);
-            overlay::draw_dialog_button(p, pal, del, "Delete", true, self.hover == Some(Hit::ConfirmYes), self.pressed == Some(Hit::ConfirmYes));
-            self.hits.push((Hit::ConfirmYes, del));
-            self.hits.push((Hit::ConfirmNo, cancel));
-        } else {
-            overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
-            self.hits.push((Hit::ScopeCancel, cancel));
-        }
+        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
+        self.hits.push((Hit::ScopeCancel, cancel));
     }
 
     // ---------------- sidebar ----------------
@@ -1082,7 +1107,7 @@ impl Page {
         // the month head: its name bold, two small arrows
         let hy = nb.bottom() + 10.0;
         let head = Rect::new(area.x, hy, area.w, 28.0);
-        p.text(Face::Semibold, m.text, head.x + 12.0, head.cy(), &self.mini.format("%B %Y").to_string(), pal.text, head.w - 80.0);
+        p.text(Face::Semibold, m.text, head.x + 12.0, head.cy(), &self.fmt.month_year(self.mini), pal.text, head.w - 80.0);
         let nx = Rect::new(head.right() - 28.0, head.y, 28.0, 28.0);
         let pv = Rect::new(nx.x - 28.0, head.y, 28.0, 28.0);
         self.icon_btn(p, pal, pv, icons::CHEV_LEFT, Hit::MiniPrev, false);
@@ -1171,7 +1196,8 @@ impl Page {
 
     // ---------------- the time grid (Day and Week) ----------------
 
-    fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, keyed: bool) {
+    fn draw_grid(&mut self, p: &mut Painter, cols: &super::metrics::Colours, body: Rect, m: &Metrics, keyed: bool) {
+        let pal = &cols.pal;
         let (from, to) = self.range();
         let days: Vec<NaiveDate> = (0..(to - from).num_days()).map(|i| from + Duration::days(i)).collect();
         let n = days.len().max(1);
@@ -1263,7 +1289,7 @@ impl Page {
             }
         }
         p.restore(clip);
-        if det_w > 0.0 { self.draw_details(p, pal, Rect::new(body.right() - det_w, body.y, det_w, body.h), m, keyed); }
+        if det_w > 0.0 { self.draw_details(p, cols, Rect::new(body.right() - det_w, body.y, det_w, body.h), m, keyed); }
     }
 
     fn event_ink(&self, pal: &Palette, c: Rgb) -> (Rgb, Rgb) {
@@ -1575,7 +1601,8 @@ impl Page {
 
     // ---------------- details ----------------
 
-    fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics, keyed: bool) {
+    fn draw_details(&mut self, p: &mut Painter, cols: &super::metrics::Colours, r: Rect, m: &Metrics, keyed: bool) {
+        let pal = &cols.pal;
         let Some(d) = self.details.clone() else { return };
         p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
         p.fill(r, pal.page);
@@ -1616,9 +1643,8 @@ impl Page {
             y += 24.0;
             for (name, status, tone) in &d.guests {
                 if y + 24.0 > r.bottom() { break; }
-                let init: String = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-                p.rbox(Rect::new(r.x + 16.0, y, 24.0, 24.0), 12.0, mix(pal.on, pal.accent, 0.3));
-                p.text_center(Face::Semibold, 11.0, Rect::new(r.x + 16.0, y, 24.0, 24.0), &init, pal.text);
+                let person = name.strip_suffix(" (you)").or_else(|| name.strip_suffix(" (organiser)")).unwrap_or(name);
+                super::list::draw_tile(p, cols, Rect::new(r.x + 16.0, y, 24.0, 24.0), person, &crate::app::initials(person));
                 let sw = p.measure(Face::Ui, 11.5, status) + 16.0;
                 p.text(Face::Ui, m.text, r.x + 48.0, y + 12.0, name, pal.text, r.w - 48.0 - sw - 24.0);
                 let cr = Rect::new(r.right() - 16.0 - sw, y + 2.0, sw, 20.0);
@@ -1954,9 +1980,13 @@ mod tests {
         p.cals = vec![CalInfo { id: "a".into(), name: "A".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
         let mk = |id: &str, rid: Option<&str>| Occ { id: id.into(), base: "e".into(), rid: rid.map(String::from), title: "T".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false };
         p.occs = vec![mk("e", None), mk("s|2026-11-25T11:42:00", Some("2026-11-25T11:42:00"))];
-        // a plain event: one question, then the delete for all
+        // A plain event defaults to Cancel. Moving to Delete confirms the one event.
         assert!(matches!(p.ask_delete("e".into()), Act::Redraw));
         assert!(p.has_ask());
+        assert!(matches!(p.key(&KeyName::Enter, Mods::default(), None), Act::Redraw));
+        assert!(!p.has_ask());
+        assert!(matches!(p.ask_delete("e".into()), Act::Redraw));
+        assert!(matches!(p.key(&KeyName::Right, Mods::default(), None), Act::Redraw));
         assert!(matches!(p.key(&KeyName::Enter, Mods::default(), None), Act::Delete(id, 2) if id == "e"));
         // a series: three answers
         assert!(matches!(p.ask_delete("s|2026-11-25T11:42:00".into()), Act::Redraw));

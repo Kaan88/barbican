@@ -6,7 +6,7 @@
 //!
 //! Browse mode: the breadcrumb, a toolbar (Upload, New folder, Download, Rename, Move, Delete,
 //! Trash / Restore, Refresh), the rows (name, size, modified), a quota line at the foot. Pick
-//! mode: the same folders, files get a check box, and the toolbar is Attach (n) and Cancel; it
+//! mode: the same folders, files get a check box, and the footer has Cancel and Attach (n); it
 //! keeps its own folder, so the Files view's place is left alone (Bulwark).
 //!
 //! Public share links wait for the plugin system: [`public_link_available`] is the hook, and
@@ -40,7 +40,6 @@ const COL_SIZE: u32 = 3;
 const COL_TYPE: u32 = 4;
 const COL_SHARED: u32 = 5;
 const HEAD_H: f32 = 44.0;
-const TOOL_H: f32 = 40.0;
 const EDIT_H: f32 = 44.0;
 const COLS_H: f32 = 26.0;
 const ROW_H: f32 = 32.0;
@@ -186,6 +185,7 @@ pub struct Page {
     pub skel: Option<f32>,
     /// The quota line, when the server reports one.
     pub quota: Option<String>,
+    pub separate_quota: bool,
     /// A running job ("Uploading…").
     pub busy: Option<String>,
     pub hover: Option<Hit>,
@@ -236,7 +236,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -301,7 +301,7 @@ impl Page {
 
     /// The toolbar for the state the page is in.
     pub fn tools(&self) -> Vec<Tool> {
-        if self.pick { return vec![Tool::Attach, Tool::Cancel]; }
+        if self.pick { return vec![Tool::Cancel, Tool::Attach]; }
         // nothing to act on: no file storage, a load running or failed
         if self.note.is_some() { return vec![Tool::Refresh]; }
         let sel = self.selected();
@@ -357,7 +357,7 @@ impl Page {
             (Tool::PublicLink, Some((k, _, _))) if public_link_available() => Act::PublicLink(k),
             (Tool::Trash, _) => { if self.in_trash() { self.open("") } else { self.open(files::TRASH_LOC) } Act::Redraw }
             (Tool::Refresh, _) => Act::Refresh,
-            (Tool::Attach, _) if self.picked.is_empty() => Act::Say("Tick the files to attach.".into()),
+            (Tool::Attach, _) if self.picked.is_empty() => Act::Say("Select files to attach.".into()),
             (Tool::Attach, _) => Act::Attach(self.picked.clone()),
             (Tool::Cancel, _) if self.moving.is_some() => { self.moving = None; Act::Redraw }
             (Tool::Cancel, _) => Act::Cancel,
@@ -378,7 +378,7 @@ impl Page {
         if !r.folder { v.push(MenuEntry::new(Tool::Download, "Download")); }
         v.push(MenuEntry { sep: true, ..MenuEntry::new(Tool::Rename, "Rename") });
         v.push(MenuEntry::new(Tool::Move, "Move to\u{2026}"));
-        v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Remove star" } else { "Star" }));
+        v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Unstar" } else { "Star" }));
         if public_link_available() { v.push(MenuEntry::new(Tool::PublicLink, "Get public link")); }
         v.push(MenuEntry { danger: true, sep: true, ..MenuEntry::new(Tool::Delete, "Delete") });
         v
@@ -708,22 +708,7 @@ impl Page {
                 x += 14.0;
             }
         }
-        // the toolbar
-        let bar = Rect::new(inner.x, head.bottom(), inner.w, TOOL_H);
-        let mut bx = bar.x;
-        let tools = if self.moving.is_some() { vec![Tool::Cancel] } else { self.tools() };
-        for t in tools {
-            let label = match t { Tool::Attach if !self.picked.is_empty() => format!("Attach ({})", self.picked.len()), Tool::Trash if self.in_trash() => "Back to My files".into(), _ => t.label().to_string() };
-            let kind = match t { Tool::Attach => button::Kind::Primary, Tool::Delete => button::Kind::Secondary, _ => button::Kind::Secondary };
-            let w = button::width(p, &label, kind);
-            if bx + w > bar.right() { break; }
-            let br = Rect::new(bx, bar.cy() - 15.0, w, 30.0);
-            let look = button::Look { hovered: self.hover == Some(Hit::Tool(t)), pressed: self.pressed == Some(Hit::Tool(t)), disabled: self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh), ..Default::default() };
-            button::draw(p, pal, br, &label, kind, look);
-            self.hits.push((Hit::Tool(t), br));
-            bx += w + 8.0;
-        }
-        let mut y = bar.bottom();
+        let mut y = head.bottom();
         // the name being typed
         if let Some(e) = self.edit.as_mut() {
             let row = Rect::new(inner.x, y, inner.w, EDIT_H);
@@ -742,7 +727,7 @@ impl Page {
             self.hits.push((Hit::EditCancel, cr));
             y = row.bottom();
         }
-        let foot = Rect::new(inner.x, r.bottom() - FOOT_H, inner.w, FOOT_H);
+        let foot = Rect::new(inner.x, r.bottom() - 52.0, inner.w, 52.0);
         p.fill(Rect::new(r.x, y, r.w, 1.0), pal.line);
         if let Some(n) = &self.note {
             p.text_center(Face::Ui, text, Rect::new(inner.x, y, inner.w, (foot.y - y).max(0.0)), n, pal.muted);
@@ -834,11 +819,25 @@ impl Page {
         p.fill(Rect::new(r.x, foot.y, r.w, 1.0), pal.line);
         let left = match (&self.busy, self.pick) {
             (Some(b), _) => b.clone(),
-            (None, true) => match self.picked.len() { 0 => "No files ticked".into(), 1 => "1 file ticked".into(), n => format!("{n} files ticked") },
+            (None, true) => match self.picked.len() { 0 => "No files selected".into(), 1 => "1 file selected".into(), n => format!("{n} files selected") },
             (None, false) => match self.rows.len() { 1 => "1 item".into(), n => format!("{n} items") },
         };
-        p.text(Face::Ui, small, foot.x, foot.cy(), &left, pal.muted, foot.w / 2.0);
-        if let Some(q) = &self.quota { p.text_right(Face::Ui, small, foot.right(), foot.cy(), q, pal.muted); }
+        let attach = if self.picked.is_empty() { "Attach".into() } else { format!("Attach ({})", self.picked.len()) };
+        let aw = button::width(p, &attach, button::Kind::Primary);
+        let cw = button::width(p, "Cancel", button::Kind::Secondary);
+        let ar = Rect::new(foot.right() - aw, foot.cy() - 15.0, aw, 30.0);
+        let cr = Rect::new(ar.x - 8.0 - cw, ar.y, cw, ar.h);
+        let label_w = (cr.x - foot.x - 12.0).max(0.0);
+        let count_y = if self.quota.is_some() { foot.cy() - 8.0 } else { foot.cy() };
+        p.text(Face::Ui, small, foot.x, count_y, &left, pal.muted, label_w);
+        if let Some(q) = &self.quota { p.text(Face::Ui, small, foot.x, foot.cy() + 8.0, q, pal.muted, label_w); }
+        for (tool, rect, label, kind) in [(Tool::Cancel, cr, "Cancel", button::Kind::Secondary), (Tool::Attach, ar, &attach, button::Kind::Primary)] {
+            let hit = Hit::Tool(tool);
+            let disabled = tool == Tool::Attach && (self.picked.is_empty() || self.busy.is_some());
+            let look = button::Look { hovered: self.hover == Some(hit), pressed: self.pressed == Some(hit), disabled, ..Default::default() };
+            button::draw(p, pal, rect, label, kind, look);
+            if !disabled { self.hits.push((hit, rect)); }
+        }
     }
 
     // ---------------- the Files view (the mockups' files-list, files-grid) ----------------
@@ -1273,14 +1272,14 @@ impl Page {
         }
         p.restore(clip);
         // the storage meter
-        if let (Some(meter), Some((used, total))) = (s.meter, self.meter) {
+        if let (Some(meter), Some(quota)) = (s.meter, self.meter) {
             let bar = layout::meter_bar(meter);
             let ty = bar.y - 6.0 - 9.0;
-            let text = if total > 0 { format!("{} of {}", crate::quota::format_file_size(used), crate::quota::format_file_size(total)) } else { format!("{} used", crate::quota::format_file_size(used)) };
-            p.text(Face::Ui, 12.0, meter.x, ty, "Storage", pal.muted, 60.0);
+            let (text, frac) = crate::glance::quota_meter(Some(quota));
+            let label = if self.separate_quota { "Files storage" } else { "Storage" };
+            p.text(Face::Ui, 12.0, meter.x, ty, label, pal.muted, 85.0);
             p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
-            if total > 0 {
-                let frac = (used as f32 / total as f32).clamp(0.0, 1.0);
+            if frac >= 0.0 {
                 p.rbox(bar, 2.0, mix(pal.line, pal.text, 0.18));
                 if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
             }
@@ -1364,12 +1363,8 @@ pub fn file_icon(name: &str) -> &'static str {
 /// The quota line (Bulwark storage line): "1.2 GB of 5 GB used", or what is used when there is
 /// no limit. None: the server reports none.
 pub fn quota_line(q: Option<(u64, u64)>) -> Option<String> {
-    let (used, total) = q?;
-    let u = crate::quota::format_file_size(used);
-    Some(if total == 0 { format!("{u} used") } else {
-        let pct = ((used as f64 / total as f64) * 100.0).round().min(100.0) as u32;
-        format!("{u} of {} used ({pct}%)", crate::quota::format_file_size(total))
-    })
+    let (text, frac) = crate::glance::quota_meter(q);
+    q.map(|_| if frac < 0.0 { text } else { format!("{text} used ({:.0}%)", frac * 100.0) })
 }
 
 impl textin::Fields for Page {
@@ -1567,7 +1562,7 @@ mod tests {
         let mut p = Page::new(true);
         p.refresh();
         assert_eq!(files::cwd(), "d1", "the Files view's folder is left alone");
-        assert_eq!(p.tool(Tool::Attach), Act::Say("Tick the files to attach.".into()));
+        assert_eq!(p.tool(Tool::Attach), Act::Say("Select files to attach.".into()));
         p.toggle_pick(0);
         assert!(p.picked.is_empty(), "a folder is not ticked");
         p.toggle_pick(1);
@@ -1575,7 +1570,7 @@ mod tests {
         p.toggle_pick(0);
         assert_eq!(p.tool(Tool::Attach), Act::Attach(vec!["f2".into(), "f1".into()]));
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Cancel);
-        assert_eq!(p.tools(), [Tool::Attach, Tool::Cancel]);
+        assert_eq!(p.tools(), [Tool::Cancel, Tool::Attach]);
     }
 
     #[test]
@@ -1656,6 +1651,7 @@ mod tests {
         assert_eq!(quota_line(None), None);
         assert!(quota_line(Some((5, 0))).unwrap().ends_with(" used"));
         assert!(quota_line(Some((1, 4))).unwrap().ends_with("(25%)"));
+        assert_eq!(quota_line(Some((2_100_000_000, 10_000_000_000))).as_deref(), Some("2.1 GB of 10 GB used (21%)"));
     }
 
     #[test]

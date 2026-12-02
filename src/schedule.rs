@@ -66,20 +66,21 @@ pub fn validate(when: Option<DateTime<Local>>, now: DateTime<Local>, max: u64, f
 pub fn label(when: DateTime<Local>, h12: bool, now: DateTime<Local>) -> String {
     let secs = when.timestamp() + if when.second() >= 30 { 60 } else { 0 };
     let r = Local.timestamp_opt(secs - secs.rem_euclid(60), 0).single().unwrap_or(when);
-    let time = if h12 { r.format("%-I:%M %p").to_string() } else { r.format("%H:%M").to_string() };
-    if r.date_naive() == now.date_naive() { time } else { format!("{}, {time}", r.format("%a %-d %b")) }
+    let fmt = crate::cal_fmt::DateFmt { h12, ..crate::cal_fmt::DateFmt::current() };
+    if r.date_naive() == now.date_naive() { fmt.time(r.naive_local()) } else { fmt.stamp(r.naive_local(), false, true) }
 }
 
 pub fn label_rfc3339(s: &str, h12: bool) -> String {
     DateTime::parse_from_rfc3339(s).map(|d| label(d.with_timezone(&Local), h12, Local::now())).unwrap_or_else(|_| s.to_string())
 }
 
-fn h12() -> bool { crate::settings::str_pref("timeFormat", "24h") == "12h" }
+fn h12() -> bool { crate::settings::h12() }
 
 /// The dialog's preset rows: (label, when as shown, time).
 pub fn preset_rows(now: DateTime<Local>, h12: bool) -> Vec<(&'static str, String, DateTime<Local>)> {
+    let fmt = crate::cal_fmt::DateFmt { h12, ..crate::cal_fmt::DateFmt::current() };
     presets(now).into_iter().map(|(k, d)| {
-        let when = format!("{}, {}", d.format("%a %-d %b"), if h12 { d.format("%-I:%M %p").to_string() } else { d.format("%H:%M").to_string() });
+        let when = fmt.stamp(d.naive_local(), false, true);
         (k, when, d)
     }).collect()
 }

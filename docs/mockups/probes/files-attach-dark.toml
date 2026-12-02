@@ -1,0 +1,13 @@
+mock = "consistency-states"
+theme = "dark"
+demo = "mockups"
+steps = ["composer new", "composer fromfiles", "sleep 0.6", "files cd fd-offsite", "files pick 3", "files state ?? \"picked\":[\"", "sleep 0.6"]
+
+[[probe]]
+id = "4.2.attach-right"
+pkg = "4.2"
+kind = "present"
+rect = [1055, 654, 1152, 695]
+token = "--accent"
+ctol = 4
+min = 350
