@@ -24,6 +24,8 @@
 //! message's links are off; the rows say so). A remote picture is fetched only when the
 //! message's remote content loads (it is on screen already); a blocked one is never fetched.
 use super::*;
+use super::winmenu::WinMenu;
+use mdshared_ui::submenu::MarkedNode;
 use crate::ui::actions::Kind;
 use crate::ui::body_menu::{self as bm, BodyCmd, BodyPage, Hit, ImgSrc, Link};
 use crate::ui::webview::Place;
@@ -151,7 +153,7 @@ impl Shell {
     /// The message's own actions for the menu's rows under Select all: the message menu's for the
     /// reader's message; for a card, the card menu's commands on that card's message (its own
     /// mailbox, its own labels), Report phishing for it and Find emails from its sender.
-    fn body_message_items(&self, page: &BodyPage, ids: &[String]) -> Option<Vec<MarkedItem<Pick>>> {
+    fn body_message_items(&self, page: &BodyPage, ids: &[String]) -> Option<Vec<MarkedNode<Pick>>> {
         let BodyPage::Card(id) = page else { return self.message_menu_items(ids, false) };
         let m = self.card_message(id)?;
         let unread = m["keywords"]["$seen"].as_bool() != Some(true);
@@ -170,14 +172,20 @@ impl Shell {
             Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).danger(),
             Item::new(Pick::Body(BodyCmd::CardPhish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into(),
         ];
-        if self.has_copy_targets(ids) {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep().into());
+        // Copy to account opens the accounts beside it, as in the message menu
+        let copies = self.copy_rows(ids);
+        let copy_row = items.len();
+        if !copies.is_empty() {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         if let Some(addr) = m["from"][0]["email"].as_str() {
             let who = m["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        Some(items)
+        Some(items.into_iter().enumerate().map(|(i, it)| {
+            let kids = if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            MarkedNode::submenu(it, kids)
+        }).collect())
     }
 
     /// The menu's page still shows what it was opened on (the same show and message; a text body:
@@ -222,11 +230,11 @@ impl Shell {
     fn body_open(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: (f32, f32), ctx: bm::Ctx, native: bool, refocus: bool, seq: u64) {
         let rows = bm::entries(&hit, ctx);
         if rows.is_empty() { return; }
-        let mut items: Vec<MarkedItem<Pick>> = rows.into_iter().map(|e| {
+        let mut items: Vec<MarkedNode<Pick>> = rows.into_iter().map(|e| {
             let mut it = Item::new(Pick::Body(e.cmd), e.label).icon(e.icon).enabled(e.enabled);
             if !e.hint.is_empty() { it = it.hint(e.hint); }
             if e.sep { it = it.sep(); }
-            it.into()
+            MarkedNode::new(it)
         }).collect();
         // nothing special under the pointer: the message's own actions under Select all
         let id = self.body_page_msg_id(&page);
@@ -235,12 +243,12 @@ impl Shell {
         if bm::plain(&hit) && !ids.is_empty() {
             if let Some(more) = self.body_message_items(&page, &ids) { items.extend(more); }
         }
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
+        let mut m = WinMenu::tree(items, at, 240.0, cx.high_contrast());
+        // the line above the message's own rows (kept when the menu slides up: `winmenu::Refit`)
         if let Some(it) = m.items.get_mut(first_msg) { it.separator_before = true; }
-        m.set_high_contrast(cx.high_contrast());
         self.body.rows = m.items.iter().map(|i| (i.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), i.enabled)).collect();
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         self.body.open = Some((page.clone(), hit));
         self.body.at = Some((seq, id));
         self.body.native = native;
@@ -252,11 +260,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Shift+F10 with the keyboard on the message: its menu at the selection (the page's, or the
-    /// text body's caret). True: taken. (The Menu key reaches the page as its own `contextmenu`.)
+    /// Shift+F10 (or the Menu key, `Event::MenuKey` made Shift+F10 by the window) with the keyboard
+    /// on the message: its menu at the selection (the page's, or the text body's caret). True:
+    /// taken. (With the page's own focus the Menu key reaches it as its `contextmenu`.)
     pub(super) fn body_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         // a held key repeats: the menu opens once (consist's key-repeat rule)
-        let shift_f10 = k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt && !k.repeat;
+        let shift_f10 = super::is_shift_f10(k) && !k.repeat;
         if !shift_f10 || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
         // the key came from a card's page: that page's menu
         if let Some(id) = self.body.key_card.clone() {
@@ -302,7 +311,7 @@ impl Shell {
     /// page gets the keyboard back; another menu took its place: it is forgotten.
     pub(super) fn body_after(&mut self, _cx: &mut Cx<'_, Msg>) {
         if self.body.open.is_none() { return; }
-        if self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i.id, Pick::Body(_)))) { return; }
+        if self.menu.as_ref().is_some_and(|m| m.root().items.iter().any(|i| matches!(i.id, Pick::Body(_)))) { return; }
         let Some((page, _)) = self.body.open.take() else { return };
         self.body.at = None;
         let refocus = std::mem::take(&mut self.body.refocus) && !std::mem::take(&mut self.body.native);
@@ -543,7 +552,7 @@ impl Shell {
     }
 
     fn body_probe(&self) -> Value {
-        let ours = self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i.id, Pick::Body(_))));
+        let ours = self.menu.as_ref().is_some_and(|m| m.root().items.iter().any(|i| matches!(i.id, Pick::Body(_))));
         let hit = self.body.seen.as_ref().map(|h| json!({
             "seq": h.seq, "x": h.x, "y": h.y, "keyboard": h.keyboard, "selection": h.selection.chars().take(200).collect::<String>(),
             "selection_chars": h.selection.chars().count(), "cut": h.cut, "partial": h.partial,

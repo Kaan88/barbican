@@ -8,6 +8,7 @@
 //! The page holds no JMAP objects: an occurrence is an [`Occ`] and the glue looks the event up by
 //! its id when the page asks for [`Act::Edit`].
 
+use crate::ui::textin::UndoPass;
 use super::calendar_editor::{self as ced, EdAct, Editor};
 use super::icons;
 use super::layout;
@@ -524,7 +525,7 @@ fn span_mins(o: &Occ) -> (i64, i64) {
 
 impl Page {
     pub fn new(today: NaiveDate, now: NaiveDateTime) -> Page {
-        let mut task_field = FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a task, e.g. \u{201c}Call the venue tomorrow 10:00\u{201d}");
+        let mut task_field = FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a task, e.g. \u{201c}Call the venue tomorrow 10:00\u{201d}");
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
@@ -533,7 +534,7 @@ impl Page {
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
-            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
+            rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS,
             hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
@@ -1342,6 +1343,8 @@ impl Page {
     /// time, and the agenda grows by 30 days at its end. Off, they move only with the arrows.
     pub fn wheel(&mut self, dx: f32, dy: f32) -> Act {
         if let Some(g) = self.dlg.as_mut().filter(|_| self.ask.is_none()) { return if g.wheel(dy) { Act::Redraw } else { Act::None }; }
+        // an open time list in the editor scrolls under the wheel (the pointer's place)
+        if let Some(ed) = self.editor.as_mut().filter(|_| self.ask.is_none() && self.dlg.is_none()) { let (x, y) = ed.pointer(); return if ed.wheel(x, y, dy) { Act::Redraw } else { Act::None }; }
         if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() { return Act::None; }
         let peeked = self.unpeek();
         if self.view == View::Tasks {
@@ -1515,7 +1518,7 @@ impl Page {
                     self.task_field.field_mut().set_text("");
                     return Act::NewTask(t);
                 }
-                _ => return match self.task_field.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
+                _ => return match self.task_field.key_pass(name, mods, typed) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
             }
         }
         if self.rsvp_focus && self.details.as_ref().is_some_and(|d| d.rsvp.is_some()) {
@@ -1527,7 +1530,7 @@ impl Page {
                     let cur = self.details.as_ref().and_then(|d| d.rsvp.clone()).and_then(|s| ANSWERS.iter().position(|a| a.1 == s));
                     return match cur { Some(i) => self.rsvp_answer(i), None => Act::Say("Choose Accept, Maybe or Decline to send the note with it.".into()) };
                 }
-                _ => return match self.rsvp_note.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
+                _ => return match self.rsvp_note.key_pass(name, mods, typed) { field::Outcome::Unused => Act::Unused, _ => Act::Redraw },
             }
         }
         if mods.ctrl || mods.alt { return Act::Unused; }

@@ -8,6 +8,8 @@
 //! answer or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
 use super::*;
+use super::winmenu::WinMenu;
+use mdshared_ui::submenu::MarkedNode;
 use crate::ui::actions::{self, Do, Draft, Kind, Picker, RiskyAsk, RiskyPress, ThumbGuard};
 use crate::ui::reader_pane::{BannerView, Part};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
@@ -889,23 +891,22 @@ impl Shell {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 
     /// The context menu of the open message (`from_list`: of the list's selection) at a point.
     pub(super) fn context_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), from_list: bool) {
         let ids = self.targets(from_list);
-        let Some(items) = self.message_menu_items(&ids, from_list) else { return };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
-        m.set_high_contrast(cx.high_contrast());
+        let Some(nodes) = self.message_menu_items(&ids, from_list) else { return };
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        self.menu = Some(WinMenu::tree(nodes, at, 240.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
-    /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`).
-    pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedItem<Pick>>> {
+    /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`):
+    /// Tag opens the tags beside it (a cascade), where it used to swap the menu for the tag menu.
+    pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedNode<Pick>>> {
         // the menu's own message: the list's copy, or the open message only when it is that one
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
         let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
@@ -931,7 +932,8 @@ impl Shell {
             items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).into());
         }
         items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
-        items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG).into());
+        let tag_row = items.len();
+        items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).into());
         items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").into());
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").danger());
@@ -943,10 +945,19 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        if self.has_copy_targets(ids) {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep().into());
+        // Copy to account opens the accounts beside it (their folders load, and open as a menu of
+        // their own, once one is chosen)
+        let copies = self.copy_rows(ids);
+        let copy_row = items.len();
+        if !copies.is_empty() {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
-        Some(items)
+        let tags = self.tag_rows(ids);
+        Some(items.into_iter().enumerate().map(|(i, it)| {
+            let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
+                else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            MarkedNode::submenu(it, kids)
+        }).collect())
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
@@ -954,7 +965,7 @@ impl Shell {
         let d = |c: Cmd| Pick::Do(c);
         let mut items = vec![
             Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO),
-            Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG),
+            Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
@@ -991,13 +1002,22 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
-        if self.has_copy_targets(&ids) {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep());
+        let copies = self.copy_rows(&ids);
+        let copy_row = items.len();
+        if !copies.is_empty() {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep());
         }
-        let mut m = Menu::new(items, at.0, at.1, true).access_keys(true).min_width(220.0);
-        m.set_high_contrast(cx.high_contrast());
+        // Tag opens the tags beside it (a cascade under the button, at its right edge)
+        let tags = self.tag_rows(&ids);
+        let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
+            let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
+                else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            MarkedNode::submenu(it, kids)
+        }).collect();
+        // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
         self.rx.menu_for = ids;
-        self.menu = Some(m);
+        let anchor = self.reader.tool_rect(Tool::More).unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
+        self.menu = Some(WinMenu::tree_around(nodes, anchor, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
@@ -1026,62 +1046,74 @@ impl Shell {
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
     pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
-        let first = ids.first().and_then(|i| mail::email(i));
-        let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
+        let items = self.tag_rows(&ids);
+        if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
+        // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
+        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.rx.menu_for = ids;
+        self.menu = Some(m.into());
+        cx.request_redraw_all();
+    }
+
+    /// The tag flyout's rows for `ids`: a tick row per tag that keeps the menu open, its colour dot
+    /// and number key, checked where the first message has the tag; then Create tag and Manage
+    /// tags. The tag button's menu and the message menu's Tag submenu alike.
+    pub(super) fn tag_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
+        // the list's copy, or the open message when it is that one (not in the list's copy)
+        let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
+        let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
             if i < 9 { it = it.hint((i + 1).to_string()); }
             it.multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
-        if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
-        // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
-        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.menu = Some(m);
-        cx.request_redraw_all();
+        items
     }
 
-    /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays.
-    /// The row's id says what to do the next time: the other way round.
+    /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays. The
+    /// row's tick is what the press made of it (the menu turned it over): tagged when ticked.
     pub(super) fn menu_keep(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
         let ids = self.rx.menu_for.clone();
-        let now_on = self.menu.as_ref().and_then(|m| m.hover.and_then(|i| m.items.get(i))).is_some_and(|it| it.checked);
-        if let Pick::Do(Cmd::Mail(act)) = &a {
+        let mut ticked = None;
+        if let Some(m) = self.menu.as_mut() {
+            m.each_level(|lv| if ticked.is_none() { ticked = lv.items.iter().find(|it| it.id == a).map(|it| it.checked); });
+        }
+        if let (Pick::Do(Cmd::Mail(act)), Some(on)) = (&a, ticked) {
             if let Some((_, tag)) = act.split_once(':') {
-                let act = format!("{}:{tag}", if now_on { "tag" } else { "untag" });
-                self.act(cx, ids.clone(), &act);
-                // the next press does the opposite
-                if let Some(m) = self.menu.as_mut() {
-                    if let Some(i) = m.hover { if let Some(it) = m.items.get_mut(i) {
-                        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if now_on { "untag" } else { "tag" })));
-                    } }
-                }
+                self.act(cx, ids.clone(), &format!("{}:{tag}", if on { "tag" } else { "untag" }));
             }
         }
         self.rx.menu_for = ids;
+        self.sync_tag_rows();
         cx.request_redraw_all();
     }
 
-    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open; false when
-    /// the open menu has no such tag row.
+    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open (or the
+    /// Tag submenu, by the keys or the pointer resting on Tag): its tick says which way. False
+    /// when the open menu has no such tag row.
     pub(super) fn tag_toggle_at(&mut self, cx: &mut Cx<'_, Msg>, n: usize) -> bool {
         let ids = self.rx.menu_for.clone();
         let Some(m) = self.menu.as_mut() else { return false };
-        let Some(it) = m.items.get_mut(n) else { return false };
-        let Pick::Do(Cmd::Mail(a)) = it.id.clone() else { return false };
-        let Some((verb, tag)) = a.split_once(':') else { return false };
-        if verb != "tag" && verb != "untag" { return false; }
-        // the row's id is what to do now; the next press does the opposite
-        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if verb == "tag" { "untag" } else { "tag" })));
-        it.checked = verb == "tag";
-        self.act(cx, ids, &a);
+        let Some(act) = m.deepest_mut().items.get(n).and_then(tag_press) else { return false };
+        self.act(cx, ids.clone(), &act);
+        self.rx.menu_for = ids;
+        self.sync_tag_rows();
         cx.request_redraw_all();
         true
+    }
+
+    /// The tag rows of the open menu, at every level, as the messages it acts on have them now:
+    /// ticked where the first one has the tag, and the row's id the press that turns it over. A
+    /// Tag submenu opened again (it is made afresh from the menu's tree) shows the state too.
+    pub(super) fn sync_tag_rows(&mut self) {
+        let first = menu_message(&self.rx.menu_for, |i| mail::email(i), self.rx.msg.as_deref());
+        let Some(m) = self.menu.as_mut() else { return };
+        m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| has_tag(first.as_ref(), tag)));
     }
 
     /// A mail command chosen from a menu.
@@ -1774,7 +1806,7 @@ impl Shell {
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
             "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "source": p.source, "names": p.outline.visible().iter().map(|r| p.names.get(&r.id).map(|n| n.0.clone()).unwrap_or_default()).collect::<Vec<_>>(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
-            "menu": self.menu.as_ref().map(|m| m.items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
+            "menu": self.menu.as_ref().map(|m| m.root().items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
             "links": self.rx.links,
             "folder_counts": counts,
             "inbox_unread": self.accounts.get(self.active).map(|a| a.unread),
@@ -1831,6 +1863,14 @@ impl Shell {
                 } else { self.reader.web_slot().or(Some(self.reader.view())).map(|r| (r.x + 60.0, r.y + 40.0)).unwrap_or(self.pointer) };
                 self.context_menu(cx, at, from_list);
                 "ok".into()
+            }
+            "menu-pick" if matches!(self.menu, Some(WinMenu::Tree(..))) => {
+                let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
+                match m.pick_label(rest, std::time::Instant::now()) {
+                    Some(Some(p)) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
+                    Some(None) => "ok submenu".into(),
+                    None => format!("no item {rest}"),
+                }
             }
             "menu-pick" => {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
@@ -1946,6 +1986,77 @@ fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcu
 pub(super) fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
     (!live.is_empty()).then_some(live)
+}
+
+/// The tag of a tag row's id (`tag:ID` or `untag:ID`), or `None` for any other row.
+fn tag_of(id: &Pick) -> Option<String> {
+    let Pick::Do(Cmd::Mail(a)) = id else { return None };
+    let (verb, tag) = a.split_once(':')?;
+    (verb == "tag" || verb == "untag").then(|| tag.to_string())
+}
+
+/// Whether the message `m` has tag `tag` (its `$label:` keyword).
+fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
+
+/// What a press on a tag row does, by its tick: untag a ticked tag, tag an unticked one.
+fn tag_press(it: &Item<Pick>) -> Option<String> {
+    let tag = tag_of(&it.id)?;
+    Some(format!("{}:{tag}", if it.checked { "untag" } else { "tag" }))
+}
+
+/// Brings the tag rows of `lv` to what the messages have (`has(tag)`): the tick, and the id the
+/// next press runs.
+fn tick_tag_rows(lv: &mut Menu<Pick>, has: &dyn Fn(&str) -> bool) {
+    for it in lv.items.iter_mut() {
+        let Some(tag) = tag_of(&it.id) else { continue };
+        let on = has(&tag);
+        it.checked = on;
+        it.id = Pick::Do(Cmd::Mail(format!("{}:{tag}", if on { "untag" } else { "tag" })));
+    }
+}
+
+#[cfg(test)]
+mod tag_row_tests {
+    use super::*;
+
+    /// A tick row says which way a press goes, and the rows follow the messages: a Tag submenu
+    /// made again shows the tags as they are now, and the number key after it acts by the tick.
+    #[test]
+    fn tag_rows_follow_the_messages_and_a_press_goes_by_the_tick() {
+        let row = |t: &str, on: bool| Item::new(Pick::Do(Cmd::Mail(format!("{}:{t}", if on { "untag" } else { "tag" }))), t.to_string());
+        let mut m = Menu::new(vec![row("work", false), row("home", false), Item::new(Pick::Do(Cmd::ManageTags), "Manage tags")], 0.0, 0.0, false);
+        // fresh from the tree (nothing ticked) while the message has "work": synced
+        tick_tag_rows(&mut m, &|t: &str| t == "work");
+        assert!(m.items[0].checked && !m.items[1].checked);
+        assert_eq!(tag_press(&m.items[0]).as_deref(), Some("untag:work"));
+        assert_eq!(tag_press(&m.items[1]).as_deref(), Some("tag:home"));
+        assert_eq!(tag_press(&m.items[2]), None, "not a tag row");
+        // a press turned the tick over (the menu does) without the id following: the tick decides
+        m.items[1].checked = true;
+        assert_eq!(tag_press(&m.items[1]).as_deref(), Some("untag:home"));
+        // both tagged now: the rows say so
+        tick_tag_rows(&mut m, &|_: &str| true);
+        assert!(m.items[0].checked && m.items[1].checked);
+        assert_eq!(m.items[1].id, Pick::Do(Cmd::Mail("untag:home".into())));
+        assert_eq!(m.items[2].id, Pick::Do(Cmd::ManageTags));
+    }
+
+    /// The tag rows read the menu's message as the menu does (`menu_message`): the list's copy,
+    /// or the open message when the list has no copy of it, so its ticks are not reset every frame.
+    #[test]
+    fn tag_rows_read_the_open_message_when_the_list_has_no_copy() {
+        let open = serde_json::json!({"id": "r1", "keywords": {"$label:work": true}});
+        let ids = vec!["r1".to_string()];
+        let first = menu_message(&ids, |_| None, Some(&open));
+        let has = |tag: &str| has_tag(first.as_ref(), tag);
+        let mut m = Menu::new(vec![Item::new(Pick::Do(Cmd::Mail("tag:work".into())), "Work")], 0.0, 0.0, false);
+        tick_tag_rows(&mut m, &has);
+        assert!(m.items[0].checked, "ticked from the open message");
+        assert_eq!(m.items[0].id, Pick::Do(Cmd::Mail("untag:work".into())));
+        // another open message: nothing to read, not ticked
+        let other = serde_json::json!({"id": "r2", "keywords": {"$label:work": true}});
+        assert!(menu_message(&ids, |_| None, Some(&other)).is_none());
+    }
 }
 
 #[cfg(test)]

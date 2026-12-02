@@ -246,12 +246,12 @@ impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        let mk = |face: Face, timer: &'static str| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), crate::ui::textin::input(timer));
+        let mk = |face: Face, timer: &'static str| (FramedField::new().with_undo().with_placeholder("").with_face(face).with_underline_edge(), crate::ui::textin::input(timer));
         // the subject is semibold (kit `.cfield` with font-weight 600)
         let mut fields = [mk(Face::Ui, "mdmail.field.compose-to"), mk(Face::Ui, "mdmail.field.compose-cc"), mk(Face::Ui, "mdmail.field.compose-bcc"), mk(Face::Semibold, "mdmail.field.compose-subject")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
-        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.compose");
+        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
             inline: None,
@@ -436,7 +436,7 @@ impl Composer {
     /// Opens the find bar, seeded with the body's selection when it is on one line.
     pub fn open_find(&mut self) {
         let seed = self.body.find_seed().map(str::to_string);
-        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_placeholder("Find in message"), crate::ui::textin::input("mdmail.field.compose-find")));
+        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_undo().with_placeholder("Find in message"), crate::ui::textin::input("mdmail.field.compose-find")));
         if let Some(t) = seed { ff.field_mut().set_text(&t); }
         let q = ff.text().to_string();
         self.body.set_find(&q, FindOptions::default());
@@ -662,7 +662,7 @@ impl Composer {
             None => crate::recipients::split_mailbox(compose::from_list().get(self.from_index).map(String::as_str).unwrap_or("")),
         };
         let mk = |ph: &str, t: &str, timer: &'static str| {
-            let mut f = FramedField::new().with_placeholder(ph);
+            let mut f = FramedField::new().with_undo().with_placeholder(ph);
             f.field_mut().set_text(t);
             (f, crate::ui::textin::input(timer))
         };
@@ -1774,7 +1774,8 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &
     let hidden = p.clip(Rect::new(inner.x, inner.y, 0.0, 0.0));
     let at = probe.draw(p, Area::new(Rect::new(inner.x, 0.0, inner.w, tall(lines)), Face::Ui, size, p.scale), colors, true, false);
     p.restore(hidden);
-    let Some(at) = at else { return };
+    // the toolkit's caret is 1.25em centred on its line (K-caret): the line it stands in
+    let Some(at) = at.map(|c| super::caret::area_line(&probe, c, size)) else { return };
     let para_top = top - at.y;
     let ink = AreaColors { text: colors.placeholder, ..*colors };
     let full = format!("{prefix}{shown}");
@@ -1805,10 +1806,10 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &
 
 /// Draws the fields' and the body's edit menus (last, over everything).
 pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer) {
-    for (_, i) in c.fields.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
-    if let Some((_, i)) = c.find.as_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
-    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); } }
-    crate::ui::elevation::draw_area_menu(&mut c.body, p, pal, window);
+    for (_, i) in c.fields.iter_mut() { i.draw_menu(p, pal, window); }
+    if let Some((_, i)) = c.find.as_mut() { i.draw_menu(p, pal, window); }
+    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { i.draw_menu(p, pal, window); } }
+    c.body.draw_menu(p, pal, window);
     // the send warnings dialog over everything (B3's dialog helper can take this over)
     let hc = c.high_contrast;
     draw_warn(p, pal, window, c, hc);

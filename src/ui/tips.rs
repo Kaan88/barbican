@@ -1,6 +1,6 @@
 //! Tooltips: one rule for every control that shows an icon and no word. A tip is the control's
 //! name, then its keyboard shortcut ("Archive  E"), shown after a short rest of the pointer
-//! (`DELAY`) or when the keyboard lands on the control, and drawn the same everywhere (`draw`).
+//! (`DELAY`) or when the keyboard lands on the control, and drawn the same everywhere (`tip`: the toolkit's tooltip with a greyed shortcut).
 //!
 //! The words and the keys come from one place: a command's key is read from the shortcuts
 //! sheet's own row (`shortcuts::tip_key`), the table the key handler's tests hold to the real
@@ -14,15 +14,15 @@
 use crate::shortcuts;
 use crate::ui::layout::RailItem;
 use crate::ui::reader_pane::Tool;
-use mdshared_ui::gfx::{Face, Painter, Rect};
-use mdshared_ui::theme::Palette;
+use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::overlay::{Bubble, ShortcutTip};
 use std::time::Duration;
 
 /// How long the pointer rests on a control before its tip shows (a little under Windows' 500 ms:
 /// the review asked for a short delay; a neighbour's tip still shows at once while one is up).
 pub const DELAY: Duration = Duration::from_millis(400);
 
-/// What separates the name from the key in a tip's text (`draw` greys the key).
+/// What separates the name from the key in a tip's text (`tip` greys the key).
 pub const KEY_GAP: &str = "  ";
 
 /// A command a tooltip names a key for: the sheet's row it is (tab, label) and, for a row of
@@ -158,42 +158,26 @@ pub fn caption(b: mdshared_ui::chrome::WinButton, maximized: bool) -> String {
 /// with this prefix.
 pub const BESIDE: &str = "side:";
 
-/// The tip's frame for `text` at `anchor` in a `win_w` x `win_h` window: under the control (above
-/// when there is no room), or beside it for a `BESIDE` key; always inside the window.
-pub fn place(p: &mut Painter, key: &str, text: &str, anchor: Rect, win_w: f32, win_h: f32) -> Rect {
-    let w = (measure(p, text) + 18.0).min(win_w - 16.0).ceil();
-    let h = 26.0;
-    if key.starts_with(BESIDE) {
-        let x = (anchor.right() + 6.0).min(win_w - w - 8.0).max(8.0);
-        let y = (anchor.cy() - h / 2.0).clamp(4.0, (win_h - h - 4.0).max(4.0));
-        return Rect::new(x.round(), y.round(), w, h);
-    }
-    let x = (anchor.cx() - w / 2.0).clamp(8.0, (win_w - w - 8.0).max(8.0));
-    let mut y = anchor.bottom() + 6.0;
-    if y + h > win_h - 4.0 { y = anchor.y - h - 6.0; }
-    Rect::new(x.round(), y.round(), w, h)
+/// The tip for `text` (from [`text`]: the name, then the key) at `anchor` in a `win_w` x `win_h`
+/// window: the toolkit's tooltip with a greyed shortcut (`Bubble::tip_shortcut`: its card, shadow,
+/// 12 px text, the key muted after a 12 px gap, under the control or above it when there is no
+/// room, 8 px inside the window). A `BESIDE` key puts the same tip beside its control, centred on
+/// it (the toolkit places a tip under or above only): it is laid out again on an anchor that
+/// lands it there, so the card and the text are still the toolkit's.
+pub fn tip(p: &mut Painter, key: &str, text: &str, anchor: Rect, win_w: f32, win_h: f32) -> ShortcutTip {
+    let (label, sc) = split(text);
+    let t = Bubble::tip_shortcut(p, label, sc.unwrap_or(""), anchor, win_w, win_h);
+    if !key.starts_with(BESIDE) || t.rect().w == 0.0 { return t; }
+    let r = t.rect();
+    let x = (anchor.right() + 6.0).min(win_w - r.w - 8.0).max(8.0).round();
+    let y = (anchor.cy() - r.h / 2.0).clamp(4.0, (win_h - r.h - 4.0).max(4.0)).round();
+    // the toolkit centres the tip on the anchor's middle, 6 px under its bottom
+    let beside = Rect::new(x + r.w / 2.0 - 0.5, y - 7.0, 1.0, 1.0);
+    Bubble::tip_shortcut(p, label, sc.unwrap_or(""), beside, win_w, win_h)
 }
 
 fn split(text: &str) -> (&str, Option<&str>) {
     match text.split_once(KEY_GAP) { Some((a, b)) => (a, Some(b)), None => (text, None) }
-}
-
-fn measure(p: &mut Painter, text: &str) -> f32 {
-    let (label, key) = split(text);
-    p.measure(Face::Ui, 12.0, label) + key.map(|k| 10.0 + p.measure(Face::Ui, 12.0, k)).unwrap_or(0.0)
-}
-
-/// Draws a tip in `r` (from `place`): the name in the text colour, the key after it muted; the
-/// frame and shadow are the shell's other tips' (`elevation::tip`).
-pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, text: &str) {
-    crate::ui::elevation::mid(p, r, 5.0, pal.dark);
-    p.frame(r, 5.0, pal.popup, pal.popup_line);
-    let (label, key) = split(text);
-    let lw = p.text(Face::Ui, 12.0, r.x + 9.0, r.cy(), label, pal.text, r.w - 18.0);
-    if let Some(k) = key {
-        let x = r.x + 9.0 + lw + 10.0;
-        p.text(Face::Ui, 12.0, x, r.cy(), k, pal.muted, (r.right() - 9.0 - x).max(0.0));
-    }
 }
 
 #[cfg(test)]
@@ -244,6 +228,34 @@ mod tests {
             let ok = alts.iter().any(|a| a == &c.shortcut) || (id == "mail:reply-all" && c.shortcut == "a");
             assert!(ok, "{id}: the palette says {} and the sheet {alts:?}", c.shortcut);
         }
+    }
+
+    /// The toolkit's tip with the key greyed after the name; under the control, or beside it for
+    /// the rail's (`BESIDE`), centred on it and whole pixels either way.
+    #[test]
+    fn a_tip_is_the_toolkits_under_or_beside_its_control() {
+        let mut bmp = mdshared_text::Bitmap::new(10, 10);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let anchor = Rect::new(400.0, 50.0, 32.0, 32.0);
+        let t = tip(&mut p, "tool:Archive", "Archive  E", anchor, 1280.0, 800.0);
+        assert_eq!((t.label(), t.shortcut()), ("Archive", "E"));
+        let r = t.rect();
+        assert_eq!((r.y, r.h), (anchor.bottom() + 6.0, 26.0));
+        assert!((r.cx() - anchor.cx()).abs() <= 1.0, "{r:?}");
+        let plain = tip(&mut p, "fold", "Hide the folders", anchor, 1280.0, 800.0);
+        assert_eq!((plain.label(), plain.shortcut()), ("Hide the folders", ""));
+        // beside the rail's button, its middle level with the button's
+        let rail = Rect::new(8.0, 300.0, 36.0, 36.0);
+        for text in ["Calendar  Ctrl+2", "Stalwart admin"] {
+            let b = tip(&mut p, &format!("{BESIDE}rail"), text, rail, 1280.0, 800.0).rect();
+            assert_eq!(b.x, rail.right() + 6.0, "{text}: {b:?}");
+            assert!((b.cy() - rail.cy()).abs() <= 0.5, "{text}: {b:?}");
+            assert_eq!((b.x.fract(), b.y.fract()), (0.0, 0.0));
+        }
+        // the account button at the window's foot: the tip stays inside it
+        let foot = tip(&mut p, &format!("{BESIDE}rail"), "Accounts", Rect::new(8.0, 774.0, 36.0, 26.0), 1280.0, 800.0).rect();
+        assert!(foot.bottom() <= 796.0, "{foot:?}");
     }
 
     #[test]
