@@ -666,18 +666,10 @@ impl Shell {
             let free = self.rx.cards.webs.iter().position(|w| w.owner.is_none());
             let at = match free {
                 Some(k) => k,
-                None if self.rx.cards.webs.len() < POOL_MAX && self.rx.cards.error.is_none() => {
-                    self.rx.cards.next_tag += 1;
-                    let tag = self.rx.cards.next_tag;
-                    match MailWeb::create_card(cx, tag) {
-                        Ok(mut web) => {
-                            web.conv(true);
-                            self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, place: None, bg: String::new() });
-                            self.rx.cards.webs.len() - 1
-                        }
-                        Err(e) => { self.rx.cards.error = Some(e); break; }
-                    }
-                }
+                None if self.rx.cards.webs.len() < POOL_MAX && self.rx.cards.error.is_none() => match self.new_card_web(cx) {
+                    Some(k) => k,
+                    None => break,
+                },
                 // no page left: the card shows its text
                 None => { if let Some(b) = self.reader.cards.get_mut(&id) { b.html = false; } continue; }
             };
@@ -694,6 +686,31 @@ impl Shell {
         }
     }
 
+    /// A new card page (hidden until a card takes it); None when WebView2 refused (the cards
+    /// show their text from then on).
+    fn new_card_web(&mut self, cx: &mut Cx<'_, Msg>) -> Option<usize> {
+        self.rx.cards.next_tag += 1;
+        let tag = self.rx.cards.next_tag;
+        match MailWeb::create_card(cx, tag) {
+            Ok(mut web) => {
+                web.conv(true);
+                self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, place: None, bg: String::new() });
+                Some(self.rx.cards.webs.len() - 1)
+            }
+            Err(e) => { self.rx.cards.error = Some(e); None }
+        }
+    }
+
+    /// While a conversation shows and nothing moves, one card page is kept ready (made, its
+    /// shell loaded): a card expanded then shows its page as fast as the reader's own (making a
+    /// WebView2 is most of a cold card's time).
+    fn spare_card_web(&mut self, cx: &mut Cx<'_, Msg>) {
+        let c = &self.rx.cards;
+        if c.moving || c.error.is_some() || c.webs.len() >= POOL_MAX || c.webs.iter().any(|w| w.owner.is_none()) { return; }
+        if !self.reader.is_ready() || !self.cards_web_ok() { return; }
+        self.new_card_web(cx);
+    }
+
     /// After the frame: each card page in its slot (scrolled to the part that shows), parked under
     /// a popup or when its card is off screen, hidden when it shows nothing; and the open
     /// message's page told whether it is in a conversation and how far it is scrolled.
@@ -707,7 +724,7 @@ impl Shell {
             let top = self.reader.page_top;
             if conv && (top - self.rx.cards.main_at).abs() >= 0.5 { w.at(top); self.rx.cards.main_at = top; }
         }
-        if on && conv { self.card_pages(cx); }
+        if on && conv { self.card_pages(cx); self.spare_card_web(cx); }
         // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
         if !conv { self.release_card_pages(); }
         let covered = self.rx.covered;

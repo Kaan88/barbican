@@ -436,7 +436,8 @@ impl Shell {
             if a != b && last.overlay == keys.overlay && !keys.overlay.0 && !keys.overlay.1 {
                 let over_page = self.reader.html && self.reader_shown() && self.view == RailItem::Mail
                     && (self.rx.place == Some(crate::ui::webview::Place::Shown) || self.reader.show_still)
-                    && self.reader.web_slot().is_some_and(|wr| meets(fx::union(a, b), wr));
+                    && self.reader.web_slot().is_some_and(|wr| meets(fx::union(a, b), wr))
+                    || self.over_card_page(fx::union(a, b));
                 if !over_page { self.fx.popup.begin(cx.anim(), p, inflate(fx::union(a, b), 14.0)); }
             }
         }
@@ -455,7 +456,8 @@ impl Shell {
             // frame's pixels would start from a blank reader, so over the page there is none
             let over_page = self.reader.html && self.reader_shown() && self.view == RailItem::Mail
                 && (self.rx.place == Some(crate::ui::webview::Place::Shown) || self.reader.show_still)
-                && self.reader.web_slot().is_some_and(|wr| meets(r, wr));
+                && self.reader.web_slot().is_some_and(|wr| meets(r, wr))
+                || self.over_card_page(r);
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
         if last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view {
@@ -502,6 +504,13 @@ impl Shell {
                 self.fx.hover[i].begin(cx.anim(), p, inflate(r, 1.0));
             }
         }
+    }
+
+    /// Whether `r` meets a conversation card's page on screen (WebView2's, not in the bitmap: a
+    /// fade from this frame's pixels over it would draw under the page).
+    fn over_card_page(&self, r: Rect) -> bool {
+        self.reader_shown() && self.view == RailItem::Mail && (self.reader.card_stills || !self.reader.card_slots.is_empty())
+            && self.reader.card_slots.iter().any(|s| meets(r, s.slot))
     }
 
     /// The skeletons' phase: the pulse sampled every `PULSE_MS` (about 20 frames a second, a slow
