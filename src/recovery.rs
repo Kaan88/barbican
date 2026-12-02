@@ -1,0 +1,248 @@
+//! Draft recovery: the text of a draft the server does not hold yet, kept on this machine so a
+//! crash or a forced sign-in cannot take it.
+//!
+//! While a draft (the open composer, or a parked one, `parked`) holds content that is not on the
+//! server, it is written to `<profile config>/recovery/drafts.json` (inside the profile's own
+//! folder, never outside it): the recipients, subject, text, identity, threading ids and the
+//! blob ids of attachments that finished uploading. Once the server holds it (a save landed, it
+//! was sent or discarded) its entry goes. On the next start the window offers what is left for the
+//! signed-in account: restored as parked drafts (saved to the server at once), or discarded. An
+//! explicit sign-out forgets the account's entries. Nothing of a draft is ever logged.
+//!
+//! The file is written whole or not at all (`settings::write_file`).
+
+use crate::jmap::{Attachment, Outgoing};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+/// One recovered draft.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Entry {
+    /// This machine's name for it (`new_id`), the same for its whole life (parked, resumed).
+    pub id: String,
+    /// The login it belongs to (only that account is offered it).
+    pub account: String,
+    /// "Reply", "New message", ... and the message it answers (empty for a new one).
+    pub title: String,
+    pub of: String,
+    /// The sending identity's address and its place in the identity list, and a typed sender.
+    pub from: String,
+    pub from_index: usize,
+    pub from_override: Option<(String, String)>,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub text: String,
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
+    pub answering: Option<String>,
+    pub forwarding: bool,
+    /// (blob id, name, type, size) of the attachments already uploaded.
+    pub attachments: Vec<(String, String, String, usize)>,
+    pub draft_id: Option<String>,
+    pub priority: i8,
+    /// When it was written (Unix ms).
+    pub at: i64,
+}
+
+impl Entry {
+    /// The entry for a draft that would go out as `o`.
+    pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
+        Entry {
+            id: id.into(), account: account.into(), title: title.into(), of: of.into(),
+            from: o.from.clone(), from_index, from_override: o.from_override.clone(),
+            to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
+            in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
+            attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
+            draft_id: o.replaces_draft.clone(), priority: o.priority,
+            at: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    pub fn attachments(&self) -> Vec<Attachment> {
+        self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
+    }
+
+    /// What a save of the recovered draft sends (plain text: the composer has no rich editor).
+    pub fn to_outgoing(&self) -> Outgoing {
+        Outgoing {
+            from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
+            subject: self.subject.clone(), text: self.text.clone(), attachments: self.attachments(),
+            in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: self.answering.clone(),
+            forwarding: self.forwarding, replaces_draft: self.draft_id.clone(), priority: self.priority,
+            from_override: self.from_override.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "account": self.account, "title": self.title, "of": self.of,
+            "from": self.from, "fromIndex": self.from_index,
+            "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
+            "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
+            "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
+            "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
+            "draftId": self.draft_id, "priority": self.priority, "at": self.at,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Entry> {
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let id = v["id"].as_str()?.to_string();
+        Some(Entry {
+            id, account: s("account"), title: s("title"), of: s("of"), from: s("from"),
+            from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
+            from_override: v["fromOverride"].as_array().and_then(|a| Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))),
+            to: s("to"), cc: s("cc"), bcc: s("bcc"), subject: s("subject"), text: s("text"),
+            in_reply_to: list("inReplyTo"), references: list("references"),
+            answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
+            attachments: v["attachments"].as_array().map(|a| a.iter().filter_map(|x| {
+                let x = x.as_array()?;
+                Some((x.first()?.as_str()?.to_string(), x.get(1)?.as_str()?.to_string(), x.get(2)?.as_str()?.to_string(), x.get(3)?.as_u64()? as usize))
+            }).collect()).unwrap_or_default(),
+            draft_id: v["draftId"].as_str().map(String::from),
+            priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
+            at: v["at"].as_i64().unwrap_or(0),
+        })
+    }
+}
+
+/// A new entry name: unique on this machine (process, time, a counter).
+pub fn new_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{}-{}-{}", std::process::id(), chrono::Utc::now().timestamp_millis(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The store of the current profile.
+fn path() -> PathBuf { crate::config_dir().join("recovery").join("drafts.json") }
+
+fn read_at(p: &Path) -> Vec<Entry> {
+    let Ok(text) = std::fs::read_to_string(p) else { return vec![] };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return vec![] };
+    v["drafts"].as_array().map(|a| a.iter().filter_map(Entry::from_json).collect()).unwrap_or_default()
+}
+
+fn write_at(p: &Path, all: &[Entry]) {
+    if all.is_empty() {
+        let _ = std::fs::remove_file(p);
+        return;
+    }
+    let mut m = Map::new();
+    m.insert("drafts".into(), Value::Array(all.iter().map(Entry::to_json).collect()));
+    // a failed write is not reported with the draft's content: the open draft still has it
+    let _ = crate::settings::write_file(p, &m);
+}
+
+fn put_at(p: &Path, e: Entry) {
+    let mut all = read_at(p);
+    match all.iter_mut().find(|x| x.id == e.id) { Some(x) => *x = e, None => all.push(e) }
+    write_at(p, &all);
+}
+
+fn remove_at(p: &Path, id: &str) {
+    let all = read_at(p);
+    if !all.iter().any(|x| x.id == id) { return; }
+    write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>());
+}
+
+fn forget_at(p: &Path, account: &str) {
+    let all = read_at(p);
+    if !all.iter().any(|x| x.account == account) { return; }
+    write_at(p, &all.into_iter().filter(|x| x.account != account).collect::<Vec<_>>());
+}
+
+/// Writes (or replaces) entry `e`.
+pub fn put(e: Entry) { put_at(&path(), e) }
+/// The server holds draft `id` now, or it is gone on purpose: its entry goes.
+pub fn remove(id: &str) { if !id.is_empty() { remove_at(&path(), id) } }
+/// An explicit sign-out: the account's entries go.
+pub fn forget_account(account: &str) { forget_at(&path(), account) }
+/// What is left for `account`, oldest first, less the drafts this window holds (`live` ids).
+pub fn left_for(account: &str, live: &[String]) -> Vec<Entry> {
+    let mut v: Vec<Entry> = read_at(&path()).into_iter().filter(|e| e.account == account && !live.contains(&e.id)).collect();
+    v.sort_by_key(|e| e.at);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mdmail-recovery-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d.join("recovery").join("drafts.json")
+    }
+
+    fn sample(id: &str, account: &str) -> Entry {
+        let o = Outgoing {
+            from: "robin@example.com".into(), to: "Ada <ada@example.com>".into(), subject: "Re: Lunch".into(), text: "Yes, Friday.\n\n> Lunch?".into(),
+            in_reply_to: vec!["<m1@x>".into()], references: vec!["<m0@x>".into(), "<m1@x>".into()], answering: Some("e1".into()),
+            attachments: vec![Attachment { blob_id: "b1".into(), name: "a.pdf".into(), mime: "application/pdf".into(), size: 12 }],
+            replaces_draft: Some("d7".into()), priority: 1, from_override: Some(("Robin".into(), "r@x.org".into())),
+            ..Default::default()
+        };
+        Entry::from_outgoing(id, account, "Reply", "e1", 2, &o)
+    }
+
+    #[test]
+    fn an_entry_survives_the_file_and_comes_back_as_the_same_outgoing() {
+        let p = tmp("round");
+        let e = sample("one", "robin@example.com");
+        put_at(&p, e.clone());
+        let back = read_at(&p);
+        assert_eq!(back, vec![e.clone()]);
+        let o = back[0].to_outgoing();
+        assert_eq!((o.to.as_str(), o.subject.as_str(), o.text.as_str()), ("Ada <ada@example.com>", "Re: Lunch", "Yes, Friday.\n\n> Lunch?"));
+        assert_eq!(o.references, vec!["<m0@x>".to_string(), "<m1@x>".to_string()]);
+        assert_eq!((o.answering.as_deref(), o.replaces_draft.as_deref(), o.priority), (Some("e1"), Some("d7"), 1));
+        assert_eq!(o.attachments.len(), 1);
+        assert_eq!(o.attachments[0].blob_id, "b1");
+        assert_eq!(o.from_override, Some(("Robin".to_string(), "r@x.org".to_string())));
+    }
+
+    #[test]
+    fn writing_again_replaces_and_a_saved_draft_leaves_no_file() {
+        let p = tmp("replace");
+        let mut e = sample("one", "a@x");
+        put_at(&p, e.clone());
+        e.text = "newer".into();
+        put_at(&p, e.clone());
+        put_at(&p, sample("two", "a@x"));
+        let all = read_at(&p);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.iter().find(|x| x.id == "one").unwrap().text, "newer");
+        remove_at(&p, "one");
+        remove_at(&p, "two");
+        assert!(read_at(&p).is_empty());
+        assert!(!p.exists(), "nothing left: no file");
+    }
+
+    #[test]
+    fn a_sign_out_forgets_only_that_account() {
+        let p = tmp("forget");
+        put_at(&p, sample("one", "a@x"));
+        put_at(&p, sample("two", "b@y"));
+        forget_at(&p, "a@x");
+        let all = read_at(&p);
+        assert_eq!(all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["two"]);
+    }
+
+    #[test]
+    fn a_broken_file_is_no_drafts_and_ids_are_unique() {
+        let p = tmp("broken");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(read_at(&p).is_empty());
+        assert_ne!(new_id(), new_id());
+    }
+
+    /// The store is the profile's: under its config folder, never another place.
+    #[test]
+    fn the_store_is_inside_the_profile_folder() {
+        assert!(path().starts_with(crate::config_dir()));
+    }
+}

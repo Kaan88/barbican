@@ -335,7 +335,7 @@ impl Shell {
 
     /// The identities of the account (the From list), then the From the message calls for and
     /// its signature.
-    fn load_identities(&mut self, reply: compose::ReplyFrom) {
+    pub(super) fn load_identities(&mut self, reply: compose::ReplyFrom) {
         let (login, base) = self.compose_login();
         match &self.session {
             Session::Live { client, .. } => {
@@ -377,7 +377,8 @@ impl Shell {
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
                 let (idx, _) = compose::set_identities(&login, &base, &sh_ids, &reply);
-                if let Some(k) = self.composer.as_mut() { k.from_index = idx; }
+                // a From the user picked (or a recovered draft had) stays
+                if let Some(k) = self.composer.as_mut() { if !k.from_chosen { k.from_index = idx; } }
             }
         }
     }
@@ -408,7 +409,8 @@ impl Shell {
 
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.composer = None;
+        // sent, discarded, or saved and closed: nothing of it needs recovering
+        if let Some(k) = self.composer.take() { if !k.recovery.is_empty() { self.recovery_done(&k.recovery); } }
         self.timers.cancel(Timer::Autosave);
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
@@ -1084,9 +1086,10 @@ impl Shell {
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
-        if crate::autosave::tick_due(key, k.busy == Some("Sending\u{2026}")) && compose::worth_autosaving(&f) {
-            self.compose_save(cx, false);
-        }
+        let due = crate::autosave::tick_due(key, k.busy == Some("Sending\u{2026}")) && compose::worth_autosaving(&f);
+        // while the server lacks it, the text is kept on this machine too (`crate::recovery`)
+        self.recovery_tick(key, &f);
+        if due { self.compose_save(cx, false); }
     }
 
     /// Saves the draft (`close`: then closes the composer).
@@ -1195,16 +1198,13 @@ impl Shell {
                 let c = client.clone();
                 let gen = crate::autosave::gen();
                 if let Some(k) = self.composer.as_mut() { k.note = "Uploading\u{2026}".into(); k.note_error = false; }
+                self.dock.upload_started(gen);
                 std::thread::spawn(move || {
                     let (atts, err) = compose::upload_files(&c, files);
                     post::hop(move |sh, cx| {
-                        // only into the composer it was picked for
-                        if !sh.is_live(&c) || sh.composer.as_ref().is_none_or(|k| k.gen != gen) || crate::autosave::gen() != gen { return; }
-                        compose::add_attachments(atts);
-                        if let Some(k) = sh.composer.as_mut() {
-                            match err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() }
-                        }
-                        cx.request_redraw_all();
+                        // into the composer it was picked for, open or parked (`window/dock.rs`)
+                        if !sh.is_live(&c) { return; }
+                        sh.attachments_landed(cx, gen, atts, err);
                     });
                 });
             }
@@ -1235,15 +1235,17 @@ impl Shell {
         if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return cx.exit(); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
-        let keep = self.composer.as_ref().is_some_and(|k| !k.is_blank() || k.busy.is_some()) && online;
+        let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() });
         // parked drafts the server does not hold yet are saved and waited for as well
-        let parked = online && self.dock.unsaved() > 0;
-        if !keep && !parked { return cx.exit(); }
+        let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
+        if plan == crate::parked::Quit::Exit { return cx.exit(); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
         self.park_quit(cx);
-        if !keep {
+        if let crate::parked::Quit::WaitParked { close_blank } = plan {
+            // a blank composer would hold the quit until it times out: it goes now (as Close)
+            if close_blank { self.compose_discard(cx); }
             self.status = "Saving the drafts before quitting\u{2026}".into();
             self.quit_when_done(cx);
             return cx.request_redraw_all();
@@ -1263,7 +1265,7 @@ impl Shell {
     /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
     /// the server: quit now.
     pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting && self.composer.is_none() && self.dock.unsaved() == 0 { cx.exit(); }
+        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { cx.exit(); }
     }
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.

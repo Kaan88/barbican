@@ -8,6 +8,7 @@ use super::*;
 use crate::parked::{self, Save, Step, Then};
 use crate::compose;
 use crate::ui::composer::{self, Composer};
+use mdshared_ui::controls::button;
 
 /// What the status line says when a composer was parked.
 pub(super) const PARKED_NOTE: &str = "Draft kept: its chip at the bottom brings it back.";
@@ -31,11 +32,13 @@ pub(super) struct Slot {
     pub out: crate::jmap::Outgoing,
     pub save: Save,
     pub then: Then,
+    /// The identities were still being read when it was parked: what picks its From then.
+    pub reply: Option<compose::ReplyFrom>,
 }
 
 /// What of the dock is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DockHit { Chip(u64), Close(u64) }
+pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard }
 
 #[derive(Default)]
 pub(super) struct Dock {
@@ -44,18 +47,35 @@ pub(super) struct Dock {
     hits: Vec<(DockHit, Rect)>,
     hover: Option<DockHit>,
     pressed: Option<DockHit>,
+    /// The autosave generation of each upload on its way (one entry per upload).
+    uploads: Vec<u64>,
+    /// Generations a resumed composer left behind (old, new): a late upload follows its draft.
+    renames: Vec<(u64, u64)>,
+    /// An account switch or sign-out asked failed drafts to be saved again: their answer says
+    /// whether it can go now.
+    switch_wait: bool,
+    /// The open composer's recovery entry (`crate::recovery`) and the content it holds.
+    rec_written: Option<String>,
+    rec_key: u64,
+    /// Drafts the last run left unsaved, offered (Restore or Discard) at the dock.
+    pub recovered: Vec<crate::recovery::Entry>,
 }
 
 impl Dock {
     fn slot(&mut self, id: u64) -> Option<&mut Slot> { self.slots.iter_mut().find(|s| s.id == id) }
     /// A slot waits for a quit (or a close): its content is not on the server.
     pub fn unsaved(&self) -> usize { parked::quit_waits(&self.slots.iter().map(|s| &s.save).collect::<Vec<_>>()) }
+    /// An upload for the composer of generation `gen` started.
+    pub fn upload_started(&mut self, gen: u64) { self.uploads.push(gen); }
+    fn upload_done(&mut self, gen: u64) { if let Some(i) = self.uploads.iter().position(|g| *g == gen) { self.uploads.remove(i); } }
+    fn uploading(&self, gen: u64) -> usize { self.uploads.iter().filter(|g| parked::resolve_gen(&self.renames, **g) == gen).count() }
 }
 
 impl Shell {
-    /// The dock shows: drafts are parked and the mail view is on screen.
+    /// The dock shows: drafts are parked (or recovered drafts are offered) and the mail view is
+    /// on screen.
     pub(super) fn dock_shown(&self) -> bool {
-        !self.dock.slots.is_empty() && self.view == RailItem::Mail && self.has_folders() && !self.signed_out()
+        (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty()) && self.view == RailItem::Mail && self.has_folders() && !self.signed_out()
     }
 
     /// The dock's place: under the panes (`frame` takes its height off them).
@@ -81,8 +101,15 @@ impl Shell {
         let key = compose::content_key(&f);
         let state = compose::snapshot();
         let has_draft = state.draft_id().is_some();
+        let blank = k.is_blank() || (!has_draft && crate::autosave::unedited(key));
+        // a file on its way into a composer that holds nothing else: closing it would drop it
+        if parked::uploads_block_park(blank, self.dock.uploading(k.gen)) {
+            self.status = "Wait for the attachments to finish uploading.".into();
+            cx.request_redraw_all();
+            return false;
+        }
         // nothing typed and nothing on the server: closed, as Close would (nothing kept)
-        if k.is_blank() || (!has_draft && crate::autosave::unedited(key)) {
+        if blank {
             if crate::autosave::in_flight() { crate::autosave::queue(crate::autosave::Queued::Discard); return false; }
             self.compose_discard(cx);
             return self.composer.is_none();
@@ -96,7 +123,12 @@ impl Shell {
         self.dock.seq += 1;
         let id = self.dock.seq;
         let unsaved = save == Save::Unsaved;
-        self.dock.slots.push(Slot { id, comp, state, doc, key, out, save, then: Then::Stay });
+        let saved = save == Save::Saved;
+        let reply = self.comp.ids_pending.take();
+        self.dock.slots.push(Slot { id, comp, state, doc, key, out, save, then: Then::Stay, reply });
+        // not on the server yet: the recovery store keeps it until it is
+        self.dock.rec_written = None;
+        if saved { self.rec_remove_slot(id); } else { self.rec_put_slot(id); }
         // the open composer's state goes (the slot has it); the next composer starts clean
         self.files.picker = None;
         self.timers.cancel(Timer::Autosave);
@@ -158,15 +190,20 @@ impl Shell {
         let (save, then) = parked::on_saved(res, s.key, s.then);
         s.save = save;
         s.then = then;
-        match (&s.save, s.then) {
-            // newer content than the save carried: the rest goes now
-            (Save::Unsaved, _) => self.park_save(cx, id),
-            (Save::Saved, Then::Resume) => self.resume(cx, id),
-            (Save::Saved, Then::Close) => {
+        if s.save == Save::Saved { let r = s.comp.recovery.clone(); crate::recovery::remove(&r); }
+        // newer content than the save carried: the rest goes now; nothing reopens while quitting
+        match parked::next_after_save(&s.save, s.then, quitting) {
+            parked::Next::Resave => self.park_save(cx, id),
+            parked::Next::Resume => self.resume(cx, id),
+            parked::Next::Close => {
                 self.dock.slots.retain(|s| s.id != id);
                 self.status = "Draft saved.".into();
             }
-            _ => {}
+            parked::Next::Stay => { if let Some(s) = self.dock.slot(id) { if s.then == Then::Resume { s.then = Then::Stay; } } }
+        }
+        if self.dock.switch_wait {
+            if failed { self.dock.switch_wait = false; self.status = parked::switch_note(true).into(); }
+            else if self.dock.unsaved() == 0 { self.dock.switch_wait = false; self.status = "Drafts saved: you can switch accounts or sign out now.".into(); }
         }
         if quitting && failed { self.quit_refused(cx, "A draft was not saved"); }
         self.quit_when_done(cx);
@@ -187,6 +224,8 @@ impl Shell {
 
     /// The chip of draft `id` was clicked: its composer comes back (the open one is parked first).
     pub(super) fn resume(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
+        // a quit waits for the drafts: none comes back into a composer meanwhile
+        if self.comp.quitting { return; }
         let Some(s) = self.dock.slot(id) else { return };
         if parked::on_resume(&s.save, &mut s.then) == Step::Later {
             self.status = "Saving the draft\u{2026}".into();
@@ -211,6 +250,8 @@ impl Shell {
         crate::rte::set_doc(s.doc);
         let mut k = s.comp;
         if !parked::back_inline(k.inline.is_some(), open_here && !self.pane_off && !self.reading) { k.inline = None; }
+        // a file still uploading for it follows it to its new generation
+        self.dock.renames.push((k.gen, crate::autosave::gen()));
         k.gen = crate::autosave::gen();
         k.busy = None;
         k.body_dirty = true;
@@ -223,6 +264,13 @@ impl Shell {
         self.menu = None;
         self.rx.draft = None;
         self.load_recipients();
+        // parked before its identities came (or recovered): read them again; a From the user
+        // picked stays (`identities_loaded` keeps a chosen one)
+        if matches!(self.session, Session::Live { .. } | Session::Demo { .. }) && compose::from_list().is_empty() {
+            self.load_identities(s.reply.unwrap_or_default());
+        }
+        self.dock.rec_written = self.composer.as_ref().map(|k| k.recovery.clone()).filter(|r| !r.is_empty());
+        self.dock.rec_key = 0;
         self.focus.focus(Fid::Comp(composer::Part::Body));
         self.timers.arm(Timer::Autosave, cx.now());
         // not on the server yet: saved now, or a Close of the unedited composer would keep nothing
@@ -230,11 +278,161 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    // ---------------- uploads that land late ----------------
+
+    /// Files picked for the composer of generation `gen` finished uploading (or failed): into
+    /// that composer if it is the open one, else into the parked slot that holds it now (then
+    /// saved again), so a park or resume during an upload loses no file.
+    pub(super) fn attachments_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, atts: Vec<crate::jmap::Attachment>, err: Option<String>) {
+        self.dock.upload_done(gen);
+        let g = parked::resolve_gen(&self.dock.renames, gen);
+        let note = |k: &mut Composer| match &err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() };
+        if self.composer.as_ref().is_some_and(|k| k.gen == g) && crate::autosave::gen() == g {
+            compose::add_attachments(atts);
+            if let Some(k) = self.composer.as_mut() { note(k); }
+            return cx.request_redraw_all();
+        }
+        let Some(id) = self.dock.slots.iter().find(|s| s.comp.gen == g).map(|s| s.id) else { return };
+        if atts.is_empty() {
+            if let Some(s) = self.dock.slot(id) { note(&mut s.comp); }
+            return cx.request_redraw_all();
+        }
+        let blobs: Vec<String> = atts.iter().map(|a| a.blob_id.clone()).collect();
+        let Some(s) = self.dock.slot(id) else { return };
+        s.state.add_attachments(atts.clone());
+        s.out.attachments.extend(atts);
+        s.key = parked::rekey(s.key, &blobs);
+        note(&mut s.comp);
+        // a save on its way carries the old content: its answer sees the new key and saves again
+        let busy = s.save.busy();
+        if !busy { s.save = Save::Unsaved; }
+        self.rec_put_slot(id);
+        if !busy { self.park_save(cx, id); }
+        cx.request_redraw_all();
+    }
+
+    // ---------------- account switch, sign-out ----------------
+
+    /// An account switch or sign-out while parked drafts are not on the server: failed ones are
+    /// saved again, and it waits. True when it must wait (the status says why).
+    pub(super) fn switch_blocked(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if self.dock.unsaved() == 0 { return false; }
+        let failed: Vec<u64> = self.dock.slots.iter().filter(|s| matches!(s.save, Save::Failed(_) | Save::Unsaved)).map(|s| s.id).collect();
+        for id in &failed { self.park_save(cx, *id); }
+        // offline, the retry fails at once: the user settles it from the chip
+        let again = self.dock.slots.iter().any(|s| matches!(s.save, Save::Failed(_)));
+        self.dock.switch_wait = !failed.is_empty() && !again;
+        self.status = if again { parked::switch_note(true).into() }
+            else if failed.is_empty() { parked::switch_note(false).into() }
+            else { "Saving the drafts first\u{2026} try again in a moment.".into() };
+        if self.dock.unsaved() == 0 { self.dock.switch_wait = false; self.status = "Drafts saved: you can switch accounts or sign out now.".into(); }
+        cx.request_redraw_all();
+        true
+    }
+
+    // ---------------- draft recovery ----------------
+
+    /// The login the recovery store files drafts under.
+    fn rec_account(&self) -> String { self.compose_login().0 }
+
+    /// Writes parked draft `id` to the recovery store.
+    fn rec_put_slot(&mut self, id: u64) {
+        let account = self.rec_account();
+        let Some(s) = self.dock.slot(id) else { return };
+        if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
+        crate::recovery::put(e);
+    }
+
+    fn rec_remove_slot(&mut self, id: u64) {
+        if let Some(s) = self.dock.slot(id) { let r = s.comp.recovery.clone(); crate::recovery::remove(&r); }
+    }
+
+    /// The autosave tick with the open composer's content `key`: while the server lacks it, the
+    /// recovery store holds it (written when it changed); once the server has it, it goes.
+    pub(super) fn recovery_tick(&mut self, key: u64, f: &compose::Fields) {
+        if crate::autosave::is_saved(key) {
+            if let Some(r) = self.dock.rec_written.take() { crate::recovery::remove(&r); }
+            return;
+        }
+        if crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_autosaving(f) { return; }
+        let account = self.rec_account();
+        let Some(k) = self.composer.as_mut() else { return };
+        if k.busy == Some("Sending\u{2026}") { return; }
+        if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
+        let o = compose::outgoing(f);
+        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o));
+        self.dock.rec_written = Some(k.recovery.clone());
+        self.dock.rec_key = key;
+    }
+
+    /// The composer went (sent, discarded, or saved and closed): its recovery entry goes.
+    pub(super) fn recovery_done(&mut self, id: &str) {
+        crate::recovery::remove(id);
+        if self.dock.rec_written.as_deref() == Some(id) { self.dock.rec_written = None; }
+        self.dock.rec_key = 0;
+    }
+
+    /// A session began for an account: what the last run left unsaved for it is offered.
+    pub(super) fn recovery_offer(&mut self, cx: &mut Cx<'_, Msg>) {
+        let mut live: Vec<String> = self.dock.slots.iter().map(|s| s.comp.recovery.clone()).collect();
+        if let Some(k) = self.composer.as_ref() { live.push(k.recovery.clone()); }
+        self.dock.recovered = crate::recovery::left_for(&self.rec_account(), &live);
+        if !self.dock.recovered.is_empty() {
+            let n = self.dock.recovered.len();
+            self.status = if n == 1 { "A draft that was not saved last time was recovered.".into() } else { format!("{n} drafts that were not saved last time were recovered.") };
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Restore: each recovered draft becomes a parked one (a chip) and is saved to the server.
+    fn recovery_restore(&mut self, cx: &mut Cx<'_, Msg>) {
+        let entries = std::mem::take(&mut self.dock.recovered);
+        // the open composer's own state is put aside while the slots are built, and given back
+        let (cur, cur_doc) = (compose::snapshot(), crate::rte::doc());
+        let mut ids = vec![];
+        for e in entries {
+            compose::set_recovered(compose::Recovered {
+                in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: e.answering.clone(),
+                forwarding: e.forwarding, attachments: e.attachments(), draft_id: e.draft_id.clone(),
+            });
+            crate::rte::set_doc(crate::rte::model::Doc::from_text(&e.text));
+            let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
+            let mut comp = Composer::new(&e.title, &e.of, &o);
+            comp.recovery = e.id.clone();
+            comp.priority = e.priority;
+            comp.from_index = e.from_index;
+            comp.from_override = e.from_override.clone();
+            comp.from_chosen = true;
+            // a generation no composer has (only uploads look slots up by it)
+            comp.gen = u64::MAX - self.dock.seq;
+            comp.body_dirty = true;
+            comp.sync_body();
+            let key = compose::content_key(&comp.saved_form());
+            self.dock.seq += 1;
+            let id = self.dock.seq;
+            self.dock.slots.push(Slot { id, comp, state: compose::snapshot(), doc: crate::rte::doc(), key, out: e.to_outgoing(), save: Save::Unsaved, then: Then::Stay, reply: None });
+            ids.push(id);
+        }
+        compose::restore(cur);
+        crate::rte::set_doc(cur_doc);
+        for id in ids { self.park_save(cx, id); }
+        self.status = "Recovered drafts restored: they are being saved to Drafts.".into();
+        cx.request_redraw_all();
+    }
+
+    /// Discard: the recovered drafts are dropped for good.
+    fn recovery_discard(&mut self, cx: &mut Cx<'_, Msg>) {
+        for e in std::mem::take(&mut self.dock.recovered) { crate::recovery::remove(&e.id); }
+        self.status = "Recovered drafts discarded.".into();
+        cx.request_redraw_all();
+    }
+
     /// The chip's close button: it goes once the server holds the draft (it stays in Drafts).
     fn dock_close(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         let Some(s) = self.dock.slot(id) else { return };
         match parked::on_close(&s.save, &mut s.then) {
-            Step::Now => { self.dock.slots.retain(|s| s.id != id); self.status = "Draft saved.".into(); }
+            Step::Now => { self.rec_remove_slot(id); self.dock.slots.retain(|s| s.id != id); self.status = "Draft saved.".into(); }
             Step::Later => {}
             Step::SaveFirst => self.park_save(cx, id),
         }
@@ -285,6 +483,8 @@ impl Shell {
                     match p {
                         DockHit::Chip(id) => self.resume(cx, id),
                         DockHit::Close(id) => self.dock_close(cx, id),
+                        DockHit::Restore => self.recovery_restore(cx),
+                        DockHit::Discard => self.recovery_discard(cx),
                     }
                 }
                 cx.request_redraw_all();
@@ -306,6 +506,8 @@ impl Shell {
                 (format!("dock:{id}"), what)
             }
             DockHit::Close(id) => (format!("dockx:{id}"), "Close (it stays in Drafts)".into()),
+            DockHit::Restore => ("dock-restore".into(), "Put them back as drafts and save them".into()),
+            DockHit::Discard => ("dock-discard".into(), "Drop them for good".into()),
         };
         Some(mdshared_ui::tooltip::Over { key, text, anchor: *r })
     }
@@ -320,6 +522,27 @@ impl Shell {
         self.dock.hits.clear();
         let mut x = area.x + 12.0;
         let cy = area.cy();
+        // drafts the last run left unsaved: what they are, Restore, Discard
+        if !self.dock.recovered.is_empty() {
+            let n = self.dock.recovered.len();
+            let what = if n == 1 { "1 unsaved draft recovered".to_string() } else { format!("{n} unsaved drafts recovered") };
+            p.icon(icons::EDIT, 14.0, x + 7.0, cy, pal.accent);
+            x += 22.0;
+            let tw = p.text(Face::Semibold, m.text, x, cy, &what, pal.text, 260.0);
+            x += tw + 10.0;
+            for (hit, label, kind) in [(DockHit::Restore, "Restore", button::Kind::Primary), (DockHit::Discard, "Discard", button::Kind::Secondary)] {
+                let bw = button::width(p, label, kind);
+                let r = Rect::new(x, cy - 14.0, bw, 28.0);
+                let look = button::Look { hovered: self.dock.hover == Some(hit), pressed: self.dock.pressed == Some(hit), ..Default::default() };
+                button::draw(p, &pal, r, label, kind, look);
+                self.dock.hits.push((hit, r));
+                x = r.right() + 8.0;
+            }
+            if !self.dock.slots.is_empty() {
+                p.fill(Rect::new(x + 4.0, cy - 10.0, 1.0, 20.0), pal.line);
+                x += 16.0;
+            }
+        }
         let n = self.dock.slots.len();
         for (i, s) in self.dock.slots.iter().enumerate() {
             let label = parked::chip_label(&s.comp.text(composer::Fld::Subject), &s.comp.title);

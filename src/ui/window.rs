@@ -91,6 +91,9 @@ pub enum Fid {
     Settings,
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
+    /// The icon-only buttons of the Calendar, Contacts or Files page: one stop, the arrows move
+    /// between them (`window/tips.rs`, `page_tools_key`).
+    PageTools,
 }
 
 /// What the pointer is over.
@@ -506,6 +509,8 @@ impl Shell {
         self.folders_changed(cx);
         self.open_folder(cx, &demo::inbox(account));
         self.prefetch_startup();
+        // drafts the last run left unsaved for this account are offered at the dock
+        self.recovery_offer(cx);
     }
 
     /// Start-up without the demo: restore the remembered session on a worker, then show its
@@ -679,7 +684,9 @@ impl Shell {
             self.status = "Still switching accounts; wait for it to finish.".into();
             return cx.request_redraw_all();
         }
-        // whatever ends the session ends its composer (nothing of it may go out through another)
+        // whatever ends the session ends its composer (nothing of it may go out through another);
+        // signing out on purpose also forgets the account's recovered drafts (`crate::recovery`)
+        crate::recovery::forget_account(&self.compose_login().0);
         self.drop_composer();
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
@@ -817,6 +824,8 @@ impl Shell {
         });
         self.stop_runners();
         self.start_runners(cx);
+        // drafts the last run left unsaved for this account are offered at the dock
+        self.recovery_offer(cx);
         cx.request_redraw_all();
     }
 
@@ -1692,10 +1701,8 @@ impl Shell {
             self.status = "Send or close the message you are writing first.".into();
             return cx.request_redraw_all();
         }
-        if leaves && self.dock.unsaved() > 0 {
-            self.status = "A draft is still being saved. Try again in a moment.".into();
-            return cx.request_redraw_all();
-        }
+        // parked drafts the server lacks: failed ones are saved again, and the switch waits
+        if leaves && self.switch_blocked(cx) { return; }
         match a {
             Acct::Switch(i) if i == self.active => {}
             Acct::Switch(i) => match self.session {
@@ -2374,6 +2381,8 @@ impl Shell {
         let cal_on = self.cal_on();
         let contacts_on = self.contacts_owns_side();
         let files_side = files_side || (contacts_on && !folded);
+        // the pages' icon buttons: one stop before the page's own (not over the composer's picker)
+        let tools = !self.page_tools().is_empty() && (cal_on || contacts_on || (self.view == RailItem::Files && self.files.page.is_some()));
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -2398,6 +2407,7 @@ impl Shell {
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
+        if tools { f.add_in_group(Fid::GReader, Fid::PageTools); }
         if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
         if files_side && !contacts_on && !cal_on { f.add_in_group(Fid::GSide, Fid::FilesSide); }
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
@@ -2433,6 +2443,7 @@ impl Shell {
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
             Fid::ListHead(p) => self.head_rect(p),
+            Fid::PageTools => self.page_tool().map(|t| t.2),
             // the form's fields and buttons draw their own focus
             _ => None,
         }
@@ -2964,6 +2975,8 @@ impl App for Shell {
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
         if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
+        // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
+        if self.page_tools_key(cx, &event) { self.after(cx); return; }
         // the palette and the shortcuts sheet are modal: every event is theirs
         if self.palette_event(cx, &event) || self.sheet_event(cx, &event) {
             self.after(cx);

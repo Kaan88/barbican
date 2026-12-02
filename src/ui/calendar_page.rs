@@ -468,9 +468,22 @@ impl Page {
     /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
     /// its place. None over everything else, and while a dialog or the menu is up.
     pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        self.tip_for(h, *r)
+    }
+
+    /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
+    /// the page's buttons (the window's page-tools stop walks them with the arrows).
+    pub fn tip_targets(&self) -> Vec<(String, String, Rect)> {
+        let mut v: Vec<(String, String, Rect)> = self.hits.iter().filter_map(|(h, r)| self.tip_for(h, *r)).collect();
+        v.sort_by(|a, b| ((a.2.cy() / 24.0).round(), a.2.x).partial_cmp(&((b.2.cy() / 24.0).round(), b.2.x)).unwrap_or(std::cmp::Ordering::Equal));
+        v.dedup_by(|a, b| a.0 == b.0);
+        v
+    }
+
+    fn tip_for(&self, h: &Hit, r: Rect) -> Option<(String, String, Rect)> {
         use crate::ui::tips::{self as tip, Cmd};
         if self.editor.is_some() || self.ask.is_some() || self.menu.is_some() { return None; }
-        let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
         let text = match h {
             Hit::Prev => tip::keyed(match self.view { View::Day => "Previous day", View::Month => "Previous month", _ => "Previous week" }, Cmd::CalPrev),
             Hit::Next => tip::keyed(match self.view { View::Day => "Next day", View::Month => "Next month", _ => "Next week" }, Cmd::CalNext),
@@ -484,7 +497,7 @@ impl Page {
             Hit::TaskClose => "Close".into(),
             _ => return None,
         };
-        Some((format!("{h:?}"), text, *r))
+        Some((format!("{h:?}"), text, r))
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {

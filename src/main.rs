@@ -81,6 +81,7 @@ mod spam;
 // composer extras (p2-composer)
 mod autosave;
 mod parked;
+mod recovery;
 mod chips;
 mod instance;
 mod mailto;

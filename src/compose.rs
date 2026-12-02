@@ -1460,6 +1460,41 @@ impl Snapshot {
     pub fn draft_id(&self) -> Option<&str> { self.0.draft_id.as_deref() }
     /// A save of the parked draft stored it as `id`: the next save replaces that one.
     pub fn set_draft_id(&mut self, id: &str) { self.0.draft_id = Some(id.to_string()); }
+    /// Files that finished uploading after the composer was parked go into its state.
+    pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.attachments.extend(v); }
+    pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
+}
+
+/// What a recovered draft (`recovery`) brings back of `compose`'s state: its threading, its
+/// uploaded attachments and the server draft it saves over. Everything else starts as a new
+/// composer's would; the identities are read again when it opens.
+pub struct Recovered {
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
+    pub answering: Option<String>,
+    pub forwarding: bool,
+    pub attachments: Vec<Attachment>,
+    pub draft_id: Option<String>,
+}
+
+/// Sets `compose`'s state to a recovered draft's (the open composer's, if any, must be put
+/// aside with `snapshot` first and given back with `restore`).
+pub fn set_recovered(r: Recovered) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let ids = (s.identities.clone(), s.identity_ids.clone(), s.identity_names.clone(), s.signatures.clone());
+        *s = State::default();
+        (s.identities, s.identity_ids, s.identity_names, s.signatures) = ids;
+        s.kind_new = r.answering.is_none() && !r.forwarding;
+        s.in_reply_to = r.in_reply_to;
+        s.references = r.references;
+        s.answering = r.answering;
+        s.forwarding = r.forwarding;
+        s.attachments = r.attachments;
+        s.draft_id = r.draft_id;
+        // the text already holds its signature
+        s.sig_done = true;
+    });
 }
 
 /// Forget the identity list (another account's, or one about to be read again).
@@ -1733,5 +1768,47 @@ mod mention_tests {
         assert_eq!(mention_apply("Hi @ad", 3, 6, "Ada"), ("Hi @Ada ".to_string(), 8));
         assert_eq!(mention_apply("Hi @ad, ok", 3, 6, "Ada"), ("Hi @Ada , ok".to_string(), 8));
         assert_eq!(mention_apply("Hi @ad ok", 3, 6, "Ada"), ("Hi @Ada ok".to_string(), 8));
+    }
+}
+
+#[cfg(test)]
+mod parked_state_tests {
+    use super::*;
+
+    /// A file that finished uploading after its composer was parked goes into the parked
+    /// state, and a save of that state (after a resume) carries it.
+    #[test]
+    fn a_late_attachment_reaches_the_parked_state_and_its_next_save() {
+        reset();
+        add_attachments(vec![Attachment { blob_id: "b1".into(), name: "one.pdf".into(), mime: "application/pdf".into(), size: 3 }]);
+        let mut snap = snapshot();
+        reset();
+        assert!(attachment_rows().is_empty(), "the next composer starts clean");
+        snap.add_attachments(vec![Attachment { blob_id: "b2".into(), name: "two.png".into(), mime: "image/png".into(), size: 4 }]);
+        assert_eq!(snap.attachment_count(), 2);
+        restore(snap);
+        let o = outgoing(&Fields::default());
+        assert_eq!(o.attachments.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), vec!["b1", "b2"]);
+        reset();
+    }
+
+    /// A recovered draft's state: its threading, files and draft id, the identities kept.
+    #[test]
+    fn a_recovered_draft_gets_its_threading_and_keeps_the_identities() {
+        reset();
+        ST.with(|s| s.borrow_mut().identities = vec!["Robin <robin@example.com>".into()]);
+        set_recovered(Recovered {
+            in_reply_to: vec!["<m1@x>".into()], references: vec!["<m0@x>".into(), "<m1@x>".into()], answering: Some("e1".into()),
+            forwarding: false, attachments: vec![Attachment { blob_id: "b9".into(), ..Default::default() }], draft_id: Some("d3".into()),
+        });
+        let o = outgoing(&Fields::default());
+        assert_eq!(o.in_reply_to, vec!["<m1@x>".to_string()]);
+        assert_eq!(o.answering.as_deref(), Some("e1"));
+        assert_eq!(o.replaces_draft.as_deref(), Some("d3"));
+        assert_eq!(o.attachments.len(), 1);
+        assert_eq!(o.from, "robin@example.com");
+        assert!(!is_new_message());
+        reset();
+        ST.with(|s| s.borrow_mut().identities.clear());
     }
 }

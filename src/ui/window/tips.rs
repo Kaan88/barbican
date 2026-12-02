@@ -17,10 +17,12 @@ pub(super) struct Tips {
     pub focus_key: Option<String>,
     /// A key came: `after` puts the tip on the control the keyboard is on now.
     pub after_key: bool,
+    /// Which of the page's icon buttons the page-tools stop is on (`Fid::PageTools`).
+    pub tool_at: usize,
 }
 
 impl Default for Tips {
-    fn default() -> Tips { Tips { model: Tooltip::new().with_delay(tip::DELAY), focus_key: None, after_key: false } }
+    fn default() -> Tips { Tips { model: Tooltip::new().with_delay(tip::DELAY), focus_key: None, after_key: false, tool_at: 0 } }
 }
 
 fn over(key: String, text: String, anchor: Rect) -> Option<Over<String>> {
@@ -73,8 +75,60 @@ impl Shell {
             Fid::Fold => (if self.folded() { "Show the folders" } else { "Hide the folders" }).to_string(),
             Fid::Comp(p) => self.comp_tip(p)?,
             Fid::ListHead(p) => self.head_tip(p)?,
+            Fid::PageTools => self.page_tool()?.1,
             _ => return None,
         })
+    }
+
+    // ---------------- the pages' icon buttons from the keyboard ----------------
+
+    /// The icon-only buttons of the page on screen (Calendar, Contacts, Files), in reading order:
+    /// what the page-tools stop walks.
+    pub(super) fn page_tools(&self) -> Vec<(String, String, Rect)> {
+        if self.signed_out() { return vec![]; }
+        match self.view {
+            RailItem::Calendar if self.cal_on() => self.cal.page.as_ref().map(|p| p.tip_targets()).unwrap_or_default(),
+            RailItem::Contacts => self.contacts.page.as_ref().map(|p| p.tip_targets()).unwrap_or_default(),
+            RailItem::Files => self.files.page.as_ref().map(|p| p.tip_targets()).unwrap_or_default(),
+            _ => vec![],
+        }
+    }
+
+    /// The button the page-tools stop is on: (key, tip, place).
+    pub(super) fn page_tool(&self) -> Option<(String, String, Rect)> {
+        let v = self.page_tools();
+        let n = v.len();
+        (n > 0).then(|| v[self.tips.tool_at.min(n - 1)].clone())
+    }
+
+    /// A key while the page-tools stop has the keyboard: the arrows, Home and End move between
+    /// the buttons, Enter or Space presses the one it is on (as a click would). True when taken.
+    pub(super) fn page_tools_key(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.focus.focused() != Some(Fid::PageTools) || self.modal_open() || self.menu.is_some() { return false; }
+        let Event::Key(k) = event else { return false };
+        let Some(name) = &k.name else { return false };
+        let n = self.page_tools().len();
+        if n == 0 { return false; }
+        let at = self.tips.tool_at.min(n - 1);
+        match name {
+            KeyName::Left | KeyName::Up => self.tips.tool_at = at.saturating_sub(1),
+            KeyName::Right | KeyName::Down => self.tips.tool_at = (at + 1).min(n - 1),
+            KeyName::Home => self.tips.tool_at = 0,
+            KeyName::End => self.tips.tool_at = n - 1,
+            KeyName::Enter | KeyName::Space => {
+                let Some((_, _, r)) = self.page_tool() else { return false };
+                let (x, y) = (r.cx(), r.cy());
+                self.event(cx, Event::PointerMove { x, y });
+                self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
+                self.event(cx, Event::Release { x, y, button: Button::Left });
+                // the keyboard stays on the buttons (a menu or dialog the press opened takes it)
+                if !self.modal_open() && self.menu.is_none() { self.focus.focus(Fid::PageTools); self.focus.key_used(); }
+            }
+            _ => return false,
+        }
+        self.focus.key_used();
+        cx.request_redraw_all();
+        true
     }
 
     /// The timer fired: the waiting tip shows if its time has come.

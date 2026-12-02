@@ -164,6 +164,8 @@ pub struct Composer {
     /// The send in flight (its autosave generation): an answer after the wait ran out is not
     /// this composer's.
     pub sending: Option<u64>,
+    /// Its name in the draft recovery store (`crate::recovery`), once something was written there.
+    pub recovery: String,
     /// The part that had the keyboard in the last frame (leaving a recipient field commits it).
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
@@ -259,6 +261,7 @@ impl Composer {
             sugg: None,
             find: None,
             sending: None,
+            recovery: String::new(),
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::own_addresses()),
             discard_armed: None,
