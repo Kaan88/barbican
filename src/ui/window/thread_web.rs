@@ -420,7 +420,7 @@ impl Shell {
             _ => {}
         }
         match crate::ui::actions::key_do(&text) {
-            Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
+            Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, if k == Kind::Reply { Kind::primary_reply() } else { k }, i),
             Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
             None => return false,
         }

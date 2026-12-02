@@ -327,7 +327,10 @@ fn rename_over(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<
     }
 }
 
+#[derive(Default)]
 pub struct Account {
+    pub username: String,
+    pub kind: String,
     pub email: String,
     pub server: String,
     pub auth: String,
@@ -382,6 +385,8 @@ fn unresolved(t: &str) -> bool {
 fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
     if key.starts_with("files:") { return crate::files_view::row_options(key); }
     Some(match key {
+        "defaultReplyMode" => vec![(json!("reply"), "Reply"), (json!("replyAll"), "Reply all")],
+        "protocolOpenMode" => vec![(json!("active-session"), "In the current account"), (json!("new-tab"), "Ask before opening")],
         "sendDelaySeconds" => vec![(json!(0), "Off"), (json!(5), "5 seconds"), (json!(10), "10 seconds"), (json!(20), "20 seconds"), (json!(30), "30 seconds")],
         // Bulwark UNREAD_SECTION_SIZES
         "mvUnreadSectionSize" => vec![(json!(5), "5 messages"), (json!(10), "10 messages"), (json!(15), "15 messages"), (json!(20), "20 messages"), (json!(25), "25 messages"), (json!(50), "50 messages")],
@@ -479,7 +484,7 @@ pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
 const ROW_TEXT: [(&str, &str, &str); 20] = [
     (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
-    ("density", "Message list density", "How tall the rows of the message list are and how much each one shows."),
+    ("density", "Density", "Spacing in mail, contacts, files and the calendar agenda."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
     ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are always plain text."),
@@ -615,8 +620,8 @@ const READING: [Group; 3] = [
 ];
 const COMPOSING: [Group; 4] = [
     ("Writing", "", &["plainTextMode", "recipientMentionsEnabled", "mentionAddsRecipientTo", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
-    ("Replying", "", &["replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
-    ("Signatures", "Each address has its own signature, edited with the address on Account & addresses.", &["signaturePosition", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signatureSeparatorEnabled", "signatures.open"]),
+    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
+    ("Signatures", "Each address has its own signature, edited with the address on Account & addresses.", &["signaturePosition", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
 ];
 const CALENDAR: [Group; 3] = [
@@ -685,6 +690,8 @@ pub const HOVER_ACTIONS: [(&str, &str); 6] = [("delete", "Delete"), ("star", "St
 impl Account {
     pub fn from_client(c: Option<&crate::jmap::Client>) -> Self {
         Self {
+            username: c.map(|c| c.basic_user().unwrap_or_else(|| c.username.clone())).unwrap_or_default(),
+            kind: c.and_then(|c| c.session["accounts"][&c.account]["isPersonal"].as_bool()).map(|personal| if personal { "Personal" } else { "Shared" }).unwrap_or("Unknown").into(),
             email: c.map(|c| c.username.clone()).unwrap_or_default(),
             server: c.map(|c| c.base.clone()).unwrap_or_default(),
             auth: c.map(|c| if c.tokens().is_some() { "OAuth / single sign-on" } else { "Password" }.to_string()).unwrap_or_default(),
@@ -872,7 +879,7 @@ impl Settings {
         }
         // the custom accent's row only shows once "Custom colour" is chosen
         out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
-        let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = Account::default();
         let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
         for (id, ..) in empty.tab_list() {
             for r in empty.rows(&id, &Config::default(), &acc) {
@@ -913,6 +920,7 @@ impl Settings {
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 _ if k == "nestedTags" => v.is_boolean(),
+                _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
@@ -1101,9 +1109,14 @@ impl Settings {
             "account" => {
                 out.push(row("section", "", "Account", "The account you are signed in with."));
                 out.push(text("value", "", "Email address", "", &acc.email));
+                if !acc.username.is_empty() { out.push(text("value", "", "Username", "The name used to sign in.", &acc.username)); }
+                if !acc.kind.is_empty() && !acc.email.is_empty() { out.push(text("value", "", "Account type", "", &acc.kind)); }
                 out.push(text("value", "", "JMAP server", "", &acc.server));
                 out.push(text("value", "", "Authentication", "", &acc.auth));
+                out.push(toggle("hideAccountSwitcher", "Hide account switcher", "Hide the account choices in the profile menu.", self.bool("hideAccountSwitcher", false)));
                 out.push(text("button", "signout", "Sign out", "Signs this computer out and forgets the remembered session.", "Sign out"));
+                out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
+                out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
             "ai" => {
                 out.push(row("section", "", "AI service", "Nothing goes to the AI service until you ask the assistant something."));
@@ -1143,7 +1156,12 @@ impl Settings {
             }
             // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")
             "mailapp" => {
-                out.push(row("section", "", "Default mail app", "mailto: links in messages always open here. Make mdmail the app for mailto: links in other programs too."));
+                out.push(row("section", "", "Link handling", "Open mail and calendar links in mdmail."));
+                let choices = option_override("protocolOpenMode").unwrap_or_default();
+                let open = self.str("protocolOpenMode", "active-session");
+                let selected = usize::from(open == "new-tab") as i32;
+                out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail receives a mail or calendar link from another app.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
+                out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Set mdmail as the app for webcal links and iCalendar files.", "Set as default"));
                 if crate::mailto::is_default() {
                     out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
                 } else {
@@ -1166,8 +1184,8 @@ impl Settings {
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
-                    // only messages follow it (a11y::text_factor); the app's own text keeps its size
-                    out.push(sel_pref("fontSize", "Text size", "Size of the text in the messages you read. The app's own lists and menus keep their size."));
+                    // The app and the message body use the same size unless the body has its own preference.
+                    out.push(sel_pref("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."));
                     out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
                     if self.str(ACCENT_KEY, "theme") == "custom" {
                         out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
@@ -1178,10 +1196,10 @@ impl Settings {
                 if tab == "composing" {
                     out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));
                     out.push(toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)));
-                    // the signatures are edited with their address (one home: Account & addresses)
-                    out.push(text("button", "signatures.open", "Edit signatures", "Opens your addresses; choose Edit on one to change its signature.", "Open"));
+                    out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
+                    out.insert(0, toggle(crate::notify::DEVICE_KEY, "Turn on for this device", "Show mdmail desktop notifications on this computer.", self.bool(crate::notify::DEVICE_KEY, true)));
                     // mdmail's own: Windows can show a toast on the lock screen
                     let at = out.iter().position(|r| r.key == "emailNotificationSound").map_or(out.len(), |i| i + 1);
                     out.insert(at, toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
@@ -1353,6 +1371,14 @@ impl Settings {
             }
             "a11y.reset" => {
                 for k in crate::a11y::reset_keys() { self.prefs.remove(k); }
+                self.save();
+                return;
+            }
+            "subAddressDelimiter" => {
+                let delimiter = value.as_str().unwrap_or_default().trim();
+                if delimiter.is_empty() { self.prefs.remove(key); }
+                else if crate::identities::valid_delimiter(delimiter) { self.prefs.insert(key.into(), json!(delimiter)); }
+                else { return; }
                 self.save();
                 return;
             }
@@ -2183,7 +2209,7 @@ mod bad_file_tests {
     #[test]
     fn no_page_shows_a_placeholder() {
         let s = Settings::with_prefs(Default::default());
-        let acc = Account { email: "a@example.org".into(), server: "s".into(), auth: "Basic".into() };
+        let acc = Account { email: "a@example.org".into(), server: "s".into(), auth: "Basic".into(), ..Account::default() };
         let bad = |t: &str| super::unresolved(t) || (t.contains('{') && t.contains('}'));
         for tab in s.tab_models(true) {
             for r in s.rows(&tab.id, &crate::ai::Config::default(), &acc) {

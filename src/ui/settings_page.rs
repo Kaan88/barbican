@@ -438,6 +438,10 @@ impl Page {
         self.decorate();
     }
 
+    pub fn reset_form(&mut self) {
+        self.form = Form::new("", vec![]);
+    }
+
     /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
     /// the keystore's rows only with the keystore. The search finds rows by these too (API keys
     /// and the like come from the server).
@@ -563,6 +567,14 @@ impl Page {
         }
         if r.kind == "rule" { return Act::Server(format!("server.rule.toggle:{}", r.key), json_of(&v)); }
         if r.key.starts_with("server.") { return Act::Server(r.key.clone(), json_of(&v)); }
+        if r.key == "subAddressDelimiter" {
+            if let FormValue::Text(t) = &v {
+                if !t.trim().is_empty() && !crate::identities::valid_delimiter(t.trim()) {
+                    self.load();
+                    return Act::Say("Enter one delimiter character, such as + or -.".into());
+                }
+            }
+        }
         if needs_store(&r.key) && !self.store {
             self.load();
             return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
@@ -880,6 +892,10 @@ impl Page {
         self.row_rect_of(id)
     }
 
+    pub fn focused_button(&self) -> bool {
+        self.form.focus_id().and_then(|id| self.rows.get(id as usize)).is_some_and(|r| r.kind == "button")
+    }
+
     /// The address row the keyboard is on.
     fn focused_identity(&self) -> Option<usize> {
         let id = self.form.focus_id()? as usize;
@@ -1144,7 +1160,7 @@ impl Page {
         }
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
-        p.text(Face::Semibold, TITLE_PX, page.x + pad - 3.0, page.y + 35.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        p.text(Face::Semibold, TITLE_PX * m.text_scale, page.x + pad - 3.0, page.y + 35.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
         let sub = subtitle(self.tab_id());
         if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 3.0, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
         let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
@@ -1232,7 +1248,7 @@ mod tests {
 
     #[test]
     fn unused_keys_go_back_and_escape_cancels_a_typed_text() {
-        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
         let ctrl = Mods { ctrl: true, ..Mods::default() };
@@ -1249,7 +1265,7 @@ mod tests {
     #[test]
     fn a_text_row_takes_the_pointer_where_it_lands_and_has_an_edit_menu() {
         use mdshared_ui::textfield::ContextAction;
-        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
         let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row");
@@ -1285,7 +1301,7 @@ mod tests {
 
     #[test]
     fn typed_text_and_the_editor_follow_their_row_by_key() {
-        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
         // the page was rebuilt and the typed row is gone: nothing is applied anywhere
@@ -1311,7 +1327,7 @@ mod tests {
     #[test]
     fn api_keys_and_encryption_at_rest_show_and_are_found() {
         // they waited for an advanced flag nothing in this app sets: hidden for everyone
-        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         let srv: crate::server_settings::Shared = Default::default();
         {
@@ -1351,7 +1367,7 @@ mod tests {
         assert_eq!(meter_bar(r, 21), Some(Rect::new(800.0 - 14.0 - 220.0, 66.0, 220.0, 4.0)));
         assert_eq!(meter_bar(r, -1), None);
         // on the page: in the account's card, right above the server (settings-accounts mockup)
-        let mut p = Page::new(false, settings::Account { email: "robin@example.com".into(), server: "Demo".into(), auth: "None".into() });
+        let mut p = Page::new(false, settings::Account { email: "robin@example.com".into(), server: "Demo".into(), auth: "None".into(), ..settings::Account::default() });
         p.srv = Some(srv);
         assert!(p.open_id("account"));
         let at = |l: &str| p.rows.iter().position(|r| r.label == l).unwrap_or(usize::MAX);
@@ -1360,7 +1376,7 @@ mod tests {
 
     #[test]
     fn a_dropped_script_save_clears_only_its_own_editor() {
-        let mut p = Page::new(false, settings::Account { email: String::new(), server: String::new(), auth: String::new() });
+        let mut p = Page::new(false, settings::Account::default());
         p.rows = vec![SettingRow { kind: "textarea".into(), key: "server.sieve.text".into(), label: "Script".into(), text: "keep;".into(), ..Default::default() }];
         assert_eq!(p.open_lines(0), Act::Redraw);
         assert!(matches!(p.close_lines(true), Act::Server(..)));
@@ -1376,7 +1392,7 @@ mod tests {
 
     #[test]
     fn server_rows_wait_for_the_server() {
-        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("vacation"));
         assert_eq!(p.tab_id(), "rules");
@@ -1438,7 +1454,7 @@ b@x.org
     fn the_desktop_and_notification_pages_have_their_switches() {
         let s = Settings::with_prefs(Default::default());
         let cfg = crate::ai::Config::default();
-        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let acc = settings::Account::default();
         let desk: Vec<String> = s.rows("general", &cfg, &acc).into_iter().map(|r| r.key).collect();
         assert!(desk.contains(&"desktop.closeToTray".to_string()));
         let notes = s.rows("notifications", &cfg, &acc);

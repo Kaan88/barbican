@@ -226,6 +226,7 @@ impl Shell {
                 let m = crate::mailto::parse(&u).unwrap_or_default();
                 self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
             }
+            LinkAct::Calendar(u) => self.open_protocol(cx, &u),
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
                 if off { self.status = "The links of this message are turned off.".into(); }
@@ -780,6 +781,7 @@ impl Shell {
         let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
         match t {
+            Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
             Tool::Move => self.open_picker(cx, false),
             Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
             Tool::More => { let r = self.reader.tool_rect(Tool::More).unwrap_or_default(); self.more_menu(cx, (r.right(), r.bottom())); }
@@ -818,7 +820,7 @@ impl Shell {
             _ => {}
         }
         match actions::key_do(&text) {
-            Some(Do::Compose(k)) => self.compose(cx, k, from_list),
+            Some(Do::Compose(k)) => self.compose(cx, if k == Kind::Reply { Kind::primary_reply() } else { k }, from_list),
             Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
             None => return false,
         }
@@ -1406,7 +1408,7 @@ impl Shell {
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),
             // each card's buttons answer that message; the reply bar answers the newest
-            Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),
+            Part::CardReply(i) => self.card_answer(cx, Kind::primary_reply(), i as usize),
             Part::QuickReply => self.quick_reply(cx),
             Part::CardMore(i) if self.reader.conv.as_ref().is_some_and(|c| c.main == i as usize) => {
                 let r = self.reader.part_rect(Part::CardMore(i)).unwrap_or_default();

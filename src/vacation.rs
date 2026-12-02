@@ -16,6 +16,22 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, 
 use chrono_tz::Tz;
 use serde_json::{json, Value};
 
+pub const MESSAGE_TEMPLATES: [&str; 3] = ["Brief absence", "Returning on a date", "Limited email access"];
+
+/// Built-in starting points for the standard VacationResponse fields.
+pub fn message_template(index: usize, destination: &Value) -> Option<(&'static str, String)> {
+    let end = destination["toDate"].as_str().and_then(moment_instant)
+        .map(|d| d.with_timezone(&user_tz()).format("%A, %e %B").to_string());
+    let returning = end.map_or_else(|| "I’ll reply when I return.".into(), |day| format!("I’ll reply when I return on {day}."));
+    let body = match index {
+        0 => "I’m out of the office and will reply when I return.".into(),
+        1 => format!("I’m out of the office. {returning}"),
+        2 => "I’m away with limited access to email. My reply may take longer than usual.".into(),
+        _ => return None,
+    };
+    Some(("Out of office", format!("Thank you for your message.\n\n{body}")))
+}
+
 /// The name of the script Stalwart manages for VacationResponse (Bulwark VACATION_SCRIPT_NAME).
 pub const VACATION_SCRIPT_NAME: &str = "vacation";
 /// Stalwart refuses a subject of 512 bytes or more and a body of 2048 or more (vacation-settings.tsx).

@@ -505,7 +505,9 @@ fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
     out.push(row("text", &format!("server.sec.{p}.desc"), new_label, hint, desc, false));
     out.push(row("text", &format!("server.sec.{p}.expires"), "Expires (optional)", "YYYY-MM-DD; empty for never.", exp, false));
     out.push(row("text", &format!("server.sec.{p}.ips"), "Allowed IPs (optional)", "Comma- or space-separated, e.g. 10.0.0.5, 192.168.1.0/24. Empty allows any address.", ips, false));
-    out.push(row("button", &format!("server.sec.{p}.create"), "", "", "Create", false));
+    let create = format!("server.sec.{p}.create");
+    let label = if st.confirm == create { "Confirm creation" } else { "Create" };
+    out.push(row("button", &create, "", "", label, false));
 }
 
 /// The page's rows; `None` when the account has no management capability (the page keeps only what
@@ -588,13 +590,16 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
     }
     out.push(row("text", "server.sec.pk.desc", "Public key name", "e.g. My Key", &st.pk_desc, false));
     out.push(row("textarea", "server.sec.pk.key", "Public key (S/MIME or PGP, ASCII-armored)", "Paste the public key here.", &st.pk_key, false));
-    out.push(row("button", "server.sec.pk.add", "", "", "Add public key", false));
+    let label = if st.confirm == "server.sec.pk.add" { "Confirm addition" } else { "Add public key" };
+    out.push(row("button", "server.sec.pk.add", "", "", label, false));
 }
 
 // ---------------------------------------------------------------- edits and buttons
 
 /// Typing in a field of the page. Nothing is sent.
 pub fn edit(st: &mut State, field: &str, value: &Value) {
+    st.confirm.clear();
+    st.confirm_at = None;
     let text = || value.as_str().unwrap_or("").to_string();
     match field {
         "pw.cur" => st.pw_cur = text(),
@@ -820,6 +825,8 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             if desc.trim().is_empty() { return refuse(st, &format!("Give the {} a name.", kind.noun())); }
             let expires_at = match expiry_from_date(exp) { Ok(e) => e, Err(e) => return refuse(st, &e) };
             let input = CredentialInput { description: desc.trim().to_string(), expires_at, allowed_ips: parse_ip_list(ips) };
+            if kind == Kind::ApiKey && !st.api_keys_available { return None; }
+            if !confirmed { arm(st); return noop(); }
             run(st, move |c| {
                 let r = send(c, create_credential_calls(&c.account, kind, &input))?;
                 let (_id, secret) = parse_created_credential(&r, kind)?;
@@ -853,6 +860,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
         }
         "pk.add" => {
             if st.pk_desc.trim().is_empty() || st.pk_key.trim().is_empty() { return refuse(st, "Give the key a name and paste the public key."); }
+            if !confirmed { arm(st); return noop(); }
             let (d, key) = (st.pk_desc.trim().to_string(), st.pk_key.trim().to_string());
             run(st, move |c| {
                 let r = send(c, create_public_key_calls(&c.account, &d, &key, &[], None))?;
@@ -1270,7 +1278,10 @@ mod tests {
     fn one_server_job_at_a_time() {
         let mut st = page();
         edit(&mut st, "app.desc", &json!("Phone"));
-        assert!(button(&mut st, "app.create").is_some());
+        let first = std::time::Instant::now();
+        assert!(button_at(&mut st, "app.create", first).is_some());
+        assert!(!st.busy);
+        assert!(button_at(&mut st, "app.create", first + CONFIRM_DELAY).is_some());
         assert!(st.busy);
         // a double click: the second press only says to wait
         assert!(button(&mut st, "app.create").is_some());

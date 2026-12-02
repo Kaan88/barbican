@@ -24,6 +24,8 @@ impl Shell {
                 email: demo::accounts().get(*account).map(|a| a.email.clone()).unwrap_or_default(),
                 server: "Demo".into(),
                 auth: "None".into(),
+                username: demo::accounts().get(*account).map(|a| a.email.clone()).unwrap_or_default(),
+                kind: "Demo".into(),
             }),
             _ => (false, settings::Account::from_client(None)),
         };
@@ -92,6 +94,13 @@ impl Shell {
     /// A server row's change: written by `server_settings::edit` on the job worker, or kept in
     /// the page's cache until a button sends it.
     fn settings_server_edit(&mut self, key: &str, value: Value) {
+        if self.demo && (key.starts_with("server.rule.") || key == "server.vacation.template") {
+            if let Some(p) = &mut self.settings_page {
+                if let Some(cache) = &p.srv { crate::server_settings::edit(key, &value, cache); }
+                p.load();
+            }
+            return;
+        }
         if key == "server.sieve.text" {
             let Some(save) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| l.saving.clone()) else { return };
             let text = value.as_str().unwrap_or_default().to_string();
@@ -179,6 +188,9 @@ impl Shell {
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
+        // A text field's last change precedes the button or choice that left it.
+        let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
+        for pending in more { self.settings_act(cx, pending); }
         match a {
             Act::Server(key, value) => self.settings_server_edit(&key, value),
             Act::None | Act::Unused => {}
@@ -193,9 +205,6 @@ impl Shell {
             Act::Button(key) => self.settings_button(cx, &key),
             Act::IdentMenu { key, anchor, flags } => self.open_ident_menu(cx, &key, anchor, &flags),
         }
-        // what the page did meanwhile (text typed on a row left by this change)
-        let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
-        for a in more { self.settings_act(cx, a); }
         self.settings_server_load();
         cx.request_redraw_all();
     }
@@ -232,7 +241,12 @@ impl Shell {
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
             }
-            "density" => self.mlist.set_row_h(mail::row_height(&settings::Settings::load())),
+            "density" | "fontSize" | "mailTextScale" => {
+                let prefs = settings::Settings::load();
+                self.m.apply_readability(&prefs);
+                self.mlist.set_row_scale(self.m.text_scale);
+                self.mlist.set_row_h(mail::row_height(&prefs));
+            }
             "mailLayout" => {
                 // as the automation's `pane`: the reader closes, and opens again beside the list
                 self.pane_off = settings::str_pref("mailLayout", "split") == "focus";
@@ -267,7 +281,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
         // the same page, read again (open_settings keeps it)
         if self.settings_page.is_some() { self.open_settings(); }
     }
@@ -293,13 +307,21 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
+                let Some(page) = self.settings_page.as_mut() else { return };
+                if page.waits_for_server() { self.status = sp::SERVER_WAIT.into(); return; }
+                let Some(cache) = &page.srv else { return };
+                let job = crate::server_settings::button(k, cache);
+                if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
+                    page.find.field_mut().set_text("");
+                    page.search("");
+                    page.reset_form();
+                }
+                page.load();
+                if let Some(job) = job { self.settings_server_job(job, None); }
+            }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
             "signout" => { self.leave_settings(); self.sign_out(cx); }
-            // Composing > Edit signatures: a signature is edited with its address
-            "signatures.open" => {
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
-                self.settings_server_load();
-            }
             "a11y.reset" => {
                 // Settings::set saves the prefs and returns before the assistant's config
                 settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
@@ -362,6 +384,13 @@ impl Shell {
             // Contacts > Import / Export: the vCard file flows of the Contacts view
             "contacts.import" => { self.open_contacts(); self.contacts_import_pick(); }
             "contacts.export" => { self.open_contacts(); self.contacts_export(cx, None); }
+            "mailapp.calendar" => {
+                if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+                    self.status = crate::protocol_links::register_calendar().unwrap_or_else(|e| e);
+                } else {
+                    self.status = "Choose this on your usual profile to open Windows Default apps.".into();
+                }
+            }
             // Composing > Default mail app
             "mailapp.register" | "mailapp.unregister" => {
                 let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
@@ -551,6 +580,7 @@ impl Shell {
                 // F6 and the window's own shortcuts are not the page's
                 if matches!(name, KeyName::F(_)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
+                if k.repeat && matches!(name, KeyName::Enter | KeyName::Space) && page.focused_button() { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {

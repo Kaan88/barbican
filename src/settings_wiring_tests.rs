@@ -24,7 +24,7 @@ fn sources() -> String {
 fn shown_keys() -> Vec<(String, String, String)> {
     let s = Settings::with_prefs(Map::new());
     let cfg = crate::ai::Config::default();
-    let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
+    let acc = Account::default();
     let mut v = vec![];
     for (id, ..) in s.tab_list() {
         for r in s.rows(&id, &cfg, &acc) {
@@ -80,7 +80,7 @@ fn a_changed_date_region_persists_and_applies() {
     let mut cfg = crate::ai::Config::default();
     s.set("dateLocale", json!("en-US"), &mut cfg);
     assert_eq!(s.str("dateLocale", "auto"), "en-US");
-    let row = s.rows("general", &cfg, &Account { email: String::new(), server: String::new(), auth: String::new() }).into_iter().find(|r| r.key == "dateLocale").expect("the row is shown");
+    let row = s.rows("general", &cfg, &Account::default()).into_iter().find(|r| r.key == "dateLocale").expect("the row is shown");
     assert_eq!(row.options.get(row.index as usize).map(String::as_str), Some("Month/Day/Year"));
     let _: Value = json!(null);
 }
@@ -90,7 +90,7 @@ fn every_button_row_has_an_action() {
     let view = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/window/settings_view.rs")).unwrap();
     let s = Settings::with_prefs(Map::new());
     let cfg = crate::ai::Config::default();
-    let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
+    let acc = Account::default();
     let mut dead = vec![];
     for (id, ..) in s.tab_list() {
         for r in s.rows(&id, &cfg, &acc).into_iter().filter(|r| r.kind == "button") {
@@ -106,7 +106,7 @@ fn every_button_row_has_an_action() {
 "));
 }
 
-fn acc() -> Account { Account { email: String::new(), server: String::new(), auth: String::new() } }
+fn acc() -> Account { Account::default() }
 
 #[test]
 fn external_sender_label_is_opt_in() {

@@ -45,6 +45,7 @@ mod compose;
 mod contacts;
 mod contacts_x;
 mod filters_x;
+mod rule_settings;
 mod contact_merge;
 mod vcard;
 mod ctxmenu;
@@ -88,6 +89,7 @@ mod recovery;
 mod chips;
 mod instance;
 mod mailto;
+mod protocol_links;
 mod recipients;
 mod schedule;
 mod dark_mail;
@@ -917,7 +919,7 @@ fn main() -> std::io::Result<()> {
     let first = platform::first_instance();
     if first && profile::is_default(profile::current()) && updater::on_start() { return Ok(()); }
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
-    let link = instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>());
+    let link = instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)

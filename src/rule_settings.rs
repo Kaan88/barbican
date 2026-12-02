@@ -1,0 +1,329 @@
+//! The Settings rule form. The Sieve schema and the candidate-mail scan live in filters_x.
+use crate::filters_x::{self as fx, Act, Cond};
+use crate::security::Job;
+use crate::server_settings::{self as server, row, sel, Cache, Shared};
+use crate::ui_types::SettingRow;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const PREFIX: &str = "server.rule.";
+
+pub struct Editor {
+    base: Value,
+    name: String,
+    enabled: bool,
+    any: bool,
+    conditions: Vec<Cond>,
+    actions: Vec<Act>,
+    stop: bool,
+    spam: bool,
+    from: String,
+    until: String,
+    folders: Vec<(String, String)>,
+    extensions: Vec<String>,
+    pending: bool,
+    message: String,
+    scan: Option<(fx::Steps, String)>,
+    token: Arc<()>,
+}
+
+impl Editor {
+    fn new(base: Value, k: &Cache) -> Self {
+        let folders = fx::folder_paths(&k.mailboxes);
+        let (conditions, actions) = fx::editor_rows(&base, &folders);
+        Self {
+            name: base["name"].as_str().unwrap_or_default().into(),
+            enabled: base["enabled"] != false,
+            any: base["matchType"] == "any",
+            stop: base["stopProcessing"] == true,
+            spam: base["includeSpam"] == true,
+            from: fx::local_day(&base["activeFrom"]),
+            until: fx::local_day(&base["activeUntil"]),
+            base, conditions, actions, folders,
+            extensions: k.sieve_ext.clone(),
+            pending: false, message: String::new(), scan: None, token: Arc::new(()),
+        }
+    }
+
+    fn id(&self) -> Option<&str> { self.base["id"].as_str() }
+
+    fn build(&self) -> Result<Value, String> {
+        let mut rule = fx::build_rule(&self.base, self.id(), &self.name, self.any, &self.conditions,
+            &self.actions, &self.folders, self.stop, self.spam, &self.from, &self.until)?;
+        rule["enabled"] = json!(self.enabled);
+        // Opening a rule created elsewhere must not round its exact active period to local days.
+        for (key, day) in [("activeFrom", &self.from), ("activeUntil", &self.until)] {
+            if let Some(value) = self.base.get(key).filter(|v| fx::local_day(v) == *day) {
+                rule[key] = value.clone();
+            }
+        }
+        Ok(rule)
+    }
+
+    fn buttons(&mut self, key: &str) -> bool {
+        match key {
+            "condition.add" => self.conditions.push(Cond { field: "from".into(), cmp: "contains".into(), ..Cond::default() }),
+            "action.add" => self.actions.push(Act { kind: "move".into(), ..Act::default() }),
+            _ => {
+                let Some((list, "remove", n)) = indexed(key) else { return false };
+                match list {
+                    "condition" if self.conditions.len() > 1 && n < self.conditions.len() => { self.conditions.remove(n); }
+                    "action" if self.actions.len() > 1 && n < self.actions.len() => { self.actions.remove(n); }
+                    _ => return false,
+                }
+            }
+        }
+        self.message.clear();
+        self.scan = None;
+        true
+    }
+}
+
+fn indexed(key: &str) -> Option<(&str, &str, usize)> {
+    let (group, rest) = key.split_once('.')?;
+    let (field, i) = rest.split_once(':')?;
+    Some((group, field, i.parse().ok()?))
+}
+
+fn button(key: &str, label: &str, help: &str, text: &str) -> SettingRow {
+    row("button", &format!("{PREFIX}{key}"), label, help, text, false)
+}
+
+fn text(key: &str, label: &str, help: &str, value: &str) -> SettingRow {
+    row("text", &format!("{PREFIX}{key}"), label, help, value, false)
+}
+
+fn toggle(key: &str, label: &str, help: &str, value: bool) -> SettingRow {
+    row("toggle", &format!("{PREFIX}{key}"), label, help, "", value)
+}
+
+fn choice(key: &str, label: &str, options: &[&str], index: usize) -> SettingRow {
+    sel(&format!("{PREFIX}{key}"), label, options, index as i32)
+}
+
+pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
+    let Some(e) = &k.rule_editor else {
+        for r in &k.rules {
+            let Some(id) = r["id"].as_str() else { continue };
+            let summary = fx::summary(r);
+            let help = if r["enabled"] == false { format!("Off · {summary}") } else { summary };
+            out.push(button(&format!("edit:{id}"), r["name"].as_str().unwrap_or("Rule"), &help, "Edit…"));
+        }
+        out.push(button("new", "New rule", "Choose which incoming messages match and what to do with them.", "New rule…"));
+        return;
+    };
+    out.push(row("section", "", if e.id().is_some() { "Edit rule" } else { "New rule" }, "", "", false));
+    if !e.message.is_empty() {
+        out.push(row("section", "", &e.message, "", "", false));
+    }
+    if e.pending { return; }
+    if let Some((steps, _)) = &e.scan {
+        if fx::plan_count(steps) != 0 {
+            out.push(button("apply", "Apply rule to matching messages", "", "Apply changes"));
+            out.push(button("dismissScan", "", "", "Cancel preview"));
+        }
+    }
+    if let Some(warning) = fx::unsupported_warning(&e.base, &e.extensions) {
+        out.push(row("section", "", "A saved action is unavailable", &warning, "", false));
+    }
+    out.push(text("name", "Name", "", &e.name));
+    out.push(toggle("enabled", "Enable rule", "Applies to incoming mail.", e.enabled));
+    out.push(choice("match", "Match", &["All conditions", "Any condition"], usize::from(e.any)));
+    for (i, c) in e.conditions.iter().enumerate() {
+        out.push(row("section", "", &format!("Condition {}", i + 1), "", "", false));
+        let fields: Vec<_> = fx::FIELDS.iter().map(|f| f.1).collect();
+        out.push(choice(&format!("condition.field:{i}"), "Field", &fields, fx::FIELDS.iter().position(|f| f.0 == c.field).unwrap_or(0)));
+        let comparators = fx::comparators(&c.field);
+        if !comparators.is_empty() {
+            let labels: Vec<_> = comparators.iter().map(|cmp| fx::cmp_label(cmp)).collect();
+            out.push(choice(&format!("condition.comparator:{i}"), "Comparison", &labels, comparators.iter().position(|cmp| *cmp == c.cmp).unwrap_or(0)));
+        }
+        if c.field == "header" {
+            out.push(text(&format!("condition.header:{i}"), "Header name", "For example, List-Id.", &c.header));
+        }
+        let hint = match fx::value_kind(c) {
+            "size" => "For example, 500K or 10M.",
+            "types" => "Enter one or more file types, separated by commas.",
+            "text" if c.cmp == "regex" => "Enter one regular expression.",
+            "text" => "Separate multiple values with commas.",
+            _ => "",
+        };
+        if !hint.is_empty() { out.push(text(&format!("condition.value:{i}"), "Value", hint, &c.value)); }
+        if e.conditions.len() > 1 { out.push(button(&format!("condition.remove:{i}"), "", "", "Remove condition")); }
+    }
+    out.push(button("condition.add", "", "", "Add condition"));
+    for (i, a) in e.actions.iter().enumerate() {
+        out.push(row("section", "", &format!("Action {}", i + 1), "", "", false));
+        let offered = fx::offered_acts(&e.extensions, &a.kind);
+        let options: Vec<_> = offered.iter().map(|&n| fx::ACTS[n].1).collect();
+        let selected = offered.iter().position(|&n| fx::ACTS[n].0 == a.kind).unwrap_or(0);
+        out.push(choice(&format!("action.kind:{i}"), "Action", &options, selected));
+        match fx::ACTS[offered[selected]].2 {
+            "folder" => {
+                let mut options = vec!["Choose a folder"];
+                options.extend(e.folders.iter().map(|f| f.1.as_str()));
+                let selected = e.folders.iter().position(|f| f.0 == a.mailbox).map_or(0, |n| n + 1);
+                out.push(choice(&format!("action.folder:{i}"), "Folder", &options, selected));
+            }
+            "tag" => out.push(text(&format!("action.value:{i}"), "Tag keyword", "Enter the tag’s mail keyword.", &a.value)),
+            "address" => {
+                out.push(text(&format!("action.value:{i}"), "Forward to", "", &a.value));
+                out.push(toggle(&format!("action.keep:{i}"), "Keep a copy", "", a.keep_copy));
+            }
+            "text" => out.push(text(&format!("action.value:{i}"), "Rejection message", "Sent to the person who wrote to you.", &a.value)),
+            _ => {}
+        }
+        if e.actions.len() > 1 { out.push(button(&format!("action.remove:{i}"), "", "", "Remove action")); }
+    }
+    out.push(button("action.add", "", "", "Add action"));
+    out.push(row("section", "", "Rule options", "", "", false));
+    out.push(toggle("stop", "Stop processing after this rule", "", e.stop));
+    out.push(toggle("spam", "Include spam", "Also move or copy messages marked as junk.", e.spam));
+    out.push(text("from", "Active from", "Optional date, YYYY-MM-DD.", &e.from));
+    out.push(text("until", "Active through", "Optional date, YYYY-MM-DD.", &e.until));
+    out.push(button("save", "", "", "Save rule"));
+    out.push(button("close", "", "", "Cancel"));
+    if let Some((id, at)) = e.id().and_then(|id| k.rules.iter().position(|r| r["id"] == id).map(|at| (id, at))) {
+        out.push(row("section", "", "Saved rule", "", "", false));
+        if at > 0 { out.push(button("up", "", "", "Move up")); }
+        if at + 1 < k.rules.len() { out.push(button("down", "", "", "Move down")); }
+        let help = fx::retro_unsupported(&e.base).unwrap_or("Check which Inbox messages the saved rule would change.");
+        if fx::retro_unsupported(&e.base).is_none() {
+            out.push(button("scan", "Run on existing mail", help, "Check Inbox…"));
+        } else {
+            out.push(row("section", "", "Run on existing mail", help, "", false));
+        }
+        out.push(button(&format!("delete:{id}"), "", "", "Delete rule…"));
+    }
+}
+
+pub fn edit(e: &mut Editor, key: &str, value: &Value) {
+    if e.pending { return; }
+    let value_text = || value.as_str().unwrap_or_default().to_string();
+    let on = value == true;
+    let idx = value.as_u64().unwrap_or_default() as usize;
+    if let Some((group, field, n)) = indexed(key) {
+        match group {
+            "condition" => if let Some(c) = e.conditions.get_mut(n) {
+                match field {
+                    "field" => if let Some((field, _)) = fx::FIELDS.get(idx).filter(|f| f.0 != c.field) {
+                        *c = Cond { field: (*field).into(), cmp: fx::comparators(field).first().copied().unwrap_or("any").into(), ..Cond::default() };
+                    },
+                    "comparator" => if let Some(cmp) = fx::comparators(&c.field).get(idx) { c.cmp = (*cmp).into(); },
+                    "header" => c.header = value_text(),
+                    "value" => c.value = value_text(),
+                    _ => {}
+                }
+            },
+            "action" => if let Some(a) = e.actions.get_mut(n) {
+                match field {
+                    "kind" => if let Some(&i) = fx::offered_acts(&e.extensions, &a.kind).get(idx) {
+                        if a.kind != fx::ACTS[i].0 { *a = Act { kind: fx::ACTS[i].0.into(), ..Act::default() }; }
+                    },
+                    "folder" => a.mailbox = idx.checked_sub(1).and_then(|i| e.folders.get(i)).map(|f| f.0.clone()).unwrap_or_default(),
+                    "keep" => a.keep_copy = on,
+                    "value" => a.value = value_text(),
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    } else {
+        match key {
+            "name" => e.name = value_text(),
+            "enabled" => e.enabled = on,
+            "match" => e.any = idx == 1,
+            "from" => e.from = value_text(),
+            "until" => e.until = value_text(),
+            "stop" => e.stop = on,
+            "spam" => e.spam = on,
+            _ => {}
+        }
+    }
+    e.message.clear();
+    e.scan = None;
+}
+
+pub fn press(k: &mut Cache, key: &str) -> Option<Job> {
+    if k.rules_locked || !(k.filters_loaded || k.demo) { return None; }
+    if key == "new" || key.starts_with("edit:") {
+        let base = if let Some(id) = key.strip_prefix("edit:") {
+            k.rules.iter().find(|r| r["id"] == id)?.clone()
+        } else { Value::Null };
+        k.rule_editor = Some(Editor::new(base, k));
+        return None;
+    }
+    let e = k.rule_editor.as_mut()?;
+    if e.pending { return None; }
+    if key == "close" { k.rule_editor = None; return None; }
+    if e.buttons(key) { return None; }
+    if key == "dismissScan" { e.scan = None; e.message.clear(); return None; }
+    if k.demo { e.message = "Sign in to save or run rules.".into(); return None; }
+
+    let token = e.token.clone();
+    let finish = move |cache: &Shared, result: &Result<(), String>, close: bool| {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, &token)) {
+            if result.is_ok() && close { k.rule_editor = None; }
+            else {
+                e.pending = false;
+                if let Err(err) = result { e.message = err.clone(); }
+            }
+        }
+    };
+    let base = e.base.clone();
+    let job: Job = match key {
+        "save" => {
+            let rule = match e.build() { Ok(r) => r, Err(err) => { e.message = err; return None; } };
+            Box::new(move |c, cache| {
+                let result = server::update_rules(c, cache, &base, |rules| fx::with_rule(rules, rule, base["id"].as_str()));
+                finish(cache, &result, true);
+                result
+            })
+        }
+        "up" | "down" => {
+            let dir = if key == "up" { -1 } else { 1 };
+            Box::new(move |c, cache| {
+                let result = server::update_rules(c, cache, &base, |rules| fx::moved(rules, base["id"].as_str().unwrap_or_default(), dir));
+                finish(cache, &result, false);
+                result
+            })
+        }
+        "scan" => {
+            let token = e.token.clone();
+            Box::new(move |c, cache| {
+                let scan = fx::scan_inbox(c, &base);
+                let result = scan.as_ref().map(|_| ()).map_err(Clone::clone);
+                if let Ok((steps, state)) = scan {
+                    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, &token)) {
+                        e.message = fx::scan_text(&steps);
+                        e.scan = Some((steps, state));
+                    }
+                }
+                finish(cache, &result, false);
+                result
+            })
+        }
+        "apply" => {
+            let (steps, state) = e.scan.take()?;
+            let token = e.token.clone();
+            Box::new(move |c, cache| {
+                let n = fx::plan_count(&steps);
+                let applied = fx::apply_plan(c, state, &steps);
+                let message = fx::applied_text(&applied, n);
+                {
+                    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, &token)) { e.message = message.clone(); }
+                }
+                let result = if matches!(applied, fx::Applied::Done(_)) { Ok(()) } else { Err(message) };
+                finish(cache, &result, false);
+                result
+            })
+        }
+        _ => return None,
+    };
+    e.pending = true;
+    e.message = match key { "scan" => "Checking Inbox…", "apply" => "Applying rule…", _ => "Saving rule…" }.into();
+    Some(job)
+}

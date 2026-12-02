@@ -30,7 +30,7 @@ pub fn comparators(field: &str) -> Vec<&'static str> {
     }
 }
 
-fn cmp_label(c: &str) -> &'static str { CMP_LABELS.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or("") }
+pub fn cmp_label(c: &str) -> &'static str { CMP_LABELS.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or("") }
 
 /// (type, label, what it needs)
 pub const ACTS: [(&str, &str, &str); 10] = [("move", "Move to folder", "folder"), ("copy", "Copy to folder", "folder"), ("forward", "Forward to", "address"),
@@ -43,9 +43,9 @@ pub fn offered_acts(ext: &[String], current: &str) -> Vec<usize> {
     (0..ACTS.len()).filter(|&i| ACTS[i].0 == current || crate::sieve::action_offered(ACTS[i].0, ext)).collect()
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Cond { pub field: String, pub cmp: String, pub value: String, pub header: String }
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Act { pub kind: String, pub value: String, pub mailbox: String, pub keep_copy: bool }
 
 /// Folder paths as Sieve's fileinto names them ("Parent/Child"), by path.
@@ -191,7 +191,7 @@ pub fn summary(r: &Value) -> String {
     }).collect();
     let mut s = format!("{} → {}", conds.join(join), acts.join(", "));
     if r["stopProcessing"] == true && !acts_of(r).iter().any(|a| a.kind == "stop") { s.push_str(" · then stop"); }
-    if let Some(u) = r["activeUntil"].as_str() { s.push_str(&format!(" · until {}", &u[..10.min(u.len())])); }
+    if let Some(u) = r["activeUntil"].as_str() { s.push_str(&format!(" · until {}", local_day(&json!(u)))); }
     s
 }
 
@@ -517,10 +517,12 @@ pub fn save_rules(c: &Client, cache: &Cache, rules: Vec<Value>) -> Result<(), St
 
 /// Looks through the Inbox for what a rule would change. Returns the plan and the Email state
 /// before looking (applying sends it as ifInState, so nothing changed in between). Blocking.
-pub fn scan_inbox(c: &Client, rule: &Value) -> Result<(Vec<(String, Vec<String>, String)>, String), String> {
+pub type Steps = Vec<(String, Vec<String>, String)>;
+
+pub fn scan_inbox(c: &Client, rule: &Value) -> Result<(Steps, String), String> {
     if let Some(why) = retro_unsupported(rule) { return Err(why.into()); }
     let st = c.call(json!([["Email/get", {"accountId": c.account, "ids": []}, "s"]]))?;
-    let state = st[0][1]["state"].as_str().unwrap_or("").to_string();
+    let state = st[0][1]["state"].as_str().filter(|s| !s.is_empty()).ok_or("Could not read the Inbox state.")?.to_string();
     let inbox = c.role_ids()?.get("inbox").cloned().ok_or("No Inbox")?;
     let ids = c.query_all("Email/query", &c.account, json!({"filter": query_filter(rule, &inbox)}))?;
     let props = json!(retro_properties(rule).into_iter().chain(["id".to_string()]).collect::<Vec<_>>());

@@ -59,6 +59,7 @@ pub enum Ask {
     Recovered(Vec<String>),
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
     SettingsReset,
+    OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String> },
@@ -503,6 +504,14 @@ impl Shell {
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::OpenLink(url) => {
+                let body = if let Some(mail) = crate::mailto::parse(url) {
+                    mail.to.first().map_or_else(|| "Open a new draft in the current account.".into(), |to| format!("Open a new draft addressed to {to}."))
+                } else if let Some(file) = crate::protocol_links::calendar_file(url) {
+                    format!("Review events in {} before importing.", file.file_name().unwrap_or_default().to_string_lossy())
+                } else { "Review a calendar subscription in the current account.".into() };
+                ("Open this link?".into(), body, "Open")
+            }
             Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
@@ -581,6 +590,7 @@ impl Shell {
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),

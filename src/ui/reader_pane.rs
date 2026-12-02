@@ -414,7 +414,7 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Back => "Back", Tool::Reply => "Reply", Tool::ReplyAll => "Reply all", Tool::Forward => "Forward", Tool::Archive => "Archive",
+            Tool::Back => "Back", Tool::Reply => super::actions::Kind::primary_reply().label(), Tool::ReplyAll => "Reply all", Tool::Forward => "Forward", Tool::Archive => "Archive",
             Tool::Delete => "Delete", Tool::Spam => "Report spam", Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
             Tool::Star => "Star", Tool::Newer => "Newer", Tool::Older => "Older", Tool::More => "More actions",
         }
@@ -429,7 +429,7 @@ impl Tool {
         match self {
             Tool::Back => Some("Back"),
             _ if !labelled => None,
-            Tool::Reply => Some("Reply"), Tool::ReplyAll => Some("Reply all"), Tool::Forward => Some("Forward"), Tool::Archive => Some("Archive"),
+            Tool::Reply => Some(self.label()), Tool::ReplyAll => Some("Reply all"), Tool::Forward => Some("Forward"), Tool::Archive => Some("Archive"),
             Tool::Delete => Some("Delete"), Tool::Spam => Some("Spam"), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
             Tool::Unread => Some("Unread"), Tool::Star => Some("Star"),
             Tool::Newer | Tool::Older | Tool::More => None,
