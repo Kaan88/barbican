@@ -64,10 +64,33 @@ fn live_reader_parity() {
     let (body, _) = crate::msgload::fetch_for_open(&alice, &id, false).expect("open through message loader");
     let prepared = crate::msgload::prepared_body(&alice, &id, &body);
     assert!(prepared.html.as_deref().unwrap_or_default().contains("Recovered from winmail.dat"));
-    let att = &body["attachments"][0];
+    let att = &crate::tnef::shown_attachments(&body)[0];
     assert_eq!(att["name"], "Notes.txt");
     assert_eq!(crate::tnef::fetch(&alice, att).unwrap(), b"Reader notes.\r\n");
     eprintln!("PASS open expands TNEF body; extracted attachment downloads byte-for-byte");
+
+    // forwarding (and its draft) carries the winmail.dat itself, by its real blob
+    let winmail = body["attachments"][0].clone();
+    assert_eq!(winmail["name"], "winmail.dat");
+    let winmail_blob = winmail["blobId"].as_str().expect("the server's own blob").to_string();
+    crate::compose::reset();
+    crate::compose::start(crate::compose::ComposeKind::Forward, Some(&body), "alice@barbican.test", &[]);
+    let carried = crate::compose::outgoing(&Default::default()).attachments;
+    crate::compose::reset();
+    assert_eq!(carried.iter().map(|a| (a.name.as_str(), a.blob_id.as_str())).collect::<Vec<_>>(), [("winmail.dat", winmail_blob.as_str())]);
+    let fwd = jmap::Outgoing { subject: format!("Fwd: {tag} calendar"), attachments: carried, ..Default::default() };
+    let fwd_draft = alice.save_draft(&fwd, None).expect("save the forward as a draft");
+    let fwd_saved = alice.email_body(&fwd_draft).unwrap();
+    assert_eq!(fwd_saved["attachments"][0]["name"], "winmail.dat");
+    assert_eq!(alice.download(fwd_saved["attachments"][0]["blobId"].as_str().unwrap(), "winmail.dat", "application/ms-tnef").unwrap(), crate::tnef::demo_bytes());
+    eprintln!("PASS forwarding a winmail.dat message carries the original winmail.dat");
+
+    // another login's attachment reaches this login's account (download, then upload)
+    let moved = crate::reader::carry_blob(&alice, &bob, &bob.account, &winmail).expect("carry across logins");
+    assert_eq!(bob.download(&moved, "winmail.dat", "application/ms-tnef").unwrap(), crate::tnef::demo_bytes());
+    let inner = crate::reader::carry_blob(&alice, &bob, &bob.account, att).expect("carry a file inside the winmail.dat");
+    assert_eq!(bob.download(&inner, "Notes.txt", "text/plain").unwrap(), b"Reader notes.\r\n");
+    eprintln!("PASS attachments of another login carried into the active login byte-for-byte");
 
     let blob = body["blobId"].as_str().unwrap();
     let (_, raw) = fetch_source(&alice, blob).expect("source");

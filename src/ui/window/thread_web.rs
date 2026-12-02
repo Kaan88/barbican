@@ -555,9 +555,11 @@ impl Shell {
         match &self.session {
             Session::Demo { .. } => { let t = self.listed_thread(&open); self.conv_merged(cx, &open, t); }
             Session::Live { client, .. } => {
+                // the conversation of the open message's own login and account (`row_client`)
+                let Some(c) = self.row_client(&open) else { return };
                 if self.rx.cards.refreshing { self.rx.cards.refresh_again = true; return; }
                 self.rx.cards.refreshing = true;
-                let c = client.clone();
+                let session = client.clone();
                 std::thread::spawn(move || {
                     let res = c.thread_emails(crate::unified::real_id(&open)).map(|mut list| {
                         list.sort_by_key(|x| x["receivedAt"].as_str().unwrap_or("").to_string());
@@ -570,7 +572,7 @@ impl Shell {
                     });
                     post::hop(move |sh, cx| {
                         sh.rx.cards.refreshing = false;
-                        if !sh.is_live(&c) { return; }
+                        if !sh.is_live(&session) { return; }
                         if let Ok(list) = res { sh.conv_merged(cx, &open, list); }
                         if std::mem::take(&mut sh.rx.cards.refresh_again) { sh.conv_refresh(cx); }
                     });

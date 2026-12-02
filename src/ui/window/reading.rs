@@ -581,8 +581,10 @@ impl Shell {
 
     /// "Load full message": the body again, its links kept off when they were.
     fn load_full(&mut self, _cx: &mut Cx<'_, Msg>, id: &str) {
-        let Session::Live { client, .. } = &self.session else { return };
-        let (c, id, m) = (client.clone(), id.to_string(), self.rx.msg.clone().unwrap_or_default());
+        if !matches!(self.session, Session::Live { .. }) { return; }
+        // the message's own login and account (`row_client`): its id means nothing in another
+        let Some(c) = self.reader_client() else { return };
+        let (id, m) = (id.to_string(), self.rx.msg.clone().unwrap_or_default());
         crate::reader::set_banner_step(&id, Banner::FullBody, Step::Busy);
         let off = crate::current_state().is_some_and(|s| s.3);
         std::thread::spawn(move || {
@@ -636,6 +638,15 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
         if ids.is_empty() { return false; }
+        // a unified-inbox row of another signed-in login: the write goes through the active
+        // login, where its bare id is some other message of this account. Refused, never sent.
+        if let Session::Live { user, .. } = &self.session {
+            if super::reader_actions::other_login_rows(&ids, user) {
+                self.status = super::reader_actions::OTHER_LOGIN.into();
+                cx.request_redraw_all();
+                return false;
+            }
+        }
         let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in

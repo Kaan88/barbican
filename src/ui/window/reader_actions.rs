@@ -11,6 +11,34 @@ pub(super) fn row_source(id: &str, active: &str) -> (Option<String>, Option<Stri
     (mail::owner(id).filter(|o| o != active), mail::shared_account(id))
 }
 
+/// Whether any of `ids` is a unified-inbox row of a login other than `active`.
+pub(super) fn other_login_rows(ids: &[String], active: &str) -> bool {
+    ids.iter().any(|id| row_source(id, active).0.is_some())
+}
+
+pub(super) const OTHER_LOGIN: &str = "Messages of another account can't be changed from here. Switch to that account to change them.";
+
+#[cfg(test)]
+mod row_source_tests {
+    use super::*;
+
+    /// A unified row names its login and shared account; the active login's own rows (plain or
+    /// prefixed) need no other client, another login's rows do.
+    #[test]
+    fn a_row_names_the_login_and_account_it_came_from() {
+        let mine = crate::unified::row_id("alice@barbican.test", None, "m1");
+        let group = crate::unified::row_id("alice@barbican.test", Some("g7"), "m2");
+        let other = crate::unified::row_id("bob@barbican.test", None, "m3");
+        let active = "alice@barbican.test";
+        assert_eq!(row_source("m1", active), (None, None));
+        assert_eq!(row_source(&mine, active), (None, None));
+        assert_eq!(row_source(&group, active), (None, Some("g7".into())));
+        assert_eq!(row_source(&other, active), (Some("bob@barbican.test".into()), None));
+        assert!(!other_login_rows(&["m1".into(), mine.clone(), group], active));
+        assert!(other_login_rows(&[mine, other], active));
+    }
+}
+
 impl Shell {
     /// The client that reaches list row `id`'s message: its own login (a unified-inbox row of
     /// another login: that login's), addressed to the shared account the row came from. None: no

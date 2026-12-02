@@ -44,8 +44,9 @@ Hi Robin,
 Here is the draft agenda for Thursday.</pre>`;
     break;
   case "mail-reader-tnef":
-    readerBody.innerHTML = '<p>Recovered from winmail.dat.</p><pre style="font:13px Consolas,monospace">'
-      + '<button type="button" style="float:right;font:12px system-ui">Copy code</button>'
+    // Copy code is drawn by the reader over the block's top right (not inside the message)
+    readerBody.innerHTML = '<p>Recovered from winmail.dat.</p><pre style="position:relative;font:13px Consolas,monospace">'
+      + '<button type="button" style="position:absolute;right:4px;top:3px;height:20px;padding:0 6px;border-radius:4px;font:11px/18px system-ui;background:var(--pane);color:var(--text);border:1px solid var(--line)">Copy code</button>'
       + '<code>cargo test<br>cargo build --release</code></pre>';
     const attachments = readerWindow.querySelector(".att-grid");
     attachments.previousElementSibling.innerHTML = `${readerIcon("clip")}<b>1 attachment</b><span class="muted small">15 B</span>`;
