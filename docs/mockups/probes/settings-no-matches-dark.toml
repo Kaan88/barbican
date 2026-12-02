@@ -1,0 +1,13 @@
+mock = "consistency-states"
+theme = "dark"
+demo = "mockups"
+steps = ["settings open", "settings search zz-no-such-setting", "sleep 0.6"]
+
+[[probe]]
+id = "2.8.empty-tile"
+pkg = "2.8"
+kind = "present"
+rect = [744, 339, 819, 429]
+token = "--pane"
+ctol = 2
+min = 1200

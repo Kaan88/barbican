@@ -2,6 +2,7 @@
 # steps unverified: inline reply placement is C5.
 mock = "compose-inline"
 theme = "dark"
+demo = "mockups"
 steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "open 0", "tool reply", "sleep 0.8"]
 
 [[probe]]

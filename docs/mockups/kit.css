@@ -37,6 +37,7 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
 .appmark { display: flex; align-items: center; gap: 8px; font-weight: var(--weight-semibold); width: calc(var(--rail-w) + var(--sidebar-w) - 14px); }
 .appmark .ic { color: var(--accent); }
 .titlebar .search { width: 520px; height: 30px; }
+.win:has(.set-page) .titlebar > .search { display: none; }
 .capbtns { margin-left: auto; display: flex; align-self: flex-start; }
 .capbtn { width: var(--chrome-win-btn-w); height: var(--chrome-win-btn-h); display: grid; place-items: center; color: var(--text); }
 .capbtn:hover { background: var(--hover); }
@@ -319,8 +320,6 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
 .focus-ring { outline: var(--focus-ring) solid var(--accent); outline-offset: var(--focus-gap); }
 
 /* ---- palette.rs: the command palette ---------------------------------------------------- */
-.win:has(.cpal)::after { content: ""; position: absolute; inset: 0; z-index: 44; background: rgb(0 0 0 / 28%); }
-:root[data-theme="dark"] .win:has(.cpal)::after { background: rgb(0 0 0 / 45%); }
 .cpal { position: absolute; z-index: 45; left: 50%; top: 84px; transform: translateX(-50%); width: var(--palette-w); background: var(--popup);
   border: 1px solid var(--popup-line); border-radius: var(--radius-dialog); box-shadow: var(--shadow-toolkit-dialog); overflow: hidden; }
 .cpal-field { height: var(--palette-field-h); display: flex; align-items: center; gap: 12px; padding: 0 18px 0 16px; font-size: var(--text-palette); border-bottom: 1px solid var(--popup-line); }

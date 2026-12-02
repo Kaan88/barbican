@@ -1,6 +1,7 @@
 # v24-s: the settings page inline (rounded cards, headings above them); the page colour beside the column.
 mock = "settings-security"
 theme = "light"
+demo = "mockups"
 steps = ["settings open", "settings tab privacy", "sleep 0.8"]
 
 [[probe]]
