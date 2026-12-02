@@ -1,7 +1,7 @@
 //! The reader's U5 half of the window: the HTML view (`webview`), the banners and what their
 //! buttons do, the actions (toolbar, context menus, keys) through `actions::run_local` and the
 //! server write on a worker, the composer placeholder, the "Move to" picker, the tag menu, the
-//! attachment cards (open, save, thumbnails), the conversation rows, the still of the page under
+//! attachment cards (open, save, thumbnails), the conversation's cards (`window/thread_web.rs`), the still of the page under
 //! a popup or in a screenshot, and the automation channel's reader probes.
 //!
 //! In the demo nothing leaves the process: a link, an unsubscribe, a receipt, an invitation
@@ -9,7 +9,7 @@
 //! starts no browser and no other program.
 use super::*;
 use crate::ui::actions::{self, Do, Draft, Kind, Picker, RiskyAsk, RiskyPress, ThumbGuard};
-use crate::ui::reader_pane::{BannerView, Part, ThreadRow};
+use crate::ui::reader_pane::{BannerView, Part};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
 use mdshared_ui::controls::button;
@@ -57,6 +57,11 @@ pub enum Cmd {
     MarkAllRead,
     /// The list's Refresh (the results head has it in its More menu).
     Refresh,
+    /// A conversation card's answer (its index), and Expand all (true) / Collapse all.
+    CardAnswer(String, Kind),
+    Thread(bool),
+    /// A mail action from a conversation card's menu (acts from the card's own mailbox).
+    CardMail(String),
 }
 
 /// Why the page's own picture was asked for.
@@ -100,6 +105,8 @@ pub struct Rx {
     pub hover_pick: Option<usize>,
     /// "Open anyway?" about a risky attachment, while it is up.
     pub risky: Option<RiskyAsk>,
+    /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
+    pub cards: super::thread_web::Pool,
 }
 
 /// Where the picker's parts are.
@@ -150,6 +157,9 @@ impl Shell {
                 self.key(cx, KeyPress { name: Some(name), mods, text, repeat: false });
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
+            // a conversation's page passes the wheel on: the pane scrolls
+            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
+            WebEvent::Height(..) => {}
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
                 if want != n { return; }
@@ -162,7 +172,7 @@ impl Shell {
                     }
                     None => self.rx.capture = "no picture: CapturePreview failed".into(),
                 }
-                if purpose == Purpose::Shot {
+                if purpose == Purpose::Shot && !self.card_shots_pending() {
                     self.shots.append(&mut self.rx.shots);
                     if !self.timers.is_armed(Timer::Shot) { self.timers.arm(Timer::Shot, cx.now()); }
                 }
@@ -173,7 +183,13 @@ impl Shell {
 
     /// The click-time link policy: the browser, the composer, or nothing (links off).
     fn follow_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str) {
-        match webview::link_action(url, crate::mailview::links_off()) {
+        self.follow_link_with(cx, url, crate::mailview::links_off());
+    }
+
+    /// [`Self::follow_link`] for a page whose links are `off` or not (a conversation card's page
+    /// has its own message's state).
+    pub(super) fn follow_link_with(&mut self, cx: &mut Cx<'_, Msg>, url: &str, off: bool) {
+        match webview::link_action(url, off) {
             LinkAct::Browser(u) if self.demo => {
                 self.rx.links.push(format!("browser {u}"));
                 self.status = format!("Demo: this would open in the browser: {u}");
@@ -186,7 +202,7 @@ impl Shell {
             }
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
-                if crate::mailview::links_off() { self.status = "The links of this message are turned off.".into(); }
+                if off { self.status = "The links of this message are turned off.".into(); }
             }
         }
         cx.request_redraw_all();
@@ -194,7 +210,7 @@ impl Shell {
 
     /// Shows the open body (`main.rs current_page`: sanitised, its CSP, remote content by the
     /// policy) in the view.
-    fn show_page(&mut self) {
+    pub(super) fn show_page(&mut self) {
         let prefs = settings::snapshot();
         let Some((html, script, bg)) = crate::current_page(&prefs) else { return };
         if let Some(w) = self.web.as_mut() {
@@ -234,13 +250,19 @@ impl Shell {
             }
         }
         if !covered && self.rx.covered && self.rx.shots.is_empty() { self.reader.show_still = false; }
+        let was = self.rx.covered;
+        self.card_stills(cx, covered, was);
         self.rx.covered = covered;
     }
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
+        // the conversation's card pages first (they tell the open message's page how it scrolls)
+        let shown = self.reader_shown() && self.view == RailItem::Mail;
+        self.place_card_webs(cx, shown);
+        if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
-        let on = self.reader_shown() && self.view == RailItem::Mail && self.reader.html && self.reader.is_ready();
+        let on = shown && self.reader.html && self.reader.is_ready();
         let mut slot = if on { self.reader.web_slot() } else { None };
         // the status line over the foot of the content stays readable
         if let (Some(s), false) = (slot.as_mut(), self.status.is_empty()) {
@@ -281,7 +303,7 @@ impl Shell {
     }
 
     /// Whether list row `id` is a message of the active login's own account.
-    fn draft_is_ours(&self, id: &str) -> bool {
+    pub(super) fn draft_is_ours(&self, id: &str) -> bool {
         match crate::unified::parse_row(id) {
             None => true,
             Some((user, acct, _)) => acct.is_none() && user == self.compose_login().0,
@@ -309,14 +331,9 @@ impl Shell {
             }
             None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
         }
-        // the conversation's other messages, oldest first
-        let mut thread = thread;
-        thread.sort_by(|a, b| a["receivedAt"].as_str().unwrap_or("").cmp(b["receivedAt"].as_str().unwrap_or("")));
-        self.reader.thread = if thread.len() > 1 {
-            crate::msgload::thread_rows(id, &thread).into_iter().filter(|t| !t.current).map(|t| ThreadRow {
-                initials: rp::initials(&t.sender), id: t.id, sender: t.sender, date: t.date, preview: t.preview, unread: t.unread,
-            }).collect()
-        } else { Vec::new() };
+        // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
+        // takes the card's colour
+        self.conv_open(cx, id, &thread);
         self.reader.html = has_html && self.web_ok(cx);
         if self.reader.html { self.show_page(); }
         self.refresh_banners();
@@ -345,6 +362,9 @@ impl Shell {
         let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect();
         // the mockups' own six-message conversation (demo only)
         if demo::mockups() { v.extend(crate::ui::demo_mock::thread_extra(&t, self.demo_now)); }
+        // the demo's replies sent into it, less what was deleted from a card
+        v.extend(self.demo_out.thread.iter().filter(|m| m["threadId"] == t.as_str()).cloned());
+        v.retain(|m| !m["id"].as_str().is_some_and(|i| self.demo_out.gone.contains(i)));
         v
     }
 
@@ -570,8 +590,15 @@ impl Shell {
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
     pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
-        if ids.is_empty() { return; }
         let folder = self.open.clone().unwrap_or_default();
+        self.act_in(cx, ids, action, &folder);
+    }
+
+    /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
+    /// message from its own mailbox, never from the folder the conversation was opened in).
+    pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str) {
+        if ids.is_empty() { return; }
+        let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam)
@@ -831,6 +858,10 @@ impl Shell {
             if items.len() == 3 { all = all.sep(); }
             items.push(all);
         }
+        if self.reader.conv.is_some() {
+            items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
+            items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
+        }
         let mut m = Menu::new(items, at.0, at.1, true).access_keys(true).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
@@ -861,7 +892,7 @@ impl Shell {
     }
 
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
-    fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
+    pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
         let first = ids.first().and_then(|i| mail::email(i));
         let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
@@ -955,6 +986,9 @@ impl Shell {
             Cmd::MarkAllRead => self.mark_all_read(cx),
             Cmd::Refresh => self.head_part(cx, super::list_head::HeadPart::Refresh),
             Cmd::SelectAll => { self.mlist.select_all(); self.selection_changed(cx); }
+            Cmd::CardAnswer(id, k) => self.card_answer_id(cx, k, &id),
+            Cmd::CardMail(a) => self.card_act(cx, ids, &a),
+            Cmd::Thread(open) => self.conv_all(cx, open),
         }
         cx.request_redraw_all();
     }
@@ -968,7 +1002,7 @@ impl Shell {
         self.open_picker_for(cx, ids);
     }
 
-    fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+    pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
         if ids.is_empty() { return; }
         let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
         let current = self.open.clone().unwrap_or_default();
@@ -1266,12 +1300,18 @@ impl Shell {
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),
-            Part::CardReply => self.reader_tool(cx, Tool::Reply),
-            Part::QuickReply => self.reader_tool(cx, Tool::ReplyAll),
-            Part::CardMore => {
-                let r = self.reader.part_rect(Part::CardMore).unwrap_or_default();
+            // each card's buttons answer that message; the reply bar answers the newest
+            Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),
+            Part::QuickReply => self.quick_reply(cx),
+            Part::CardMore(i) if self.reader.conv.as_ref().is_some_and(|c| c.main == i as usize) => {
+                let r = self.reader.part_rect(Part::CardMore(i)).unwrap_or_default();
                 self.context_menu(cx, (r.x, r.bottom()), false);
             }
+            Part::CardMore(i) => self.card_menu(cx, i as usize),
+            Part::CardQuote(i) => self.card_quote(cx, i as usize),
+            Part::CardAtt(i, k) => self.card_att(cx, i as usize, k as usize),
+            Part::CardImages(i) => self.card_images(cx, i as usize),
+            Part::ConvHidden => self.conv_show_hidden(cx),
             Part::AttMore(i) => {
                 let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
                 let i = i as usize;
@@ -1283,14 +1323,13 @@ impl Shell {
                 self.mail_menu(cx, (r.x, r.bottom()), ids, items);
             }
             Part::DownloadAll => self.download_all(cx),
-            Part::Thread(i) => {
-                if let Some(id) = self.reader.thread.get(i as usize).map(|t| t.id.clone()) {
-                    if self.mlist.index_of(&id).is_some() { self.mlist.select_id(&id); }
-                    self.open_message(cx, &id);
-                }
+            // a card expands or collapses where it is; nothing else moves
+            Part::Thread(i) => self.card_toggle(cx, i as usize),
+            Part::ThreadMore(i) => self.card_unfold(cx, i as usize),
+            Part::Quote => {
+                if let Some(c) = self.reader.conv.as_ref() { let m = c.main; self.reader.anchor_card(m); }
+                self.reader.toggle_quote();
             }
-            Part::ThreadMore => self.reader.thread_all = true,
-            Part::Quote => { self.reader.toggle_quote(); }
             Part::ReplyMenu => self.reply_menu(cx),
             // the selection summary's buttons do what the selection bar's do
             Part::Sel(i) => if let Some(a) = super::list_head::SelAct::ALL.get(i as usize) {
@@ -1372,6 +1411,11 @@ impl Shell {
     /// queued path).
     pub(super) fn save_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(a) = self.att_value(i) else { return };
+        self.save_att_value(cx, a);
+    }
+
+    /// Saves attachment `a` (of the open message, or of a conversation card) where the user says.
+    pub(super) fn save_att_value(&mut self, cx: &mut Cx<'_, Msg>, a: Value) {
         let name = crate::attachments::save_name(&a);
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
         let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
@@ -1495,16 +1539,20 @@ impl Shell {
     /// A screenshot is asked for while the page is on screen: the painter has no page pixels,
     /// so WebView2's own picture is drawn in the slot first. False: nothing to wait for.
     pub(super) fn shot_waits(&mut self, path: PathBuf, reply: &Sender<String>) -> bool {
-        if !(self.reader.html && self.rx.place == Some(Place::Shown)) && !(self.rx.covered && self.reader.html && self.reader.still.is_none()) { return false; }
-        let Some(n) = self.web.as_mut().and_then(|w| w.preview().ok()) else { return false };
-        self.rx.preview = Some((n, Purpose::Shot));
+        // the conversation's card pages too (`window/thread_web.rs`)
+        let cards = self.card_shots_wait();
+        let main = (self.reader.html && self.rx.place == Some(Place::Shown)) || (self.rx.covered && self.reader.html && self.reader.still.is_none());
+        let n = if main { self.web.as_mut().and_then(|w| w.preview().ok()) } else { None };
+        if let Some(n) = n { self.rx.preview = Some((n, Purpose::Shot)); }
+        if n.is_none() && !cards { return false; }
         self.rx.shots.push((path, reply.clone()));
         true
     }
 
-    /// The shots were written: the page shows itself again.
+    /// The shots were written: the pages show themselves again.
     pub(super) fn shots_done(&mut self) {
         if !self.rx.covered { self.reader.show_still = false; }
+        self.card_shots_done();
     }
 
     // ---------------- the automation channel ----------------
@@ -1521,15 +1569,14 @@ impl Shell {
             "flagged": self.reader.head.as_ref().map(|h| h.flagged),
             "html": self.reader.html,
             "web": {
-                "made": self.web.is_some(), "error": self.rx.web_error, "shell": self.rx.shell_ready, "seq": self.rx.seq, "revealed": self.rx.revealed,
+                "made": self.web.is_some(), "page_h": webview::page_height(), "heights": webview::heights(), "page_top": self.reader.page_top, "error": self.rx.web_error, "shell": self.rx.shell_ready, "seq": self.rx.seq, "revealed": self.rx.revealed,
                 "waiting": self.reader.web_waiting, "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
                 "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "focus": self.rx.web_focus,
             },
             "remote": st.map(|s| s.1), "images": st.map(|s| s.2), "links_off": st.map(|s| s.3),
             "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,
                 "actions": b.actions.iter().map(|a| json!({"id": a.0, "label": a.1, "enabled": a.2})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            "thread": self.reader.thread.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-            "thread_all": self.reader.thread_all,
+            "conv": self.conv_probe(),
             "attachments": self.reader.atts.iter().map(|a| json!({"name": a.name, "size": a.size, "thumb": a.thumb.is_some()})).collect::<Vec<_>>(),
             "last": self.rx.last,
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
@@ -1663,10 +1710,7 @@ impl Shell {
                     _ => "usage: att open|save N | att all|confirm|cancel".into(),
                 }
             }
-            "thread" => match rest {
-                "more" => { self.reader_part(cx, Part::ThreadMore); "ok".into() }
-                n => match n.parse::<u16>() { Ok(i) => { self.reader_part(cx, Part::Thread(i)); format!("ok {:?}", self.reader.guard.current()) } Err(_) => "usage: thread N|more".into() },
-            },
+            "thread" => self.conv_command(cx, rest.trim()),
             "quote" => { let on = self.reader.toggle_quote(); cx.request_redraw_all(); format!("ok {on} open={}", self.reader.quote_open) }
             "link" => { self.follow_link(cx, rest.trim()); format!("ok {}", self.rx.links.last().cloned().unwrap_or_default()) }
             "web-key" => match mdshared_ui::keys::parse(rest) {

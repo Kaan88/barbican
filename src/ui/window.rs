@@ -28,6 +28,7 @@ mod tips;
 mod toasts;
 mod undoing;
 mod folder_menu;
+mod thread_web;
 
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
@@ -1009,8 +1010,12 @@ impl Shell {
                     let res = mail::fetch_delta(&c, &job);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        // the open conversation follows (a reply sent elsewhere, a message gone),
+                        // fetched again only when the delta touches it
+                        let touched = match &res { Ok(Some(d)) => sh.conv_touched(d), _ => true };
                         let (full, again) = mail::sync_landed(&c, job, res);
                         sh.list_changed(cx);
+                        if touched { sh.conv_refresh(cx); }
                         if full { sh.reload_list(); } else if again { sh.sync_list(); }
                     });
                 });
@@ -2009,21 +2014,41 @@ impl Shell {
         self.mlist.sel.select_only(r);
     }
 
+    /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
+    /// makes the reader the focused part and takes the conversation's ring away.
+    pub(super) fn child_focus(&mut self, cx: &mut Cx<'_, Msg>, into: bool) {
+        self.rx.web_focus = into;
+        if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
+        cx.request_redraw_all();
+    }
+
     /// Keys in the reader: Ctrl+C copies the selected text, Ctrl+A selects it all, the
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
-            if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.body.key(name, mods) { mail::copy_to_clipboard(&t); }
+            if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             return;
         }
+        // a conversation's keys: the next / previous card, expand or collapse, all (`window/thread_web.rs`)
+        if self.conv_key(cx, name, mods) { return; }
+        // the action keys answer or act on the card the ring is on
+        if self.ring_key(cx, name, mods) { return; }
         if self.mail_key(cx, name, mods, false) { return; }
+        // j / k: the next / previous email (as the toolbar's Older / Newer), in a conversation too
+        if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) {
+            match name {
+                KeyName::Char('j') => return self.step_message(cx, true),
+                KeyName::Char('k') => return self.step_message(cx, false),
+                _ => {}
+            }
+        }
         match name {
             KeyName::Backspace if self.reading => self.back_to_list(cx),
-            // the page scrolls itself
-            KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html => {
+            // the page scrolls itself (in a conversation the pane scrolls it)
+            KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html && self.reader.conv.is_none() => {
                 if let Some(w) = &self.web { w.scroll(&format!("{name:?}")); }
             }
-            _ => { self.reader.scroll.key(name.clone(), mods); }
+            _ => { self.reader.scroll_key(name.clone(), mods); }
         }
     }
 
@@ -2964,6 +2989,10 @@ impl Shell {
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
+            // how far each card of a conversation is open (`window/thread_web.rs`)
+            // the keyboard left the reader: the ring goes (the action keys are the open message's)
+            if !self.focus.is_focused(Fid::Reader) { self.reader.kb_focus = false; }
+            self.conv_motion(anim);
             rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look);
         }
         if !self.pane_off && !self.comp_full() {
@@ -3309,10 +3338,15 @@ impl App for Shell {
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
                     Some(t) => {
                         if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
+                        // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
+                        if let Target::Part(_) = t { self.focus.focus(Fid::Reader); }
+                        // a pointer press takes the keyboard's ring away from the conversation's cards
+                        self.reader.kb_focus = false;
                         self.pressed = Some(t);
                     }
                     None => {
                         if self.reader_shown() && f.reader.contains(x, y) {
+                            self.reader.kb_focus = false;
                             self.focus.focus(Fid::Reader);
                             self.reader.press(x, y, cx.mods(), clicks);
                         } else if self.list_shown() && f.list.contains(x, y) { self.focus.focus(Fid::List); }
@@ -3341,11 +3375,7 @@ impl App for Shell {
                     _ => {}
                 }
             }
-            Event::ChildFocus(child) => {
-                self.rx.web_focus = child.is_some();
-                if child.is_some() { self.focus.focus(Fid::Reader); }
-                cx.request_redraw_all();
-            }
+            Event::ChildFocus(child) => self.child_focus(cx, child.is_some()),
             Event::Release { x, y, button: Button::Left } => {
                 if self.side.release() | self.list.release() {
                     self.timers.arm(Timer::SaveLayout, cx.now());
@@ -3432,6 +3462,7 @@ impl App for Shell {
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
+            Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
             Some(Timer::MarkRead) => {
                 if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
                     self.mark_read(cx, &id);
