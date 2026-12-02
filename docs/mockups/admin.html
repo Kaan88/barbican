@@ -70,7 +70,7 @@
 <div class="stage"><div class="win adm" id="win"></div></div>
 <script>
 (function(){
-var PAGES=['overview','network','security','accounts','domains','queue','queue-confirm','reports','logs','tasks','tasks-failed','tasks-index','cluster','cluster-roles','actions','action-confirm','action-form','action-result','loading','table-loading'];
+var PAGES=['overview','network','security','accounts','domains','queue','queue-confirm','reports','logs','tasks','tasks-failed','tasks-index','cluster','cluster-roles','actions','action-confirm','action-form','action-result','loading','table-loading','tip-bars','tip-chart'];
 var q=(location.search||'').replace(/^\?/,'');
 var page=PAGES.filter(function(p){return q==='admin-'+p||q===p||q.indexOf('admin-'+p+'-')===0;}).sort(function(a,b){return b.length-a.length})[0]||'overview';
 // probe jobs are named admin-<page>[-light|-dark]
@@ -81,7 +81,7 @@ var esc=function(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
 var DASH=[['overview','Overview','grid'],['network','Network','monitor'],['delivery','Delivery','send'],['security','Security','shield'],['auth','Message authentication','verified'],['encryption','Encryption','lock'],['performance','Performance','lightning'],['storage','Storage','archive'],['search','Search index','search'],['taskm','Task manager','task'],['cache','Cache','box']];
 var MGMT=[['accounts','Accounts','people'],['domains','Domains','globe'],['queue','Delivery queue','clock'],['reports','DMARC reports','doc'],['logs','Logs','list'],['tasks','Tasks','recent'],['cluster','Cluster','building'],['actions','Actions','play']];
 var section=page.replace(/-.*$/,'');
-if(page==='loading')section='overview';
+if(page==='loading'||page.indexOf('tip-')===0)section='overview';
 if(page==='table-loading')section='accounts';
 if(page.indexOf('action')===0)section='actions';
 function sidebar(){
@@ -99,7 +99,7 @@ function shell(main,over){
 }
 
 // ---------------------------------------------------------------- dashboard
-var N=48;
+var N=48,OV=null;
 function ser(seed,base,amp,trend){var o=[];for(var i=0;i<N;i++){var v=base+amp*(Math.sin(i/4+seed)*.5+Math.sin(i/9+seed*2)*.35+Math.sin(i*1.7+seed)*.15)+(trend||0)*i;o.push(Math.max(0,v));}return o;}
 function nice(m){if(m<=0)return 4;var raw=m/4,p=Math.pow(10,Math.floor(Math.log10(raw)));var fs=[1,2,2.5,3,4,5,6,8,10];for(var k=0;k<fs.length;k++)if(fs[k]*p>=raw-1e-9)return 4*fs[k]*p;return 40*p;}
 function fmt(v,u){if(u==='b'){var us=['B','KB','MB','GB'];for(var i=3;i>=0;i--){var x=v/Math.pow(1024,i);if(x>=1||i===0)return (x<9.95&&i>0?x.toFixed(1):Math.round(x))+' '+us[i];}}if(u==='ms')return Math.round(v)+' ms';if(v>=1000)return (v/1000).toFixed(1).replace('.0','')+'K';return String(Math.round(v));}
@@ -145,6 +145,7 @@ function dashHead(title,status){
 }
 function overview(){
   var rec=ser(1,40,30),sent=ser(2,22,14),mem=ser(3,300e6,60e6,1e6);
+  OV={rec:rec,sent:sent};
   return dashHead('Overview')+'<div class="adm-body">'+
   '<div class="adm-row">'+cell(1,card('Received messages','inbox','1.8K','↑ 12.4%',true,rec))+cell(1,card('Sent messages','send','1.1K','↓ 3.1%',false,sent))+cell(1,card('Pending messages','clock','3','',true,ser(4,3,2)))+cell(1,card('Server memory','monitor','318 MB','',true,mem))+'</div>'+
   '<div class="adm-row">'+cell(2.3,chart('Messages',[['received',rec],['sent',sent]],'',306,'area'))+cell(1,ratio('Clean mail','shield','96.2%','Share of inbound messages classified as ham during the period.')+hbars('Rejections','warn',[['Blocked IPs',212],['Failed logins',87],['Spam',69],['Unknown recipient',41],['Relay denied',12],['Rate limited',5]],182))+'</div>'+
@@ -231,7 +232,7 @@ var toast='<div class="toasts"><div class="toast">'+ic('check-circle')+'<span>De
 // ---------------------------------------------------------------- page
 var main,over='';
 switch(page){
-  case 'overview':main=overview();break;
+  case 'overview':case 'tip-bars':case 'tip-chart':main=overview();break;
   case 'network':main=network();break;
   case 'security':main=security();break;
   case 'loading':main=dashSkeleton();break;
@@ -244,6 +245,39 @@ switch(page){
 }
 var html=shell(main,over.indexOf('backdrop')<0?over:'');
 document.getElementById('win').innerHTML=html+(over.indexOf('backdrop')>=0?over:'');
+
+// ---------------------------------------------------------------- hover tips (the shell's tip look, overlay.rs Bubble)
+// placed by the app's rules: a ranked bar's tip above its own row (below when the top is in the
+// way), centred on the pointer, its dot in the row's series colour; a chart's card beside the
+// pointer (flipped at the right edge), above it when there is room; drawn over every panel.
+(function(){
+  if(page!=='tip-bars'&&page!=='tip-chart')return;
+  var win=document.getElementById('win'),content=win.querySelector('main.content'),cb=content.getBoundingClientRect();
+  var wb=win.getBoundingClientRect(),body=content.querySelector('.adm-body').getBoundingClientRect();
+  var at=function(x,y){return [x-cb.left-1,y-cb.top-1]};          // content's padding box
+  var tipEl=function(html){var d=document.createElement('div');d.className='tip';d.style.fontSize='12px';d.innerHTML=html;content.appendChild(d);return d};
+  var dot=function(c){return '<i style="width:8px;height:8px;border-radius:4px;background:'+c+';display:block;flex:none"></i>'};
+  var place=function(d,x,y){var p=at(x,y);d.style.left=Math.round(p[0])+'px';d.style.top=Math.round(p[1])+'px'};
+  var lo=body.left+4,hi=body.right-4;
+  if(page==='tip-bars'){
+    var bar=content.querySelectorAll('.adm-bar')[0].getBoundingClientRect(),px=wb.left+1150;
+    var d=tipEl(dot('var(--s1)')+'<span>Blocked IPs</span><span class="muted">212 (49.8%)</span>');
+    var w=d.offsetWidth,x=Math.min(Math.max(px-w/2,lo),hi-w),y=bar.top-26-4;
+    if(y<body.top+4)y=bar.bottom+4;
+    place(d,x,y);
+  } else {
+    var svg=content.querySelector('.adm-plot svg').getBoundingClientRect(),px=wb.left+640,py=wb.top+400;
+    var i=Math.round((px-svg.left)/svg.width*(N-1)),cx=svg.left+svg.width*i/(N-1),o=OV;
+    var max=nice(Math.max.apply(null,o.rec.map(function(v,k){return v+o.sent[k]})));
+    var line=document.createElement('div');line.style.cssText='position:absolute;width:1px;background:var(--text);opacity:.35;height:'+svg.height+'px';content.appendChild(line);place(line,Math.round(cx),svg.top);
+    [[o.rec[i]+o.sent[i],'--s2'],[o.rec[i],'--s1']].forEach(function(s){var r=document.createElement('div');r.style.cssText='position:absolute;width:12px;height:12px;box-sizing:border-box;border-radius:6px;border:2px solid var(--card-fill);background:var('+s[1]+')';content.appendChild(r);place(r,cx-6,svg.top+svg.height*(1-s[0]/max)-6)});
+    var t=String(Math.floor(i/2)).padStart(2,'0')+':'+(i%2?'30':'00');
+    var c=tipEl('');c.style.cssText+=';height:auto;flex-direction:column;align-items:stretch;gap:0;padding:6px 9px';
+    c.innerHTML='<span class="muted" style="line-height:18px">'+t+'</span>'+[['received',o.rec[i],'--s1'],['sent',o.sent[i],'--s2']].map(function(s){return '<span style="display:flex;align-items:center;gap:6px;line-height:18px">'+dot('var('+s[2]+')')+'<span style="flex:1">'+s[0]+'</span><b style="font-weight:var(--weight-semibold);margin-left:16px">'+fmt(s[1])+'</b></span>'}).join('');
+    var w=c.offsetWidth,h=c.offsetHeight,x=cx+14;if(x+w>hi)x=cx-14-w;var y=py-h-12;if(y<body.top+4)y=py+16;
+    place(c,x,y);
+  }
+})();
 
 var sel=document.getElementById('mk-page');
 PAGES.forEach(function(p){var o=document.createElement('option');o.value=p;o.textContent=p;if(p===page)o.selected=true;sel.appendChild(o);});

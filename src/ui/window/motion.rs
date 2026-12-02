@@ -433,6 +433,11 @@ impl Shell {
         } else if self.mlist.has_gaps() { self.mlist.set_gaps(Vec::new()); self.mlist.set_ghosts(Vec::new()); }
         self.fx.top = self.mlist.visible_rows().first().and_then(|&r| self.mlist.rows.get(r)).map(|r| r.id.clone());
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
+        // the admin dashboard's tip going to another bar, chart or card (or away) fades as the
+        // shell's popups do; inside one chart it follows the pointer without a fade
+        if self.view == RailItem::Admin {
+            if let Some(r) = self.admin.page.as_mut().and_then(|pg| pg.tip_fade()) { self.fx.popup.begin(cx.anim(), p, r); }
+        }
         let menu_now = self.popups().menu;
         let menu_before = std::mem::replace(&mut self.fx.last_menu, menu_now);
         // a menu that moved to another place in one go (a right click on another row while one

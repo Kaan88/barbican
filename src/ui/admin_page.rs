@@ -143,6 +143,8 @@ pub enum Hit {
     Plot(usize),
     /// A card's info mark.
     Info(usize),
+    /// A card's sparkline.
+    Spark(usize),
     /// A ranked bar: panel, bar.
     Bar(usize, usize),
     DlgOk,
@@ -234,6 +236,9 @@ pub struct Page {
     geo: Vec<Geo>,
     pub dialog: Option<Dialog>,
     dlg_hits: Vec<(Hit, Rect)>,
+    /// The tip drawn in the last frame, and the hover it was for (`tip_fade`).
+    tip_rect: Option<Rect>,
+    tip_key: Option<Hit>,
     tbl: Table,
     tbl_for: String,
 }
@@ -244,7 +249,7 @@ impl Page {
             nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
             loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
             scroll: 0.0, content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
-            hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], tbl: Table::new(vec![]), tbl_for: String::new(),
+            hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
         }
     }
 
@@ -313,7 +318,8 @@ impl Page {
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
         let h = self.hit_at(x, y);
-        let moved_in_plot = matches!(h, Some(Hit::Plot(_)));
+        // inside a chart or a sparkline the tip follows the pointer
+        let moved_in_plot = matches!(h, Some(Hit::Plot(_) | Hit::Spark(_)));
         if h != self.hover { self.hover = h; return true; }
         moved_in_plot
     }
@@ -343,7 +349,7 @@ impl Page {
             Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls if clicks > 1 => Act::None,
             Hit::Run(i) => { self.sel = Some(i); self.open_action(i) }
             Hit::Delete(i) => { self.sel = Some(i); self.delete_selected() }
-            Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) => Act::None,
+            Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) | Hit::Spark(_) => Act::None,
             Hit::DlgOk => self.dialog_ok(),
             Hit::DlgCancel => self.dialog_cancel(),
             Hit::Field(i) => {
@@ -694,24 +700,9 @@ impl Page {
         self.content_h = (y + self.scroll - body.y - GAP + PAD).max(0.0);
         p.restore(clip);
         if lent { self.dash = rows; }
-        // the hover's crosshair and tooltip, over everything
-        if let (Some(Hit::Plot(gi)), false) = (self.hover, self.loading) {
-            if let Some(g) = self.geo.get(gi).copied() {
-                if let Some(panel) = self.dash.get(g.row).and_then(|r| r.cols.get(g.col)).and_then(|c| c.panels.get(g.panel)).cloned() {
-                    let clip = p.clip(body);
-                    self.draw_chart_tip(p, &pal, m, g.plot, &panel);
-                    p.restore(clip);
-                }
-            }
-        }
-        if let Some(Hit::Info(gi)) = self.hover {
-            if let Some(g) = self.geo.get(gi).copied() {
-                if let Some(panel) = self.dash.get(g.row).and_then(|r| r.cols.get(g.col)).and_then(|c| c.panels.get(g.panel)) {
-                    let at = self.rect_of(Hit::Info(gi)).unwrap_or_default();
-                    draw_bubble(p, &pal, m, at.x - 4.0, at.bottom() + 6.0, &panel.info.clone(), r);
-                }
-            }
-        }
+        // the hover's tip, over every panel (drawn last, so no later row paints over it)
+        self.tip_rect = None;
+        if !self.loading { self.draw_dash_tip(p, cols, m, body); }
         self.draw_scroll(p, &pal, body, self.content_h);
     }
 
@@ -756,10 +747,6 @@ impl Page {
                     if b.frac > 0.0 { p.rbox(Rect::new(track.x, track.y, (track.w * b.frac).max(6.0), 6.0), 3.0, series(pal.dark, i)); }
                     p.text_right(Face::Ui, m.text_small, r.right() - CARD_PAD_X, by - 1.0, &b.value, pal.muted);
                     self.hits.push((Hit::Bar(gi, i), Rect::new(x, by - BAR_PITCH / 2.0, w, BAR_PITCH)));
-                    if self.hover == Some(Hit::Bar(gi, i)) {
-                        let t = format!("{} {} ({})", b.label, b.value, b.share);
-                        draw_bubble(p, &pal, m, track.x, by + 14.0, &t, r.inset(-200.0));
-                    }
                     by += BAR_PITCH;
                 }
             }
@@ -787,6 +774,7 @@ impl Page {
                 if !panel.spark.is_empty() && r.w >= 190.0 {
                     let s = Rect::new(r.right() - CARD_PAD_X - 96.0, r.bottom() - CARD_PAD_Y - 2.0 - 30.0, 96.0, 30.0);
                     p.stroke_path(&scaled(&panel.spark, s), 1.5, series(pal.dark, 0), 1.0);
+                    if !panel.spark_tips.is_empty() { self.hits.push((Hit::Spark(gi), s.inset(-4.0))); }
                 }
             }
         }
@@ -827,9 +815,72 @@ impl Page {
         p.restore(clip);
     }
 
-    /// The crosshair, the series' dots and the tooltip card at the bucket under the pointer.
-    fn draw_chart_tip(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, plot: Rect, panel: &DashPanel) {
-        if panel.tips.is_empty() { return; }
+    /// The tip for what the pointer is over, drawn after every panel: a chart's crosshair, dots
+    /// and card, a ranked bar's line, a card's info, a sparkline's point. All of them have the
+    /// shell's tip look (`ui::tips::draw`: the popup fill and line, 5 px corners, the mid shadow,
+    /// 12 px text, the value muted) and stay inside the dashboard's area.
+    fn draw_dash_tip(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, body: Rect) {
+        let pal = cols.pal;
+        let Some(hit) = self.hover else { return };
+        let gi = match hit { Hit::Plot(g) | Hit::Info(g) | Hit::Spark(g) | Hit::Bar(g, _) => g, _ => return };
+        let Some(g) = self.geo.get(gi).copied() else { return };
+        let Some(panel) = self.dash.get(g.row).and_then(|r| r.cols.get(g.col)).and_then(|c| c.panels.get(g.panel)).cloned() else { return };
+        let clip = p.clip(body);
+        let within = body.inset(4.0);
+        let drawn = match hit {
+            Hit::Plot(_) => self.draw_chart_tip(p, cols, m, g.plot, &panel, within),
+            Hit::Bar(_, i) => {
+                let row = self.rect_of(hit).unwrap_or_default();
+                panel.bars.get(i).map(|b| {
+                    // above the bar's own row (below it when the dashboard's top is in the way),
+                    // centred on the pointer: never over the row's label or value
+                    let value = format!("{} ({})", b.value, b.share);
+                    let r = tip_place(p, &b.label, &value, true, row, self.pointer.0, within);
+                    tip_line(p, &pal, r, &b.label, &value, Some(series(pal.dark, i)));
+                    r
+                })
+            }
+            Hit::Info(_) if !panel.info.is_empty() => {
+                // under the mark, as the shell's tips go under their control
+                let at = self.rect_of(hit).unwrap_or_default();
+                let w = (p.measure(Face::Ui, 12.0, &panel.info) + 18.0).ceil().min(within.w);
+                let x = (at.cx() - w / 2.0).clamp(within.x, (within.right() - w).max(within.x));
+                let mut y = at.bottom() + 6.0;
+                if y + TIP_H > within.bottom() { y = at.y - TIP_H - 6.0; }
+                let r = Rect::new(x.round(), y.round(), w, TIP_H);
+                tip_line(p, &pal, r, &panel.info, "", None);
+                Some(r)
+            }
+            Hit::Spark(_) => self.rect_of(hit).and_then(|s| self.draw_spark_tip(p, cols, &panel, s.inset(4.0), within)),
+            _ => None,
+        };
+        p.restore(clip);
+        self.tip_rect = drawn;
+    }
+
+    /// A sparkline's point under the pointer (the value and the time, the Slint card's mini tip).
+    fn draw_spark_tip(&mut self, p: &mut Painter, cols: &Colours, panel: &DashPanel, s: Rect, within: Rect) -> Option<Rect> {
+        let pal = cols.pal;
+        let n = panel.spark_tips.len();
+        if n == 0 { return None; }
+        let f = ((self.pointer.0 - s.x) / s.w).clamp(0.0, 1.0);
+        let i = (f * (n - 1) as f32).round() as usize;
+        let tip = &panel.spark_tips[i.min(n - 1)];
+        let cx = s.x + s.w * i as f32 / (n - 1).max(1) as f32;
+        let cy = s.y + s.h * tip.ys.first().copied().unwrap_or(1.0);
+        p.rbox(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 5.0, cols.card_fill());
+        p.rbox(Rect::new(cx - 3.5, cy - 3.5, 7.0, 7.0), 3.5, series(pal.dark, 0));
+        let value = tip.vals.first().cloned().unwrap_or_default();
+        let r = tip_place(p, &value, &tip.time, false, s, cx, within);
+        tip_line(p, &pal, r, &value, &tip.time, None);
+        Some(r)
+    }
+
+    /// The crosshair, the series' dots and the tip card at the bucket under the pointer: beside
+    /// the pointer (flipped at the right edge), above it when there is room, else below.
+    fn draw_chart_tip(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, plot: Rect, panel: &DashPanel, within: Rect) -> Option<Rect> {
+        let pal = cols.pal;
+        if panel.tips.is_empty() { return None; }
         let area = Rect::new(plot.x + GUTTER, plot.y, (plot.w - GUTTER).max(1.0), (plot.h - XL_H).max(1.0));
         let n = panel.tips.len();
         let bars = panel.kind == 2;
@@ -847,30 +898,53 @@ impl Page {
             for (k, y) in tip.ys.iter().enumerate() {
                 if *y < 0.0 { continue; }
                 let cy = area.y + area.h * y;
-                p.rbox(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), 6.0, mix(pal.page, pal.page, 0.0));
+                // ringed in the card's own colour, so a dot on a line stands out from it
+                p.rbox(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), 6.0, cols.card_fill());
                 p.rbox(Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
             }
         }
-        // the card: the time, then a line per series (dot, name, value)
+        // the card: the time, then a line per series (its dot, its name, its value)
         let names = if panel.tip_names.is_empty() { vec![panel.title.clone()] } else { panel.tip_names.clone() };
         let lines = tip.vals.len().min(names.len().max(1));
-        let vw = tip.vals.iter().map(|v| p.measure(Face::Semibold, m.text_small, v)).fold(0.0, f32::max);
-        let nw = names.iter().map(|v| p.measure(Face::Ui, m.text_small, v)).fold(0.0, f32::max);
-        let w = (12.0 + 8.0 + 6.0 + nw + 16.0 + vw + 12.0).max(150.0).max(p.measure(Face::Semibold, m.text_small, &tip.time) + 24.0);
-        let h = 10.0 + 18.0 + lines as f32 * 18.0 + 8.0;
-        let mut x = cx + 12.0;
-        if x + w > plot.right() { x = cx - 12.0 - w; }
-        let y = (self.pointer.1 - h / 2.0).clamp(plot.y - 20.0, plot.bottom() - h + 20.0);
-        let card = Rect::new(x, y, w, h);
-        crate::ui::elevation::low(p, card, 6.0, pal.dark);
-        p.frame(card, 6.0, pal.popup, pal.popup_line);
-        p.text(Face::Semibold, m.text_small, x + 12.0, y + 10.0 + 8.0, &tip.time, pal.text, w - 24.0);
+        let vw = tip.vals.iter().map(|v| p.measure(Face::Semibold, 12.0, v)).fold(0.0, f32::max);
+        let nw = names.iter().map(|v| p.measure(Face::Ui, 12.0, v)).fold(0.0, f32::max);
+        let w = (TIP_PAD + 8.0 + 6.0 + nw + 16.0 + vw + TIP_PAD).max(p.measure(Face::Ui, 12.0, &tip.time) + 2.0 * TIP_PAD).ceil();
+        let h = 6.0 + TIP_LINE * (lines as f32 + 1.0) + 6.0;
+        let mut x = cx + 14.0;
+        if x + w > within.right() { x = cx - 14.0 - w; }
+        let x = x.clamp(within.x, (within.right() - w).max(within.x));
+        let mut y = self.pointer.1 - h - 12.0;
+        if y < within.y { y = self.pointer.1 + 16.0; }
+        let y = y.clamp(within.y, (within.bottom() - h).max(within.y));
+        let card = Rect::new(x.round(), y.round(), w, h);
+        tip_frame(p, &pal, card);
+        let _ = m;
+        let line_cy = |k: usize| card.y + 6.0 + TIP_LINE * k as f32 + TIP_LINE / 2.0;
+        p.text(Face::Ui, 12.0, card.x + TIP_PAD, line_cy(0), &tip.time, pal.muted, w - 2.0 * TIP_PAD);
         for k in 0..lines {
-            let ly = y + 10.0 + 18.0 + k as f32 * 18.0 + 8.0;
-            p.rbox(Rect::new(x + 12.0, ly - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
-            p.text(Face::Ui, m.text_small, x + 26.0, ly, names.get(k).map(|s| s.as_str()).unwrap_or(""), pal.muted, nw + 4.0);
-            p.text_right(Face::Semibold, m.text_small, x + w - 12.0, ly, &tip.vals[k], pal.text);
+            let ly = line_cy(k + 1);
+            p.rbox(Rect::new(card.x + TIP_PAD, ly - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
+            p.text(Face::Ui, 12.0, card.x + TIP_PAD + 14.0, ly, names.get(k).map(|s| s.as_str()).unwrap_or(""), pal.text, nw + 4.0);
+            p.text_right(Face::Semibold, 12.0, card.right() - TIP_PAD, ly, &tip.vals[k], pal.text);
         }
+        Some(card)
+    }
+
+    /// The region to cross-fade when the tip changes (another bar, chart, card or none): the old
+    /// tip and the panel of the new hover. Asked at the start of a frame (`window/motion.rs`); the
+    /// tip that follows the pointer inside one chart does not fade.
+    pub fn tip_fade(&mut self) -> Option<Rect> {
+        let key = self.hover.filter(|h| matches!(h, Hit::Plot(_) | Hit::Bar(..) | Hit::Info(_) | Hit::Spark(_)));
+        if key == self.tip_key { return None; }
+        let before = std::mem::replace(&mut self.tip_key, key);
+        let panel = |h: Option<Hit>| -> Option<Rect> {
+            let gi = match h? { Hit::Plot(g) | Hit::Info(g) | Hit::Spark(g) | Hit::Bar(g, _) => g, _ => return None };
+            self.geo.get(gi).map(|g| g.rect.inset(-48.0))
+        };
+        [self.tip_rect.map(|r| r.inset(-14.0)), panel(key), panel(before)].into_iter().flatten().reduce(|a, b| {
+            let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x0, y0, a.right().max(b.right()) - x0, a.bottom().max(b.bottom()) - y0)
+        })
     }
 
     // ---------------------------------------------------------------- the tables
@@ -1169,15 +1243,45 @@ fn chip(p: &mut Painter, pal: &Palette, x: f32, cy: f32, text: &str, sev: Option
     p.text(Face::Ui, 11.5, r.x + 8.0, r.cy() - 1.0, text, ink, tw + 2.0);
 }
 
-/// A small bubble with `text` at (x, y), kept inside `within`.
-fn draw_bubble(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, y: f32, text: &str, within: Rect) {
-    if text.is_empty() { return; }
-    let w = (p.measure(Face::Ui, m.text_small, text) + 18.0).min(320.0);
-    let bx = x.min(within.right() - w - 4.0).max(within.x + 4.0);
-    let r = Rect::new(bx, y, w, 26.0);
-    crate::ui::elevation::low(p, r, 6.0, pal.dark);
-    p.frame(r, 6.0, pal.popup, pal.popup_line);
-    p.text(Face::Ui, m.text_small, r.x + 9.0, r.cy() - 1.0, text, pal.text, w - 18.0);
+/// A tip's height and its inner padding and line (the shell's tips: `ui::tips`).
+const TIP_H: f32 = 26.0;
+const TIP_PAD: f32 = 9.0;
+const TIP_LINE: f32 = 18.0;
+
+/// A tip's frame: the shell's tip look (`ui::tips::draw`).
+fn tip_frame(p: &mut Painter, pal: &Palette, r: Rect) {
+    crate::ui::elevation::mid(p, r, 5.0, pal.dark);
+    p.frame(r, 5.0, pal.popup, pal.popup_line);
+}
+
+/// A one-line tip's place for `label` and `value` (and a dot): above `anchor` (below it when the
+/// area's top is in the way), centred on `x`, inside `within`.
+pub fn tip_place(p: &mut Painter, label: &str, value: &str, dot: bool, anchor: Rect, x: f32, within: Rect) -> Rect {
+    let w = (tip_width(p, label, value) + if dot { 14.0 } else { 0.0 }).min(within.w).ceil();
+    let x = (x - w / 2.0).clamp(within.x, (within.right() - w).max(within.x));
+    let mut y = anchor.y - TIP_H - 4.0;
+    if y < within.y { y = anchor.bottom() + 4.0; }
+    Rect::new(x.round(), y.round(), w, TIP_H)
+}
+
+fn tip_width(p: &mut Painter, label: &str, value: &str) -> f32 {
+    2.0 * TIP_PAD + p.measure(Face::Ui, 12.0, label) + if value.is_empty() { 0.0 } else { 10.0 + p.measure(Face::Ui, 12.0, value) }
+}
+
+/// A one-line tip: its dot (a series colour), the label in the text colour, the value muted
+/// after it, as the shell's tips put a key after the name.
+fn tip_line(p: &mut Painter, pal: &Palette, r: Rect, label: &str, value: &str, dot: Option<Rgb>) {
+    tip_frame(p, pal, r);
+    let mut x = r.x + TIP_PAD;
+    if let Some(c) = dot {
+        p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), 4.0, c);
+        x += 14.0;
+    }
+    let lw = p.text(Face::Ui, 12.0, x, r.cy(), label, pal.text, (r.right() - TIP_PAD - x).max(0.0));
+    if !value.is_empty() {
+        let vx = x + lw + 10.0;
+        p.text(Face::Ui, 12.0, vx, r.cy(), value, pal.muted, (r.right() - TIP_PAD - vx).max(0.0));
+    }
 }
 
 /// Where a chart's plot goes in its card: under the head (16 + 10), inside the padding.
