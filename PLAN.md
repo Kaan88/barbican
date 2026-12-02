@@ -1250,3 +1250,37 @@ Owner's report on the real account (briefs/owner-v29 10-14).
 - Opus review fixes: (1) a second arrival during a slide slides too: `MessageList::sliding` (set by `motion_slide`, cleared when the slide ends or the wheel moves the list) makes a rebuild count as at the top, the new rows are found ahead of the old first row, `slide` is the anchored scroll and `motion_slide` restarts the tween from there (before, the second rebuild moved the scroll, the slide read that as the wheel and stopped with the new mail above the view); test `new_mail_above_a_list_at_its_top_slides_in` (two quick arrivals), demo strip `after-new-mail-two-quick` (`arrive 1` twice). (2) The mail menu's Reply/Reply all/Forward and Tag act on the ids the menu was opened for (`mail_cmd`: `compose_for`, `tag_menu_ids`), never on the selection; ids that left the list while the menu was up are dropped and with none left the command does nothing (`still_here`, test `menu_target_tests`). (3) The page shell: each reveal removes only the frame it faded over (`mine`), so a quicker next reveal keeps its own frame under its fade (no flash on fast switching); test `each_reveal_removes_only_the_frame_it_faded_over`.
 - Live check (local Stalwart as alice, throwaway profile under a scratch APPDATA, settings sync off, Remember me off; 14 messages imported with Email/import, two of them HTML with an inline image without width/height, four arrivals imported while the app ran; nothing sent): 16/16 pass: new mail at the top slides in (scroll 0, first row, reader kept), two arrivals 120 ms apart both show at the top, scrolled down the same row stays on top (scroll 400 -> 478), the HTML message shows with its picture and the text under it already in place (no reflow in the strip), fast switching between two HTML messages ends revealed, right-click opens nothing and retargets with the menu open, avatar clicks check in place with the reader unchanged and Escape goes back; all imported messages destroyed, folder counts identical before and after, the window never came to the front. Strips: review/img/v29-list/live-*.png.
 - Not verified: real mouse right-clicks (automation `rclick`). Known: Files still select on right-click.
+
+## v29-consist: confirmations, formatting and consistency (2026-12-02)
+
+Design review §4 and fix-list 7–8, with the Settings, Mail search and Contacts follow-ups.
+Baseline: `3f07527` (v29-list). The toolkit pin that later advanced on `origin/main` is a separate lane.
+
+- 4.1–4.2: ordinary confirmations share the dimmed card and a bottom-right footer, with Cancel
+  before the named action. Mail uses the existing confirmation preferences and Undo for reversible
+  actions; Files Trash asks and supports Restore. Permanent Mail and Files deletion still needs a
+  second Delete; Enter on a Send warning returns to editing. Side panels save on change. Contacts,
+  the Files attachment picker and Settings text editors use explicit Save or Attach. The picker
+  disables Attach until a file is selected. Sieve Save validates and activates the script; a failed
+  save keeps the text available for correction. The composer's Send stays in place.
+- 4.3–4.6: Mail, Files, Contacts and Calendar display dates through `cal_fmt` with General's region
+  and time preferences and en dashes for ranges. Avatars share the rounded-square shape, initials
+  rule and display-name colour. Use British spelling, Spam / Report spam / Not spam, Star / Unstar /
+  Starred, and Search filters in Mail versus Rules in Settings. Ctrl+Shift+F opens Search filters
+  even with a message selected; Ctrl+F retains its context and Ctrl+N opens a new Calendar event.
+- 4.7–4.9: Mail's in-place checks were already present; Files keeps its checkbox column and
+  Contacts its single selection. The command palette dims the window like the shortcuts sheet.
+  Mail and Files use the same quota units. The whole-view motion redesign is deferred.
+- Settings shows a no-match state and inline empty states for Rules, Script and Recovery; Settings
+  and Contacts have one search field each. Mail's no-results state offers Include Spam and Trash
+  and Clear filters with an empty reader. Contacts detail labels fit longer phone types, and the
+  editor presents partial birthdays as dates.
+- Already at baseline: Mail Undo, tooltips and shortcuts-sheet layout, parked drafts, toast
+  placement, consolidated Settings, Calendar Tasks, RSVP and overlap, and Mail check-in-place.
+- Evidence: `../review/img/v29-consist/{before,after}/report.md`; 52 light/dark scenes, from 34/52
+  (273/297 probes) at baseline to 52/52 (297/297). `compare/` holds paired screenshots; `behaviour/`
+  under each side captures the keyboard and confirmation checks. Both apps stayed in the
+  background on isolated demo profiles. Live server writes were not verified.
+- Privacy check: the required `noreply@openai.com` co-author trailer is the sole finding from the
+  current allowlist. The trailer and checker are unchanged. Toolkit request: an inline,
+  read-only empty-state row in `Form` so Settings can use it directly.
