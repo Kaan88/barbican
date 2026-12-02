@@ -2346,7 +2346,7 @@ impl Page {
     // ---------------- queries for the automation channel and tests ----------------
 
     pub fn rect_of_event(&self, id: &str) -> Option<Rect> {
-        self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(i) if i == id)).map(|(_, r)| *r)
+        self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(i) | Hit::Row(i) if i == id)).map(|(_, r)| *r)
     }
 
     /// The pointer press and release of a drawn event's centre, as a click would do.
