@@ -24,3 +24,20 @@ token = "--card-fill"
 ctol = 3
 expect = 48
 tol = 1
+
+# External senders in both panes have no chip on a fresh profile.
+[[probe]]
+id = "A3.external-list-default-off"
+pkg = "A3"
+kind = "absent"
+rect = [400, 160, 580, 277]
+token = "--warning-fill"
+max = 30
+
+[[probe]]
+id = "A4.external-reader-default-off"
+pkg = "A4"
+kind = "absent"
+rect = [805, 150, 1080, 340]
+token = "--warning-fill"
+max = 30

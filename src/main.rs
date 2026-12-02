@@ -425,7 +425,7 @@ pub fn own_addresses() -> Vec<String> {
 /// The "External" chip for message `m`: any From address is outside the own domains and the
 /// setting is on (Bulwark `externalSenders`: a message is external when any of them is).
 pub fn message_external(m: &Value) -> bool {
-    let label_on = settings::bool_pref(trust::SENDER_LABEL_KEY, true);
+    let label_on = settings::flag_pref(trust::SENDER_LABEL_KEY);
     let own = trust::own_domains(&own_addresses());
     trust::external_senders(&mail::from_addresses(m), &own, label_on)
 }

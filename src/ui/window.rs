@@ -3059,7 +3059,7 @@ impl Shell {
             junk_folder: self.searching.is_none() && self.open.as_deref().is_some_and(|id| mail::mailbox_role(id) == "junk"),
             contacts_loading: self.contacts.sender_photos_loading(),
             own_domains: crate::trust::own_domains(&self.me()),
-            label: settings::bool_pref(crate::trust::SENDER_LABEL_KEY, true),
+            label: settings::flag_pref(crate::trust::SENDER_LABEL_KEY),
             high_contrast: hc,
         };
         senders.access.update();
