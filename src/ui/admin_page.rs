@@ -820,7 +820,7 @@ impl Page {
 
     /// The tip for what the pointer is over, drawn after every panel: a chart's crosshair, dots
     /// and card, a ranked bar's line, a card's info, a sparkline's point. All of them have the
-    /// shell's tip look (`ui::tips::draw`: the popup fill and line, 5 px corners, the mid shadow,
+    /// shell's tip look (the toolkit's tooltip, `ui::tips::tip`: the popup fill and line, 5 px corners, the mid shadow,
     /// 12 px text, the value muted) and stay inside the dashboard's area.
     fn draw_dash_tip(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, body: Rect) {
         let pal = cols.pal;
@@ -1251,7 +1251,7 @@ const TIP_H: f32 = 26.0;
 const TIP_PAD: f32 = 9.0;
 const TIP_LINE: f32 = 18.0;
 
-/// A tip's frame: the shell's tip look (`ui::tips::draw`).
+/// A tip's frame: the shell's tip look (the toolkit's tooltip card, `ui::tips::tip`).
 fn tip_frame(p: &mut Painter, pal: &Palette, r: Rect) {
     crate::ui::elevation::mid(p, r, 5.0, pal.dark);
     p.frame(r, 5.0, pal.popup, pal.popup_line);
