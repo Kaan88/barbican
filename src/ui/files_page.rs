@@ -974,7 +974,10 @@ impl Page {
         self.table.layout(body.w);
         let head = Rect::new(body.x, body.y, body.w, table::HEADER_H);
         let hot = match self.hover { Some(Hit::Col(k)) => Some(HeaderHit::Title(k)), _ => None };
-        table::draw_header(p, pal, &self.table, head, hot, matches!(self.pressed, Some(Hit::Col(_))));
+        // the mockups' head (kit `.thead`): column lines the head's whole height, a 12 px chevron
+        // as the sort mark (`ic-up s12`), K-files
+        let style = table::HeaderStyle::new().edges(table::HeaderEdges::Full).sort_mark(table::SortMark::Chevron);
+        table::draw_header_styled(p, pal, &self.table, head, hot, matches!(self.pressed, Some(Hit::Col(_))), style);
         let check = self.table.cell(head, 0);
         table::draw_check(p, pal, check, Tick::new(false));
         self.hits.push((Hit::CheckAll, check));

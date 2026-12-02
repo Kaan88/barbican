@@ -3397,8 +3397,6 @@ impl App for Shell {
             super::elevation::menu_at(p, m.rect(), look.radius, pal.dark, strength);
             m.draw_in(p, &pal, area);
         }
-        self.paint_tag_dots(p);
-        self.paint_colour_dots(p);
         crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }

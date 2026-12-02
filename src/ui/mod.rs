@@ -77,6 +77,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     // toasts and the taskbar group under the installed app's id (a test run keeps out of it)
     #[cfg(windows)]
     if !crate::automation::enabled() { crate::platform::win::set_process_app_id(); }
+    // the toolkit's own shadows (toasts, the palette, the Settings dropdown, date pickers) at
+    // mdmail's strength, as `elevation` casts the rest
+    elevation::install();
     let shell = window::Shell::new(demo);
     let config = mdshared_ui::host::Config::new("mdmail")
         .size(SIZE.0, SIZE.1)
