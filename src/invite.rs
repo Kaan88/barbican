@@ -885,7 +885,12 @@ pub fn apply_proposal(c: &crate::jmap::Client, counter: &Value, sender: Option<&
 pub fn trust(ev: &Value, method: &Method, from: Option<&str>, auth: &[crate::auth::AuthResult], has_auth: bool, mine: &[String]) -> Option<(bool, String)> {
     let sender = from.map(norm_addr).filter(|s| !s.is_empty());
     let from_attendee = matches!(method, Method::Reply | Method::Counter | Method::Refresh);
-    let expected = if from_attendee {
+    // a COUNTER may carry the whole attendee list with others' answers in it: the sender is
+    // expected to be one of its attendees, not the first who answered
+    let attendees: Vec<String> = ev["participants"].as_object().map(|o| o.values().filter(|p| !is_organizer(p)).filter_map(participant_email).map(|e| norm_addr(&e)).collect()).unwrap_or_default();
+    let expected = if *method == Method::Counter {
+        sender.clone().filter(|s| attendees.contains(s)).or_else(|| attendees.first().cloned())
+    } else if from_attendee {
         ev["participants"].as_object().and_then(|o| o.values().find(|p| p["roles"]["owner"] != true && p["participationStatus"].as_str().is_some_and(|s| s != "needs-action")).and_then(participant_email))
     } else { organizer(ev).map(|o| o.1).filter(|e| !e.is_empty()) }.map(|e| norm_addr(&e));
     let verified = sender.as_deref().is_some_and(|s| crate::auth::aligned_pass(auth, s));
@@ -985,6 +990,27 @@ mod tests {
         let (warn, _) = trust(&e, &Method::Request, Some("olga@acme.com"), &[], false, &[]).unwrap();
         assert!(!warn, "no authentication at all is a caution");
         assert_eq!(trust(&e, &Method::Request, Some("olga@acme.com"), &[], false, &["me@acme.com".into()]), None, "internal mail");
+    }
+
+    #[test]
+    fn a_counter_with_the_whole_attendee_list_is_judged_by_its_sender() {
+        use crate::auth::parse;
+        // Dan proposes; the COUNTER carries every attendee, Carol's earlier acceptance included
+        let mut e = ev();
+        e["participants"] = json!({
+            "o": {"calendarAddress": "mailto:olga@acme.com", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "c": {"calendarAddress": "mailto:carol@acme.com", "roles": {"attendee": true}, "participationStatus": "accepted"},
+            "d": {"calendarAddress": "mailto:dan@acme.com", "roles": {"attendee": true}, "participationStatus": "needs-action"}});
+        let good = parse("mx; dkim=pass header.d=acme.com; dmarc=pass");
+        assert_eq!(trust(&e, &Method::Counter, Some("dan@acme.com"), &good, true, &[]), None, "an attendee of the event, verified");
+        // the organiser's address or a stranger is not one of its attendees
+        let (_, t) = trust(&e, &Method::Counter, Some("olga@acme.com"), &good, true, &[]).unwrap();
+        assert!(t.contains("olga@acme.com"));
+        assert!(trust(&e, &Method::Counter, Some("eve@evil.net"), &parse("mx; spf=none"), true, &[]).unwrap().0);
+        // unverified: a caution
+        assert!(!trust(&e, &Method::Counter, Some("dan@acme.com"), &[], false, &[]).unwrap().0);
+        // a REPLY is still judged by its answering attendee
+        assert!(trust(&e, &Method::Reply, Some("dan@acme.com"), &good, true, &[]).is_some());
     }
 
     #[test]

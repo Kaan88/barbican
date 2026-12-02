@@ -828,11 +828,19 @@ impl Shell {
         };
         if ids.is_empty() { return false; }
         self.cal.feeds_busy = true;
+        let timed = which.is_none();
         std::thread::spawn(move || {
-            let msgs: Vec<String> = ids.iter().filter_map(|id| cal_extra::refresh_subscriptions(&c, id)).collect();
+            // a timed run asks the file which are due now (another run may have refreshed them
+            // since the calendar's last read); one the user asked for reads each one named
+            let msgs: Vec<String> = if timed { cal_extra::refresh_subscriptions(&c, "").into_iter().collect() }
+                else { ids.iter().filter_map(|id| cal_extra::refresh_subscriptions(&c, id)).collect() };
+            let now = chrono::Utc::now().timestamp_millis();
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.cal.feeds_busy = false;
+                // the cached records say they were read, whether or not the calendar's read below
+                // goes through, so the next tick does not read them again at once
+                for s in sh.cal.sub_recs.iter_mut().filter(|s| s["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))) { s["lastRefreshed"] = json!(now); }
                 // a refresh the user asked for says how it went; a timed one only when it failed
                 let failed: Vec<&String> = msgs.iter().filter(|m| !m.contains(" refreshed (")).collect();
                 if which.is_some() || !failed.is_empty() {

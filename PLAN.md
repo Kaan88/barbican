@@ -1603,3 +1603,14 @@ ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c fir
 5. The import's file read runs on the worker; the due-feed check uses the subscriptions of the calendar's last read (no file read per reminder tick); the other logins' list is the window's (no keychain read per fetch).
 6. Resize: an event that ends after midnight keeps its end and has no bottom edge; `set_view` drops a resize. "Refresh now" during a refresh says one is running; "Reading the calendar again…" is cleared when the read ends. Feed guard: a feed reached over https is not followed to http (refused, named); `::ffff:0:a.b.c.d` is judged by its IPv4.
 - Tests: 1929 passed (new or extended: the reader's cancellation and proposal test, invite proposal tests, state threads and damaged file, ring once, merge_refreshed, resize math and edges, the https-to-http and translated-address guard tests). live_calhook: 23 checks pass, accounts left as found.
+
+### v31-calhook recheck follow-ups (Opus recheck of f2ce894)
+
+1. A COUNTER is judged by its sender against the attendees of its own data (`invite::trust`): a proposal that carries the whole attendee list (another attendee's earlier answer first) is no longer a mismatch. When Apply is withheld for an unverified message, or the user's own, the banner says "Not offered: …".
+2. A timed feed refresh asks the file which feeds are due now (on the worker), and the reply stamps `lastRefreshed` into the cached records, so a failed calendar read does not make the next tick read them again.
+3. `write_state`: a rename the system refuses is tried five times (20 ms apart), then the file is written directly.
+4. `read_state`: only a missing file is an empty state; any other read error is returned, nothing is written (`update_state` gives Err, the readers get an empty state).
+5. Sign-out: the wipe removes calendar.json under the state lock; subscription and reminder writes from before a sign-out are refused (`reminders::run_gen`, `update_state_while`; a new subscription's calendar is removed again); `forget_owner` drops the account's subscriptions with its acks and last check.
+- The two-action cancel banner (Cancel filled, Remove quiet) matches mail-invite-cancel.html; `rang` is cleared with the runners.
+- live_counter_banner (ignored, local Stalwart): bob mails alice a real COUNTER (Carol's acceptance first in it); alice's reader reads it (`loaded`, `load_invite`, `invite_loaded`), the banner offers Apply, lists the time and names the title as not applied, the banner's call applies 14:00 and keeps the title. Everything of it is removed. The GUI itself was not driven (no signed-in session in automation without the Credential Manager).
+- live_calhook: 22 checks (the earlier "23" was a miscount).

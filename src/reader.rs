@@ -700,6 +700,10 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
     // only when the message is verified as that attendee's, as a removal needs (Bulwark asks no
     // more than that the sender is a participant)
     let can_apply = inv.method == Method::Counter && !inv.from_me && trusted && inv.proposal.as_ref().is_some_and(|p| p.can_apply());
+    // a proposal that could be applied but is withheld says why
+    if inv.method == Method::Counter && !can_apply && inv.proposal.as_ref().is_some_and(|p| p.can_apply()) {
+        extra.push(if inv.from_me { "Not offered: you sent this message.".into() } else { "Not offered: this message isn't verified as the attendee's.".into() });
+    }
     let tone = match &inv.trust { Some(_) if answerable || inv.method == Method::Cancel => "amber", _ => tone };
     if let Some((warn, t)) = &inv.trust { extra.insert(0, format!("{}{t}", if *warn { "Warning: " } else { "" })); }
     let busy = inv.step == Step::Busy;
@@ -1312,8 +1316,10 @@ mod tests {
         let with = |f: &dyn Fn(&mut Invite)| ST.with(|s| f(s.borrow_mut().invite.as_mut().unwrap()));
         with(&|i| i.trust = Some((true, "This message could not be verified.".into())));
         assert!(ids().is_empty(), "an unverified proposal is not applied");
+        assert!(current_banners().iter().any(|b| b.extra.contains("Not offered: this message isn't verified as the attendee's.")), "and it says why");
         with(&|i| { i.trust = None; i.from_me = true; });
         assert!(ids().is_empty(), "the user's own message");
+        assert!(current_banners().iter().any(|b| b.extra.contains("Not offered: you sent this message.")));
         with(&|i| { i.from_me = false; i.proposal.as_mut().unwrap().ignored = vec!["Title".into(), "Location".into()]; });
         assert_eq!(ids(), ["apply"]);
         assert!(current_banners().iter().any(|b| b.extra.contains("Also proposed, not applied: Title, Location")));
@@ -1325,6 +1331,92 @@ mod tests {
         assert!(!demo_invite("nonsense"));
         detach();
         assert!(!demo_invite("cancel"), "no invitation open");
+    }
+
+    /// Against the local Stalwart: bob mails alice a real iTIP COUNTER for her meeting (a
+    /// whole attendee list in it, Carol's acceptance first); alice's reader reads it as it reads
+    /// any message (`loaded`, `load_invite`, `invite_loaded`), its banner offers Apply, and the
+    /// banner's own call applies the time only. Everything of the test is removed at the end.
+    /// `cargo test live_counter_banner -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_counter_banner() {
+        let url = "http://localhost:18090";
+        let alice = Arc::new(Client::connect(url, "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in"));
+        let bob = Arc::new(Client::connect(url, "bob@barbican.test", "bob-pw-1234", "").expect("bob signs in"));
+        let tag = format!("v31cnt-{}", chrono::Utc::now().timestamp_millis());
+        let subject = format!("Counter probe {tag}");
+        let tz = crate::agent::local_tz();
+        let cal = crate::calendar::fetch_all(&alice).unwrap();
+        let target = cal.cals.iter().find(|x| x["isDefault"] == true).or(cal.cals.first()).and_then(|x| x["id"].as_str()).unwrap().to_string();
+        let acc = alice.account_for(crate::calendar::CAL);
+        let people = json!({
+            "a": {"@type": "Participant", "name": "Alice", "email": "alice@barbican.test", "calendarAddress": "mailto:alice@barbican.test", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "c": {"@type": "Participant", "name": "Carol", "email": "carol@barbican.test", "calendarAddress": "mailto:carol@barbican.test", "roles": {"attendee": true}, "participationStatus": "accepted"},
+            "b": {"@type": "Participant", "name": "Bob", "email": "bob@barbican.test", "calendarAddress": "mailto:bob@barbican.test", "roles": {"attendee": true}, "participationStatus": "accepted"}});
+        let uid = format!("{tag}@barbican.test");
+        crate::cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": uid, "title": format!("Counter probe {tag}"), "start": "2030-07-02T10:00:00", "duration": "PT1H", "timeZone": tz,
+            "calendarIds": {crate::calendar::server_ref(&alice, &target).1: true}, "participants": people}), false).expect("alice's meeting");
+        // bob's COUNTER: 14:00 instead of 10:00, and a new title (not to be applied)
+        let ics = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mdmail live test//EN\r\nMETHOD:COUNTER\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20300601T090000Z\r\nSEQUENCE:0\r\nSUMMARY:Renamed by bob\r\nDTSTART;TZID={tz}:20300702T140000\r\nDTEND;TZID={tz}:20300702T150000\r\nORGANIZER;CN=Alice:mailto:alice@barbican.test\r\nATTENDEE;CN=Carol;PARTSTAT=ACCEPTED:mailto:carol@barbican.test\r\nATTENDEE;CN=Bob;PARTSTAT=ACCEPTED:mailto:bob@barbican.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let raw = format!("From: Bob <bob@barbican.test>\r\nTo: Alice <alice@barbican.test>\r\nSubject: {subject}\r\nMessage-ID: <{tag}@barbican.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nCould we meet at 14:00 instead?\r\n--b1\r\nContent-Type: text/calendar; charset=utf-8; method=COUNTER\r\n\r\n{ics}--b1--\r\n");
+        // sent from bob's account, as any mail (to @barbican.test only)
+        let roles = bob.role_ids().expect("bob's folders");
+        let (drafts, sent) = (roles["drafts"].clone(), roles["sent"].clone());
+        let (blob, _) = bob.upload_to(&bob.account, raw.into_bytes(), "message/rfc822").expect("upload");
+        let ident = bob.call(json!([["Identity/get", {"accountId": bob.account_for("urn:ietf:params:jmap:submission")}, "i"]])).unwrap()[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        let r = bob.call(json!([["Email/import", {"accountId": bob.account, "emails": {"e": {"blobId": blob, "mailboxIds": {drafts.clone(): true}, "keywords": {"$draft": true}}}}, "m"]])).unwrap();
+        let eid = r[0][1]["created"]["e"]["id"].as_str().expect("imported").to_string();
+        let r = bob.call(json!([["EmailSubmission/set", {"accountId": bob.account_for("urn:ietf:params:jmap:submission"), "create": {"s": {"emailId": eid, "identityId": ident}},
+            "onSuccessUpdateEmail": {"#s": {format!("mailboxIds/{drafts}"): null, format!("mailboxIds/{sent}"): true, "keywords/$draft": null}}}, "s"]])).unwrap();
+        eprintln!("  bob sent: {}", r[0][1]["created"]["s"].is_object());
+        // alice's Inbox gets it
+        let find = |c: &Client| -> Vec<Value> {
+            let r = c.call(json!([["Email/query", {"accountId": c.account, "filter": {"subject": tag.clone()}}, "q"],
+                ["Email/get", {"accountId": c.account, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+                    "properties": ["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "receivedAt", "headers", "attachments", "textBody", "htmlBody"]}, "g"]])).unwrap();
+            r[1][1]["list"].as_array().cloned().unwrap_or_default()
+        };
+        let mut got = vec![];
+        for _ in 0..40 { got = find(&alice); if !got.is_empty() { break; } std::thread::sleep(std::time::Duration::from_millis(250)); }
+        let mut failures: Vec<String> = vec![];
+        let mut check = |ok: bool, what: &str| { eprintln!("{} {what}", if ok { "PASS" } else { "FAIL" }); if !ok { failures.push(what.to_string()); } };
+        check(got.len() == 1, &format!("counter: alice received bob's message ({})", got.len()));
+        if let Some(m) = got.first().cloned() {
+            let id = m["id"].as_str().unwrap().to_string();
+            // the reader, as when alice opens it
+            let f = loaded(alice.clone(), &m, &id, &crate::settings::snapshot());
+            let job = f.invite.expect("the reader finds the invitation part");
+            let read = load_invite(job);
+            assert!(invite_loaded(read));
+            let banner = current_banners().into_iter().find(|b| b.id == "invite").expect("the invitation banner");
+            eprintln!("  banner: {} / {} / {}", banner.kicker, banner.detail, banner.extra);
+            let acts: Vec<String> = banner.actions.iter().map(|a| a.id.clone()).collect();
+            check(acts == ["apply"], &format!("counter: the banner offers Apply proposed changes ({acts:?})"));
+            check(banner.extra.contains("Time: ") && banner.extra.contains("Also proposed, not applied: Title"), "counter: the time listed, the title named as not applied");
+            check(!banner.extra.contains("Warning") && !banner.extra.contains("does not include verified"), "counter: bob's message is not flagged (Carol's earlier answer in it)");
+            // the banner's own call (window::reading, ("invite", "apply"))
+            let (ev, sender, mine) = invite_change_input().expect("the proposal as the banner holds it");
+            let c = open_client().1.expect("the message's own login");
+            let r = crate::invite::apply_proposal(&c, &ev, sender.as_deref(), &mine, &iana_time_zone::get_timezone().unwrap_or_default());
+            check(r.is_ok(), &format!("counter: applied through the banner's call ({r:?})"));
+            set_banner_step(&id, Banner::Invite, Step::Done("Proposed changes applied.".into()));
+            check(current_banners().iter().find(|b| b.id == "invite").is_some_and(|b| b.actions.is_empty()), "counter: no button once applied");
+            let back = crate::calendar::fetch_all(&alice).unwrap().events.into_iter().find(|e| e["uid"] == uid.as_str());
+            check(back.as_ref().is_some_and(|e| e["start"] == "2030-07-02T14:00:00" && e["title"] == format!("Counter probe {tag}").as_str()),
+                &format!("counter: alice's meeting now at 14:00, its title kept ({:?})", back.map(|e| (e["start"].clone(), e["title"].clone()))));
+            detach();
+        }
+        // remove everything of the test: alice's meeting, its copies, the mails both ways
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for c in [&alice, &bob] {
+            for e in crate::calendar::fetch_all(c).unwrap().events.into_iter().filter(|e| e["uid"] == uid.as_str()) { let _ = crate::cal_editor::destroy(c, e["id"].as_str().unwrap(), false); }
+            let ids: Vec<Value> = find(c).iter().map(|m| m["id"].clone()).collect();
+            if !ids.is_empty() { let _ = c.call(json!([["Email/set", {"accountId": c.account, "destroy": ids}, "d"]])); }
+        }
+        let left = [&alice, &bob].iter().map(|c| crate::calendar::fetch_all(c).unwrap().events.iter().filter(|e| e["uid"] == uid.as_str()).count() + find(c).len()).sum::<usize>();
+        check(left == 0, &format!("clean: nothing of the test is left ({left})"));
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

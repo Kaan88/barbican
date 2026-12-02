@@ -674,9 +674,11 @@ fn subs_of(st: &Value, owner: &str) -> Vec<Value> {
 /// Change this login's subscriptions as calendar.json has them now, under its lock (`f` gets
 /// them; the other logins' stay as they are). Never from a copy read before a network round:
 /// an unsubscribe or an edit in between would be undone.
-fn update_subscriptions<R>(c: &Client, f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
+/// `gen`: the sign-out generation the job started at (`reminders::run_gen`): after a sign-out
+/// nothing is written (Err), so the signed-out login's addresses do not come back.
+fn update_subscriptions<R>(c: &Client, gen: u64, f: impl FnOnce(&mut Vec<Value>) -> R) -> Result<R, String> {
     let o = owner(c);
-    crate::reminders::update_state(|st| {
+    crate::reminders::update_state_while(gen, |st| {
         let (mut mine, mut rest): (Vec<Value>, Vec<Value>) = st["subscriptions"].as_array().cloned().unwrap_or_default().into_iter().partition(|s| s["owner"] == o.as_str());
         let r = f(&mut mine);
         rest.extend(mine);
@@ -837,6 +839,7 @@ fn refresh_error(failed: &[String]) -> String {
 /// removed again when the first fetch fails. Returns the message to show (with the plain-http
 /// warning when the address is not encrypted). Blocking.
 pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &str, interval: i64) -> Result<String, String> {
+    let gen = crate::reminders::run_gen();
     let url = normalize_feed_url(url).ok_or("Enter a webcal:// or https:// address.")?;
     // a local address or name is refused at once (the fetch checks the resolved addresses too)
     crate::feed_guard::precheck(&url).map_err(|r| r.message().to_string())?;
@@ -856,14 +859,14 @@ pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &st
             if url_changed { refresh_feed(c, &next)?; }
             let now = chrono::Utc::now().timestamp_millis();
             // written on the record as it is now (a refresh may have run meanwhile)
-            let kept = update_subscriptions(c, |subs| match subs.iter_mut().find(|x| x["id"] == id) {
+            let kept = update_subscriptions(c, gen, |subs| match subs.iter_mut().find(|x| x["id"] == id) {
                 Some(x) => {
                     x["url"] = json!(url); x["name"] = json!(name); x["color"] = json!(color); x["refreshInterval"] = json!(interval);
                     if url_changed { x["lastRefreshed"] = json!(now); if let Some(o) = x.as_object_mut() { o.remove("error"); } }
                     true
                 }
                 None => false,
-            });
+            })?;
             if !kept { return Err("This subscription was removed meanwhile.".into()); }
             "Subscription saved.".to_string()
         }
@@ -874,7 +877,14 @@ pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &st
             let sub = json!({"id": calendar::new_uid(), "url": url, "calendarId": cal, "accountId": acc, "owner": owner(c), "name": name, "color": color,
                 "refreshInterval": interval, "lastRefreshed": chrono::Utc::now().timestamp_millis()});
             match refresh_feed(c, &sub) {
-                Ok(n) => { update_subscriptions(c, |subs| subs.push(sub)); format!("Subscribed: {n} event{} added.", if n == 1 { "" } else { "s" }) }
+                Ok(n) => match update_subscriptions(c, gen, |subs| subs.push(sub)) {
+                    Ok(()) => format!("Subscribed: {n} event{} added.", if n == 1 { "" } else { "s" }),
+                    // not kept (signed out meanwhile, or the state cannot be written): its calendar goes too
+                    Err(e) => {
+                        let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [cal], "onDestroyRemoveEvents": true}, "d"]]));
+                        return Err(e);
+                    }
+                },
                 Err(e) => {
                     let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [cal], "onDestroyRemoveEvents": true}, "d"]]));
                     return Err(e);
@@ -888,11 +898,11 @@ pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &st
 
 /// Unsubscribe: the subscription's calendar and its events go. Blocking.
 pub fn remove_subscription(c: &Client, id: &str) -> Result<(), String> {
+    let gen = crate::reminders::run_gen();
     let Some(s) = subscriptions(c).into_iter().find(|s| s["id"] == id) else { return Ok(()) };
     let (acc, raw) = calendar::server_ref(c, s["calendarId"].as_str().unwrap_or(""));
     let _ = c.call(json!([["Calendar/set", {"accountId": acc, "destroy": [raw], "onDestroyRemoveEvents": true}, "d"]]));
-    update_subscriptions(c, |subs| subs.retain(|x| x["id"] != s["id"]));
-    Ok(())
+    update_subscriptions(c, gen, |subs| subs.retain(|x| x["id"] != s["id"]))
 }
 
 /// The subscriptions to refresh: subscription `id`, or (id empty) every one whose interval has passed.
@@ -921,6 +931,7 @@ pub fn merge_refreshed(subs: &mut [Value], results: &[(String, String, Option<St
 /// when and any error. Returns the last one's message ("Team refreshed (2 new)"), `None` when
 /// nothing was due. Blocking.
 pub fn refresh_subscriptions(c: &Client, id: &str) -> Option<String> {
+    let gen = crate::reminders::run_gen();
     let now = chrono::Utc::now().timestamp_millis();
     let due = due_subscriptions(&subscriptions(c), id, now);
     if due.is_empty() { return None; }
@@ -931,14 +942,15 @@ pub fn refresh_subscriptions(c: &Client, id: &str) -> Option<String> {
         msg = match &r { Ok(n) => format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or("")), Err(e) => format!("{}: {e}", d["name"].as_str().unwrap_or("")) };
         results.push((d["id"].as_str().unwrap_or("").to_string(), d["url"].as_str().unwrap_or("").to_string(), r.err()));
     }
-    update_subscriptions(c, |subs| merge_refreshed(subs, &results, now));
+    // after a sign-out the results go nowhere
+    if let Err(e) = update_subscriptions(c, gen, |subs| merge_refreshed(subs, &results, now)) { return Some(e); }
     Some(msg)
 }
 
 /// After the calendars loaded: drop subscriptions whose calendar is gone (deleted elsewhere).
 pub fn prune_subscriptions(c: &Client, cals: &[Value]) {
     if cals.is_empty() { return; }
-    update_subscriptions(c, |subs| subs.retain(|s| cals.iter().any(|x| x["id"] == s["calendarId"])));
+    let _ = update_subscriptions(c, crate::reminders::run_gen(), |subs| subs.retain(|s| cals.iter().any(|x| x["id"] == s["calendarId"])));
 }
 
 #[cfg(test)]
@@ -949,6 +961,15 @@ mod tests {
     /// the tests that set them take turns.
     static CARDS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn cards_lock() -> std::sync::MutexGuard<'static, ()> { CARDS_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    #[test]
+    fn a_subscription_read_just_now_is_not_due_again() {
+        let subs = vec![json!({"id": "a", "refreshInterval": 60, "lastRefreshed": 1_000_000}), json!({"id": "b", "refreshInterval": 15})];
+        let due = |now: i64| due_subscriptions(&subs, "", now).iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(due(1_000_000 + 59 * 60_000), ["b"], "inside its hour");
+        assert_eq!(due(1_000_000 + 60 * 60_000), ["a", "b"]);
+        assert_eq!(due_subscriptions(&subs, "a", 0).len(), 1, "one asked for by name is read whatever its time");
+    }
 
     #[test]
     fn a_refresh_writes_back_only_its_own_result_on_records_still_there() {

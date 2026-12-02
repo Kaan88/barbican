@@ -465,6 +465,7 @@ impl Shell {
     pub(super) fn stop_runners(&mut self) {
         self.reminders = None;
         self.other_reminders.clear();
+        self.rang.clear();
         self.desk.fetched_at = None;
         self.desk.notice = None;
         self.desk.open_when_listed = None;
