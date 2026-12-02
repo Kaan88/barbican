@@ -481,7 +481,8 @@ pub fn default_bool(key: &str) -> bool {
 pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
-const ROW_TEXT: [(&str, &str, &str); 19] = [
+const ROW_TEXT: [(&str, &str, &str); 20] = [
+    (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
     ("density", "Message list density", "How tall the rows of the message list are and how much each one shows."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),

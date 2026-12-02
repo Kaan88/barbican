@@ -1271,6 +1271,125 @@ impl Shell {
 mod tests {
     use super::*;
 
+    /// Against the local Stalwart (alice and bob): the paths the calendar hookups call, on events
+    /// of its own only (uids `v31cal-<stamp>-â€¦`), all removed at the end. Sends nothing outside
+    /// @barbican.test. `cargo test live_calhook -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_calhook() {
+        let url = "http://localhost:18090";
+        let alice = Arc::new(jmap::Client::connect(url, "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in"));
+        let bob = Arc::new(jmap::Client::connect(url, "bob@barbican.test", "bob-pw-1234", "").expect("bob signs in"));
+        let stamp = chrono::Utc::now().timestamp_millis();
+        let tag = format!("v31cal-{stamp}-");
+        let mine = |c: &jmap::Client| -> Vec<Value> { calendar::fetch_all(c).unwrap().events.into_iter().filter(|e| e["uid"].as_str().is_some_and(|u| u.starts_with(&tag))).collect() };
+        let clean = |c: &jmap::Client| { for e in mine(c) { let _ = cal_editor::destroy(c, e["id"].as_str().unwrap(), false); } };
+        let default_cal = |c: &jmap::Client| { let l = calendar::fetch_all(c).unwrap(); l.cals.iter().find(|x| x["isDefault"] == true).or(l.cals.first()).and_then(|x| x["id"].as_str()).unwrap().to_string() };
+        let mut failures: Vec<String> = vec![];
+        let mut check = |ok: bool, what: &str| { eprintln!("{} {what}", if ok { "PASS" } else { "FAIL" }); if !ok { failures.push(what.to_string()); } };
+
+        // G-004: import the fixture, the file's reminders kept, then again (all there already),
+        // then fresh uids without the reminders
+        let ics = include_str!("../../../docs/mockups/assets/team-offsite.ics");
+        let target = default_cal(&alice);
+        let list = cal_extra::parse_ics(&alice, ics.replace("UID:offsite-", &format!("UID:{tag}a-")).into_bytes()).expect("the server reads the file");
+        check(list.len() == 4, &format!("import: the server read {} events", list.len()));
+        check(cal_extra::alerts_note(&list) == "2 events in this file have their own reminders.", "import: two events carry reminders");
+        let r = cal_extra::import_events(&alice, &target, list.clone(), true).expect("import");
+        eprintln!("  {}", cal_extra::import_summary(&r));
+        check(r.0 == 4 && r.3.is_none(), "import: four created");
+        let got = mine(&alice);
+        check(got.len() == 4 && got.iter().filter(|e| cal_extra::has_alerts(e)).count() == 2, "import: reminders kept on the two");
+        let r = cal_extra::import_events(&alice, &target, list, true).expect("import again");
+        check(r.0 == 0 && r.2 == 4, &format!("import again: {}", cal_extra::import_summary(&r)));
+        clean(&alice);
+        let list = cal_extra::parse_ics(&alice, ics.replace("UID:offsite-", &format!("UID:{tag}b-")).into_bytes()).unwrap();
+        cal_extra::import_events(&alice, &target, list, false).expect("import without reminders");
+        let got = mine(&alice);
+        check(got.len() == 4 && got.iter().all(|e| !cal_extra::has_alerts(e)), "import: reminders dropped when unticked");
+        clean(&alice);
+
+        // G-102: an edge drag's resize, saved as the editor saves
+        let acc = alice.account_for(calendar::CAL);
+        let tz = crate::agent::local_tz();
+        let id = cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": format!("{tag}resize"), "title": "Resize probe", "start": "2030-06-11T10:00:00", "duration": "PT1H",
+            "timeZone": tz, "calendarIds": {calendar::server_ref(&alice, &target).1: true}}), false).expect("event");
+        let l = calendar::fetch_all(&alice).unwrap();
+        let ev = l.events.iter().find(|e| e["id"] == id.as_str()).cloned().expect("read back");
+        let at = |h: u32, m: u32| chrono::NaiveDate::from_ymd_opt(2030, 6, 11).unwrap().and_hms_opt(h, m, 0).unwrap();
+        let out = Shell::cal_resized(&ev, ev["id"].as_str().unwrap(), at(10, 0), at(11, 30), &l.cals, &["alice@barbican.test".into()]);
+        run_save(&alice, &out, Some(&ev), 2).expect("resized");
+        let back = calendar::fetch_all(&alice).unwrap().events.into_iter().find(|e| e["id"] == id.as_str()).unwrap();
+        check(back["duration"] == "PT1H30M" && back["start"] == "2030-06-11T10:00:00", &format!("resize: now {} for {}", back["start"], back["duration"]));
+        clean(&alice);
+
+        // G-002: a cancellation from the organiser (alice) removes bob's copy, telling nobody
+        let bacc = bob.account_for(calendar::CAL);
+        let bcal = calendar::server_ref(&bob, &default_cal(&bob)).1;
+        let uid = format!("{tag}cancel");
+        let people = json!({"a": {"@type": "Participant", "name": "Alice", "email": "alice@barbican.test", "calendarAddress": "mailto:alice@barbican.test", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "b": {"@type": "Participant", "name": "Bob", "email": "bob@barbican.test", "calendarAddress": "mailto:bob@barbican.test", "roles": {"attendee": true}, "participationStatus": "needs-action"}});
+        let made = cal_editor::create(&bob, &bacc, json!({"@type": "Event", "uid": uid, "title": "Cancel probe", "start": "2030-06-12T10:00:00", "duration": "PT1H", "timeZone": tz,
+            "calendarIds": {bcal.clone(): true}, "participants": people, "organizerCalendarAddress": "mailto:alice@barbican.test"}), false);
+        eprintln!("  bob's copy: {made:?}");
+        let cancel = json!({"uid": uid, "title": "Cancel probe", "start": "2030-06-12T10:00:00", "sequence": 1, "method": "cancel"});
+        let wrong = crate::invite::remove_cancelled(&bob, &cancel, Some("mallory@barbican.test"));
+        check(wrong.is_err() && !mine(&bob).is_empty(), &format!("cancel: not from the organiser is refused ({wrong:?})"));
+        let r = crate::invite::remove_cancelled(&bob, &cancel, Some("alice@barbican.test"));
+        check(r.is_ok() && mine(&bob).is_empty(), &format!("cancel: removed from bob's calendar ({r:?})"));
+        let again = crate::invite::remove_cancelled(&bob, &cancel, Some("alice@barbican.test"));
+        check(again.as_ref().err().map(String::as_str) == Some(crate::invite::ERR_GONE), &format!("cancel: a second removal says it is gone ({again:?})"));
+        clean(&bob);
+
+        // G-001: bob proposes another time for alice's meeting; alice applies it
+        let uid = format!("{tag}counter");
+        cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": uid, "title": "Counter probe", "start": "2030-06-13T10:00:00", "duration": "PT1H", "timeZone": tz,
+            "calendarIds": {calendar::server_ref(&alice, &target).1: true}, "participants": people}), false).expect("alice's meeting");
+        let counter = json!({"uid": uid, "title": "Counter probe", "start": "2030-06-13T14:00:00", "duration": "PT1H", "timeZone": tz, "participants": people});
+        let r = crate::invite::apply_proposal(&alice, &counter, Some("bob@barbican.test"), &["alice@barbican.test".into()], &tz);
+        let back = mine(&alice);
+        check(r.is_ok() && back.first().is_some_and(|e| e["start"] == "2030-06-13T14:00:00"), &format!("counter: applied ({r:?}), start now {:?}", back.first().map(|e| e["start"].clone())));
+        let r = crate::invite::apply_proposal(&alice, &counter, Some("bob@barbican.test"), &["alice@barbican.test".into()], &tz);
+        check(r.is_err(), &format!("counter: applying again has nothing to change ({r:?})"));
+        clean(&alice);
+        clean(&bob);
+
+        // G-006: local and LAN feeds are refused before anything is made or fetched
+        let cals_before = calendar::fetch_all(&alice).unwrap().cals.len();
+        for feed in ["webcal://127.0.0.1:18090/feed.ics", "http://localhost/feed.ics", "https://192.168.1.3/cal.ics", "webcals://printer.local/x.ics"] {
+            let r = cal_extra::save_subscription(&alice, "", feed, "Guard probe", "#3b82f6", 60);
+            check(r.is_err(), &format!("webcal: {feed} refused ({r:?})"));
+        }
+        let sub = json!({"url": "http://127.0.0.1:18090/feed.ics", "calendarId": target});
+        let r = cal_extra::refresh_feed(&alice, &sub);
+        check(r.is_err(), &format!("webcal: a stored local feed is refused on refresh too ({r:?})"));
+        check(calendar::fetch_all(&alice).unwrap().cals.len() == cals_before, "webcal: no calendar was made");
+
+        // G-100: bob's reminders ring while alice is the session (bob's own runner)
+        let now = chrono::Utc::now().timestamp_millis();
+        let start = chrono::Local::now().naive_local() + chrono::Duration::minutes(10);
+        cal_editor::create(&bob, &bacc, json!({"@type": "Event", "uid": format!("{tag}remind"), "title": "Reminder probe", "start": start.format("%Y-%m-%dT%H:%M:00").to_string(), "duration": "PT30M",
+            "timeZone": tz, "calendarIds": {bcal: true}, "alerts": {"r1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT11M"}, "action": "display"}}}), false).expect("bob's event");
+        let mut runner = crate::reminders::Runner::start(&bob).expect("bob has calendars");
+        let job = runner.fetch_job(now, true);
+        let res = crate::reminders::fetch_events(&bob, job.from, job.now, job.far_due);
+        check(runner.fetched(job, res, now), "reminders: bob's events read");
+        let tick = runner.tick(chrono::Utc::now().timestamp_millis(), true, true);
+        let rang = tick.show.iter().chain(tick.missed.iter()).any(|d| d.title == "Reminder probe");
+        check(rang, &format!("reminders: bob's reminder rings ({} shown, {} missed)", tick.show.len(), tick.missed.len()));
+        clean(&bob);
+        // the applied proposal went to bob (@barbican.test) as an update: Stalwart adds it to his
+        // calendar and his Inbox a moment later; both go too
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        clean(&bob);
+        let r = bob.call(json!([["Email/query", {"accountId": bob.account, "filter": {"subject": "Counter probe"}}, "q"]])).unwrap();
+        let ids: Vec<Value> = r[0][1]["ids"].as_array().cloned().unwrap_or_default();
+        if !ids.is_empty() { let _ = bob.call(json!([["Email/set", {"accountId": bob.account, "destroy": ids}, "d"]])); }
+        eprintln!("  removed {} update mail(s) of the test from bob's Inbox", ids.len());
+        check(mine(&alice).is_empty() && mine(&bob).is_empty(), "clean: nothing of the test is left");
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     #[test]
     fn a_patch_with_paths_reaches_into_the_event() {
         let mut e = json!({"id": "a", "title": "T", "recurrenceOverrides": {"2026-11-02T09:00:00": {"title": "x"}}});

@@ -380,8 +380,10 @@ impl Dlg {
         self.hits.push((DHit::Ok, save));
     }
 
+    /// A refusal or failure, in at most two lines under the form.
     fn error_line(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, e: &str, m: &Metrics) {
-        p.text(Face::Ui, m.text_small, x, y, e, if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger }, w);
+        let ink = if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger };
+        for (i, l) in wrap(p, m.text_small, e, w).iter().take(2).enumerate() { p.text(Face::Ui, m.text_small, x, y + i as f32 * 17.0, l, ink, w); }
     }
 
     fn draw_import(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics) {
@@ -389,7 +391,7 @@ impl Dlg {
         let shown = d.rows.len().clamp(1, LIST_ROWS);
         let list_h = shown as f32 * ROW + 2.0;
         let alerts = !d.alerts.is_empty();
-        let body_h = 76.0 + list_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 24.0 } else { 0.0 } + 20.0;
+        let body_h = 76.0 + list_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 42.0 } else { 0.0 } + 20.0;
         let (card, foot) = self.card(p, pal, win, IMPORT_W, body_h);
         let Dialog::Import(d) = &self.d else { return };
         let x = card.x + overlay::DIALOG_PAD;
@@ -453,7 +455,7 @@ impl Dlg {
         let Dialog::Subscribe(s) = &self.d else { return };
         let warn = crate::cal_extra::url_warning(s.url.text());
         let warn_h = if warn.is_empty() { 0.0 } else { 8.0 + 52.0 };
-        let body_h = 92.0 + 18.0 + ROW + warn_h + 16.0 + 18.0 + ROW + 16.0 + 18.0 + 28.0 + 16.0 + 18.0 + ROW + if s.error.is_some() { 26.0 } else { 0.0 } + 20.0;
+        let body_h = 92.0 + 18.0 + ROW + warn_h + 16.0 + 18.0 + ROW + 16.0 + 18.0 + 28.0 + 16.0 + 18.0 + ROW + if s.error.is_some() { 42.0 } else { 0.0 } + 20.0;
         let edit = !s.id.is_empty();
         let (card, foot) = self.card(p, pal, win, SUB_W, body_h);
         let x = card.x + overlay::DIALOG_PAD;
@@ -473,7 +475,9 @@ impl Dlg {
             // plain http: accepted, with the warning (Bulwark: the same words under the field)
             y += 8.0;
             let wr = Rect::new(x, y, w, 52.0);
-            p.frame(wr, 6.0, pal.warn_bg, mix(pal.warn_bg, pal.warn, 0.45));
+            // the mock's --warning-fill and --warning-line (as `states::offline_bar`)
+            let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
+            p.frame(wr, 6.0, fill, mix(pal.warn, fill, 0.45));
             p.icon(icons::WARN, 16.0, wr.x + 18.0, wr.y + 17.0, pal.warn);
             let lines = wrap(p, m.text_small, warn, wr.w - 46.0);
             for (i, l) in lines.iter().take(2).enumerate() { p.text(Face::Ui, m.text_small, wr.x + 34.0, wr.y + 17.0 + i as f32 * 17.0, l, pal.text, wr.w - 42.0); }

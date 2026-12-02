@@ -1687,7 +1687,9 @@ impl Page {
     }
 
     fn draw_menu(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
-        let Some(menu) = self.menu.clone() else { return };
+        let Some(mut menu) = self.menu.clone() else { return };
+        // under the More button as drawn this frame (a menu opened before a draw, or a resize since)
+        if let Some(r) = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r) { menu.anchor = r; }
         let w = menu.items.iter().map(|(l, _)| p.measure(Face::Ui, 13.5, l)).fold(120.0f32, f32::max) + 32.0;
         let h = menu.items.len() as f32 * 32.0 + 8.0;
         let x = (menu.anchor.right() - w).max(8.0);
