@@ -280,7 +280,7 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
             let key = scoped(&scope, &p.key);
             SLOTS.with(|s| matches!(s.borrow().get(&key), Some(Slot::Answer(None, end)) if *end > Instant::now()))
         });
-        let auth = if (sender.fail_hint && (contact.is_some() || web && access.prefs.gravatar))
+        let auth = if (sender.fail_hint && (contact.is_some() || web))
             || (sender.pass_hint && web && access.prefs.favicons && contact_missing)
         {
             let c = owner?;
@@ -330,9 +330,8 @@ fn get_with(
     contact: impl FnOnce() -> Option<(ContactPhoto, Option<Arc<crate::jmap::Client>>)>,
     start: impl Fn(String, Source) -> bool, scope: &str,
 ) -> Option<Pic> {
-    if !eligible(sender, access) { return None; }
-    let failed = sender.failed_dmarc || auth.is_some_and(|a| a.failed_dmarc);
-    if let Some((photo, client)) = (!failed).then(contact).flatten() {
+    if !eligible(sender, access) || sender.failed_dmarc || auth.is_some_and(|a| a.failed_dmarc) { return None; }
+    if let Some((photo, client)) = contact() {
         let key = scoped(scope, &photo.key);
         match look(&key, || start(key.clone(), Source::Contact(photo, client))) {
             Look::Ready(pic) => return Some(pic),
@@ -342,8 +341,7 @@ fn get_with(
     }
     if contacts_loading || !access.web(&sender.email) { return None; }
     let brand = auth.and_then(|a| a.brand.as_deref()).or(sender.brand.as_deref());
-    let prefs = Prefs { gravatar: access.prefs.gravatar && !failed, ..access.prefs };
-    for key in candidates(&sender.email, brand, &prefs) {
+    for key in candidates(&sender.email, brand, &access.prefs) {
         let key = scoped(scope, &key);
         match look(&key, || start(key.clone(), Source::Web { demo: crate::ui::demo::enabled(), access: access.clone() })) {
             Look::Ready(pic) => return Some(pic),
@@ -1147,13 +1145,18 @@ mod tests {
     }
 
     #[test]
-    fn dmarc_failure_skips_the_contact_and_gravatar() {
+    fn dmarc_failure_uses_initials_even_with_a_cached_favicon() {
         let access = Arc::new(Access {
-            prefs: Prefs { gravatar: true, ..Prefs::default() },
+            prefs: Prefs { favicons: true, ..Prefs::default() },
             policy: crate::trust::ContentPolicy::Allow, trusted: vec![],
         });
-        let mut sender = Sender { email: "me@gmail.com".into(), failed_dmarc: true, ..Default::default() };
+        let mut sender = Sender { email: "billing@brand.example.test".into(), ..Default::default() };
+        let key = "fav:example.test";
+        let pic = Pic { image: Arc::new(image::RgbaImage::new(1, 1)), logo: true, brand_tip: None };
+        SLOTS.with(|s| s.borrow_mut().insert(key.into(), Slot::Answer(Some(pic), Instant::now() + POSITIVE_TTL)));
         let never = |_, _| panic!("DMARC failed");
+        assert!(get_with(&sender, None, &access, false, || None, never, "").is_some());
+        sender.failed_dmarc = true;
         let contact = || panic!("contact cannot vouch for a sender with failed DMARC");
         assert!(get_with(&sender, None, &access, false, contact, never, "").is_none());
         sender.failed_dmarc = false;
