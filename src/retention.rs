@@ -122,6 +122,17 @@ pub fn set_consent(account: Option<&str>, role: &str, days: Option<i64>) {
     *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
 }
 
+/// The folders whose days are 0 (or not set) and that still hold a yes: those answers go.
+pub fn yes_to_forget(prefs: &crate::settings::Settings, consent: &Consent) -> Vec<&'static str> {
+    ROLES.iter().map(|r| r.0).filter(|role| days_for(prefs, role) == 0 && consent.keys().any(|k| k.ends_with(&format!("|{role}")))).collect()
+}
+
+/// After any save of the settings (the page, settings sync, an import, a reset): a folder whose
+/// days went to 0 loses every account's yes, so a later value, even the same number, asks again.
+pub fn settings_saved(prefs: &crate::settings::Settings) {
+    for role in yes_to_forget(prefs, &consent()) { set_consent(None, role, None); }
+}
+
 /// The days deletion is on for `role` of `account`: the setting's, when the user said yes to
 /// exactly them for this account here. A setting alone (synced, imported), or another
 /// account's yes, is never enough.
@@ -349,19 +360,20 @@ struct Looking;
 impl Drop for Looking { fn drop(&mut self) { LOOKING.store(false, Ordering::SeqCst); } }
 
 /// Why a look did not run.
-pub const CLOCK_REFUSED: &str = "Trash and Spam retention waits: this computer's clock is behind its last look or ahead of the mail server's.";
+pub const CLOCK_REFUSED: &str = "Trash and Spam retention is paused: this computer's clock is behind or ahead of the mail server's, or the server did not say its time. Nothing is deleted until they agree.";
 
 /// Brings the record up to date for each folder with days set, and finds what is due where the
-/// user turned deletion on (blocking: a worker). Nothing when another look runs. Folders with
-/// no days set drop their record.
+/// user turned deletion on (blocking: a worker). Nothing when another look runs. Only folders
+/// this account said yes to at the current days are looked at (nothing is asked of the server
+/// otherwise); the others drop their record, so turned on later, every message starts then.
 pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Vec<Plan>, String> {
     if LOOKING.swap(true, Ordering::SeqCst) { return Ok(vec![]); }
     let _looking = Looking;
     let account = c.state_key();
     let mut l = load(&account);
     let before = l.clone();
-    // nothing set: no records kept (set again, every message starts from then)
-    if ROLES.iter().all(|r| days_for(prefs, r.0) == 0) {
+    // no folder on for this account: no records kept, no request, no clock question
+    if ROLES.iter().all(|r| enabled(prefs, consent, &account, r.0).is_none()) {
         l = Ledger::default();
         if l != before { save(&account, &l); }
         return Ok(vec![]);
@@ -374,14 +386,14 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent:
     let mut plans = vec![];
     let mut keep: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     for (role, _, name) in ROLES {
-        let days = days_for(prefs, role);
-        let Some(folder) = roles.get(role).filter(|_| days > 0) else { continue };
+        let Some(days) = enabled(prefs, consent, &account, role) else { continue };
+        let Some(folder) = roles.get(role) else { continue };
         let key = seen_key(role, folder);
         let mut seen = l.seen.remove(&key).unwrap_or_default();
         let ids = folder_ids(c, folder)?;
         restart_changed(&mut seen, changed.as_ref(), now);
         note_seen(&mut seen, &ids, now);
-        if enabled(prefs, consent, &account, role) == Some(days) {
+        {
             let due: Vec<String> = ids.iter().filter(|i| seen.get(*i).is_some_and(|t| *t <= now - days * DAY)).cloned().collect();
             if !due.is_empty() {
                 let picked = select(&read(c, &due)?.0, folder, &seen, days, now);
@@ -536,6 +548,43 @@ mod tests {
         assert!(!clock_ok(NOW - DAY, None, Some(NOW)), "behind: first-seen stamps would look older");
         assert!(clock_ok(NOW - CLOCK_SLACK, None, Some(NOW)));
         assert!(!clock_ok(NOW - CLOCK_SLACK - 1, None, Some(NOW)));
+    }
+
+    #[test]
+    fn without_a_yes_for_these_days_nothing_is_asked_of_the_server() {
+        let _s = serial();
+        let log = std::sync::Arc::new(Mutex::new(vec![]));
+        let c = server_of("u6", log.clone(), false);
+        let account = c.state_key();
+        // a value that only came by sync (no yes), with the clock off and no server time: no
+        // request, no records, and no "clock" status to show
+        c.set_server_now(None);
+        let p = prefs(&[("retentionTrashDays", 30), ("retentionJunkDays", 7)]);
+        assert_eq!(scan(&c, &p, &Consent::new(), NOW), Ok(vec![]));
+        // a yes for other days, or another account's, is no yes
+        assert_eq!(scan(&c, &p, &yes_for(&account, &[("trash", 14)]), NOW), Ok(vec![]));
+        assert_eq!(scan(&c, &p, &yes_for("someone else", &[("trash", 30)]), NOW), Ok(vec![]));
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!file_for(&account).exists());
+        // with this account's yes the clock matters again
+        assert_eq!(scan(&c, &p, &yes_for(&account, &[("trash", 30)]), NOW).unwrap_err(), CLOCK_REFUSED);
+    }
+
+    #[test]
+    fn days_going_to_zero_from_anywhere_forget_every_yes() {
+        let (a, b) = ("acct-a", "acct-b");
+        let yes = yes_for(a, &[("trash", 30), ("junk", 7)]).into_iter().chain(yes_for(b, &[("trash", 30)])).collect::<Consent>();
+        // Trash went to 0 (sync, import, reset, the page): both accounts' Trash yes go; Spam stays
+        assert_eq!(yes_to_forget(&prefs(&[("retentionJunkDays", 7)]), &yes), ["trash"]);
+        assert_eq!(yes_to_forget(&prefs(&[("retentionTrashDays", 0), ("retentionJunkDays", 0)]), &yes), ["trash", "junk"]);
+        assert!(yes_to_forget(&prefs(&[("retentionTrashDays", 30), ("retentionJunkDays", 7)]), &yes).is_empty());
+        assert!(yes_to_forget(&prefs(&[]), &Consent::new()).is_empty());
+        // what every save of the settings runs (`Settings::save`): the stored yes is gone, so the
+        // same number later asks again
+        set_consent(Some(a), "trash", Some(30));
+        settings_saved(&prefs(&[]));
+        assert!(!consent().contains_key(&consent_key(a, "trash")));
+        assert_eq!(enabled(&prefs(&[("retentionTrashDays", 30)]), &consent(), a, "trash"), None);
     }
 
     #[test]
@@ -740,10 +789,10 @@ mod tests {
         let account = c.state_key();
         let yes = yes_for(&account, &[("trash", 1), ("junk", 1)]);
         let _ = std::fs::remove_file(file_for(&account));
+        // without the user's yes nothing is ever planned (or recorded)
+        assert!(scan(&c, &p, &Consent::new(), now).unwrap().is_empty());
         // the first look sees them now: nothing is due, whatever their dates
         assert!(scan(&c, &p, &yes, now).unwrap().is_empty());
-        // without the user's yes nothing is ever planned
-        assert!(scan(&c, &p, &Consent::new(), now).unwrap().is_empty());
         // as if mdmail had first seen them two days ago
         {
             let mut l = load(&account);

@@ -782,6 +782,9 @@ impl Settings {
         // the session's one read of the file comes first: it decides whether the file may be written
         let _ = fill(&cell, &p);
         let (seq, untrusted) = begin_save(&cell, p, std::sync::Arc::new(self.prefs.clone()));
+        // Trash / Spam retention set to 0 by any way (this page, sync, an import, a reset): every
+        // account's yes for that folder goes (`retention`)
+        crate::retention::settings_saved(self);
         #[cfg(test)]
         {
             let _ = untrusted;
