@@ -295,8 +295,12 @@ fn catch_all_identity(emails: &[String], received: &[String]) -> Option<(usize, 
 fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, match_mode: &str) -> Option<(usize, Option<(String, String)>)> {
     let emails: Vec<String> = ids.iter().map(|i| i["email"].as_str().unwrap_or("").trim().to_lowercase()).collect();
     if let Some((name, email)) = &r.draft_from {
-        // a draft keeps its sender: the identity with that address, else a From override
-        return match reply_identity(ids, std::slice::from_ref(email)).filter(|&i| emails[i] == email.trim().to_lowercase()) {
+        // a draft keeps its sender: the identity with that name and address (two identities may
+        // share an address), else the one with that address, else a From override
+        let want = email.trim().to_lowercase();
+        let named = ids.iter().position(|i| i["email"].as_str().unwrap_or("").trim().to_lowercase() == want && i["name"].as_str().unwrap_or("").trim() == name.trim());
+        if let Some(i) = named.filter(|_| !name.trim().is_empty()) { return Some((i, None)); }
+        return match reply_identity(ids, std::slice::from_ref(email)).filter(|&i| emails[i] == want) {
             Some(i) => Some((i, None)),
             None if email.contains('@') => {
                 let anchor = emails.iter().position(|e| domain_of(e) == domain_of(email)).unwrap_or(0);
@@ -447,11 +451,17 @@ pub fn from_override_start(from_index: i32) -> (String, String) {
     }
 }
 
-/// A new composer: forget the previous one's state (the identity list stays) and its confirmed
+/// A new composer: forget the previous one's state (the identity list stays: its addresses, ids,
+/// names and signatures together, so an identity is found again by its id) and its confirmed
 /// send warnings. Autosave is reset by the caller (`autosave::reset_leftover` when a save is
 /// still in flight).
 pub fn reset() {
-    ST.with(|s| { let ids = s.borrow().identities.clone(); *s.borrow_mut() = State { identities: ids, ..Default::default() }; });
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let keep = (std::mem::take(&mut s.identities), std::mem::take(&mut s.identity_ids), std::mem::take(&mut s.identity_names), std::mem::take(&mut s.signatures));
+        *s = State::default();
+        (s.identities, s.identity_ids, s.identity_names, s.signatures) = keep;
+    });
     clear_acks();
     rte::set_doc(Doc::default());
 }
@@ -738,7 +748,7 @@ pub fn content_key(f: &Fields) -> u64 {
     let o = outgoing(f);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
-    (&o.from_override, &o.sub_address).hash(&mut h);
+    (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
     (&o.keywords, o.read_receipt, o.priority).hash(&mut h);
     h.finish()
@@ -1867,6 +1877,55 @@ mod parked_state_tests {
         let b = cheap_key(&f);
         assert_ne!(a, b);
         rte::set_doc(rte::model::Doc::default());
+    }
+
+    /// A composer opened and closed earlier this session leaves the identity list read; a
+    /// recovered draft restored then finds its identity by id (not by its old place): `reset`
+    /// kept the ids with the addresses.
+    #[test]
+    fn a_restore_after_an_earlier_composer_finds_the_identity_by_id() {
+        let ids = vec![
+            serde_json::json!({"id": "n", "name": "New", "email": "alice@x.test"}),
+            serde_json::json!({"id": "b", "name": "Alice Test", "email": "alice@x.test"}),
+            serde_json::json!({"id": "c", "name": "Alice Sales", "email": "alice@x.test"}),
+        ];
+        set_identities("nobody@login.test", "", &ids, &ReplyFrom::default());
+        reset();
+        assert_eq!(ST.with(|s| s.borrow().identity_ids.len()), 3, "reset keeps the ids with the list");
+        set_recovered(Recovered { in_reply_to: vec![], references: vec![], answering: None, forwarding: false, attachments: vec![], draft_id: None });
+        let i = identity_by("c", "alice@x.test").unwrap();
+        assert_eq!(identity_id_at(i), "c");
+        assert_eq!(from_list()[i], "Alice Sales <alice@x.test>");
+        reset();
+        clear_identities();
+    }
+
+    /// Switching between two identities that share an address is an edit (autosave, Close and
+    /// parking see it), and a reopened draft takes the identity named in its From.
+    #[test]
+    fn two_identities_on_one_address_are_told_apart() {
+        let ids = vec![
+            serde_json::json!({"id": "b", "name": "Alice Test", "email": "alice@x.test"}),
+            serde_json::json!({"id": "c", "name": "Alice Sales", "email": "alice@x.test"}),
+        ];
+        reset();
+        set_identities("nobody@login.test", "", &ids, &ReplyFrom::default());
+        let test = identity_by("b", "").unwrap();
+        let sales = identity_by("c", "").unwrap();
+        let f = |i: usize| Fields { to: "bob@x.test".into(), from_index: i as i32, ..Default::default() };
+        assert_ne!(content_key(&f(test)), content_key(&f(sales)), "the identity is part of the content");
+        // reopening a draft written as Alice Sales: that identity, not the first on the address
+        let reply = ReplyFrom { draft_from: Some(("Alice Sales".into(), "alice@x.test".into())), ..Default::default() };
+        let (idx, over) = set_identities("nobody@login.test", "", &ids, &reply);
+        assert_eq!(identity_id_at(idx), "c");
+        assert!(over.is_none());
+        let reply = ReplyFrom { draft_from: Some(("Alice Test".into(), "alice@x.test".into())), ..Default::default() };
+        assert_eq!(identity_id_at(set_identities("nobody@login.test", "", &ids, &reply).0), "b");
+        // a name no identity has: the first with the address, as before
+        let reply = ReplyFrom { draft_from: Some(("Someone".into(), "alice@x.test".into())), ..Default::default() };
+        assert!(set_identities("nobody@login.test", "", &ids, &reply).1.is_none());
+        reset();
+        clear_identities();
     }
 
     /// A recovered draft's state: its threading, files and draft id, the identities kept.

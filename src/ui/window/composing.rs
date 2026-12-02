@@ -403,13 +403,15 @@ impl Shell {
 
     fn identities_loaded(&mut self, _cx: &mut Cx<'_, Msg>, login: &str, base: &str, ids: &[serde_json::Value], reply: &compose::ReplyFrom) {
         if self.composer.is_none() { return; }
-        let (idx, over) = compose::set_identities(login, base, ids, reply);
+        // whether anything was typed, judged before the list arrives (the identity is part of the
+        // content, so filling the list would itself look like an edit)
         let unedited = {
             let k = self.composer.as_mut().unwrap();
             k.sync_body();
             let f = k.saved_form();
             crate::autosave::unedited(compose::content_key(&f))
         };
+        let (idx, over) = compose::set_identities(login, base, ids, reply);
         let Some(k) = self.composer.as_mut() else { return };
         // what the user picked meanwhile (or a parked or recovered draft had) stays, by its address
         keep_chosen_from(k, idx);
@@ -421,6 +423,11 @@ impl Shell {
         // the signature goes in while nothing is typed (it does not count as an edit)
         if unedited && compose::apply_signature(idx as i32) {
             k.reload_body();
+        }
+        // nor does the identity the system just settled (its id is part of the content): a draft
+        // reopened unchanged is not saved again
+        if unedited {
+            k.sync_body();
             let f = k.saved_form();
             crate::autosave::rebase(compose::content_key(&f));
         }

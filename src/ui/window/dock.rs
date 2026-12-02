@@ -273,6 +273,9 @@ impl Shell {
         // picked stays (`identities_loaded` keeps a chosen one)
         if matches!(self.session, Session::Live { .. } | Session::Demo { .. }) && compose::from_list().is_empty() {
             self.load_identities(s.reply.unwrap_or_default());
+        } else if let Some(k) = self.composer.as_mut() {
+            // the list it holds may not be the one it was parked with: the kept From by id/address
+            if !k.from_addr.is_empty() || !k.from_id.is_empty() { super::composing::keep_chosen_from(k, 0); }
         }
         self.dock.rec_written = self.composer.as_ref().map(|k| k.recovery.clone()).filter(|r| !r.is_empty());
         self.dock.rec_key = 0;
@@ -425,6 +428,8 @@ impl Shell {
             comp.from_chosen = !e.from.is_empty();
             comp.from_addr = e.from.clone();
             comp.from_id = e.from_id.clone();
+            // a list read earlier this session (a composer opened before): its place in it now
+            if !compose::from_list().is_empty() { super::composing::keep_chosen_from(&mut comp, 0); }
             // a generation no composer has (only uploads look slots up by it)
             comp.gen = u64::MAX - self.dock.seq;
             comp.body_dirty = true;
