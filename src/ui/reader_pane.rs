@@ -516,8 +516,10 @@ pub struct Reader {
     /// In a conversation the open message's page is as tall as itself: how far its top is
     /// scrolled out above the view.
     pub page_top: f32,
-    /// The other cards' pages this frame.
+    /// The other cards' pages this frame, and the width a card's page has (a page out of view is
+    /// kept at that width, so it lays out and measures as it will show).
     pub card_slots: Vec<CardSlot>,
+    pub card_page_w: f32,
     /// The cards' pages show their stills (a popup over them, a screenshot).
     pub card_stills: bool,
     /// The card whose text is being selected (None: the open message's).
@@ -580,6 +582,7 @@ impl Reader {
             conv_hidden: String::new(),
             page_top: 0.0,
             card_slots: Vec::new(),
+            card_page_w: 0.0,
             card_stills: false,
             sel_card: None,
             reveal_new: None,
@@ -1433,6 +1436,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
     }
     let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused };
+    rd.card_page_w = bw + WEB_MARGIN;
     // the cards above the open message's
     // only the lines that reach the view are drawn (a long conversation; their places are known)
     let seen = |(y, h): (f32, f32)| y + h >= oy - 40.0 && y <= oy + view.h + 40.0;

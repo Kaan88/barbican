@@ -20,6 +20,9 @@ use std::collections::HashMap;
 /// The most card pages alive at once (an expanded card past that shows its text).
 pub(super) const POOL_MAX: usize = 6;
 
+/// How long a conversation is open before a spare card page is made.
+const SPARE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// The most card bodies fetched at once.
 const LOADS_MAX: usize = 3;
 
@@ -82,6 +85,8 @@ pub struct Pool {
     /// brings them in collapsed and without scrolling.
     away_for: Option<String>,
     quiet_merge: bool,
+    /// When a spare card page may be made (a moment after the conversation opened).
+    spare_after: Option<std::time::Instant>,
     /// Delayed read marks: (card, when).
     marks: Vec<(String, std::time::Instant)>,
     /// The conversation is being fetched again (live), and another refresh was asked meanwhile.
@@ -170,6 +175,7 @@ impl Shell {
         self.reader.anchor = None;
         self.rx.cards.to_mark.clear();
         self.rx.cards.unseen.clear();
+        self.rx.cards.spare_after = None;
         // not seen (the window hidden): the cards other than the list's message wait collapsed
         if !self.conv_seen(cx) {
             let main = self.reader.conv.as_ref().map(|c| c.main).unwrap_or(0);
@@ -931,6 +937,17 @@ impl Shell {
         let c = &self.rx.cards;
         if c.moving || c.error.is_some() || c.webs.len() >= POOL_MAX || c.webs.iter().any(|w| w.owner.is_none()) { return; }
         if !self.reader.is_ready() || !self.cards_web_ok() { return; }
+        // never while another page is still starting (making a WebView2 then blocked the window
+        // for seconds, live): the reader's own page and every card page have their shell, and the
+        // conversation has been open a moment
+        if (self.web.is_some() && !self.rx.shell_ready) || c.webs.iter().any(|w| !w.shell) { return; }
+        let now = cx.now();
+        let since = *self.rx.cards.spare_after.get_or_insert(now + SPARE_WAIT);
+        if now < since {
+            // (the marks' timer wakes the window for it, unless a mark is due sooner)
+            if self.rx.cards.marks.iter().all(|(_, at)| *at > since) { self.timers.arm_in(Timer::ConvMark, now, since - now); }
+            return;
+        }
         self.new_card_web(cx);
     }
 
@@ -963,7 +980,13 @@ impl Shell {
                 }
                 // alive off screen while the conversation shows (it keeps its height); hidden
                 // while the reader is not shown (another view), and with nothing to show
-                (None, Some(_)) if on => { w.web.place(cx, Rect::new(0.0, 0.0, 100.0, 100.0), Place::Parked); Place::Parked }
+                // (at the width its card gives it: laid out at another width it would measure wrong)
+                (None, Some(o)) if on => {
+                    let h = self.reader.cards.get(o).and_then(|b| b.page_h).unwrap_or(400.0).clamp(100.0, 4000.0);
+                    let wd = if self.reader.card_page_w > 40.0 { self.reader.card_page_w } else { 500.0 };
+                    w.web.place(cx, Rect::new(0.0, 0.0, wd, h), Place::Parked);
+                    Place::Parked
+                }
                 _ => { w.web.place(cx, Rect::default(), Place::Hidden); Place::Hidden }
             };
             w.place = Some(place);
@@ -1086,6 +1109,13 @@ impl Shell {
                 }
             }
             ("all", _) => { self.conv_all(cx, true); "ok".into() }
+            // card N's Reply button
+            ("reply", n) => match n.trim().parse::<usize>() {
+                Ok(i) => { self.card_answer(cx, Kind::Reply, i); "ok".into() }
+                Err(_) => "usage: thread reply N".into(),
+            },
+            // the conversation's keyboard state (the ring) for the probes
+            ("ring", _) => json!({"on": self.reader.kb_focus, "card": self.ring_card().map(|(i, _)| i)}).to_string(),
             ("none", _) => { self.conv_all(cx, false); "ok".into() }
             ("key", k) => {
                 let name = match k { "enter" => KeyName::Enter, s if s.chars().count() == 1 => KeyName::Char(s.chars().next().unwrap_or(' ')), _ => return "usage: thread key j|k|n|p|o|enter|;|:".into() };

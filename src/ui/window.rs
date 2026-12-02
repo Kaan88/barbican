@@ -2000,6 +2000,14 @@ impl Shell {
         self.mlist.sel.select_only(r);
     }
 
+    /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
+    /// makes the reader the focused part and takes the conversation's ring away.
+    pub(super) fn child_focus(&mut self, cx: &mut Cx<'_, Msg>, into: bool) {
+        self.rx.web_focus = into;
+        if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
+        cx.request_redraw_all();
+    }
+
     /// Keys in the reader: Ctrl+C copies the selected text, Ctrl+A selects it all, the
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
@@ -3348,12 +3356,7 @@ impl App for Shell {
                     _ => {}
                 }
             }
-            Event::ChildFocus(child) => {
-                self.rx.web_focus = child.is_some();
-                // a click into a page: the keyboard is the page's, the conversation's ring goes
-                if child.is_some() { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
-                cx.request_redraw_all();
-            }
+            Event::ChildFocus(child) => self.child_focus(cx, child.is_some()),
             Event::Release { x, y, button: Button::Left } => {
                 if self.side.release() | self.list.release() {
                     self.timers.arm(Timer::SaveLayout, cx.now());
@@ -3440,7 +3443,7 @@ impl App for Shell {
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
-            Some(Timer::ConvMark) => self.card_marks_due(cx),
+            Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
             Some(Timer::MarkRead) => {
                 if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
                     self.mark_read(cx, &id);
