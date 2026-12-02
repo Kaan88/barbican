@@ -1657,6 +1657,9 @@ impl Shell {
     /// A screenshot is asked for while the page is on screen: the painter has no page pixels,
     /// so WebView2's own picture is drawn in the slot first. False: nothing to wait for.
     pub(super) fn shot_waits(&mut self, path: PathBuf, reply: &Sender<String>) -> bool {
+        // The composer replaces the reader. Its menus must not make a screenshot wait
+        // on the reader's parked WebView.
+        if !self.reader_shown() { return false; }
         // the conversation's card pages too (`window/thread_web.rs`)
         let cards = self.card_shots_wait();
         let main = (self.reader.html && self.rx.place == Some(Place::Shown)) || (self.rx.covered && self.reader.html && self.reader.still.is_none());

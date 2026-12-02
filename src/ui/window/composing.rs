@@ -450,6 +450,10 @@ impl Shell {
             || settings::str_pref("mentionAddsRecipientTo", "to") == "off" { return; }
         match &self.session {
             Session::Live { client, .. } => {
+                if !client.has("urn:ietf:params:jmap:principals") {
+                    self.comp.mention_directory = Some(Vec::new());
+                    return;
+                }
                 let c = client.clone();
                 self.comp.mention_directory_loading = true;
                 std::thread::spawn(move || {
@@ -1062,7 +1066,7 @@ impl Shell {
                 self.compose_send(cx, Some(at));
             }
             DialogAction::PickTemplate(template) => {
-                let sender = compose::sender_name(&k.form());
+                let sender = k.sender_name();
                 let (names, values) = crate::tplflow::fill_values(&template, &sender);
                 if names.is_empty() {
                     self.composer_dialog_action(cx, DialogAction::Insert(template, values));

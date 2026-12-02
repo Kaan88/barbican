@@ -3,7 +3,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDate};
 use mdshared_ui::{
     controls::field::{self, FramedField},
     datepicker::{Calendar, CalendarHit, CalendarOutcome, Date},
-    gfx::{Face, Painter, Rect},
+    gfx::{mix, Face, Painter, Rect},
     host::{Button, Cx, Event},
     keys::KeyName,
     overlay,
@@ -260,7 +260,7 @@ impl Dialog {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, hc: bool) {
         let (title, height, action) = match &self.kind {
-            Kind::Schedule { .. } => ("Schedule send", 430.0, "Schedule send"),
+            Kind::Schedule { .. } => ("Schedule send", 482.0, "Schedule send"),
             Kind::Templates(_) => ("Templates", 360.0, ""),
             Kind::Fill(_) => ("Fill in template", 404.0, "Insert"),
             Kind::Save => ("Save as template", 190.0, "Save"),
@@ -278,19 +278,26 @@ impl Dialog {
         match &self.kind {
             Kind::Schedule { calendar, today, presets, selected, .. } => {
                 let (calendar, today, presets, selected) = (*calendar, *today, presets.clone(), *selected);
-                let left_w = (w - 22.0) / 2.0;
-                p.text(Face::Ui, 13.0, x, y + 1.0, "Pick when to send it.", pal.muted, left_w);
+                let left_w = (w - 22.0) * 0.537;
+                p.text(Face::Ui, 13.0, x, y + 6.0, "Pick when to send it.", pal.text, left_w);
                 for (i, (name, time, _)) in presets.iter().enumerate() {
-                    let r = Rect::new(x, y + 20.0 + i as f32 * 40.0, left_w, 40.0);
+                    let r = Rect::new(x, y + 27.0 + i as f32 * 42.0, left_w, 40.0);
                     self.row(p, pal, r, Control::Preset(i), name, time, selected == Some(i));
                 }
-                let custom = Rect::new(x, y + 20.0 + presets.len() as f32 * 40.0, left_w, 40.0);
-                self.row(p, pal, custom, Control::Custom, "Custom", "", selected.is_none());
+                let custom = Rect::new(x, y + 27.0 + presets.len() as f32 * 42.0, left_w, 40.0);
+                let date = self.fields[0].field.text();
+                let time = self.fields[1].field.text();
+                let detail = crate::schedule::parse_local(date, time).map(|at|
+                    crate::cal_fmt::DateFmt::current().stamp(at.naive_local(), false, true)
+                ).unwrap_or_default();
+                self.row(p, pal, custom, Control::Custom, "Custom", &detail, selected.is_none());
                 let cx = x + left_w + 20.0;
                 let right_w = w - left_w - 20.0;
-                self.month(p, pal, Rect::new(cx, y + 13.0, right_w, 230.0), calendar, today, hc);
-                self.draw_field(p, pal, 0, Rect::new(cx, y + 258.0, right_w * 0.55 - 4.0, 32.0), hc);
-                self.draw_field(p, pal, 1, Rect::new(cx + right_w * 0.55 + 4.0, y + 258.0, right_w * 0.45 - 4.0, 32.0), hc);
+                self.month(p, pal, Rect::new(cx, y + 29.0, right_w, 230.0), calendar, today, hc);
+                self.draw_field(p, pal, 0, Rect::new(cx, y + 284.0, right_w * 0.55 - 4.0, 32.0), hc);
+                self.draw_field(p, pal, 1, Rect::new(cx + right_w * 0.55 + 4.0, y + 284.0, right_w * 0.45 - 4.0, 32.0), hc);
+                let zone = if cfg!(windows) { "Windows" } else { "system" };
+                p.text(Face::Ui, 11.0, cx, y + 329.0, &format!("In the {zone} time zone"), pal.muted, right_w);
             }
             Kind::Templates(list) => {
                 match list {
@@ -357,7 +364,10 @@ impl Dialog {
     }
 
     fn row(&mut self, p: &mut Painter, pal: &Palette, r: Rect, c: Control, name: &str, detail: &str, selected: bool) {
-        if selected || self.hover == Some(c) { p.rbox(r, 6.0, if selected { pal.press } else { pal.hover }); }
+        if selected || self.hover == Some(c) {
+            p.rbox(r, 6.0, if selected { mix(pal.popup, pal.accent, 0.18) } else { pal.hover });
+            if selected { p.rbox(Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, pal.accent); }
+        }
         let clock = matches!(c, Control::Preset(_) | Control::Custom);
         let left = if clock {
             p.icon(icons::CLOCK, 14.0, r.x + 15.0, r.cy(), pal.muted);
@@ -386,18 +396,19 @@ impl Dialog {
             self.register(c, r, false);
         }
         for (i, day) in ["M", "T", "W", "T", "F", "S", "S"].into_iter().enumerate() {
-            p.text_center(Face::Ui, 11.0, Rect::new(grid.x + i as f32 * cell, grid.y + 28.0, cell, 22.0), day, pal.muted);
+            p.text_center(Face::Ui, 11.0, Rect::new(grid.x + i as f32 * cell, grid.y + 35.0, cell, 22.0), day, pal.muted);
         }
         self.stops.push(Control::Calendar);
         for (i, day) in cal.days(MONDAY).into_iter().enumerate() {
-            let r = Rect::new(grid.x + (i % 7) as f32 * cell, grid.y + 50.0 + (i / 7) as f32 * 30.0, cell, 28.0);
+            let r = Rect::new(grid.x + (i % 7) as f32 * cell, grid.y + 60.0 + (i / 7) as f32 * 30.0, cell, 28.0);
             let c = Control::CalendarHit(CalendarHit::Day(day));
             let selected = cal.selected() == Some(day);
             let inactive = day < today || day.month() != cal.shown().month();
             if selected || self.hover == Some(c) || day == today {
-                p.rbox(r.inset(1.0), 5.0, if selected { pal.accent } else { pal.hover });
+                let fill = if day == today { pal.accent } else if selected { mix(pal.popup, pal.accent, 0.20) } else { pal.hover };
+                p.rbox(Rect::new(r.cx() - 14.0, r.y, 28.0, 28.0), 14.0, fill);
             }
-            let ink = if selected { pal.on_accent } else if inactive { pal.muted } else { pal.text };
+            let ink = if day == today { pal.on_accent } else if inactive { pal.muted } else { pal.text };
             p.text_center(Face::Ui, 12.0, r, &day.day().to_string(), ink);
             if self.focus == Control::Calendar && day == cal.cursor() && (hc || self.keyboard) {
                 mdshared_ui::focus::draw_ring(p, pal, r, 5.0);

@@ -9,8 +9,9 @@
 //!
 //! U6b: To, Cc and Bcc are recipient chips with suggestions (`chips`, `recipients`: the committed
 //! list is a comma list, the field holds what is still typed), a find bar over the body (Ctrl+F)
-//! and a schedule arrow beside Send. Rich text and inline images wait for the toolkit (its text
-//! area is plain text only; PLAN.md U6b has the ask), so every composer is plain text.
+//! and a schedule arrow beside Send. The text area edits plain text. Inline images in
+//! reopened drafts use numbered markers and a preview strip, with their MIME parts kept
+//! for the next save or send.
 
 use super::icons;
 use super::metrics::{Colours, Metrics};
@@ -1721,6 +1722,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         c.update_spelling();
         let n = c.spell_issues.len();
         let label = match n {
+            0 if !crate::settings::bool_pref("spellCheck", true) => "Spelling underlines are off".into(),
             0 => "No spelling issues".into(),
             1 => "1 spelling issue".into(),
             _ => format!("{n} spelling issues"),

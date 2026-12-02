@@ -723,7 +723,8 @@ pub fn is_plain_draft(m: &Value) -> bool {
 pub fn composer_draft(m: &Value) -> bool {
     if is_plain_draft(m) { return true; }
     let html = cid_html(m);
-    rte::html::is_own_quote(&html) || !inline_parts(m, &html).is_empty()
+    rte::html::is_own_quote(&html)
+        || (!crate::reader::displayed_truncated(m) && !inline_parts(m, &html).is_empty())
 }
 
 fn draft_body(m: &Value) -> DraftBody {
