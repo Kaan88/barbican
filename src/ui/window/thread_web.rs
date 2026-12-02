@@ -132,7 +132,8 @@ pub(super) fn cards_of(open_id: &str, thread: &[Value]) -> (Vec<Card>, String) {
             draft: m["keywords"]["$draft"].as_bool() == Some(true),
             received: m["receivedAt"].as_str().unwrap_or("").to_string(),
             away: {
-                let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+                // in the card's own account (a unified row's folder ids are not the active one's)
+                let roles = mail::message_roles(&t.id, m);
                 !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk")
             },
             id: t.id, sender: t.sender, date: t.date, preview: t.preview, unread: t.unread && !t.current,
@@ -210,7 +211,7 @@ impl Shell {
         let (mut trash, mut junk) = (0usize, 0usize);
         let shown = thread.iter().filter(|m| {
             if m["id"] == real || m["id"] == open { return true; }
-            let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+            let roles = mail::message_roles(&crate::unified::same_source(open, m["id"].as_str().unwrap_or("")), m);
             let away = !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk");
             if away { if roles.iter().any(|r| r == "junk") { junk += 1; } else { trash += 1; } }
             !away

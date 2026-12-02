@@ -212,8 +212,12 @@ pub fn pick_identity<'a>(identities: &'a [Value], m: &Value) -> Option<&'a Value
     identities.iter().find(|i| i["email"].as_str().is_some_and(|e| rcpts.contains(&e.to_lowercase()))).or(identities.first())
 }
 
-/// Send the receipt for `m` and flag it `$MDNSent`. Errors name the failing step.
-pub fn send(c: &crate::jmap::Client, m: &Value, automatic: bool) -> Result<(), String> {
+/// Send the receipt for `m` and flag it `$MDNSent`. Errors name the failing step. `c` is the login
+/// the message came to (its identities, its Sent folder and submission); `owner` the client of
+/// the account the message is in (`c` itself, or `c` scoped to a shared account): the flag goes
+/// there, on that message, never on the same id in another account.
+pub fn send(c: &crate::jmap::Client, owner: &crate::jmap::Client, m: &Value, automatic: bool) -> Result<(), String> {
+    if crate::reader::login_of(c) != crate::reader::login_of(owner) { return Err("The receipt would go out from another login than the message's.".into()); }
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
     let to = requested_by(&headers).ok_or("The message asks for no receipt.")?;
     let identities = c.identities()?;
@@ -251,9 +255,11 @@ pub fn send(c: &crate::jmap::Client, m: &Value, automatic: bool) -> Result<(), S
     }
     // the receipt is out; failing to flag that must not read as a failed send, but it is
     // remembered for this run so the message does not ask (or auto-send) again
-    let id = crate::unified::real_id(m["id"].as_str().unwrap_or("")).to_string();
-    mark_sent(&id);
-    if let Err(e) = c.set_keyword(&[id], "$mdnsent", true) { eprintln!("read receipt sent, $MDNSent not set: {e}"); }
+    let listed = m["id"].as_str().unwrap_or("");
+    let id = crate::unified::real_id(listed).to_string();
+    // remembered under the id the reader asks with (a unified row's own)
+    mark_sent(listed);
+    if let Err(e) = owner.set_keyword(&[id], "$mdnsent", true) { eprintln!("read receipt sent, $MDNSent not set: {e}"); }
     Ok(())
 }
 

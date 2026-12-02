@@ -1371,7 +1371,8 @@ impl Shell {
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // the folder counts follow at once (they did not before U5)
-        let deltas = mail::email(id).filter(|m| m["keywords"]["$seen"].as_bool() != Some(true))
+        // (not for another account's row: its folders are not the ones counted here)
+        let deltas = mail::email(id).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
             .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
         mail::adjust_counts(&deltas);
         if !deltas.is_empty() { self.folders_changed(cx); }

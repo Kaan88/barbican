@@ -155,6 +155,30 @@ fn role_icon(role: &str) -> &'static str {
     }
 }
 
+/// Another account's folders (the source of unified rows) in tree order for the Move picker:
+/// (id, name, depth, icon code), role folders named as the sidebar names them.
+pub fn source_folder_rows(list: &[Value]) -> Vec<(String, String, i32, &'static str)> {
+    let mut children: HashMap<String, Vec<&Value>> = HashMap::new();
+    for m in list { children.entry(m["parentId"].as_str().unwrap_or("").to_string()).or_default().push(m); }
+    for v in children.values_mut() { v.sort_by_key(|m| crate::folders::sibling_key(m, false)); }
+    fn walk(p: &str, d: i32, ch: &HashMap<String, Vec<&Value>>, out: &mut Vec<(String, String, i32, &'static str)>) {
+        let Some(kids) = ch.get(p) else { return };
+        for m in kids {
+            let (id, role) = (m["id"].as_str().unwrap_or(""), m["role"].as_str().unwrap_or(""));
+            if id.is_empty() || out.iter().any(|r| r.0 == id) { continue; }
+            let name = match role {
+                "inbox" => "Inbox", "sent" => "Sent", "trash" => "Trash", "junk" => "Spam",
+                "drafts" => "Drafts", "archive" => "Archive", _ => m["name"].as_str().unwrap_or(""),
+            };
+            out.push((id.to_string(), name.to_string(), d, role_icon(role)));
+            walk(id, d + 1, ch, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk("", 0, &children, &mut out);
+    out
+}
+
 fn role_color(role: &str) -> Color {
     rgb(crate::a11y::color(match role {
         "inbox" => 0x818cf8, "drafts" => 0xa78bfa, "sent" => 0x34d399, "archive" => 0xf59e0b,
@@ -1065,8 +1089,27 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
     let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default();
-    roles_role(&roles)
+    roles_role(&message_roles(id, &m))
+}
+
+/// The roles of the folders message `m` (list row `id`) is in, read in its own account: the
+/// active account's folders for its own rows, the source's for a unified row of another login or
+/// a shared account (unknown there: none, so nothing is taken for Trash or Spam).
+pub fn message_roles(id: &str, m: &Value) -> Vec<String> {
+    if foreign(id) {
+        return crate::unified::row_boxes(id).map(|b| crate::unified::roles_in(&b, m)).unwrap_or_default();
+    }
+    m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default()
+}
+
+/// Whether list row `id` is a message of another account than the one on screen: a unified row of
+/// another login, or of a shared account. Its ids and folders are that account's; every write on
+/// it goes through that login, to that account.
+pub fn foreign(id: &str) -> bool {
+    match crate::unified::parse_row(id) {
+        None => false,
+        Some((user, shared, _)) => shared.is_some() || user != crate::unified::active_user(),
+    }
 }
 
 fn roles_role(roles: &[String]) -> String {
@@ -1116,6 +1159,27 @@ mod role_tests {
         assert_eq!(acting_role("mb-tr", &ids(&["c-in"])), "trash");
         // a card the conversation does not know acts as from a folder of the user's own (never destroyed)
         assert_eq!(acting_role(CONV, &ids(&["nope"])), "");
+        set_conv_messages(Vec::new());
+        BOXES.with(|b| b.borrow_mut().list.clear());
+    }
+
+    /// v31-xacct: another account's message (a unified row) acts from the role of its own
+    /// account's folder, never from the folder that has the same short id on screen.
+    #[test]
+    fn another_accounts_card_acts_from_its_own_accounts_folders() {
+        // on screen "x1" is the Inbox; in the other login's account "x1" is its Trash
+        BOXES.with(|b| b.borrow_mut().list = vec![json!({"id": "x1", "role": "inbox"}), json!({"id": "x2", "role": "trash"})]);
+        crate::unified::remember_boxes("xacct-role@example.test", vec![json!({"id": "x1", "role": "trash"}), json!({"id": "x2", "role": "inbox"})]);
+        let other = |id: &str| crate::unified::row_id("xacct-role@example.test", None, id);
+        set_conv_messages(vec![json!({"id": "r1", "mailboxIds": {"x1": true}}), json!({"id": "r2", "mailboxIds": {"x2": true}})]);
+        assert_eq!(acting_role(CONV, &[other("r1")]), "trash");
+        assert!(delete_destroys(&acting_role(CONV, &[other("r1")])));
+        assert_eq!(acting_role(CONV, &[other("r2")]), "inbox", "not destroyed: its own account has it in the Inbox");
+        // a source not read in this run: no role, so nothing counts as Trash
+        let unknown = crate::unified::row_id("xacct-unread@example.test", None, "r1");
+        assert_eq!(acting_role(CONV, &[unknown]), "");
+        // the account on screen's own messages keep its folders
+        assert_eq!(acting_role(CONV, &["r1".to_string()]), "inbox");
         set_conv_messages(Vec::new());
         BOXES.with(|b| b.borrow_mut().list.clear());
     }
@@ -1995,7 +2059,17 @@ pub fn listed_rows(ids: &[String]) -> Vec<(usize, Value)> {
 pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
     let ids = &p.ids;
     let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
-    if let Some(acct) = &p.shared { return crate::unified::shared_apply(c, acct, ids, &p.action); }
+    if let Some(acct) = &p.shared {
+        // a delete for good (from Trash, or deleteAction permanent) destroys there too, and
+        // "move to Trash and mark read" marks there too
+        let action = match (p.action.as_str(), crate::settings::str_pref("deleteAction", "trash").as_str()) {
+            ("delete", _) if p.permanent => "destroy",
+            ("delete", "permanent") => "destroy",
+            ("delete", "trash-and-read") => "trash-read",
+            (a, _) => a,
+        };
+        return crate::unified::shared_apply(c, acct, ids, action);
+    }
     match p.action.as_str() {
         "delete" if p.permanent => c.destroy(ids).map(|_| ()),
         "delete" => {

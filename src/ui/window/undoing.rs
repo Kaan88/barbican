@@ -96,8 +96,11 @@ impl Shell {
             let folder = self.open.clone().unwrap_or_default();
             let open = self.reader.guard.current().unwrap_or("").to_string();
             for (back, ids) in undo::keyword_undo(&u) {
-                let p = actions::run_resolved(&ids, &back, &folder, &open, &ids);
-                self.applied_quiet(cx, p, &ids, &open);
+                // account by account, each through the login and lane its action went through
+                for (_, ids) in super::reader_actions::by_source(&ids) {
+                    let p = actions::run_resolved(&ids, &back, &folder, &open, &ids);
+                    self.applied_quiet(cx, p, &ids, &open);
+                }
             }
         }
         self.status = if u.action == "phish" && !self.demo {
@@ -130,62 +133,75 @@ impl Shell {
             return;
         }
         let Session::Live { client, .. } = &self.session else { return };
-        let c = client.clone();
+        let session = client.clone();
         // a message listed with no folder known is left where it is (an empty set is refused)
-        // the open account's messages go back only into folders still there (else the Inbox); a
-        // shared account's folders are not loaded here and are taken as they were
+        // the open account's messages go back only into folders still there (else the Inbox);
+        // another account's folders (a unified row) are not loaded here and are taken as they were
         let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
         let inbox = mail::role_folder("inbox");
-        let patches: Vec<(String, Value)> = u.rows.iter().filter_map(|(_, m)| {
-            let id = m["id"].as_str()?;
-            let p = if u.shared.is_some() { undo::restore_patch(m, &u.action, u.read_after) } else { undo::restore_patch_in(m, &u.action, u.read_after, &loaded, inbox.as_deref())? };
-            p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
-        }).collect();
-        // nothing to send: the rows put back are not on the server either
-        if patches.is_empty() { mail::unkeep(&u.ids()); self.mlist.rebuild(mail::list_rows()); return; }
-        let account = u.shared.clone();
-        let restored = u.ids();
-        let kept_before = u.kept.clone();
-        crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| {
-            let acct = account.unwrap_or_else(|| c.account.clone());
-            if phish {
-                let junk = c.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
-                let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
-                let current = c.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
-                if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
-                    return Err("A reported message is no longer in Junk.".into());
+        // account by account: each group goes back through the login and the write lane its
+        // action went through (`write_client`), never through the account on screen
+        for (src, ids) in super::reader_actions::by_source(&u.ids()) {
+            let patches: Vec<(String, Value)> = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))).filter_map(|(_, m)| {
+                let id = m["id"].as_str()?;
+                let p = if !src.is_empty() { undo::restore_patch(m, &u.action, u.read_after) } else { undo::restore_patch_in(m, &u.action, u.read_after, &loaded, inbox.as_deref())? };
+                p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
+            }).collect();
+            // nothing to send: the rows put back are not on the server either
+            if patches.is_empty() { mail::unkeep(&ids); self.mlist.rebuild(mail::list_rows()); continue; }
+            let owner = match self.write_client(&ids) {
+                Ok(c) => c,
+                Err(e) => {
+                    // that login went away: nothing is sent, the rows go with the next sync
+                    self.status = format!("Could not undo: {e}");
+                    mail::unkeep(&ids);
+                    self.mlist.rebuild(mail::list_rows());
+                    continue;
                 }
-            }
-            let (_, bad) = c.update("Email/set", &acct, patches)?;
-            if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
-        }, move |res| {
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
-                match res {
-                    Ok(()) => {
-                        if phish {
-                            crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
-                            sh.clear_phishing_mark(cx, &restored);
-                            sh.status = "Message restored. The phishing report was already sent.".into();
+            };
+            let (c, restored, kept_before) = (session.clone(), ids, u.kept.clone());
+            crate::writeq::other(crate::writeq::global(), &owner, move |w: &jmap::Client| {
+                // the client is scoped to the rows' account: its own id is theirs
+                let acct = w.account.clone();
+                if phish {
+                    let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
+                    let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
+                    let current = w.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
+                    if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
+                        return Err("A reported message is no longer in Junk.".into());
+                    }
+                }
+                let (_, bad) = w.update("Email/set", &acct, patches)?;
+                if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+            }, move |res| {
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    match res {
+                        Ok(()) => {
+                            if phish {
+                                crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
+                                sh.clear_phishing_mark(cx, &restored);
+                                sh.status = "Message restored. The phishing report was already sent.".into();
+                            }
+                            // kept until a sync begun from now on lands, then the server's list decides
+                            mail::undo_written(&restored, &kept_before);
+                            sh.writes_ok(); sh.reload_folders(); sh.sync_list();
                         }
-                        // kept until a sync begun from now on lands, then the server's list decides
-                        mail::undo_written(&restored, &kept_before);
-                        sh.writes_ok(); sh.reload_folders(); sh.sync_list();
+                        Err(e) => {
+                            // the server's own state is read again: the list and folders show what is true
+                            sh.status = undo_error(&e);
+                            // the rows put back are not on the server: they go with the reload
+                            mail::unkeep(&restored);
+                            sh.mlist.rebuild(mail::list_rows());
+                            sh.writes_stale.failed();
+                            sh.folders_changed(cx);
+                            if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
+                        }
                     }
-                    Err(e) => {
-                        // the server's own state is read again: the list and folders show what is true
-                        sh.status = undo_error(&e);
-                        // the rows put back are not on the server: they go with the reload
-                        mail::unkeep(&restored);
-                        sh.mlist.rebuild(mail::list_rows());
-                        sh.writes_stale.failed();
-                        sh.folders_changed(cx);
-                        if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
-                    }
-                }
-                cx.request_redraw_all();
+                    cx.request_redraw_all();
+                });
             });
-        });
+        }
     }
 
     fn clear_phishing_mark(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String]) {

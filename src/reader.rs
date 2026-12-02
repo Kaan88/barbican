@@ -396,7 +396,8 @@ pub struct Followup {
 /// The open message is shown: work out its banners and what loads in the background.
 pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot) -> Followup {
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+    // in the message's own account (a unified row's folder ids are not the active account's)
+    let roles = mail::message_roles(id, m);
     let shared = mail::shared_account(id).is_some();
     let response = crate::settings::get_str(prefs, "readReceiptResponse", "ask");
     let other_login = mail::owner(id).is_some_and(|o| o != crate::unified::active_user());
@@ -862,7 +863,8 @@ pub fn hide_unsubscribe() { set_step(|s| s.unsub_hidden = true); }
 /// "Ignore" on the read-receipt banner: it goes for this message.
 pub fn ignore_receipt() { set_step(|s| s.mdn = false); }
 
-/// The open message's id and client.
+/// The open message's id and client (the window takes its own: `Shell::reader_client`).
+#[cfg(test)]
 pub fn open_client() -> (String, Option<Arc<Client>>) {
     ST.with(|s| (s.borrow().id.clone(), s.borrow().client.clone()))
 }

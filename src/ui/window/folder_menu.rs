@@ -867,6 +867,14 @@ impl Shell {
 
     /// Mail dropped on a sidebar row: moved or tagged as the menus do (the undo toast follows).
     fn drop_mail(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, target: MailDrop) {
+        // the sidebar holds the folders of the account on screen: another account's messages (a
+        // unified row of another login or a shared account) are not moved there (Copy to account
+        // copies them); a tag is a keyword and goes to each message's own account
+        if matches!(target, MailDrop::Folder(_)) && ids.iter().any(|i| mail::foreign(i)) {
+            self.status = super::reader_actions::OTHER_ACCOUNT_FOLDER.into();
+            self.rx.last = "drop refused: another account".into();
+            return;
+        }
         let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
         match mdnd::mail_drop_action(&target, &msgs) {
             Some((action, ids)) => self.act(cx, ids, &action),
@@ -880,7 +888,8 @@ impl Shell {
     pub(super) fn drop_lit(&self, key: &Key) -> bool {
         if self.fm.reorder.target().is_some_and(|t| t.zone == "inside" && matches!(key, Key::Folder(id) if *id == t.id)) { return true; }
         match (self.fm.drag.target(), key) {
-            (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k,
+            // another account's messages are not dropped into this account's folders: none lights
+            (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
             (Some(MailDrop::Tag(t)), Key::Tag(k)) => t == k,
             _ => false,
         }

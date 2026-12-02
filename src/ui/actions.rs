@@ -106,7 +106,10 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
     let read_after = action == "delete" && delete_how == "trash-and-read";
-    let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
+    // the folder counts on screen are the active account's: another account's message (a unified
+    // row) is in folders of its own, whose ids may be the same short ids as folders here
+    let deltas = if ids.iter().any(|i| mail::foreign(i)) { Vec::new() }
+        else { mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after) };
     mail::adjust_counts(&deltas);
     // what each message was, before the change (an undo puts it back)
     let mut undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
@@ -208,6 +211,8 @@ pub struct Picker {
     pub ids: Vec<String>,
     /// The filter field's text: only the folders whose name has it show.
     pub filter: String,
+    /// The account the folders are of (`reader_actions::write_source`; "" the account on screen).
+    pub source: String,
 }
 
 impl Picker {
@@ -234,7 +239,7 @@ impl Picker {
         }
         for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
         if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        Picker { outline, names, scroll: 0.0, ids, filter: String::new() }
+        Picker { outline, names, scroll: 0.0, ids, filter: String::new(), source: String::new() }
     }
 
     /// The chosen folder: only one the filter shows (a hidden choice is no choice).
