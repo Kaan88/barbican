@@ -347,7 +347,7 @@ impl Shell {
     /// The side pane in the settings view: the search and the page list.
     pub(super) fn draw_settings_list(&mut self, p: &mut Painter, f: &Frame, anim: &mut mdshared_ui::anim::Animator) {
         let (pal, m) = (self.col.pal, self.m);
-        let caret = true;
+        let caret = self.focus.focused() == Some(Fid::Settings);
         anim.group(super::motion_settings::SETTINGS_GROUP);
         if let Some(page) = self.settings_page.as_mut() { page.draw_list(p, &pal, f.side, m.text, m.radius, caret, anim); }
         anim.ungroup();
@@ -461,9 +461,11 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let side = self.settings_side();
+        // a caret only while the keyboard is in Settings
+        let caret = self.focus.focused() == Some(Fid::Settings);
         anim.group(super::motion_settings::SETTINGS_GROUP);
         if let Some(page) = self.settings_page.as_mut() {
-            if side { page.draw_page(p, &pal, f.content, m.text, true, anim); } else { page.draw(p, &pal, f.content, m.text, m.radius, true, anim); }
+            if side { page.draw_page(p, &pal, f.content, m.text, caret, anim); } else { page.draw(p, &pal, f.content, m.text, m.radius, caret, anim); }
         }
         anim.ungroup();
     }

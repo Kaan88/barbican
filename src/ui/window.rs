@@ -218,6 +218,8 @@ pub struct Shell {
     timers: Timers,
     push_types: HashSet<String>,
     blink: Option<Duration>,
+    /// The automation asked the background window to blink its caret (`caret-blink on`).
+    caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
     /// The status line's text as toasts (`window/toasts.rs`).
@@ -390,6 +392,7 @@ impl Shell {
             timers: Timers::new(),
             push_types: HashSet::new(),
             blink: None,
+            caret_blink_bg: false,
             shots: Vec::new(),
             status: String::new(),
             toasts: toasts::Toasts::new(),
@@ -2122,6 +2125,8 @@ impl Shell {
             // says `rest` on the status line, so as a toast (the toasts' probes)
             "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
             "toast" => "usage: toast TEXT".into(),
+            // the background window's caret blinks (it is steady there, for steady screenshots)
+            "caret-blink" => { self.caret_blink_bg = rest.trim() == "on"; cx.request_redraw_all(); format!("caret-blink {}", self.caret_blink_bg) }
             "fold" => {
                 let want = match rest { "on" => true, "off" => false, _ => !self.folded() };
                 if want != self.folded() { self.toggle_fold(cx); }
@@ -2489,8 +2494,7 @@ impl Shell {
                 high_contrast: cx.high_contrast(),
                 ..field::Look::default()
             };
-            super::fieldstyle::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look, self.focus.ring_visible(Fid::Search));
-            if look.focused { cx.animating(r); }
+            super::fieldstyle::draw_blinking(p, &pal, r, &mut self.search, look, self.focus.ring_visible(Fid::Search));
             // the "/" that puts the keyboard here, while the field is empty and not in use
             if self.search.text().is_empty() && !look.focused {
                 let k = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, r.h - 12.0);
@@ -3002,7 +3006,7 @@ impl App for Shell {
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a key, typed text or a press: the caret is solid from here and blinks again later
-        if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(cx.anim()); }
+        if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
@@ -3239,6 +3243,11 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        // the caret's blink changes: only the boxes that show one are drawn again
+        if name == super::caret::TIMER {
+            for r in super::caret::rects() { cx.request_redraw(r); }
+            return;
+        }
         if self.panel_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
@@ -3324,8 +3333,11 @@ impl App for Shell {
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
         cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
         // the caret of the boxes drawn below: its blink's phase this frame (`ui::caret`)
+        // steady with reduced motion, and in the automation's background window (steady shots)
+        // unless the automation asked for the blink (`caret-blink on`)
         let typing = cx.focused() || self.background;
-        super::caret::begin(cx.anim(), self.blink, typing);
+        let half = if !cx.anim().animates() || (self.background && !self.caret_blink_bg) { None } else { self.blink };
+        super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
         let pal = self.col.pal;
         // what changed since the last frame is saved to blend from, before this one draws
@@ -3345,12 +3357,7 @@ impl App for Shell {
                 high_contrast: cx.high_contrast(),
                 demo_hint: self.demo.then_some("Demo: any email, the password \u{201c}demo\u{201d}."),
             };
-            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look, cx.anim(), self.blink);
-            if cx.focused() {
-                if let Some(Fid::Sign(part @ signin::Part::Field(_))) = self.focus.focused() {
-                    if let Some(r) = self.signin.rect(part) { cx.animating(r); }
-                }
-            }
+            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
             self.sync_ime(cx);
         } else {
             if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
@@ -3416,7 +3423,10 @@ impl App for Shell {
         // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
         if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
         // the boxes that showed a caret are drawn again when its blink next changes
-        if let Some(r) = super::caret::end(cx.anim(), self.blink, damage) { cx.animating(r); }
+        match super::caret::end(damage) {
+            Some(at) => cx.timer_at(super::caret::TIMER, at),
+            None => { cx.cancel_timer(super::caret::TIMER); }
+        }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {
             if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {

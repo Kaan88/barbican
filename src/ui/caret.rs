@@ -1,13 +1,17 @@
-//! The text caret of the boxes mdmail draws itself: the composer's rows and body, the pages'
-//! fields and notes, the settings form. (The search box, its panel, the sign-in form and the
-//! folder rename field ask the toolkit's per-field blink, `blink_caret`, themselves.)
+//! The text caret of the boxes mdmail draws: the search box and its panel, sign-in, the folder
+//! rename field, the composer's rows and body, the pages' fields and notes, the settings form,
+//! the command palette and the shortcuts filter.
 //!
-//! One blink for the window, on the toolkit's animator: a caret is on for the system's blink time
-//! and off for as long, so the window wakes twice a second while a box has the keyboard and
-//! sleeps otherwise. It is solid with reduced motion and when the system's blinking is off, and
-//! starts again, on, after every key and press (`restart`), so it stays solid while the user
-//! types or moves it. The window draws only what is damaged: each frame names the boxes that
-//! showed a caret (`end`), and the blink's next frame redraws just those.
+//! One blink for the window: a caret is on for the system's blink time and off for as long. It
+//! is driven by a named host timer ([`TIMER`]), not by the animator: at each toggle the window
+//! asks for just the boxes that show a caret (`Cx::request_redraw`), so it wakes twice a second
+//! while a box has the keyboard and sleeps otherwise, and it never names regions for the
+//! animator (a frame that names some repaints only those, and toasts and other motion that
+//! name none would stall). Boxes are clipped to the window (and to their view where the caller
+//! gives one); a box nobody can see schedules nothing. The caret is solid with reduced motion,
+//! when the system's blinking is off and in the automation's background window (steady
+//! screenshots), and starts again, on, after every key and press ([`restart`]), so it stays
+//! solid while the user types or moves it.
 //!
 //! The toolkit's text area draws its caret as tall as its line, leading and all: with the
 //! composer's 1.6 line height that is nearly twice the text. [`draw_area`] draws the text area
@@ -15,14 +19,13 @@
 //! (`docs/mockups/kit.css` `.caret`), 1 px wide, 1.15em tall, standing on the text's bottom.
 
 use std::cell::RefCell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mdshared_ui::anim::Animator;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::textarea::{Area, AreaColors, TextArea};
 
-/// The animator's name for the window's caret blink.
-pub const BLINK: &str = "mdmail-caret";
+/// The host timer of the blink: `Shell::timer_fired` asks for [`rects`] to be drawn again.
+pub const TIMER: &str = "mdmail.caret";
 
 /// A caret's height as a multiple of the text size (the mockups' `.caret`, 1.15em).
 pub const TEXT_HEIGHT: f32 = 1.15;
@@ -34,73 +37,100 @@ pub const TEXT_BOX: f32 = 1.33;
 /// The blink of one window, frame by frame.
 #[derive(Debug, Default)]
 pub struct Clock {
-    /// The blink's phase this frame.
-    on: bool,
-    /// The animator was asked this frame.
-    asked: bool,
+    /// This frame's time.
+    now: Option<Instant>,
+    /// The half-period this frame; `None` is a steady caret.
+    half: Option<Duration>,
     /// The window has the keyboard (or is the automation's background window).
     window: bool,
-    /// The boxes that showed a caret this frame.
-    shown: Option<Rect>,
-    /// The region the last frame kept blinking.
-    last: Option<Rect>,
+    /// The window's rectangle: what is outside it is never asked for.
+    view: Rect,
+    /// When the blink last started, on.
+    since: Option<Instant>,
+    /// The boxes that showed a caret this frame, each clipped to what can be seen.
+    shown: Vec<Rect>,
+    /// The boxes the blink's next toggle draws again.
+    last: Vec<Rect>,
 }
 
 impl Clock {
-    /// At the start of a draw: the blink's phase, asked of the animator only when the last frame
-    /// had a caret (a frame that shows the first one has it on).
-    pub fn begin(&mut self, anim: &mut Animator, blink: Option<Duration>, window: bool) {
+    /// At the start of a draw at `now`: `half` is the blink's half-period (`None` or zero:
+    /// steady), `window` whether the window has the keyboard, `view` the window's rectangle.
+    pub fn begin(&mut self, now: Instant, half: Option<Duration>, window: bool, view: Rect) {
+        self.now = Some(now);
+        self.half = half.filter(|h| !h.is_zero());
         self.window = window;
-        self.shown = None;
-        self.asked = window && self.last.is_some();
-        self.on = if self.asked { ask(anim, blink) } else { true };
+        self.view = view;
+        self.shown.clear();
+        if !window { self.since = None; }
     }
 
-    /// Whether the caret of a box at `r` that has the keyboard (`focused`) is drawn now. A box
-    /// that asks is redrawn when the blink next changes.
+    /// Whether the caret of a box at `r` that has the keyboard (`focused`) is drawn now. The part
+    /// of `r` that can be seen is drawn again when the blink next changes.
     pub fn on(&mut self, focused: bool, r: Rect) -> bool {
         if !focused || !self.window { return false; }
-        self.shown = Some(self.shown.map_or(r, |s| union(s, r)));
-        self.on
+        let v = clip(r, self.view);
+        if v.w > 0.0 && v.h > 0.0 && !self.shown.contains(&v) { self.shown.push(v); }
+        let now = self.now.unwrap_or_else(Instant::now);
+        let since = *self.since.get_or_insert(now);
+        lit(since, now, self.half)
     }
 
-    /// At the end of a draw that redrew `damage`: the region the blink's next frame must redraw,
-    /// if any. A frame that did not reach the caret (a toast's) keeps the last one blinking.
-    pub fn end(&mut self, anim: &mut Animator, blink: Option<Duration>, damage: Rect) -> Option<Rect> {
-        let kept = self.last.filter(|l| self.window && !meets(damage, *l));
-        let region = self.shown.or(kept);
-        if region.is_some() && !self.asked { ask(anim, blink); }
-        self.last = region;
-        region
-    }
-}
-
-/// The blink's phase, on the animator (steadily on when the system does not blink).
-fn ask(anim: &mut Animator, blink: Option<Duration>) -> bool {
-    match blink {
-        Some(half) => {
-            anim.ungroup();
-            anim.blink(BLINK, half, half)
+    /// At the end of a draw that redrew `damage`: when the blink next changes, for the host
+    /// timer, or `None` (no caret can be seen, or it does not blink): cancel the timer. A frame
+    /// that did not reach the boxes (a toast's) keeps them.
+    pub fn end(&mut self, damage: Rect) -> Option<Instant> {
+        let kept = self.window && self.shown.is_empty() && !self.last.is_empty() && !self.last.iter().any(|l| meets(damage, *l));
+        if !kept { self.last = std::mem::take(&mut self.shown); }
+        if self.last.is_empty() {
+            self.since = None;
+            return None;
         }
+        let (half, now) = (self.half?, self.now?);
+        let since = *self.since.get_or_insert(now);
+        Some(toggle_after(since, now, half))
+    }
+
+    /// The blink starts again, on, at the next frame: after a key, typed text or a press.
+    pub fn restart(&mut self) { self.since = None; }
+
+    /// The boxes to draw again when the timer fires.
+    pub fn rects(&self) -> &[Rect] { &self.last }
+}
+
+/// Whether a blink that started on at `since` is on at `now`.
+fn lit(since: Instant, now: Instant, half: Option<Duration>) -> bool {
+    match half {
         None => true,
+        Some(h) => (now.saturating_duration_since(since).as_nanos() / h.as_nanos().max(1)) % 2 == 0,
     }
 }
 
-/// The blink starts again, on: after a key, typed text or a press.
-pub fn restart(anim: &mut Animator) { anim.forget(BLINK); }
+/// The first toggle after `now` of a blink that started at `since`.
+fn toggle_after(since: Instant, now: Instant, half: Duration) -> Instant {
+    let h = half.as_nanos().max(1);
+    let k = now.saturating_duration_since(since).as_nanos() / h + 1;
+    since + Duration::from_nanos(u64::try_from(k * h).unwrap_or(u64::MAX))
+}
 
 thread_local! {
     static CLOCK: RefCell<Clock> = RefCell::new(Clock::default());
 }
 
 /// [`Clock::begin`] of the window's clock.
-pub fn begin(anim: &mut Animator, blink: Option<Duration>, window: bool) { CLOCK.with(|c| c.borrow_mut().begin(anim, blink, window)); }
+pub fn begin(now: Instant, half: Option<Duration>, window: bool, view: Rect) { CLOCK.with(|c| c.borrow_mut().begin(now, half, window, view)); }
 
 /// [`Clock::on`] of the window's clock.
 pub fn on(focused: bool, r: Rect) -> bool { CLOCK.with(|c| c.borrow_mut().on(focused, r)) }
 
 /// [`Clock::end`] of the window's clock.
-pub fn end(anim: &mut Animator, blink: Option<Duration>, damage: Rect) -> Option<Rect> { CLOCK.with(|c| c.borrow_mut().end(anim, blink, damage)) }
+pub fn end(damage: Rect) -> Option<Instant> { CLOCK.with(|c| c.borrow_mut().end(damage)) }
+
+/// [`Clock::restart`] of the window's clock.
+pub fn restart() { CLOCK.with(|c| c.borrow_mut().restart()); }
+
+/// [`Clock::rects`] of the window's clock.
+pub fn rects() -> Vec<Rect> { CLOCK.with(|c| c.borrow().rects().to_vec()) }
 
 /// A caret as tall as text of `size` (1.15em), standing on the bottom of the text's box in the
 /// middle of `line` (the caret the toolkit's text area gives, as tall as its line, leading and
@@ -115,8 +145,8 @@ pub fn text_caret(line: Rect, size: f32, scale: f32) -> Rect {
 }
 
 /// The toolkit's [`TextArea::draw`] with a caret as tall as the text ([`text_caret`]) in place of
-/// its own. Returns that caret's rectangle (the input method's place), whether or not the blink
-/// shows it.
+/// its own. Returns that caret's rectangle in window coordinates (the input method's place),
+/// whether or not the blink shows it.
 pub fn draw_area(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaColors, focused: bool, caret_on: bool) -> Option<Rect> {
     let line = ta.draw(p, area, colors, focused, false)?;
     let c = text_caret(line, area.size, p.scale);
@@ -128,9 +158,11 @@ pub fn draw_area(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaCo
     Some(c)
 }
 
-fn union(a: Rect, b: Rect) -> Rect {
-    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+/// The part of `r` inside `view` (an empty rectangle when none is).
+pub fn clip(r: Rect, view: Rect) -> Rect {
+    let (x, y) = (r.x.max(view.x), r.y.max(view.y));
+    let (right, bottom) = (r.right().min(view.right()), r.bottom().min(view.bottom()));
+    if right > x && bottom > y { Rect::new(x, y, right - x, bottom - y) } else { Rect::default() }
 }
 
 fn meets(a: Rect, b: Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
@@ -138,77 +170,81 @@ fn meets(a: Rect, b: Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y <
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     const HALF: Duration = Duration::from_millis(530);
+
+    fn win() -> Rect { Rect::new(0.0, 0.0, 800.0, 600.0) }
 
     fn ms(n: u64) -> Duration { Duration::from_millis(n) }
 
     /// One frame at `t` that draws `damage` and the boxes in `boxes` (each with the keyboard):
-    /// the phase each box saw, the region to redraw, and the animator's deadline.
-    fn frame(a: &mut Animator, c: &mut Clock, t0: Instant, t: Duration, damage: Rect, boxes: &[Rect]) -> (Vec<bool>, Option<Rect>, Option<Duration>) {
-        a.begin_frame(t0 + t);
-        c.begin(a, Some(HALF), true);
+    /// the phase each box saw, the boxes the timer redraws, and when the timer fires.
+    fn frame(c: &mut Clock, t0: Instant, t: Duration, half: Option<Duration>, damage: Rect, boxes: &[Rect]) -> (Vec<bool>, Vec<Rect>, Option<Duration>) {
+        c.begin(t0 + t, half, true, win());
         let seen = boxes.iter().filter(|r| meets(damage, **r)).map(|r| c.on(true, *r)).collect();
-        let region = c.end(a, Some(HALF), damage);
-        (seen, region, a.end_frame().map(|d| d - t0))
+        let at = c.end(damage);
+        (seen, c.rects().to_vec(), at.map(|a| a - t0))
     }
 
     #[test]
     fn a_focused_box_blinks_twice_a_second_and_sleeps_without_one() {
-        let (mut a, mut c, t0) = (Animator::new(), Clock::default(), Instant::now());
+        let (mut c, t0) = (Clock::default(), Instant::now());
         let field = Rect::new(10.0, 10.0, 200.0, 30.0);
-        let all = Rect::new(0.0, 0.0, 800.0, 600.0);
-        // the first frame shows it, and the next is due when it turns off
-        assert_eq!(frame(&mut a, &mut c, t0, ms(0), all, &[field]), (vec![true], Some(field), Some(HALF)));
-        // only the field is redrawn then: off, and on again after another half
-        assert_eq!(frame(&mut a, &mut c, t0, HALF, field, &[field]), (vec![false], Some(field), Some(HALF * 2)));
-        assert_eq!(frame(&mut a, &mut c, t0, HALF * 2, field, &[field]), (vec![true], Some(field), Some(HALF * 3)));
+        // the first frame shows it, and the timer is due when it turns off
+        assert_eq!(frame(&mut c, t0, ms(0), Some(HALF), win(), &[field]), (vec![true], vec![field], Some(HALF)));
+        // the timer redraws only the field: off, and on again after another half
+        assert_eq!(frame(&mut c, t0, HALF + ms(2), Some(HALF), field, &[field]), (vec![false], vec![field], Some(HALF * 2)));
+        assert_eq!(frame(&mut c, t0, HALF * 2 + ms(1), Some(HALF), field, &[field]), (vec![true], vec![field], Some(HALF * 3)));
         // a key: solid again from that moment
-        restart(&mut a);
-        let (seen, _, due) = frame(&mut a, &mut c, t0, HALF * 2 + ms(100), field, &[field]);
-        assert_eq!(seen, vec![true]);
-        assert_eq!(due, Some(HALF * 3 + ms(100)));
-        // the focus leaves: one more frame forgets it, then nothing wakes the window
-        assert_eq!(frame(&mut a, &mut c, t0, HALF * 3, all, &[]), (vec![], None, Some(HALF * 3 + ms(100))));
-        assert_eq!(frame(&mut a, &mut c, t0, HALF * 3 + ms(100), all, &[]), (vec![], None, None));
+        c.restart();
+        let (seen, _, due) = frame(&mut c, t0, HALF * 2 + ms(100), Some(HALF), field, &[field]);
+        assert_eq!((seen, due), (vec![true], Some(HALF * 3 + ms(100))));
+        // the focus leaves: no box, no timer
+        assert_eq!(frame(&mut c, t0, HALF * 3, Some(HALF), win(), &[]), (vec![], vec![], None));
     }
 
     #[test]
     fn a_frame_that_misses_the_box_keeps_its_blink() {
-        let (mut a, mut c, t0) = (Animator::new(), Clock::default(), Instant::now());
+        let (mut c, t0) = (Clock::default(), Instant::now());
         let field = Rect::new(10.0, 10.0, 200.0, 30.0);
         let toast = Rect::new(300.0, 500.0, 200.0, 40.0);
-        frame(&mut a, &mut c, t0, ms(0), field, &[field]);
+        frame(&mut c, t0, ms(0), Some(HALF), field, &[field]);
         // a toast's frame between: the caret is not drawn, but its blink goes on
-        assert_eq!(frame(&mut a, &mut c, t0, ms(200), toast, &[field]), (vec![], Some(field), Some(HALF)));
-        assert_eq!(frame(&mut a, &mut c, t0, HALF, field, &[field]).0, vec![false]);
+        assert_eq!(frame(&mut c, t0, ms(200), Some(HALF), toast, &[field]), (vec![], vec![field], Some(HALF)));
+        assert_eq!(frame(&mut c, t0, HALF, Some(HALF), field, &[field]).0, vec![false]);
     }
 
     #[test]
-    fn no_blink_without_the_keyboard_with_reduced_motion_or_when_the_system_does_not_blink() {
+    fn only_what_can_be_seen_is_redrawn_and_a_box_out_of_sight_schedules_nothing() {
+        let (mut c, t0) = (Clock::default(), Instant::now());
+        // half out of the window: the part inside
+        let half_out = Rect::new(700.0, 580.0, 200.0, 40.0);
+        assert_eq!(frame(&mut c, t0, ms(0), Some(HALF), win(), &[half_out]).1, vec![Rect::new(700.0, 580.0, 100.0, 20.0)]);
+        // wholly out (a title scrolled away): its phase, but no redraw and no timer
+        let gone = Rect::new(10.0, -60.0, 200.0, 40.0);
+        c.begin(t0 + ms(10), Some(HALF), true, win());
+        assert!(c.on(true, gone));
+        assert_eq!((c.end(win()), c.rects()), (None, &[][..]));
+        // a box clipped to its own view first ([`clip`]) is gone when the view does not show it
+        assert_eq!(clip(Rect::new(10.0, 10.0, 100.0, 30.0), Rect::new(0.0, 100.0, 300.0, 300.0)), Rect::default());
+        // two boxes stay two rectangles, not their union
+        let (a, b) = (Rect::new(10.0, 10.0, 100.0, 20.0), Rect::new(600.0, 500.0, 100.0, 20.0));
+        assert_eq!(frame(&mut c, t0, ms(20), Some(HALF), win(), &[a, b]).1, vec![a, b]);
+    }
+
+    #[test]
+    fn steady_without_the_keyboard_without_a_blink_time_or_in_the_background() {
         let field = Rect::new(10.0, 10.0, 200.0, 30.0);
-        let (mut a, mut c, t0) = (Animator::new(), Clock::default(), Instant::now());
-        // a window in the background shows no caret and asks for nothing
-        a.begin_frame(t0);
-        c.begin(&mut a, Some(HALF), false);
+        let (mut c, t0) = (Clock::default(), Instant::now());
+        // a window without the keyboard shows no caret and schedules nothing
+        c.begin(t0, Some(HALF), false, win());
         assert!(!c.on(true, field));
-        assert_eq!(c.end(&mut a, Some(HALF), field), None);
-        assert_eq!(a.end_frame(), None);
-        // reduced motion: on, and no frame asked for
-        a.set_system_reduced(true);
+        assert_eq!(c.end(field), None);
+        // no blink time (reduced motion, blinking off, the background window): on, no timer
         for t in [0, 600, 1200] {
-            assert_eq!(frame(&mut a, &mut c, t0, ms(t), field, &[field]), (vec![true], Some(field), None));
+            assert_eq!(frame(&mut c, t0, ms(t), None, field, &[field]), (vec![true], vec![field], None));
         }
-        // the system's blinking switched off (no time): the same
-        let (mut a, mut c) = (Animator::new(), Clock::default());
-        for t in [0u64, 600, 1200] {
-            a.begin_frame(t0 + ms(t));
-            c.begin(&mut a, None, true);
-            assert!(c.on(true, field));
-            c.end(&mut a, None, field);
-            assert_eq!(a.end_frame(), None);
-        }
+        assert_eq!(frame(&mut c, t0, ms(1300), Some(Duration::ZERO), field, &[field]), (vec![true], vec![field], None));
     }
 
     #[test]

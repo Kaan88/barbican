@@ -1595,7 +1595,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
     }
     // ---- the "@" list at the caret
-    let caret_abs = caret.map(|r| Rect::new(r.x + inner.x, r.y + inner.y, r.w, r.h)).filter(|_| focused);
+    // the text area gives its caret in window coordinates already
+    let caret_abs = caret.filter(|_| focused);
     if !focused { c.mention = None; }
     if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
         let row_h = 36.0;
