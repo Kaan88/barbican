@@ -471,6 +471,10 @@ impl Shell {
             // calendar as it is now and removed, telling nobody (Bulwark handleRemoveCancelled)
             ("invite", "remove") => step(Banner::Invite, Step::Confirm),
             ("invite", "keep") => step(Banner::Invite, Step::Idle),
+            // the second press of a double click on "Remove from calendar" is not a confirmation
+            ("invite", "confirm-remove") if !crate::reader::invite_confirm_ready(std::time::Instant::now(), mdshared_ui::platform::double_click_time()) => {
+                self.rx.last.push_str(" (inside a double click: ignored)");
+            }
             ("invite", "confirm-remove") => {
                 let input = crate::reader::invite_change_input();
                 self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _| {

@@ -313,6 +313,9 @@ struct Invite {
     cancel: Option<invite::CancelPlan>,
     /// A counter proposal read against the calendar (G-001), until it is applied.
     proposal: Option<invite::Proposal>,
+    /// When "Remove from calendar" asked to confirm: a confirming press inside the double-click
+    /// time of it is the same double click, not a confirmation.
+    confirm_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -394,7 +397,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
         let mut s = s.borrow_mut();
         *s = State { id: id.to_string(), msg: m.clone(), client: Some(c.clone()), unsub, mdn: offer && !auto, trunc: displayed_truncated(m), phish: crate::phish::marked(m), ..Default::default() };
         if invite_part.is_some() {
-            s.invite = Some(Invite { loading: true, error: None, ev: Value::Null, method: Method::Unknown, step: Step::Idle, status: String::new(), organizer_me: false, mine: vec![], trust: None, sender: None, from_me: false, cancel: None, proposal: None });
+            s.invite = Some(Invite { loading: true, error: None, ev: Value::Null, method: Method::Unknown, step: Step::Idle, status: String::new(), organizer_me: false, mine: vec![], trust: None, sender: None, from_me: false, cancel: None, proposal: None, confirm_at: None });
         }
     });
     let mut f = Followup::default();
@@ -436,7 +439,7 @@ pub fn loaded_offline(m: &Value, id: &str, invite: Option<Value>) {
         *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), offline: true, ..Default::default() };
         if let Some(ev) = invite {
             s.borrow_mut().invite = Some(Invite { loading: false, error: None, ev, method: Method::Request, step: Step::Idle, status: "needs-action".into(), organizer_me: false,
-                mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None });
+                mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None, confirm_at: None });
         }
     });
 }
@@ -677,7 +680,11 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
         Method::Cancel => extra.push("The organiser has cancelled this event.".into()),
         Method::Counter => {
             extra.push((if inv.organizer_me { "This attendee proposed changes to your event." } else { "This message proposes changes to an event." }).to_string());
-            if let Some(p) = &inv.proposal { for (what, before, after) in &p.changes { extra.push(format!("{what}: {before} → {after}")); } }
+            if let Some(p) = &inv.proposal {
+                for (what, before, after) in &p.changes { extra.push(format!("{what}: {before} → {after}")); }
+                // only the time is applied (`invite::PROPOSAL_KEYS`): the rest is named
+                if !p.ignored.is_empty() { extra.push(format!("Also proposed, not applied: {}", p.ignored.join(", "))); }
+            }
         }
         _ => {}
     }
@@ -689,7 +696,10 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
         if plan.removal == invite::Removal::Outdated { extra.push("Your calendar has a newer version of this event than this cancellation.".into()); }
         else if let Some(n) = invite::cancel_notice(plan, trusted, inv.sender.as_deref().unwrap_or("")) { extra.push(n); }
     }
-    let can_apply = inv.method == Method::Counter && inv.proposal.as_ref().is_some_and(|p| p.can_apply());
+    // applying writes the attendee's proposal and sends it to every attendee as the organiser's:
+    // only when the message is verified as that attendee's, as a removal needs (Bulwark asks no
+    // more than that the sender is a participant)
+    let can_apply = inv.method == Method::Counter && !inv.from_me && trusted && inv.proposal.as_ref().is_some_and(|p| p.can_apply());
     let tone = match &inv.trust { Some(_) if answerable || inv.method == Method::Cancel => "amber", _ => tone };
     if let Some((warn, t)) = &inv.trust { extra.insert(0, format!("{}{t}", if *warn { "Warning: " } else { "" })); }
     let busy = inv.step == Step::Busy;
@@ -706,7 +716,8 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
         vec![b("accepted", "Accept", "accepted"), b("tentative", "Maybe", "tentative"), b("declined", "Decline", "declined")]
     } else if can_remove && !done {
         match inv.step {
-            Step::Confirm => vec![act("confirm-remove", "Remove", 1), act("keep", "Cancel", 0)],
+            // Cancel first: the press that asked lands on action 0 if it comes again (a double click)
+            Step::Confirm => vec![act("keep", "Cancel", 0), act("confirm-remove", "Remove", 1)],
             Step::Busy => vec![act_off("remove", "Removing…", 0)],
             _ => vec![act("remove", "Remove from calendar", 0)],
         }
@@ -753,6 +764,7 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
                     if let (Step::Failed(e), Method::Cancel, Some(p)) = (&step, &i.method, i.cancel.as_mut()) {
                         if let Some(r) = invite::removal_after_error(e) { p.removal = r; }
                     }
+                    i.confirm_at = (step == Step::Confirm).then(std::time::Instant::now);
                     &mut i.step
                 }
                 None => return false,
@@ -768,6 +780,13 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
 /// answered as (None: no invitation read).
 pub fn invite_answer_input() -> Option<(Value, Vec<String>)> {
     ST.with(|s| s.borrow().invite.as_ref().filter(|i| !i.loading && i.error.is_none()).map(|i| (i.ev.clone(), i.mine.clone())))
+}
+
+/// Whether a press at `now` may confirm the open invitation's removal: it is asking, and the
+/// press that asked was longer ago than `double_click` (a double click on "Remove from calendar"
+/// is not a confirmation).
+pub fn invite_confirm_ready(now: std::time::Instant, double_click: std::time::Duration) -> bool {
+    ST.with(|s| s.borrow().invite.as_ref().is_some_and(|i| i.step == Step::Confirm && i.confirm_at.is_none_or(|t| now.saturating_duration_since(t) > double_click)))
 }
 
 /// The open message's cancellation or counter proposal as removing or applying it needs it:
@@ -809,7 +828,7 @@ pub fn demo_invite(kind: &str) -> bool {
                 i.organizer_me = true;
                 i.sender = Some("ines@example.org".into());
                 i.proposal = Some(invite::Proposal { id: "demo-invite".into(), patch, changes: vec![("Time".into(), span(from), span(to))],
-                    from_participant: true, organizer_me: true, asked: None, occurrence: None });
+                    ignored: vec![], from_participant: true, organizer_me: true, asked: None, occurrence: None });
                 true
             }
             _ => false,
@@ -1267,7 +1286,13 @@ mod tests {
         assert!(demo_invite("cancel"));
         assert_eq!(ids(), ["remove"]);
         assert!(set_banner_step("m1", Banner::Invite, Step::Confirm));
-        assert_eq!(ids(), ["confirm-remove", "keep"]);
+        // Cancel takes the place the asking button had (action 0): a second press lands on it
+        assert_eq!(ids(), ["keep", "confirm-remove"]);
+        // a confirm inside the double-click time of the press that asked is refused, a later one counts
+        let dc = std::time::Duration::from_millis(500);
+        let now = std::time::Instant::now();
+        assert!(!invite_confirm_ready(now, dc), "the same double click");
+        assert!(invite_confirm_ready(now + std::time::Duration::from_millis(600), dc));
         assert!(detail().contains("Remove it from your calendar? Nobody is notified."));
         assert!(set_banner_step("m1", Banner::Invite, Step::Done("Removed from your calendar.".into())));
         assert!(ids().is_empty(), "done: not offered again");
@@ -1279,9 +1304,19 @@ mod tests {
         assert!(demo_invite("cancel"));
         assert!(set_banner_step("m1", Banner::Invite, Step::Failed("The server is busy.".into())));
         assert_eq!(ids(), ["remove"]);
+        assert!(!invite_confirm_ready(now + std::time::Duration::from_millis(600), dc), "not asking any more");
         // a counter proposal to the user's event: Apply proposed changes, then nothing
         assert!(demo_invite("counter"));
         assert_eq!(ids(), ["apply"]);
+        // not when the message is not verified as the attendee's, nor when the user sent it
+        let with = |f: &dyn Fn(&mut Invite)| ST.with(|s| f(s.borrow_mut().invite.as_mut().unwrap()));
+        with(&|i| i.trust = Some((true, "This message could not be verified.".into())));
+        assert!(ids().is_empty(), "an unverified proposal is not applied");
+        with(&|i| { i.trust = None; i.from_me = true; });
+        assert!(ids().is_empty(), "the user's own message");
+        with(&|i| { i.from_me = false; i.proposal.as_mut().unwrap().ignored = vec!["Title".into(), "Location".into()]; });
+        assert_eq!(ids(), ["apply"]);
+        assert!(current_banners().iter().any(|b| b.extra.contains("Also proposed, not applied: Title, Location")));
         assert!(current_banners().iter().any(|b| b.extra.contains("Time: ")), "what it changes is listed");
         assert!(set_banner_step("m1", Banner::Invite, Step::Busy));
         assert!(current_banners().iter().any(|b| b.actions.iter().any(|a| a.id == "apply" && !a.enabled)));
