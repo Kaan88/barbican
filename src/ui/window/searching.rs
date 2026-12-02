@@ -713,7 +713,41 @@ impl Shell {
 
     /// The height the chip row takes under the results' head (0 without chips).
     pub(super) fn chip_row_h(&self) -> f32 {
-        if self.searching.is_some() && !self.result_chips().is_empty() { 28.0 } else { 0.0 }
+        if self.searching.is_some() && !self.result_chips().is_empty() { 28.0 }
+        else if self.retention_note().is_some() { 28.0 } else { 0.0 }
+    }
+
+    /// The open Trash or Junk's retention line (Bulwark's notice, or the offer to turn it on):
+    /// its role and the note; None elsewhere, while searching, or with no days set.
+    pub(super) fn retention_note(&self) -> Option<(&'static str, crate::retention::Note)> {
+        if self.searching.is_some() { return None; }
+        let role = mail::mailbox_role(self.open.as_deref()?);
+        let role = crate::retention::ROLES.iter().find(|r| r.0 == role)?.0;
+        let (account, _) = self.retention_account()?;
+        let n = crate::retention::note(&settings::Settings::load(), &crate::retention::consent(), &account, role);
+        (n != crate::retention::Note::None).then_some((role, n))
+    }
+
+    /// The retention line under the head of Trash and Junk (Bulwark retention-notice): quiet
+    /// text, and "Turn on" when deleting is offered.
+    pub(super) fn draw_retention_note(&mut self, p: &mut Painter, row: Rect) {
+        let Some((_, note)) = self.retention_note() else { return };
+        let (pal, m) = (self.col.pal, self.m);
+        let clip = p.clip(row);
+        let text = note.text();
+        let x = row.x + 14.0;
+        let tw = p.measure(Face::Ui, m.text_small, &text);
+        p.text(Face::Ui, m.text_small, x, row.cy(), &text, pal.muted, (row.right() - x - 8.0).max(0.0));
+        if matches!(note, crate::retention::Note::Offer(_)) {
+            let label = "Turn on";
+            let lw = p.measure(Face::Semibold, m.text_small, label);
+            let r = Rect::new(x + tw + 8.0, row.y, lw, row.h);
+            let part = list_head::HeadPart::RetentionOn;
+            p.text(Face::Semibold, m.text_small, r.x, r.cy(), label, pal.accent, lw + 1.0);
+            if self.hover == Some(Target::ListHead(part)) { p.fill(Rect::new(r.x, r.cy() + 7.0, lw, 1.0), pal.accent); }
+            self.head_geo.push((part, r.inset(-3.0)));
+        }
+        p.restore(clip);
     }
 
     /// A chip removed, or all of them: the search text without those terms, run again.

@@ -75,7 +75,7 @@ pub fn settings_rows(tab: &str, p: &settings::Settings) -> Vec<crate::ui_types::
     match tab {
         "desktop" => {
             out.push(row("section", "", "Starting and closing", "How the app works with your computer."));
-            let login = p.bool("desktop.startAtLogin", false);
+            let login = start_at_login_shown(p);
             out.push(toggle("desktop.startAtLogin", "Start when you sign in to your computer", "The app starts by itself when you sign in.", login));
             if login {
                 out.push(toggle("desktop.startMinimized", "Start in the tray", "No window opens at sign-in. Use the tray icon to open it.", p.bool("desktop.startMinimized", false)));
@@ -86,6 +86,16 @@ pub fn settings_rows(tab: &str, p: &settings::Settings) -> Vec<crate::ui_types::
         _ => {}
     }
     out
+}
+
+/// What "Start when you sign in" shows: whether mdmail really starts at sign-in (the Run value
+/// is there, starts this program and Task Manager has not turned it off), so a value removed or
+/// left pointing elsewhere shows off; turning it on writes it again. The setting as saved in a
+/// test or automation run, and outside the default profile (they never register).
+pub fn start_at_login_shown(p: &settings::Settings) -> bool {
+    let saved = p.bool("desktop.startAtLogin", false);
+    if cfg!(test) || crate::automation::enabled() || !crate::profile::is_default(crate::profile::current()) { return saved; }
+    platform::autostart_active()
 }
 
 /// The Updates section of About; outside the default profile only a note (see `updater::enabled`).
@@ -116,12 +126,13 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
     out
 }
 
-/// After a desktop setting changed (Settings page).
-pub fn setting_changed(key: &str, on: bool) -> Result<(), String> {
+/// After a desktop setting changed. `by_user`: the user flipped its toggle on the Settings page
+/// (only then may Start at login undo a Startup apps "off"); false for an import or a reset.
+pub fn setting_changed(key: &str, on: bool, by_user: bool) -> Result<(), String> {
     match key {
         "desktop.startAtLogin" => {
             let plan = platform::autostart_plan(on, &platform::launcher_path());
-            platform::apply_autostart(&plan)?;
+            platform::apply_autostart(&plan, by_user)?;
         }
         "desktop.updateChannel" | "desktop.autoUpdate" if on && updater::enabled() => updater::check(true),
         _ => {}

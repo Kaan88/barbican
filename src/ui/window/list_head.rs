@@ -46,7 +46,7 @@ impl SelAct {
 
 /// A part of the list head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(u8), ClearAll }
+pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(u8), ClearAll, RetentionOn }
 
 impl HeadPart {
     /// The tooltip of an icon button (`window/tips.rs` adds the key).
@@ -200,6 +200,7 @@ impl Shell {
             HeadPart::Clear => self.leave_checks(cx),
             HeadPart::Filters => { if self.sx.panel.is_some() { self.close_filters(cx); } else { self.open_filters(cx); } }
             HeadPart::Chip(_) | HeadPart::ClearAll => self.chip_removed(cx, part),
+            HeadPart::RetentionOn => self.retention_offer(cx),
             HeadPart::Sel(SelAct::Tag) => self.tag_menu(cx, true, (rect.x, rect.bottom())),
             HeadPart::Sel(a) => {
                 let ids = self.targets(true);

@@ -26,6 +26,9 @@ pub struct Client {
     rejected: Arc<std::sync::atomic::AtomicBool>,
     /// Mailbox role -> id, refreshed by every Mailbox/get of the whole tree.
     roles: std::sync::Mutex<Option<(std::time::Instant, HashMap<String, String>)>>,
+    /// The server's clock as its last answer's HTTP Date said (unix seconds) and when that was
+    /// here, shared with `scoped` clients (`server_now`).
+    clock: Arc<std::sync::Mutex<Option<(i64, std::time::Instant)>>>,
     /// Tests: answers the method calls instead of the server (see [`Client::fake`]).
     #[cfg(test)]
     fake: Option<Arc<FakeServer>>,
@@ -275,6 +278,7 @@ impl Client {
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
+            clock: Default::default(),
             #[cfg(test)]
             fake: None,
         })
@@ -293,6 +297,7 @@ impl Client {
             rejected: self.rejected.clone(),
             // the role map is per account
             roles: std::sync::Mutex::new(None),
+            clock: self.clock.clone(),
             #[cfg(test)]
             fake: self.fake.clone(),
         }
@@ -312,6 +317,7 @@ impl Client {
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
+            clock: Default::default(),
             fake: Some(Arc::new(answer)),
         }
     }
@@ -325,6 +331,16 @@ impl Client {
     pub fn set_token_user(&self, user: &str) {
         if let Some(m) = &self.oauth { m.lock().unwrap().user = user.to_string(); }
     }
+
+    /// The server's time now (unix seconds), from the HTTP Date of its last answer; None before
+    /// one came or when it sends none.
+    pub fn server_now(&self) -> Option<i64> {
+        self.clock.lock().unwrap_or_else(|e| e.into_inner()).map(|(t, at)| t + at.elapsed().as_secs() as i64)
+    }
+
+    /// Tests: the server's clock as an answer would have set it.
+    #[cfg(test)]
+    pub fn set_server_now(&self, t: Option<i64>) { *self.clock.lock().unwrap() = t.map(|t| (t, std::time::Instant::now())); }
 
     /// Whether the server turned this sign-in down (see `rejected`).
     pub fn is_rejected(&self) -> bool { self.rejected.load(std::sync::atomic::Ordering::SeqCst) }
@@ -473,6 +489,9 @@ impl Client {
                 return Err(problem_message(s, &v));
             }
             _ => {}
+        }
+        if let Some(t) = resp.headers().get("Date").and_then(|v| v.to_str().ok()).and_then(http_date) {
+            *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Some((t, std::time::Instant::now()));
         }
         let v: Value = resp.json().map_err(e)?;
         trace(calls, &v);
@@ -1100,10 +1119,16 @@ impl Client {
         if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
     }
 
+    /// Destroys `ids` for good, in chunks. A chunk that fails after others went says how many
+    /// did go (the caller reads the list again either way).
     pub fn destroy(&self, ids: &[String]) -> R<usize> {
         let mut n = 0;
         for chunk in ids.chunks(self.max_set()) {
-            let r = self.call(json!([["Email/set", {"accountId": self.account, "destroy": chunk}, "d"]]))?;
+            let r = match self.call(json!([["Email/set", {"accountId": self.account, "destroy": chunk}, "d"]])) {
+                Ok(r) => r,
+                Err(e) if n > 0 => return Err(format!("{n} of {} were deleted, then: {e}", ids.len())),
+                Err(e) => return Err(e),
+            };
             n += r[0][1]["destroyed"].as_array().map(|a| a.len()).unwrap_or(0);
         }
         Ok(n)
@@ -1948,6 +1973,11 @@ pub fn stalwart_state(mut id: u64) -> String {
     out
 }
 
+/// An HTTP Date header ("Wed, 02 Dec 2026 12:00:00 GMT") as unix seconds.
+pub fn http_date(v: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(v.trim()).ok().map(|d| d.timestamp())
+}
+
 /// Stalwart change ids only grow: a new state below the old one means its counters went back
 /// (a restore), and it would then answer with an empty delta. Re-fetch in full instead.
 pub fn went_back(since: &str, new: &str) -> bool {
@@ -2335,6 +2365,12 @@ mod tests {
         assert_eq!(stalwart_change_id("sXYZ"), None);
         // a non-canonical encoding is not a state Stalwart wrote
         assert_eq!(stalwart_change_id(&format!("{}a", stalwart_state(5))), None);
+    }
+
+    #[test]
+    fn http_dates_read() {
+        assert_eq!(http_date("Wed, 02 Dec 2026 12:00:00 GMT"), Some(1_796_212_800));
+        assert_eq!(http_date("yesterday"), None);
     }
 
     #[test]

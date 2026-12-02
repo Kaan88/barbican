@@ -70,6 +70,8 @@ impl Count {
 
 struct Lane {
     tx: mpsc::Sender<Write>,
+    /// Writes of this lane queued or running.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
     /// The account signed out: what waits is not sent.
     cancel: Arc<AtomicBool>,
 }
@@ -133,9 +135,13 @@ impl Queues {
                 let (c, s, n) = (cancel.clone(), self.stop.clone(), self.count.clone());
                 let made = std::thread::Builder::new().name("mail-writes".into()).spawn(move || work(rx, c, s, n));
                 if made.is_err() { drop(lanes); return (w.done)(Err("Could not start the server writes.".into())); }
-                lanes.insert(key.to_string(), Lane { tx, cancel });
+                lanes.insert(key.to_string(), Lane { tx, cancel, pending: Default::default() });
             }
             self.count.add();
+            let n = lanes[key].pending.clone();
+            n.fetch_add(1, Ordering::SeqCst);
+            let Write { run, done } = w;
+            let w = Write { run, done: Box::new(move |r| { n.fetch_sub(1, Ordering::SeqCst); done(r) }) };
             lanes[key].tx.send(w).err()
         };
         if let Some(mpsc::SendError(w)) = refused {
@@ -151,6 +157,11 @@ impl Queues {
         if let Some(l) = self.lanes.lock().unwrap_or_else(|e| e.into_inner()).remove(key) {
             l.cancel.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Writes queued or running in `key`'s lane (an account's: [`key`]).
+    pub fn pending_for(&self, key: &str) -> usize {
+        self.lanes.lock().unwrap_or_else(|e| e.into_inner()).get(key).map_or(0, |l| l.pending.load(Ordering::SeqCst))
     }
 
     /// Writes queued or running, over every lane.
@@ -293,6 +304,20 @@ mod tests {
         let want: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
         assert_eq!(*log.lock().unwrap(), want);
         assert_eq!(done, want);
+    }
+
+    #[test]
+    fn an_accounts_waiting_writes_are_counted_on_their_own() {
+        let q = Queues::default();
+        let (tx, rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        q.push("a", Write::new(move || go_rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "never".to_string()), noted(&tx, "a1")));
+        q.push("a", Write::new(|| Ok(()), noted(&tx, "a2")));
+        assert_eq!((q.pending_for("a"), q.pending_for("b")), (2, 0));
+        go_tx.send(()).unwrap();
+        wait(&rx, 2);
+        // `done` has run: nothing waits for a any more
+        assert_eq!(q.pending_for("a"), 0);
     }
 
     #[test]

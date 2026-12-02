@@ -326,6 +326,11 @@ pub struct Shell {
     reminders: Option<crate::reminders::Runner>,
     /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
     ov: overlays::Overlays,
+    /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
+    /// session to compose in (`system::mailto_arrived`).
+    mailto: Option<String>,
+    /// When Trash and Junk retention last looked (`system::retention_check`).
+    retention_at: Option<std::time::Instant>,
 }
 
 /// The line under the list with the reading pane off.
@@ -463,6 +468,8 @@ impl Shell {
             desk: Shell::desk_new(),
             reminders: None,
             ov: Default::default(),
+            mailto: crate::instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
+            retention_at: None,
         }
     }
 
@@ -530,6 +537,7 @@ impl Shell {
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account { name: a.name, email: a.email, unread: demo::inbox_unread(i) }).collect();
         self.switch_demo(cx, 0);
+        self.mailto_pending(cx);
     }
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
@@ -854,6 +862,9 @@ impl Shell {
         self.storage = None;
         self.storage_at = None;
         self.refresh_storage();
+        // Trash and Junk retention looks again for this session (`system::retention_check`)
+        self.retention_at = None;
+        self.retention_check();
         match load {
             Ok(load) => {
                 if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
@@ -872,6 +883,8 @@ impl Shell {
         self.start_runners(cx);
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
+        // a mailto: link that came before the session: its composer now
+        self.mailto_pending(cx);
         cx.request_redraw_all();
     }
 
@@ -1116,6 +1129,7 @@ impl Shell {
     /// there, so a Mailbox/changes delta would leave them wrong.
     fn reload_folders_from(&mut self, full: bool) {
         self.refresh_storage();
+        self.retention_check();
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
         let since = if full { None } else { mail::mailboxes_since(&c, false) };
@@ -3041,7 +3055,10 @@ impl Shell {
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
-        if !self.selection_bar() { self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0)); }
+        if !self.selection_bar() {
+            self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+            self.draw_retention_note(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+        }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let (px, py) = self.content_pointer();
@@ -3196,6 +3213,8 @@ impl App for Shell {
         self.restore_window(cx);
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
+        // mailto: links from later launches come here (`instance`, the single-instance handoff)
+        crate::instance::listen(|url| { post::hop(move |sh, cx| sh.mailto_arrived(cx, url)); });
         self.start_desktop();
         self.start_hidden(cx);
         if self.demo { self.start_demo(cx); } else { self.start_real(); }
