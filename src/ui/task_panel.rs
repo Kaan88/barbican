@@ -16,7 +16,9 @@ use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::segments;
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
+use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
+use super::textin::{self, Field, Slot};
 use serde_json::{Map, Value};
 
 const ROW: f32 = 32.0;
@@ -64,6 +66,9 @@ pub struct TaskPanel {
     steps: Vec<(String, bool)>,
     adding: bool,
     step_field: FramedField,
+    /// The pointer's editing of the title and the step being added (`ui::textin`).
+    title_in: FieldInput,
+    step_in: FieldInput,
     pub notes: TextArea,
     pub notes_rect: Rect,
     alert: i32,
@@ -98,13 +103,13 @@ impl TaskPanel {
         let mut title = FramedField::new().with_placeholder("Task title").with_face(Face::Semibold);
         title.set_escape_clears(false);
         title.field_mut().set_text(&f.title);
-        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes");
+        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.task-notes");
         notes.set_text(&f.notes);
         let mut step_field = FramedField::new().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, notes, notes_rect: Rect::default(), alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
@@ -505,6 +510,41 @@ impl TaskPanel {
             }
         }
     }
+}
+
+/// The panel's single-line fields, for the pointer's editing (`ui::textin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKey { Title, Step }
+
+impl textin::Fields for TaskPanel {
+    type Key = TextKey;
+
+    fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
+        // an open list or calendar takes the press first
+        if self.drop.is_some() || self.due.is_open() { return None; }
+        match self.hit_at(x, y) {
+            Some(PHit::Title) => Some(TextKey::Title),
+            Some(PHit::StepField) => Some(TextKey::Step),
+            _ => None,
+        }
+    }
+
+    fn text_focus(&self) -> Option<TextKey> {
+        match self.focus { PFoc::Title => Some(TextKey::Title), PFoc::Step => Some(TextKey::Step), _ => None }
+    }
+
+    fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
+        let at = |h: PHit| self.hits.iter().find(|(k, _)| *k == h).map(|(_, r)| *r).unwrap_or_default();
+        let (tr, sr) = (at(PHit::Title), at(PHit::StepField));
+        vec![
+            Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
+            Slot { key: TextKey::Step, field: Field::Framed(&mut self.step_field), input: &mut self.step_in, r: sr },
+        ]
+    }
+
+    fn text_edited(&mut self, _: TextKey) {}
+
+    fn text_menu_open(&self) -> bool { self.title_in.menu_open() || self.step_in.menu_open() }
 }
 
 #[cfg(test)]
