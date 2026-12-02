@@ -130,6 +130,15 @@ pub fn rows(defs: &[TagDef], nested: bool, collapsed: &HashSet<String>) -> Vec<R
     out
 }
 
+/// The side of a tag's colour dot in a menu's icon column (`menu::Lead::Dot`).
+pub const DOT_PX: f32 = 9.0;
+
+/// A tag colour's dot in a menu: [`color_rgb`] through the colour-blind setting, as bytes.
+pub fn dot_rgb(name: &str) -> [u8; 3] {
+    let c = crate::a11y::color(color_rgb(name));
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
 /// Tag palette (Bulwark KEYWORD_PALETTE, Tailwind shades: -light 300, base 500, -dark 700) or a
 /// custom "#rrggbb".
 pub fn color_rgb(name: &str) -> u32 {

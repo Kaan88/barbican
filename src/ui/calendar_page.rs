@@ -281,6 +281,9 @@ pub struct Page {
     pub ev_colors: HashMap<String, Rgb>,
     /// The right-click menu over an event or an empty slot.
     ctx: Option<Menu<CtxAct>>,
+    /// The event that menu is open for: outlined while the menu is up; the selection and the
+    /// details stay as they are.
+    ctx_for: Option<String>,
     /// The note sent with an answer (the details panel), and whether it has the keyboard.
     pub rsvp_note: FramedField,
     pub rsvp_focus: bool,
@@ -337,7 +340,7 @@ impl Page {
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
-            fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None,
+            fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
         }
     }
@@ -1264,9 +1267,12 @@ impl Page {
     }
 
     /// An event of the time grid: tinted, a bar on its left, its title and time.
+    /// Whether event `id` is a right-click menu's target just now.
+    fn ctx_target(&self, id: &str) -> bool { self.ctx.is_some() && self.ctx_for.as_deref() == Some(id) }
+
     fn draw_block(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics) {
         let c = self.color_of_occ(o);
-        let sel = self.sel.as_deref() == Some(o.id.as_str());
+        let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == o.id);
         let (bg, bar) = self.event_ink(pal, c);
         if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
@@ -1299,7 +1305,7 @@ impl Page {
     /// carries the blocks' bar on its left, a timed one a dot (and its time).
     fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics) {
         let c = self.color_of_occ(o);
-        let sel = self.sel.as_deref() == Some(o.id.as_str());
+        let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
         let (bg, bar) = self.event_ink(pal, c);
         p.rbox(r, 4.0, bg);
         if sel { p.frame(r, 4.0, bg, c); }
@@ -1487,6 +1493,7 @@ impl Page {
             let sel = self.sel.as_deref() == Some(r.id.as_str());
             let hot = self.hover == Some(Hit::Row(r.id.clone()));
             if sel { p.rbox(row, 5.0, pal.on); } else if hot { p.rbox(row, 5.0, pal.hover); }
+            if self.ctx_target(&r.id) { p.outline(row.inset(0.5), 5.0, mix(pal.page, pal.accent, 0.6)); }
             p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0, &r.time, pal.muted, 92.0);
             let c = self.occ(&r.id).and_then(|o| self.ev_colors.get(&o.base)).copied().unwrap_or([r.color.red(), r.color.green(), r.color.blue()]);
             p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), 5.0, c);
@@ -1664,16 +1671,18 @@ impl Page {
 
     // ---------------- the right-click menu ----------------
 
-    /// A right click at `x`, `y`: the menu of the event there (which is selected first) or of the
-    /// empty slot or day there. What it returns is the selection's (the details follow it).
+    /// A right click at `x`, `y`: the menu of the event there or of the empty slot or day there.
+    /// The event is outlined as the menu's target (`ctx_for`); the selection and the details stay
+    /// as they are (a right click opens nothing).
     pub fn context(&mut self, x: f32, y: f32) -> Act {
         if self.modal() { return Act::None; }
         self.menu = None;
         self.ctx = None;
+        self.ctx_for = None;
         let (items, act): (Vec<MarkedItem<CtxAct>>, Act) = match self.hit(x, y) {
             Some(Hit::Event(id)) | Some(Hit::Row(id)) => {
-                self.sel = Some(id.clone());
-                (self.event_menu(&id), Act::Select(id))
+                self.ctx_for = Some(id.clone());
+                (self.event_menu(&id), Act::Redraw)
             }
             Some(Hit::Slot(t)) => (vec![Item::new(CtxAct::New(t, false), "&New event here").icon(icons::PLUS).hint("C").into(),
                 Item::new(CtxAct::New(t.date().and_hms_opt(0, 0, 0).unwrap_or(t), true), "New &all-day event").icon(icons::CALENDAR).into()], Act::Redraw),
@@ -1983,6 +1992,26 @@ mod tests {
         q.occs[0].calendar = "s".into();
         let labels: Vec<String> = Menu::new_marked(q.event_menu("e"), 0.0, 0.0, false).items.iter().map(|i| i.label.replace('&', "")).collect();
         assert_eq!(labels, ["Open", "Duplicate\u{2026}"]);
+    }
+
+    #[test]
+    fn a_right_click_targets_the_event_and_opens_nothing() {
+        let mut p = with_event(Some("needs-action"));
+        p.sel = None;
+        p.details = None;
+        // the event as the last frame drew it
+        p.hits = vec![(Hit::Event("e".into()), Rect::new(10.0, 10.0, 100.0, 40.0))];
+        assert!(matches!(p.context(50.0, 30.0), Act::Redraw), "no Select: the details do not follow");
+        assert!(p.sel.is_none() && p.details.is_none(), "a right click selects nothing");
+        assert!(p.ctx_open() && p.ctx_target("e"));
+        // the menu gone: no target
+        p.close_ctx();
+        assert!(!p.ctx_target("e"));
+        // a right click on another place while the menu is up retargets (an empty spot: no target)
+        p.context(50.0, 30.0);
+        p.hits.push((Hit::Cell(p.today), Rect::new(200.0, 10.0, 100.0, 40.0)));
+        p.context(250.0, 30.0);
+        assert!(!p.ctx_target("e") && p.ctx_open());
     }
 
     #[test]

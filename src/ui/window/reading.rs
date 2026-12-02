@@ -126,7 +126,7 @@ impl Shell {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
             }
-            WebEvent::Ready(n) => { if let Some(w) = self.web.as_mut() { w.reveal(n); } }
+            WebEvent::Ready(n) => { let fade = cx.anim().animates(); if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
             WebEvent::Revealed(n) => {
                 if n == self.rx.seq {
                     self.rx.revealed = n;
@@ -555,9 +555,11 @@ impl Shell {
 
     // ---------------- actions ----------------
 
-    /// The open message's id, or the list's selection.
+    /// The open message's id, or the list's selection (the row a context menu targets outside
+    /// the selection, while that menu is up).
     pub(super) fn targets(&self, from_list: bool) -> Vec<String> {
         if from_list {
+            if let Some(r) = self.mlist.ctx_row() { return self.mlist.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default(); }
             self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
         } else {
             self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default()
@@ -669,6 +671,12 @@ impl Shell {
     /// The composer placeholder for `kind` of the open message (or the list's single selection).
     pub(super) fn compose(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, from_list: bool) {
         let id = self.targets(from_list).first().cloned();
+        self.compose_for(cx, kind, id);
+    }
+
+    /// Answers (or forwards) message `id`: the open message's full copy when it is that one,
+    /// else the list's.
+    fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: Option<String>) {
         let m = match (&self.rx.msg, &id) {
             (Some(m), Some(i)) if m["id"] == i.as_str() => Some(m.as_ref().clone()),
             (_, Some(i)) => mail::email(i),
@@ -834,18 +842,24 @@ impl Shell {
     }
 
     /// The tags as the mockup's flyout has them (kit mail-tag): a tick row per tag that keeps the
-    /// menu open (several tags in one visit), its colour dot (painted over a ring by
-    /// `paint_tag_dots`) and number key, then "Create tag" and "Manage tags". Checked where the
+    /// menu open (several tags in one visit), its colour dot (the toolkit's
+    /// `Lead::Dot` in the icon column, K-mail) and number key, then "Create tag" and "Manage tags". Checked where the
     /// first message has the tag (Bulwark's "Tag as...", numbered).
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
         let ids = self.targets(from_list);
+        self.tag_menu_ids(cx, ids, from_list, at);
+    }
+
+    /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
+    fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
+        if ids.is_empty() { return; }
         let first = ids.first().and_then(|i| mail::email(i));
         let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).icon(icons::DOT);
+            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
             if i < 9 { it = it.hint((i + 1).to_string()); }
-            it.multi_check(on)
+            it.multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
         if items.is_empty() { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
@@ -897,27 +911,18 @@ impl Shell {
         true
     }
 
-    /// The tag flyout's colour dots, over the ring each tag row has as its icon.
-    pub(super) fn paint_tag_dots(&self, p: &mut Painter) {
-        let Some(m) = self.menu.as_ref() else { return };
-        let defs = crate::tags::defs();
-        for (i, it) in m.items.iter().enumerate() {
-            let Pick::Do(Cmd::Mail(a)) = &it.id else { continue };
-            let Some(id) = a.strip_prefix("tag:").or_else(|| a.strip_prefix("untag:")) else { continue };
-            let Some(t) = defs.iter().find(|t| t.id == id) else { continue };
-            let c = crate::a11y::color(crate::tags::color_rgb(&t.color));
-            let r = m.row_rect(i);
-            // the icon column: 18 in for the mark, 20 more for the icon
-            p.rbox(Rect::new(r.x + 38.0 - 4.5, r.cy() - 4.5, 9.0, 9.0), 4.5, [(c >> 16) as u8, (c >> 8) as u8, c as u8]);
-        }
-    }
-
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
         let ids = std::mem::take(&mut self.rx.menu_for);
-        let from_list = ids.len() != 1 || self.reader.guard.current() != ids.first().map(String::as_str);
+        // the messages the menu was opened for, as far as they are still here (the open message
+        // counts): a row that went while the menu was up is not replaced by the selection
+        let open = self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from));
+        let live = still_here(&ids, |i| mail::email(i).is_some() || open.as_deref() == Some(i));
         match c {
-            Cmd::Compose(k) => self.compose(cx, k, from_list),
+            Cmd::Compose(k) => match live {
+                Some(l) => self.compose_for(cx, k, l.into_iter().next()),
+                None => {}
+            },
             Cmd::Mail(a) if a.starts_with("find-from:") => {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
@@ -928,7 +933,7 @@ impl Shell {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
-            Cmd::Tag => { let p = self.pointer; self.rx.menu_for = ids; let ids = std::mem::take(&mut self.rx.menu_for); self.tag_menu_for(cx, ids, p); }
+            Cmd::Tag => { if let Some(l) = live { let p = self.pointer; let fl = self.reader.guard.current() != l.first().map(String::as_str); self.tag_menu_ids(cx, l, fl, p); } }
             Cmd::Phish => match crate::reader::ask_phishing() {
                 Ok(()) => { self.refresh_banners(); }
                 Err(e) => self.status = e,
@@ -943,10 +948,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn tag_menu_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, at: (f32, f32)) {
-        let from_list = self.reader.guard.current() != ids.first().map(String::as_str);
-        self.tag_menu(cx, from_list, at);
-    }
+
 
     // ---------------- the "Move to" picker ----------------
 
@@ -1625,3 +1627,27 @@ impl Shell {
 
 /// Settings > Accessibility > Single-key shortcuts.
 fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcuts", true) }
+
+/// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
+/// command then does nothing rather than fall back to the selection.
+fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
+    (!live.is_empty()).then_some(live)
+}
+
+#[cfg(test)]
+mod menu_target_tests {
+    use super::still_here;
+
+    #[test]
+    fn a_menu_acts_on_its_own_messages_and_never_on_the_selection() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        // all still listed: all of them
+        assert_eq!(still_here(&ids, |_| true), Some(ids.clone()));
+        // one went while the menu was up: the other only
+        assert_eq!(still_here(&ids, |i| i == "b"), Some(vec!["b".to_string()]));
+        // the target row vanished: nothing (the caller closes the menu, no fallback)
+        assert_eq!(still_here(&["gone".to_string()], |_| false), None);
+        assert_eq!(still_here(&[], |_| true), None);
+    }
+}

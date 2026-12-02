@@ -55,7 +55,7 @@
   /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
      A CSS approximation of that stepped shadow; not pixel-exact. */
   --shadow-popup: none;
-  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
+  /* toolkit-drawn shadows (toasts, tips): scaled by the toolkit's shadow scale, set to SHADOW_SCALE (elevation::install) */
   --shadow-toast: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
   --shadow-toolkit: var(--shadow-toast);
   --shadow-toolkit-dialog: var(--shadow-toast);
@@ -273,7 +273,7 @@
   --shadow-k: var(--shadow-scale);
   /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
   --shadow-popup: none;
-  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
+  /* toolkit-drawn shadows (toasts, tips): scaled by the toolkit's shadow scale, set to SHADOW_SCALE (elevation::install) */
   --shadow-toast: none; /* skin: menu.rs Look::FLAT (radius 0, no shadow, row 26, pad 4, inset 1, square highlight) */
   --shadow-toolkit: var(--shadow-toast);
   --shadow-toolkit-dialog: var(--shadow-toast);
