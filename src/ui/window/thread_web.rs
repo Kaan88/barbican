@@ -754,7 +754,7 @@ impl Shell {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|c| c.id.clone()) else { return };
         let Some(b) = self.reader.cards.get(&id) else { return };
         let (Some(a), Some(m)) = (b.atts.get(k), b.msg.as_ref()) else { return };
-        let Some(v) = m["attachments"].get(a.index).cloned() else { return };
+        let Some(v) = crate::tnef::shown_attachments(m).get(a.index).cloned() else { return };
         self.save_att_value(cx, v);
     }
 
@@ -805,12 +805,17 @@ impl Shell {
                 continue;
             }
             self.rx.cards.flying.insert(id.clone());
-            let c = client.clone();
+            let session = client.clone();
+            // the card's own login and account (`row_client`), as the open message's
+            let row = self.row_client(&id);
             std::thread::spawn(move || {
-                let res = crate::msgload::fetch_for_open(&c, &id, false).map(|(m, _)| { let p = crate::msgload::prepared_body(&c, &id, &m); (m, p) });
+                let res = match &row {
+                    Some(c) => crate::msgload::fetch_for_open(c, &id, false).map(|(m, _)| { let p = crate::msgload::prepared_body(c, &id, &m); (m, p) }),
+                    None => Err("That account is not connected.".to_string()),
+                };
                 post::hop(move |sh, cx| {
                     sh.rx.cards.flying.remove(&id);
-                    if sh.is_live(&c) { sh.card_landed(cx, &id, res, hide_inline); sh.pump_loads(); }
+                    if sh.is_live(&session) { sh.card_landed(cx, &id, res, hide_inline); sh.pump_loads(); }
                 });
             });
         }
@@ -902,7 +907,7 @@ impl Shell {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
             WebEvent::CopyCode(n, text) => {
-                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code(cx, &text); }
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text); }
             }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page

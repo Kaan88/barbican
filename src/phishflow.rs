@@ -27,15 +27,19 @@ pub struct Plan {
     pub ok: Vec<String>,
     /// Rows of a shared account.
     pub shared: usize,
+    /// Rows of another signed-in login (unified inbox): its report would go out in this login's name.
+    pub other: usize,
     /// Rows that cannot be reported: sent, drafts, scheduled, already reported, gone from the list.
     pub skipped: usize,
 }
 
-/// Sort `rows` (list row id, the message if the list still holds it, the roles of its folders).
-pub fn plan(rows: &[(String, Option<Value>, Vec<String>)]) -> Plan {
+/// Sort `rows` (list row id, the message if the list still holds it, the roles of its folders);
+/// `active`: the login reporting.
+pub fn plan(rows: &[(String, Option<Value>, Vec<String>)], active: &str) -> Plan {
     let mut p = Plan::default();
     for (id, m, roles) in rows {
         if mail::shared_account(id).is_some() { p.shared += 1; }
+        else if mail::owner(id).is_some_and(|o| o != active) { p.other += 1; }
         else if m.as_ref().is_some_and(|m| phish::is_reportable(m, roles)) { p.ok.push(id.clone()); }
         else { p.skipped += 1; }
     }
@@ -48,13 +52,11 @@ pub const NO_ADDRESS: &str = "Set an address under Settings > Privacy & security
 
 /// Why nothing is reported (the toast of a click that has nothing to report).
 pub fn nothing_text(p: &Plan) -> String {
-    let shared = format!("{} in a shared account can't be reported from here.", plural(p.shared, "A message", "Messages"));
-    let skipped = "Sent, draft and already reported messages can't be reported.";
-    match (p.shared > 0, p.skipped > 0) {
-        (true, true) => format!("{shared} {skipped}"),
-        (true, false) => shared,
-        _ => skipped.to_string(),
-    }
+    let mut parts = vec![];
+    if p.other > 0 { parts.push(format!("{} of another account can't be reported from here. Switch to that account to report {}.", plural(p.other, "A message", "Messages"), plural(p.other, "it", "them"))); }
+    if p.shared > 0 { parts.push(format!("{} in a shared account can't be reported from here.", plural(p.shared, "A message", "Messages"))); }
+    if p.skipped > 0 || parts.is_empty() { parts.push("Sent, draft and already reported messages can't be reported.".to_string()); }
+    parts.join(" ")
 }
 
 /// The question (Bulwark `confirm_message`).
@@ -65,9 +67,10 @@ pub fn confirm_text(address: &str, count: usize) -> String {
 
 /// What the confirmation says is left out of a selection (nothing: empty).
 pub fn left_out_text(p: &Plan) -> String {
-    let n = p.shared + p.skipped;
+    let n = p.other + p.shared + p.skipped;
     if n == 0 { return String::new(); }
-    format!("{n} {} left out (shared account, sent, draft or already reported).", plural(n, "message is", "messages are"))
+    let why = if p.other > 0 { "another account, shared account, sent, draft or already reported" } else { "shared account, sent, draft or already reported" };
+    format!("{n} {} left out ({why}).", plural(n, "message is", "messages are"))
 }
 
 /// The toast of a finished run (Bulwark `done`, `not_moved`, `failed`). `not_moved` and `failed`
@@ -118,7 +121,7 @@ pub enum Ask {
 
 pub fn prepare(ids: &[String]) -> Ask {
     let Some(setup) = phish::setup_from_settings() else { return Ask::Say(NO_ADDRESS.into()) };
-    let p = plan(&rows_of(ids));
+    let p = plan(&rows_of(ids), &crate::unified::active_user());
     if p.ok.is_empty() { return Ask::Say(nothing_text(&p)); }
     Ask::Confirm { address: setup.address, count: p.ok.len(), left_out: left_out_text(&p) }
 }
@@ -157,22 +160,6 @@ impl Job {
         msg["id"] = Value::String(crate::unified::real_id(&row).to_string());
         Self { row, client, msg, origin }
     }
-}
-
-/// The jobs of the confirmed report of `ids` (`client_for` gives a listed row's client), and
-/// the reasons of rows that cannot even be tried. Err: what to say instead (no address, nothing
-/// to report).
-pub fn jobs(ids: &[String], client_for: impl Fn(&str) -> Option<Arc<Client>>) -> Result<(Setup, Vec<Job>, Vec<String>), String> {
-    let Some(setup) = phish::setup_from_settings() else { return Err(NO_ADDRESS.into()) };
-    let p = plan(&rows_of(ids));
-    if p.ok.is_empty() { return Err(nothing_text(&p)); }
-    let mut jobs = vec![];
-    let mut failed: Vec<String> = vec![];
-    for row in p.ok {
-        let (Some(msg), Some(client)) = (mail::email(&row), client_for(&row)) else { failed.push("The account is not connected.".into()); continue };
-        jobs.push(Job::for_row(row, client, msg));
-    }
-    Ok((setup, jobs, failed))
 }
 
 /// The toast shown while the reports go out.
@@ -250,6 +237,8 @@ mod tests {
     #[test]
     fn a_selection_is_sorted_into_what_can_be_reported() {
         let shared = crate::unified::row_id("ann@example.test", Some("acct-g"), "s1");
+        let other = crate::unified::row_id("bob@example.test", None, "o1");
+        let mine = crate::unified::row_id("me@example.test", None, "m1");
         let mut reported = msg(true);
         reported["keywords"]["$phishing"] = json!(true);
         let p = plan(&[
@@ -260,21 +249,27 @@ mod tests {
             row("gone", None, &[]),
             row("noblob", Some(msg(false)), &["inbox"]),
             row("b", Some(msg(true)), &["junk"]),
-        ]);
-        assert_eq!(p.ok, vec!["a".to_string(), "b".to_string()]);
-        assert_eq!((p.shared, p.skipped), (1, 4));
-        assert_eq!(plan(&[]), Plan::default());
+            row(&other, Some(msg(true)), &["inbox"]),
+            row(&mine, Some(msg(true)), &["inbox"]),
+        ], "me@example.test");
+        assert_eq!(p.ok, vec!["a".to_string(), "b".to_string(), mine.clone()]);
+        assert_eq!((p.other, p.shared, p.skipped), (1, 1, 4));
+        assert_eq!(plan(&[], "me@example.test"), Plan::default());
     }
 
     #[test]
     fn what_is_said_when_nothing_can_be_reported() {
-        assert_eq!(nothing_text(&Plan { ok: vec![], shared: 1, skipped: 0 }), "A message in a shared account can't be reported from here.");
-        assert_eq!(nothing_text(&Plan { ok: vec![], shared: 3, skipped: 0 }), "Messages in a shared account can't be reported from here.");
-        assert_eq!(nothing_text(&Plan { ok: vec![], shared: 0, skipped: 2 }), "Sent, draft and already reported messages can't be reported.");
-        assert!(nothing_text(&Plan { ok: vec![], shared: 1, skipped: 1 }).contains("shared account") && nothing_text(&Plan { ok: vec![], shared: 1, skipped: 1 }).contains("Sent, draft"));
-        assert_eq!(left_out_text(&Plan { ok: vec!["a".into()], shared: 0, skipped: 0 }), "");
-        assert_eq!(left_out_text(&Plan { ok: vec!["a".into()], shared: 1, skipped: 1 }), "2 messages are left out (shared account, sent, draft or already reported).");
-        assert!(left_out_text(&Plan { ok: vec![], shared: 1, skipped: 0 }).starts_with("1 message is left out"));
+        assert_eq!(nothing_text(&Plan { shared: 1, ..Plan::default() }), "A message in a shared account can't be reported from here.");
+        assert_eq!(nothing_text(&Plan { shared: 3, ..Plan::default() }), "Messages in a shared account can't be reported from here.");
+        assert_eq!(nothing_text(&Plan { skipped: 2, ..Plan::default() }), "Sent, draft and already reported messages can't be reported.");
+        assert!(nothing_text(&Plan { shared: 1, skipped: 1, ..Plan::default() }).contains("shared account") && nothing_text(&Plan { shared: 1, skipped: 1, ..Plan::default() }).contains("Sent, draft"));
+        assert_eq!(left_out_text(&Plan { ok: vec!["a".into()], ..Plan::default() }), "");
+        assert_eq!(left_out_text(&Plan { ok: vec!["a".into()], shared: 1, skipped: 1, ..Plan::default() }), "2 messages are left out (shared account, sent, draft or already reported).");
+        assert!(left_out_text(&Plan { shared: 1, ..Plan::default() }).starts_with("1 message is left out"));
+        // another login's row: its own reason, not the sent/draft one
+        assert_eq!(nothing_text(&Plan { other: 1, ..Plan::default() }), "A message of another account can't be reported from here. Switch to that account to report it.");
+        assert!(!nothing_text(&Plan { other: 2, ..Plan::default() }).contains("Sent, draft"));
+        assert_eq!(left_out_text(&Plan { ok: vec!["a".into()], other: 1, ..Plan::default() }), "1 message is left out (another account, shared account, sent, draft or already reported).");
     }
 
     #[test]

@@ -5,7 +5,31 @@ use super::reading::Cmd;
 use crate::{phish, phishflow, quick_rules, reader};
 use mdshared_ui::menu::{self, Item};
 
+/// Which login reads list row `id`: `None` the active one, else the other login it came from
+/// (a unified-inbox row), and the shared account it came from, if any.
+pub(super) fn row_source(id: &str, active: &str) -> (Option<String>, Option<String>) {
+    (mail::owner(id).filter(|o| o != active), mail::shared_account(id))
+}
+
 impl Shell {
+    /// The client that reaches list row `id`'s message: its own login (a unified-inbox row of
+    /// another login: that login's), addressed to the shared account the row came from. None: no
+    /// live session, or that login is not connected here (what needs it is not offered).
+    pub(super) fn row_client(&self, id: &str) -> Option<Arc<jmap::Client>> {
+        let Session::Live { client, user } = &self.session else { return None };
+        let (other, shared) = row_source(id, user);
+        let login = match other {
+            Some(o) => crate::unified::cached(&o).filter(|c| !c.is_rejected())?,
+            None => client.clone(),
+        };
+        Some(match shared { Some(a) if a != login.account => Arc::new(login.scoped(&a)), _ => login })
+    }
+
+    /// The open message's own client ([`Self::row_client`] of the row it was opened from).
+    pub(super) fn reader_client(&self) -> Option<Arc<jmap::Client>> {
+        self.row_client(self.reader.guard.current()?)
+    }
+
     pub(super) fn row_action(&mut self, cx: &mut Cx<'_, Msg>, index: usize, action: mlist::RowAction) {
         use mlist::RowAction::*;
         let Some(row) = self.mlist.rows.get(index) else { return };
@@ -44,6 +68,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// A message's Copy code button: the text that showed in the block goes to the clipboard,
+    /// and the toast shows the start of it.
+    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {
+        self.status = if crate::platform::copy_text(text) { reader::copied_code_text(text) } else { "Could not copy the code.".into() };
+        self.rx.last = format!("copy code {}", text.len());
+        cx.request_redraw_all();
+    }
+
     fn phish_rows(&self, ids: &[String]) -> Vec<(String, Option<Value>, Vec<String>)> {
         ids.iter().map(|id| {
             let mut message = self.card_message(id);
@@ -64,7 +96,7 @@ impl Shell {
             let Some(setup) = phish::setup_from_settings() else { self.status = phishflow::NO_ADDRESS.into(); return; };
             setup.address
         };
-        let plan = phishflow::plan(&self.phish_rows(&ids));
+        let plan = phishflow::plan(&self.phish_rows(&ids), &self.compose_login().0);
         if plan.ok.is_empty() {
             self.status = phishflow::nothing_text(&plan);
         } else {
@@ -76,8 +108,11 @@ impl Shell {
 
     pub(super) fn report_phishing(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, address: &str) {
         let rows = self.phish_rows(&ids);
-        let plan = phishflow::plan(&rows);
-        if plan.ok != ids {
+        let active = self.compose_login().0;
+        let plan = phishflow::plan(&rows, &active);
+        // only the active login's own mail is reported here: a row's bare id is looked up in
+        // that account alone, so it can never stand for another account's message
+        if plan.ok != ids || ids.iter().any(|id| row_source(id, &active) != (None, None)) {
             self.status = "The messages changed. Review the selection and report again.".into();
             return;
         }
@@ -99,6 +134,8 @@ impl Shell {
         };
         let c = client.clone();
         let writer = c.clone();
+        // the message each row was confirmed for: the fresh copy must be that very message
+        let confirmed: Vec<(String, Value)> = rows.iter().map(|(id, m, _)| (id.clone(), m.as_ref().map(|m| m["blobId"].clone()).unwrap_or_default())).collect();
         self.status = phishflow::reporting_text(ids.len());
         crate::writeq::other(crate::writeq::global(), client, move |c| {
             // Re-read inside the write queue. A second queued report or a message moved to Sent
@@ -112,7 +149,8 @@ impl Shell {
             let mut skipped = Vec::new();
             for id in ids {
                 let real_id = crate::unified::real_id(&id);
-                let message = fresh.iter().find(|m| m["id"] == real_id)
+                let blob = confirmed.iter().find(|(row, _)| *row == id).map(|(_, b)| b).filter(|b| b.is_string());
+                let message = fresh.iter().find(|m| m["id"] == real_id && blob.is_some_and(|b| m["blobId"] == *b))
                     .filter(|m| phish::is_reportable(m, &[]) && !phish::in_own_mail(m, &roles));
                 if let Some(m) = message {
                     if let Some((_, previous)) = before.iter_mut().find(|(_, previous)| previous["id"] == id) {
@@ -180,6 +218,9 @@ impl Shell {
     pub(super) fn reader_source(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let Some(m) = self.rx.msg.clone().filter(|_| self.reader.is_ready() && self.reader.guard.is_open(id)) else { return };
         let guard = self.reader.guard.clone();
+        // the message's own login and account (a unified-inbox row of another login or a shared
+        // account), never the active login's account
+        let row = self.row_client(id);
         let id = id.to_string();
         let done = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>, res: Result<(String, Arc<Vec<u8>>), String>| {
             if sh.reader.guard != guard || sh.view != RailItem::Mail || !sh.reader.is_ready() { return; }
@@ -199,13 +240,13 @@ impl Shell {
         match &self.session {
             Session::Live { client, .. } => {
                 let Some(blob) = m["blobId"].as_str().map(String::from) else { return };
-                let c = client.clone();
-                let account = mail::shared_account(self.reader.guard.current().unwrap_or_default()).unwrap_or_else(|| c.account.clone());
+                let Some(c) = row else { return };
+                let session = client.clone();
                 self.status = "Loading message source…".into();
                 std::thread::spawn(move || {
-                    let res = c.download_from(&account, &blob, "message.eml", "message/rfc822")
+                    let res = c.download(&blob, "message.eml", "message/rfc822")
                         .map(|raw| (String::from_utf8_lossy(&raw).into_owned(), Arc::new(raw)));
-                    post::hop(move |sh, cx| if sh.is_live(&c) { done(sh, cx, res); });
+                    post::hop(move |sh, cx| if sh.is_live(&session) { done(sh, cx, res); });
                 });
             }
             Session::Demo { .. } => {
@@ -238,8 +279,9 @@ impl Shell {
             blob_id: blob.into(), name: crate::dlnames::forward_name(&m), mime: "message/rfc822".into(),
             size: m["size"].as_u64().unwrap_or(0) as usize,
         };
-        let from = mail::shared_account(id);
-        self.compose_forward_attachment(cx, &subject, attachment, from);
+        // from the message's own login and account; the demo attaches it as it is
+        let source = match &self.session { Session::Live { .. } => match self.row_client(id) { Some(c) => Some(c), None => return }, _ => None };
+        self.compose_forward_attachment(cx, &subject, attachment, source);
     }
 
     pub(super) fn reader_files(&mut self, cx: &mut Cx<'_, Msg>, id: &str, index: Option<usize>) {
@@ -283,11 +325,12 @@ impl Shell {
         if !self.reader.guard.is_open(id) { return; }
         if self.demo { self.status = "Saved to Files (demo).".into(); return; }
         let Session::Live { client, .. } = &self.session else { return };
-        let from = mail::shared_account(id);
+        // read through the message's own login and account, filed in the active login's Files
+        let Some(from) = self.row_client(id) else { self.status = "Could not save to Files: that account is not connected.".into(); return };
         let c = client.clone();
         self.status = "Saving to Files…".into();
         std::thread::spawn(move || {
-            let res = reader::save_to_files(&c, &file, from, (&account, draft), parent.as_deref());
+            let res = reader::save_to_files(&c, &from, &file, (&account, draft), parent.as_deref());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if res.is_ok() { sh.files_load(true); }

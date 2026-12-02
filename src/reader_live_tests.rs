@@ -105,7 +105,7 @@ fn live_reader_parity() {
             }
         }));
         let account = alice.account_for(FILES_CAP);
-        save_to_files(&alice, &file, None, (&account, shape), None).expect("save TNEF attachment to Files");
+        save_to_files(&alice, &alice, &file, (&account, shape), None).expect("save TNEF attachment to Files");
         assert!(gsearch::filter_files(&gsearch::file_nodes(&alice).unwrap(), &gsearch::parse(&tag)).iter().any(|f| f.title == named));
         eprintln!("PASS Save to Files and Files search");
     } else { eprintln!("SKIP Files: capability absent"); }

@@ -188,7 +188,10 @@ impl Shell {
             HeadPart::SelMore => {
                 let ids = self.targets(true);
                 let mut items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| Item::new(Pick::Do(self.sel_cmd(*a, &ids)), a.label()).icon(a.icon())).collect();
-                items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
+                // as the list's own menu: only once a report address is set (Settings > Security)
+                if self.demo || crate::phish::setup_cached().is_some() {
+                    items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
+                }
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
                 self.head_menu = Some(part);
             }

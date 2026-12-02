@@ -219,7 +219,7 @@ pub struct AttRow {
 
 /// The attachments the reader lists (inline pictures left out when `hide_inline`).
 pub fn atts_of(m: &Value, hide_inline: bool) -> Vec<AttRow> {
-    m["attachments"].as_array().map(|a| a.iter().enumerate().filter(|(_, x)| !(hide_inline && crate::mail::is_inline_image(x))).map(|(index, x)| {
+    crate::tnef::shown_attachments(m).as_array().map(|a| a.iter().enumerate().filter(|(_, x)| !(hide_inline && crate::mail::is_inline_image(x))).map(|(index, x)| {
         let name = x["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("attachment").to_string();
         let bytes = x["size"].as_u64().unwrap_or(0);
         let mime = x["type"].as_str().unwrap_or("").to_string();

@@ -180,7 +180,7 @@ impl Shell {
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
             WebEvent::CopyCode(n, text) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
-                    self.copy_code(cx, &text);
+                    self.copy_code_block(cx, &text);
                 }
             }
             // a conversation's page passes the wheel on: the pane scrolls
@@ -346,7 +346,7 @@ impl Shell {
         let links_off = actions::links_off_at_open(&m, carried);
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(false, &m);
-        let atts = m["attachments"].as_array().cloned().unwrap_or_default();
+        let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
         let has_html = prepared.html.is_some();
         crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
         self.rx.msg = Some(m.clone());
@@ -594,7 +594,7 @@ impl Shell {
                         crate::reader::full_body_loaded(&c, &id, full.clone(), prepared.clone());
                         // only the body is replaced: the thread, the banners and their steps stay
                         let allow = crate::current_state().is_some_and(|s| s.2);
-                        let atts = full["attachments"].as_array().cloned().unwrap_or_default();
+                        let atts = crate::tnef::shown_attachments(&full).as_array().cloned().unwrap_or_default();
                         let full = Arc::new(full);
                         crate::set_current(Some(crate::current_for(prepared, allow, off)), Some((full.clone(), atts)));
                         sh.rx.msg = Some(full);
@@ -911,8 +911,10 @@ impl Shell {
             items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
                 if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN));
         }
-        // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file
-        if self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
+        // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file, read
+        // through its own login and account (not offered when that login is not connected)
+        let reachable = self.demo || self.reader_client().is_some();
+        if reachable && self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
             items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep());
             items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD));
             items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD));
@@ -929,7 +931,7 @@ impl Shell {
         if self.rx.msg.as_ref().is_some_and(|m| m["from"][0]["email"].as_str().is_some_and(crate::reader::valid_email)) {
             items.push(Item::new(d(Cmd::AddSender), "Add sender to contacts").icon(icons::USER));
         }
-        if self.reader.atts.len() > 1 {
+        if reachable && self.reader.atts.len() > 1 {
             let mut all = Item::new(d(Cmd::DownloadAll), "&Download all attachments").icon(mdshared_ui::glyph::DOWNLOAD);
             if items.len() == 3 { all = all.sep(); }
             items.push(all);
@@ -1407,6 +1409,9 @@ impl Shell {
             Part::AttMore(i) => {
                 let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
                 let i = i as usize;
+                // read through the open message's own login and account: nothing to offer when
+                // that login is not connected here
+                if !self.demo && self.reader_client().is_none() { return; }
                 let mut items = vec![
                     Item::new(Pick::Do(Cmd::OpenAtt(i)), "&Open").icon(icons::MORE),
                     Item::new(Pick::Do(Cmd::SaveAtt(i)), "&Save as...").icon(mdshared_ui::glyph::DOWNLOAD),
@@ -1439,7 +1444,7 @@ impl Shell {
     pub(super) fn att_value(&self, i: usize) -> Option<Value> {
         let a = self.reader.atts.get(i)?;
         let m = self.rx.msg.as_ref()?;
-        Some(m["attachments"].get(a.index)?.clone())
+        Some(crate::tnef::shown_attachments(m).get(a.index)?.clone())
     }
 
     /// The bytes of attachment `a`: the demo's own, or a download (blocking: a worker).
@@ -1480,8 +1485,9 @@ impl Shell {
             Ok(path)
         };
         match &self.session {
-            Session::Live { client, .. } => {
-                let c = client.clone();
+            Session::Live { .. } => {
+                // through the open message's own login and account
+                let Some(c) = self.reader_client() else { self.status = format!("Could not open {name}: that account is not connected."); return cx.request_redraw_all(); };
                 std::thread::spawn(move || {
                     let res = Self::att_bytes(Some(&c), &a).and_then(|b| write(b, &name));
                     post::hop(move |sh, cx| {
@@ -1515,7 +1521,9 @@ impl Shell {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
         let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
         let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.rx.last = "save cancelled".into(); return };
-        let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+        // through the open message's own login and account
+        let c = match &self.session { Session::Live { .. } => self.reader_client(), _ => None };
+        if c.is_none() && matches!(self.session, Session::Live { .. }) { self.status = format!("Could not save {name}: that account is not connected."); return cx.request_redraw_all(); }
         std::thread::spawn(move || {
             let res = Self::att_bytes(c.as_deref(), &a).and_then(|b| crate::platform::save_from_internet(&path, &b).map_err(|e| e.to_string()));
             post::hop(move |sh, cx| {
@@ -1554,8 +1562,9 @@ impl Shell {
             cx.request_redraw_all();
         };
         match &self.session {
-            Session::Live { client, .. } => {
-                let (c, blob) = (client.clone(), m["blobId"].as_str().unwrap_or("").to_string());
+            Session::Live { .. } => {
+                let Some(c) = self.reader_client() else { return done(self, cx, Err("that account is not connected".into())) };
+                let blob = m["blobId"].as_str().unwrap_or("").to_string();
                 let to = path.clone();
                 let raw = crate::reader::source_raw();
                 std::thread::spawn(move || {
@@ -1575,12 +1584,12 @@ impl Shell {
 
     fn download_all(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(m) = self.rx.msg.clone() else { return };
-        let atts: Vec<Value> = self.reader.atts.iter().filter_map(|a| m["attachments"].get(a.index).cloned()).collect();
+        let atts: Vec<Value> = self.reader.atts.iter().filter_map(|a| crate::tnef::shown_attachments(&m).get(a.index).cloned()).collect();
         let name = crate::reader::bundle_name(m["subject"].as_str().unwrap_or(""));
         let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { self.rx.last = "save cancelled".into(); return };
         match &self.session {
-            Session::Live { client, .. } => {
-                let c = client.clone();
+            Session::Live { .. } => {
+                let Some(c) = self.reader_client() else { self.status = "Nothing could be downloaded: that account is not connected.".into(); return cx.request_redraw_all(); };
                 std::thread::spawn(move || {
                     let said = crate::reader::download_all_to(&c, &atts, &path);
                     post::hop(move |sh, cx| { sh.rx.last = format!("download all: {said}"); sh.status = said; cx.request_redraw_all(); });
@@ -1601,11 +1610,12 @@ impl Shell {
         let login = self.login_key();
         let Some(m) = self.rx.msg.clone() else { return };
         for a in self.reader.atts.clone() {
-            let Some(v) = m["attachments"].get(a.index).cloned() else { continue };
+            let Some(v) = crate::tnef::shown_attachments(&m).get(a.index).cloned() else { continue };
             if !self.rx.thumbs.want(&login, &v, on) { continue; }
             match &self.session {
-                Session::Live { client, .. } => {
-                    let (c, login) = (client.clone(), login.clone());
+                Session::Live { .. } => {
+                    let Some(c) = self.reader_client() else { continue };
+                    let login = login.clone();
                     std::thread::spawn(move || {
                         let r = crate::attachments::fetch_thumb(&c, &a.blob, &a.name, &a.mime);
                         post::hop(move |sh, cx| { sh.thumb_landed(&login, &a.blob, r); cx.request_redraw_all(); });

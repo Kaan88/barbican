@@ -256,15 +256,52 @@ fn synthetic(parent: &str, index: usize, a: &Attachment) -> Value {
     json!({"name": name, "type": mime, "size": a.data.len(), "tnef": {"parent": parent, "index": index}})
 }
 
+/// Where an expanded message keeps the list the reader shows (the winmail.dat replaced by the
+/// files inside it). Display only: `attachments` stays the server's own list, with real blob
+/// ids, for everything that sends, exports or saves the message (forward, reply, drafts).
+pub const SHOWN_FIELD: &str = "_tnefAttachments";
+
+/// The attachments the reader lists for message `m`: the files inside its winmail.dat once it
+/// was expanded, else its own.
+pub fn shown_attachments(m: &Value) -> &Value {
+    if m[SHOWN_FIELD].is_array() { &m[SHOWN_FIELD] } else { &m["attachments"] }
+}
+
+/// Whether message `m` carries a winmail.dat the reader would expand (a prefetch leaves it to
+/// the open: it costs a download and a parse).
+pub fn has_tnef(m: &Value) -> bool {
+    m["attachments"].as_array().is_some_and(|a| a.iter().any(|a| is_tnef(a["name"].as_str().unwrap_or(""), a["type"].as_str().unwrap_or(""))))
+}
+
 /// The bytes of a listed attachment: a file inside a winmail.dat is decoded from it again (the
-/// parent is capped, so this is cheap), anything else is downloaded.
+/// parent is capped), anything else is downloaded. Several at once go through one [`Batch`].
 pub fn fetch(c: &Client, a: &Value) -> Result<Vec<u8>, String> {
-    let name = a["name"].as_str().unwrap_or("attachment");
-    let mime = a["type"].as_str().unwrap_or("");
-    let Some(t) = a.get("tnef") else { return c.download(a["blobId"].as_str().unwrap_or(""), name, mime) };
-    let parent = download(c, t["parent"].as_str().unwrap_or(""))?;
-    let idx = t["index"].as_u64().unwrap_or(u64::MAX) as usize;
-    parse(&parent).attachments.into_iter().nth(idx).map(|f| f.data).ok_or_else(|| "The attachment is no longer in the winmail.dat.".into())
+    Batch::default().fetch(c, a)
+}
+
+/// Fetches listed attachments, downloading and decoding each winmail.dat once however many of
+/// its files are asked for (Download all of a 200-file winmail.dat: one download, one parse).
+#[derive(Default)]
+pub struct Batch { parents: std::collections::HashMap<String, Result<Vec<Attachment>, String>> }
+
+impl Batch {
+    pub fn fetch(&mut self, c: &Client, a: &Value) -> Result<Vec<u8>, String> {
+        self.fetch_with(a, |blob| download(c, blob), |a| {
+            let name = a["name"].as_str().unwrap_or("attachment");
+            c.download(a["blobId"].as_str().unwrap_or(""), name, a["type"].as_str().unwrap_or(""))
+        })
+    }
+
+    fn fetch_with(&mut self, a: &Value, parent: impl FnOnce(&str) -> Result<Vec<u8>, String>, plain: impl FnOnce(&Value) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+        let Some(t) = a.get("tnef") else { return plain(a) };
+        let blob = t["parent"].as_str().unwrap_or("").to_string();
+        let files = self.parents.entry(blob.clone()).or_insert_with(|| parent(&blob).map(|b| parse(&b).attachments));
+        let idx = t["index"].as_u64().unwrap_or(u64::MAX) as usize;
+        match files {
+            Ok(files) => files.get(idx).map(|f| f.data.clone()).ok_or_else(|| "The attachment is no longer in the winmail.dat.".into()),
+            Err(e) => Err(e.clone()),
+        }
+    }
 }
 
 /// Decode eligible winmail.dat files on the caller's worker. The result belongs
@@ -310,7 +347,8 @@ fn apply_expansion(message: &mut Value, expand: impl FnOnce(&Value, &[Value]) ->
     let Some(atts) = message["attachments"].as_array() else { return };
     if !atts.iter().any(|a| is_tnef(a["name"].as_str().unwrap_or(""), a["type"].as_str().unwrap_or(""))) { return; }
     let (body, attachments) = expand(message, atts);
-    message["attachments"] = Value::Array(attachments);
+    // display only: `attachments` keeps the server's parts for forward, drafts and export
+    message[SHOWN_FIELD] = Value::Array(attachments);
     match body {
         Some(Shown::Html(html)) => message["_tnefBody"] = json!({"html": html}),
         Some(Shown::Text(text)) => message["_tnefBody"] = json!({"text": text}),
@@ -448,6 +486,47 @@ mod tests {
         assert!(!still_shown(&k_inner, Some(&k_outer)));
         assert!(!still_shown(&k_outer, Some(&shown_key(&other))));
         assert!(!still_shown(&k_outer, None));
+    }
+
+    /// Expanding keeps the server's list (real blob ids, for forward, drafts and export) and
+    /// puts the files inside the winmail.dat in a display-only list.
+    #[test]
+    fn expansion_keeps_the_real_attachments() {
+        let mut m = json!({"id": "m1", "blobId": "bm"});
+        demo_message(&mut m);
+        assert!(has_tnef(&m));
+        assert_eq!(m["attachments"], json!([{"name": "winmail.dat", "type": "application/ms-tnef", "blobId": "demo-tnef", "size": demo_bytes().len()}]));
+        let shown = shown_attachments(&m).as_array().unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["name"], "Notes.txt");
+        assert_eq!(shown[0]["tnef"], json!({"parent": "demo-tnef", "index": 0}));
+        // a message without one lists its own
+        let plain = json!({"attachments": [{"name": "a.pdf", "blobId": "b1"}]});
+        assert!(!has_tnef(&plain));
+        assert_eq!(shown_attachments(&plain), &plain["attachments"]);
+    }
+
+    /// Download all of a winmail.dat's files downloads and decodes it once.
+    #[test]
+    fn a_batch_decodes_each_winmail_dat_once() {
+        let bytes = sample();
+        let mut batch = Batch::default();
+        let downloads = std::cell::Cell::new(0);
+        let parent = |_: &str| { downloads.set(downloads.get() + 1); Ok(bytes.clone()) };
+        let file = |i: usize| json!({"name": "f", "tnef": {"parent": "P", "index": i}});
+        assert_eq!(batch.fetch_with(&file(0), parent, |_| panic!("not a plain file")).unwrap(), b"report bytes");
+        assert_eq!(batch.fetch_with(&file(1), parent, |_| panic!("not a plain file")).unwrap(), vec![1, 2, 3]);
+        assert!(batch.fetch_with(&file(7), parent, |_| panic!("not a plain file")).is_err());
+        assert_eq!(downloads.get(), 1);
+        // a failed parent is not asked for again in the same batch either
+        let mut failing = Batch::default();
+        let tries = std::cell::Cell::new(0);
+        for i in 0..3 {
+            assert!(failing.fetch_with(&file(i), |_| { tries.set(tries.get() + 1); Err("offline".into()) }, |_| panic!()).is_err());
+        }
+        assert_eq!(tries.get(), 1);
+        // anything else is a plain download
+        assert_eq!(batch.fetch_with(&json!({"blobId": "b"}), |_| panic!("no parent"), |_| Ok(b"x".to_vec())).unwrap(), b"x");
     }
 
     #[test]

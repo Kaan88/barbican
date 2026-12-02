@@ -1330,7 +1330,13 @@ impl Shell {
                 }
             }
             Session::Live { client, .. } => {
-                let c = client.clone();
+                let session = client.clone();
+                // read through the row's own login and account (a unified-inbox row of a shared
+                // account or another login): never the same id in the active account
+                let Some(c) = self.row_client(id) else {
+                    let res = Err("That account is not connected.".to_string());
+                    return self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                };
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
                 let want_thread = crate::msgload::threading(&settings::snapshot());
@@ -1340,7 +1346,7 @@ impl Shell {
                         (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))
                     });
                     post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
+                        if !sh.is_live(&session) { return; }
                         sh.message_landed(cx, seq, &id, res, plan, hide_inline, Some(c.clone()));
                     });
                 });
@@ -1372,9 +1378,11 @@ impl Shell {
         let revert = mail::revert_for(&[id.to_string()], "read");
         mail::mark_read_local(&mut self.mlist.rows, id);
         if let Session::Live { client, .. } = &self.session {
-            // in the account's write lane: a Mark unread pressed right after goes after it
+            // in the account's write lane: a Mark unread pressed right after goes after it; the
+            // row's own login and account (`row_client`), never the same id in the active one
             let c = client.clone();
-            crate::writeq::seen(crate::writeq::global(), client, id, move |res| {
+            let Some(owner) = self.row_client(id) else { mail::settle(&revert, false); return; };
+            crate::writeq::seen(crate::writeq::global(), &owner, id, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
@@ -1930,6 +1938,22 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Shift+F10 or the Menu key with the keyboard on the message list: the menu of the cursor's
+    /// row, beside it, targeted exactly as a right press on that row (`MessageList::context_key`:
+    /// the selection when the row is in it, else that row alone). A held key opens it once. True:
+    /// taken.
+    fn list_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        let shift_f10 = k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt;
+        if !shift_f10 || k.repeat || !matches!(self.focus.focused(), Some(Fid::List | Fid::RowActions)) || self.modal_open() { return false; }
+        let f = self.frame(cx);
+        let Some(row) = self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&f), r)) else { return false };
+        if self.mlist.context_key().is_none() { return false; }
+        self.context_menu(cx, (row.x + 80.0, row.cy()), true);
+        if self.menu.is_none() { self.mlist.set_ctx(None); }
+        cx.request_redraw_all();
+        true
+    }
+
     /// Keys that no field took.
     fn key(&mut self, cx: &mut Cx<'_, Msg>, k: KeyPress) {
         // a pending `g` lasts one key: the very next one (in the list or the reader) or nothing
@@ -1938,6 +1962,8 @@ impl Shell {
         if self.menu.is_some() { return self.menu_key(cx, &k); }
         // Shift+F10 on the message body: its own menu (`window/body_ctx.rs`)
         if self.body_menu_key(cx, &k) { return; }
+        // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
+        if self.list_menu_key(cx, &k) { return; }
         let Some(name) = k.name.clone() else { return };
         if self.view == RailItem::Mail {
             match name {
@@ -1949,8 +1975,8 @@ impl Shell {
         if self.late_key(cx, &k) { return; }
         if name == KeyName::Escape && self.view == RailItem::Mail && self.close_reader_source(cx) { return; }
         let focused = self.focus.focused();
-        if matches!(focused, Some(Fid::List | Fid::RowActions)) && !k.repeat
-            && ((name == KeyName::F(10) && k.mods.shift) || (focused == Some(Fid::RowActions) && matches!(name, KeyName::Enter | KeyName::Space))) {
+        // Enter or Space on the keyboard's Actions button: that row's own menu
+        if focused == Some(Fid::RowActions) && !k.repeat && matches!(name, KeyName::Enter | KeyName::Space) {
             if let Some(i) = self.mlist.sel.cursor() { self.row_action(cx, i, mlist::RowAction::More); }
             return;
         }
