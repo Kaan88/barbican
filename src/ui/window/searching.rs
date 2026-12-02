@@ -649,8 +649,8 @@ impl Shell {
             let r = Rect::new(ix, cy + 20.0, iw, 28.0);
             geo.push((hit, r));
             let look = FieldLook { focused: fp.0 == Some(which), ..FieldLook::default() };
-            let (ff, id) = if which == 0 { ("fp-from", &mut panel.from) } else { ("fp-words", &mut panel.words) };
-            super::super::fieldstyle::draw_blinking(p, &pal, cx.anim(), ff, self.blink, r, id, look, fp.1);
+            let field = if which == 0 { &mut panel.from } else { &mut panel.words };
+            super::super::fieldstyle::draw_blinking(p, &pal, r, field, look, fp.1);
             cy += 48.0 + 12.0;
         }
         // Date (a dropdown that steps through its choices) and Read (a segment)
@@ -697,7 +697,6 @@ impl Shell {
         let full = Rect::new(0.0, 0.0, w, h);
         crate::ui::elevation::draw_field_menu(&mut panel.from_in, p, &pal, full);
         crate::ui::elevation::draw_field_menu(&mut panel.words_in, p, &pal, full);
-        if fp.0.is_some() && (cx.focused() || self.background) { cx.animating(rect); }
     }
 
     /// The panel's fields' timers (caret blink, double click).

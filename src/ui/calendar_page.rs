@@ -939,7 +939,7 @@ impl Page {
         } else {
             let clip = p.clip(body);
             match self.view {
-                View::Day | View::Week => self.draw_grid(p, pal, body, m),
+                View::Day | View::Week => self.draw_grid(p, pal, body, m, focused),
                 View::Month => self.draw_month(p, pal, body, m),
                 View::Agenda => self.draw_agenda(p, pal, body, m),
                 View::Tasks => self.draw_tasks(p, pal, body, m, focused),
@@ -1166,7 +1166,7 @@ impl Page {
 
     // ---------------- the time grid (Day and Week) ----------------
 
-    fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
+    fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, keyed: bool) {
         let (from, to) = self.range();
         let days: Vec<NaiveDate> = (0..(to - from).num_days()).map(|i| from + Duration::days(i)).collect();
         let n = days.len().max(1);
@@ -1258,7 +1258,7 @@ impl Page {
             }
         }
         p.restore(clip);
-        if det_w > 0.0 { self.draw_details(p, pal, Rect::new(body.right() - det_w, body.y, det_w, body.h), m); }
+        if det_w > 0.0 { self.draw_details(p, pal, Rect::new(body.right() - det_w, body.y, det_w, body.h), m, keyed); }
     }
 
     fn event_ink(&self, pal: &Palette, c: Rgb) -> (Rgb, Rgb) {
@@ -1516,7 +1516,7 @@ impl Page {
         let panel = self.task_sel.as_ref().and_then(|id| self.tasks.iter().find(|t| &t.id == id)).cloned();
         let w = body.w - if panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
         let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), 36.0);
-        field::draw(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, self.task_focus && focused);
+        field::draw(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
         let tone_of = |t: &TaskItem| if t.done { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
@@ -1570,7 +1570,7 @@ impl Page {
 
     // ---------------- details ----------------
 
-    fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) {
+    fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics, keyed: bool) {
         let Some(d) = self.details.clone() else { return };
         p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
         p.fill(r, pal.page);
@@ -1600,7 +1600,7 @@ impl Page {
         p.text(Face::Ui, m.text, r.x + 44.0, y + 10.0, &d.calendar, pal.text, r.w - 64.0);
         y += 32.0;
         if let Some(st) = d.rsvp.clone() {
-            y = self.draw_rsvp(p, pal, r, y, &d, &st, m);
+            y = self.draw_rsvp(p, pal, r, y, &d, &st, m, keyed);
         }
         if !d.guests.is_empty() {
             p.fill(Rect::new(r.x + 16.0, y, r.w - 32.0, 1.0), pal.line);
@@ -1634,7 +1634,8 @@ impl Page {
     /// one given filled), and a note for the organizer that goes with the next answer. Returns
     /// where the panel goes on.
     #[allow(clippy::too_many_arguments)]
-    fn draw_rsvp(&mut self, p: &mut Painter, pal: &Palette, r: Rect, mut y: f32, d: &Details, st: &str, m: &Metrics) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rsvp(&mut self, p: &mut Painter, pal: &Palette, r: Rect, mut y: f32, d: &Details, st: &str, m: &Metrics, keyed: bool) -> f32 {
         if self.rsvp_for != d.id { self.rsvp_note.field_mut().set_text(&d.rsvp_note); self.rsvp_for = d.id.clone(); }
         p.fill(Rect::new(r.x + 16.0, y, r.w - 32.0, 1.0), pal.line);
         y += 12.0;
@@ -1652,7 +1653,7 @@ impl Page {
         y += 30.0 + 10.0;
         let fr = Rect::new(r.x + 16.0, y, r.w - 32.0, 32.0);
         let focused = self.rsvp_focus;
-        field::draw(p, pal, fr, &mut self.rsvp_note, field::Look { focused, ..Default::default() }, focused);
+        field::draw(p, pal, fr, &mut self.rsvp_note, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused && keyed, fr));
         self.hits.push((Hit::RsvpNote, fr));
         y + 32.0 + 16.0
     }

@@ -448,7 +448,10 @@ impl Shell {
         if let Some(host) = self.ov.pal.as_mut() {
             // the mockup's card stands at 84 of 800 (the toolkit centres it at 12% of the height it is
             // given): the window's height as it sees it is 87.5% of the real one
-            host.w.draw(p, &pal, Rect::new(0.0, 0.0, w, h * 0.875), self.m.title_h, true);
+            // its query box's caret (the box as last drawn; the window before the first frame)
+            let qr = host.w.field_rect();
+            let qr = if qr.w > 0.0 && qr.h > 0.0 { qr } else { Rect::new(0.0, 0.0, w, h) };
+            host.w.draw(p, &pal, Rect::new(0.0, 0.0, w, h * 0.875), self.m.title_h, crate::ui::caret::on(true, qr));
         }
         if self.ov.sheet.is_some() { self.draw_sheet(cx, p); }
     }
@@ -518,7 +521,7 @@ impl Shell {
         p.frame(fr, m.radius, pal.field, pal.line);
         p.icon(icons::SEARCH, 14.0, fr.x + 14.0, fr.cy(), pal.muted);
         let ta = Rect::new(fr.x + 28.0, fr.y, fr.w - 36.0, fr.h);
-        s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, true);
+        s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, crate::ui::caret::on(true, fr));
         s.hits.push((SheetHit::Field, fr));
         // tabs after the title; on a narrow card they get a row of their own under it
         let (mut x, ty) = if below { (card.x + pad - 10.0, top + 2.0 + SHEET_TABS_ROW) } else { (card.x + pad + tw + 20.0, top + 2.0) };

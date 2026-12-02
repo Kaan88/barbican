@@ -1253,7 +1253,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
                 let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
                 let caret = look.caret_on && fl.focused;
-                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, caret);
+                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, crate::ui::caret::on(caret, r));
                 c.parts.push((part, r));
             }
         }
@@ -1381,7 +1381,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
         let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
-        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, caret);
+        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
         }
@@ -1395,7 +1395,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, LABEL_W);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
-        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, caret); }
+        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, crate::ui::caret::on(caret, fr)); }
         c.parts.push((Part::Find, fr));
         let label = c.find_label();
         let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
@@ -1445,7 +1445,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
-    let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
+    let caret = super::caret::draw_area(p, &mut c.body, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
     // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
@@ -1588,7 +1588,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
     }
     // ---- the "@" list at the caret
-    let caret_abs = caret.map(|r| Rect::new(r.x + inner.x, r.y + inner.y, r.w, r.h)).filter(|_| focused);
+    // the text area gives its caret in window coordinates already
+    let caret_abs = caret.filter(|_| focused);
     if !focused { c.mention = None; }
     if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
         let row_h = 36.0;
