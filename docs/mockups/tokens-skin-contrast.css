@@ -55,8 +55,8 @@
   /* Painter::shadow_with (gfx.rs:557): ten boxes of alpha 0.010, 1.4 px apart, 3 px down.
      A CSS approximation of that stepped shadow; not pixel-exact. */
   --shadow-popup: 0 3px 3px rgba(0,0,0,calc(.035 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.045 * var(--shadow-scale))), 0 4px 16px rgba(0,0,0,calc(.04 * var(--shadow-scale)));
-  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
-  --shadow-toast: 0 3px 3px rgba(0,0,0,.035), 0 3px 9px rgba(0,0,0,.045), 0 4px 16px rgba(0,0,0,.04);
+  /* toolkit-drawn shadows (toasts, tips): scaled by the toolkit's shadow scale, set to SHADOW_SCALE (elevation::install) */
+  --shadow-toast: 0 3px 3px rgba(0,0,0,calc(.035 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.045 * var(--shadow-scale))), 0 4px 16px rgba(0,0,0,calc(.04 * var(--shadow-scale)));
   --shadow-toolkit: var(--shadow-toast);
   --shadow-toolkit-dialog: var(--shadow-toast);
   --shadow-dialog: var(--shadow-popup);
@@ -273,10 +273,10 @@
   --shadow-k: var(--shadow-scale);
   /* Painter::shadow_with on dark: base alpha 0.024 (2.4 times light); a dialog draws it twice */
   --shadow-popup: 0 3px 3px rgba(0,0,0,calc(.09 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.11 * var(--shadow-scale))), 0 4px 16px rgba(0,0,0,calc(.10 * var(--shadow-scale)));
-  /* the toolkit draws toasts at the old strength (no scale yet, K-shadow) */
-  --shadow-toast: 0 3px 3px rgba(0,0,0,.09), 0 3px 9px rgba(0,0,0,.11), 0 4px 16px rgba(0,0,0,.10);
+  /* toolkit-drawn shadows (toasts, tips): scaled by the toolkit's shadow scale, set to SHADOW_SCALE (elevation::install) */
+  --shadow-toast: 0 3px 3px rgba(0,0,0,calc(.09 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.11 * var(--shadow-scale))), 0 4px 16px rgba(0,0,0,calc(.10 * var(--shadow-scale)));
   --shadow-toolkit: var(--shadow-toast);
-  --shadow-toolkit-dialog: 0 3px 3px rgba(0,0,0,.17), 0 3px 9px rgba(0,0,0,.21), 0 4px 18px rgba(0,0,0,.2);
+  --shadow-toolkit-dialog: 0 3px 3px rgba(0,0,0,calc(.17 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.21 * var(--shadow-scale))), 0 4px 18px rgba(0,0,0,calc(.2 * var(--shadow-scale)));
   --shadow-dialog: 0 3px 3px rgba(0,0,0,calc(.17 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.21 * var(--shadow-scale))), 0 4px 18px rgba(0,0,0,calc(.2 * var(--shadow-scale)));
   --card-fill: var(--page); /* skin: invented */
 

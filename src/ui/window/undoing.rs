@@ -194,7 +194,10 @@ fn undo_error(e: &str) -> String {
 /// Whether Ctrl+Z walks the mail undo stack: in Mail, with the keyboard in the list, its head,
 /// the reader or the folder tree (or nowhere), and no rename field open. In a text field (the
 /// composer's, search, Settings, Calendar, Contacts, a rename) it does not: there only a held
-/// send is undone, as before (the toolkit's text fields have no undo of their own yet).
+/// send is undone, as before. A multi-line box (the toolkit's `TextArea`: the composer's body,
+/// a contact's notes, the Settings and event editors) takes Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z
+/// itself before any of this sees them (checked in the app, v29-pin); the one-line fields have
+/// no undo of their own yet.
 pub(super) fn mail_undo_here(view: RailItem, focused: Option<Fid>, renaming: bool) -> bool {
     view == RailItem::Mail && !renaming
         && matches!(focused, None | Some(Fid::List | Fid::ListHead(_) | Fid::Reader | Fid::Tree | Fid::GList | Fid::GReader | Fid::GSide))

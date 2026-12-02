@@ -2453,6 +2453,15 @@ impl Shell {
             "reader_layout_ms": self.reader.layout_ms,
             "reader_draw_ms": self.reader.draw_ms,
             "mark_pending": self.reader.mark.0,
+            // each banner's key and the screen rectangles of its buttons and close button
+            "reader_banners": self.reader.banners.iter().enumerate().map(|(i, b)| {
+                let rect = |r: Option<Rect>| r.map(|r| [r.x, r.y, r.w, r.h]);
+                json!({
+                    "key": b.key,
+                    "actions": b.actions.iter().enumerate().map(|(k, (id, _, _))| json!({"id": id, "rect": rect(self.reader.part_rect(rp::Part::Banner(i as u8, k as u8)))})).collect::<Vec<_>>(),
+                    "close": rect(self.reader.part_rect(rp::Part::BannerClose(i as u8))),
+                })
+            }).collect::<Vec<_>>(),
             "signin": self.signed_out().then(|| json!({"busy": self.signin.busy, "status": self.signin.status, "error": self.signin.error, "code": self.signin.show_code})),
         });
         if let (Some(a), Value::Object(b)) = (v.as_object_mut(), more) { a.extend(b); }
@@ -3514,8 +3523,6 @@ impl App for Shell {
             super::elevation::menu_at(p, m.rect(), look.radius, pal.dark, strength);
             m.draw_in(p, &pal, area);
         }
-        self.paint_tag_dots(p);
-        self.paint_colour_dots(p);
         crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }

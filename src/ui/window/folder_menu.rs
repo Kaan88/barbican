@@ -120,30 +120,20 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// The tag's colours, each with its dot (`paint_colour_dots`), the current one marked.
+    /// The tag's colours, each with its dot (the toolkit's `Lead::Dot`), the current one marked.
     fn tag_colours(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let now = crate::tags::defs().into_iter().find(|t| t.id == id).map(|t| t.color).unwrap_or_default();
         let items: Vec<MarkedItem<Pick>> = crate::tags::PALETTE.iter().map(|c| {
             let mut name = c.to_string();
             if let Some(f) = name.get_mut(0..1) { f.make_ascii_uppercase(); }
-            Item::new(Pick::Folder(FCmd::TagColour(id.to_string(), c.to_string())), name).icon(icons::DOT).radio(now == *c)
+            Item::new(Pick::Folder(FCmd::TagColour(id.to_string(), c.to_string())), name).radio(now == *c)
+                .inline_lead(mdshared_ui::menu::Lead::Dot(crate::tags::dot_rgb(c)), crate::tags::DOT_PX)
         }).collect();
         let at = self.pointer;
         let mut m = Menu::new_marked(items, at.0, at.1, false).min_width(200.0);
         m.set_high_contrast(cx.high_contrast());
         self.menu = Some(m);
         cx.request_redraw_all();
-    }
-
-    /// The colours menu's dots, over the ring each row has as its icon.
-    pub(super) fn paint_colour_dots(&self, p: &mut Painter) {
-        let Some(m) = self.menu.as_ref() else { return };
-        for (i, it) in m.items.iter().enumerate() {
-            let Pick::Folder(FCmd::TagColour(_, c)) = &it.id else { continue };
-            let rgb = crate::a11y::color(crate::tags::color_rgb(c));
-            let r = m.row_rect(i);
-            p.rbox(Rect::new(r.x + 38.0 - 4.5, r.cy() - 4.5, 9.0, 9.0), 4.5, [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]);
-        }
     }
 
     /// A sidebar menu's choice.
