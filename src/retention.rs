@@ -135,7 +135,7 @@ pub fn question(role: &str, days: i64) -> (String, String) {
     let name = name_of(role);
     let d = if days == 1 { "1 day".to_string() } else { format!("{days} days") };
     (format!("Delete old mail in {name}?"),
-     format!("Messages that have been in {name} for more than {d} are deleted\nfor good each time mdmail syncs, starting now.\nThis cannot be undone."))
+     format!("Messages in {name} for more than {d} are deleted\nfor good each time mdmail syncs, starting now.\nThis cannot be undone."))
 }
 
 // ---------------------------------------------------------------- the record
@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(enabled(&prefs(&[]), &yes, "trash"), None);
         let (t, x) = question("junk", 1);
         assert_eq!(t, "Delete old mail in Junk?");
-        assert!(x.starts_with("Messages that have been in Junk for more than 1 day are deleted") && x.contains("cannot be undone"), "{x}");
+        assert!(x.starts_with("Messages in Junk for more than 1 day are deleted\nfor good") && x.contains("cannot be undone"), "{x}");
     }
 
     #[test]
@@ -591,5 +591,80 @@ mod tests {
         let p = Plan { account: "a".into(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec![] };
         assert_eq!(said(&p, &d), "Deleted 1 message from Trash that had been there more than 30 days; the rest stayed (the server kept some of them).");
         assert_eq!(said(&p, &Done { deleted: 0, stopped: Some("x".into()) }), "Nothing was deleted from Trash: x.");
+    }
+
+    /// Live, on the local throwaway Stalwart only (alice): backdated test messages, Trash and
+    /// Junk at 1 day. Only Trash-only / Junk-only old messages go; one moved out, and one moved
+    /// out and back, between the look and the delete stay; everything made here is removed.
+    /// `cargo test live_retention -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_retention() {
+        let c = crate::jmap::Client::connect("http://localhost:18090", "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in");
+        let roles = roles_now(&c).unwrap();
+        let (trash, junk) = (roles["trash"].clone(), roles["junk"].clone());
+        let inbox = c.call(json!([["Mailbox/query", {"accountId": c.account, "filter": {"role": "inbox"}}, "q"]])).unwrap()[0][1]["ids"][0].as_str().unwrap().to_string();
+        let now = chrono::Utc::now().timestamp();
+        let old = now - 3 * DAY;
+        let tag = format!("v30-retention-{now}");
+        // Email/import with a backdated receivedAt
+        let import = |name: &str, boxes: &[&str], received: i64| -> String {
+            let raw = format!("From: Retention Test <alice@barbican.test>\r\nTo: alice@barbican.test\r\nSubject: {tag} {name}\r\nDate: {}\r\nMessage-ID: <{tag}-{name}@barbican.test>\r\n\r\n{name}\r\n",
+                chrono::DateTime::from_timestamp(received, 0).unwrap().to_rfc2822());
+            let (blob, _) = c.upload(raw.into_bytes(), "message/rfc822").unwrap();
+            let mb: serde_json::Map<String, Value> = boxes.iter().map(|b| (b.to_string(), json!(true))).collect();
+            let r = c.call(json!([["Email/import", {"accountId": c.account, "emails": {"e": {"blobId": blob, "mailboxIds": mb, "receivedAt": at(received)}}}, "i"]])).unwrap();
+            r[0][1]["created"]["e"]["id"].as_str().unwrap_or_else(|| panic!("import {name}: {}", r[0][1])).to_string()
+        };
+        let ids: BTreeMap<&str, String> = [
+            ("old-trash", import("old-trash", &[&trash], old)),
+            ("old-both", import("old-both", &[&trash, &inbox], old)),
+            ("new-trash", import("new-trash", &[&trash], now)),
+            ("old-inbox", import("old-inbox", &[&inbox], old)),
+            ("moved-out", import("moved-out", &[&trash], old)),
+            ("bounced", import("bounced", &[&trash], old)),
+            ("old-junk", import("old-junk", &[&junk], old)),
+        ].into_iter().collect();
+        let all: Vec<String> = ids.values().cloned().collect();
+        let p = prefs(&[("retentionTrashDays", 1), ("retentionJunkDays", 1)]);
+        let yes: Consent = [("trash".to_string(), 1), ("junk".to_string(), 1)].into_iter().collect();
+        let account = c.state_key();
+        let _ = std::fs::remove_file(file_for(&account));
+        // the first look sees them now: nothing is due, whatever their dates
+        assert!(scan(&c, &p, &yes, now).unwrap().is_empty());
+        // without the user's yes nothing is ever planned
+        assert!(scan(&c, &p, &Consent::new(), now).unwrap().is_empty());
+        // as if mdmail had first seen them two days ago
+        {
+            let _g = lock();
+            let mut l = load(&account);
+            // only this test's messages: anything else in alice's Trash and Junk keeps its time
+            for seen in l.seen.values_mut() { for (id, t) in seen.iter_mut() { if all.contains(id) { *t = now - 2 * DAY; } } }
+            save(&account, &l);
+        }
+        let plans = scan(&c, &p, &yes, now).unwrap();
+        let planned: HashSet<String> = plans.iter().flat_map(|p| p.ids.clone()).collect();
+        let want: HashSet<String> = ["old-trash", "moved-out", "bounced", "old-junk"].iter().map(|n| ids[n].clone()).collect();
+        // only the old Trash-only and Junk-only ones (not the one also in the Inbox, the new one or the Inbox one)
+        assert_eq!(planned, want, "only this test's old Trash-only and Junk-only messages");
+        assert!(!planned.contains(&ids["old-both"]) && !planned.contains(&ids["new-trash"]) && !planned.contains(&ids["old-inbox"]));
+        // between the look and the delete: one moved out, one moved out and back
+        let set = |id: &str, boxes: Value| { c.call(json!([["Email/set", {"accountId": c.account, "update": {id: {"mailboxIds": boxes}}}, "u"]])).unwrap(); };
+        set(&ids["moved-out"], json!({inbox.clone(): true}));
+        set(&ids["bounced"], json!({inbox.clone(): true}));
+        set(&ids["bounced"], json!({trash.clone(): true}));
+        let mut deleted = 0;
+        for plan in &plans { let d = apply(&c, plan, &p, &yes, chrono::Utc::now().timestamp()).unwrap(); eprintln!("{}: {d:?}", plan.name); deleted += d.deleted; }
+        let r = c.call(json!([["Email/get", {"accountId": c.account, "ids": all, "properties": ["id", "mailboxIds"]}, "g"]])).unwrap();
+        let left: HashSet<String> = r[0][1]["list"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        let gone: Vec<&str> = ids.iter().filter(|(_, id)| !left.contains(*id)).map(|(n, _)| *n).collect();
+        eprintln!("deleted {deleted}; gone {gone:?}");
+        // clean up before asserting: every test message goes
+        let rest: Vec<String> = left.iter().cloned().collect();
+        if !rest.is_empty() { c.destroy(&rest).unwrap(); }
+        let _ = std::fs::remove_file(file_for(&account));
+        let mut gone = gone; gone.sort();
+        assert_eq!(gone, ["old-junk", "old-trash"]);
+        assert_eq!(deleted, 2);
     }
 }

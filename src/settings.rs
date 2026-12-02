@@ -497,8 +497,8 @@ const ROW_TEXT: [(&str, &str, &str); 19] = [
     ("plainTextFont", "Font for plain text mail", "For messages sent without formatting."),
     ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
     // Bulwark's is a note of the server's policy; here mdmail deletes, by `retention`'s rules
-    ("retentionTrashDays", "Trash retention (days)", "Messages in Trash longer than this are deleted for good when mdmail syncs. It asks before the first time. Empty or 0: Trash keeps its mail until your server removes it."),
-    ("retentionJunkDays", "Junk retention (days)", "Messages in Junk longer than this are deleted for good when mdmail syncs. It asks before the first time. Empty or 0: Junk keeps its mail until your server removes it."),
+    ("retentionTrashDays", "Trash retention (days)", "Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Trash keeps its mail until your server removes it."),
+    ("retentionJunkDays", "Junk retention (days)", "Messages in Junk longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Junk keeps its mail until your server removes it."),
 ];
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
@@ -1464,7 +1464,7 @@ mod tests {
         let t = rows.iter().find(|r| r.key == "retentionTrashDays").unwrap();
         assert_eq!(t.label.as_str(), "Trash retention (days)");
         assert_eq!(t.text.as_str(), "30");
-        assert!(t.desc.starts_with("Messages in Trash longer than this are deleted for good when mdmail syncs. It asks before the first time."), "{}", t.desc);
+        assert!(t.desc.starts_with("Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here"), "{}", t.desc);
         let j = rows.iter().find(|r| r.key == "retentionJunkDays").unwrap();
         assert_eq!(j.label.as_str(), "Junk retention (days)");
         assert_eq!(j.text.as_str(), "");
