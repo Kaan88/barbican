@@ -1,0 +1,32 @@
+# Calendar: the subscription dialog with a plain http address (its warning). (v31-calhook)
+mock = "cal-subscribe"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal subscribe", "cal dialog url http://calendar.example.org/team.ics", "cal dialog name Team events", "sleep 0.6", "cal dialog ?? This address is not encrypted"]
+
+[[probe]]
+id = "DLG.card"
+pkg = "DLG"
+kind = "color"
+at = [640, 200]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "DLG.primary"
+pkg = "DLG"
+kind = "present"
+rect = [640, 560, 920, 700]
+token = "--accent"
+ctol = 6
+min = 600
+
+# G-006: a plain http address shows the warning box under the field
+[[probe]]
+id = "SUB.http-warning"
+pkg = "SUB"
+kind = "present"
+rect = [440, 290, 840, 360]
+token = "--warning-fill"
+ctol = 6
+min = 3000

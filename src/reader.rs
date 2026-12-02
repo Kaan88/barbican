@@ -313,6 +313,9 @@ struct Invite {
     cancel: Option<invite::CancelPlan>,
     /// A counter proposal read against the calendar (G-001), until it is applied.
     proposal: Option<invite::Proposal>,
+    /// When "Remove from calendar" asked to confirm: a confirming press inside the double-click
+    /// time of it is the same double click, not a confirmation.
+    confirm_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -394,7 +397,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
         let mut s = s.borrow_mut();
         *s = State { id: id.to_string(), msg: m.clone(), client: Some(c.clone()), unsub, mdn: offer && !auto, trunc: displayed_truncated(m), phish: crate::phish::marked(m), ..Default::default() };
         if invite_part.is_some() {
-            s.invite = Some(Invite { loading: true, error: None, ev: Value::Null, method: Method::Unknown, step: Step::Idle, status: String::new(), organizer_me: false, mine: vec![], trust: None, sender: None, from_me: false, cancel: None, proposal: None });
+            s.invite = Some(Invite { loading: true, error: None, ev: Value::Null, method: Method::Unknown, step: Step::Idle, status: String::new(), organizer_me: false, mine: vec![], trust: None, sender: None, from_me: false, cancel: None, proposal: None, confirm_at: None });
         }
     });
     let mut f = Followup::default();
@@ -436,7 +439,7 @@ pub fn loaded_offline(m: &Value, id: &str, invite: Option<Value>) {
         *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), offline: true, ..Default::default() };
         if let Some(ev) = invite {
             s.borrow_mut().invite = Some(Invite { loading: false, error: None, ev, method: Method::Request, step: Step::Idle, status: "needs-action".into(), organizer_me: false,
-                mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None });
+                mine: vec![], trust: None, sender: from, from_me: false, cancel: None, proposal: None, confirm_at: None });
         }
     });
 }
@@ -677,7 +680,11 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
         Method::Cancel => extra.push("The organiser has cancelled this event.".into()),
         Method::Counter => {
             extra.push((if inv.organizer_me { "This attendee proposed changes to your event." } else { "This message proposes changes to an event." }).to_string());
-            if let Some(p) = &inv.proposal { for (what, before, after) in &p.changes { extra.push(format!("{what}: {before} → {after}")); } }
+            if let Some(p) = &inv.proposal {
+                for (what, before, after) in &p.changes { extra.push(format!("{what}: {before} → {after}")); }
+                // only the time is applied (`invite::PROPOSAL_KEYS`): the rest is named
+                if !p.ignored.is_empty() { extra.push(format!("Also proposed, not applied: {}", p.ignored.join(", "))); }
+            }
         }
         _ => {}
     }
@@ -689,19 +696,50 @@ fn invite_banner(inv: &Invite) -> RxBannerData {
         if plan.removal == invite::Removal::Outdated { extra.push("Your calendar has a newer version of this event than this cancellation.".into()); }
         else if let Some(n) = invite::cancel_notice(plan, trusted, inv.sender.as_deref().unwrap_or("")) { extra.push(n); }
     }
-    let can_apply = inv.method == Method::Counter && inv.proposal.as_ref().is_some_and(|p| p.can_apply());
+    // applying writes the attendee's proposal and sends it to every attendee as the organiser's:
+    // only when the message is verified as that attendee's, as a removal needs (Bulwark asks no
+    // more than that the sender is a participant)
+    let can_apply = inv.method == Method::Counter && !inv.from_me && trusted && inv.proposal.as_ref().is_some_and(|p| p.can_apply());
+    // a proposal that could be applied but is withheld says why
+    if inv.method == Method::Counter && !can_apply && inv.proposal.as_ref().is_some_and(|p| p.can_apply()) {
+        extra.push(if inv.from_me { "Not offered: you sent this message.".into() } else { "Not offered: this message isn't verified as the attendee's.".into() });
+    }
     let tone = match &inv.trust { Some(_) if answerable || inv.method == Method::Cancel => "amber", _ => tone };
     if let Some((warn, t)) = &inv.trust { extra.insert(0, format!("{}{t}", if *warn { "Warning: " } else { "" })); }
     let busy = inv.step == Step::Busy;
+    // a removal or proposal that went through is not offered again (Bulwark setCancelRemoval
+    // none, setState parsed)
+    let done = matches!(inv.step, Step::Done(_));
+    // removing is asked about first, in the banner, as the phishing report and the unsubscribe
+    // are (the app's own rule for what cannot be taken back; Bulwark removes at once)
+    if can_remove && inv.step == Step::Confirm {
+        detail = format!("{detail}  ·  {}", remove_question(inv));
+    }
     let actions = if answerable {
         let b = |id: &str, label: &str, st: &str| if busy { act_off(id, label, 0) } else { act(id, label, if inv.status == st { 1 } else { 0 }) };
         vec![b("accepted", "Accept", "accepted"), b("tentative", "Maybe", "tentative"), b("declined", "Decline", "declined")]
-    } else if can_remove {
-        vec![if busy { act_off("remove", "Removing…", 0) } else { act("remove", "Remove from calendar", 0) }]
-    } else if can_apply {
+    } else if can_remove && !done {
+        match inv.step {
+            // Cancel first: the press that asked lands on action 0 if it comes again (a double click)
+            Step::Confirm => vec![act("keep", "Cancel", 0), act("confirm-remove", "Remove", 1)],
+            Step::Busy => vec![act_off("remove", "Removing…", 0)],
+            _ => vec![act("remove", "Remove from calendar", 0)],
+        }
+    } else if can_apply && !done {
         vec![if busy { act_off("apply", "Applying…", 1) } else { act("apply", "Apply proposed changes", 1) }]
     } else { vec![] };
     banner("invite", tone, "\u{E787}", kicker, title, &detail, &extra.join("  ·  "), actions)
+}
+
+/// What "Remove from calendar" asks before it removes: one occurrence, the whole series, or
+/// the event. Nobody is told: the organiser cancelled it.
+fn remove_question(inv: &Invite) -> &'static str {
+    let series = inv.ev["recurrenceRules"].as_array().is_some_and(|r| !r.is_empty());
+    match inv.cancel.as_ref().map(|p| &p.removal) {
+        Some(invite::Removal::Exclude { .. }) => "Remove this occurrence from your calendar? Nobody is notified.",
+        _ if series => "Remove the whole series from your calendar? Nobody is notified.",
+        _ => "Remove it from your calendar? Nobody is notified.",
+    }
 }
 
 // ---------------------------------------------------------------- what the banners do
@@ -723,7 +761,18 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
             Banner::Receipt if s.mdn => &mut s.mdn_step,
             Banner::FullBody if s.trunc => &mut s.trunc_step,
             Banner::Phishing if s.client.is_some() || s.offline => &mut s.phish_step,
-            Banner::Invite => match s.invite.as_mut() { Some(i) => &mut i.step, None => return false },
+            Banner::Invite => match s.invite.as_mut() {
+                Some(i) => {
+                    // a removal the calendar no longer allows (gone, or newer than the
+                    // cancellation) is not offered again (Bulwark setCancelRemoval)
+                    if let (Step::Failed(e), Method::Cancel, Some(p)) = (&step, &i.method, i.cancel.as_mut()) {
+                        if let Some(r) = invite::removal_after_error(e) { p.removal = r; }
+                    }
+                    i.confirm_at = (step == Step::Confirm).then(std::time::Instant::now);
+                    &mut i.step
+                }
+                None => return false,
+            },
             _ => return false,
         };
         *slot = step;
@@ -735,6 +784,60 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
 /// answered as (None: no invitation read).
 pub fn invite_answer_input() -> Option<(Value, Vec<String>)> {
     ST.with(|s| s.borrow().invite.as_ref().filter(|i| !i.loading && i.error.is_none()).map(|i| (i.ev.clone(), i.mine.clone())))
+}
+
+/// Whether a press at `now` may confirm the open invitation's removal: it is asking, and the
+/// press that asked was longer ago than `double_click` (a double click on "Remove from calendar"
+/// is not a confirmation).
+pub fn invite_confirm_ready(now: std::time::Instant, double_click: std::time::Duration) -> bool {
+    ST.with(|s| s.borrow().invite.as_ref().is_some_and(|i| i.step == Step::Confirm && i.confirm_at.is_none_or(|t| now.saturating_duration_since(t) > double_click)))
+}
+
+/// The open message's cancellation or counter proposal as removing or applying it needs it:
+/// the event the message carries, its sender, and the addresses of the login it came to.
+pub fn invite_change_input() -> Option<(Value, Option<String>, Vec<String>)> {
+    ST.with(|s| s.borrow().invite.as_ref().filter(|i| !i.loading && i.error.is_none() && matches!(i.method, Method::Cancel | Method::Counter))
+        .map(|i| (i.ev.clone(), i.sender.clone(), i.mine.clone())))
+}
+
+/// The demo's invitation (no server) as a cancellation from its organiser or as a counter
+/// proposal to an event the user organises (the automation's `invite-demo`), so their banners
+/// and buttons can be seen. False when the open message has no invitation or is not the demo's.
+pub fn demo_invite(kind: &str) -> bool {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.offline { return false; }
+        let Some(i) = s.invite.as_mut() else { return false };
+        let organizer = invite::organizer(&i.ev).map(|o| o.1).filter(|e| !e.is_empty());
+        i.step = Step::Idle;
+        i.trust = None;
+        i.from_me = false;
+        match kind {
+            "cancel" => {
+                i.method = Method::Cancel;
+                i.status.clear();
+                i.sender = organizer.clone();
+                i.cancel = Some(invite::CancelPlan { removal: invite::Removal::Delete(vec!["demo-invite".into()]), from_organizer: true, organizer });
+                true
+            }
+            "counter" => {
+                let at = |h: u32| i.ev["start"].as_str().and_then(crate::recurrence::parse_local).map(|d| d.date().and_hms_opt(h, 0, 0).unwrap_or(d));
+                let (Some(from), Some(to)) = (at(10), at(14)) else { return false };
+                let f = crate::cal_fmt::DateFmt::current();
+                let span = |t: chrono::NaiveDateTime| format!("{} {}", f.day(t.date()), f.time_range(t, t + chrono::Duration::hours(1)));
+                let mut patch = serde_json::Map::new();
+                patch.insert("start".into(), json!(crate::recurrence::fmt_local(to)));
+                i.method = Method::Counter;
+                i.status.clear();
+                i.organizer_me = true;
+                i.sender = Some("ines@example.org".into());
+                i.proposal = Some(invite::Proposal { id: "demo-invite".into(), patch, changes: vec![("Time".into(), span(from), span(to))],
+                    ignored: vec![], from_participant: true, organizer_me: true, asked: None, occurrence: None });
+                true
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The open message as the reader state holds it.
@@ -1172,6 +1275,148 @@ mod tests {
         assert_eq!(ST.with(|s| s.borrow().unsub_step.clone()), Step::Busy);
         detach();
         assert!(!set_banner_step("a", Banner::Unsubscribe, Step::Idle));
+    }
+
+    #[test]
+    fn a_cancellation_is_removed_after_its_banner_asks_and_a_proposal_is_applied_once() {
+        let ev = json!({"uid": "u1", "title": "Design review", "start": "2026-12-03T10:00:00", "duration": "PT1H",
+            "participants": {"o": {"name": "Delia", "email": "delia@example.org", "roles": {"owner": true}}}});
+        let m = json!({"id": "m1", "from": [{"email": "delia@example.org"}], "headers": []});
+        loaded_offline(&m, "m1", Some(ev));
+        let ids = || current_banners().into_iter().find(|b| b.id == "invite").map(|b| b.actions.iter().map(|a| a.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let detail = || current_banners().into_iter().find(|b| b.id == "invite").map(|b| b.detail).unwrap_or_default();
+        assert_eq!(ids(), ["accepted", "tentative", "declined"]);
+        // the organiser cancelled it: Remove from calendar, asked in the banner first
+        assert!(demo_invite("cancel"));
+        assert_eq!(ids(), ["remove"]);
+        assert!(set_banner_step("m1", Banner::Invite, Step::Confirm));
+        // Cancel takes the place the asking button had (action 0): a second press lands on it
+        assert_eq!(ids(), ["keep", "confirm-remove"]);
+        // a confirm inside the double-click time of the press that asked is refused, a later one counts
+        let dc = std::time::Duration::from_millis(500);
+        let now = std::time::Instant::now();
+        assert!(!invite_confirm_ready(now, dc), "the same double click");
+        assert!(invite_confirm_ready(now + std::time::Duration::from_millis(600), dc));
+        assert!(detail().contains("Remove it from your calendar? Nobody is notified."));
+        assert!(set_banner_step("m1", Banner::Invite, Step::Done("Removed from your calendar.".into())));
+        assert!(ids().is_empty(), "done: not offered again");
+        // the calendar no longer has it: the removal is not offered again either
+        assert!(demo_invite("cancel"));
+        assert!(set_banner_step("m1", Banner::Invite, Step::Failed(invite::ERR_GONE.into())));
+        assert!(ids().is_empty() && detail().contains(invite::ERR_GONE));
+        // another error leaves the button for a retry
+        assert!(demo_invite("cancel"));
+        assert!(set_banner_step("m1", Banner::Invite, Step::Failed("The server is busy.".into())));
+        assert_eq!(ids(), ["remove"]);
+        assert!(!invite_confirm_ready(now + std::time::Duration::from_millis(600), dc), "not asking any more");
+        // a counter proposal to the user's event: Apply proposed changes, then nothing
+        assert!(demo_invite("counter"));
+        assert_eq!(ids(), ["apply"]);
+        // not when the message is not verified as the attendee's, nor when the user sent it
+        let with = |f: &dyn Fn(&mut Invite)| ST.with(|s| f(s.borrow_mut().invite.as_mut().unwrap()));
+        with(&|i| i.trust = Some((true, "This message could not be verified.".into())));
+        assert!(ids().is_empty(), "an unverified proposal is not applied");
+        assert!(current_banners().iter().any(|b| b.extra.contains("Not offered: this message isn't verified as the attendee's.")), "and it says why");
+        with(&|i| { i.trust = None; i.from_me = true; });
+        assert!(ids().is_empty(), "the user's own message");
+        assert!(current_banners().iter().any(|b| b.extra.contains("Not offered: you sent this message.")));
+        with(&|i| { i.from_me = false; i.proposal.as_mut().unwrap().ignored = vec!["Title".into(), "Location".into()]; });
+        assert_eq!(ids(), ["apply"]);
+        assert!(current_banners().iter().any(|b| b.extra.contains("Also proposed, not applied: Title, Location")));
+        assert!(current_banners().iter().any(|b| b.extra.contains("Time: ")), "what it changes is listed");
+        assert!(set_banner_step("m1", Banner::Invite, Step::Busy));
+        assert!(current_banners().iter().any(|b| b.actions.iter().any(|a| a.id == "apply" && !a.enabled)));
+        assert!(set_banner_step("m1", Banner::Invite, Step::Done("Proposed changes applied.".into())));
+        assert!(ids().is_empty());
+        assert!(!demo_invite("nonsense"));
+        detach();
+        assert!(!demo_invite("cancel"), "no invitation open");
+    }
+
+    /// Against the local Stalwart: bob mails alice a real iTIP COUNTER for her meeting (a
+    /// whole attendee list in it, Carol's acceptance first); alice's reader reads it as it reads
+    /// any message (`loaded`, `load_invite`, `invite_loaded`), its banner offers Apply, and the
+    /// banner's own call applies the time only. Everything of the test is removed at the end.
+    /// `cargo test live_counter_banner -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_counter_banner() {
+        let url = "http://localhost:18090";
+        let alice = Arc::new(Client::connect(url, "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in"));
+        let bob = Arc::new(Client::connect(url, "bob@barbican.test", "bob-pw-1234", "").expect("bob signs in"));
+        let tag = format!("v31cnt-{}", chrono::Utc::now().timestamp_millis());
+        let subject = format!("Counter probe {tag}");
+        let tz = crate::agent::local_tz();
+        let cal = crate::calendar::fetch_all(&alice).unwrap();
+        let target = cal.cals.iter().find(|x| x["isDefault"] == true).or(cal.cals.first()).and_then(|x| x["id"].as_str()).unwrap().to_string();
+        let acc = alice.account_for(crate::calendar::CAL);
+        let people = json!({
+            "a": {"@type": "Participant", "name": "Alice", "email": "alice@barbican.test", "calendarAddress": "mailto:alice@barbican.test", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "c": {"@type": "Participant", "name": "Carol", "email": "carol@barbican.test", "calendarAddress": "mailto:carol@barbican.test", "roles": {"attendee": true}, "participationStatus": "accepted"},
+            "b": {"@type": "Participant", "name": "Bob", "email": "bob@barbican.test", "calendarAddress": "mailto:bob@barbican.test", "roles": {"attendee": true}, "participationStatus": "accepted"}});
+        let uid = format!("{tag}@barbican.test");
+        crate::cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": uid, "title": format!("Counter probe {tag}"), "start": "2030-07-02T10:00:00", "duration": "PT1H", "timeZone": tz,
+            "calendarIds": {crate::calendar::server_ref(&alice, &target).1: true}, "participants": people}), false).expect("alice's meeting");
+        // bob's COUNTER: 14:00 instead of 10:00, and a new title (not to be applied)
+        let ics = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mdmail live test//EN\r\nMETHOD:COUNTER\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20300601T090000Z\r\nSEQUENCE:0\r\nSUMMARY:Renamed by bob\r\nDTSTART;TZID={tz}:20300702T140000\r\nDTEND;TZID={tz}:20300702T150000\r\nORGANIZER;CN=Alice:mailto:alice@barbican.test\r\nATTENDEE;CN=Carol;PARTSTAT=ACCEPTED:mailto:carol@barbican.test\r\nATTENDEE;CN=Bob;PARTSTAT=ACCEPTED:mailto:bob@barbican.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let raw = format!("From: Bob <bob@barbican.test>\r\nTo: Alice <alice@barbican.test>\r\nSubject: {subject}\r\nMessage-ID: <{tag}@barbican.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nCould we meet at 14:00 instead?\r\n--b1\r\nContent-Type: text/calendar; charset=utf-8; method=COUNTER\r\n\r\n{ics}--b1--\r\n");
+        // sent from bob's account, as any mail (to @barbican.test only)
+        let roles = bob.role_ids().expect("bob's folders");
+        let (drafts, sent) = (roles["drafts"].clone(), roles["sent"].clone());
+        let (blob, _) = bob.upload_to(&bob.account, raw.into_bytes(), "message/rfc822").expect("upload");
+        let ident = bob.call(json!([["Identity/get", {"accountId": bob.account_for("urn:ietf:params:jmap:submission")}, "i"]])).unwrap()[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        let r = bob.call(json!([["Email/import", {"accountId": bob.account, "emails": {"e": {"blobId": blob, "mailboxIds": {drafts.clone(): true}, "keywords": {"$draft": true}}}}, "m"]])).unwrap();
+        let eid = r[0][1]["created"]["e"]["id"].as_str().expect("imported").to_string();
+        let r = bob.call(json!([["EmailSubmission/set", {"accountId": bob.account_for("urn:ietf:params:jmap:submission"), "create": {"s": {"emailId": eid, "identityId": ident}},
+            "onSuccessUpdateEmail": {"#s": {format!("mailboxIds/{drafts}"): null, format!("mailboxIds/{sent}"): true, "keywords/$draft": null}}}, "s"]])).unwrap();
+        eprintln!("  bob sent: {}", r[0][1]["created"]["s"].is_object());
+        // alice's Inbox gets it
+        let find = |c: &Client| -> Vec<Value> {
+            let r = c.call(json!([["Email/query", {"accountId": c.account, "filter": {"subject": tag.clone()}}, "q"],
+                ["Email/get", {"accountId": c.account, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+                    "properties": ["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "receivedAt", "headers", "attachments", "textBody", "htmlBody"]}, "g"]])).unwrap();
+            r[1][1]["list"].as_array().cloned().unwrap_or_default()
+        };
+        let mut got = vec![];
+        for _ in 0..40 { got = find(&alice); if !got.is_empty() { break; } std::thread::sleep(std::time::Duration::from_millis(250)); }
+        let mut failures: Vec<String> = vec![];
+        let mut check = |ok: bool, what: &str| { eprintln!("{} {what}", if ok { "PASS" } else { "FAIL" }); if !ok { failures.push(what.to_string()); } };
+        check(got.len() == 1, &format!("counter: alice received bob's message ({})", got.len()));
+        if let Some(m) = got.first().cloned() {
+            let id = m["id"].as_str().unwrap().to_string();
+            // the reader, as when alice opens it
+            let f = loaded(alice.clone(), &m, &id, &crate::settings::snapshot());
+            let job = f.invite.expect("the reader finds the invitation part");
+            let read = load_invite(job);
+            assert!(invite_loaded(read));
+            let banner = current_banners().into_iter().find(|b| b.id == "invite").expect("the invitation banner");
+            eprintln!("  banner: {} / {} / {}", banner.kicker, banner.detail, banner.extra);
+            let acts: Vec<String> = banner.actions.iter().map(|a| a.id.clone()).collect();
+            check(acts == ["apply"], &format!("counter: the banner offers Apply proposed changes ({acts:?})"));
+            check(banner.extra.contains("Time: ") && banner.extra.contains("Also proposed, not applied: Title"), "counter: the time listed, the title named as not applied");
+            check(!banner.extra.contains("Warning") && !banner.extra.contains("does not include verified"), "counter: bob's message is not flagged (Carol's earlier answer in it)");
+            // the banner's own call (window::reading, ("invite", "apply"))
+            let (ev, sender, mine) = invite_change_input().expect("the proposal as the banner holds it");
+            let c = open_client().1.expect("the message's own login");
+            let r = crate::invite::apply_proposal(&c, &ev, sender.as_deref(), &mine, &iana_time_zone::get_timezone().unwrap_or_default());
+            check(r.is_ok(), &format!("counter: applied through the banner's call ({r:?})"));
+            set_banner_step(&id, Banner::Invite, Step::Done("Proposed changes applied.".into()));
+            check(current_banners().iter().find(|b| b.id == "invite").is_some_and(|b| b.actions.is_empty()), "counter: no button once applied");
+            let back = crate::calendar::fetch_all(&alice).unwrap().events.into_iter().find(|e| e["uid"] == uid.as_str());
+            check(back.as_ref().is_some_and(|e| e["start"] == "2030-07-02T14:00:00" && e["title"] == format!("Counter probe {tag}").as_str()),
+                &format!("counter: alice's meeting now at 14:00, its title kept ({:?})", back.map(|e| (e["start"].clone(), e["title"].clone()))));
+            detach();
+        }
+        // remove everything of the test: alice's meeting, its copies, the mails both ways
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for c in [&alice, &bob] {
+            for e in crate::calendar::fetch_all(c).unwrap().events.into_iter().filter(|e| e["uid"] == uid.as_str()) { let _ = crate::cal_editor::destroy(c, e["id"].as_str().unwrap(), false); }
+            let ids: Vec<Value> = find(c).iter().map(|m| m["id"].clone()).collect();
+            if !ids.is_empty() { let _ = c.call(json!([["Email/set", {"accountId": c.account, "destroy": ids}, "d"]])); }
+        }
+        let left = [&alice, &bob].iter().map(|c| crate::calendar::fetch_all(c).unwrap().events.iter().filter(|e| e["uid"] == uid.as_str()).count() + find(c).len()).sum::<usize>();
+        check(left == 0, &format!("clean: nothing of the test is left ({left})"));
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

@@ -60,7 +60,7 @@ use mdshared_ui::splitter::{self, Axis, Side, Splitter};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::{glyph, pane, platform, window_state};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -328,6 +328,11 @@ pub struct Shell {
     desk: super::desk::Desk,
     /// The live session's reminder runner.
     reminders: Option<crate::reminders::Runner>,
+    /// The reminder runners of the other signed-in logins, by login (G-100): their reminders
+    /// ring too, each with the login's own acknowledged state.
+    other_reminders: HashMap<String, crate::reminders::Runner>,
+    /// Which runner rang which reminder (`reminders::ring_once`): a shared calendar's rings once.
+    rang: HashMap<String, (String, i64)>,
     /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
     ov: overlays::Overlays,
     /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
@@ -473,6 +478,8 @@ impl Shell {
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
             reminders: None,
+            other_reminders: HashMap::new(),
+            rang: HashMap::new(),
             ov: Default::default(),
             mailto: crate::instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
             retention_at: None,
@@ -3424,7 +3431,9 @@ impl App for Shell {
                 let in_text = self.signed_out() && matches!(t, Some(Target::Sign(signin::Part::Field(_))));
                 let in_body = self.reader_shown() && self.reader.shown == rp::Shown::Ready && self.reader.view().contains(x, y) && t.is_none();
                 let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting || self.text_cursor_at(x, y);
-                cx.set_cursor(if grip { Cursor::ResizeEw } else if text { Cursor::Text } else { Cursor::Default });
+                // an event's edge in the calendar's time grid: a drag there resizes it
+                let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
+                cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else { Cursor::Default });
             }
             Event::PointerLeave => {
                 self.avatar_over = None;

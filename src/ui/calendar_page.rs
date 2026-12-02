@@ -143,6 +143,8 @@ pub enum Act {
     Delete(String, i32),
     /// Move an occurrence (id) to a new start (the end follows), in a scope.
     Move(String, NaiveDateTime, bool, i32),
+    /// Give a timed occurrence (id) a new start and end (a drag of an edge), in a scope.
+    Resize(String, NaiveDateTime, NaiveDateTime, i32),
     TaskDone(String, bool),
     /// Write these changes to a task (its id).
     TaskPatch(String, serde_json::Map<String, serde_json::Value>),
@@ -160,6 +162,16 @@ pub enum Act {
     SetCalendar(String, String),
     /// Give an event a colour of its own (`None`: its calendar's again).
     SetColor(String, Option<String>),
+    /// More > Import…: pick a .ics file (the window reads it and opens the import dialog).
+    ImportPick,
+    /// The import dialog's Import: the ticked events (indexes) into calendar `target`.
+    ImportRun { target: String, keep_alerts: bool, picked: Vec<usize> },
+    /// The subscription dialog's Subscribe or Save (`id` empty: a new subscription).
+    SubscribeRun { id: String, url: String, name: String, color: String, interval: i64 },
+    /// A subscribed calendar's menu (its calendar id): read the feed now, edit, unsubscribe.
+    SubRefresh(String),
+    SubEdit(String),
+    Unsubscribe(String),
 }
 
 /// What a row of the right-click menu does.
@@ -177,6 +189,10 @@ pub enum CtxAct {
     Color(String, Option<String>),
     /// A new event at this time; all day.
     New(NaiveDateTime, bool),
+    /// A subscribed calendar (its id): refresh, edit, unsubscribe.
+    SubRefresh(String),
+    SubEdit(String),
+    SubRemove(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +207,10 @@ enum Hit {
     /// A day's marker of the events above (true) or below the shown hours; the gutter's switch
     /// between the set hours and the whole day.
     Hidden(NaiveDate, bool), AllHours,
+    /// The all-day strip's switch between three rows and all of them; a day's "+N more" (opens it).
+    AllDayToggle, AllDayMore(NaiveDate),
+    /// A timed event's top (true) or bottom edge: a drag there changes its length.
+    Resize(String, bool),
 }
 
 /// A question the page asks before it acts on a series or deletes.
@@ -202,10 +222,52 @@ enum Ask {
     Delete(String),
     /// The editor's save of a series: which occurrences.
     SaveScope,
+    /// Unsubscribe from a webcal calendar (its id): sure?
+    Unsubscribe(String),
 }
 
 #[derive(Clone, Debug)]
-enum ScopeFor { Delete(String), Move(String, NaiveDateTime, bool) }
+enum ScopeFor { Delete(String), Move(String, NaiveDateTime, bool), Resize(String, NaiveDateTime, NaiveDateTime) }
+
+/// A drag of a timed event's top or bottom edge in the Day or Week grid (G-102, Bulwark
+/// use-time-grid-interactions computeResize): the other edge stays, the length moves by the
+/// distance dragged in quarter hours, never under 15 minutes, never past the day or the shown
+/// hours' edge (unless the event already lies past it).
+#[derive(Clone, Debug)]
+struct Resize {
+    id: String,
+    top: bool,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    from_y: f32,
+    moved: bool,
+    /// The new start and end, as last drawn.
+    to: (NaiveDateTime, NaiveDateTime),
+}
+
+/// The minutes a drag of `dy` px stands for at `hour_h` px an hour: in quarter hours, 0 for a
+/// nudge under [`DRAG_PX`] (Bulwark draggedMinutes).
+fn dragged_minutes(dy: f32, hour_h: f32) -> i64 {
+    if dy.abs() < DRAG_PX || hour_h <= 0.0 { return 0; }
+    ((dy / hour_h * 60.0 / SNAP_MIN as f32).round() as i64) * SNAP_MIN
+}
+
+/// Where a resize of `r` lands after `mins` minutes of drag, inside the shown hours `(h0, h1)`.
+fn resized(r: &Resize, mins: i64, hours: (i32, i32)) -> (NaiveDateTime, NaiveDateTime) {
+    let day = r.start.date().and_hms_opt(0, 0, 0).unwrap_or(r.start);
+    let (g0, g1) = (day + Duration::hours(hours.0 as i64), day + Duration::hours(hours.1 as i64));
+    let q = Duration::minutes(SNAP_MIN);
+    if r.top {
+        let lo = g0.min(r.start).max(day);
+        let s = (r.start + Duration::minutes(mins)).max(lo).min(r.end - q);
+        (s, r.end)
+    } else {
+        // the shown hours' end, never past midnight, but an event already ending later keeps its end
+        let hi = g1.min(day + Duration::days(1)).max(r.end);
+        let e = (r.end + Duration::minutes(mins)).min(hi).max(r.start + q);
+        (r.start, e)
+    }
+}
 
 /// A drag of an event: from its pick-up to where it is let go.
 #[derive(Clone, Debug)]
@@ -225,7 +287,7 @@ struct Drag {
 struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)> }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MenuAct { Refresh, GoToday }
+enum MenuAct { Refresh, GoToday, Import, Subscribe }
 
 pub struct Page {
     pub view: View,
@@ -254,6 +316,8 @@ pub struct Page {
     pub sel: Option<String>,
     pub details: Option<Details>,
     pub editor: Option<Editor>,
+    /// Import calendar or Subscribe to a calendar (`cal_dialogs`).
+    pub dlg: Option<super::cal_dialogs::Dlg>,
     /// The sidebar's mini month: its first day (follows the anchor).
     pub mini: NaiveDate,
     scroll: f32,
@@ -271,6 +335,7 @@ pub struct Page {
     ask: Option<Ask>,
     confirm_focus: super::confirm::Choice,
     drag: Option<Drag>,
+    resize: Option<Resize>,
     menu: Option<MenuState>,
     sections_open: [bool; 4],
     pub task_field: FramedField,
@@ -316,6 +381,10 @@ pub struct Page {
     pub day_start: i32,
     /// The whole day shown over a limited range (the gutter's switch, a day's marker).
     pub all_hours: bool,
+    /// The all-day strip shows every row, not three (its gutter switch, a day's "+N more").
+    pub allday_open: bool,
+    /// Calendar opens in, as last applied or remembered (`apply_prefs`, `view_to_remember`).
+    pub view_pref: String,
     /// The drawn height of an hour row: rows grow to fill a pane taller than the hours.
     hour_h: f32,
     /// The weekdays (0 Sunday) the Week view keeps (Hide non-working days); None: all seven.
@@ -459,13 +528,13 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
-            grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, menu: None, sections_open: [true, true, true, true],
+            grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
-            hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
+            hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS,
             hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
         }
@@ -495,6 +564,20 @@ impl Page {
         }
         self.hover_delay = cp.hover_delay;
         if self.hover_delay < 0 { self.unpeek(); }
+        // Calendar opens in: a new page, or the setting changed since (S-keyless-049)
+        if cp.view_mode != self.view_pref {
+            self.view_pref = cp.view_mode.clone();
+            if let Some(v) = View::parse(&cp.view_mode) { self.set_view(v); }
+        }
+    }
+
+    /// The view picked here is what the calendar opens in next time (Bulwark persists one
+    /// viewMode, the one the Settings row shows): the setting's new value, or None when it is
+    /// that already (Tasks is not one of the row's choices and leaves it).
+    pub fn view_to_remember(&mut self) -> Option<&'static str> {
+        if self.view == View::Tasks || self.view_pref == self.view.name() { return None; }
+        self.view_pref = self.view.name().to_string();
+        Some(self.view.name())
     }
 
     /// Whether the Week view leaves day `d` out (Hide non-working days; never today).
@@ -590,6 +673,7 @@ impl Page {
         self.sel = None;
         self.details = None;
         self.drag = None;
+        self.resize = None;
         self.ask = None;
         self.ctx = None;
         self.rsvp_focus = false;
@@ -721,7 +805,7 @@ impl Page {
     pub fn visible_occs(&self) -> Vec<Occ> { self.visible().into_iter().cloned().collect() }
 
     /// Typed text goes to the page (the editor's fields or the task field).
-    pub fn wants_text(&self) -> bool { self.editor.is_some() || (self.task_focus && self.view == View::Tasks) || (self.view == View::Tasks && self.task_panel.as_ref().is_some_and(|p| p.wants_text())) || (self.rsvp_focus && self.details.is_some()) }
+    pub fn wants_text(&self) -> bool { self.dlg.as_ref().is_some_and(|g| g.wants_text()) || self.editor.is_some() || (self.task_focus && self.view == View::Tasks) || (self.view == View::Tasks && self.task_panel.as_ref().is_some_and(|p| p.wants_text())) || (self.rsvp_focus && self.details.is_some()) }
 
     /// The editor's Save, as a press on its button would ask it.
     pub fn press_save(&mut self) -> Act {
@@ -748,7 +832,7 @@ impl Page {
     pub fn writable(&self, cal: &str) -> bool { self.cals.iter().find(|c| c.id == cal).is_none_or(|c| c.writable) }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
-    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() }
+    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() }
 
     /// Something of the page's own is open over it and has the keyboard: the editor (and its
     /// pickers and suggestions), a question, the head's More menu, the task panel's dropdown or
@@ -808,6 +892,8 @@ impl Page {
             // Bulwark AllHoursToggle and HiddenEventsIndicator (display-hours-controls.tsx)
             Hit::AllHours if self.all_hours => format!("Show {}\u{2013}{} only", fmt_hour(self.hour_from, self.h12), fmt_hour(self.hour_to, self.h12)),
             Hit::AllHours => "Show all hours".into(),
+            Hit::AllDayToggle if self.allday_open => "Show fewer all-day events".into(),
+            Hit::AllDayToggle => "Show all all-day events".into(),
             Hit::Hidden(d, before) => {
                 let n = self.hidden_of(*d, *before).0;
                 format!("{n} {} {}", if n == 1 { "event" } else { "events" }, if *before { "earlier" } else { "later" })
@@ -818,6 +904,7 @@ impl Page {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        if self.ask.is_none() { if let Some(g) = self.dlg.as_mut() { return g.pointer_move(x, y); } }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { return ed.pointer_move(x, y); } }
         if let Some(m) = self.ctx.as_mut() { return m.route_pointer(x, y).changed; }
         if self.ask.is_none() && self.view == View::Tasks {
@@ -826,6 +913,16 @@ impl Page {
                 let c = tp.pointer_move(x, y);
                 if inside { let was = self.hover.take().is_some(); return c || was; }
             }
+        }
+        let shown_hours = if self.limited() && !self.all_hours { (self.hour_from, self.hour_to) } else { (0, 24) };
+        if let Some(r) = self.resize.as_mut() {
+            if !r.moved && (y - r.from_y).abs() > DRAG_PX { r.moved = true; }
+            if !r.moved { return false; }
+            let to = resized(r, dragged_minutes(y - r.from_y, self.hour_h), shown_hours);
+            let changed = to != r.to;
+            r.to = to;
+            self.unpeek();
+            return changed;
         }
         let geo = Geo { body: self.grid_body, scroll: self.scroll, hour_h: self.hour_h, hours: self.grid_hours(), top: self.grid_top };
         if let Some(d) = self.drag.as_mut() {
@@ -989,6 +1086,7 @@ impl Page {
     }
 
     pub fn press(&mut self, x: f32, y: f32, clicks: u8) -> Act {
+        if self.ask.is_none() { if let Some(g) = self.dlg.as_mut() { let a = g.press(x, y); return self.dlg_act(a); } }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.press(x, y, clicks); return self.editor_act(a); } }
         // a press outside the right-click menu only closes it; one on it waits for the release
         if let Some(m) = self.ctx.as_ref() {
@@ -1040,6 +1138,14 @@ impl Page {
         self.task_focus = matches!(h, Some(Hit::TaskAdd));
         self.rsvp_focus = matches!(h, Some(Hit::RsvpNote));
         match h {
+            Some(Hit::Resize(id, top)) => {
+                self.sel = Some(id.clone());
+                if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
+                if let Some(o) = self.occ(&id).cloned() {
+                    self.resize = Some(Resize { id: id.clone(), top, start: o.start, end: o.end, from_y: y, moved: false, to: (o.start, o.end) });
+                }
+                Act::Select(id)
+            }
             Some(Hit::Event(id)) => {
                 let moved_ok = self.occ(&id).is_some_and(|o| o.kind == 0 && self.writable(&o.calendar));
                 self.sel = Some(id.clone());
@@ -1088,6 +1194,7 @@ impl Page {
     }
 
     pub fn release(&mut self, x: f32, y: f32) -> Act {
+        if self.ask.is_none() { if let Some(g) = self.dlg.as_mut() { let a = g.release(x, y); return self.dlg_act(a); } }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.release(x, y); return self.editor_act(a); } }
         if let Some(m) = self.ctx.as_mut() {
             if !m.contains(x, y) { return Act::None; }
@@ -1096,6 +1203,13 @@ impl Page {
         }
         if self.ask.is_none() && self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.pressing() || tp.contains(x, y)) { let a = tp.release(x, y); return self.panel_act(a); }
+        }
+        if let Some(r) = self.resize.take() {
+            self.pressed = None;
+            if !r.moved || r.to == (r.start, r.end) { return Act::Redraw; }
+            let series = self.occ(&r.id).is_some_and(|o| o.rid.is_some());
+            if series { self.ask = Some(Ask::Scope(ScopeFor::Resize(r.id, r.to.0, r.to.1))); return Act::Redraw; }
+            return Act::Resize(r.id, r.to.0, r.to.1, 2);
         }
         if let Some(d) = self.drag.take() {
             self.pressed = None;
@@ -1117,21 +1231,21 @@ impl Page {
             Hit::Next => self.nav("next"),
             Hit::Seg(i) => { self.set_view(VIEWS[i.min(VIEWS.len() - 1)]); Act::Range }
             Hit::TaskClose => self.close_task_panel(),
-            Hit::More => {
-                let anchor = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r).unwrap_or_default();
-                self.menu = Some(MenuState { anchor, items: vec![("Refresh".into(), MenuAct::Refresh), ("Go to today".into(), MenuAct::GoToday)] });
-                Act::Redraw
-            }
+            Hit::More => self.open_more(),
             Hit::Menu(i) => {
                 let Some(m) = self.menu.take() else { return Act::None };
                 match m.items.get(i).map(|x| x.1) {
                     Some(MenuAct::Refresh) => Act::Refresh,
                     Some(MenuAct::GoToday) => self.nav("today"),
+                    Some(MenuAct::Import) => Act::ImportPick,
+                    Some(MenuAct::Subscribe) => self.open_subscribe(),
                     None => Act::Redraw,
                 }
             }
             Hit::Rsvp(i) => self.rsvp_answer(i),
             Hit::AllHours => { self.toggle_all_hours(); Act::Redraw }
+            Hit::AllDayToggle => { self.allday_open = !self.allday_open; Act::Redraw }
+            Hit::AllDayMore(_) => { self.allday_open = true; Act::Redraw }
             Hit::Hidden(d, before) => {
                 let first = self.hidden_of(d, before).1.unwrap_or(if before { 0 } else { self.hour_to as i64 * 60 });
                 self.reveal(first);
@@ -1164,7 +1278,7 @@ impl Page {
             Hit::DetailsMore => match self.sel.clone() { Some(id) => self.ask_delete(id), None => Act::None },
             Hit::ScopeOpt(n) => self.answer_scope(n),
             Hit::ScopeCancel | Hit::ConfirmNo => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
-            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), _ => Act::Redraw },
+            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), _ => Act::Redraw },
             _ => Act::Redraw,
         }
     }
@@ -1189,6 +1303,7 @@ impl Page {
             Some(Ask::Scope(ScopeFor::Delete(id))) => Act::Delete(id, n),
             Some(Ask::Delete(id)) => Act::Delete(id, 2),
             Some(Ask::Scope(ScopeFor::Move(id, to, all_day))) => Act::Move(id, to, all_day, n),
+            Some(Ask::Scope(ScopeFor::Resize(id, s, e))) => Act::Resize(id, s, e, n),
             Some(Ask::SaveScope) => match self.editor.as_mut().and_then(|e| e.take_pending().map(|o| (e, o))) {
                 Some((ed, out)) => { ed.busy = true; ed.error = None; Act::Save(Box::new(SaveReq { out, scope: n })) }
                 None => Act::Redraw,
@@ -1226,7 +1341,8 @@ impl Page {
     /// month moves a week at a time, a sideways scroll moves the Day and Week views a day at a
     /// time, and the agenda grows by 30 days at its end. Off, they move only with the arrows.
     pub fn wheel(&mut self, dx: f32, dy: f32) -> Act {
-        if self.editor.is_some() || self.ask.is_some() { return Act::None; }
+        if let Some(g) = self.dlg.as_mut().filter(|_| self.ask.is_none()) { return if g.wheel(dy) { Act::Redraw } else { Act::None }; }
+        if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() { return Act::None; }
         let peeked = self.unpeek();
         if self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return if tp.wheel(dy) { Act::Redraw } else { Act::None }; }
@@ -1292,13 +1408,66 @@ impl Page {
 
     // ---------------- keys ----------------
 
+    /// More > Subscribe to a calendar…: the subscription dialog, empty.
+    /// The head's More menu: Bulwark's toolbar More menu, Import and Subscribe then Refresh (Import
+    /// and Subscribe not over Tasks).
+    pub fn open_more(&mut self) -> Act {
+        let anchor = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r).unwrap_or_default();
+        let mut items = vec![];
+        if self.view != View::Tasks { items.push(("Import\u{2026}".to_string(), MenuAct::Import)); items.push(("Subscribe to a calendar\u{2026}".to_string(), MenuAct::Subscribe)); }
+        items.push(("Refresh".into(), MenuAct::Refresh));
+        items.push(("Go to today".into(), MenuAct::GoToday));
+        self.menu = Some(MenuState { anchor, items });
+        Act::Redraw
+    }
+
+    /// The head's More menu closes (a dialog takes its place).
+    pub fn menu_close(&mut self) { self.menu = None; }
+
+    pub fn open_subscribe(&mut self) -> Act {
+        self.menu = None;
+        self.dlg = Some(super::cal_dialogs::Dlg::new(super::cal_dialogs::Dialog::Subscribe(super::cal_dialogs::SubDlg::new("", "", "", None, 60))));
+        Act::Redraw
+    }
+
     pub fn new_event(&self) -> Act {
         // a day the view shows (the Week view may hide the anchor's)
         let start = self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap();
         Act::New(start, start + Duration::hours(1), false)
     }
 
+    /// A key for the open import or subscription dialog (`repeat`: held, never a second Import
+    /// or Subscribe). None when no dialog has the keyboard.
+    pub fn dlg_key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Option<Act> {
+        if self.ask.is_some() { return None; }
+        let a = self.dlg.as_mut()?.key(name, mods, typed, repeat);
+        Some(self.dlg_act(a))
+    }
+
+    /// [`dlg_act`](Self::dlg_act) for the automation's `cal dialog ok`.
+    pub fn dialog_act_pub(&mut self, a: super::cal_dialogs::DAct) -> Act { self.dlg_act(a) }
+
+    /// What a dialog asked, as the page's act.
+    fn dlg_act(&mut self, a: super::cal_dialogs::DAct) -> Act {
+        use super::cal_dialogs::DAct;
+        match a {
+            DAct::None => Act::None,
+            DAct::Redraw => Act::Redraw,
+            DAct::Unused => Act::None,
+            DAct::Close => { self.dlg = None; Act::Redraw }
+            DAct::Import { target, keep_alerts, picked } => {
+                if let Some(super::cal_dialogs::Dialog::Import(d)) = self.dlg.as_mut().map(|g| &mut g.d) { d.busy = true; d.error = None; }
+                Act::ImportRun { target, keep_alerts, picked }
+            }
+            DAct::Subscribe { id, url, name, color, interval } => {
+                if let Some(super::cal_dialogs::Dialog::Subscribe(s)) = self.dlg.as_mut().map(|g| &mut g.d) { s.busy = true; s.error = None; }
+                Act::SubscribeRun { id, url, name, color, interval }
+            }
+        }
+    }
+
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
+        if let Some(a) = self.dlg_key(name, mods, typed, false) { return a; }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.key(name, mods, typed, self.today); return self.editor_act(a); } }
         if let Some(m) = self.ctx.as_mut() {
             return match name {
@@ -1318,7 +1487,9 @@ impl Page {
                     Some(Key::Move(choice)) => { self.confirm_focus = choice; Act::Redraw }
                     Some(Key::Answer(Choice::Cancel)) => { self.cancel_ask(); Act::Redraw }
                     Some(Key::Answer(Choice::Action)) => match self.ask.take() {
-                        Some(Ask::Delete(id)) => Act::Delete(id, 2), _ => Act::Redraw,
+                        Some(Ask::Delete(id)) => Act::Delete(id, 2),
+                        Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id),
+                        _ => Act::Redraw,
                     },
                     None => Act::None,
                 };
@@ -1424,6 +1595,7 @@ impl Page {
         self.draw_menu(p, pal, m);
         if let Some(menu) = self.ctx.as_mut() { menu.draw_in(p, pal, win); }
         if let Some(ed) = self.editor.as_mut() { ed.draw(p, pal, win, m, focused, self.today); }
+        if let Some(g) = self.dlg.as_mut() { g.draw(p, pal, win, m, focused && self.ask.is_none()); }
         self.draw_ask(p, pal, m);
     }
 
@@ -1517,7 +1689,9 @@ impl Page {
     }
 
     fn draw_menu(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
-        let Some(menu) = self.menu.clone() else { return };
+        let Some(mut menu) = self.menu.clone() else { return };
+        // under the More button as drawn this frame (a menu opened before a draw, or a resize since)
+        if let Some(r) = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r) { menu.anchor = r; }
         let w = menu.items.iter().map(|(l, _)| p.measure(Face::Ui, 13.5, l)).fold(120.0f32, f32::max) + 32.0;
         let h = menu.items.len() as f32 * 32.0 + 8.0;
         let x = (menu.anchor.right() - w).max(8.0);
@@ -1539,9 +1713,11 @@ impl Page {
         let (title, text, opts): (&str, &str, Vec<(&str, i32)>) = match &ask {
             Ask::Scope(ScopeFor::Delete(_)) => ("Delete a repeating event", "Which events do you want to delete?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
+            Ask::Scope(ScopeFor::Resize(..)) => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
+            Ask::Unsubscribe(_) => ("Unsubscribe from this calendar?", "The calendar and its events leave mdmail.\nThe web calendar itself is not changed.", vec![]),
         };
         let w = self.win;
         if opts.is_empty() {
@@ -1549,8 +1725,10 @@ impl Page {
                 self.occ(id).map(|o| o.title.as_str()).or_else(|| self.tasks.iter().find(|t| &t.id == id).map(|t| t.title.as_str()))
                     .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
             } else { title.into() };
+            let title = if let Ask::Unsubscribe(id) = &ask { self.cals.iter().find(|c| &c.id == id).map(|c| format!("Unsubscribe from \u{201c}{}\u{201d}?", c.name)).unwrap_or(title) } else { title };
+            let action = if matches!(ask, Ask::Unsubscribe(_)) { "Unsubscribe" } else { "Delete" };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
-            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes), self.confirm_focus);
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, hover, self.pressed == Some(Hit::ConfirmYes), self.confirm_focus);
             self.hits.push((Hit::ConfirmYes, del));
             self.hits.push((Hit::ConfirmNo, cancel));
             return;
@@ -1723,21 +1901,46 @@ impl Page {
             let b = Rect::new(main.x + ((GUTTER - 28.0) / 2.0).floor(), head.bottom() - 34.0, 28.0, 28.0);
             self.icon_btn(p, pal, b, if self.all_hours { icons::FOLD_V } else { icons::UNFOLD_V }, Hit::AllHours, self.all_hours);
         }
-        // the all-day row: chips stacked per day
-        let ad_rows = days.iter().map(|d| vis.iter().filter(|o| (o.all_day || o.end - o.start >= Duration::days(1)) && o.start.date() <= *d && crate::calendar::covers_last(o) >= *d).count()).max().unwrap_or(0);
-        let ad_h = (ad_rows as f32 * (CHIP_H + 2.0) + 6.0).max(ALLDAY_MIN);
+        // the all-day row: chips stacked per day, at most three rows high; a day with more shows
+        // two and "+N more", and the gutter's switch opens the whole strip (G-003, `allday`)
+        let in_strip = |o: &&Occ, d: NaiveDate| (o.all_day || o.end - o.start >= Duration::days(1)) && o.start.date() <= d && crate::calendar::covers_last(o) >= d;
+        let counts: Vec<usize> = days.iter().map(|d| vis.iter().filter(|o| in_strip(o, *d)).count()).collect();
+        let lay = crate::allday::layout(&counts, self.allday_open);
+        let ad_h = (lay.rows as f32 * (CHIP_H + 2.0) + 6.0).max(ALLDAY_MIN);
         let ad = Rect::new(main.x, head.bottom(), main.w, ad_h);
         p.fill(Rect::new(ad.x, ad.bottom() - 1.0, ad.w, 1.0), pal.line);
-        p.text_right(Face::Ui, 10.5, ad.x + GUTTER - 8.0, ad.bottom() - 10.0, "all day", pal.muted);
+        if lay.expandable {
+            // the label at the top, the switch under it (Bulwark: "+N" and a chevron, or one up)
+            p.text_right(Face::Ui, 10.5, ad.x + GUTTER - 8.0, ad.y + 12.0, "all day", pal.muted);
+            let label = if self.allday_open { String::new() } else { format!("+{}", lay.extra_rows) };
+            let w = if label.is_empty() { 22.0 } else { p.measure(Face::Semibold, 10.5, &label) + 24.0 };
+            let r = Rect::new(ad.x + GUTTER - 6.0 - w, ad.bottom() - 26.0, w, 20.0);
+            let hot = self.hover == Some(Hit::AllDayToggle);
+            if hot { p.rbox(r, 4.0, pal.hover); }
+            let ink = if hot { pal.text } else { pal.muted };
+            if !label.is_empty() { p.text(Face::Semibold, 10.5, r.x + 5.0, r.cy(), &label, ink, r.w); }
+            p.icon(if self.allday_open { icons::UP } else { icons::DOWN }, 11.0, r.right() - 10.0, r.cy(), ink);
+            self.hits.push((Hit::AllDayToggle, r));
+        } else {
+            p.text_right(Face::Ui, 10.5, ad.x + GUTTER - 8.0, ad.bottom() - 10.0, "all day", pal.muted);
+        }
         for (i, d) in days.iter().enumerate() {
             let cell = Rect::new(x0 + i as f32 * colw, ad.y, colw, ad.h);
             p.fill(Rect::new(cell.x, cell.y, 1.0, cell.h), pal.line);
             self.cols.push((*d, cell));
             let mut y = cell.y + 3.0;
-            for o in vis.iter().filter(|o| (o.all_day || o.end - o.start >= Duration::days(1)) && o.start.date() <= *d && crate::calendar::covers_last(o) >= *d) {
+            let shown = lay.shown.get(i).copied().unwrap_or(usize::MAX);
+            for o in vis.iter().filter(|o| in_strip(o, *d)).take(shown) {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
                 self.draw_chip(p, pal, r, o, m, false);
                 y += CHIP_H + 2.0;
+            }
+            let more = lay.more.get(i).copied().unwrap_or(0);
+            if more > 0 {
+                let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
+                if self.hover == Some(Hit::AllDayMore(*d)) { p.rbox(r, 4.0, pal.hover); }
+                p.text(Face::Ui, 11.5, r.x + 6.0, r.cy(), &crate::allday::more_label(more), pal.muted, r.w - 8.0);
+                self.hits.push((Hit::AllDayMore(*d), r));
             }
         }
         // the hours: the set range (or the whole day), rows grown to fill a taller pane
@@ -1790,6 +1993,9 @@ impl Page {
             let lanes = crate::calendar::overlap_layout(&day);
             let inner = p.clip(grid);
             for (k, o) in day.iter().enumerate() {
+                // an edge being dragged: the event drawn as it will be
+                let live: Option<Occ> = self.resize.as_ref().filter(|r| r.moved && r.id == o.id).map(|r| { let mut x = (*o).clone(); x.start = r.to.0; x.end = r.to.1; x });
+                let o: &Occ = live.as_ref().unwrap_or(*o);
                 let (s, _) = span_mins(o);
                 let e = s + ((o.end - o.start).num_minutes()).max(15);
                 let (cs, ce) = if cut { (s.max(m0), e.min(m1)) } else { (s, e) };
@@ -1799,6 +2005,22 @@ impl Page {
                 let r = Rect::new(lx, top, lw, h);
                 if r.bottom() < grid.y || r.y > grid.bottom() { continue; }
                 self.draw_block(p, pal, r, o, m);
+                // its edges take a drag (an edge the shown hours cut off has none: it is not
+                // where the event ends)
+                if self.resizable(o) {
+                    let (s0, e0) = span_mins(o);
+                    if !(cut && s0 < m0) && r.h >= 24.0 { self.hits.push((Hit::Resize(o.id.clone(), true), Rect::new(r.x, r.y - 1.0, r.w, 6.0))); }
+                    // an event that ends after midnight is drawn cut at the day's end: no bottom edge there
+                    if !(cut && e0 > m1) && e0 <= 24 * 60 {
+                        self.hits.push((Hit::Resize(o.id.clone(), false), Rect::new(r.x, r.bottom() - 5.0, r.w, 7.0)));
+                        // the grip under the pointer, and while dragged (Bulwark's handle on hover)
+                        let hot = live.is_some() || matches!(&self.hover, Some(Hit::Event(i)) | Some(Hit::Resize(i, _)) if *i == o.id);
+                        if hot && r.h >= 24.0 {
+                            let ink = if self.tinted { pal.muted } else { self.event_ink(pal, self.color_of_occ(o)).1 };
+                            p.rbox(Rect::new((r.cx() - 8.0).round(), r.bottom() - 5.0, 16.0, 2.0), 1.0, ink);
+                        }
+                    }
+                }
             }
             p.restore(inner);
             for before in [true, false] {
@@ -1845,11 +2067,24 @@ impl Page {
         if self.tinted { (mix(pal.page, c, 0.16), c) } else { (c, on_color(c)) }
     }
 
-    /// An event of the time grid: tinted, a bar on its left, its title and time (solid when
-    /// Light event colors is off: no bar, the text on the colour).
+    /// Whether a timed occurrence can be lengthened or shortened by its edges here: an event of a
+    /// calendar the user may write, in the Day or Week grid.
+    fn resizable(&self, o: &Occ) -> bool {
+        matches!(self.view, View::Day | View::Week) && o.kind == 0 && !o.all_day && self.writable(&o.calendar)
+    }
+
+    /// The pointer is on an event's edge that a drag resizes, or such a drag runs: the window
+    /// shows the up-and-down cursor.
+    pub fn resize_cursor(&self, x: f32, y: f32) -> bool {
+        if self.resize.as_ref().is_some_and(|r| r.moved) { return true; }
+        self.ask.is_none() && self.editor.is_none() && self.ctx.is_none() && self.menu.is_none() && matches!(self.hit(x, y), Some(Hit::Resize(..)))
+    }
+
     /// Whether event `id` is a right-click menu's target just now.
     fn ctx_target(&self, id: &str) -> bool { self.ctx.is_some() && self.ctx_for.as_deref() == Some(id) }
 
+    /// An event of the time grid: tinted, a bar on its left, its title and time (solid when
+    /// Light event colors is off: no bar, the text on the colour).
     fn draw_block(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics) {
         let c = self.color_of_occ(o);
         let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
@@ -2309,6 +2544,13 @@ impl Page {
                 Item::new(CtxAct::New(t.date().and_hms_opt(0, 0, 0).unwrap_or(t), true), "New &all-day event").icon(icons::CALENDAR).into()], Act::Redraw),
             Some(Hit::Cell(d)) => (vec![Item::new(CtxAct::New(d.and_hms_opt(9, 0, 0).unwrap_or_default(), false), "&New event").icon(icons::PLUS).hint("C").into(),
                 Item::new(CtxAct::New(d.and_hms_opt(0, 0, 0).unwrap_or_default(), true), "New &all-day event").icon(icons::CALENDAR).into()], Act::Redraw),
+            // a subscribed calendar in the sidebar (Bulwark calendar-sidebar-panel: Edit, Refresh, Unsubscribe)
+            Some(Hit::Cal(i)) => match self.cals.get(i).filter(|c| c.group == Group::Subscribed) {
+                Some(c) => (vec![Item::new(CtxAct::SubRefresh(c.id.clone()), "&Refresh now").icon(icons::RELOAD).into(),
+                    Item::new(CtxAct::SubEdit(c.id.clone()), "&Edit subscription\u{2026}").icon(icons::EDIT).into(),
+                    Item::new(CtxAct::SubRemove(c.id.clone()), "&Unsubscribe\u{2026}").icon(icons::DELETE).sep().danger()], Act::Redraw),
+                None => return Act::None,
+            },
             _ => return Act::None,
         };
         if items.is_empty() { return act; }
@@ -2366,6 +2608,9 @@ impl Page {
             CtxAct::MoveTo(id, cal) => Act::SetCalendar(id, cal),
             CtxAct::Color(id, c) => Act::SetColor(id, c),
             CtxAct::New(t, all_day) => Act::New(t, t + Duration::hours(1), all_day),
+            CtxAct::SubRefresh(id) => Act::SubRefresh(id),
+            CtxAct::SubEdit(id) => Act::SubEdit(id),
+            CtxAct::SubRemove(id) => { self.confirm_focus = super::confirm::Choice::Cancel; self.ask = Some(Ask::Unsubscribe(id)); Act::Redraw }
             CtxAct::MoveMenu(id) => {
                 let Some(cal) = self.occ(&id).map(|o| o.calendar.clone()) else { return Act::None };
                 let items: Vec<MarkedItem<CtxAct>> = self.move_targets(&cal).into_iter()
@@ -2441,7 +2686,7 @@ impl Page {
 /// The screen's single-line fields, for the pointer's editing (`ui::textin`): the editor's, the
 /// task panel's, the task field and the answer's note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextKey { Ed(ced::TextKey), Panel(super::task_panel::TextKey), Task, Rsvp }
+pub enum TextKey { Ed(ced::TextKey), Panel(super::task_panel::TextKey), Task, Rsvp, Dlg(u8) }
 
 impl Page {
     /// The task panel when it is the Tasks view's and nothing is asked over it.
@@ -2453,6 +2698,7 @@ impl Fields for Page {
 
     fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
         if self.ask.is_some() { return None; }
+        if let Some(g) = self.dlg.as_ref() { return g.text_at(x, y).map(TextKey::Dlg); }
         if let Some(ed) = self.editor.as_ref() { return ed.text_at(x, y).map(TextKey::Ed); }
         // the right-click menu and a dropdown close on a press, and take it
         if self.ctx.is_some() || self.menu.is_some() { return None; }
@@ -2468,6 +2714,7 @@ impl Fields for Page {
     }
 
     fn text_focus(&self) -> Option<TextKey> {
+        if let Some(g) = self.dlg.as_ref() { return if self.ask.is_none() { g.text_focus().map(TextKey::Dlg) } else { None }; }
         if let Some(ed) = self.editor.as_ref() { return if self.ask.is_none() { ed.text_focus().map(TextKey::Ed) } else { None }; }
         if self.panel_shown() {
             if let Some(k) = self.task_panel.as_ref().and_then(|t| t.text_focus()) { return Some(TextKey::Panel(k)); }
@@ -2484,6 +2731,9 @@ impl Fields for Page {
         if let Some(ed) = self.editor.as_mut() {
             v.extend(ed.text_slots().into_iter().map(|s| Slot { key: TextKey::Ed(s.key), field: s.field, input: s.input, r: s.r }));
         }
+        if let Some(g) = self.dlg.as_mut() {
+            v.extend(g.text_slots().into_iter().map(|(k, s)| Slot { key: TextKey::Dlg(k), field: s.field, input: s.input, r: s.r }));
+        }
         if let Some(tp) = self.task_panel.as_mut() {
             v.extend(tp.text_slots().into_iter().map(|s| Slot { key: TextKey::Panel(s.key), field: s.field, input: s.input, r: s.r }));
         }
@@ -2497,11 +2747,13 @@ impl Fields for Page {
             TextKey::Ed(k) => if let Some(ed) = self.editor.as_mut() { ed.text_edited(k) },
             TextKey::Panel(k) => if let Some(tp) = self.task_panel.as_mut() { tp.text_edited(k) },
             TextKey::Task | TextKey::Rsvp => {}
+            TextKey::Dlg(k) => if let Some(g) = self.dlg.as_mut() { g.focus_text(k) },
         }
     }
 
     fn text_menu_open(&self) -> bool {
         self.task_in.menu_open() || self.rsvp_in.menu_open()
+            || self.dlg.as_ref().is_some_and(|g| g.text_menu_open())
             || self.editor.as_ref().is_some_and(|e| e.text_menu_open())
             || self.task_panel.as_ref().is_some_and(|t| t.text_menu_open())
     }
@@ -2824,7 +3076,7 @@ mod tests {
     fn prefs() -> CalPrefs {
         CalPrefs { first_dow: 1, week_numbers: false, hour_from: 0, hour_to: 24, day_start: 8, hide_non_working: false, working: vec![1, 2, 3, 4, 5],
             time_in_month: false, tinted: true, h12: false, month_timed: 0, free_scroll: true, hover_delay: 500, narrow_all_days: false,
-            tasks: true, tasks_on_calendar: true, birthdays: false }
+            tasks: true, tasks_on_calendar: true, birthdays: false, view_mode: String::new() }
     }
 
     /// Draws the page as the window would (1200 x 800, a 260 px sidebar): its hits are current.
@@ -3010,6 +3262,136 @@ mod tests {
         p.press(r.cx(), r.y + 6.0, 1);
         p.pointer_move(x, y);
         p.release(x, y)
+    }
+
+    fn allday(id: &str, day: NaiveDate) -> Occ {
+        let start = day.and_hms_opt(0, 0, 0).unwrap();
+        Occ { all_day: true, end: start + Duration::days(1), ..ev(id, day, 0, 0, 0) }
+    }
+
+    #[test]
+    fn the_all_day_strip_caps_at_three_rows_and_opens_with_its_switch() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        p.view = View::Week;
+        p.occs = (0..5).map(|i| allday(&format!("a{i}"), day)).chain([allday("other", day + Duration::days(1))]).collect();
+        drawn(&mut p);
+        let shown = |p: &Page| p.hits.iter().filter(|(h, _)| matches!(h, Hit::Event(i) if i.starts_with('a'))).count();
+        assert_eq!(shown(&p), 2, "two chips and a +3 more row");
+        let more = p.hits.iter().find(|(h, _)| *h == Hit::AllDayMore(day)).map(|(_, r)| *r).expect("+N more");
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::AllDayToggle), "the gutter's switch");
+        let capped = p.grid_body.y;
+        // a day's "+3 more" opens the strip: every chip, and the hours start lower
+        assert!(matches!(p.press(more.cx(), more.cy(), 1), Act::Redraw | Act::None));
+        p.release(more.cx(), more.cy());
+        drawn(&mut p);
+        assert!(p.allday_open);
+        assert_eq!(shown(&p), 5);
+        assert!(p.grid_body.y > capped + 40.0);
+        // the switch closes it again
+        let sw = p.hits.iter().find(|(h, _)| *h == Hit::AllDayToggle).map(|(_, r)| *r).unwrap();
+        p.press(sw.cx(), sw.cy(), 1);
+        p.release(sw.cx(), sw.cy());
+        drawn(&mut p);
+        assert!(!p.allday_open && shown(&p) == 2);
+        // three or fewer: no cap, no switch
+        p.occs.truncate(3);
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::AllDayToggle | Hit::AllDayMore(_))));
+    }
+
+    #[test]
+    fn resizing_moves_one_edge_in_quarter_hours_and_never_under_fifteen_minutes() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let at = |h: u32, m: u32| day.and_hms_opt(h, m, 0).unwrap();
+        let r = |top: bool| Resize { id: "x".into(), top, start: at(10, 0), end: at(11, 0), from_y: 0.0, moved: true, to: (at(10, 0), at(11, 0)) };
+        assert_eq!(dragged_minutes(3.0, 48.0), 0, "a nudge");
+        assert_eq!(dragged_minutes(24.0, 48.0), 30);
+        assert_eq!(dragged_minutes(-13.0, 48.0), -15);
+        assert_eq!(resized(&r(false), 30, (0, 24)), (at(10, 0), at(11, 30)));
+        assert_eq!(resized(&r(false), -120, (0, 24)), (at(10, 0), at(10, 15)), "at least 15 minutes");
+        assert_eq!(resized(&r(true), -45, (0, 24)), (at(9, 15), at(11, 0)));
+        assert_eq!(resized(&r(true), 120, (0, 24)), (at(10, 45), at(11, 0)));
+        // the shown hours hold the edge (Bulwark clamps to the grid), the day too
+        assert_eq!(resized(&r(false), 600, (8, 20)), (at(10, 0), at(20, 0)));
+        assert_eq!(resized(&r(true), -600, (8, 20)), (at(8, 0), at(11, 0)));
+        assert_eq!(resized(&r(false), 2000, (0, 24)), (at(10, 0), day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap()));
+        // an event that already ends after midnight is not cut back to it
+        let late = Resize { start: at(23, 0), end: at(23, 0) + Duration::hours(2), ..r(false) };
+        assert_eq!(resized(&late, 0, (0, 24)).1, late.end);
+        assert_eq!(resized(&late, 30, (8, 20)).1, late.end, "nor moved past its end");
+        assert_eq!(resized(&late, -45, (0, 24)).1, at(23, 0) + Duration::minutes(75));
+    }
+
+    #[test]
+    fn a_drag_of_an_events_bottom_edge_resizes_it_and_a_series_asks_which() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        p.view = View::Day;
+        p.occs = vec![ev("talk", day, 10, 0, 60)];
+        drawn(&mut p);
+        let r = p.rect_of_event("talk").unwrap();
+        let edge = p.hits.iter().find(|(h, _)| *h == Hit::Resize("talk".into(), false)).map(|(_, r)| *r).expect("a bottom edge");
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Resize("talk".into(), true)), "and a top edge");
+        assert!(p.resize_cursor(edge.cx(), edge.cy()) && !p.resize_cursor(r.cx(), r.cy()));
+        let y0 = edge.cy();
+        p.press(edge.cx(), y0, 1);
+        p.pointer_move(edge.cx(), y0 + p.hour_h / 2.0);
+        match p.release(edge.cx(), y0 + p.hour_h / 2.0) {
+            Act::Resize(id, s, e, 2) => { assert_eq!(id, "talk"); assert_eq!((s, e), (day.and_hms_opt(10, 0, 0).unwrap(), day.and_hms_opt(11, 30, 0).unwrap())); }
+            a => panic!("not a resize: {a:?}"),
+        }
+        // a press and release without a drag changes nothing
+        p.press(edge.cx(), y0, 1);
+        assert!(matches!(p.release(edge.cx(), y0), Act::Redraw));
+        // an occurrence of a series asks which ones
+        p.occs[0].rid = Some("2026-11-25T10:00:00".into());
+        drawn(&mut p);
+        p.press(edge.cx(), y0, 1);
+        p.pointer_move(edge.cx(), y0 + p.hour_h);
+        assert!(matches!(p.release(edge.cx(), y0 + p.hour_h), Act::Redraw) && p.has_ask());
+        assert!(matches!(p.answer(0), Act::Resize(_, _, _, 0)));
+        // a press on an edge, then another view: the resize is gone, nothing lands
+        p.occs[0].rid = None;
+        drawn(&mut p);
+        p.press(edge.cx(), y0, 1);
+        p.pointer_move(edge.cx(), y0 + p.hour_h);
+        p.set_view(View::Week);
+        assert!(p.resize.is_none());
+        assert!(!matches!(p.release(edge.cx(), y0 + p.hour_h), Act::Resize(..)));
+        p.set_view(View::Day);
+        // an event past midnight has a top edge and no bottom one
+        p.occs.push(ev("late", day, 23, 0, 120));
+        p.scroll = 10_000.0;
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| *h == Hit::Resize("late".into(), false)));
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Resize("late".into(), true)));
+        p.occs.pop();
+        // a read-only calendar's event and the month have no edges
+        p.cals[0].writable = false;
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Resize(..))));
+    }
+
+    #[test]
+    fn the_calendar_opens_in_the_set_view_and_keeps_the_one_picked() {
+        let mut p = page();
+        p.apply_prefs(&CalPrefs { view_mode: "agenda".into(), ..prefs() }, false);
+        assert_eq!(p.view, View::Agenda);
+        assert_eq!(p.view_to_remember(), None, "it is the setting already");
+        p.set_view(View::Day);
+        assert_eq!(p.view_to_remember(), Some("day"));
+        // the setting read again says day: the page stays
+        p.apply_prefs(&CalPrefs { view_mode: "day".into(), ..prefs() }, false);
+        assert_eq!(p.view, View::Day);
+        // Tasks is not one of the setting's choices
+        p.set_view(View::Tasks);
+        assert_eq!(p.view_to_remember(), None);
+        // the setting changed elsewhere (Settings): the page follows it
+        p.apply_prefs(&CalPrefs { view_mode: "month".into(), ..prefs() }, false);
+        assert_eq!(p.view, View::Month);
     }
 
     #[test]

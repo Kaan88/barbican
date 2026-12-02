@@ -58,6 +58,8 @@ const DENY: &[&str] = &[
     // the switch, device state
     DISABLED_KEY, "proInterface", "doNotDisturb",
     "vacationCalendarBlocks", "pinnedFolders", "subAddressTags", "replyDockShare", "explicitSettings", "debugMode",
+    // the calendar's view (Bulwark keeps viewMode in the device's calendar-storage)
+    "calendarViewMode",
     // sends data somewhere, or tells senders something
     "pushRelayUrl", "phishingReportAddress", "readReceiptResponse", "requestReadReceiptDefault", "proofreading",
     // loads remote content

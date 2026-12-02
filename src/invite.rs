@@ -541,6 +541,8 @@ pub struct Proposal {
     pub id: String,
     pub patch: serde_json::Map<String, Value>,
     pub changes: Vec<(String, String, String)>,
+    /// Other changes the proposal asks for ("Title", "Location"…), shown and not applied.
+    pub ignored: Vec<String>,
     /// The sender is one of the stored event's participants.
     pub from_participant: bool,
     pub organizer_me: bool,
@@ -762,14 +764,20 @@ fn override_entry(w: &OccurrenceWrite, patch: Option<&serde_json::Map<String, Va
 
 pub fn proposal(stored: &[Value], counter: &Value, sender: Option<&str>, mine: &[String], zone: &str) -> Option<Proposal> {
     let s = sender.map(norm_addr).filter(|s| !s.is_empty());
-    let from = |target: &Value| s.as_ref().is_some_and(|s| target["participants"].as_object().is_some_and(|o| o.values().any(|p| participant_email(p).as_deref() == Some(s.as_str()))));
+    // the sender must be one of the event's attendees: not its organiser (whose address anyone
+    // can put in From), and not one of the user's own addresses
+    let is_mine = |a: &str| mine.iter().any(|m| norm_addr(m) == a);
+    let from = |target: &Value| s.as_ref().is_some_and(|s| !is_mine(s) && stored_organizer(target).as_deref() != Some(s.as_str())
+        && target["participants"].as_object().is_some_and(|o| o.values().any(|p| !is_organizer(p) && p["roles"]["attendee"] != false && participant_email(p).as_deref() == Some(s.as_str()))));
     if let Some(target) = counter_target(stored, counter) {
         // a proposal without a zone is read in the event's own, as for an occurrence of a series
         let counter = &in_occurrence_zone(&target, counter);
+        let (changes, ignored) = split_changes(proposal_changes(&target, counter, zone));
         return Some(Proposal {
             id: target["id"].as_str()?.to_string(),
-            patch: proposal_patch(&target, counter),
-            changes: proposal_changes(&target, counter, zone),
+            patch: time_only(proposal_patch(&target, counter)),
+            changes,
+            ignored,
             from_participant: from(&target),
             organizer_me: i_organize(&target, mine),
             asked: participants_asked_again(&target),
@@ -780,15 +788,34 @@ pub fn proposal(stored: &[Value], counter: &Value, sender: Option<&str>, mine: &
     let (series, key, entry) = series_occurrence(stored, counter)?;
     let view = occurrence_view(series, &key, entry.as_ref());
     let own = in_occurrence_zone(&view, counter);
+    let (changes, ignored) = split_changes(proposal_changes(&view, &own, zone));
     Some(Proposal {
         id: series["id"].as_str()?.to_string(),
-        patch: proposal_patch(&view, &own),
-        changes: proposal_changes(&view, &own, zone),
+        patch: time_only(proposal_patch(&view, &own)),
+        changes,
+        ignored,
         from_participant: from(&view),
         organizer_me: i_organize(&view, mine),
         asked: participants_asked_again(&view),
         occurrence: Some(OccurrenceWrite { no_overrides: series["recurrenceOverrides"].as_object().is_none_or(|o| o.is_empty()), key, existing: entry, view }),
     })
+}
+
+/// What a proposal may change: its time (start, length, zone, all day). Bulwark also applies a
+/// proposed title, description, place and meeting link; a COUNTER is the attendee's own text and
+/// the change goes to every attendee as the organiser's, so mdmail takes the time only and names
+/// the rest as not applied.
+pub const PROPOSAL_KEYS: [&str; 4] = ["start", "duration", "timeZone", "showWithoutTime"];
+
+fn time_only(mut p: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    p.retain(|k, _| PROPOSAL_KEYS.contains(&k.as_str()));
+    p
+}
+
+/// The time change (applied) apart from the other proposed changes (named, not applied).
+fn split_changes(all: Vec<(String, String, String)>) -> (Vec<(String, String, String)>, Vec<String>) {
+    let (time, other): (Vec<_>, Vec<_>) = all.into_iter().partition(|c| c.0 == "Time");
+    (time, other.into_iter().map(|c| c.0).collect())
 }
 
 /// The `update` of the series: the occurrence's entry under `recurrenceOverrides/<key>`, or the
@@ -841,7 +868,7 @@ pub fn apply_proposal(c: &crate::jmap::Client, counter: &Value, sender: Option<&
     let uid = counter["uid"].as_str().ok_or("This proposal names no event.")?;
     let p = proposal(&stored_all(c, uid)?, counter, sender, mine, zone).ok_or("The event is not in your calendar.")?;
     if !p.organizer_me { return Err("You do not organise this event.".into()); }
-    if !p.from_participant { return Err("This proposal did not come from one of the event's participants.".into()); }
+    if !p.from_participant { return Err("This proposal did not come from one of the event's attendees.".into()); }
     if p.patch.is_empty() { return Err("The event already has these changes.".into()); }
     match send_proposal(c, &p, true) {
         // Stalwart 1.0 refuses the series' keys inside an override: once more without them
@@ -858,7 +885,12 @@ pub fn apply_proposal(c: &crate::jmap::Client, counter: &Value, sender: Option<&
 pub fn trust(ev: &Value, method: &Method, from: Option<&str>, auth: &[crate::auth::AuthResult], has_auth: bool, mine: &[String]) -> Option<(bool, String)> {
     let sender = from.map(norm_addr).filter(|s| !s.is_empty());
     let from_attendee = matches!(method, Method::Reply | Method::Counter | Method::Refresh);
-    let expected = if from_attendee {
+    // a COUNTER may carry the whole attendee list with others' answers in it: the sender is
+    // expected to be one of its attendees, not the first who answered
+    let attendees: Vec<String> = ev["participants"].as_object().map(|o| o.values().filter(|p| !is_organizer(p)).filter_map(participant_email).map(|e| norm_addr(&e)).collect()).unwrap_or_default();
+    let expected = if *method == Method::Counter {
+        sender.clone().filter(|s| attendees.contains(s)).or_else(|| attendees.first().cloned())
+    } else if from_attendee {
         ev["participants"].as_object().and_then(|o| o.values().find(|p| p["roles"]["owner"] != true && p["participationStatus"].as_str().is_some_and(|s| s != "needs-action")).and_then(participant_email))
     } else { organizer(ev).map(|o| o.1).filter(|e| !e.is_empty()) }.map(|e| norm_addr(&e));
     let verified = sender.as_deref().is_some_and(|s| crate::auth::aligned_pass(auth, s));
@@ -958,6 +990,27 @@ mod tests {
         let (warn, _) = trust(&e, &Method::Request, Some("olga@acme.com"), &[], false, &[]).unwrap();
         assert!(!warn, "no authentication at all is a caution");
         assert_eq!(trust(&e, &Method::Request, Some("olga@acme.com"), &[], false, &["me@acme.com".into()]), None, "internal mail");
+    }
+
+    #[test]
+    fn a_counter_with_the_whole_attendee_list_is_judged_by_its_sender() {
+        use crate::auth::parse;
+        // Dan proposes; the COUNTER carries every attendee, Carol's earlier acceptance included
+        let mut e = ev();
+        e["participants"] = json!({
+            "o": {"calendarAddress": "mailto:olga@acme.com", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "c": {"calendarAddress": "mailto:carol@acme.com", "roles": {"attendee": true}, "participationStatus": "accepted"},
+            "d": {"calendarAddress": "mailto:dan@acme.com", "roles": {"attendee": true}, "participationStatus": "needs-action"}});
+        let good = parse("mx; dkim=pass header.d=acme.com; dmarc=pass");
+        assert_eq!(trust(&e, &Method::Counter, Some("dan@acme.com"), &good, true, &[]), None, "an attendee of the event, verified");
+        // the organiser's address or a stranger is not one of its attendees
+        let (_, t) = trust(&e, &Method::Counter, Some("olga@acme.com"), &good, true, &[]).unwrap();
+        assert!(t.contains("olga@acme.com"));
+        assert!(trust(&e, &Method::Counter, Some("eve@evil.net"), &parse("mx; spf=none"), true, &[]).unwrap().0);
+        // unverified: a caution
+        assert!(!trust(&e, &Method::Counter, Some("dan@acme.com"), &[], false, &[]).unwrap().0);
+        // a REPLY is still judged by its answering attendee
+        assert!(trust(&e, &Method::Reply, Some("dan@acme.com"), &good, true, &[]).is_some());
     }
 
     #[test]
@@ -1179,9 +1232,24 @@ mod tests {
         let mut title = counter();
         title["start"] = target["start"].clone();
         title["title"] = json!("Planning II");
-        let t = proposal(&[target], &title, Some("ann@example.test"), &mine, "Europe/Berlin").unwrap();
-        let up = proposal_request("acc", &t);
-        assert_eq!(up[0][1]["update"]["e1"], json!({"title": "Planning II"}));
+        let t = proposal(&[target.clone()], &title, Some("ann@example.test"), &mine, "Europe/Berlin").unwrap();
+        // only the time is taken from a proposal: a new title is named and not applied
+        assert!(t.patch.is_empty() && !t.can_apply());
+        assert_eq!(t.ignored, ["Title"]);
+        let mut both = counter();
+        both["title"] = json!("Planning II");
+        both["description"] = json!("Bring the contract.");
+        let b = proposal(&[target.clone()], &both, Some("ann@example.test"), &mine, "Europe/Berlin").unwrap();
+        assert_eq!(Value::Object(b.patch.clone()), json!({"start": "2026-11-17T14:00:00"}));
+        assert_eq!(b.ignored, ["Title", "Description"]);
+        assert_eq!(proposal_request("acc", &b)[0][1]["update"]["e1"].get("title"), None);
+        // the organiser's own address, or one of the user's, is no attendee to take a proposal from
+        let o = proposal(&[target.clone()], &counter(), Some("me@x.org"), &["me@x.org".to_string()], "Europe/Berlin").unwrap();
+        assert!(!o.from_participant && !o.can_apply(), "From: the user");
+        let o = proposal(&[target.clone()], &counter(), Some("me@x.org"), &["other@x.org".to_string()], "Europe/Berlin").unwrap();
+        assert!(!o.from_participant, "From: the organiser");
+        let o = proposal(&[target], &counter(), Some("ann@example.test"), &["me@x.org".to_string(), "ann@example.test".to_string()], "Europe/Berlin").unwrap();
+        assert!(!o.from_participant, "From: an address of the user's own");
     }
 
     #[test]
@@ -1251,10 +1319,13 @@ mod tests {
         c["locations"] = json!({"l2": {"name": "Cafe"}});
         let mut s = series();
         s["recurrenceOverrides"] = json!({"2026-12-01T10:00:00": {"excluded": true}});
-        let p = occ_proposal(&[s], &c).unwrap();
-        let mut keys: Vec<String> = p.patch.keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["locations", "title"]);
+        let mut p = occ_proposal(&[s], &c).unwrap();
+        // a proposal takes only the time: these changes are named, not applied
+        assert!(p.patch.is_empty() && !p.can_apply());
+        assert_eq!(p.ignored, ["Title", "Location"]);
+        // the two-step write itself, for a change that keeps the answers
+        p.patch = serde_json::Map::from_iter([("title".to_string(), json!("Planning II")), ("locations".to_string(), json!({"l2": {"name": "Cafe"}}))]);
+        p.changes = vec![("Title".into(), String::new(), String::new()), ("Location".into(), String::new(), String::new())];
         assert!(p.two_step(), "Ann answered and is not asked again");
         let first = proposal_prepare_request("acc", &p, true).unwrap();
         assert_eq!(first[0][1]["sendSchedulingMessages"], false);
@@ -1373,8 +1444,12 @@ mod tests {
         assert!(occ_proposal(&[s.clone()], &same).unwrap().patch.is_empty());
         let mut c = same.clone();
         c["locations"] = json!({"l2": {"name": "Cafe"}});
-        let p = occ_proposal(&[s], &c).unwrap();
-        assert_eq!(Value::Object(p.patch.clone()), json!({"locations": {"l2": {"name": "Cafe"}}}));
+        let mut p = occ_proposal(&[s], &c).unwrap();
+        assert!(p.patch.is_empty() && p.ignored == ["Location"], "a place is not taken from a proposal");
+        assert_eq!(p.changes, vec![]);
+        // the write on top of an existing override, for a change it carries
+        p.patch = serde_json::Map::from_iter([("locations".to_string(), json!({"l2": {"name": "Cafe"}}))]);
+        p.changes = vec![("Location".to_string(), "Room 9".to_string(), "Cafe".to_string())];
         assert!(!p.two_step(), "an existing override is changed in one write");
         assert!(proposal_prepare_request("acc", &p, true).is_none());
         let req = proposal_request("acc", &p);
@@ -1445,7 +1520,8 @@ mod tests {
         let mut c = one("2026-11-24T10:00:00", "2026-11-24T10:00:00");
         c["title"] = json!("Moved");
         c["locations"] = json!({"l2": {"name": "Cafe"}});
-        let p = occ_proposal(&[s], &c).unwrap();
+        let mut p = occ_proposal(&[s], &c).unwrap();
+        p.patch = serde_json::Map::from_iter([("locations".to_string(), json!({"l2": {"name": "Cafe"}}))]);
         let key = "recurrenceOverrides/2026-11-24T10:00:00";
         let with = &proposal_request_with("acc", &p, true)[0][1]["update"]["s1"][key];
         assert_eq!(with["organizerCalendarAddress"], "mailto:me@x.org", "an override with none names the series' organizer");

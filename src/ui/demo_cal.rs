@@ -131,6 +131,64 @@ pub fn data(account: usize, today: NaiveDate) -> Option<Data> {
     Some(Data { cals, events: ev })
 }
 
+/// Four more all-day events on the mockups' Thursday (26 November), beside the offsite: five
+/// that day, so the all-day strip caps at three rows with "+3 more" (`cal demo allday`, the
+/// cal-allday mockup).
+pub fn allday_cluster(today: NaiveDate) -> Vec<Value> {
+    let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap() + Duration::days(shift_for(today));
+    [("Team offsite", "c-work"), ("Quarter close", "c-work"), ("Ines in Lisbon", "c-family"), ("Board pack due", "c-work")].iter().enumerate().map(|(i, (title, cal))| {
+        json!({"@type": "Event", "id": format!("ad{i}"), "uid": format!("ad{i}@demo.example.com"), "title": title, "start": d.and_hms_opt(0, 0, 0).unwrap().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            "duration": "P1D", "showWithoutTime": true, "calendarIds": {*cal: true}, "status": "confirmed", "freeBusyStatus": "free", "privacy": "public"})
+    }).collect()
+}
+
+/// The events of an iCalendar file as the demo reads it, with no server to parse it (the app
+/// itself has the server read it: `cal_extra::parse_ics`): each VEVENT's SUMMARY, DTSTART,
+/// DURATION or DTEND, and its VALARM triggers, in the JSCalendar shape the import dialog shows.
+pub fn read_ics(text: &str) -> Vec<Value> {
+    // folded lines (RFC 5545 3.1) are joined first
+    let unfolded = text.replace("\r\n ", "").replace("\r\n\t", "").replace("\n ", "").replace("\n\t", "");
+    let mut out = vec![];
+    let mut cur: Option<serde_json::Map<String, Value>> = None;
+    let mut alarm = false;
+    let stamp = |v: &str| -> Option<(String, bool)> {
+        let v = v.trim().trim_end_matches('Z');
+        if v.len() == 8 { return NaiveDate::parse_from_str(v, "%Y%m%d").ok().map(|d| (format!("{}T00:00:00", d.format("%Y-%m-%d")), true)); }
+        chrono::NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok().map(|t| (t.format("%Y-%m-%dT%H:%M:%S").to_string(), false))
+    };
+    for line in unfolded.lines() {
+        let (head, value) = line.split_once(':').unwrap_or((line, ""));
+        let name = head.split(';').next().unwrap_or("").to_ascii_uppercase();
+        match (name.as_str(), value.trim()) {
+            ("BEGIN", "VEVENT") => cur = Some(serde_json::Map::new()),
+            ("BEGIN", "VALARM") => alarm = true,
+            ("END", "VALARM") => alarm = false,
+            ("END", "VEVENT") => if let Some(mut e) = cur.take() {
+                e.insert("@type".into(), json!("Event"));
+                if e.contains_key("start") { out.push(Value::Object(e)); }
+            },
+            ("TRIGGER", v) if alarm => if let Some(e) = cur.as_mut() {
+                let n = e.get("alerts").and_then(|a| a.as_object()).map_or(0, |a| a.len());
+                let alerts = e.entry("alerts").or_insert_with(|| json!({}));
+                alerts[format!("a{}", n + 1)] = json!({"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": v}, "action": "display"});
+            },
+            _ if alarm => {}
+            ("SUMMARY", v) => if let Some(e) = cur.as_mut() { e.insert("title".into(), json!(v.replace("\\,", ","))); },
+            ("UID", v) => if let Some(e) = cur.as_mut() { e.insert("uid".into(), json!(v)); },
+            ("DTSTART", v) => if let (Some(e), Some((s, day))) = (cur.as_mut(), stamp(v)) { e.insert("start".into(), json!(s)); e.insert("showWithoutTime".into(), json!(day)); },
+            ("DURATION", v) => if let Some(e) = cur.as_mut() { e.insert("duration".into(), json!(v)); },
+            ("DTEND", v) => if let Some(e) = cur.as_mut() {
+                let start = e.get("start").and_then(|s| s.as_str()).and_then(crate::recurrence::parse_local);
+                if let (Some(a), Some((b, _))) = (start, stamp(v)) {
+                    if let Some(b) = crate::recurrence::parse_local(&b) { e.insert("duration".into(), json!(crate::recurrence::duration_string((b - a).num_seconds().max(0)))); }
+                }
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +216,16 @@ mod tests {
         assert!(occ.iter().all(|o| o.kind == 0), "tasks stay off the grid when the setting says so");
         assert!(occ.windows(2).all(|w| w[0].start <= w[1].start));
         assert!(data(2, mock_today()).is_none() && data(1, mock_today()).is_some());
+    }
+
+    #[test]
+    fn the_demo_reads_an_ics_file_with_its_reminders() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a@x\r\nSUMMARY:Offsite\\, day 1\r\nDTSTART;VALUE=DATE:20261203\r\nDTEND;VALUE=DATE:20261204\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Review\r\nDTSTART:20261204T100000Z\r\nDTEND:20261204T110000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let evs = read_ics(ics);
+        assert_eq!(evs.len(), 2);
+        assert_eq!((evs[0]["title"].as_str(), evs[0]["showWithoutTime"].as_bool(), evs[0]["duration"].as_str()), (Some("Offsite, day 1"), Some(true), Some("P1D")));
+        assert_eq!(evs[1]["start"], "2026-12-04T10:00:00");
+        assert!(crate::cal_extra::has_alerts(&evs[1]) && !crate::cal_extra::has_alerts(&evs[0]));
+        assert_eq!(allday_cluster(mock_today()).len(), 4);
     }
 }

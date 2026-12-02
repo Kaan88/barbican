@@ -156,6 +156,8 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
             if gone(&p) { report.removed.push(p); } else { report.pending.push(p); }
             continue;
         }
+        // calendar.json goes while no reminder runner or webcal refresh writes it (`reminders::update_state`)
+        let _state = (p.file_name().is_some_and(|n| n == crate::reminders::STATE_FILE)).then(crate::reminders::state_guard);
         let mut done = false;
         for i in 0..attempts.max(1) {
             if remove(&p).is_ok() || gone(&p) { done = true; break; }
@@ -177,12 +179,23 @@ pub fn wipe(who: Who) {
 
 /// Drop one account's entries from the reminder state (other accounts keep theirs).
 fn forget_owner(file: &Path, owner: &str) {
+    // the reminder runners and the webcal refreshes write the same file: one writer at a time
+    let _g = crate::reminders::state_guard();
     let Some(mut v) = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
     let mut changed = false;
     for k in ["acked", "lastCheck"] {
         if let Some(o) = v.get_mut(k).and_then(|x| x.as_object_mut()) { changed |= o.remove(owner).is_some(); }
     }
-    if changed { let _ = std::fs::write(file, v.to_string()); }
+    // its webcal subscriptions (the feeds' addresses) go with it
+    if let Some(subs) = v.get_mut("subscriptions").and_then(|x| x.as_array_mut()) {
+        let before = subs.len();
+        subs.retain(|s| s["owner"] != owner);
+        changed |= subs.len() != before;
+    }
+    if changed {
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, file).is_err() { let _ = std::fs::remove_file(&tmp); }
+    }
 }
 
 /// What [`forget_keyring`] found.
@@ -327,7 +340,7 @@ mod tests {
             ("oauth-clients.json", "{}"), ("login.txt", "https://mail.example.test\nann@example.test\n"),
             ("instance.json", "{}"),
         ] { put(&c.join(f), t); }
-        put(&c.join("calendar.json"), r#"{"acked":{"a|ann@example.test":{"k":1},"a|bob@example.test":{"k":2}},"lastCheck":{"a|ann@example.test":5,"a|bob@example.test":6}}"#);
+        put(&c.join("calendar.json"), r#"{"acked":{"a|ann@example.test":{"k":1},"a|bob@example.test":{"k":2}},"lastCheck":{"a|ann@example.test":5,"a|bob@example.test":6},"subscriptions":[{"id":"s1","owner":"a|ann@example.test","url":"https://feeds.example.org/ann.ics"},{"id":"s2","owner":"a|bob@example.test","url":"https://feeds.example.org/bob.ics"}]}"#);
         put(&r.webview.join("EBWebView/Cookies"), "c");
         put(&r.webview.join("EBWebView/Local Storage/x"), "l");
         put(&r.webview.parent().unwrap().join("updates/pending.json"), "{}");
@@ -403,6 +416,8 @@ mod tests {
         assert!(v["acked"].get("a|ann@example.test").is_none() && v["lastCheck"].get("a|ann@example.test").is_none());
         assert_eq!(v["acked"]["a|bob@example.test"]["k"], 2);
         assert_eq!(v["lastCheck"]["a|bob@example.test"], 6);
+        // and only the other account's webcal subscriptions (the signed-out one's addresses go)
+        assert_eq!(v["subscriptions"], serde_json::json!([{"id": "s2", "owner": "a|bob@example.test", "url": "https://feeds.example.org/bob.ics"}]));
     }
 
     #[test]

@@ -143,6 +143,8 @@ pub struct CalPrefs {
     pub tasks: bool,
     pub tasks_on_calendar: bool,
     pub birthdays: bool,
+    /// Calendar opens in (Bulwark's persisted viewMode): "month", "week", "day" or "agenda".
+    pub view_mode: String,
 }
 
 impl CalPrefs {
@@ -162,6 +164,16 @@ impl CalPrefs {
 /// Bulwark, like Google Calendar) unless calendarNarrowWeekAllDays.
 pub fn week_days_shown(narrow: bool) -> i64 {
     if narrow && !cal_prefs().narrow_all_days { 3 } else { 7 }
+}
+
+/// The setting Calendar opens in: the view the Calendar screen opens in, which is also the
+/// last of Month, Week, Day and Agenda picked there (Bulwark keeps one viewMode for both, on the
+/// device: never synced).
+pub const VIEW_MODE_KEY: &str = "calendarViewMode";
+
+/// A stored viewMode, or Month (Bulwark getSafeCalendarViewMode).
+pub fn view_mode(v: &str) -> &'static str {
+    match v { "week" => "week", "day" => "day", "agenda" => "agenda", _ => "month" }
 }
 
 /// Bulwark calendarHoverPreview values.
@@ -203,6 +215,7 @@ pub fn cal_prefs_of(p: &crate::settings::Settings) -> CalPrefs {
         tasks: p.bool("enableCalendarTasks", true),
         tasks_on_calendar: p.bool("showTasksOnCalendar", true),
         birthdays: p.bool("showBirthdayCalendar", false),
+        view_mode: view_mode(&p.str(VIEW_MODE_KEY, "month")).to_string(),
     }
 }
 

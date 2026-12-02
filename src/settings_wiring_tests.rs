@@ -364,6 +364,8 @@ enum CalDo {
     Hover { wait: bool },
     /// The wheel: across (`dx`, later dates) and down.
     Wheel(f32, f32),
+    /// Nothing, and the page is left in the view its settings open it in (Calendar opens in).
+    Opened,
 }
 
 /// The calendar page with the mockups' demo calendars, given settings `s` the way the window
@@ -378,7 +380,7 @@ fn cal_picture(s: &Settings, view: crate::ui::calendar_page::View, act: CalDo) -
     let mut page = Page::new(today, today.and_hms_opt(10, 42, 0).unwrap());
     page.frozen = true;
     page.apply_prefs(&prefs, false);
-    page.set_view(view);
+    if !matches!(act, CalDo::Opened) { page.set_view(view); }
     page.cals = data.cals.iter().map(|c| {
         let id = c["id"].as_str().unwrap_or("").to_string();
         CalInfo { name: c["name"].as_str().unwrap_or("").into(), color: cp::color_of(&data.cals, &id), shown: c["isVisible"] != false, writable: true, group: Group::Mine, tasks: false, id }
@@ -403,7 +405,7 @@ fn cal_picture(s: &Settings, view: crate::ui::calendar_page::View, act: CalDo) -
     };
     draw(&mut page);
     match act {
-        CalDo::Nothing => {}
+        CalDo::Nothing | CalDo::Opened => {}
         CalDo::Hover { wait } => {
             let id = page.visible_occs().into_iter().find(|o| !o.all_day && page.rect_of_event(&o.id).is_some()).map(|o| o.id).expect("a timed event on screen");
             let r = page.rect_of_event(&id).unwrap();
@@ -427,6 +429,8 @@ fn every_calendar_view_row_changes_the_calendar_page() {
     use crate::ui::calendar_page::View;
     // the row, its changed value, other rows it needs (set on both sides), the view, the doing
     let cases: Vec<(&str, Value, Vec<(&str, Value)>, View, CalDo)> = vec![
+        ("calendarViewMode", json!("week"), vec![], View::Month, CalDo::Opened),
+        ("calendarViewMode", json!("agenda"), vec![], View::Month, CalDo::Opened),
         ("calendarDayStartHour", json!(10), vec![], View::Week, CalDo::Nothing),
         ("calendarDayStartHour", json!(10), vec![("calendarLimitHours", json!(true))], View::Day, CalDo::Nothing),
         ("calendarLimitHours", json!(true), vec![], View::Week, CalDo::Nothing),
