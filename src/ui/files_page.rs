@@ -9,6 +9,7 @@
 //! mode: the same folders, files get a check box, and the footer has Cancel and Attach (n); it
 //! keeps its own folder, so the Files view's place is left alone (Bulwark).
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::layout;
 use super::metrics::Metrics;
@@ -393,7 +394,7 @@ impl Page {
     }
 
     fn start_edit(&mut self, rename: Option<String>, text: &str) {
-        let mut field = FramedField::new().with_placeholder(if rename.is_some() { "New name" } else { "Folder name" });
+        let mut field = FramedField::new().with_undo().with_placeholder(if rename.is_some() { "New name" } else { "Folder name" });
         field.field_mut().set_text(text);
         field.field_mut().select_all();
         self.moving = None;
@@ -630,7 +631,7 @@ impl Page {
             match name {
                 KeyName::Enter => return self.commit_edit(),
                 KeyName::Escape => { self.edit = None; return Act::Redraw; }
-                _ => return match e.field.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
+                _ => return match e.field.key_pass(name, mods, typed) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
             }
         }
         // the Move list has the keys while it is open (the rows under it are hidden)
@@ -1480,6 +1481,38 @@ mod tests {
         assert!(p.tools().contains(&Tool::Download) && p.tools().contains(&Tool::Move));
         assert_eq!(p.tool(Tool::Download), Act::Download("f2".into()));
         assert_eq!(p.tool(Tool::Delete), Act::Delete("f2".into()));
+    }
+
+    /// Ctrl+Z and Ctrl+Y undo and redo typing in a one-line field (toolkit K-undo, on in every
+    /// field mdmail makes): here the new folder's name.
+    #[test]
+    fn ctrl_z_undoes_typing_in_a_one_line_field() {
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        assert_eq!(p.tool(Tool::NewFolder), Act::Redraw);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        // nothing typed yet: Ctrl+Z is not the field's (the window's own goes on: a held send)
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::None);
+        assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::None);
+        for c in "Photos".chars() { p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Redraw);
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "");
+        assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::Redraw);
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
+        // nothing left to redo: Ctrl+Y goes on
+        assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::None);
+        // a caret move ends a typing step, even when it comes back: "a", Left, Right, "b", then
+        // Ctrl+Z takes only the "b" (toolkit #199 D13)
+        p.edit.as_mut().unwrap().field.field_mut().set_text("");
+        p.key(&KeyName::Char('a'), Mods::default(), Some("a"));
+        p.key(&KeyName::Left, Mods::default(), None);
+        p.key(&KeyName::Right, Mods::default(), None);
+        p.key(&KeyName::Char('b'), Mods::default(), Some("b"));
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "ab");
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Redraw);
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "a");
     }
 
     #[test]

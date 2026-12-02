@@ -84,7 +84,7 @@ impl Shell {
         let (x, y) = if area.contains(x, y) { (x, y) } else { (area.x + 32.0, area.y + 100.0) };
         let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(200.0);
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
+        self.menu = Some(m.into());
     }
 
     pub(super) fn folder_role_choice(&mut self, cx: &mut Cx<'_, Msg>, role: String, target: Option<String>) {

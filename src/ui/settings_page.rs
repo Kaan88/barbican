@@ -18,7 +18,7 @@ use mdshared_ui::controls::button;
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::settings::{Form, LayoutPreview, Outcome, Row, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
+use mdshared_ui::settings::{ControlPress, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
 use mdshared_ui::theme::Palette;
 use serde_json::{json, Value};
 
@@ -68,8 +68,7 @@ fn form_style(pal: Option<&Palette>) -> Style {
 fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
         "textarea" => lines_preview(&r.text, &r.desc),
-        "value" if !r.text.is_empty() => r.desc.clone(),
-        "button" | "meter" => r.desc.clone(),
+        "button" | "meter" | "identity" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -116,18 +115,6 @@ pub fn server_tab(id: &str) -> bool { !server_parts(id).is_empty() }
 /// What a server part shows without a server (the demo, signed out).
 pub use crate::server_settings::offline_rows;
 
-/// Where an address row's buttons were drawn: the row in `rows`, its Edit button and its overflow.
-#[derive(Clone, Debug)]
-struct IdHit {
-    row: usize,
-    edit: Rect,
-    more: Option<Rect>,
-}
-
-/// The address rows' overflow button's width and the buttons' height and gap.
-const MORE_W: f32 = 32.0;
-const ID_BTN_H: f32 = 28.0;
-const ID_GAP: f32 = 8.0;
 
 /// A multi-line row being edited: the text in a text area, with Save and Cancel under it.
 pub struct Lines {
@@ -160,7 +147,12 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
     all.into_iter().filter(|t| store || !matches!(t.id.as_str(), "ai" | "admin")).collect()
 }
 
-/// A settings row as the form's row; `id` is its index in the page.
+/// The id bit of a note row and of a read-only value row (`form_row`): ids no control row has.
+pub const NOTE_ID: u32 = 1 << 20;
+pub const VALUE_ID: u32 = 1 << 21;
+
+/// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
+/// for a note or a read-only value).
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
         "section" | "empty" => Row::header(r.label.clone()),
@@ -175,13 +167,17 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
         // a filter rule: on or off (its other parts are edited in the rule editor)
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
-        // an address: a row with a help line (two lines of text); its Edit and overflow buttons
-        // and Primary pill are drawn over its control by the page (`Page::draw_identities`)
-        "identity" => Row::toggle(id, r.label.clone(), false).help(r.desc.clone()),
+        // an address: an action row with a help line, drawn by the form with its Edit button, its
+        // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
+        "identity" => Row::action(id, r.label.clone(), r.text.clone()),
         "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
-        // a read-only value (the account's address): its text on the button, which does nothing
-        "value" if !r.text.is_empty() => Row::action(id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
-        "value" => Row::header(r.label.clone()),
+        // a read-only value (the account's address): the label and its text, muted, no control
+        // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
+        // server", `Form::show_as_note`). Their ids are their own (`VALUE_ID`, `NOTE_ID`): the
+        // form keeps a mark by id through `set_rows` and has no way to take one off, so a control
+        // row that takes the place of a value (the server's rows coming in) is never read-only
+        "value" if !r.text.is_empty() => Row::text(VALUE_ID | id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
+        "value" => Row::text(NOTE_ID | id, r.label.clone(), String::new()),
         // a usage meter (Account > Storage usage): a row with its help line, its bar drawn over
         // the control by the page (`Page::draw_meters`, the mockups' `.progress`)
         "meter" => Row::action(id, r.label.clone(), "").help(r.desc.clone()),
@@ -330,12 +326,6 @@ pub struct Page {
     shown: Vec<usize>,
     /// The server-backed rows' cache (a live session only; None in the demo and tests).
     pub srv: Option<crate::server_settings::Shared>,
-    /// Where the address rows' buttons were drawn (see `draw_identities`).
-    id_hits: Vec<IdHit>,
-    /// The pointer is over this address row's button (row index in `rows`, true for the overflow).
-    id_hover: Option<(usize, bool)>,
-    /// The keyboard is on the overflow button of the focused address row (Tab goes Edit, overflow).
-    more_focus: bool,
     /// The last input was the keyboard: a focus ring is shown.
     kb: bool,
     /// A multi-line row open for editing.
@@ -352,8 +342,8 @@ impl Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
-            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, server_ready: false, deferred: vec![] };
+            find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
+            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -463,6 +453,24 @@ impl Page {
             if row.kind == "empty" {
                 // Reserve a heading and description's height, without a focusable control.
                 self.form.describe_group(&row.label, " ");
+            }
+            // an address: Edit, the Primary pill and the overflow button, drawn and stepped
+            // through by the form (`RowControls`); the overflow opens the window's own menu
+            // (`more_reported`). Every other action row has its mark taken off: marks are kept by
+            // id through `set_rows`
+            if form_row(r as u32, row).is_some_and(|f| matches!(f, Row::Action { .. })) {
+                let has = |f: &str| row.options.iter().any(|x| x == f);
+                let mut c = RowControls::new();
+                if row.kind == "identity" {
+                    c = c.button(row.text.clone());
+                    if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
+                    if has(crate::server_settings::IDENT_MORE) { c = c.more_reported(); }
+                }
+                self.form.show_with_controls(r as u32, c);
+            }
+            // a read-only value and a note (toolkit Form row marks)
+            if row.kind == "value" {
+                if row.text.is_empty() { self.form.show_as_note(NOTE_ID | r as u32); } else { self.form.show_as_value(VALUE_ID | r as u32); }
             }
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
@@ -606,25 +614,24 @@ impl Page {
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 Act::Redraw
             }
-            // an address row is a switch to the form; Space or Enter on it presses Edit
-            Outcome::Changed { id, .. } if self.rows.get(id as usize).is_some_and(|r| r.kind == "identity") => {
-                self.flush_deferred();
-                let key = self.rows[id as usize].key.clone();
-                self.load();
-                Act::Button(key)
-            }
             Outcome::Changed { id, value } => { self.flush_deferred(); self.apply(id, value) }
             Outcome::Action(id) => {
                 self.flush_deferred();
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
-                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.settings-lines");
+                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
                         area.set_caret(r.text.len());
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
                     "button" => Act::Button(r.key.clone()),
+                    // an address's Edit, or its overflow button (the window's menu under it)
+                    "identity" => match self.form.take_control_press() {
+                        Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
+                        Some(ControlPress { slot: Slot::More, .. }) => self.identity_menu(id as usize),
+                        _ => Act::None,
+                    },
                     _ => Act::None,
                 }
             }
@@ -723,18 +730,6 @@ impl Page {
             return Act::Redraw;
         }
         self.kb = true;
-        // an address row has two stops: Edit, then the overflow button
-        if let Some(i) = self.focused_identity() {
-            let shift = mods.shift;
-            let has_more = self.rows[i].options.iter().any(|f| f == crate::server_settings::IDENT_MORE);
-            match key {
-                KeyName::Tab if !shift && !self.more_focus && has_more => { self.more_focus = true; return Act::Redraw; }
-                KeyName::Tab if shift && self.more_focus => { self.more_focus = false; return Act::Redraw; }
-                KeyName::Enter | KeyName::Space if self.more_focus => return self.identity_menu(i),
-                _ => {}
-            }
-        }
-        let was = self.form.focus_id();
         let enter = *key == KeyName::Enter && self.pending.is_some();
         let mut o = self.form.key(key, mods, typed);
         // the form's Close button is not shown: Tab goes past it
@@ -742,11 +737,6 @@ impl Page {
         // the page is not a dialog: Escape does not leave it
         if o == Outcome::Closed { o = Outcome::Unused; }
         let a = self.outcome(o);
-        // arriving by Shift+Tab, an address row is entered at its overflow button
-        self.more_focus = false;
-        if *key == KeyName::Tab && mods.shift && self.form.focus_id() != was {
-            self.more_focus = self.focused_identity().is_some_and(|i| self.rows[i].options.iter().any(|f| f == crate::server_settings::IDENT_MORE));
-        }
         if enter { let f = self.flush(); if f != Act::None { return f; } }
         match self.after_focus() { Act::None => a, b => b }
     }
@@ -765,14 +755,6 @@ impl Page {
         }
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
-        // an address row's buttons are the page's; a press elsewhere on the row only focuses it
-        if let Some(h) = self.id_hits.iter().find(|h| self.rows.get(h.row).is_some() && self.row_rect_of(h.row).is_some_and(|r| r.contains(x, y))).cloned() {
-            if let Some(f) = self.form_index(h.row) { self.form.focus_row(f as u32); }
-            self.more_focus = false;
-            if h.edit.contains(x, y) { return Act::Button(self.rows[h.row].key.clone()); }
-            if h.more.is_some_and(|m| m.contains(x, y)) { self.more_focus = true; return self.identity_menu(h.row); }
-            return Act::Redraw;
-        }
         let o = match ptr {
             Some((now, gfx, scale)) => self.form.pointer_press((x, y), mods, clicks, now, gfx, scale),
             None => self.form.press(x, y, mods, clicks),
@@ -786,11 +768,6 @@ impl Page {
     /// The release on the route of [`press_with`](Self::press_with).
     pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
         if self.lines.is_some() { return Act::None; }
-        if self.id_hits.iter().any(|h| self.row_rect_of(h.row).is_some_and(|r| r.contains(x, y))) {
-            // a text drag let go over an address row ends there
-            if ptr.is_some() { self.form.cancel_text_pointer(); }
-            return Act::None;
-        }
         let o = match ptr {
             Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
             None => self.form.release(x, y),
@@ -837,12 +814,7 @@ impl Page {
         let h = self.nav_at(x, y);
         let changed = h != self.hover;
         self.hover = h;
-        let over = self.id_hits.iter().find_map(|h| {
-            if h.edit.contains(x, y) { Some((h.row, false)) } else if h.more.is_some_and(|m| m.contains(x, y)) { Some((h.row, true)) } else { None }
-        });
-        let moved = over != self.id_hover;
-        self.id_hover = over;
-        changed || moved
+        changed
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -855,12 +827,7 @@ impl Page {
             l.hover = on;
             return changed || moved;
         }
-        let over = self.id_hits.iter().find_map(|h| {
-            if h.edit.contains(x, y) { Some((h.row, false)) } else if h.more.is_some_and(|m| m.contains(x, y)) { Some((h.row, true)) } else { None }
-        });
-        let moved = over != self.id_hover;
-        self.id_hover = over;
-        self.form.pointer_move(x, y) || changed || moved
+        self.form.pointer_move(x, y) || changed
     }
 
     // ---------------- the address rows ----------------
@@ -881,16 +848,11 @@ impl Page {
         self.row_rect_of(id)
     }
 
-    /// The address row the keyboard is on.
-    fn focused_identity(&self) -> Option<usize> {
-        let id = self.form.focus_id()? as usize;
-        self.rows.get(id).filter(|r| r.kind == "identity").map(|_| id)
-    }
 
     /// The overflow menu of address row `i` (where its button was drawn).
     fn identity_menu(&self, i: usize) -> Act {
         let Some(r) = self.rows.get(i) else { return Act::None };
-        let anchor = self.id_hits.iter().find(|h| h.row == i).and_then(|h| h.more).unwrap_or_default();
+        let anchor = self.form_index(i).map(|f| self.form.slot_rect(f, Slot::More)).unwrap_or_default();
         Act::IdentMenu { key: r.key.clone(), anchor, flags: r.options.clone() }
     }
 
@@ -902,51 +864,6 @@ impl Page {
         }
     }
 
-    /// Draws each address's Edit and overflow buttons and its Primary pill over the row's switch
-    /// (the toolkit's form has no row with two buttons: see the note on `form_row`).
-    fn draw_identities(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
-        self.id_hits.clear();
-        let clip = p.clip(body);
-        let fill = if pal.dark { pal.bar } else { pal.field };
-        for i in 0..self.rows.len() {
-            if self.rows[i].kind != "identity" { continue; }
-            let Some(fi) = self.form_index(i) else { continue };
-            let r = self.form.rect_of_row(fi);
-            if r.bottom() < body.y || r.y > body.bottom() { continue; }
-            let ctrl = self.form.control_rect(fi);
-            let flag = |f: &str| self.rows[i].options.iter().any(|x| x == f);
-            let more = flag(crate::server_settings::IDENT_MORE);
-            let focused = self.form.focus_id() == Some(i as u32);
-            let right = r.right() - 14.0;
-            let label = self.rows[i].text.clone();
-            let ew = button::width(p, &label, button::Kind::Secondary);
-            let mrect = more.then(|| Rect::new(right - MORE_W, r.cy() - ID_BTN_H / 2.0, MORE_W, ID_BTN_H));
-            let ex = mrect.map(|m| m.x - ID_GAP).unwrap_or(right) - ew;
-            let edit = Rect::new(ex, r.cy() - ID_BTN_H / 2.0, ew, ID_BTN_H);
-            // the switch the toolkit drew (and its focus ring) is covered
-            let cover_x = (ctrl.x - 6.0).min(edit.x - 6.0);
-            p.fill(Rect::new(cover_x, r.y + 3.0, (r.right() - 2.0 - cover_x).max(0.0), (r.h - 6.0).max(0.0)), fill);
-            let hov = |m: bool| self.id_hover == Some((i, m));
-            let ring = self.kb && focused;
-            button::draw(p, pal, edit, &label, button::Kind::Secondary, button::Look { hovered: hov(false), focused: ring && !self.more_focus, ..Default::default() });
-            if let Some(m) = mrect {
-                button::draw(p, pal, m, "", button::Kind::Subtle, button::Look { hovered: hov(true), focused: ring && self.more_focus, ..Default::default() });
-                p.icon(crate::ui::icons::MORE, 16.0, m.cx(), m.cy(), pal.text);
-            }
-            // the Primary pill after the name (kit `.chip.outline`)
-            if flag(crate::server_settings::IDENT_PRIMARY) {
-                let nw = p.measure(Face::Ui, 13.5, &self.rows[i].label);
-                let tw = p.measure(Face::Ui, 11.0, "Primary");
-                let pill = Rect::new(r.x + 14.0 + nw + 8.0, r.cy() - 7.5 - 9.0, tw + 16.0, 18.0);
-                if pill.right() < cover_x - 4.0 {
-                    p.frame(pill, 9.0, fill, pal.line);
-                    p.text(Face::Ui, 11.0, pill.x + 8.0, pill.cy(), "Primary", pal.muted, tw + 2.0);
-                }
-            }
-            self.id_hits.push(IdHit { row: i, edit, more: mrect });
-        }
-        p.restore(clip);
-    }
 
     /// `dy` positive towards the end.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
@@ -1168,7 +1085,6 @@ impl Page {
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, super::caret::clip(r, body)); }
         }
-        self.draw_identities(p, pal, body);
         if !self.dropdown_open() {
             let clip = p.clip(body);
             for row in self.rows.iter().filter(|r| r.kind == "empty") {
@@ -1334,6 +1250,12 @@ mod tests {
         let demo = offline_rows("security").unwrap();
         let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
         assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
+        // drawn as read-only values (Form row marks): no control, so no keyboard stop and no press
+        let mut q = Page::new(false, settings::Account { email: String::new(), server: String::new(), auth: String::new() });
+        assert!(q.open_id("privacy"));
+        let values: Vec<u32> = q.form.rows().iter().filter_map(|r| match r { Row::Text { id, .. } if id & VALUE_ID != 0 => Some(*id), _ => None }).collect();
+        assert!(!values.is_empty(), "the offline rows are values");
+        for id in values { assert!(!q.form.focus_row(id), "a value row takes no keyboard"); }
         assert!(offline_rows("general").is_none());
     }
 
@@ -1421,6 +1343,10 @@ b@x.org
         assert!(matches!(form_row(3, &r("password")), Some(Row::Text { secret: true, .. })));
         assert!(matches!(form_row(4, &r("textarea")), Some(Row::Action { .. })));
         assert!(form_row(5, &r("mystery")).is_none());
+        // a read-only value and a note: text rows with ids of their own, marked by `decorate`
+        let v = SettingRow { text: "robin@example.com".into(), ..r("value") };
+        assert!(matches!(form_row(7, &v), Some(Row::Text { id, secret: false, .. }) if id == VALUE_ID | 7));
+        assert!(matches!(form_row(8, &r("value")), Some(Row::Text { id, .. }) if id == NOTE_ID | 8));
         let empty = SettingRow { kind: "select".into(), ..Default::default() };
         assert!(form_row(6, &empty).is_none());
     }

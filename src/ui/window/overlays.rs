@@ -593,7 +593,7 @@ impl Shell {
         if self.signed_out() || self.menu.is_some() { return; }
         self.ov.pal = None;
         self.ov.centre = None;
-        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: TextField::new(), filter_in: textin::input("mdmail.field.shortcuts"), filter_hit: FieldHit { area: Rect::default(), face: Face::Ui, size: 13.0, scale: 1.0 }, scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
+        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: { let mut f = TextField::new(); f.set_undo(true); f }, filter_in: textin::input("mdmail.field.shortcuts"), filter_hit: FieldHit { area: Rect::default(), face: Face::Ui, size: 13.0, scale: 1.0 }, scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
         cx.request_redraw_all();
     }
 

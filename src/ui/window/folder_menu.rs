@@ -15,6 +15,8 @@
 //!   card with the count follows the pointer, Escape cancels. The drag is the toolkit's
 //!   `dnd::Drag` model.
 use super::*;
+use super::winmenu::WinMenu;
+use mdshared_ui::submenu::MarkedNode;
 use crate::dnd::{self as mdnd, MailDrop};
 use crate::ui::actions;
 use crate::ui::folder_tree::{self, Section};
@@ -135,6 +137,8 @@ impl Shell {
 
     pub(super) fn tree_menu_key(&mut self, cx: &mut Cx<'_, Msg>, key: Key, at: (f32, f32)) {
         let f = |c: FCmd| Pick::Folder(c);
+        // rows that open their choices beside them (the Import and Export formats): (row, choices)
+        let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
             Key::Section(Section::Shared) => vec![Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into()],
@@ -181,15 +185,18 @@ impl Shell {
                     let muted = mail::is_muted(id);
                     v.push(Item::new(f(FCmd::Mute(id.clone())), if muted { "Unmute notifications" } else { "Mute notifications" }).icon(icons::BELL).into());
                 }
+                // Import and Export open their formats beside them (a cascade); disabled, they open nothing
                 if !trash_or_spam {
-                    v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages…").icon(icons::FOLDER).sep()
-                        .enabled(m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none()).into());
+                    let can = m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none();
+                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(id, false))); }
+                    v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages").icon(icons::FOLDER).sep().enabled(can).into());
                 }
                 if let Some(job) = &self.fm.transfer {
                     v.push(Item::new(f(FCmd::CancelTransfer), job.cancel_label()).enabled(job.cancellable()).into());
                 } else {
-                    v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages…").icon(mdshared_ui::glyph::DOWNLOAD)
-                        .enabled(self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0).into());
+                    let can = self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0;
+                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(id, true))); }
+                    v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages").icon(mdshared_ui::glyph::DOWNLOAD).enabled(can).into());
                 }
                 if trash_or_spam {
                     let label = if role == "trash" { "&Empty Trash\u{2026}" } else { "&Empty Spam\u{2026}" };
@@ -200,34 +207,58 @@ impl Shell {
                 if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).sep().enabled(!holds_system).danger()); }
                 v
             }
-            Key::Tag(id) => vec![
-                Item::new(f(FCmd::TagRename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2").into(),
-                Item::new(f(FCmd::TagColours(id.clone())), "&Colour\u{2026}").icon(icons::PALETTE).into(),
-                Item::new(f(FCmd::TagDelete(id.clone())), "&Delete tag\u{2026}").icon(icons::DELETE).sep().danger(),
-            ],
+            // a tag: Rename, Colour (its colours open beside it: a cascade) and Delete tag
+            Key::Tag(id) => {
+                let nodes = vec![
+                    MarkedNode::new(Item::new(f(FCmd::TagRename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2")),
+                    MarkedNode::submenu(Item::new(f(FCmd::TagColours(id.clone())), "&Colour").icon(icons::PALETTE), self.tag_colour_rows(id).into_iter().map(MarkedNode::new).collect()),
+                    MarkedNode::new(Item::new(f(FCmd::TagDelete(id.clone())), "&Delete tag\u{2026}").icon(icons::DELETE).sep().danger()),
+                ];
+                self.rx.menu_for.clear();
+                self.fm.folder_menu_at = at;
+                self.menu = Some(WinMenu::tree(nodes, at, 220.0, cx.high_contrast()));
+                self.rx.last = format!("tree menu {key:?}");
+                return cx.request_redraw_all();
+            }
         };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
-        m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for.clear();
         self.fm.folder_menu_at = at;
-        self.menu = Some(m);
+        if opens.is_empty() {
+            let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
+            m.set_high_contrast(cx.high_contrast());
+            self.menu = Some(m.into());
+        } else {
+            let mut opens = opens.into_iter().peekable();
+            let nodes = items.into_iter().enumerate().map(|(i, it)| match opens.next_if(|(k, _)| *k == i) {
+                Some((_, kids)) => MarkedNode::submenu(it, kids.into_iter().map(MarkedNode::new).collect()),
+                None => MarkedNode::new(it),
+            }).collect();
+            self.menu = Some(WinMenu::tree(nodes, at, 220.0, cx.high_contrast()));
+        }
         self.rx.last = format!("tree menu {key:?}");
         cx.request_redraw_all();
     }
 
-    /// The tag's colours, each with its dot (the toolkit's `Lead::Dot`), the current one marked.
-    fn tag_colours(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    /// The tag's colours, each with its dot (the toolkit's `Lead::Dot`), the current one marked:
+    /// the Colour submenu of a tag's menu.
+    fn tag_colour_rows(&self, id: &str) -> Vec<MarkedItem<Pick>> {
         let now = crate::tags::defs().into_iter().find(|t| t.id == id).map(|t| t.color).unwrap_or_default();
-        let items: Vec<MarkedItem<Pick>> = crate::tags::PALETTE.iter().map(|c| {
+        crate::tags::PALETTE.iter().map(|c| {
             let mut name = c.to_string();
             if let Some(f) = name.get_mut(0..1) { f.make_ascii_uppercase(); }
             Item::new(Pick::Folder(FCmd::TagColour(id.to_string(), c.to_string())), name).radio(now == *c)
                 .inline_lead(mdshared_ui::menu::Lead::Dot(crate::tags::dot_rgb(c)), crate::tags::DOT_PX)
-        }).collect();
+        }).collect()
+    }
+
+    /// The tag's colours as a menu of their own: a Colour row chosen without its submenu open
+    /// (Enter on it opens the submenu; this is the automation's way and a fallback).
+    fn tag_colours(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let items = self.tag_colour_rows(id);
         let at = self.pointer;
         let mut m = Menu::new_marked(items, at.0, at.1, false).min_width(200.0);
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
+        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 
@@ -244,7 +275,7 @@ impl Shell {
             FCmd::NewFolder(parent) => {
                 if let Some(i) = self.tree.add_pending(parent.as_deref()) {
                     self.reveal_tree_row(cx, i);
-                    self.fm.rename = Some((Naming::NewFolder, Rename::new("", Select::All)));
+                    self.fm.rename = Some((Naming::NewFolder, undoable(Rename::new("", Select::All))));
                 }
             }
             FCmd::Rename(id) => {
@@ -305,7 +336,7 @@ impl Shell {
     fn start_rename(&mut self, cx: &mut Cx<'_, Msg>, key: Key, what: Naming, name: &str) {
         self.tree.outline.reveal(&key);
         if let Some(i) = self.tree.outline.visible().iter().position(|r| r.id == key) { self.reveal_tree_row(cx, i); }
-        self.fm.rename = Some((what, Rename::new(name, Select::All)));
+        self.fm.rename = Some((what, undoable(Rename::new(name, Select::All))));
     }
 
     /// The row a rename field is over, and where its field goes: the part of the row the name is
@@ -912,8 +943,10 @@ impl Shell {
     }
 
     /// The card that follows the pointer while mail is carried: the subject of one message, or
-    /// how many, with the count in an accent badge.
-    fn draw_drag_ghost(&mut self, p: &mut Painter) {
+    /// how many, with the count in an accent badge. The toolkit places it (`Drag::card_image`:
+    /// right of and below the pointer, flipped to the left or above it at the window's edges)
+    /// inside `window` less room for its shadow and badge.
+    fn draw_drag_ghost(&mut self, p: &mut Painter, window: Rect) {
         if self.fm.reorder.is_dragging() {
             if let (Some((x, y)), Some(source)) = (self.fm.reorder.pointer(), self.fm.reorder.source()) {
                 let label = self.tree.label(&Key::Folder(source.clone()));
@@ -928,7 +961,6 @@ impl Shell {
             return;
         }
         if !self.fm.drag.is_dragging() { return; }
-        let (Some((px, py)), Some(img)) = (self.fm.drag.pointer(), self.fm.drag.image()) else { return };
         let ids = self.fm.drag.source().cloned().unwrap_or_default();
         let n = ids.len();
         let pal = self.col.pal;
@@ -937,7 +969,8 @@ impl Shell {
             mail::email(&ids[0]).and_then(|e| e["subject"].as_str().map(String::from)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1 message".into())
         } else { format!("{n} messages") };
         let tw = p.measure(Face::Ui, m.text, &text).min(240.0);
-        let card = Rect::new(px + 14.0, py + 10.0, 16.0 + 16.0 + 8.0 + tw + 14.0, 32.0);
+        let Some(img) = self.fm.drag.card_image(16.0 + 16.0 + 8.0 + tw + 14.0, 32.0, window.inset(12.0)) else { return };
+        let card = img.rect;
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
@@ -973,7 +1006,8 @@ impl Shell {
 
     /// Over everything but the menus: the drag card and the confirm dialog.
     pub(super) fn draw_folder_ui(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
-        self.draw_drag_ghost(p);
+        let (w, h) = cx.size();
+        self.draw_drag_ghost(p, Rect::new(0.0, 0.0, w, h));
         self.draw_folder_ask(cx, p);
     }
 
@@ -1071,6 +1105,9 @@ fn name_taken(parent: Option<&str>, name: &str, except: Option<&str>) -> Option<
         && m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
     taken.then(|| "A folder with that name is already there.".to_string())
 }
+
+/// A rename field with undo and redo in it (Ctrl+Z, Ctrl+Y: toolkit K-undo).
+fn undoable(mut r: Rename) -> Rename { r.field_mut().set_undo(true); r }
 
 #[cfg(test)]
 mod careful_tests {
