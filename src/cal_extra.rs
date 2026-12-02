@@ -174,9 +174,10 @@ pub fn birthday(key: &str) -> Option<Occ> {
 pub fn agenda_time(o: &Occ, day: NaiveDate, h12: bool) -> String {
     if o.all_day { return if o.kind == 1 { "Due".into() } else { "All day".into() }; }
     let ds = day.and_hms_opt(0, 0, 0).unwrap();
-    if o.start >= ds { return format!("{} – {}", calendar::fmt_time(o.start, h12), calendar::fmt_time(o.end, h12)); }
+    let fmt = crate::cal_fmt::DateFmt { h12, ..Default::default() };
+    if o.start >= ds { return fmt.time_range(o.start, o.end); }
     if o.end >= ds + Duration::days(1) { return "All day".into(); }
-    format!("until {}", calendar::fmt_time(o.end, h12))
+    format!("until {}", fmt.time(o.end))
 }
 
 /// One line of the agenda: a day's header on its first item (or alone on an empty today), then

@@ -782,7 +782,8 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.push(row("section", "", "Recover deleted items", if empty { "Nothing to recover: the archive is empty, or this server keeps no deleted items." } else { "Messages deleted for good stay in the server's archive for a while and can be put back." }, "", false));
             for it in k.archived.iter().take(300) {
                 let id = it["id"].as_str().unwrap_or("");
-                let when = it["archivedAt"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(if crate::settings::h12() { "%d %b %Y %-I:%M %p" } else { "%d %b %Y %H:%M" }).to_string()).unwrap_or_default();
+                let when = crate::mail::parse_time(&it["archivedAt"])
+                    .map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false)).unwrap_or_default();
                 let subj = it["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
                 out.push(row("button", &format!("server.restore:{id}"), subj, &format!("{}  ·  deleted {when}", it["from"].as_str().unwrap_or("")), "Restore", false));
             }

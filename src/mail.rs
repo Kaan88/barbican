@@ -542,24 +542,24 @@ pub fn thread_when(received_at: &Value) -> String {
 pub fn recent_when(received_at: &Value) -> String {
     let Some(t) = parse_time(received_at) else { return String::new() };
     let today = Local::now().date_naive();
-    let loc = crate::settings::date_locale();
-    if t.date_naive() == today { "Today".into() } else { t.format(&crate::settings::date_pattern(&loc, t.year() != today.year(), false)).to_string() }
+    if t.date_naive() == today { "Today".into() } else { crate::cal_fmt::DateFmt::current().date_near(t.date_naive(), today.year()) }
 }
 
 fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
-    let hm = t.format(crate::settings::clock_pattern(lp.h12)).to_string();
-    let short = || t.format(&crate::settings::date_pattern(&lp.date_locale, false, false)).to_string();
+    let fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&lp.date_locale), lp.h12);
+    let hm = || fmt.time(t.naive_local());
+    let short = || fmt.day_month(t.date_naive());
     let days = (Local::now().date_naive() - t.date_naive()).num_days();
     match lp.date_format.as_str() {
         "relative" => match days {
-            0 => hm,
+            0 => hm(),
             1 => "Yesterday".into(),
             2..=6 => format!("{days} days ago"),
             _ => short(),
         },
-        "full" => format!("{} {hm}", t.format(crate::settings::numeric_date_pattern(&lp.date_locale))),
+        "full" => fmt.numeric_stamp(t.naive_local()),
         // the mockups' list: the time today, "Yesterday", then the weekday, then the date
-        _ => match days { 0 => hm, 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => short() },
+        _ => match days { 0 => hm(), 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => short() },
     }
 }
 

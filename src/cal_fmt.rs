@@ -1,9 +1,5 @@
-//! How the calendar writes dates and times: one formatter for the head's titles, the agenda's day
-//! headings, the details, the month cells and the task chips, so one screen never mixes
-//! "Thursday 26 November" with "Friday, November 27". It follows General > Date format region
-//! (`dateLocale`: the short forms are `settings::date_pattern`'s, the reader's and Files', with
-//! no leading zero on the day, as a calendar writes it) and the time format (`timeFormat`).
-//! Ranges take an en dash.
+//! User-facing dates and times, following General > Date format region and Time format.
+//! Protocol values and editable date syntax are separate. Ranges take an en dash.
 use crate::calendar::Occ;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 
@@ -13,13 +9,21 @@ pub enum Region { #[default] Gb, Us, Iso }
 
 impl Region {
     pub fn of(locale: &str) -> Region { match locale { "en-US" => Region::Us, "iso" => Region::Iso, _ => Region::Gb } }
-    fn locale(self) -> &'static str { match self { Region::Gb => "en-GB", Region::Us => "en-US", Region::Iso => "iso" } }
-
-    /// `settings::date_pattern` of this region, the day without a leading zero (ISO keeps it:
-    /// "2026-11-03" is the format).
-    fn pattern(self, year: bool, weekday: bool) -> String {
-        let p = crate::settings::date_pattern(self.locale(), year, weekday);
-        if self == Region::Iso { p } else { p.replace("%d", "%-d") }
+    fn pattern(self, year: bool, weekday: bool) -> &'static str {
+        match (self, year, weekday) {
+            (Region::Gb, false, false) => "%-d %b",
+            (Region::Gb, false, true) => "%a %-d %b",
+            (Region::Gb, true, false) => "%-d %b %Y",
+            (Region::Gb, true, true) => "%a %-d %b %Y",
+            (Region::Us, false, false) => "%b %-d",
+            (Region::Us, false, true) => "%a %b %-d",
+            (Region::Us, true, false) => "%b %-d, %Y",
+            (Region::Us, true, true) => "%a %b %-d, %Y",
+            (Region::Iso, false, false) => "%m-%d",
+            (Region::Iso, false, true) => "%a %m-%d",
+            (Region::Iso, true, false) => "%Y-%m-%d",
+            (Region::Iso, true, true) => "%a %Y-%m-%d",
+        }
     }
 }
 
@@ -33,9 +37,39 @@ impl DateFmt {
     pub fn new(region: Region, h12: bool) -> DateFmt { DateFmt { region, h12 } }
 
     /// As the settings say now.
-    pub fn current() -> DateFmt { DateFmt { region: Region::of(&crate::settings::date_locale()), h12: crate::calendar::h12() } }
+    pub fn current() -> DateFmt { DateFmt { region: Region::of(&crate::settings::date_locale()), h12: crate::settings::h12() } }
 
-    pub fn time(&self, t: NaiveDateTime) -> String { crate::calendar::fmt_time(t, self.h12) }
+    pub fn time(&self, t: NaiveDateTime) -> String {
+        t.format(if self.h12 { "%-I:%M %p" } else { "%H:%M" }).to_string()
+    }
+
+    /// A date and time in one label, with context determining whether the year or weekday fits.
+    pub fn stamp(&self, t: NaiveDateTime, year: bool, weekday: bool) -> String {
+        format!("{}, {}", t.format(self.region.pattern(year, weekday)), self.time(t))
+    }
+
+    /// The all-numeric stamp used by Mail's "Always full date" option.
+    pub fn numeric_stamp(&self, t: NaiveDateTime) -> String {
+        let pattern = match self.region { Region::Gb => "%d/%m/%Y", Region::Us => "%m/%d/%Y", Region::Iso => "%Y-%m-%d" };
+        format!("{}, {}", t.format(pattern), self.time(t))
+    }
+
+    /// Contacts dates can omit the year or the day. Preserve the precision the contact supplied.
+    pub fn contact_date(&self, year: Option<i32>, month: u32, day: Option<u32>) -> Option<String> {
+        let d = NaiveDate::from_ymd_opt(year.unwrap_or(2000), month, day.unwrap_or(1))?;
+        let pattern = match (self.region, year.is_some(), day.is_some()) {
+            (Region::Gb, true, true) => "%-d %B %Y",
+            (Region::Gb, false, true) => "%-d %B",
+            (Region::Us, true, true) => "%B %-d, %Y",
+            (Region::Us, false, true) => "%B %-d",
+            (Region::Iso, true, true) => "%Y-%m-%d",
+            (Region::Iso, false, true) => "%m-%d",
+            (Region::Iso, true, false) => "%Y-%m",
+            (_, true, false) => "%B %Y",
+            _ => "%B",
+        };
+        Some(d.format(pattern).to_string())
+    }
 
     /// "10:00 – 11:30".
     pub fn time_range(&self, a: NaiveDateTime, b: NaiveDateTime) -> String { format!("{}{DASH}{}", self.time(a), self.time(b)) }

@@ -658,7 +658,7 @@ pub(crate) fn thread_lines(c: &jmap::Client, id: &str) -> Option<(Option<String>
     let rows = list.iter().map(|m| ThreadLine {
         id: unified::same_source(id, m["id"].as_str().unwrap_or("")),
         sender: mail::sender(m),
-        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", settings::date_pattern(&settings::date_locale(), false, false), settings::clock_pattern(settings::h12()))).to_string()).unwrap_or_default(),
+        date: mail::parse_time(&m["receivedAt"]).map(|t| cal_fmt::DateFmt::current().stamp(t.naive_local(), false, false)).unwrap_or_default(),
         preview: mail::clean_preview(m["preview"].as_str().unwrap_or("")),
         current: m["id"] == unified::real_id(id),
         unread: m["keywords"]["$seen"].as_bool() != Some(true),

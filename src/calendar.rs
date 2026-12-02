@@ -194,10 +194,10 @@ pub fn week_start(d: NaiveDate) -> NaiveDate {
 }
 
 pub fn fmt_time(t: NaiveDateTime, h12: bool) -> String {
-    if h12 { t.format("%-I:%M %p").to_string() } else { t.format("%H:%M").to_string() }
+    crate::cal_fmt::DateFmt { h12, ..Default::default() }.time(t)
 }
 
-pub fn h12() -> bool { crate::settings::str_pref("timeFormat", "24h") == "12h" }
+pub fn h12() -> bool { crate::settings::h12() }
 
 /// The day columns of the Day / Week view: every date of the range [from, to).
 pub fn day_columns(from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {

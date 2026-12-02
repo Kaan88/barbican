@@ -1588,32 +1588,10 @@ pub fn date_locale() -> String {
     if ["iso", "en-GB", "en-US"].contains(&l.as_str()) { l } else { "auto".into() }
 }
 
-/// chrono pattern of a calendar date in the chosen region; `year` adds the year, `weekday` the
-/// abbreviated weekday in front ("Tue 18 Nov 2026", "Tue Nov 18, 2026", "2026-11-18").
-pub fn date_pattern(locale: &str, year: bool, weekday: bool) -> String {
-    let day = match (locale, year) {
-        ("iso", true) => "%Y-%m-%d",
-        ("iso", false) => "%m-%d",
-        ("en-US", true) => "%b %-d, %Y",
-        ("en-US", false) => "%b %-d",
-        (_, true) => "%d %b %Y",
-        (_, false) => "%d %b",
-    };
-    if weekday { format!("%a {day}") } else { day.to_string() }
-}
-
-/// The all-numeric date of "Always full date" in the chosen region.
-pub fn numeric_date_pattern(locale: &str) -> &'static str {
-    match locale { "iso" => "%Y-%m-%d", "en-US" => "%m/%d/%Y", _ => "%d/%m/%Y" }
-}
-
-/// The time of day as the timeFormat setting writes it.
-pub fn clock_pattern(h12: bool) -> &'static str { if h12 { "%-I:%M %p" } else { "%H:%M" } }
-
 /// A message's date and time as the reader and the thread show it, following the date region and
 /// the time format: "Tue 18 Nov 2026, 14:03".
 pub fn long_stamp(t: &chrono::DateTime<chrono::Local>) -> String {
-    t.format(&format!("{}, {}", date_pattern(&date_locale(), true, true), clock_pattern(h12()))).to_string()
+    crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, true)
 }
 
 /// The running program's settings (the one object every settings change goes through), so a change
