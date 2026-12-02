@@ -481,6 +481,7 @@ mark.find.cur { background: var(--find-current); }
 .squig { text-decoration: underline wavy var(--danger); text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-skip-ink: none; }  /* NEW: Painter::underline_range is straight */
 .squig.gram { text-decoration-color: var(--accent); }
 .sigblock { color: var(--muted); border-top: 1px dashed var(--line); padding-top: 8px; margin-top: 14px; max-width: 680px; }
+.ghost { color: var(--muted); } /* the suggested greeting or sign-off after the caret (v29-smart) */
 .compose-foot { height: 56px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 12px; border-top: 1px solid var(--line); }
 .att-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); }
 .att.sm { width: auto; height: 32px; padding: 0 6px 0 4px; gap: 8px; border-radius: var(--radius-control); }

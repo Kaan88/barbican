@@ -631,7 +631,8 @@ impl Shell {
         self.contacts_reset();
         self.admin_reset();
         crate::compose::clear_identities();
-        self.undo = None;
+        // a held send still goes out on the server (nothing cancels it here): it counts
+        if let Some(u) = self.undo.take() { composing::learn_style(&u); }
         // nothing of one account is undone through another
         self.undo_stack.clear();
         self.comp.rcpt = None;

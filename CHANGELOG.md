@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- While you write, mdmail suggests greetings and sign-offs in faint text after the cursor: "Hi " becomes "Hi Anna," ("Hi Anna and Ben,", "Hi all," for three or more or a group), and "Ki" becomes "Kind regards," with your name on the next line (left out when your signature below already has it); Turkish greetings and closings too. Tab takes it, Escape or typing on drops it. It learns which greeting and closing you use from the mail you send, all on this computer. Settings > Composing > "Suggest greetings and sign-offs". The @ list now opens right under the cursor.
 - The text caret is as tall as the text again (it was nearly a whole line tall in the message you write, the notes boxes and the settings editor) and blinks in every text box at the Windows blink rate, staying solid while you type. It does not blink with Reduce motion.
 - The spam and blocked-images banners in the reader put their buttons at the right beside the text when there is room, so they are shorter; in a narrow reader the buttons stay under the text
 - Toasts, the command palette, Settings drop-downs and date pickers have the same softer shadows as the rest; a focused text box shows a soft inner glow instead of a bar; Settings rows are tighter as in the design (drop-downs 200 px wide, Message list density as four buttons) and rows such as a signature show their preview line; message banners with longer text put their buttons underneath.
