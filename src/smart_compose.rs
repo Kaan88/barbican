@@ -448,8 +448,12 @@ impl Style {
         if let Some(g) = o.greet { *self.greet.entry(g.to_string()).or_default() += 1; }
         if let Some(c) = o.close { *self.close.entry(c.to_string()).or_default() += 1; }
         match o.first_only { Some(true) => self.sign_first += 1, Some(false) => self.sign_full += 1, None => {} }
-        let total: u32 = self.greet.values().chain(self.close.values()).sum::<u32>() + self.sign_first + self.sign_full;
-        if total > 400 {
+        self.decay();
+    }
+
+    /// Past 400 counts in all, every count is halved (until under): the recent style wins.
+    fn decay(&mut self) {
+        while self.greet.values().chain(self.close.values()).sum::<u32>() + self.sign_first + self.sign_full > 400 {
             for v in self.greet.values_mut().chain(self.close.values_mut()) { *v /= 2; }
             self.sign_first /= 2;
             self.sign_full /= 2;
@@ -464,6 +468,7 @@ impl Style {
         for (k, v) in &other.close { *s.close.entry(k.clone()).or_default() += v; }
         s.sign_first += other.sign_first;
         s.sign_full += other.sign_full;
+        s.decay();
         s
     }
 
@@ -695,9 +700,16 @@ fn closing(i: &Input, typed: &str, style: &Style, end: usize) -> Option<String> 
     let name = sign_name(i.sender, style);
     let after = &i.text[i.caret..end.max(i.caret).min(i.text.len())];
     let next_line = after.strip_prefix('\n').and_then(|a| a.lines().next()).unwrap_or("");
+    // the signature is looked for in the user's own text after the caret, on both sides of the
+    // quote but never in it (a reply's signature sits under the quote by default)
     let sig_below = || {
         let first_sig = i.signature.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-        after.lines().any(|l| l.trim_end() == "--" || (!first_sig.is_empty() && fold_eq(l.trim(), first_sig)))
+        let has = |t: &str| t.lines().any(|l| l.trim_end() == "--" || (!first_sig.is_empty() && fold_eq(l.trim(), first_sig)));
+        let rest = &i.text[i.caret.min(i.text.len())..];
+        match i.quote {
+            Some((qs, qe)) if i.caret <= qs => has(&i.text[i.caret..qs]) || has(&i.text[qe.max(qs).min(i.text.len())..]),
+            _ => has(rest),
+        }
     };
     let name_part = if name.is_empty() || fold_eq(next_line.trim(), &name) || (!i.signature.trim().is_empty() && sig_below() && signature_has_name(i.signature, i.sender)) {
         String::new()
@@ -763,8 +775,33 @@ fn add_to_file(p: &std::path::Path, o: &Obs) -> Style {
 
 /// What a message being sent says about the style (its own text, above and below the quote):
 /// kept with the send and counted by [`learn`] once the message has really gone.
-pub fn observe_sent(own_text: &str, sender: &str) -> Option<Obs> {
-    Some(observe(own_text, sender)).filter(|o| *o != Obs::default())
+pub fn observe_sent(own_text: &str, sender: &str, signature: &str) -> Option<Obs> {
+    Some(observe(&without_signature(own_text, signature), sender)).filter(|o| *o != Obs::default())
+}
+
+/// `text` without the sender's signature (its lines, the last place they follow one another,
+/// with the "-- " line before them): with the separator off and the signature under the quote it
+/// would otherwise follow the closing and hide it from [`observe`].
+pub fn without_signature(text: &str, signature: &str) -> String {
+    let sig: Vec<&str> = signature.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if sig.is_empty() { return text.to_string(); }
+    let lines: Vec<&str> = text.lines().collect();
+    for start in (0..lines.len()).rev() {
+        if !fold_eq(lines[start].trim(), sig[0]) { continue; }
+        let (mut k, mut j) = (1, start + 1);
+        while k < sig.len() && j < lines.len() {
+            if lines[j].trim().is_empty() { j += 1; continue; }
+            if !fold_eq(lines[j].trim(), sig[k]) { break; }
+            k += 1;
+            j += 1;
+        }
+        if k < sig.len() { continue; }
+        let from = if start > 0 && lines[start - 1].trim_end() == "--" { start - 1 } else { start };
+        let mut out = lines[..from].to_vec();
+        out.extend(&lines[j..]);
+        return out.join("\n");
+    }
+    text.to_string()
 }
 
 /// Counts a message that went out (its send succeeded and can no longer be undone).
@@ -827,7 +864,7 @@ pub fn collect_cached(ids: &[(String, String)], login: &[String]) -> Vec<Found> 
 
 /// Reads what [`collect_cached`] found into the session's table (converting HTML bodies to
 /// text, so it runs on a worker).
-pub fn learn_cached(found: Vec<Found>) {
+pub fn learn_cached(found: Vec<Found>, gen: u64) {
     let mut add = Style::default();
     for f in found {
         let o = match &f.body {
@@ -843,20 +880,35 @@ pub fn learn_cached(found: Vec<Found>) {
         add.add(&o);
     }
     let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let (style, _) = g.get_or_insert_with(Default::default);
-    *style = style.merged(&add);
+    merge_session(&mut g, &add, gen, SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// Adds `add` to the session's table, unless the session it was read for has ended (`gen`, the
+/// generation when the scan began, is not `now`): an old account's mail never comes back.
+fn merge_session(slot: &mut Option<(Style, HashSet<String>)>, add: &Style, gen: u64, now: u64) {
+    if gen != now { return; }
+    let (style, _) = slot.get_or_insert_with(Default::default);
+    *style = style.merged(add);
 }
 
 /// Reads the user's own messages in memory into the session's table, off the UI thread when
 /// there is anything new: nothing is fetched for it.
 pub fn scan_caches(ids: Vec<(String, String)>, login: Vec<String>) {
+    let gen = SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let found = collect_cached(&ids, &login);
     if found.is_empty() { return; }
-    std::thread::spawn(move || learn_cached(found));
+    std::thread::spawn(move || learn_cached(found, gen));
 }
 
-/// Forgets the session's table (sign-out).
-pub fn forget_session() { *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+/// Bumped when a session ends: a scan begun before it merges nothing.
+static SESSION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Forgets the session's table (sign-out); a scan still running for it is dropped.
+pub fn forget_session() {
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *g = None;
+}
 
 #[cfg(test)]
 mod tests {
@@ -1170,6 +1222,65 @@ mod tests {
         i.quote = Some((text.find("----------").unwrap(), text.len()));
         i.signature = "Robin Ashgrove";
         assert_eq!(sug(&i).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+    }
+
+    #[test]
+    fn a_signature_under_the_quote_drops_the_name_line() {
+        // the default reply: the closing above the quote, the signature under it
+        let quote = "On Mon, Anna wrote:\n> Lunch at one?";
+        let text = format!("Hi Anna,\n\nYes.\n\nKi\n\n{quote}\n\n-- \nRobin Ashgrove\nExample Studio");
+        let mut i = input(&text, "");
+        i.caret = text.find("Ki").unwrap() + 2;
+        let qs = text.find("On Mon").unwrap();
+        i.quote = Some((qs, qs + quote.len()));
+        i.signature = "Robin Ashgrove\nExample Studio";
+        assert_eq!(sug(&i).as_deref(), Some("nd regards,"));
+        // the quote's own "Robin Ashgrove" is never taken for the signature
+        let quote2 = "On Mon, Anna wrote:\n> -- \n> Robin Ashgrove";
+        let text2 = format!("Hi Anna,\n\nYes.\n\nKi\n\n{quote2}");
+        let mut j = input(&text2, "");
+        j.caret = text2.find("Ki").unwrap() + 2;
+        let qs2 = text2.find("On Mon").unwrap();
+        j.quote = Some((qs2, text2.len()));
+        j.signature = "Robin Ashgrove";
+        assert_eq!(sug(&j).as_deref(), Some("nd regards,\nRobin Ashgrove"));
+    }
+
+    #[test]
+    fn the_signature_is_not_learned_from() {
+        let sig = "Robin Ashgrove\nExample Studio";
+        // separator off, signature under the quote: own text = above + below the quote
+        let own = "Hi Anna,\n\nYes.\n\nBest,\nRobin\n\nRobin Ashgrove\nExample Studio";
+        assert_eq!(observe(own, "Robin Ashgrove").close, None, "the signature hides the closing");
+        let o = observe_sent(own, "Robin Ashgrove", sig).unwrap();
+        assert_eq!((o.greet, o.close, o.first_only), (Some("Hi"), Some("Best"), Some(true)));
+        // with the separator, and the signature's lines spaced
+        assert_eq!(without_signature("Best,\nRobin\n-- \nRobin Ashgrove\n\nExample Studio\nP.S.", sig), "Best,\nRobin\nP.S.");
+        // a sign-off with the full name stays: only the signature's last place goes
+        assert_eq!(without_signature("Best,\nRobin Ashgrove\n\nRobin Ashgrove\nExample Studio", sig), "Best,\nRobin Ashgrove\n");
+        assert_eq!(without_signature("Best,\nRobin", ""), "Best,\nRobin");
+        assert_eq!(without_signature("Best,\nRobin", sig), "Best,\nRobin");
+    }
+
+    #[test]
+    fn merged_counts_are_kept_small_too() {
+        let mut a = Style::default();
+        let mut b = Style::default();
+        for _ in 0..300 { a.add(&Obs { greet: Some("Hi"), ..Obs::default() }); b.add(&Obs { close: Some("Best"), ..Obs::default() }); }
+        let m = a.merged(&b);
+        let total: u32 = m.greet.values().chain(m.close.values()).sum::<u32>() + m.sign_first + m.sign_full;
+        assert!(total <= 400, "{total}");
+        assert_eq!(m.greet["Hi"], m.close["Best"], "the ratio stays");
+    }
+
+    #[test]
+    fn a_scan_from_an_ended_session_merges_nothing() {
+        let add = Style { greet: [("Hi".to_string(), 1)].into_iter().collect(), ..Style::default() };
+        let mut slot = None;
+        merge_session(&mut slot, &add, 3, 4);
+        assert!(slot.is_none(), "the session it was read for ended");
+        merge_session(&mut slot, &add, 4, 4);
+        assert_eq!(slot.as_ref().map(|s| s.0.greet["Hi"]), Some(1));
     }
 
     #[test]

@@ -81,7 +81,7 @@ pub struct Sent {
 
 /// A sent message's greeting, closing and sign-off counted (`smart_compose::learn`): called once
 /// the send succeeded and can no longer be undone, never for a failed or undone one.
-fn learn_style(s: &Sent) {
+pub(super) fn learn_style(s: &Sent) {
     if let Some(o) = &s.style { crate::smart_compose::learn(o); }
 }
 
@@ -971,7 +971,7 @@ impl Shell {
                 k.ghost = None;
                 // the greeting, closing and sign-off of what is sent rank the next suggestions,
                 // counted once it has really gone (`learn_style`)
-                let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name())).flatten();
+                let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name(), &compose::signature_text(k.from_index))).flatten();
                 let snap = Sent {
                     submission: String::new(),
                     until: Instant::now(),
@@ -1101,7 +1101,8 @@ impl Shell {
             return true;
         }
         let Some(u) = self.undo.take() else { return false };
-        if Instant::now() >= u.until { return false; }
+        // the hold ran out before its tick: the message went, so it counts
+        if Instant::now() >= u.until { learn_style(&u); return false; }
         self.status = "Undoing\u{2026}".into();
         match &self.session {
             Session::Live { client, .. } => {
@@ -1319,17 +1320,24 @@ impl Shell {
     /// Quit (the tray, the installer's signal, the window's close without the tray): a composer
     /// with content is saved as a draft first; a failed or slow save asks to quit again (old
     /// desktop.rs:156-186).
+    /// Quits. A send still held for undo goes out on the server all the same: its greeting and
+    /// sign-off count now.
+    fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(u) = self.undo.take() { learn_style(&u); }
+        cx.exit();
+    }
+
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
         // a settings text row being typed is applied first
         self.leave_settings();
         self.save_layout(cx);
-        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return cx.exit(); }
+        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return self.exit_counting(cx); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
         let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() });
         // parked drafts the server does not hold yet are saved and waited for as well
         let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
-        if plan == crate::parked::Quit::Exit { return cx.exit(); }
+        if plan == crate::parked::Quit::Exit { return self.exit_counting(cx); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
@@ -1356,7 +1364,7 @@ impl Shell {
     /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
     /// the server: quit now.
     pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { cx.exit(); }
+        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { self.exit_counting(cx); }
     }
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.
