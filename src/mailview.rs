@@ -657,10 +657,7 @@ console.log('RESULT'+JSON.stringify({{codes:codes,faded:faded,wide:wide,posted:w
         // a one-line block: the button hangs from its top edge, still accepted
         assert_eq!((codes[3]["shown"].clone(), codes[3]["ok"].clone(), codes[3]["text"].clone()), (true.into(), true.into(), "one line".into()), "{v}");
         // background-coloured and covered text is left out; a line cut by its box copies nothing
-        assert_eq!(codes[4]["text"], "echo ok
-
-
-end", "{v}");
+        assert_eq!(codes[4]["text"], "echo ok\n\n\nend", "{v}");
         assert_eq!((codes[5]["text"].clone(), codes[5]["why"].clone()), ("".into(), "cut".into()), "{v}");
         assert_eq!(v["posted"], serde_json::json!([]), "a scripted click copies nothing");
         // a button whose look or box was changed is refused

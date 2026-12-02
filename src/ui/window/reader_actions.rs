@@ -185,6 +185,154 @@ mod row_source_tests {
         assert_eq!((calls[0][0].clone(), calls[0][1]["accountId"].clone(), calls[0][1]["destroy"].clone()), (json!("Email/set"), json!("G"), json!(["m1"])));
     }
 
+    /// v31-xacct live: alice on screen, bob signed in beside her (the unified pool's two logins).
+    /// Bob's tagged message, deleted from alice's unified view, goes to bob's Trash through bob's
+    /// lane and nothing of alice's changes; Undo brings it back through the same login; its read
+    /// receipt goes out from bob and flags bob's message; a forward of it from alice's composer
+    /// carries its attachment into alice's account and sends. Run with the loopback passwords in
+    /// MDMAIL_TEST_ALICE_PASSWORD / MDMAIL_TEST_BOB_PASSWORD.
+    #[test]
+    #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+    fn live_cross_account_writes() {
+        const URL: &str = "http://127.0.0.1:18090";
+        let connect = |user: &str, var: &str| -> Arc<jmap::Client> {
+            let pw = std::env::var(var).expect("the loopback test password");
+            let mut c = jmap::Client::connect(URL, user, &pw, "").expect("loopback sign-in");
+            for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
+                if let Some(path) = c.session[key].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/")) { c.session[key] = json!(format!("{URL}/{path}")); }
+            }
+            c.set_live_session(c.session.clone());
+            Arc::new(c)
+        };
+        let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+        let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+        let tag = format!("v31xacct{}", chrono::Utc::now().timestamp_millis());
+        let tagged = |c: &jmap::Client| -> Vec<Value> {
+            let ids = c.query_all("Email/query", &c.account, json!({})).unwrap_or_default();
+            c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "subject", "keywords", "mailboxIds", "from"]))).unwrap_or_default()
+                .into_iter().filter(|m| m["subject"].as_str().is_some_and(|s| s.contains(&tag))).collect()
+        };
+        let total = |c: &jmap::Client| -> u64 { c.call(json!([["Email/query", {"accountId": c.account, "limit": 0, "calculateTotal": true}, "t"]])).unwrap()[0][1]["total"].as_u64().unwrap() };
+        struct Clean<'a>(Vec<(&'a jmap::Client, Box<dyn Fn(&jmap::Client) -> Vec<Value> + 'a>)>);
+        impl Drop for Clean<'_> {
+            fn drop(&mut self) {
+                for (c, find) in &self.0 {
+                    let ids: Vec<String> = find(c).iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                    if !ids.is_empty() { eprintln!("cleaned {} tagged messages of {}", c.destroy(&ids).unwrap_or(0), c.username); }
+                }
+            }
+        }
+        let (alice_before, bob_before) = (total(&alice), total(&bob));
+        let _clean = Clean(vec![(alice.as_ref(), Box::new(tagged)), (bob.as_ref(), Box::new(tagged))]);
+
+        // bob's message: asks for a receipt to alice, has an attachment
+        let mime = format!("From: Alice <alice@barbican.test>\r\nTo: bob@barbican.test\r\nSubject: {tag} plan\r\nMessage-ID: <{tag}@barbican.test>\r\n\
+            Disposition-Notification-To: alice@barbican.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nThe plan.\r\n--b\r\nContent-Type: text/plain; name=\"plan.txt\"\r\nContent-Disposition: attachment; filename=\"plan.txt\"\r\n\r\nstep one {tag}\r\n--b--\r\n");
+        let inbox = bob.role_ids().unwrap()["inbox"].clone();
+        let trash = bob.role_ids().unwrap()["trash"].clone();
+        let blob = bob.upload(mime.into_bytes(), "message/rfc822").unwrap().0;
+        let r = bob.call(json!([["Email/import", {"accountId": bob.account, "emails": {"m": {"blobId": blob, "mailboxIds": {&inbox: true}, "keywords": {}}}}, "i"]])).unwrap();
+        let bid = r[0][1]["created"]["m"]["id"].as_str().expect("bob's message").to_string();
+        // the message of alice's that has the same short id (Stalwart reuses them): it must not change
+        let alice_same = || alice.get_all("Email/get", &alice.account, &[json!(bid)], Some(&json!(["id", "mailboxIds", "keywords"]))).unwrap();
+        let alice_same_before = alice_same();
+        eprintln!("bob's message {bid}; alice has a message with the same id: {}", !alice_same_before.is_empty());
+
+        // Delete from alice's unified view: the row is bob's, so bob's client and lane
+        let row = crate::unified::row_id("bob@barbican.test", None, &bid);
+        let b2 = bob.clone();
+        let c = route(&alice, "alice@barbican.test", &row, move |o| (o == "bob@barbican.test").then(|| b2.clone())).expect("bob connected");
+        let ids = vec![row.clone()];
+        let p = crate::ui::actions::run_confirmed(&ids, "delete", crate::unified::FOLDER_ID, "", &ids);
+        // the plan holds only the tagged message, and goes through bob's account
+        assert_eq!(p.plan.ids, vec![bid.clone()]);
+        assert!(!p.plan.permanent);
+        assert_eq!(c.account, bob.account);
+        let listed = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["id", "subject", "mailboxIds", "keywords"]))).unwrap();
+        assert!(listed.len() == 1 && listed[0]["subject"].as_str().unwrap().contains(&tag), "only the tagged message");
+        let q = crate::writeq::Queues::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t1 = tx.clone();
+        crate::writeq::mail(&q, &c, p.plan, false, move |_, r| { let _ = t1.send(r); });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().expect("deleted");
+        let now = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["mailboxIds"]))).unwrap();
+        assert_eq!(now[0]["mailboxIds"], json!({&trash: true}), "in bob's Trash");
+        assert_eq!(alice_same(), alice_same_before, "alice's message with the same id is untouched");
+        assert_eq!(total(&alice), alice_before, "nothing of alice's changed");
+        assert!(tagged(&alice).is_empty());
+        eprintln!("PASS delete of bob's row went to bob's Trash only");
+
+        // Undo, through the same login and lane (`undo_move`: the row as listed before)
+        let patch = crate::undo::restore_patch(&listed[0], "delete", false);
+        let t2 = tx.clone();
+        crate::writeq::other(&q, &c, move |w: &jmap::Client| { let (_, bad) = w.update("Email/set", &w.account, vec![(bid_of(&listed[0]), patch)])?; if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) } },
+            move |r: Result<(), String>| { let _ = t2.send(r); });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().expect("undone");
+        let back = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["mailboxIds"]))).unwrap();
+        assert_eq!(back[0]["mailboxIds"], json!({&inbox: true}), "back in bob's Inbox");
+        assert_eq!(alice_same(), alice_same_before);
+        eprintln!("PASS undo restored it through bob");
+
+        // the read receipt: from bob, flagging bob's message (the banner's `on_server` clients)
+        let mut m = bob.email_body(&bid).unwrap();
+        m["id"] = json!(row);
+        crate::mdn::send(&bob, &c, &m, false).expect("receipt sent");
+        let flagged = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["keywords"]))).unwrap();
+        assert_eq!(flagged[0]["keywords"]["$mdnsent"], true, "bob's message flagged");
+        assert_eq!(alice_same(), alice_same_before, "no $mdnsent on alice's message with the same id");
+        let t0 = std::time::Instant::now();
+        let receipt = loop {
+            let got: Vec<Value> = tagged(&alice).into_iter().filter(|x| x["from"][0]["email"] == "bob@barbican.test").collect();
+            if !got.is_empty() || t0.elapsed() > std::time::Duration::from_secs(30) { break got; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        assert_eq!(receipt.len(), 1, "alice got bob's receipt");
+        let sent = bob.role_ids().unwrap()["sent"].clone();
+        assert!(tagged(&bob).iter().any(|x| x["mailboxIds"][&sent] == true), "the receipt is in bob's Sent");
+        eprintln!("PASS read receipt went out from bob and flagged bob's message");
+
+        // Forward from alice's composer: bob's attachment carried into alice's account, then sent
+        let body = bob.email_body(&bid).unwrap();
+        crate::compose::reset();
+        crate::compose::start(crate::compose::ComposeKind::Forward, Some(&body), "alice@barbican.test", &[]);
+        crate::compose::not_answering();
+        let (atts, inline) = crate::compose::take_carried();
+        assert_eq!(atts.len(), 1);
+        let carried: Vec<jmap::Attachment> = atts.into_iter().map(|mut a| {
+            a.blob_id = crate::reader::carry_blob(&c, &alice, &alice.account, &json!({"blobId": a.blob_id, "name": a.name, "type": a.mime})).expect("carried");
+            a
+        }).collect();
+        crate::compose::put_carried(carried, inline);
+        let mut o = crate::compose::outgoing(&Default::default());
+        crate::compose::reset();
+        o.from = "alice@barbican.test".into();
+        o.to = "bob@barbican.test".into();
+        o.subject = format!("Fwd: {tag} plan");
+        assert_eq!(o.answering, None);
+        alice.send_message(&o).expect("the forward sends with the carried attachment");
+        let t0 = std::time::Instant::now();
+        let fwd = loop {
+            let got: Vec<Value> = tagged(&bob).into_iter().filter(|x| x["subject"].as_str().is_some_and(|s| s.starts_with("Fwd:")) && x["mailboxIds"][&inbox] == true).collect();
+            if !got.is_empty() || t0.elapsed() > std::time::Duration::from_secs(30) { break got; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        let fwd = bob.email_body(fwd[0]["id"].as_str().expect("bob got the forward")).unwrap();
+        let att = fwd["attachments"].as_array().and_then(|a| a.iter().find(|x| x["name"] == "plan.txt")).expect("the attachment arrived").clone();
+        let bytes = bob.download(att["blobId"].as_str().unwrap(), "plan.txt", "text/plain").unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!("step one {tag}")));
+        eprintln!("PASS forward of bob's message from alice carried its attachment");
+
+        drop(_clean);
+        assert!(tagged(&alice).is_empty() && tagged(&bob).is_empty(), "every tagged message is gone");
+        assert_eq!((total(&alice), total(&bob)), (alice_before, bob_before), "both accounts back as they were");
+        assert_eq!(alice_same(), alice_same_before);
+        eprintln!("PASS both accounts restored");
+    }
+
+    #[cfg(test)]
+    fn bid_of(m: &Value) -> String { m["id"].as_str().unwrap_or("").to_string() }
+
     /// A selection is written account by account; a move names the account its folder is in.
     #[test]
     fn a_selection_splits_by_account_and_a_move_names_its_account() {
