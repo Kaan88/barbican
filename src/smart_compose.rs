@@ -1558,7 +1558,9 @@ mod ghost_pixels {
                 let cr = if merged {
                     crate::ui::caret::draw_area_lined(&mut p, &mut ta, area, &colors(ink, gink), true, false).expect("a caret").0
                 } else {
-                    ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret")
+                    // the line the toolkit's caret stands in (since K-caret it is 1.25em, centred)
+                    let c = ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret");
+                    crate::ui::caret::area_line(&ta, c, SIZE)
                 };
                 match how {
                     How::New => {

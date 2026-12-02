@@ -71,8 +71,8 @@ impl Shell {
         if self.cal_on() {
             if let Some(page) = self.cal.page.as_mut() {
                 textin::draw_menus(page, p, &pal, win);
-                if let Some(ed) = page.editor.as_mut() { crate::ui::elevation::draw_area_menu(&mut ed.notes, p, &pal, win); }
-                if let Some(tp) = page.task_panel.as_mut() { crate::ui::elevation::draw_area_menu(&mut tp.notes, p, &pal, win); }
+                if let Some(ed) = page.editor.as_mut() { ed.notes.draw_menu(p, &pal, win); }
+                if let Some(tp) = page.task_panel.as_mut() { tp.notes.draw_menu(p, &pal, win); }
             }
         }
         if self.view == RailItem::Files {
@@ -82,13 +82,13 @@ impl Shell {
         if self.admin_view() {
             if let Some(page) = self.admin.page.as_mut() {
                 textin::draw_menus(page, p, &pal, win);
-                if let Some((ta, _, _)) = page.message_area() { crate::ui::elevation::draw_area_menu(ta, p, &pal, win); }
+                if let Some((ta, _, _)) = page.message_area() { ta.draw_menu(p, &pal, win); }
             }
         }
         if self.view == RailItem::Settings {
             if let Some(page) = self.settings_page.as_mut() {
-                crate::ui::elevation::draw_field_menu(&mut page.find_input, p, &pal, win);
-                if let Some(l) = page.lines.as_mut() { crate::ui::elevation::draw_area_menu(&mut l.area, p, &pal, win); }
+                page.find_input.draw_menu(p, &pal, win);
+                if let Some(l) = page.lines.as_mut() { l.area.draw_menu(p, &pal, win); }
             }
         }
     }
