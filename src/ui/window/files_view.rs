@@ -25,6 +25,7 @@ pub(super) struct FilesUi {
     quota: Option<String>,
     /// The drive's (used, total) for the sidebar's meter.
     quota_raw: Option<(u64, u64)>,
+    separate_quota: bool,
     /// A reload was asked for while one ran.
     again: bool,
 }
@@ -120,8 +121,12 @@ impl Shell {
                                 Ok(l) => { files::store(l); sh.files.loaded = true; sh.files.error = None; }
                                 Err(e) => sh.files.error = Some(e),
                             }
-                            sh.files.quota = files_page::quota_line(quota);
-                            sh.files.quota_raw = quota;
+                            sh.files.quota_raw = quota.map(|(amount, _)| amount);
+                            sh.files.separate_quota = quota.is_some_and(|(_, separate)| separate);
+                            sh.files.quota = quota.and_then(|(amount, separate)| {
+                                let line = files_page::quota_line(Some(amount))?;
+                                Some(if separate { format!("Files storage: {line}") } else { line })
+                            });
                             sh.files_refresh();
                             if std::mem::take(&mut sh.files.again) { sh.files_load(true); }
                             cx.request_redraw_all();
@@ -150,6 +155,7 @@ impl Shell {
             p.loading = loading;
             p.quota = quota.clone();
             p.meter = raw;
+            p.separate_quota = self.files.separate_quota;
             p.refresh();
         }
     }
@@ -240,7 +246,8 @@ impl Shell {
                 self.files_set(cx, files::move_plan(&k, &dest), format!("Moved {what} to {to}"));
             }
             Act::Restore(k) => { let what = name_of(&k); self.files_set(cx, files::restore_plan(&k), format!("Restored {what}")); }
-            Act::Delete(k) => self.files_delete(cx, &k),
+            Act::Delete(k) if files::deletes_permanently(&k) => self.files_delete(cx, &k, true),
+            Act::Delete(k) => self.ask_open(super::folder_menu::Ask::File(k)),
             // public links wait for the plugin system (files_page::public_link_available)
             Act::PublicLink(_) => self.status = "Public links come with plugins.".into(),
             Act::Attach(keys) => self.files_attach(cx, keys),
@@ -249,10 +256,11 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, k: &str) {
+    pub(super) fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, k: &str, permanent: bool) {
         let name = files::node(k).and_then(|n| n["name"].as_str().map(String::from)).unwrap_or_default();
         let gone = files::deletes_permanently(k);
-        let ok = if gone { format!("Deleted {name} for good") } else { format!("Moved {name} to the trash") };
+        if permanent != gone { return self.files_done(cx, "The item changed. Review it and try again.".into()); }
+        let ok = if gone { format!("Deleted {name} for good") } else { format!("Moved {name} to Trash") };
         match &self.session {
             Session::Live { client, .. } => {
                 let Some(op) = files::delete_op(k) else { return };
@@ -448,7 +456,13 @@ impl Shell {
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }
-                if name == KeyName::Escape && !self.status.is_empty() && !picker { self.status.clear(); cx.request_redraw_all(); return true; }
+                if name == KeyName::Delete && k.repeat && page.confirm.is_some() { return true; }
+                if name == KeyName::Escape && !self.status.is_empty() && !picker {
+                    page.confirm = None;
+                    self.status.clear();
+                    cx.request_redraw_all();
+                    return true;
+                }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if keys_here => {

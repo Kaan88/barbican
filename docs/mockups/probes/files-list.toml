@@ -2,6 +2,7 @@
 # the selected row and its tick, the sidebar's selected row and Upload, the Details panel.
 mock = "files-list"
 theme = "light"
+demo = "mockups"
 steps = ["files open", "files cd fd-offsite", "files select 5", "sleep 1"]
 
 [[probe]]

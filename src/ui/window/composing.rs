@@ -176,7 +176,7 @@ impl Shell {
         let head = composer::InlineHead {
             name: crate::mail::sender(m),
             preview: m["preview"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
-            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", crate::settings::date_pattern(&crate::settings::date_locale(), false, false), crate::settings::clock_pattern(crate::settings::h12()))).to_string()).unwrap_or_default(),
+            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), false, false)).unwrap_or_default(),
         };
         self.open_composer(cx, kind.label(), &of, o, true);
         if let Some(k) = self.composer.as_mut() {
@@ -384,14 +384,14 @@ impl Shell {
                         match ids {
                             Ok(ids) if ids.is_empty() => {
                                 sh.comp.ids_pending = None;
-                                if let Some(k) = sh.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; }
+                                if let Some(k) = sh.composer.as_mut() { k.note = "Set up a sending address for this account before sending.".into(); k.note_error = true; }
                             }
                             Ok(ids) => { sh.comp.ids_pending = None; sh.identities_loaded(cx, &login, &base, &ids, &reply) }
                             Err(e) => {
                                 // not loading any more: the From row says why there is no sender
                                 sh.comp.ids_pending = None;
                                 sh.comp.ids_error = Some(e.to_string());
-                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; }
+                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not load your sending addresses: {e}"); k.note_error = true; }
                             }
                         }
                         cx.request_redraw_all();
@@ -769,8 +769,10 @@ impl Shell {
             CPart::Send => self.compose_send(cx, None),
             CPart::Close => self.compose_close(cx),
             CPart::Discard => {
-                let now = std::time::Instant::now();
-                if self.composer.as_mut().is_some_and(|k| k.arm_discard(now)) { self.compose_discard(cx); }
+                if let Some(k) = &self.composer {
+                    if k.is_blank() { self.compose_discard(cx); }
+                    else { self.ask_open(super::folder_menu::Ask::Draft(crate::autosave::gen())); }
+                }
             }
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
@@ -875,7 +877,7 @@ impl Shell {
             items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
-        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit identities and signatures").icon(icons::GEAR).into());
+        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit addresses and signatures").icon(icons::GEAR).into());
         items
     }
 
@@ -941,7 +943,7 @@ impl Shell {
                 None => {
                     let why = match &self.comp.ids_error {
                         Some(e) => format!("Could not read your sending addresses: {e}"),
-                        None => "The server has no sending identity for this account: set one up before sending.".into(),
+                        None => "Set up a sending address for this account before sending.".into(),
                     };
                     if let Some(k) = self.composer.as_mut() { k.note = why; k.note_error = true; }
                 }

@@ -37,6 +37,7 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
 .appmark { display: flex; align-items: center; gap: 8px; font-weight: var(--weight-semibold); width: calc(var(--rail-w) + var(--sidebar-w) - 14px); }
 .appmark .ic { color: var(--accent); }
 .titlebar .search { width: 520px; height: 30px; }
+.win:has(.set-page) .titlebar > .search { display: none; }
 .capbtns { margin-left: auto; display: flex; align-self: flex-start; }
 .capbtn { width: var(--chrome-win-btn-w); height: var(--chrome-win-btn-h); display: grid; place-items: center; color: var(--text); }
 .capbtn:hover { background: var(--hover); }
@@ -472,7 +473,6 @@ mark.find.cur { background: var(--find-current); }
 .token { height: 24px; padding: 0 8px 0 3px; border-radius: 12px; display: inline-flex; align-items: center; gap: 6px; background: var(--hover); border: 1px solid var(--line); font-size: var(--sizes-text-small); white-space: nowrap; }
 .token.ext { border-color: var(--warning-line); background: var(--warning-fill); }
 .token.sel { background: var(--on); border-color: var(--accent); color: var(--text); }
-.token .av { border-radius: 50%; }
 .fmtbar { height: 40px; flex: none; display: flex; align-items: center; gap: 1px; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .fmtbar .btn { height: 28px; width: 28px; padding: 0; }
 .fmtbar .dropdown { height: 28px; min-width: 0; border-color: transparent; background: none; }

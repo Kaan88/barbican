@@ -1,6 +1,7 @@
 # C3/C6 identities (F/compose-identities): the From row and the flyout (440 wide, 8 px in from the From box).
 mock = "compose-identities"
 theme = "light"
+demo = "mockups"
 steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "composer new Ada Fernwood <ada.fernwood@example.com>", "composer set cc Basil Quarry <basil@example.org>, Delia Marsh <delia@example.org>", "composer set subject Re: Q3 planning: draft agenda for Thursday", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Two small things: could we give the hiring plan twenty minutes instead of fifteen? Delia has a lot to cover.\\n\\nSee you Thursday,", "composer attachdemo venue-quotes.pdf 412", "composer attachdemo lake-house-2.jpg 1840", "composer from", "sleep 0.8"]
 
 [[probe]]
