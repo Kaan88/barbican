@@ -250,10 +250,7 @@ pub fn toast_text(action: &str, n: usize) -> String {
         "pin" => format!("{who} pinned"),
         "unpin" => format!("{who} unpinned"),
         a => {
-            if let Some(f) = a.strip_prefix("move:") {
-                let name = folder_name(f);
-                return if name.is_empty() { format!("{who} moved") } else { format!("{who} moved to {name}") };
-            }
+            if let Some(f) = a.strip_prefix("move:") { return move_toast(n, &folder_name(f)); }
             if let Some(t) = a.strip_prefix("tag:") { return format!("{who} tagged {}", tag_label(t)); }
             if let Some(t) = a.strip_prefix("untag:") { return format!("{} removed from {}", tag_label(t), count(n, false)); }
             format!("{who} changed")
@@ -265,6 +262,12 @@ pub fn toast_text(action: &str, n: usize) -> String {
 /// small), a mark or a star only on several messages (one row shows its own change).
 pub fn shows_toast(action: &str, n: usize) -> bool {
     moves(action) || action.starts_with("tag:") || action.starts_with("untag:") || n > 1
+}
+
+/// The toast of a move of `n` messages to the folder named `name` ("" not known).
+pub fn move_toast(n: usize, name: &str) -> String {
+    let who = count(n, true);
+    if name.is_empty() { format!("{who} moved") } else { format!("{who} moved to {name}") }
 }
 
 fn folder_name(id: &str) -> String {

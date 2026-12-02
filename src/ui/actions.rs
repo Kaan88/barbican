@@ -116,6 +116,11 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
         ids.first().and_then(|i| mail::shared_account(i)), permanent, read_after);
     // which of them the list kept listed (a move takes them out of that set)
     if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
+    // another account's move names that account's folder (the id may name another one here)
+    if let (Some(u), Some(f), Some(first)) = (undo.as_mut(), action.strip_prefix("move:"), ids.first().filter(|i| mail::foreign(i))) {
+        let name = crate::unified::row_boxes(first).and_then(|b| b.iter().find(|m| m["id"] == f).and_then(|m| m["name"].as_str().map(String::from)));
+        u.text = crate::undo::move_toast(u.rows.len(), &name.unwrap_or_default());
+    }
     let revert = mail::revert_for(ids, &action);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
     Planned { plan, deltas, revert, undo }
