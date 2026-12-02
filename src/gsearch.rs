@@ -279,14 +279,23 @@ pub fn mail_conditions(p: &Parsed) -> Vec<Value> {
 }
 
 /// The filter for the mail search box: the typed query (operators and all) inside `folder`.
-/// `in:trash` / `in:junk` search that folder instead; `role_id` finds it.
+/// `in:trash` / `in:junk` select that folder explicitly; `is:anything` adds both to the
+/// current folder, or allows them in an unscoped search. `role_id` resolves their ids.
 pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     let p = parse(text);
     let mut c = mail_conditions(&p);
-    if c.is_empty() { c.push(json!({"text": text.trim()})); }
-    match p.mailbox_role.and_then(&role_id) {
-        Some(id) => c.insert(0, json!({"inMailbox": id})),
-        None => if let Some(f) = folder.filter(|f| !f.is_empty()) { c.insert(0, json!({"inMailbox": f})); },
+    if c.is_empty() && !p.include_trash_and_junk { c.push(json!({"text": text.trim()})); }
+    if let Some(id) = p.mailbox_role.and_then(&role_id) {
+        c.insert(0, json!({"inMailbox": id}));
+    } else if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+        let mut folders = vec![json!({"inMailbox": folder})];
+        if p.include_trash_and_junk {
+            for id in ["junk", "trash"].into_iter().filter_map(&role_id).filter(|id| id != folder) {
+                folders.push(json!({"inMailbox": id}));
+            }
+        }
+        let scope = if folders.len() == 1 { folders.remove(0) } else { json!({"operator": "OR", "conditions": folders}) };
+        c.insert(0, scope);
     }
     and_all(c)
 }

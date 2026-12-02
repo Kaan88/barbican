@@ -1,6 +1,7 @@
 # V27-S1 command palette (F/mail-command-palette): Ctrl+K, the toolkit's card over the mail view.
 mock = "mail-command-palette"
 theme = "dark"
+demo = "mockups"
 steps = ["head off", "open 0", "sleep 1", "palette", "type go to cal", "sleep 0.6"]
 
 # the card: 640 wide, centred, its top edge at 84
@@ -59,3 +60,11 @@ rect = [320, 150, 345, 230]
 token = "--accent"
 ctol = 6
 min = 20
+
+[[probe]]
+id = "4.8.modal-backdrop"
+pkg = "4.8"
+kind = "color"
+at = [1250, 770]
+hex = "#111111"
+tol = 4

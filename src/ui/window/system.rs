@@ -516,6 +516,11 @@ impl Shell {
             ("tray", "new") => { self.tray_command(cx, desk::NEW); "ok".into() }
             ("tray", "check") => { self.tray_command(cx, desk::CHECK); "ok".into() }
             ("window", "close") => { self.close_window(cx); "ok".into() }
+            // minimized and back (never activated: a background window stays one)
+            ("window", "minimize") => { cx.minimize(); format!("ok minimized={:?}", cx.window().is_minimized()) }
+            ("window", "restore") => { if cx.window().is_minimized() == Some(true) { cx.restore(); } cx.request_redraw_all(); format!("ok minimized={:?}", cx.window().is_minimized()) }
+            // what a click into a page does (the host's ChildFocus), without taking the keyboard
+            ("web-focus", "on" | "off") => { self.child_focus(cx, rest == "on"); "ok".into() }
             ("close-to-tray", "on" | "off") => { self.desk.close_override = Some(rest == "on"); "ok".into() }
             ("new-mail", _) => self.demo_new_mail(rest),
             ("reminder", _) => {

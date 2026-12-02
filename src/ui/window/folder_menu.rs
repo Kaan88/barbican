@@ -21,7 +21,6 @@ use crate::ui::folder_tree::{self, Section};
 use folder_tree::PENDING;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
-use mdshared_ui::overlay;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
 
 /// A choice of a sidebar menu.
@@ -42,7 +41,23 @@ pub enum FCmd {
 
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ask { Empty(String), Delete(String), TagDelete(String) }
+pub enum Ask {
+    Empty(String), Delete(String), TagDelete(String),
+    Contact(String), Group(String),
+    File(String),
+    Draft(u64),
+    Recovered(Vec<String>),
+    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
+    SettingsReset,
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool },
+}
+
+impl Ask {
+    fn default_choice(&self) -> crate::ui::confirm::Choice {
+        use crate::ui::confirm::Choice::{Action, Cancel};
+        match self { Self::File(_) | Self::Mail { .. } => Action, _ => Cancel }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AskHit { Yes, No }
@@ -55,6 +70,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    ask_focus: crate::ui::confirm::Choice,
     ask_hover: Option<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
@@ -69,9 +85,6 @@ pub struct FolderUi {
     /// The id of the next folder the demo makes.
     demo_next: u32,
 }
-
-/// The confirm dialog's width.
-const ASK_W: f32 = 420.0;
 
 impl Shell {
     // ---------------- menus ----------------
@@ -347,9 +360,11 @@ impl Shell {
 
     // ---------------- the confirm dialog ----------------
 
-    fn ask_open(&mut self, a: Ask) {
+    pub(super) fn ask_open(&mut self, a: Ask) {
+        self.fm.ask_focus = a.default_choice();
         self.fm.ask = Some(a);
         self.fm.ask_hover = None;
+        self.fm.ask_hits.clear();
     }
 
     /// The dialog's words: title, text, the button.
@@ -359,7 +374,7 @@ impl Shell {
             Ask::Empty(id) => {
                 let n = mail::mailboxes().iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["totalEmails"].as_i64()).unwrap_or(0);
                 let what = if n == 1 { "The message in it is".to_string() } else { format!("The {n} messages in it are") };
-                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Empty")
+                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Delete for good")
             }
             Ask::Delete(id) => {
                 let kids = crate::folders::has_children(&mail::mailboxes(), id);
@@ -367,11 +382,36 @@ impl Shell {
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
+            Ask::Contact(id) => {
+                let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
+                (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
+            }
+            Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
+            Ask::File(id) => {
+                let name = crate::files::node(id).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
+                (format!("Move “{name}” to Trash?"), "You can restore it from Trash.".into(), "Move to Trash")
+            }
+            Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::Recovered(ids) => (
+                if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
+                "Unsaved changes will be lost for good.".into(), "Discard",
+            ),
+            Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
+            Ask::SettingsReset => ("Reset all settings?".into(),
+                "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::Mail { ids, action, .. } => {
+                let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
+                if action == "archive" {
+                    (format!("Archive {what}?"), "You can find archived messages in Archive.".into(), "Archive")
+                } else {
+                    (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
+                }
+            }
         }
     }
 
     /// The dialog's answer.
-    fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
+    pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
         if !yes { return cx.request_redraw_all(); }
         match a {
@@ -405,6 +445,23 @@ impl Shell {
                     Err(e) => self.status = e,
                 }
             }
+            Ask::Contact(id) => self.contacts_delete(cx, id),
+            Ask::Group(id) => self.contacts_delete_group(cx, id),
+            Ask::File(id) => self.files_delete(cx, &id, false),
+            Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
+            Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
+            Ask::SettingsReset => self.settings_reset(cx),
+            Ask::Mail { ids, action, generation, card } => {
+                let ids = (generation == mail::list_generation())
+                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
+                match ids {
+                    Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
+                    Some(ids) => self.act_with_confirm(cx, ids, &action, true),
+                    None => self.status = "The list changed. Check the selection and try again.".into(),
+                }
+            }
+            Ask::Draft(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -413,25 +470,9 @@ impl Shell {
         self.fm.ask_hits.clear();
         let Some(a) = self.fm.ask.clone() else { return };
         let (title, text, yes) = self.ask_words(&a);
-        let pal = self.col.pal;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        let lines: Vec<&str> = text.lines().collect();
-        let card = overlay::dialog_card(ASK_W, 76.0 + 20.0 * lines.len() as f32 + overlay::DIALOG_FOOTER, w, h);
-        let foot = crate::ui::elevation::dialog_card(p, &pal, card);
-        let tw = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 17.0, card.x + overlay::DIALOG_PAD, card.y + 34.0, &title, pal.text, tw);
-        for (k, line) in lines.iter().enumerate() {
-            p.text(Face::Ui, self.m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0 + 20.0 * k as f32, line, pal.muted, tw);
-        }
-        // Cancel, then the action at the bottom right (the review's one rule for dialogs)
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let yw = overlay::dialog_button_w(p, yes);
-        let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, 32.0);
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(ok.x - 8.0 - cw, by, cw, 32.0);
-        overlay::draw_dialog_button(p, &pal, cancel, "Cancel", false, self.fm.ask_hover == Some(AskHit::No), false);
-        overlay::draw_dialog_button(p, &pal, ok, yes, true, self.fm.ask_hover == Some(AskHit::Yes), false);
+        let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
+            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false, self.fm.ask_focus);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -447,14 +488,14 @@ impl Shell {
                     let h = hit(self, *x, *y);
                     if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
                 }
-                Event::Press { x, y, button: Button::Left, .. } => match hit(self, *x, *y) {
+                Event::Press { x, y, button: Button::Left, clicks: 1 } => match hit(self, *x, *y) {
                     Some(AskHit::Yes) => self.ask_answer(cx, true),
                     Some(AskHit::No) => self.ask_answer(cx, false),
                     None => {}
                 },
-                Event::Key(k) => match k.name {
-                    Some(KeyName::Escape) => self.ask_answer(cx, false),
-                    Some(KeyName::Enter) if !k.repeat => self.ask_answer(cx, true),
+                Event::Key(k) => match k.name.as_ref().and_then(|name| self.fm.ask_focus.on_key(name, k.repeat)) {
+                    Some(crate::ui::confirm::Key::Move(choice)) => self.fm.ask_focus = choice,
+                    Some(crate::ui::confirm::Key::Answer(choice)) => self.ask_answer(cx, choice == crate::ui::confirm::Choice::Action),
                     _ => {}
                 },
                 Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
@@ -684,7 +725,8 @@ impl Shell {
                 ("yes", true) => { self.ask_answer(cx, true); format!("ok {}", self.status) }
                 (_, true) => { self.ask_answer(cx, false); "ok".into() }
             },
-            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask)}).to_string(),
+            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
+                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus))}).to_string(),
         }
     }
 }

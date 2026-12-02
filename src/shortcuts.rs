@@ -67,6 +67,7 @@ pub enum Action {
     Compose,
     FocusSearch,
     // mail
+    SearchFilters,
     GoTo(&'static str),
     ArmGo,
     Open,
@@ -153,10 +154,9 @@ fn mail(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> Actio
     if alt { return Pass; }
     if ctrl {
         return match (l, shift) {
-            // Bulwark desktopPcKey: Ctrl+F forwards with a message selected (Outlook) and
-            // searches elsewhere; Ctrl+Shift+F always forwards
-            ("f", false) => if ctx.has_mail { Mail("forward") } else { FocusSearch },
-            ("f", true) => if ctx.has_mail { Mail("forward") } else { Swallow },
+            ("f", false) => FocusSearch,
+            ("f", true) => SearchFilters,
+            ("g", true) if ctx.has_mail => Mail("forward"),
             ("e", false) => FocusSearch,
             // Windows desktop key for Mark as read
             ("q", false) => if ctx.has_mail { Mail("read!") } else { Pass },
@@ -209,6 +209,7 @@ fn calendar(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> A
         return Pass;
     }
     if ctrl && !shift && !alt && l == "r" { return Refresh; }
+    if ctrl && !shift && !alt && l == "n" { return NewEvent; }
     if ctrl || alt { return Pass; }
     match t {
         _ if t == LEFT => Cal("prev"),
@@ -295,11 +296,19 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("g \u{2192} d", "Go to Drafts"),
         Entry("g \u{2192} a", "Go to Archive"),
     ]),
+    // the reader's own keys while it shows a conversation (`window/thread_web.rs`)
+    Section("Conversation", &[
+        Entry("n", "Next message"),
+        Entry("p", "Previous message"),
+        Entry("Enter / o", "Expand or collapse"),
+        Entry(";", "Expand all"),
+        Entry(":", "Collapse all"),
+    ]),
     Section("Email Actions", &[
         Entry("Ctrl + R / r", "Reply"),
         Entry("Ctrl + Shift + R / Shift + R", "Reply all"),
-        Entry("Ctrl + F / Ctrl + Shift + F / f", "Forward"),
-        Entry("s", "Toggle star"),
+        Entry("Ctrl + Shift + G / f", "Forward"),
+        Entry("s", "Star / Unstar"),
         Entry("e", "Archive"),
         Entry("Del / #", "Delete"),
         Entry("Ctrl + U / u", "Mark as unread"),
@@ -311,7 +320,8 @@ pub const MAIL_HELP: &[Section] = &[
     ]),
     Section("Global", &[
         Entry("Ctrl + N / Ctrl + Shift + M / c", "Compose new email"),
-        Entry("Ctrl + E / /", "Focus search"),
+        Entry("Ctrl + F / Ctrl + E / /", "Focus search"),
+        Entry("Ctrl + Shift + F", "Search filters"),
         Entry("F9 / F5", "Refresh emails"),
         Entry("Ctrl + 1 / Ctrl + 2 / Ctrl + 3 / Ctrl + 4", "Go to Mail, Calendar, Contacts or Files"),
         Entry("Ctrl + A", "Select all"),
@@ -335,7 +345,7 @@ pub const CALENDAR_HELP: &[Section] = &[
         Entry("Esc", "Deselect"),
     ]),
     Section("Events", &[
-        Entry("c", "New event"),
+        Entry("Ctrl + N / c", "New event"),
         Entry("Enter", "Edit the selected event"),
         Entry("Del", "Delete the selected event"),
         Entry("F5", "Refresh"),
@@ -532,7 +542,8 @@ mod tests {
         assert_eq!(resolve(Place::Mail, ctx(), DOWN, false, false, false), Action::Pass);
         assert_eq!(resolve(Place::Mail, ctx(), "o", false, false, false), Action::Open);
         assert_eq!(resolve(Place::Mail, ctx(), "x", false, false, false), Action::ToggleSelect);
-        assert_eq!(resolve(Place::Mail, ctx(), "f", false, true, false), Action::Mail("forward"));
+        assert_eq!(resolve(Place::Mail, ctx(), "f", false, true, false), Action::FocusSearch);
+        assert_eq!(resolve(Place::Mail, ctx(), "F", true, true, false), Action::SearchFilters);
         let none = Ctx { has_mail: false, ..ctx() };
         assert_eq!(resolve(Place::Mail, none, "f", false, true, false), Action::FocusSearch);
         assert_eq!(resolve(Place::Mail, none, "x", false, false, false), Action::Pass);
@@ -563,7 +574,7 @@ mod tests {
         assert_eq!(tip_key(0, "Reply", None, true).as_deref(), Some("Ctrl+R"));
         assert_eq!(tip_key(0, "Reply all", None, true).as_deref(), Some("Ctrl+Shift+R"));
         assert_eq!(tip_key(0, "Delete", None, true).as_deref(), Some("Del"));
-        assert_eq!(tip_key(0, "Toggle star", None, true).as_deref(), Some("S"));
+        assert_eq!(tip_key(0, "Star / Unstar", None, true).as_deref(), Some("S"));
         // single keys off: the next alternative that is not one, or none
         assert_eq!(tip_key(0, "Archive", None, false), None);
         assert_eq!(tip_key(0, "Mark as unread", None, false).as_deref(), Some("Ctrl+U"));
@@ -588,6 +599,7 @@ mod tests {
         assert_eq!(resolve(Place::Calendar, c, "p", false, false, false), Action::Cal("prev"));
         assert_eq!(resolve(Place::Calendar, c, "a", false, false, false), Action::CalView(3));
         assert_eq!(resolve(Place::Calendar, c, "c", false, false, false), Action::NewEvent);
+        assert_eq!(resolve(Place::Calendar, Ctx { single_keys: false, ..c }, "n", false, true, false), Action::NewEvent);
         assert_eq!(resolve(Place::Calendar, c, "/", false, false, false), Action::Pass);
         assert_eq!(resolve(Place::Calendar, c, "r", false, true, false), Action::Refresh);
         let open = Ctx { editor_open: true, ..c };
@@ -673,7 +685,8 @@ mod tests {
     #[test]
     fn every_help_key_is_a_real_binding() {
         // handled by the list, the reader or the composer with the key itself, not by `resolve`
-        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp", "Space"];
+        // (n, p, ; and : are the reader's own while it shows a conversation)
+        let elsewhere = ["n", "p", ";", ":", "\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp", "Space"];
         let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
         for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
             for (head, _label, alts) in help_rows(tab) {
@@ -694,6 +707,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forward_has_a_chord_without_single_keys_or_altgr() {
+        let c = Ctx { has_mail: true, single_keys: false, ..Default::default() };
+        assert_eq!(resolve(Place::Mail, c, "G", true, true, false), Action::Mail("forward"));
+        assert_eq!(resolve(Place::Mail, c, "G", true, true, true), Action::Pass);
+        assert_eq!(resolve(Place::Mail, Ctx { has_mail: false, ..c }, "G", true, true, false), Action::Pass);
+        assert_eq!(resolve(Place::Mail, c, "f", false, true, false), Action::FocusSearch);
+        assert_eq!(resolve(Place::Mail, c, "F", true, true, false), Action::SearchFilters);
+        assert_eq!(tip_key(0, "Forward", None, false).as_deref(), Some("Ctrl+Shift+G"));
     }
 
     #[test]

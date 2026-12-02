@@ -92,6 +92,7 @@ impl Shell {
             settings_tab: self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default(),
             settings_tabs,
             has_mail: self.view == RailItem::Mail && open.is_some(),
+            conversation: self.view == RailItem::Mail && self.reader.conv.is_some(),
             mail_unread: unread,
             mail_flagged: flagged,
             in_junk: role == "junk",
@@ -258,6 +259,8 @@ impl Shell {
         }
         match id {
             "mail:reply" => self.reader_tool(cx, Tool::Reply),
+            "mail:expand-all" => self.conv_all(cx, true),
+            "mail:collapse-all" => self.conv_all(cx, false),
             "mail:reply-all" => self.reader_tool(cx, Tool::ReplyAll),
             "mail:forward" => self.reader_tool(cx, Tool::Forward),
             "mail:archive" => self.reader_tool(cx, Tool::Archive),
@@ -358,8 +361,14 @@ impl Shell {
             keys::Action::A11y => self.palette_command(cx, "a11y"),
             keys::Action::GoApp(n) => self.go_view(cx, [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files][n.min(3)]),
             keys::Action::Compose if mail => { self.palette_command(cx, "compose"); }
+            keys::Action::NewEvent if self.cal_on() => {
+                if let Some(act) = self.cal.page.as_ref().map(|p| p.new_event()) { self.cal_act(cx, act); }
+            }
             keys::Action::Refresh if mail => self.head_part(cx, super::list_head::HeadPart::Refresh),
             keys::Action::FocusSearch if mail => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            keys::Action::SearchFilters if mail && self.has_folders() && self.menu.is_none() => {
+                if self.sx.panel.is_none() { self.open_filters(cx); }
+            }
             // Mark as read / unread: the plain action, never the toggle
             keys::Action::Mail(a @ ("read!" | "unread!")) if mail && k.mods.ctrl => {
                 let ids = self.targets(false);
@@ -448,6 +457,7 @@ impl Shell {
         let (w, h) = cx.size();
         let pal = self.col.pal;
         if let Some(host) = self.ov.pal.as_mut() {
+            overlay::draw_backdrop(p, &pal, w, h);
             // the mockup's card stands at 84 of 800 (the toolkit centres it at 12% of the height it is
             // given): the window's height as it sees it is 87.5% of the real one
             // its query box's caret (the box as last drawn; the window before the first frame)

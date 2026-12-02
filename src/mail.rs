@@ -493,11 +493,6 @@ pub fn toggle_tag_open(id: &str) {
 
 // ---------------- list ----------------
 
-fn initials(s: &str) -> String {
-    let letters: String = s.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
-    if letters.is_empty() { "?".into() } else { letters.to_uppercase() }
-}
-
 pub fn tint(s: &str) -> Color {
     // the palette's tint hues (rose, sky, mint, amber): Theme.tint-bg/-fg turn them into avatar pairs
     const P: [u32; 4] = [0xf0577a, 0x60a5fa, 0x34d399, 0xfbbf24];
@@ -542,24 +537,24 @@ pub fn thread_when(received_at: &Value) -> String {
 pub fn recent_when(received_at: &Value) -> String {
     let Some(t) = parse_time(received_at) else { return String::new() };
     let today = Local::now().date_naive();
-    let loc = crate::settings::date_locale();
-    if t.date_naive() == today { "Today".into() } else { t.format(&crate::settings::date_pattern(&loc, t.year() != today.year(), false)).to_string() }
+    if t.date_naive() == today { "Today".into() } else { crate::cal_fmt::DateFmt::current().date_near(t.date_naive(), today.year()) }
 }
 
 fn time_label_with(t: &DateTime<Local>, lp: &ListPrefs) -> String {
-    let hm = t.format(crate::settings::clock_pattern(lp.h12)).to_string();
-    let short = || t.format(&crate::settings::date_pattern(&lp.date_locale, false, false)).to_string();
+    let fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&lp.date_locale), lp.h12);
+    let hm = || fmt.time(t.naive_local());
+    let short = || fmt.day_month(t.date_naive());
     let days = (Local::now().date_naive() - t.date_naive()).num_days();
     match lp.date_format.as_str() {
         "relative" => match days {
-            0 => hm,
+            0 => hm(),
             1 => "Yesterday".into(),
             2..=6 => format!("{days} days ago"),
             _ => short(),
         },
-        "full" => format!("{} {hm}", t.format(crate::settings::numeric_date_pattern(&lp.date_locale))),
+        "full" => fmt.numeric_stamp(t.naive_local()),
         // the mockups' list: the time today, "Yesterday", then the weekday, then the date
-        _ => match days { 0 => hm, 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => short() },
+        _ => match days { 0 => hm(), 1 => "Yesterday".into(), 2..=6 => t.format("%a").to_string(), _ => short() },
     }
 }
 
@@ -789,7 +784,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     // a search hit: the server's highlighted subject and preview (SearchSnippet/get)
     let hl = crate::search_ui::styled(&id, subject, &preview_clean);
     Mail {
-        initials: initials(&s),
+        initials: crate::app::initials(&s),
         color: tint(&s),
         sender: s,
         subject: subject.into(),
@@ -1082,6 +1077,27 @@ fn starred_filter() -> Value {
 /// Whether a folder id is a view over several mailboxes (Starred, Scheduled, All inboxes).
 pub fn is_virtual_folder(id: &str) -> bool { id.starts_with("__") || id == crate::unified::FOLDER_ID }
 
+/// The "folder" a conversation card's action runs from (v29-thread): none of its own, so every
+/// message acts from the role of its own mailboxes (`message_role`), never from the folder the
+/// conversation was opened in (a card from the Inbox in a thread opened from Trash moves to
+/// Trash; it is not deleted for good).
+pub const CONV: &str = "__conv";
+
+thread_local! {
+    /// The open conversation's messages (the thread list: ids and mailboxes), for the roles of
+    /// cards that are not rows of the list.
+    static CONV_MSGS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The reader opened (or refreshed) a conversation: its messages, for `message_role`.
+pub fn set_conv_messages(v: Vec<Value>) { CONV_MSGS.with(|c| *c.borrow_mut() = v); }
+
+/// A message of the open conversation by id (a list row or not).
+pub fn conv_message(id: &str) -> Option<Value> {
+    let real = crate::unified::real_id(id);
+    CONV_MSGS.with(|c| c.borrow().iter().find(|m| m["id"] == id || m["id"] == real).cloned())
+}
+
 /// The role an action on `ids` acts from: the open folder's, or in a view over several
 /// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
 pub fn acting_role(folder: &str, ids: &[String]) -> String {
@@ -1094,7 +1110,7 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// The role a message acts from: "trash" or "junk" only when that is the one mailbox it is in,
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
-    let Some(m) = email(id) else { return String::new() };
+    let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
     let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default();
     roles_role(&roles)
 }
@@ -1121,8 +1137,40 @@ pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod role_tests {
-    use super::{confirm_groups, roles_role, CONFIRM_BULK};
+    use super::{acting_role, confirm_groups, delete_destroys, role_groups, roles_role, set_conv_messages, BOXES, CONFIRM_BULK, CONFIRM_PAUSE, CONV};
+    use serde_json::json;
+
+    /// The Opus review's data-loss case: a conversation opened from Trash, Delete on its Inbox
+    /// card. The card acts from its own mailbox: it goes to Trash, it is not destroyed.
+    #[test]
+    fn a_card_acts_from_its_own_mailbox_not_the_folder_shown() {
+        BOXES.with(|b| b.borrow_mut().list = vec![json!({"id": "mb-in", "role": "inbox"}), json!({"id": "mb-tr", "role": "trash"}), json!({"id": "mb-jk", "role": "junk"})]);
+        set_conv_messages(vec![
+            json!({"id": "c-in", "mailboxIds": {"mb-in": true}}),
+            json!({"id": "c-tr", "mailboxIds": {"mb-tr": true}}),
+            json!({"id": "c-jk", "mailboxIds": {"mb-jk": true}}),
+        ]);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(acting_role(CONV, &ids(&["c-in"])), "inbox");
+        assert!(!delete_destroys(&acting_role(CONV, &ids(&["c-in"]))));
+        // a card that is in Trash is deleted for good, as in Trash itself; one in Junk acts from Junk
+        assert_eq!(acting_role(CONV, &ids(&["c-tr"])), "trash");
+        assert!(delete_destroys(&acting_role(CONV, &ids(&["c-tr"]))));
+        assert_eq!(acting_role(CONV, &ids(&["c-jk"])), "junk");
+        assert_eq!(role_groups(CONV, &ids(&["c-in", "c-tr", "c-jk"])).len(), 3);
+        // the folder shown never decides: Trash's role is not the card's
+        assert_eq!(acting_role("mb-tr", &ids(&["c-in"])), "trash");
+        // a card the conversation does not know acts as from a folder of the user's own (never destroyed)
+        assert_eq!(acting_role(CONV, &ids(&["nope"])), "");
+        set_conv_messages(Vec::new());
+        BOXES.with(|b| b.borrow_mut().list.clear());
+    }
+
     fn g(role: &str, ids: &[&str]) -> (String, Vec<String>) { (role.into(), ids.iter().map(|s| s.to_string()).collect()) }
+
+    fn after_double_click_pause() {
+        CONFIRM_BULK.with(|x| x.borrow_mut().as_mut().unwrap().0 -= CONFIRM_PAUSE);
+    }
 
     #[test]
     fn a_mixed_delete_that_destroys_asks_once_whatever_the_count() {
@@ -1130,6 +1178,7 @@ mod role_tests {
             CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
             let q = confirm_groups(&groups, "delete").unwrap_err();
             assert!(q.contains("for good") && q.contains("to Trash"), "{q}");
+            after_double_click_pause();
             // the second press goes through, once for the whole selection
             assert!(confirm_groups(&groups, "delete").is_ok());
             // and the arm is spent: the next delete asks again
@@ -1143,14 +1192,30 @@ mod role_tests {
         use super::confirm_action;
         let ids = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
-        assert!(confirm_action(&ids(&["a", "b"]), "delete", false).is_err());
+        assert!(confirm_action(&ids(&["a", "b"]), "delete", true).is_err());
         // another selection asks anew (and arms for itself)
-        assert!(confirm_action(&ids(&["a", "c"]), "delete", false).is_err());
-        assert!(confirm_action(&ids(&["c", "a"]), "delete", false).is_ok(), "the same selection, in any order");
+        assert!(confirm_action(&ids(&["a", "c"]), "delete", true).is_err());
+        after_double_click_pause();
+        assert!(confirm_action(&ids(&["c", "a"]), "delete", true).is_ok(), "the same selection, in any order");
         // a single delete for good asks too
         assert!(confirm_action(&ids(&["a"]), "delete", true).unwrap_err().contains("for good"));
+        after_double_click_pause();
         assert!(confirm_action(&ids(&["a"]), "delete", true).is_ok());
         assert!(confirm_action(&ids(&["a"]), "delete", false).is_ok(), "a single move to Trash does not ask");
+        CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_fast_second_delete_does_not_confirm_or_restart_the_wait() {
+        use super::{ask_once_at, CONFIRM_WINDOW};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let ask = |now| ask_once_at("delete:test", true, now, || "ask".into());
+        assert!(ask(start).is_err());
+        assert!(ask(start + Duration::from_millis(200)).is_err());
+        assert!(ask(start + CONFIRM_PAUSE).is_ok());
+        assert!(ask(start + CONFIRM_PAUSE).is_err());
+        assert!(ask(start + CONFIRM_PAUSE + CONFIRM_WINDOW).is_err());
         CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
     }
 
@@ -1644,39 +1709,36 @@ pub fn mark_phishing_local(id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"][crate::phish::KEYWORD] = json!(true));
 }
 
-/// Ask once before deleting or archiving: a second request within this time goes ahead.
+/// A separate press before the permanent delete question expires.
 const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
+const CONFIRM_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
 // The armed question: when it was asked, and of what (the action and the selection's ids).
 thread_local! { static CONFIRM_BULK: std::cell::RefCell<Option<(std::time::Instant, String)>> = const { std::cell::RefCell::new(None) }; }
+
+pub fn permanent_delete_armed() -> bool { CONFIRM_BULK.with(|x| x.borrow().is_some()) }
+
+pub fn cancel_permanent_delete() { CONFIRM_BULK.with(|x| *x.borrow_mut() = None); }
 
 /// Put text on the clipboard (platform layer).
 pub fn copy_to_clipboard(text: &str) -> bool {
     crate::platform::copy_text(text)
 }
 
-/// Whether a delete asks first: always with Settings > Accessibility > Confirm before deleting;
-/// with confirmBulkDelete (on by default) for several messages and for any delete for good.
-/// Both off: no delete asks.
-fn delete_asks(n: usize, destroys: bool) -> bool {
-    crate::a11y::A11y::load().confirm_delete || (crate::settings::bool_pref("confirmBulkDelete", true) && (n > 1 || destroys))
-}
-
-/// confirmBulkDelete (several messages, or any delete for good), and Settings > Accessibility >
-/// Confirm before deleting / archiving (also single messages): asks once for the whole
-/// selection `ids` (Press ... again). `destroys`: the delete is for good. Ok: go ahead now;
-/// Err: the question to show.
-pub fn confirm_action(ids: &[String], action: &str, destroys: bool) -> Result<(), String> {
-    let n = ids.len();
-    let ask = match action {
-        "delete" => delete_asks(n, destroys),
+/// Whether a reversible mail action opens the ordinary confirmation dialog.
+pub fn ordinary_action_asks(action: &str, n: usize) -> bool {
+    match action {
+        "delete" => crate::a11y::A11y::load().confirm_delete || (n > 1 && crate::settings::bool_pref("confirmBulkDelete", true)),
         "archive" => crate::a11y::A11y::load().confirm_archive,
         _ => false,
-    };
-    let what = if n > 1 { format!("{n} messages") } else { "this message".into() };
-    let (verb, key) = if action == "archive" { ("Archive", "Archive") } else { ("Delete", "Delete") };
-    let good = if action == "delete" && destroys { " for good" } else { "" };
-    ask_once(&arm_key(action, ids), ask, || format!("{verb} {what}{good}? Press {key} again to confirm."))
+    }
+}
+
+/// A permanent delete always asks for a second press.
+pub fn confirm_action(ids: &[String], action: &str, destroys: bool) -> Result<(), String> {
+    let what = if ids.len() > 1 { format!("{} messages", ids.len()) } else { "this message".into() };
+    ask_once(&arm_key(action, ids), action == "delete" && destroys,
+        || format!("Delete {what} for good? Press Delete again to confirm."))
 }
 
 /// What a confirmation is about: the action and the selection, in any order.
@@ -1690,13 +1752,25 @@ fn arm_key(action: &str, ids: &[String]) -> String {
 /// the same selection comes again within CONFIRM_WINDOW (or when not asked). Anything else asks
 /// anew.
 fn ask_once(key: &str, ask: bool, question: impl FnOnce() -> String) -> Result<(), String> {
-    let armed = CONFIRM_BULK.with(|x| x.borrow().as_ref().is_some_and(|(t, k)| t.elapsed() < CONFIRM_WINDOW && k == key));
-    if ask && !armed {
-        CONFIRM_BULK.with(|x| *x.borrow_mut() = Some((std::time::Instant::now(), key.to_string())));
-        return Err(question());
-    }
-    CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
-    Ok(())
+    ask_once_at(key, ask, std::time::Instant::now(), question)
+}
+
+fn ask_once_at(key: &str, ask: bool, now: std::time::Instant, question: impl FnOnce() -> String) -> Result<(), String> {
+    CONFIRM_BULK.with(|x| {
+        let mut arm = x.borrow_mut();
+        if ask {
+            match arm.as_ref().filter(|(t, k)| k == key && now.duration_since(*t) < CONFIRM_WINDOW) {
+                Some((t, _)) if now.duration_since(*t) < CONFIRM_PAUSE => return Err(question()),
+                Some(_) => {}
+                None => {
+                    *arm = Some((now, key.to_string()));
+                    return Err(question());
+                }
+            }
+        }
+        *arm = None;
+        Ok(())
+    })
 }
 
 /// Whether deleting from a folder of this role is for good (Trash; Junk with
@@ -1714,15 +1788,15 @@ pub fn confirm_groups(groups: &[(String, Vec<String>)], action: &str) -> Result<
     let ids: Vec<String> = groups.iter().flat_map(|g| g.1.iter().cloned()).collect();
     let n = ids.len();
     if action == "delete" {
-        let gone: usize = groups.iter().filter(|g| delete_destroys(&g.0)).map(|g| g.1.len()).sum();
+        let permanent: Vec<String> = groups.iter().filter(|g| delete_destroys(&g.0)).flat_map(|g| g.1.iter().cloned()).collect();
+        let gone = permanent.len();
         if gone > 0 {
+            if gone == n { return confirm_action(&ids, action, true); }
             let moved = n - gone;
             let them = |k: usize| if k == 1 { "1 message".to_string() } else { format!("{k} messages") };
-            return ask_once(&arm_key(action, &ids), delete_asks(n, true), || if moved > 0 {
-                format!("Delete {} for good and move {moved} to Trash? Press Delete again to confirm.", them(gone))
-            } else {
-                format!("Delete {} for good? Press Delete again to confirm.", them(gone))
-            });
+            let key = format!("{}|{}", arm_key(action, &ids), arm_key("permanent", &permanent));
+            return ask_once(&key, true,
+                || format!("Delete {} for good and move {moved} to Trash? Press Delete again to confirm.", them(gone)));
         }
     }
     confirm_action(&ids, action, false)
@@ -1769,10 +1843,8 @@ pub struct ApplyPlan {
 /// folder, `open` the open message, `selection` everything the user acted on (the next message
 /// to open skips all of it). UI thread.
 pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> ApplyPlan {
-    // in Trash delete is permanent; in Junk only with permanentlyDeleteJunk (Bulwark)
     let current_role = acting_role(folder, ids);
-    let junk_permanent = crate::settings::bool_pref("permanentlyDeleteJunk", false);
-    let permanent = action == "delete" && (current_role == "trash" || (current_role == "junk" && junk_permanent));
+    let permanent = action == "delete" && delete_destroys(&current_role);
     // rows of a shared/group account (unified inbox) go out with that account's id
     let shared = ids.first().and_then(|i| shared_account(i));
     let next_snapshot = next_after(open, selection);

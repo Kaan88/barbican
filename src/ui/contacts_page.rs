@@ -46,8 +46,7 @@ pub const COPY: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-
 
 /// A name as the avatar letters (the first letters of the first two words).
 pub fn initials_of(name: &str) -> String {
-    let w: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-    w.iter().flat_map(|c| c.to_uppercase()).collect()
+    crate::app::initials(name)
 }
 
 /// What the pointer can hit.
@@ -57,7 +56,6 @@ pub enum Hit {
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
     Email, Edit, More, Star, ShowAll, CopyLine(usize), WriteLine(usize),
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
-    ConfirmYes, ConfirmNo,
     DupMerge(usize), DupMergeAll,
     ImportAll, ImportSkip, ImportCancel,
     NameOk, NameCancel, NameField,
@@ -139,9 +137,6 @@ enum Side {
 enum Ent { Letter(String), Row(usize) }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Confirm { Contact(String, String), Group(String, String) }
-
-#[derive(Clone, Debug, PartialEq)]
 pub enum NameFor { NewGroup, Rename(String) }
 
 /// Where the keyboard is inside the page.
@@ -193,7 +188,6 @@ pub struct Page {
     pub group_add: FramedField,
     pub group_add_input: FieldInput,
     suggest_at: usize,
-    pub confirm: Option<Confirm>,
     /// Shown instead of the list: nothing loaded yet, no contacts.
     pub note: Option<String>,
     /// The contacts are on their way: the list shows its skeleton (`skel`: its phase once the load
@@ -242,7 +236,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
             name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), suggest_at: 0,
-            confirm: None, note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -253,14 +247,13 @@ impl Page {
 
     /// Something of the page's own has the keyboard: the editor, the import review, the delete
     /// banner or a name being typed (a new or renamed group). Its menus are the window's.
-    pub fn popup_open(&self) -> bool { !matches!(self.mode, Mode::View) || self.confirm.is_some() || self.name_edit.is_some() }
+    pub fn popup_open(&self) -> bool { !matches!(self.mode, Mode::View) || self.name_edit.is_some() }
     pub fn filter(&self) -> String { contacts::current_filter() }
 
     // ---------------- data ----------------
 
     /// Reads the held contacts again: the sidebar, the list, the open detail.
     pub fn refresh(&mut self) {
-        self.confirm = None;
         self.build_side();
         self.rows = contacts::contact_rows();
         self.favs = contacts::cards().iter().filter(|c| contacts::is_favourite(c)).filter_map(|c| c["id"].as_str().map(String::from)).collect();
@@ -362,7 +355,6 @@ impl Page {
 
     /// Opens a sidebar row: a filter, a group's page, the duplicates, or the import.
     fn open_side(&mut self, i: usize) -> Act {
-        self.confirm = None;
         match self.side.get(i).cloned() {
             Some(Side::Row { filter, .. }) => {
                 if let Mode::Edit(_) = self.mode { self.mode = Mode::View; }
@@ -400,7 +392,6 @@ impl Page {
     pub fn select(&mut self, id: &str) {
         self.sel = Some(id.to_string());
         self.group = None;
-        self.confirm = None;
         self.detail_scroll = 0.0;
         if let Mode::Edit(_) = self.mode { self.mode = Mode::View; }
         self.load_detail();
@@ -430,7 +421,6 @@ impl Page {
     // ---------------- editor entry points ----------------
 
     pub fn start_new(&mut self) {
-        self.confirm = None;
         self.mode = Mode::Edit(Box::new(Editor::new(None)));
         self.kb = Kb::List;
     }
@@ -445,11 +435,10 @@ impl Page {
         let Some(id) = self.sel.clone() else { return };
         if self.group.is_some() { return; }
         let Some(c) = contacts::card(&id) else { return };
-        self.confirm = None;
         self.mode = Mode::Edit(Box::new(Editor::new(Some(&c))));
     }
 
-    pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); self.confirm = None; }
+    pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); }
 
     pub fn close_editor(&mut self) { if self.editing() { self.mode = Mode::View; } }
 
@@ -479,9 +468,9 @@ impl Page {
             MenuCmd::ExportShown => Act::Export(None),
             MenuCmd::ExportOne(id) => Act::Export(Some(id)),
             MenuCmd::EditContact(id) => { self.select(&id); self.start_edit(); Act::Redraw }
-            MenuCmd::DeleteContact(id) => { let n = contacts::card(&id).map(|c| contacts::display_name(&c)).unwrap_or_default(); self.confirm = Some(Confirm::Contact(id, n)); Act::Redraw }
+            MenuCmd::DeleteContact(id) => Act::Delete(id),
             MenuCmd::InGroup { contact, group, on } => Act::Member { group, contact, on },
-            MenuCmd::DeleteGroup(id) => { let n = contacts::group_name(&id); self.confirm = Some(Confirm::Group(id, n)); Act::Redraw }
+            MenuCmd::DeleteGroup(id) => Act::DeleteGroup(id),
             MenuCmd::RenameGroup(id) => { self.begin_name(NameFor::Rename(id)); Act::Redraw }
             MenuCmd::Kind(i, k) => { if let Mode::Edit(ed) = &mut self.mode { ed.set_kind(i, k); } Act::Redraw }
             MenuCmd::Book(b) => { if let Mode::Edit(ed) = &mut self.mode { ed.book = Some(b); } Act::Redraw }
@@ -583,7 +572,8 @@ impl Page {
             Hit::SortBtn => "Sort",
             Hit::MoreBtn => "More actions",
             Hit::SearchClear => "Clear the search",
-            Hit::Star => "Favourite",
+            Hit::Star if self.detail.as_ref().is_some_and(|d| d.fav) => "Unstar",
+            Hit::Star => "Star",
             Hit::More | Hit::GroupMore => "More actions",
             Hit::SidePlus(_) => "New group",
             Hit::CopyLine(_) => "Copy",
@@ -650,12 +640,6 @@ impl Page {
                 None => Act::None,
             },
             Hit::Suggest(i) => self.add_suggested(i),
-            Hit::ConfirmYes => match self.confirm.take() {
-                Some(Confirm::Contact(id, _)) => Act::Delete(id),
-                Some(Confirm::Group(id, _)) => Act::DeleteGroup(id),
-                None => Act::None,
-            },
-            Hit::ConfirmNo => { self.confirm = None; Act::Redraw }
             Hit::DupMerge(n) => Act::Merge(Some(n)),
             Hit::DupMergeAll => Act::Merge(None),
             Hit::ImportAll => Act::ImportRun { skip: false },
@@ -807,14 +791,6 @@ impl Page {
 
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
         let _ = typed;
-        // a delete is confirmed by the buttons or Enter, and dropped by any other key
-        if let Some(c) = self.confirm.clone() {
-            return match name {
-                KeyName::Enter => { self.confirm = None; match c { Confirm::Contact(id, _) => Act::Delete(id), Confirm::Group(id, _) => Act::DeleteGroup(id) } }
-                KeyName::Escape => { self.confirm = None; Act::Redraw }
-                _ => { self.confirm = None; Act::Redraw }
-            };
-        }
         if let Mode::Edit(ed) = &mut self.mode {
             return match name {
                 KeyName::Escape => { self.mode = Mode::View; Act::Redraw }
@@ -864,7 +840,7 @@ impl Page {
             KeyName::PageUp if n > 0 => { let i = self.sel_row().map(|i| i.saturating_sub(8)).unwrap_or(0); go(self, i) }
             KeyName::Enter => { if self.group.is_none() && self.sel.is_some() { self.start_edit(); Act::Redraw } else { Act::None } }
             KeyName::Delete => {
-                if let (Some(d), None) = (&self.detail, &self.group) { self.confirm = Some(Confirm::Contact(d.id.clone(), d.name.clone())); Act::Redraw } else { Act::None }
+                if let (Some(d), None) = (&self.detail, &self.group) { Act::Delete(d.id.clone()) } else { Act::None }
             }
             KeyName::Char('/') => { self.kb = Kb::Search; Act::Redraw }
             KeyName::F(5) => Act::Refetch,
@@ -1047,21 +1023,6 @@ impl Page {
             p.restore(clip);
             return;
         }
-        if let Some(c) = self.confirm.clone() {
-            let (what, name) = match &c { Confirm::Contact(_, n) => ("contact", n.clone()), Confirm::Group(_, n) => ("group", n.clone()) };
-            let bar = Rect::new(x, y - 8.0, w, 44.0);
-            p.frame(bar, 6.0, pal.warn_bg, pal.warn);
-            p.text(Face::Ui, text, bar.x + 14.0, bar.cy(), &format!("Delete the {what} {name}? Enter confirms."), pal.text, bar.w - 220.0);
-            let dw = button::width(p, "Delete", button::Kind::Destructive);
-            let cw = button::width(p, "Cancel", button::Kind::Secondary);
-            let dr = Rect::new(bar.right() - 8.0 - dw, bar.cy() - 14.0, dw, 28.0);
-            let cr = Rect::new(dr.x - 6.0 - cw, dr.y, cw, 28.0);
-            button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, self.look(Hit::ConfirmNo));
-            button::draw(p, &pal, dr, "Delete", button::Kind::Destructive, self.look(Hit::ConfirmYes));
-            self.hits.push((Hit::ConfirmNo, cr));
-            self.hits.push((Hit::ConfirmYes, dr));
-            y += 52.0;
-        }
         if self.name_edit.is_some() {
             let label = if matches!(self.name_edit, Some((NameFor::Rename(_), ..))) { "Group name" } else { "New group" };
             p.text(Face::Ui, small, x, y + 16.0, label, pal.muted, 90.0);
@@ -1111,8 +1072,7 @@ impl Page {
         if let Some(Some(pic)) = self.photos.get_mut(&d.photo_key) {
             pic.draw(p, av, (av.w * 0.23).round(), 1.0);
         } else {
-            p.rbox(av, (av.w * 0.23).round(), cols.tile(&d.name));
-            p.text_center(Face::Semibold, 38.0, av, &initials_of(&d.name), [255, 255, 255]);
+            mlist::draw_tile(p, cols, av, &d.name, &initials_of(&d.name));
         }
         let tx = av.right() + 18.0;
         p.text(Face::Semibold, 24.0, tx, y + 18.0, &d.name, pal.text, x + w - tx);
@@ -1218,7 +1178,8 @@ impl Page {
     fn draw_card(&mut self, p: &mut Painter, cols: &Colours, r: Rect, title: &str, idx: &[usize], d: &Detail, m: &Metrics) -> f32 {
         let pal = cols.pal;
         let small = m.text_small;
-        let label_w = 60.0;
+        let label_w = idx.iter().map(|&i| p.measure(Face::Ui, small, &d.lines[i].label))
+            .fold(60.0_f32, f32::max).min((r.w * 0.4).max(60.0));
         let hs = Self::line_hs(d, idx);
         let total = Self::card_h(d, idx).max(r.h);
         let box_ = Rect::new(r.x, r.y, r.w, total);
@@ -1320,7 +1281,7 @@ impl Page {
                 let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);
                 if i == self.suggest_at.min(sug.len() - 1) || self.hover == Some(Hit::Suggest(i)) { p.rbox(rr, 5.0, pal.hover); }
                 let ink = if *member { pal.faint } else { pal.text };
-                mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name).chars().take(1).collect::<String>());
+                mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name));
                 p.text(Face::Ui, text, rr.x + 36.0, rr.cy(), name, ink, rr.w - 200.0);
                 let hint = if *member { "already in the group".to_string() } else { email.clone() };
                 p.text_right(Face::Ui, small, rr.right() - 8.0, rr.cy(), &hint, pal.muted);
@@ -1482,13 +1443,11 @@ mod tests {
     }
 
     #[test]
-    fn delete_asks_first() {
+    fn delete_requests_the_selected_contact() {
         load();
         let mut p = Page::new();
         p.refresh();
-        assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::Redraw);
-        assert!(p.confirm.is_some());
-        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Delete("c1".into()));
+        assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::Delete("c1".into()));
     }
 }
 

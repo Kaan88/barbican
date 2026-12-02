@@ -1,0 +1,22 @@
+mock = "consistency-states"
+theme = "light"
+demo = "mockups"
+steps = ["contacts open", "contacts select 8", "contacts delete", "sleep 0.6"]
+
+[[probe]]
+id = "4.1.delete-right"
+pkg = "4.1"
+kind = "present"
+rect = [735, 425, 825, 477]
+token = "--danger"
+ctol = 6
+min = 350
+
+[[probe]]
+id = "4.1.modal-footer"
+pkg = "4.1"
+kind = "present"
+rect = [445, 425, 515, 463]
+token = "--dialog-footer-fill"
+ctol = 3
+min = 900

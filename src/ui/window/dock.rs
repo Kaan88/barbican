@@ -449,8 +449,12 @@ impl Shell {
     }
 
     /// Discard: the recovered drafts are dropped for good.
-    fn recovery_discard(&mut self, cx: &mut Cx<'_, Msg>) {
-        for e in std::mem::take(&mut self.dock.recovered) { crate::recovery::remove(&e.id); }
+    pub(super) fn recovery_discard(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String]) {
+        self.dock.recovered.retain(|e| {
+            if !ids.contains(&e.id) { return true; }
+            crate::recovery::remove(&e.id);
+            false
+        });
         self.status = "Recovered drafts discarded.".into();
         cx.request_redraw_all();
     }
@@ -511,7 +515,8 @@ impl Shell {
                         DockHit::Chip(id) => self.resume(cx, id),
                         DockHit::Close(id) => self.dock_close(cx, id),
                         DockHit::Restore => self.recovery_restore(cx),
-                        DockHit::Discard => self.recovery_discard(cx),
+                        DockHit::Discard => self.ask_open(super::folder_menu::Ask::Recovered(
+                            self.dock.recovered.iter().map(|e| e.id.clone()).collect())),
                     }
                 }
                 cx.request_redraw_all();

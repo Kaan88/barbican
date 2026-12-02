@@ -1170,13 +1170,16 @@ fn hairline(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32) {
     p.fill(Rect::new(x, y, w, 1.0), pal.line);
 }
 
-/// A round avatar tile with the name's first letter (kit `.av` in a `.token`).
-/// High contrast: the palette's accent and its ink instead of the tile colours.
+/// The same avatar as Mail, at chip size. A From label may also contain the address.
 fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str, hc: bool) {
-    let (fill, ink) = if hc { (cols.pal.accent, cols.pal.on_accent) } else { (cols.tile(name), [255, 255, 255]) };
-    p.rbox(r, r.w / 2.0, fill);
-    let letter: String = name.trim().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    p.text_center(Face::Semibold, (r.w * 0.56).round(), r, &letter, ink);
+    let name = name.split_once(" <").map_or(name, |(n, _)| n).trim();
+    let letters = crate::app::initials(name);
+    if hc {
+        p.rbox(r, (r.w * 0.23).round(), cols.pal.accent);
+        p.text_center(Face::Semibold, (r.w * 0.47).round(), r, &letters, cols.pal.on_accent);
+    } else {
+        super::list::draw_tile(p, cols, r, name, &letters);
+    }
 }
 
 /// The body's least height: the header rows scroll before it shrinks further.

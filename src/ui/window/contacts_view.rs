@@ -247,10 +247,10 @@ impl Shell {
             Act::ImportRun { skip } => self.contacts_import_run(cx, skip),
             Act::Export(id) => self.contacts_export(cx, id),
             Act::Save(j) => { let j = *j; self.contacts_save(cx, j.id, j.orig, j.form, j.fields, j.photo, j.book, j.groups) }
-            Act::Delete(id) => self.contacts_delete(cx, id),
+            Act::Delete(id) => self.ask_open(super::folder_menu::Ask::Contact(id)),
             Act::NewGroup(name) => self.contacts_group_new(cx, name),
             Act::RenameGroup(id, name) => self.contacts_group_rename(cx, id, name),
-            Act::DeleteGroup(id) => self.contacts_delete_group(cx, id),
+            Act::DeleteGroup(id) => self.ask_open(super::folder_menu::Ask::Group(id)),
             Act::Member { group, contact, on } => self.contacts_member(cx, group, contact, on),
             Act::Merge(n) => self.contacts_merge(cx, n),
         }
@@ -345,7 +345,7 @@ impl Shell {
 
     fn contacts_close_editor(&mut self) { if let Some(p) = self.contacts.page.as_mut() { p.close_editor(); } }
 
-    fn contacts_delete(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
+    pub(super) fn contacts_delete(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
         let name = contacts::card(&id).map(|c| contacts::display_name(&c)).unwrap_or_default();
         let said = format!("Deleted {name}");
         match self.live() {
@@ -408,7 +408,7 @@ impl Shell {
         }
     }
 
-    fn contacts_delete_group(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
+    pub(super) fn contacts_delete_group(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
         let said = format!("Deleted the group {}", contacts::group_name(&id));
         if self.contacts.page.as_ref().is_some_and(|p| p.group.as_deref() == Some(id.as_str())) {
             contacts::set_filter("");
@@ -581,6 +581,13 @@ impl Shell {
             self.open_contacts();
             cx.request_redraw_all();
         }
+        if sub == "confirm" {
+            if !matches!(self.fm.ask, Some(super::folder_menu::Ask::Contact(_) | super::folder_menu::Ask::Group(_))) {
+                return "error no contact confirmation".into();
+            }
+            self.ask_answer(cx, true);
+            return "ok".into();
+        }
         let Some(page) = self.contacts.page.as_mut() else { return "error no page".into() };
         let n = arg.split_whitespace().next().and_then(|v| v.parse::<usize>().ok());
         let act = match sub {
@@ -605,7 +612,6 @@ impl Shell {
             }
             "add" => { if let cp::Mode::Edit(ed) = &mut page.mode { ed.add(arg); } Act::Redraw }
             "delete" => page.key(&KeyName::Delete, Mods::default(), None),
-            "confirm" => page.key(&KeyName::Enter, Mods::default(), None),
             "search" => {
                 page.search.field_mut().set_text(arg);
                 contacts::search(arg);
@@ -838,7 +844,7 @@ impl Shell {
     /// The star: the favourite keyword goes on or off the card.
     fn contacts_favourite(&mut self, cx: &mut Cx<'_, Msg>, id: String, on: bool) {
         let Some(card) = contacts::card(&id) else { return };
-        let said = format!("{} {} favourites", contacts::display_name(&card), if on { "added to" } else { "removed from" });
+        let said = format!("{} {}", if on { "Starred" } else { "Unstarred" }, contacts::display_name(&card));
         match self.live() {
             Some(c) => {
                 std::thread::spawn(move || {

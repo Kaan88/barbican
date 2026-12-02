@@ -90,6 +90,12 @@ pub(super) fn learn_style(s: &Sent) {
 pub struct DemoOut {
     pub sent: Vec<String>,
     pub drafts: u32,
+    /// Replies the demo sent into a conversation (as the server's Sent copies), and the
+    /// messages deleted from a conversation card.
+    pub thread: Vec<serde_json::Value>,
+    pub gone: std::collections::HashSet<String>,
+    /// For each line of `sent`: whether it joined a conversation (an undo takes it out again).
+    pub joined: Vec<bool>,
 }
 
 /// The composer's window state that outlives one composer.
@@ -170,7 +176,7 @@ impl Shell {
         let head = composer::InlineHead {
             name: crate::mail::sender(m),
             preview: m["preview"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
-            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", crate::settings::date_pattern(&crate::settings::date_locale(), false, false), crate::settings::clock_pattern(crate::settings::h12()))).to_string()).unwrap_or_default(),
+            when: crate::mail::parse_time(&m["receivedAt"]).map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), false, false)).unwrap_or_default(),
         };
         self.open_composer(cx, kind.label(), &of, o, true);
         if let Some(k) = self.composer.as_mut() {
@@ -378,14 +384,14 @@ impl Shell {
                         match ids {
                             Ok(ids) if ids.is_empty() => {
                                 sh.comp.ids_pending = None;
-                                if let Some(k) = sh.composer.as_mut() { k.note = "The server has no sending identity for this account: set one up before sending.".into(); k.note_error = true; }
+                                if let Some(k) = sh.composer.as_mut() { k.note = "Set up a sending address for this account before sending.".into(); k.note_error = true; }
                             }
                             Ok(ids) => { sh.comp.ids_pending = None; sh.identities_loaded(cx, &login, &base, &ids, &reply) }
                             Err(e) => {
                                 // not loading any more: the From row says why there is no sender
                                 sh.comp.ids_pending = None;
                                 sh.comp.ids_error = Some(e.to_string());
-                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read your sending identities: {e}"); k.note_error = true; }
+                                if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not load your sending addresses: {e}"); k.note_error = true; }
                             }
                         }
                         cx.request_redraw_all();
@@ -763,8 +769,10 @@ impl Shell {
             CPart::Send => self.compose_send(cx, None),
             CPart::Close => self.compose_close(cx),
             CPart::Discard => {
-                let now = std::time::Instant::now();
-                if self.composer.as_mut().is_some_and(|k| k.arm_discard(now)) { self.compose_discard(cx); }
+                if let Some(k) = &self.composer {
+                    if k.is_blank() { self.compose_discard(cx); }
+                    else { self.ask_open(super::folder_menu::Ask::Draft(crate::autosave::gen())); }
+                }
             }
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
@@ -869,7 +877,7 @@ impl Shell {
             items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
-        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit identities and signatures").icon(icons::GEAR).into());
+        items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit addresses and signatures").icon(icons::GEAR).into());
         items
     }
 
@@ -935,7 +943,7 @@ impl Shell {
                 None => {
                     let why = match &self.comp.ids_error {
                         Some(e) => format!("Could not read your sending addresses: {e}"),
-                        None => "The server has no sending identity for this account: set one up before sending.".into(),
+                        None => "Set up a sending address for this account before sending.".into(),
                     };
                     if let Some(k) = self.composer.as_mut() { k.note = why; k.note_error = true; }
                 }
@@ -1006,6 +1014,11 @@ impl Shell {
                     Session::Demo { .. } => {
                         let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
                         self.demo_out.sent.push(line);
+                        // a reply joins the open conversation (`window/thread_web.rs`)
+                        let before = self.demo_out.thread.len();
+                        self.conv_demo_sent(&o);
+                        let joined = self.demo_out.thread.len() > before;
+                        self.demo_out.joined.push(joined);
                         let sub = (delay > 0 && at.is_none()).then(|| "demo-submission".to_string());
                         self.sent(cx, gen, seq, Ok(sub), delay, at, snap);
                     }
@@ -1046,6 +1059,8 @@ impl Shell {
                     _ => { learn_style(&snap); self.status = SENT_LINE.into() }
                 }
                 if self.demo { self.status = format!("Demo: {}", self.status); }
+                // the open conversation shows the reply in place
+                self.conv_after_send(cx);
             }
             Err(e) => {
                 match self.composer.as_mut().filter(|_| ours) {
@@ -1120,6 +1135,10 @@ impl Shell {
             Session::Restoring | Session::SignIn(_) => {}
             Session::Demo { .. } => {
                 self.demo_out.sent.pop();
+                // the reply leaves the conversation it joined
+                if self.demo_out.joined.pop() == Some(true) {
+                    if let Some(m) = self.demo_out.thread.pop() { if let Some(i) = m["id"].as_str() { self.demo_out.gone.insert(i.to_string()); } }
+                }
                 self.undone(cx, Ok(None), u);
             }
         }
@@ -1132,6 +1151,8 @@ impl Shell {
         match r {
             Ok(draft) => {
                 self.status = "Sending undone.".into();
+                // the reply leaves the open conversation again
+                self.conv_after_send(cx);
                 let mut o = compose::Opening::default();
                 [o.to, o.cc, o.bcc, o.subject] = u.fields.clone();
                 if self.composer.is_some() {

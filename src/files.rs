@@ -219,11 +219,6 @@ fn set_prefs_list(name: &str, v: &[String]) {
     let _ = std::fs::write(crate::config_dir().join("files.json"), l.to_string());
 }
 
-/// The time part of a date, following the timeFormat setting (12h or 24h).
-fn clock() -> &'static str {
-    if crate::settings::str_pref("timeFormat", "24h") == "12h" { "%-I:%M %p" } else { "%H:%M" }
-}
-
 /// The sidebar's lists of nodes from anywhere in the drive, used as a folder on screen (`cwd`).
 pub const RECENT_LOC: &str = "@recent";
 pub const STARRED_LOC: &str = "@starred";
@@ -449,9 +444,10 @@ pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::
         // in the trash the date is when an item was deleted (Bulwark displayResources)
         let entries: Vec<crate::files_view::Entry> = all.iter().map(|n| crate::files_view::entry(n, trashed.iter().find(|t| key(&t.0) == key(n)).and_then(|t| t.2))).collect();
         let rows: Vec<&Value> = crate::files_view::arrange(&entries, fs.show_hidden, query, sort.0, sort.1).into_iter().map(|i| all[i]).collect();
-        let ck = clock();
+        let fmt = crate::cal_fmt::DateFmt::current();
         let deleted_at = |n: &Value| trashed.iter().find(|t| key(&t.0) == key(n)).and_then(|t| t.2)
-            .and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.with_timezone(&chrono::Local).format(&format!("Deleted {} {ck}", crate::settings::date_pattern(&crate::settings::date_locale(), true, false))).to_string());
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|t| format!("Deleted {}", fmt.stamp(t.with_timezone(&chrono::Local).naive_local(), true, false)));
         let cut: Vec<String> = s.clipboard.as_ref().filter(|c| c.1).map(|c| c.0.clone()).unwrap_or_default();
         let out: Vec<FileRow> = rows.iter().map(|n| FileRow {
             trashed: in_trash,
@@ -459,7 +455,8 @@ pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::
             name: n["name"].as_str().unwrap_or("").into(),
             folder: is_dir(n),
             size: if is_dir(n) { "".into() } else { crate::human_size(n["size"].as_u64().unwrap_or(0)) },
-            modified: deleted_at(n).or_else(|| n["modified"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(&format!("{} {ck}", crate::settings::date_pattern(&crate::settings::date_locale(), true, false))).to_string())).unwrap_or_default(),
+            modified: deleted_at(n).or_else(|| crate::mail::parse_time(&n["modified"])
+                .map(|t| fmt.stamp(t.naive_local(), true, false))).unwrap_or_default(),
             renaming: s.rename.as_deref() == Some(key(n).as_str()),
             starred: favs.contains(&key(n)),
             shared: n["shareWith"].as_object().is_some_and(|m| !m.is_empty()) || shared(n),
@@ -582,7 +579,8 @@ pub fn location(k: &str) -> String {
 
 /// A node's created time as the details panel writes it ("23 Nov 2026"), and how many it is shared with.
 pub fn created_of(k: &str) -> String {
-    node(k).and_then(|n| n["created"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(&crate::settings::date_pattern(&crate::settings::date_locale(), true, false)).to_string())).unwrap_or_default()
+    node(k).and_then(|n| crate::mail::parse_time(&n["created"]))
+        .map(|t| crate::cal_fmt::DateFmt::current().date(t.date_naive())).unwrap_or_default()
 }
 
 pub fn shared_with(k: &str) -> usize {

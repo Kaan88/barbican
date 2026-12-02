@@ -1293,6 +1293,79 @@ Owner's report on the real account (briefs/owner-v29 10-14).
 - Live check (local Stalwart as alice, throwaway profile under a scratch APPDATA, settings sync off, Remember me off; 14 messages imported with Email/import, two of them HTML with an inline image without width/height, four arrivals imported while the app ran; nothing sent): 16/16 pass: new mail at the top slides in (scroll 0, first row, reader kept), two arrivals 120 ms apart both show at the top, scrolled down the same row stays on top (scroll 400 -> 478), the HTML message shows with its picture and the text under it already in place (no reflow in the strip), fast switching between two HTML messages ends revealed, right-click opens nothing and retargets with the menu open, avatar clicks check in place with the reader unchanged and Escape goes back; all imported messages destroyed, folder counts identical before and after, the window never came to the front. Strips: review/img/v29-list/live-*.png.
 - Not verified: real mouse right-clicks (automation `rclick`). Known: Files still select on right-click.
 
+## v29-consist: confirmations, formatting and consistency (2026-12-02)
+
+Design review §4 and fix-list 7–8, with the Settings, Mail search and Contacts follow-ups.
+Baseline: `3f07527` (v29-list). The toolkit pin that later advanced on `origin/main` is a separate lane.
+
+- 4.1–4.2: ordinary confirmations share the dimmed card and a bottom-right footer, with Cancel
+  before the named action. Mail uses the existing confirmation preferences and Undo for reversible
+  actions; Files Trash asks and supports Restore. Permanent Mail and Files deletion still needs a
+  second Delete; Enter on a Send warning returns to editing. Side panels save on change. Contacts,
+  the Files attachment picker and Settings text editors use explicit Save or Attach. The picker
+  disables Attach until a file is selected. Sieve Save validates and activates the script; a failed
+  save keeps the text available for correction. The composer's Send stays in place.
+- 4.3–4.6: Mail, Files, Contacts and Calendar display dates through `cal_fmt` with General's region
+  and time preferences and en dashes for ranges. Avatars share the rounded-square shape, initials
+  rule and display-name colour. Use British spelling, Spam / Report spam / Not spam, Star / Unstar /
+  Starred, and Search filters in Mail versus Rules in Settings. Ctrl+Shift+F opens Search filters
+  even with a message selected; Ctrl+F retains its context and Ctrl+N opens a new Calendar event.
+- 4.7–4.9: Mail's in-place checks were already present; Files keeps its checkbox column and
+  Contacts its single selection. The command palette dims the window like the shortcuts sheet.
+  Mail and Files use the same quota units. The whole-view motion redesign is deferred.
+- Settings shows a no-match state and inline empty states for Rules, Script and Recovery; Settings
+  and Contacts have one search field each. Mail's no-results state offers Include Spam and Trash
+  and Clear filters with an empty reader. Contacts detail labels fit longer phone types, and the
+  editor presents partial birthdays as dates.
+- Already at baseline: Mail Undo, tooltips and shortcuts-sheet layout, parked drafts, toast
+  placement, consolidated Settings, Calendar Tasks, RSVP and overlap, and Mail check-in-place.
+- Evidence: `../review/img/v29-consist/{before,after}/report.md`; 52 light/dark scenes, from 34/52
+  (273/297 probes) at baseline to 52/52 (297/297). `compare/` holds paired screenshots; `behaviour/`
+  under each side captures the keyboard and confirmation checks. Both apps stayed in the
+  background on isolated demo profiles. Live server writes were not verified.
+- Toolkit request: an inline, read-only empty-state row in `Form` so Settings can use it directly.
+
+### Review follow-up
+
+- Ctrl+Shift+G forwards with single-key shortcuts off, including when the HTML reader has focus.
+- Shared confirmations show the focused button; Tab, Shift+Tab and arrows move focus,
+  Enter or Space activates it and Escape cancels. Only reversible mail and file actions default
+  to the action. Recovered drafts and Empty Trash/Spam default to Cancel. Settings resets
+  and the simple delete rows use the same dialog; identity and security changes keep their
+  existing account and permission checks and their own confirmation.
+- A stale mail selection asks the user to review it; permanent mail deletion ignores double-clicks
+  and any second press within 300 ms. A Sieve save whose session changed unlocks only that editor
+  and retains the script. Widening a folder search adds Spam and Trash beside the open folder.
+- Merged `origin/main` at `d5bc9c0` with the toolkit pin, caret, admin and smart composer work,
+  and the owner-approved privacy checker support for the co-author trailer.
+- Merged `origin/main` at `85282f0`: shared confirmations now keep a card's own mailbox context,
+  and the repeat-key guard applies to both the reader page and expanded conversation cards.
+
+## v29-thread: conversations as cards in place, reply-all past a forward (v29-thread, 2026-12-02)
+
+Owner: the old view swapped the clicked message into the expanded slot at the bottom (the newest moved up as a row). Now as Gmail/Outlook/Apple Mail/Bulwark.
+- Model `ui/thread_view.rs` (pure, tested): `Conv` keeps the cards in `receivedAt` order and never reorders; `open` per card (several at once), `folded` per card. On open: newest non-draft + the list's message + unread expanded; `fold` folds every run of >= 3 collapsed cards after the first message except the run's last (owner's five: first, "2 more", one, newest). Collapsing never folds again (nothing above moves); a divider unfolds its run in place; Expand all / Collapse all clear folding. Keyboard: `step` walks lines (a divider is a stop), `activate` toggles / unfolds / opens a draft. Scroll math: `anchored`, `open_offset`, `reveal`, `between`.
+- Pane (`reader_pane.rs`): the conversation is laid out from `Conv::entries`; the list's message (`Conv::main`) keeps the reader's own body (banners, attachments, main page), every other expanded card has a `CardBody` (header, text with its own selection and quote pill, attachments, or a page slot `CardSlot`). Heights animate with `card_frac`/`row_frac` (content cut at the card edge, no cross-fade); the clicked card is anchored (`anchor`: index + px under the view top) so its header stays put while it and bodies above change; the first layout scrolls to the first unread (else the list's) card only when its header and 120 px would not show. `Part::Thread(i)` toggles, `ThreadMore(i)`, `CardReply(i)`, `CardMore(i)`, `CardQuote`, `CardAtt`, `CardImages`.
+- Window (`window/thread_web.rs`, new): `conv_open` from the thread list; card bodies through `msgload::fetch_for_open` (cache first) or the demo (`demo_mock::thread_body`); mark read on expand by Settings > Reading delay (0 at once, N ms if still expanded, -1 never); a pool of up to 6 card pages (`MailWeb::create_card`, events tagged, own `WebEvent::Height`), pages made by `main.rs page_for` (sanitised, remote content by policy/sender, links off for phishing); stills under popups and for screenshots per card page; motion keys `("thread-card", id)` / `("thread-row", id)` on `fluent::MOVE`, reduced motion jumps; idle CPU 0.0 measured (10 s, demo, a page card open).
+- Pages in a conversation are as tall as themselves: the shell's `conv(on)` hides the frame's vertical scrollbar and forwards the vertical wheel (`wheel:dy` -> `WebEvent::Wheel`), `at(y)` scrolls the page to the part the clipped slot shows (`Reader::page_top`, `CardSlot::top`); view resizes do not re-measure in that mode. Pages paint the card fill (`mailview::set_conv_bg`, `dark_mail::css_on`), so no darker box inside the card. Fixed on the way: card views no longer touch the reader page's height bookkeeping (`shown()` only for tag 0).
+- Keys in the reader: n / j next, p / k previous, Enter / o toggle, ; expand all, : collapse all (sheet section "Conversation", palette `mail:expand-all` / `mail:collapse-all`, toolbar ⋯ and card ⋯). Card ⋯: Reply, Reply all, Forward, read/unread, star, Move, Archive, Delete, Expand/Collapse all; the main card's ⋯ keeps the full context menu. The reply bar answers the newest message (Reply all), a card's Reply answers that card (fetched first if needed). Drafts are draft cards (red "Draft"), a click opens the composer.
+- Reply all: `compose::reply_all_recipients` (one function for the composer and the reply bar's names) leaves out the login, identities, Delivered-To family and now `X-Forwarded-For` / `X-Forwarded-To` addresses (Gmail forwarding); no address hard-coded. Tests in `compose.rs`.
+- Mockups: `mail-thread.html` description updated; new `mail-thread-expanded.html` (middle card expanded in place) with probes dark+light (`T.page-on-card`, `T.card-top`), `mail-thread-light.toml`. All mail probes pass light and dark (the mail-shortcuts S2.card-w mock-side failure is pre-existing).
+- Evidence: `review/img/v29-thread/` (1-open .. 7-collapse-all light+dark; strips open, expand, collapse, more).
+- Not done / not verified: text selection across two cards; a card's attachments only save (no preview/thumbnails); theme change re-shows open card pages; no live Stalwart run (unit tests cover the forwarded headers).
+
+### v29-thread review fixes (on v29-tmerge, 2026-12-02)
+
+Opus review of b6a6e29 and the owner's bug (a sent reply did not show in the open conversation), one commit per group:
+- #1 card Delete/Spam/Archive/marks from a card's menu act from `mail::CONV`: each message from its own mailboxes (`set_conv_messages`), never the folder the conversation was opened in (a Trash-opened thread no longer destroys its Inbox cards). Test `role_tests::a_card_acts_from_its_own_mailbox_not_the_folder_shown`.
+- #2 #9 card pages blanked and freed on `conv_open` (reopened thread: no 120 px card), with no conversation, and before "Show images" frees one; hidden while the reader is off screen.
+- #3 #4 `reply_all_recipients`: an own message is answered to its To/Cc (Reply too), all addresses filtered through the user's own; the reply box skips Trash/Junk-only messages (`Card::away`). Forwards count only when the topmost X-Forwarded-To (else last X-Forwarded-For address) is the login, an identity or the topmost Delivered-To; only topmost headers are read. Tests incl. forged forwards.
+- #5 a draft the list opened expands in its conversation. #6 #7 n/p walk cards, j/k are next/previous email; while the ring is on a card the action keys and toolbar act on it.
+- #8 + owner bug: `conv_refresh` after send / undo send / every sync delta (one fetch at a time, thread cache refreshed), `Conv::merge` (cards keep place and state; new ones grow in expanded; gone ones leave, never the list's message), new card brought into view by a scroll glide (`tv::bring_in`, `scroll_goal`); card Delete/Spam takes the card out at once and retargets the reply box. Demo: replies join their thread (`DemoOut::thread`).
+- #10 per-card link state (`MailWeb::set_links_off`, `follow_link_with`). #11 conversation pages leave wheel and scroll keys to inner scrolling areas (`inner()`), the rest scroll the reader (keys reach it via `page_key`).
+- #12 card bodies queue (3 at once), delayed marks on one timer (`Timer::ConvMark`), off-screen lines not drawn. Menu fades skip card pages (`over_card_page`).
+- Cold start: the reader's page revealed in 180-320 ms from a fresh process, a card's in 560-730 ms (WebView2 creation per card); one spare card page is kept ready while a conversation shows: 42-45 ms.
+
 ## v29-smart: greeting and sign-off suggestions (v29-smart, 2026-12-02)
 
 Owner request: "Gmail-like but better smart completion for 'Hi [name]' and then 'Kind regards', 'Best' etc. with my name below it." Local and deterministic: no service, nothing leaves the machine.

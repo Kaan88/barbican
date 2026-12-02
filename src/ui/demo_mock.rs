@@ -199,6 +199,30 @@ pub fn thread_extra(thread_id: &str, now: i64) -> Vec<Value> {
     }).collect()
 }
 
+/// The body of one of [`thread_extra`]'s messages (a card of the thread mockup expanded): its list
+/// values with a short text; the one just before the open message is a small HTML page, so a card
+/// shows a page of its own.
+pub fn thread_body(id: &str, now: i64) -> Option<Value> {
+    let (mailbox, k) = id.rsplit_once("-m")?;
+    let k: usize = k.parse().ok()?;
+    if !(100..105).contains(&k) { return None; }
+    let mut m = thread_extra(&format!("{mailbox}-t8"), now).into_iter().nth(k - 100)?;
+    let first = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+    let preview = m["preview"].as_str().unwrap_or("").to_string();
+    if k == 104 {
+        let html = format!("<html><body style=\"font-family:Segoe UI,sans-serif\"><p>Hi Robin,</p><p>{preview}</p><p>The restore log is on the shared drive. Next I will check that the whole mail spool came across, then we can turn the old box off.</p><p>Thanks,<br>{first}</p></body></html>");
+        m["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
+        m["textBody"] = json!([{"partId": "1", "type": "text/html"}]);
+        m["bodyValues"] = json!({"1": {"value": html}});
+    } else {
+        let text = format!("Hi Robin,\n\n{preview}\n\nThanks,\n{first}");
+        m["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+        m["htmlBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+        m["bodyValues"] = json!({"1": {"value": text}});
+    }
+    Some(m)
+}
+
 /// The banners mockup's message: marked as spam by the server, a picture to block (on the loopback
 /// discard port, so nothing leaves the machine), a read receipt asked for and an invitation.
 fn banners(m: &mut Value, text: &str) {
@@ -260,6 +284,10 @@ mod tests {
         assert_eq!(m["attachments"].as_array().unwrap().len(), 3);
         assert_eq!(thread_sizes("a0-inbox")["a0-inbox-t11"], 1);
         assert_eq!(thread_sizes("a0-inbox")["a0-inbox-t8"], 6);
+        // the thread mockup's other messages have bodies (a card expands), one of them a page
+        assert!(thread_body("a0-inbox-m100", NOW).is_some_and(|m| m["bodyValues"]["1"]["value"].as_str().is_some_and(|t| t.contains("Steps 1 to 3"))));
+        assert!(thread_body("a0-inbox-m104", NOW).is_some_and(|m| m["htmlBody"][0]["type"] == "text/html"));
+        assert!(thread_body("a0-inbox-m105", NOW).is_none() && thread_body("a0-inbox-m3", NOW).is_none());
     }
 
     #[test]

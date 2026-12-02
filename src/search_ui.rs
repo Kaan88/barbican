@@ -120,6 +120,7 @@ pub fn without_all_operators(search: &str) -> String {
     let p = gsearch::parse(search);
     let mut q = search.to_string();
     for (k, _, _) in gsearch::chips(&p) { q = gsearch::without_operator(&q, k); }
+    if p.include_trash_and_junk { q = gsearch::without_operator(&q, "is"); }
     q
 }
 
