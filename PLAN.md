@@ -1589,5 +1589,5 @@ Owner: "still no context menu on mail body". WebView2's menu is off in the reade
 ### Review fixes
 
 - Confirm all Trash, Spam and Archive assignments and removals, and name any role a target gives up. Before writing a new Trash or Spam holder, revoke that account's consent and retention history for the affected roles; ask again before deleting from the new holder. After export also waits for its confirmation to settle.
-- Keep folder icons and counters by account, projecting the selected account's plain mailbox-ID maps for settings sync and backup. Old unowned maps are not applied to an arbitrary account.
+- Keep folder icons and counters by account, projecting the selected account's plain mailbox-ID maps for settings sync and backup. Old unowned maps are not applied to an arbitrary account, and delayed folder reads cannot repopulate another account's Settings rows.
 - Import and copy run independently of interactive writes. The nonmodal progress card can cancel before the next message; an import finishes filing messages already uploaded in its current batch. The saved-ID follow-up rechecks membership on each of up to two retries when mail changed since the read.

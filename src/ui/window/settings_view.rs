@@ -121,7 +121,6 @@ impl Shell {
         let (c, srv) = (client.clone(), self.srv.clone());
         // through the write queue: a read never lands after a later write and puts back old data
         server_queue(Box::new(move || {
-            crate::server_settings::set_account(&srv, &c.state_key());
             // every server part of the page; the first failure is the page's error
             let ok = load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {

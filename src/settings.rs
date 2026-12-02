@@ -1760,6 +1760,7 @@ mod cache_tests {
 
     #[test]
     fn folder_appearance_follows_the_account_in_settings_sidebar_and_backup() {
+        let _files = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let _scope = CacheScope::new();
         let install = |account| crate::mail::install_mailboxes(account, account, vec![
             json!({"id": "a", "name": "Folder", "unreadEmails": 2, "totalEmails": 4}),
