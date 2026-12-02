@@ -1063,8 +1063,6 @@ const BODY_LINE: f32 = 1.6;
 /// Send and its schedule caret (kit `.splitbtn`).
 const SEND_W: f32 = 96.0;
 const CARET_W: f32 = 32.0;
-/// How far past a half's edge its box is drawn (and clipped away) so the inner corners are square.
-const SPLIT_BLEED: f32 = 12.0;
 
 /// The warning fill and edge of an external recipient's chip (tokens.css `--warning-fill`, and
 /// `--warning-line`: the warning ink at 45% over the fill).
@@ -1255,7 +1253,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
                 let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
                 let caret = look.caret_on && fl.focused;
-                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, caret);
+                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, crate::ui::caret::on(caret, r));
                 c.parts.push((part, r));
             }
         }
@@ -1383,7 +1381,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
         let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
-        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, caret);
+        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
         }
@@ -1397,7 +1395,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, LABEL_W);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
-        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, caret); }
+        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, crate::ui::caret::on(caret, fr)); }
         c.parts.push((Part::Find, fr));
         let label = c.find_label();
         let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
@@ -1447,7 +1445,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
-    let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
+    let caret = super::caret::draw_area(p, &mut c.body, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
     // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
@@ -1515,12 +1513,9 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let send_label = c.busy.unwrap_or("Send");
     let tw = p.measure(Face::Semibold, m.text, send_label);
     let sr = Rect::new(x + ROW_PAD, by, SEND_W, button::HEIGHT);
-    // the two halves are one split button: rounded on the outer corners only (each half's box
-    // is drawn wider and clipped to the half, so its inner corners are square), a 1 px gap
-    // between them (kit `.splitbtn`)
-    let clip = p.clip(sr);
-    button::draw(p, pal, Rect::new(sr.x, sr.y, sr.w + SPLIT_BLEED, sr.h), "", button::Kind::Primary, lk(Part::Send));
-    p.restore(clip);
+    // the two halves are one split button: rounded on the outer corners only (the toolkit's
+    // `button::Corners`, K-mail), a 1 px gap between them (kit `.splitbtn`)
+    button::draw_corners(p, pal, sr, "", button::Kind::Primary, lk(Part::Send), button::Corners::LEFT);
     let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
     if c.busy.is_none() {
         let group = button::LEADING_ICON + button::LEADING_GAP + tw;
@@ -1534,9 +1529,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     }
     c.parts.push((Part::Send, sr));
     let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
-    let clip = p.clip(dr);
-    button::draw(p, pal, Rect::new(dr.x - SPLIT_BLEED, dr.y, dr.w + SPLIT_BLEED, dr.h), "", button::Kind::Primary, lk(Part::Schedule));
-    p.restore(clip);
+    button::draw_corners(p, pal, dr, "", button::Kind::Primary, lk(Part::Schedule), button::Corners::RIGHT);
     p.icon(icons::DOWN, 12.0, dr.cx(), dr.cy(), ink);
     c.parts.push((Part::Schedule, dr));
     // Attach, Attach from Files: subtle icon buttons
@@ -1595,7 +1588,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
     }
     // ---- the "@" list at the caret
-    let caret_abs = caret.map(|r| Rect::new(r.x + inner.x, r.y + inner.y, r.w, r.h)).filter(|_| focused);
+    // the text area gives its caret in window coordinates already
+    let caret_abs = caret.filter(|_| focused);
     if !focused { c.mention = None; }
     if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
         let row_h = 36.0;

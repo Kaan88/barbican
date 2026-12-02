@@ -1316,6 +1316,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 bar = bar.action_with(i as u32, label.clone(), if i == 0 { infobar::ActionKind::Secondary } else { infobar::ActionKind::Subtle });
             }
             bar = bar.inline_actions(true);
+            // the spam and remote-images bars wrap their message beside the buttons (the mock's
+            // .ib-actions at the right), and fall back to the bottom row when that is too narrow
+            if b.key == "spam" || b.key == "images" { bar = bar.side_actions(true); }
         }
         bar
     }).collect();

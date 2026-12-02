@@ -6,7 +6,6 @@
 //! the edge is drawn over it in the accent. A field with an error keeps the toolkit's look (its
 //! error ink says more than the focus).
 
-use mdshared_ui::anim::{Animator, AsId};
 use mdshared_ui::controls::field::{self, FramedField, Look};
 use mdshared_ui::gfx::{mix, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
@@ -77,9 +76,15 @@ pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look:
     edge(p, pal, r, field::RADIUS, strong);
 }
 
-/// [`draw`] with the caret's blink, as [`field::draw_blinking`].
-#[allow(clippy::too_many_arguments)]
-pub fn draw_blinking(p: &mut Painter, pal: &Palette, anim: &mut Animator, id: impl AsId, blink: Option<std::time::Duration>, r: Rect, ff: &mut FramedField, look: Look, ring: bool) {
-    let caret_on = ff.field_mut().blink_caret(anim, id, blink, look.focused && !look.disabled);
+/// [`draw`] with the window's caret blink (`ui::caret`): no caret over a selection, as the
+/// toolkit's `blink_caret` has it.
+pub fn draw_blinking(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, ring: bool) {
+    let caret_on = !selection_shown(ff) && super::caret::on(look.focused && !look.disabled, r);
     draw(p, pal, r, ff, look, ring, caret_on);
+}
+
+/// Whether a focused field shows a selection, which hides its caret (on Windows too).
+pub fn selection_shown(ff: &FramedField) -> bool {
+    let f = ff.field();
+    f.has_selection() && f.preedit().is_none()
 }

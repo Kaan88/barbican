@@ -54,7 +54,7 @@ secrets='-----BEGIN ([A-Z]+ )?PRIVATE KEY( BLOCK)?-----|gh[pousr]_[A-Za-z0-9]{36
 binext='png|jpe?g|gif|ico|icns|bmp|webp|zip|gz|tgz|tar|7z|xz|jar|exe|dll|so|dylib|lib|a|o|rlib|pdb|wasm|node|msi|deb|ttf|otf|woff2?|pdf|der|bin'
 # The whole address must be a GitHub noreply address: a suffix match would accept
 # eve@example.test+1@users.noreply.github.com.
-ok_mail='^([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@anthropic\.com$'
+ok_mail='^([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@anthropic\.com$|^noreply@openai\.com$'
 email_re='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
 # keep only matches whose last path component is not a placeholder (reads grep -o output)
