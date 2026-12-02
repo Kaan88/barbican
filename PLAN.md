@@ -771,8 +771,8 @@ the draft-18 shape).
 * Composer "From Files" (Bulwark file-picker-dialog): a modal picker over the composer with its
   own folder, check boxes, Attach (n). The FileNode's blob goes on the message as it is; a file
   of another account is copied first with Blob/copy. Nothing is uploaded again.
-* Public links: not built (they wait for plugins). `files_page::public_link_available()` is the
-  hook; "Get public link" shows and `Act::PublicLink` is sent only when it says yes.
+* Public links: cut (owner 2026-12-02: the Stalwart fork's file sharing is scrapped). The
+  dormant "Get public link" hook was removed in v31-nolinks; sharing with users (shareWith) stays.
 * Demo: account 1 has folders, files and a trash item; account 2 an empty drive; account 3 no
   file storage. Changes are applied to the nodes in memory (`demo_set`, a FileNode/set applier).
 
@@ -1064,7 +1064,7 @@ Round 2 (merged origin/main with contacts; this section replaces the old "left" 
 - While an inline reply is open a press in the list is refused with "Send or close the reply first." (no silent draft save, no second composer). Open: switching messages with the list keys is not guarded beyond that.
 - Priority (G-077): `Outgoing.priority` (jmap.rs, one field and the two headers). Footer flag cycles Normal, High, Low. Not done: restoring the priority of a re-opened draft, and classification labels.
 - @mentions (G-075): logic in compose.rs (port of recipient-mentions.ts), list over the body. Body is plain text, so the sent text has "@Name" but no mailto link or chip. Not done: mentions of the directory.
-- G-079 (link to a file from Files) skipped: no share-link API in the code, and the owner decided public links wait for the plugin system.
+- G-079 (link to a file from Files) skipped: no share-link API in the code. Owner 2026-12-02: public links are cut, so G-079 is won't-do.
 - Probe compose-inline passes (665 vs 666). Shots: barbican-wt/review/img/v27-compose. Not verified by eye: light theme, hover and the @ list in the running app.
 
 ## v27-contacts: Contacts screen, Files sidebar keys

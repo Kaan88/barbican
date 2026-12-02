@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Files no longer keeps a hidden "Get public link" placeholder: public links are cut. Sharing files with other users is unchanged.
 - Calendar: a cancelled meeting's banner can remove it from your calendar (it asks first) and a counter proposal's banner applies the new time; More > Import reads an .ics file (pick the events, the calendar, and whether to keep its reminders) and More > Subscribe to a calendar adds a web calendar (http addresses get a warning, addresses on your own network are refused) that is read again on its schedule, with Refresh, Edit and Unsubscribe on its right-click menu; the all-day row of the day and week views stays three rows high with "+N more"; drag an event's top or bottom edge to change its length; reminders ring for every signed-in account; Settings > Calendar > Calendar opens in.
 - In Settings > Folders, manage subscriptions, icons, counters and standard folder roles. In the sidebar, pin or mute folders, mark a folder and its subfolders as read, import EML or MBOX files, export to an EML ZIP or MBOX, and drag folders to reorder or nest them. Message menus can copy to another signed-in or shared account without removing the original.
 - Trash, Spam and Archive role changes ask first. Moving Trash or Spam requires turning retention on again for the new folder. Folder icons and counters stay with their account, and mail transfers show progress and can be cancelled while regular mail actions continue.

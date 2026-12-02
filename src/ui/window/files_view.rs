@@ -248,8 +248,6 @@ impl Shell {
             Act::Restore(k) => { let what = name_of(&k); self.files_set(cx, files::restore_plan(&k), format!("Restored {what}")); }
             Act::Delete(k) if files::deletes_permanently(&k) => self.files_delete(cx, &k, true),
             Act::Delete(k) => self.ask_open(super::folder_menu::Ask::File(k)),
-            // public links wait for the plugin system (files_page::public_link_available)
-            Act::PublicLink(_) => self.status = "Public links come with plugins.".into(),
             Act::Attach(keys) => self.files_attach(cx, keys),
             Act::Cancel => { self.files.picker = None; self.focus.focus(Fid::Comp(super::super::composer::Part::Body)); }
         }
