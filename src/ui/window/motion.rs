@@ -31,11 +31,18 @@ struct Keys {
     reader_scroll: u64,
     hover: Option<Target>,
     overlay: (bool, bool, bool),
+    /// The list head is the selection bar (check mode).
+    selbar: bool,
+    /// What the list's head names (the folder or the search): another one fades with the rows,
+    /// so the head never shows the new name over the old rows.
+    head_of: (Option<String>, Option<String>),
 }
 
 pub(super) struct Fx {
     view: Slot,
     list: Slot,
+    /// The list's head (the selection bar coming and going).
+    head: Slot,
     reader: Slot,
     hover: [Slot; 2],
     hover_next: usize,
@@ -71,6 +78,12 @@ pub(super) struct Fx {
     ghosts: Vec<(String, String)>,
     /// The list's scroll as of the last frame (a removal that moved it is not a gap).
     scroll_px: f64,
+    /// The check progress of the visible rows that are checked or on their way (check mode), for
+    /// the list's drawing (`list::Look::checks`), and whether any is still on its way.
+    pub(super) row_checks: Vec<(usize, f32)>,
+    checks_moving: bool,
+    /// New mail sliding in: the scroll the slide set last frame (a wheel since takes it over).
+    slide_at: Option<f64>,
 }
 
 impl Fx {
@@ -78,6 +91,7 @@ impl Fx {
         Fx {
             view: Slot::new("fx-view", fx::VIEW_MS),
             list: Slot::new("fx-list", fx::LIST_MS),
+            head: Slot::new("fx-head", fx::HEAD_MS),
             reader: Slot::new("fx-reader", fx::READER_MS),
             hover: [Slot::new("fx-hover-a", fx::HOVER_MS), Slot::new("fx-hover-b", fx::HOVER_MS)],
             hover_next: 0,
@@ -101,8 +115,19 @@ impl Fx {
             gaps: Vec::new(),
             ghosts: Vec::new(),
             scroll_px: 0.0,
+            row_checks: Vec::new(),
+            checks_moving: false,
+            slide_at: None,
         }
     }
+}
+
+/// Where a slide of new mail is this frame: the scroll the animator gives, or the end (none:
+/// it is over, or the user's wheel moved the list since the last frame and took it over).
+fn slide_step(set_last: f64, now: f64, value: f64, settled: bool) -> Option<f64> {
+    if (now - set_last).abs() > 0.5 { return None; }
+    if settled { return None; }
+    Some(value.max(0.0))
 }
 
 /// The key a list's remembered shape is kept under: the list (folder and tab), whatever changes
@@ -225,6 +250,58 @@ impl Shell {
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
             hover: self.hover,
             overlay: (pops.modal || self.cal_modal(), pops.field_menu, pops.menu.is_some()),
+            selbar: self.list_shown() && self.selection_bar(),
+            head_of: (self.open.clone(), self.searching.clone()),
+        }
+    }
+
+    /// The checks of the visible rows this frame (check mode): each row's progress from its
+    /// avatar to its check, on the animator (instant with motion reduced).
+    fn motion_checks(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.fx.row_checks.clear();
+        self.fx.checks_moving = false;
+        if !self.list_shown() { return; }
+        let checks = self.mlist.checks();
+        let anim = cx.anim();
+        let motion = mdshared_ui::anim::Motion::tween_ms(fx::CHECK_MS, fx::EASE_OUT);
+        for r in self.mlist.visible_rows() {
+            let Some(row) = self.mlist.rows.get(r) else { continue };
+            let key = ("row-check", row.id.as_str());
+            let on = checks && self.mlist.sel.contains(r);
+            let v = anim.value(key, if on { 1.0f32 } else { 0.0 }, motion);
+            let moving = !anim.settled(key);
+            self.fx.checks_moving |= moving;
+            if v > 0.0 || moving { self.fx.row_checks.push((r, v)); }
+        }
+    }
+
+    /// New mail above a list at its top: the view slides from the rows it showed to the top.
+    fn motion_slide(&mut self, cx: &mut Cx<'_, Msg>) {
+        let anim = cx.anim();
+        let motion = mdshared_ui::anim::Motion::tween_ms(fx::SLIDE_MS, fx::EASE_OUT);
+        // a slide asked for (also mid-run: a second arrival restarts it from where the view is)
+        if let Some(from) = self.mlist.take_slide() {
+            if anim.animates() && self.list_shown() {
+                anim.set("list-slide", from as f32);
+                self.fx.slide_at = Some(from);
+                self.mlist.set_sliding(true);
+            } else {
+                self.mlist.set_scroll(0.0);
+                self.fx.slide_at = None;
+                self.mlist.set_sliding(false);
+            }
+        }
+        let Some(last) = self.fx.slide_at else { return };
+        let v = f64::from(anim.value("list-slide", 0.0f32, motion));
+        match slide_step(last, self.mlist.scroll(), v, anim.settled("list-slide")) {
+            Some(s) => { self.mlist.set_scroll(s); self.fx.slide_at = Some(self.mlist.scroll()); }
+            None => {
+                // arrived: at the top; taken over by the wheel: where the user put it
+                if (self.mlist.scroll() - last).abs() <= 0.5 { self.mlist.set_scroll(0.0); }
+                self.fx.slide_at = None;
+                self.mlist.set_sliding(false);
+                anim.forget("list-slide");
+            }
         }
     }
 
@@ -294,6 +371,8 @@ impl Shell {
                 if !anim.settled("tab-ul-x") || !anim.settled("tab-ul-w") { self.fx.tab_ul = Some((ux, uw)); }
             }
         }
+        self.motion_slide(cx);
+        self.motion_checks(cx);
         let keys = self.motion_keys();
         // the list as shown is what its skeleton will stand for next time
         if keys.list == 2 && self.searching.is_none() && self.fx.last.as_ref().map(|l| l.ids) != Some(keys.ids) {
@@ -351,6 +430,16 @@ impl Shell {
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
         let menu_now = self.popups().menu;
         let menu_before = std::mem::replace(&mut self.fx.last_menu, menu_now);
+        // a menu that moved to another place in one go (a right click on another row while one
+        // was open): the old one fades out where it was as the new one fades in
+        if let (Some(a), Some(b)) = (menu_before, menu_now) {
+            if a != b && last.overlay == keys.overlay && !keys.overlay.0 && !keys.overlay.1 {
+                let over_page = self.reader.html && self.reader_shown() && self.view == RailItem::Mail
+                    && (self.rx.place == Some(crate::ui::webview::Place::Shown) || self.reader.show_still)
+                    && self.reader.web_slot().is_some_and(|wr| meets(fx::union(a, b), wr));
+                if !over_page { self.fx.popup.begin(cx.anim(), p, inflate(fx::union(a, b), 14.0)); }
+            }
+        }
         if last == keys { return; }
         let body = fx::union(f.side, f.content);
         let (list_shown, reader_shown, list_r) = (self.list_shown(), self.reader_shown(), self.list_body(f));
@@ -373,6 +462,7 @@ impl Shell {
             let anim = cx.anim();
             self.fx.view.begin(anim, p, body);
             self.fx.list.cancel(anim);
+            self.fx.head.cancel(anim);
             self.fx.reader.cancel(anim);
             for s in self.fx.hover.iter_mut() { s.cancel(anim); }
             return;
@@ -388,9 +478,15 @@ impl Shell {
             // the same message scrolled: its new pixels are not the old ones
             self.fx.reader.cancel(cx.anim());
         }
+        // the head swaps to the selection bar (and back) in place, at its own height
+        if list_shown && last.selbar != keys.selbar {
+            self.fx.head.begin(cx.anim(), p, Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head));
+        }
         let mut other = false;
         if list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled && !removal)) {
-            self.fx.list.begin(cx.anim(), p, list_r);
+            // another folder or search: its head fades with its rows (a tab keeps its glide)
+            let r = if last.head_of != keys.head_of && last.selbar == keys.selbar { f.list } else { list_r };
+            self.fx.list.begin(cx.anim(), p, r);
             other = true;
         }
         if reader_shown && last.reader != keys.reader {
@@ -425,7 +521,7 @@ impl Shell {
     pub(super) fn motion_content(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         let anim = cx.anim();
         let fx = &mut self.fx;
-        let run: Vec<Rect> = [&mut fx.list, &mut fx.reader, &mut fx.view].into_iter().filter_map(|s| s.finish(anim, p)).collect();
+        let run: Vec<Rect> = [&mut fx.list, &mut fx.head, &mut fx.reader, &mut fx.view].into_iter().filter_map(|s| s.finish(anim, p)).collect();
         for r in run { cx.animating(r); }
     }
 
@@ -442,7 +538,7 @@ impl Shell {
     /// breathing.
     pub(super) fn motion_end(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if let Some(r) = self.fx.popup.finish(cx.anim(), p) { cx.animating(r); }
-        if self.fx.list_skel.is_some() || !self.fx.gaps.is_empty() { cx.animating(self.list_body(f)); }
+        if self.fx.list_skel.is_some() || !self.fx.gaps.is_empty() || self.fx.checks_moving || self.fx.slide_at.is_some() { cx.animating(self.list_body(f)); }
         if self.fx.reader_skel.is_some() { cx.animating(f.reader); }
         if self.fx.page_skel.is_some() {
             // the picker's dialog can sit outside the content area: the whole window then
@@ -537,6 +633,17 @@ mod tests {
         // the old row was first under Y and the survivor is first under Z: above Z's heading
         let g = merge_gaps(vec![("b".into(), 60.0)], vec![], &ids("b c"), &hs("Y Z"), &ids("c"), &hs("Z"));
         assert_eq!(g, vec![(format!("{HEAD}c"), 60.0)]);
+    }
+
+    #[test]
+    fn a_slide_runs_to_the_top_and_gives_way_to_the_wheel() {
+        // on its way: the animator's value (never above the top)
+        assert_eq!(slide_step(160.0, 160.0, 120.0, false), Some(120.0));
+        assert_eq!(slide_step(10.0, 10.0, -2.0, false), Some(0.0));
+        // arrived
+        assert_eq!(slide_step(4.0, 4.0, 0.0, true), None);
+        // the wheel moved the list since the last frame: the slide stops where the user put it
+        assert_eq!(slide_step(120.0, 180.0, 90.0, false), None);
     }
 
     #[test]

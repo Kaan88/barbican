@@ -315,6 +315,7 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("F9 / F5", "Refresh emails"),
         Entry("Ctrl + 1 / Ctrl + 2 / Ctrl + 3 / Ctrl + 4", "Go to Mail, Calendar, Contacts or Files"),
         Entry("Ctrl + A", "Select all"),
+        Entry("x / Space", "Select (check) email"),
         Entry("Shift + \u{2193} / Shift + \u{2191}", "Extend selection down / up"),
     ]),
     Section("Composer", &[
@@ -672,7 +673,7 @@ mod tests {
     #[test]
     fn every_help_key_is_a_real_binding() {
         // handled by the list, the reader or the composer with the key itself, not by `resolve`
-        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp"];
+        let elsewhere = ["\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp", "Space"];
         let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
         for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
             for (head, _label, alts) in help_rows(tab) {
