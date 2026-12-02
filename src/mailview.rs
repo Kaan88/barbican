@@ -5,8 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const FILE_BG: &str = "#ffffff";
 
 /// The shell's script: show(seq, html, bg, sandbox) loads a hidden frame and reports
-/// `ready:seq` once it is laid out; reveal(seq) swaps it in and drops the old one;
-/// cancel(seq) drops a pending frame; dim(on) fades the frame on screen while the next loads.
+/// `ready:seq` once it is laid out and its images have their sizes (or 350 ms after it was laid
+/// out, whichever comes first, so nothing reflows once it shows); reveal(seq, fade) swaps it in
+/// (with `fade`, a 120 ms fade over the old one, which goes once the new one is opaque) and drops
+/// the old one; cancel(seq) drops a pending frame; dim(on) fades the frame on screen while the
+/// next loads.
 ///
 /// A page under the dark conversion (dark_mail.rs) is ready once that pass ran.
 ///
@@ -18,7 +21,7 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,going=[];
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
@@ -37,7 +40,11 @@ var DP=Document.prototype,EP=Element.prototype,ET=EventTarget.prototype;
 function dget(n){return Object.getOwnPropertyDescriptor(DP,n).get}
 var gURL=dget('URL'),gBody=dget('body'),gDE=dget('documentElement'),gView=dget('defaultView'),gReady=dget('readyState'),
 qsa=DP.querySelectorAll,addL=ET.addEventListener,setAttr=EP.setAttribute,
-gCls=Object.getOwnPropertyDescriptor(EP,'classList').get,cHas=DOMTokenList.prototype.contains,seen=new WeakSet();
+gCls=Object.getOwnPropertyDescriptor(EP,'classList').get,cHas=DOMTokenList.prototype.contains,seen=new WeakSet(),
+gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').get;
+// the message's images have what they need to lay out (loaded, failed or blocked): the page will
+// not reflow under the reader once it shows (a few hundred at most are looked at)
+function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
 function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 addL.call(d,'keydown',kd,true);addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p)}}catch(e){}}
@@ -81,15 +88,20 @@ window.__bb={
 show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;background:'+bg;
-f._bg=bg;nxt=f;var done=false;
+f._bg=bg;nxt=f;var done=false,t0=0;
 function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
 addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
 (function poll(){if(done||seq!==s)return;var d=null;try{d=f.contentDocument}catch(e){}
-if(d&&laidOut(d)){fix(d);requestAnimationFrame(ready);return}
+if(d&&laidOut(d)){fix(d);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
 requestAnimationFrame(poll)})();},
-reveal:function(s){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
+reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
-f.style.visibility='visible';if(cur)cur.remove();cur=f;watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
+var old=cur;cur=f;
+if(fade){f.style.opacity='0';f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
+if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
+setTimeout(function(){for(var i=0;i<going.length;i++){if(going[i]!==cur)going[i].remove()}going=[]},180)}
+else{f.style.visibility='visible';if(old)old.remove()}
+watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
 keep:function(){if(nxt)nxt._keep=1},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
@@ -97,11 +109,11 @@ dim:function(on){if(cur)cur.style.opacity=on?'0.4':''},
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}document.documentElement.style.background=bg},
+blank:function(bg){seq++;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
-park:function(){if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
+park:function(){if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
 unpark:function(s,bg){seq=s;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}
 if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.documentElement.style.background=bg;
 requestAnimationFrame(function(){post('revealed:'+s)})}

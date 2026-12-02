@@ -17,11 +17,13 @@ expect = 210
 tol = 3
 
 [[probe]]
+# v29-list: at 158, inside the card on both (the mock's card starts lower, at about 152; at 120 the
+# app's head row with the search field breaks the run once the sheet has the "x / Space" row)
 id = "S2.card-w"
 pkg = "S2"
 kind = "span"
 axis = "x"
-at = [640, 120]
+at = [640, 158]
 token = "--popup"
 ctol = 2
 expect = 858

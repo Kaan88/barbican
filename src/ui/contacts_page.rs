@@ -180,6 +180,9 @@ pub struct Page {
     ents: Vec<Ent>,
     /// The selected contact (its id).
     pub sel: Option<String>,
+    /// The contact a right-click menu is open for (its id): outlined while the menu is up, and the
+    /// selection and the details stay as they are (`set_ctx(None)` when the menu goes).
+    ctx: Option<String>,
     /// A group's page is open (its id).
     pub group: Option<String>,
     pub mode: Mode,
@@ -236,7 +239,7 @@ impl Page {
 
     pub fn new() -> Page {
         Page {
-            side: vec![], rows: vec![], ents: vec![], sel: None, group: None, mode: Mode::View, kb: Kb::List,
+            side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
             name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), suggest_at: 0,
             confirm: None, note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
@@ -500,15 +503,28 @@ impl Page {
 
     fn more_menu(&self, anchor: Rect) -> Act {
         let Some(d) = &self.detail else { return Act::None };
-        let mut v = vec![mi("Edit", MenuCmd::EditContact(d.id.clone())), mi("Export as vCard", MenuCmd::ExportOne(d.id.clone()))];
-        let gs = contacts::groups_for(&d.id);
+        self.contact_menu(anchor, &d.id)
+    }
+
+    /// The target of a right-click menu (none: the menu is gone); true when it changed.
+    pub fn set_ctx(&mut self, id: Option<String>) -> bool {
+        let ch = self.ctx != id;
+        self.ctx = id;
+        ch
+    }
+
+    /// The menu of contact `id` (the details' More, and a row's right-click menu).
+    fn contact_menu(&self, anchor: Rect, id: &str) -> Act {
+        let id = id.to_string();
+        let mut v = vec![mi("Edit", MenuCmd::EditContact(id.clone())), mi("Export as vCard", MenuCmd::ExportOne(id.clone()))];
+        let gs = contacts::groups_for(&id);
         for (k, (g, name, on)) in gs.iter().enumerate() {
-            let mut it = mi(&format!("In group: {name}"), MenuCmd::InGroup { contact: d.id.clone(), group: g.clone(), on: !on });
+            let mut it = mi(&format!("In group: {name}"), MenuCmd::InGroup { contact: id.clone(), group: g.clone(), on: !on });
             it.checked = *on;
             it.sep = k == 0;
             v.push(it);
         }
-        let mut del = mi("Delete contact", MenuCmd::DeleteContact(d.id.clone()));
+        let mut del = mi("Delete contact", MenuCmd::DeleteContact(id.clone()));
         del.danger = true;
         del.sep = true;
         v.push(del);
@@ -660,13 +676,15 @@ impl Page {
         }
     }
 
-    /// A right click: on a list row it selects it and opens its menu.
+    /// A right click: on a list row it opens that contact's menu, the row outlined as its target;
+    /// the selection and the details stay as they are.
     pub fn context(&mut self, x: f32, y: f32) -> Act {
         if self.editing() { return Act::None; }
         match self.hit(x, y) {
             Some(Hit::ListRow(i)) => {
-                if let Some(id) = self.rows.get(i).map(|r| r.id.clone()) { self.select(&id); }
-                self.more_menu(Rect::new(x, y, 0.0, 0.0))
+                let Some(id) = self.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
+                self.ctx = Some(id.clone());
+                self.contact_menu(Rect::new(x, y, 0.0, 0.0), &id)
             }
             Some(Hit::SideRow(i)) => match self.side.get(i) {
                 Some(Side::Row { filter, .. }) if filter.starts_with("group:") => {
@@ -972,8 +990,10 @@ impl Page {
                     let row = &self.rows[i];
                     let selected = self.sel.as_deref() == Some(row.id.as_str()) && self.group.is_none();
                     let hot = self.hover == Some(Hit::ListRow(i));
-                    pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Hit::ListRow(i)), selected);
+                    pane::draw_row_fill(p, &pal, b, hot || self.ctx.as_deref() == Some(row.id.as_str()), hot && self.pressed == Some(Hit::ListRow(i)), selected);
                     if selected && focused && self.kb == Kb::List { p.outline(b.inset(1.0), 5.0, pal.accent); }
+                    // the row a right-click menu is open for
+                    else if self.ctx.as_deref() == Some(row.id.as_str()) { p.outline(b.inset(0.5), 5.0, mdshared_ui::gfx::mix(pal.page, pal.accent, 0.6)); }
                     let av = Rect::new(b.x + 10.0, b.cy() - 16.0, 32.0, 32.0);
                     mlist::draw_tile(p, cols, av, &row.name, &row.initials);
                     let tx = av.right() + 10.0;

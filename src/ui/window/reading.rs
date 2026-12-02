@@ -124,7 +124,7 @@ impl Shell {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
             }
-            WebEvent::Ready(n) => { if let Some(w) = self.web.as_mut() { w.reveal(n); } }
+            WebEvent::Ready(n) => { let fade = cx.anim().animates(); if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
             WebEvent::Revealed(n) => {
                 if n == self.rx.seq {
                     self.rx.revealed = n;
@@ -553,9 +553,11 @@ impl Shell {
 
     // ---------------- actions ----------------
 
-    /// The open message's id, or the list's selection.
+    /// The open message's id, or the list's selection (the row a context menu targets outside
+    /// the selection, while that menu is up).
     pub(super) fn targets(&self, from_list: bool) -> Vec<String> {
         if from_list {
+            if let Some(r) = self.mlist.ctx_row() { return self.mlist.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default(); }
             self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
         } else {
             self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default()
