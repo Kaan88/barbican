@@ -2990,8 +2990,7 @@ fn motion_policy(pref: &str) -> mdshared_ui::anim::Policy {
 /// An avatar's letters: the first letters of the first two words ("Robin Ashgrove" -> "RA"),
 /// else `app::initials` (two letters of one word, "?" for none).
 fn initials(name: &str) -> String {
-    let words: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-    if words.len() == 2 { words.iter().flat_map(|c| c.to_uppercase()).collect() } else { app::initials(name) }
+    app::initials(name)
 }
 
 /// A top-level system folder row (Inbox, Starred, Drafts, ...: not under "Folders").

@@ -745,7 +745,7 @@ impl Shell {
 
     /// The Calendar screen in the content area (and its sidebar).
     pub(super) fn draw_calendar(&mut self, p: &mut Painter, f: &Frame, focused: bool) {
-        let pal = self.col.pal;
+        let cols = self.col;
         let m = self.m;
         let on = focused && self.focus.is_focused(Fid::Calendar);
         if !self.cal.loaded && !self.cal.loading && !self.cal.no_calendar && self.cal.error.is_none() { self.cal_load(false); }
@@ -759,7 +759,7 @@ impl Shell {
             if day_changed { page.today = clock.date(); }
         }
         let whole = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
-        page.draw(p, &pal, side, f.content, whole, &m, on);
+        page.draw(p, &cols, side, f.content, whole, &m, on);
     }
 
     /// `cal open|state|events|view V|goto DATE|today|prev|next|new START END TITLE|edit ID|title T|

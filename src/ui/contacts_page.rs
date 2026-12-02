@@ -46,8 +46,7 @@ pub const COPY: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-
 
 /// A name as the avatar letters (the first letters of the first two words).
 pub fn initials_of(name: &str) -> String {
-    let w: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-    w.iter().flat_map(|c| c.to_uppercase()).collect()
+    crate::app::initials(name)
 }
 
 /// What the pointer can hit.
@@ -1066,8 +1065,7 @@ impl Page {
         if let Some(Some(pic)) = self.photos.get_mut(&d.photo_key) {
             pic.draw(p, av, (av.w * 0.23).round(), 1.0);
         } else {
-            p.rbox(av, (av.w * 0.23).round(), cols.tile(&d.name));
-            p.text_center(Face::Semibold, 38.0, av, &initials_of(&d.name), [255, 255, 255]);
+            mlist::draw_tile(p, cols, av, &d.name, &initials_of(&d.name));
         }
         let tx = av.right() + 18.0;
         p.text(Face::Semibold, 24.0, tx, y + 18.0, &d.name, pal.text, x + w - tx);
@@ -1275,7 +1273,7 @@ impl Page {
                 let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);
                 if i == self.suggest_at.min(sug.len() - 1) || self.hover == Some(Hit::Suggest(i)) { p.rbox(rr, 5.0, pal.hover); }
                 let ink = if *member { pal.faint } else { pal.text };
-                mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name).chars().take(1).collect::<String>());
+                mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name));
                 p.text(Face::Ui, text, rr.x + 36.0, rr.cy(), name, ink, rr.w - 200.0);
                 let hint = if *member { "already in the group".to_string() } else { email.clone() };
                 p.text_right(Face::Ui, small, rr.right() - 8.0, rr.cy(), &hint, pal.muted);

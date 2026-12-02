@@ -168,8 +168,7 @@ pub fn tag_chips(m: &Value) -> Vec<(Rgb, String)> {
 
 /// An avatar's letters: the first letters of the first two words, else two of one.
 pub fn initials(name: &str) -> String {
-    let words: Vec<char> = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-    if words.len() == 2 { words.iter().flat_map(|c| c.to_uppercase()).collect() } else { crate::app::initials(name) }
+    crate::app::initials(name)
 }
 
 /// The kind of an attachment, for its glyph.

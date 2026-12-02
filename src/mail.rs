@@ -493,11 +493,6 @@ pub fn toggle_tag_open(id: &str) {
 
 // ---------------- list ----------------
 
-fn initials(s: &str) -> String {
-    let letters: String = s.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
-    if letters.is_empty() { "?".into() } else { letters.to_uppercase() }
-}
-
 pub fn tint(s: &str) -> Color {
     // the palette's tint hues (rose, sky, mint, amber): Theme.tint-bg/-fg turn them into avatar pairs
     const P: [u32; 4] = [0xf0577a, 0x60a5fa, 0x34d399, 0xfbbf24];
@@ -789,7 +784,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     // a search hit: the server's highlighted subject and preview (SearchSnippet/get)
     let hl = crate::search_ui::styled(&id, subject, &preview_clean);
     Mail {
-        initials: initials(&s),
+        initials: crate::app::initials(&s),
         color: tint(&s),
         sender: s,
         subject: subject.into(),

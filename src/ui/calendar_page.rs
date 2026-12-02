@@ -921,7 +921,8 @@ impl Page {
 
     /// Draws the sidebar in `side` and the page in `r` (the content area). `win`: the whole
     /// window, for the dialogs.
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
+    pub fn draw(&mut self, p: &mut Painter, cols: &super::metrics::Colours, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
+        let pal = &cols.pal;
         self.hits.clear();
         self.cols.clear();
         self.win = win;
@@ -939,7 +940,7 @@ impl Page {
         } else {
             let clip = p.clip(body);
             match self.view {
-                View::Day | View::Week => self.draw_grid(p, pal, body, m),
+                View::Day | View::Week => self.draw_grid(p, cols, body, m),
                 View::Month => self.draw_month(p, pal, body, m),
                 View::Agenda => self.draw_agenda(p, pal, body, m),
                 View::Tasks => self.draw_tasks(p, pal, body, m, focused),
@@ -1164,7 +1165,8 @@ impl Page {
 
     // ---------------- the time grid (Day and Week) ----------------
 
-    fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
+    fn draw_grid(&mut self, p: &mut Painter, cols: &super::metrics::Colours, body: Rect, m: &Metrics) {
+        let pal = &cols.pal;
         let (from, to) = self.range();
         let days: Vec<NaiveDate> = (0..(to - from).num_days()).map(|i| from + Duration::days(i)).collect();
         let n = days.len().max(1);
@@ -1256,7 +1258,7 @@ impl Page {
             }
         }
         p.restore(clip);
-        if det_w > 0.0 { self.draw_details(p, pal, Rect::new(body.right() - det_w, body.y, det_w, body.h), m); }
+        if det_w > 0.0 { self.draw_details(p, cols, Rect::new(body.right() - det_w, body.y, det_w, body.h), m); }
     }
 
     fn event_ink(&self, pal: &Palette, c: Rgb) -> (Rgb, Rgb) {
@@ -1568,7 +1570,8 @@ impl Page {
 
     // ---------------- details ----------------
 
-    fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) {
+    fn draw_details(&mut self, p: &mut Painter, cols: &super::metrics::Colours, r: Rect, m: &Metrics) {
+        let pal = &cols.pal;
         let Some(d) = self.details.clone() else { return };
         p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
         p.fill(r, pal.page);
@@ -1609,9 +1612,8 @@ impl Page {
             y += 24.0;
             for (name, status, tone) in &d.guests {
                 if y + 24.0 > r.bottom() { break; }
-                let init: String = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-                p.rbox(Rect::new(r.x + 16.0, y, 24.0, 24.0), 12.0, mix(pal.on, pal.accent, 0.3));
-                p.text_center(Face::Semibold, 11.0, Rect::new(r.x + 16.0, y, 24.0, 24.0), &init, pal.text);
+                let person = name.strip_suffix(" (you)").unwrap_or(name);
+                super::list::draw_tile(p, cols, Rect::new(r.x + 16.0, y, 24.0, 24.0), person, &crate::app::initials(person));
                 let sw = p.measure(Face::Ui, 11.5, status) + 16.0;
                 p.text(Face::Ui, m.text, r.x + 48.0, y + 12.0, name, pal.text, r.w - 48.0 - sw - 24.0);
                 let cr = Rect::new(r.right() - 16.0 - sw, y + 2.0, sw, 20.0);
