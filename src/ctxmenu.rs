@@ -399,8 +399,8 @@ pub fn reorder_update(order: &[String], id: &str, up: bool) -> Option<Value> {
 pub fn role_confirm_label(list: &[Value], fid: &str, role: &str) -> Option<String> {
     let r = Some(role).filter(|r| *r != "none");
     if !crate::folders::role_needs_confirm(list, fid, r) { return None; }
-    let own = mail::mailbox_role(fid);
-    Some(if matches!(own.as_str(), "inbox" | "sent" | "drafts") && own != role {
+    let own = list.iter().find(|m| m["id"] == fid).and_then(|m| m["role"].as_str()).unwrap_or("");
+    Some(if matches!(own, "inbox" | "sent" | "drafts") && own != role {
         format!("Take the {own} role away from this folder")
     } else { format!("Move the {role} role here from the folder that has it") })
 }

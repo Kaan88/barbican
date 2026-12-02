@@ -785,8 +785,9 @@ impl Client {
 
     /// Subscribe or unsubscribe a folder (Mailbox isSubscribed, RFC 8621 2).
     pub fn set_mailbox_subscribed(&self, id: &str, on: bool) -> R<()> {
-        let (_, bad) = self.update("Mailbox/set", &self.account, vec![(id.into(), json!({"isSubscribed": on}))])?;
-        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+        let (updated, bad) = self.update("Mailbox/set", &self.account, vec![(id.into(), json!({"isSubscribed": on}))])?;
+        if !bad.is_empty() { return Err(bad.join("; ")); }
+        if updated == 1 { Ok(()) } else { Err("The server did not confirm the subscription change.".into()) }
     }
 
     /// Give a folder a standard role (None removes its role), taking the role off the folder that
@@ -797,7 +798,10 @@ impl Client {
         for p in crate::folders::role_patches(list, id, role) {
             let is_clear = p.0 != id;
             let name = p.0.clone();
-            let r = self.update("Mailbox/set", &self.account, vec![p]).and_then(|(_, bad)| if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) });
+            let r = self.update("Mailbox/set", &self.account, vec![p]).and_then(|(n, bad)| {
+                if !bad.is_empty() { return Err(bad.join("; ")); }
+                if n == 1 { Ok(()) } else { Err("The server did not confirm the role change.".into()) }
+            });
             match r {
                 Ok(()) => if is_clear { cleared.push(name) },
                 Err(e) => { result = Err(e); break }

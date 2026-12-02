@@ -182,6 +182,12 @@ pub fn cached(user: &str) -> Option<Arc<Client>> {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
 }
 
+/// Sessions already connected, including logins that were not remembered.
+pub fn connected() -> Vec<(String, Arc<Client>)> {
+    POOL.lock().unwrap().as_ref().into_iter().flat_map(|p| p.iter())
+        .filter(|(_, c)| !c.is_rejected()).map(|(login, c)| (login.clone(), c.clone())).collect()
+}
+
 /// Connect every remembered account in background threads; with `on_change`, also watch
 /// each one's push stream so the unified list and its count follow every account. A login
 /// whose sign-in was rejected keeps its notice ("needs to sign in again") for the caller.

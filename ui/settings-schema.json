@@ -2504,7 +2504,7 @@
     {
      "kind": "select",
      "label": "After export",
-     "desc": "Optionally move the email after exporting it as .eml.",
+      "desc": "Choose what happens to messages after a successful export.",
      "key": "postExportAction",
      "options": [
       [

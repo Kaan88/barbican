@@ -371,30 +371,45 @@ pub fn import(c: &dyn Server, mailbox: &str, items: &mut dyn Iterator<Item = Ite
     // what the folder holds already, so a retried import does not file messages twice
     let mut have = c.message_ids_in(mailbox);
     loop {
-        let chunk: Vec<Item> = (&mut *items).take(batch).collect();
-        if chunk.is_empty() { break; }
-        processed += chunk.len();
-        let ids: Vec<Option<String>> = chunk.iter().map(|it| message_id(&it.bytes)).collect();
         let mut entries = Map::new();
-        for (i, (mut it, id)) in chunk.into_iter().zip(ids).enumerate() {
-            if let Some(id) = id { if !have.insert(id) { out.already += 1; continue; } }
+        let mut pending = Map::new();
+        let mut count = 0;
+        for (i, mut it) in (&mut *items).take(batch).enumerate() {
+            count += 1;
+            let id = message_id(&it.bytes);
+            if id.as_ref().is_some_and(|id| have.contains(id) || pending.values().any(|v| v == id)) {
+                out.already += 1;
+                continue;
+            }
             if it.bytes.len() > c.max_upload() { out.errors.push("A message is larger than the server takes.".into()); continue; }
             let bytes = std::mem::take(&mut it.bytes);
             match c.upload(bytes) {
-                Ok(blob) => { entries.insert(format!("m{i}"), import_entry(&blob, mailbox, &it)); }
+                Ok(blob) => {
+                    let key = format!("m{i}");
+                    if let Some(id) = id { pending.insert(key.clone(), Value::String(id)); }
+                    entries.insert(key, import_entry(&blob, mailbox, &it));
+                }
                 Err(e) => out.errors.push(e),
             }
         }
+        if count == 0 { break; }
+        processed += count;
         if !entries.is_empty() {
-            let count = entries.len();
             match c.call(json!([["Email/import", {"accountId": c.account(), "emails": entries}, "i"]])) {
                 Ok(r) => {
-                    out.imported += r[0][1]["created"].as_object().map(|o| o.len()).unwrap_or(0);
-                    if let Some(bad) = r[0][1]["notCreated"].as_object() {
-                        out.errors.extend(bad.values().map(crate::jmap::set_error));
+                    let result = &r[0][1];
+                    for key in entries.keys() {
+                        if result["created"][key]["id"].is_string() {
+                            out.imported += 1;
+                            if let Some(Value::String(id)) = pending.remove(key) { have.insert(id); }
+                        } else {
+                            let error = result["notCreated"].get(key).map(crate::jmap::set_error)
+                                .unwrap_or_else(|| "The server did not confirm the import.".into());
+                            out.errors.push(error);
+                        }
                     }
                 }
-                Err(e) => out.errors.extend(std::iter::repeat_n(e, count)),
+                Err(e) => out.errors.extend(std::iter::repeat_n(e, entries.len())),
             }
         }
         progress(processed);

@@ -182,17 +182,96 @@ pub fn export_eml(refs: &[MsgRef], fetch: &mut dyn FnMut(&MsgRef) -> Result<Vec<
 
 /// The folder's messages, oldest first.
 pub fn list_refs(c: &Client, mailbox: &str) -> Result<Vec<MsgRef>, String> {
+    Ok(list_entries(c, mailbox)?.into_iter().map(|(_, m)| m).collect())
+}
+
+/// Keep the IDs alongside the blobs so After export can act on precisely what was saved.
+pub fn list_entries(c: &Client, mailbox: &str) -> Result<Vec<(String, MsgRef)>, String> {
     let acc = c.account.clone();
     let ids = c.query_all("Email/query", &acc, json!({"filter": {"inMailbox": mailbox}, "sort": [{"property": "receivedAt", "isAscending": true}]}))?;
     let list = c.get_all("Email/get", &acc, &ids, Some(&json!(["id", "blobId", "keywords", "receivedAt", "subject"])))?;
     // Email/get returns in server order; keep the query's order
     let mut by_id: std::collections::HashMap<String, Value> = list.into_iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), e))).collect();
-    Ok(ids.iter().filter_map(|i| by_id.remove(i.as_str()?)).filter_map(|e| Some(MsgRef {
+    Ok(ids.iter().filter_map(|i| by_id.remove(i.as_str()?)).filter_map(|e| Some((e["id"].as_str()?.into(), MsgRef {
         blob_id: e["blobId"].as_str()?.to_string(),
         keywords: e["keywords"].as_object().map(|k| k.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
         received_at: e["receivedAt"].as_str().map(String::from),
         subject: e["subject"].as_str().unwrap_or("").to_string(),
-    })).collect())
+    }))).collect())
+}
+
+/// Save a folder as mboxrd or a ZIP of individual EMLs; return only IDs actually committed.
+pub fn save_archive(entries: Vec<(String, MsgRef)>, target: &std::path::Path, mbox: bool,
+    fetch: &mut dyn FnMut(&MsgRef) -> Result<Vec<u8>, String>, cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize)) -> Result<(Outcome, Vec<String>), String> {
+    if entries.is_empty() { return Err("The folder has no messages.".into()); }
+    let (ids, refs): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+    let (part, file) = crate::files_x::create_part(target).map_err(|e| e.to_string())?;
+    let mut guard = crate::files_x::PartGuard { part, keep: false };
+    let mut file = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut saved = Vec::new();
+    let out = if mbox {
+        run(&refs, fetch, &mut |i, r, raw| {
+            file.write_all(&mbox_entry(raw, &r.keywords, r.received_at.as_deref()))?;
+            saved.push(ids[i - 1].clone());
+            Ok(())
+        }, cancel, progress)?
+    } else {
+        let mut zip = crate::zip::StreamZip::new(&mut file);
+        let when = chrono::Local::now().naive_local();
+        let out = run(&refs, fetch, &mut |i, r, raw| {
+            zip.add_file(&eml_name(i, &r.subject), when, None, &mut |w| w.write_all(raw).map_err(|e| e.to_string()))
+                .map_err(std::io::Error::other)?;
+            saved.push(ids[i - 1].clone());
+            Ok(())
+        }, cancel, progress)?;
+        if !out.cancelled { zip.finish()?; }
+        out
+    };
+    if out.cancelled || cancel.load(Ordering::Relaxed) {
+        return Ok((Outcome { cancelled: true, ..out }, vec![]));
+    }
+    if saved.is_empty() { return Err(out.first_error.unwrap_or_else(|| "No messages could be exported.".into())); }
+    let file = file.into_inner().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    if cancel.load(Ordering::Relaxed) { return Ok((Outcome { cancelled: true, ..out }, vec![])); }
+    std::fs::rename(&guard.part, target).map_err(|e| e.to_string())?;
+    guard.keep = true;
+    let _ = crate::platform::mark_from_internet(target);
+    Ok((out, saved))
+}
+
+/// Follow up an export with a move of the saved IDs still in the source. The conditional write
+/// leaves them alone if their membership changed after the read.
+pub fn move_saved(c: &Client, source: &str, ids: &[String], role: &str) -> Result<usize, String> {
+    let boxes = c.mailboxes()?;
+    let dest = boxes.iter().find(|m| m["role"] == role).and_then(|m| m["id"].as_str())
+        .ok_or("The destination folder is unavailable.")?;
+    if source == dest { return Ok(0); }
+    let mut moved = 0;
+    let run = (|| {
+        for group in ids.chunks(c.max_get().min(c.max_set()).max(1)) {
+            let answer = c.call(json!([["Email/get", {"accountId": c.account, "ids": group,
+                "properties": ["id", "mailboxIds"]}, "r"]]))?;
+            let state = answer[0][1]["state"].as_str().ok_or("The server did not confirm the mail state.")?;
+            let messages = answer[0][1]["list"].as_array().ok_or("The server did not return the messages.")?;
+            let update: serde_json::Map<_, _> = messages.iter().filter_map(|m| {
+                let id = m["id"].as_str()?;
+                (m["mailboxIds"][source] == true && group.iter().any(|want| want == id))
+                    .then(|| (id.to_string(), json!({"mailboxIds": { dest: true }})))
+            }).collect();
+            if update.is_empty() { continue; }
+            let answer = c.call(json!([["Email/set", {"accountId": c.account, "ifInState": state, "update": update}, "u"]]))?;
+            let updated = answer[0][1]["updated"].as_object().map_or(0, |o| o.len());
+            moved += updated;
+            if updated != update.len() {
+                return Err("The server did not move every saved message.".into());
+            }
+        }
+        Ok::<(), String>(())
+    })();
+    run.map(|()| moved).map_err(|e| format!("{moved} exported messages moved before stopping: {e}"))
 }
 
 /// Makes a new folder `name` (or "name (2)", ...) in `parent`. `create_dir` fails when the name
@@ -595,6 +674,29 @@ mod tests {
         // a second run into the same folder never overwrites
         assert!(export_eml(&refs, &mut fetch, &dir, &AtomicBool::new(false), &mut |_, _| {}).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_archive_only_returns_saved_ids_and_leaves_existing_parts_alone() {
+        let dir = std::env::temp_dir().join(format!("mdmail-folder-archive-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("messages.zip");
+        let other = dir.join("messages.zip.part");
+        std::fs::write(&other, b"existing").unwrap();
+        let entries = || msgs().into_iter().map(|(r, _)| (r.blob_id.clone(), r)).collect();
+        let mut fetch = |r: &MsgRef| if r.blob_id == "b2" { Err("Missing blob".into()) } else { Ok(b"Subject: Sample\r\n\r\nBody\r\n".to_vec()) };
+        let cancel = AtomicBool::new(false);
+        let (out, ids) = save_archive(entries(), &target, false, &mut fetch, &cancel, &mut |_, _| {}).unwrap();
+        assert_eq!((out.exported, out.failed), (2, 1));
+        assert_eq!(ids, ["b1", "b3"]);
+        let saved = std::fs::read(&target).unwrap();
+        let names: Vec<_> = crate::zip::tests::read_back(&saved).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["00001 Subject 1.eml", "00003 Subject 3.eml"]);
+        let out = save_archive(entries(), &target, false, &mut fetch, &cancel, &mut |_, _| cancel.store(true, Ordering::Relaxed)).unwrap();
+        assert!(out.0.cancelled && out.1.is_empty());
+        assert_eq!(std::fs::read(target).unwrap(), saved);
+        assert_eq!(std::fs::read(other).unwrap(), b"existing");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

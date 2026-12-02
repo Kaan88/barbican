@@ -1,0 +1,11 @@
+mock = "mail-folder-actions"
+theme = "dark"
+steps = ["open 0", "down 130 493", "hover 145 454", "sleep 0.25", "drag-state ?? before"]
+
+[[probe]]
+id = "F.drop-insertion"
+kind = "present"
+rect = [98, 447, 265, 459]
+token = "--accent"
+ctol = 3
+min = 70

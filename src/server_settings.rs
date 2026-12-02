@@ -863,6 +863,17 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "organize" => {
+            let prefs = crate::settings::Settings::load();
+            let icons = prefs.prefs.get(crate::folders::KEY_ICONS);
+            let counts = prefs.prefs.get(crate::folders::KEY_COUNT_MODES);
+            if !k.mailboxes.is_empty() {
+                out.push(row("section", "", "Standard folder roles", "Choose the folder that serves each role.", "", false));
+                for (role, label) in crate::folders::STANDARD_ROLES {
+                    let name = k.mailboxes.iter().find(|m| m["role"] == role)
+                        .and_then(|m| m["name"].as_str()).unwrap_or("None");
+                    out.push(row("button", &format!("folder.role:{role}"), label, "", name, false));
+                }
+            }
             out.push(row("section", "", "Your folders", "Create, rename and delete your folders.", "", false));
             out.push(row("text", "server.folder.newname", "New folder", "Type a name, then press Create.", &k.new_folder, false));
             out.push(row("button", "server.folder.create", "", "", "Create", false));
@@ -876,6 +887,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 if role.is_empty() {
                     out.push(row("button", &format!("server.folder.delete:{id}"), "", "", "Delete", false));
                 }
+                let subscribed = m["isSubscribed"] != false;
+                out.push(row("button", &format!("folder.subscribe:{id}"), "Subscription", "", if subscribed { "Unsubscribe" } else { "Subscribe" }, false));
+                let icon = icons.and_then(|v| v[id].as_str()).unwrap_or("Default icon");
+                out.push(row("button", &format!("folder.icon:{id}"), "Folder icon", "", icon, false));
+                let count = counts.and_then(|v| v[id].as_str())
+                    .and_then(crate::folders::CountMode::parse).map_or("Default", |mode| mode.label());
+                out.push(row("button", &format!("folder.counter:{id}"), "Counter", "", count, false));
             }
         }
         "account" | "composing" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {

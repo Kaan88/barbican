@@ -1,0 +1,11 @@
+mock = "mail-folder-actions"
+theme = "dark"
+steps = ["settings open", "settings tab folders", "settings press folder.role:inbox", "sleep 0.25", "menu-pick projects", "drag-state ?? Cancel"]
+
+[[probe]]
+id = "F.role-confirm-cancel"
+kind = "present"
+rect = [495, 400, 840, 502]
+token = "--accent"
+ctol = 3
+min = 120
