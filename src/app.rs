@@ -652,7 +652,6 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
     if !query.trim().is_empty() {
         return (tabs, format!("Search: {query}"), p.search(query.trim(), conf, &acc, advanced));
     }
-    if settings::page_def(tab).is_some_and(|d| d.parts.iter().any(|x| x.tab == "security")) { srv.lock().unwrap_or_else(|e| e.into_inner()).sec.advanced = advanced; }
     let rows = p.rows_with(tab, conf, &acc, &mut |part, rows| with_server_rows(p, srv, part, rows));
     (tabs, p.title(tab), rows)
 }
@@ -661,7 +660,14 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
 /// quota, identities, out of office, filters, recovery, account security.
 pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, tab: &str, mut rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
     if let Some(extra) = server_settings::rows(tab, srv, p) {
-        if tab == "account" || tab == "composing" { rows.extend(extra); }
+        if tab == "account" {
+            // the storage meter sits in the account's card above the server, as the mockup has it
+            // (settings-accounts: Storage usage, then JMAP server)
+            let (meters, rest): (Vec<_>, Vec<_>) = extra.into_iter().partition(|r| r.kind == "meter");
+            let at = rows.iter().position(|r| r.label == "JMAP server").unwrap_or(rows.len());
+            rows.splice(at..at, meters);
+            rows.extend(rest);
+        } else if tab == "composing" { rows.extend(extra); }
         else if tab == "security" {
             // the server's account security (and masked addresses) replaces the schema's empty headings it covers
             rows.retain(|r| !(r.kind == "section" && matches!(r.label.as_str(), "Account security" | "Encryption")));

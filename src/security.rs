@@ -425,8 +425,6 @@ pub struct State {
     pub account: String,
     /// Password sessions only: a single-sign-on or token session has no password to change.
     pub password_session: bool,
-    /// "Show advanced settings": API keys and encryption at rest are advanced in Bulwark.
-    pub advanced: bool,
     pub otp_enabled: bool,
     pub app_passwords: Vec<Credential>,
     pub api_keys: Vec<Credential>,
@@ -544,8 +542,10 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
         }
     }
     credential_rows(&mut out, st, Kind::AppPassword);
-    if st.advanced && st.api_keys_available { credential_rows(&mut out, st, Kind::ApiKey); }
-    if st.advanced && st.crypto_available { crypto_rows(&mut out, st); }
+    // Bulwark keeps these two behind "Show advanced settings"; mdmail has no advanced mode (every
+    // setting is on its page), so they show whenever the server offers them
+    if st.api_keys_available { credential_rows(&mut out, st, Kind::ApiKey); }
+    if st.crypto_available { crypto_rows(&mut out, st); }
     Some(out)
 }
 
@@ -1309,7 +1309,7 @@ mod tests {
     }
 
     fn page() -> State {
-        State { cap: Some("urn:stalwart:jmap"), password_session: true, advanced: true, api_keys_available: true, crypto_available: true, ..Default::default() }
+        State { cap: Some("urn:stalwart:jmap"), password_session: true, api_keys_available: true, crypto_available: true, ..Default::default() }
     }
 
     #[test]
@@ -1327,11 +1327,11 @@ mod tests {
         let r = rows(&st).unwrap();
         assert!(!r.iter().any(|x| x.key.starts_with("server.sec.pw.") || x.key.starts_with("server.sec.totp.")));
         assert!(r.iter().any(|x| x.key == "server.sec.app.create"));
-        // advanced-only sections follow the switch and the server's answer
-        st.advanced = false;
+        // API keys and encryption at rest follow the server's answer
+        st.api_keys_available = true; st.crypto_available = true;
         let r = rows(&st).unwrap();
-        assert!(!r.iter().any(|x| x.key == "server.sec.key.create" || x.key == "server.sec.pk.add"));
-        st.advanced = true; st.api_keys_available = false; st.crypto_available = false;
+        assert!(r.iter().any(|x| x.key == "server.sec.key.create") && r.iter().any(|x| x.key == "server.sec.pk.add"));
+        st.api_keys_available = false; st.crypto_available = false;
         let r = rows(&st).unwrap();
         assert!(!r.iter().any(|x| x.key == "server.sec.key.create" || x.key == "server.sec.pk.add"));
     }

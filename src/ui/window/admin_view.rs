@@ -262,9 +262,11 @@ impl Shell {
         let area = Rect::new(side.x, f.content.y, f.content.right() - side.x, f.content.h);
         let scale = cx.scale();
         let modal = self.admin_modal();
-        // the dialog's message box: the toolkit's text area, given its events first
+        // the dialog's message box: the toolkit's text area, given its events first (after the
+        // fields' edit menus, drags and Shift+F10, `ui::textin`)
         if modal {
             let Some(page) = self.admin.page.as_mut() else { return false };
+            if crate::ui::textin::before(cx, page, true, event) { cx.request_redraw_all(); return true; }
             if let Some((ta, r, on)) = page.message_area() {
                 match ta.on_event(cx, Area::new(r, Face::Ui, 13.0, scale), on, event) {
                     AreaOutcome::Focus => { page.focus_message(); cx.request_redraw_all(); return true; }
@@ -280,7 +282,10 @@ impl Shell {
         let act = match *event {
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw_all(); }
-                return modal || area.contains(x, y);
+                let mine = modal || area.contains(x, y);
+                // the I-beam over the action form's fields
+                if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
+                return mine;
             }
             Event::Press { x, y, button: Button::Left, clicks } if modal || area.contains(x, y) => {
                 self.status.clear();
@@ -289,7 +294,18 @@ impl Shell {
                     self.focus.focus(if to_side { Fid::AdminSide } else { Fid::Admin });
                     self.focus.pointer_used();
                 }
-                page.press(x, y, clicks.min(3) as u8)
+                // a press on an action form's field: the caret goes where it lands
+                let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                let a = page.press(x, y, clicks.min(3) as u8);
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                a
+            }
+            // a right press on an action form's field: its edit menu
+            Event::Press { x, y, button: Button::Right, .. } if modal && crate::ui::textin::Fields::text_at(&*page, x, y).is_some() => {
+                let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                let a = page.press(x, y, 1);
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                a
             }
             Event::Press { .. } if modal => return true,
             Event::Press { x, y, .. } if area.contains(x, y) => return true,

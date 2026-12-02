@@ -28,6 +28,7 @@ mod tips;
 mod toasts;
 mod undoing;
 mod folder_menu;
+mod textboxes;
 mod thread_web;
 
 use list_head::{HeadPart, SelAct, Tab};
@@ -196,6 +197,8 @@ pub struct Shell {
     /// The folder whose list is loaded.
     open: Option<String>,
     view: RailItem,
+    /// The view the text boxes were last checked in (`window/textboxes.rs` `text_view_check`).
+    text_view: RailItem,
     side: Splitter,
     list: Splitter,
     saved: layout::Saved,
@@ -323,6 +326,11 @@ pub struct Shell {
     reminders: Option<crate::reminders::Runner>,
     /// The palette, the shortcuts sheet and the notification centre (`overlays`, `centre`).
     ov: overlays::Overlays,
+    /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
+    /// session to compose in (`system::mailto_arrived`).
+    mailto: Option<String>,
+    /// When Trash and Junk retention last looked (`system::retention_check`).
+    retention_at: Option<std::time::Instant>,
 }
 
 /// The line under the list with the reading pane off.
@@ -386,11 +394,12 @@ impl Shell {
             tree_scroll: 0.0,
             open: None,
             view: RailItem::Mail,
+            text_view: RailItem::Mail,
             side,
             list,
             saved,
             search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
-            search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
+            search_input: crate::ui::textin::input("mdmail.field.search"),
             sx: SearchUi::new(),
             over_clear: false,
             ime: None,
@@ -459,6 +468,8 @@ impl Shell {
             desk: Shell::desk_new(),
             reminders: None,
             ov: Default::default(),
+            mailto: crate::instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
+            retention_at: None,
         }
     }
 
@@ -526,6 +537,7 @@ impl Shell {
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account { name: a.name, email: a.email, unread: demo::inbox_unread(i) }).collect();
         self.switch_demo(cx, 0);
+        self.mailto_pending(cx);
     }
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
@@ -850,6 +862,9 @@ impl Shell {
         self.storage = None;
         self.storage_at = None;
         self.refresh_storage();
+        // Trash and Junk retention looks again for this session (`system::retention_check`)
+        self.retention_at = None;
+        self.retention_check();
         match load {
             Ok(load) => {
                 if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
@@ -868,6 +883,8 @@ impl Shell {
         self.start_runners(cx);
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
+        // a mailto: link that came before the session: its composer now
+        self.mailto_pending(cx);
         cx.request_redraw_all();
     }
 
@@ -1112,6 +1129,7 @@ impl Shell {
     /// there, so a Mailbox/changes delta would leave them wrong.
     fn reload_folders_from(&mut self, full: bool) {
         self.refresh_storage();
+        self.retention_check();
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
         let since = if full { None } else { mail::mailboxes_since(&c, false) };
@@ -1588,7 +1606,7 @@ impl Shell {
 
     /// The popups open now (`popup`): they own the pointer.
     fn popups(&self) -> Popups {
-        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
@@ -1777,6 +1795,7 @@ impl Shell {
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Folder(c) => return self.folder_cmd(cx, c),
+            Pick::Edit(a) => return self.settings_edit(cx, a),
             Pick::Admin(i) => return self.admin_range(cx, i),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
@@ -2182,6 +2201,8 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a view left: its text boxes' drags, menus and timers end
+        self.text_view_check(cx);
         // a context menu's target lasts as long as its menu (and the flyouts it opens)
         if self.menu.is_none() {
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
@@ -2329,6 +2350,8 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // the text box with the keyboard: text, caret, selection, frame, edit menu
+            "textbox" => self.textbox_state(cx),
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
             "undo" => self.undo_command(cx, rest),
             // the sidebar: its rows and rects, the confirm dialog's answer, the drag's state
@@ -2505,6 +2528,8 @@ impl Shell {
             "search": self.search.text(),
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
             "menu": self.menu.is_some(),
+            // a popup has the pointer (a dialog, a menu, a text box's edit menu): nothing under it lights
+            "field_menu": self.popups().field_menu,
             "overlay": if self.ov.pal.is_some() { "palette" } else if self.ov.sheet.is_some() { "sheet" } else if self.ov.centre.is_some() { "centre" } else { "" },
             "bell_unread": self.bell_unread(),
             "timers": super::timers::Timer::ALL.iter().filter(|t| self.timers.is_armed(**t)).map(|t| t.name()).collect::<Vec<_>>(),
@@ -3040,7 +3065,10 @@ impl Shell {
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
-        if !self.selection_bar() { self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0)); }
+        if !self.selection_bar() {
+            self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+            self.draw_retention_note(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+        }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
         let (px, py) = self.content_pointer();
@@ -3195,6 +3223,8 @@ impl App for Shell {
         self.restore_window(cx);
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
+        // mailto: links from later launches come here (`instance`, the single-instance handoff)
+        crate::instance::listen(|url| { post::hop(move |sh, cx| sh.mailto_arrived(cx, url)); });
         self.start_desktop();
         self.start_hidden(cx);
         if self.demo { self.start_demo(cx); } else { self.start_real(); }
@@ -3331,7 +3361,7 @@ impl App for Shell {
                 let grip = self.side.dragging() || self.list.dragging() || matches!(t, Some(Target::SideGrip | Target::ListGrip));
                 let in_text = self.signed_out() && matches!(t, Some(Target::Sign(signin::Part::Field(_))));
                 let in_body = self.reader_shown() && self.reader.shown == rp::Shown::Ready && self.reader.view().contains(x, y) && t.is_none();
-                let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting;
+                let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting || self.text_cursor_at(x, y);
                 cx.set_cursor(if grip { Cursor::ResizeEw } else if text { Cursor::Text } else { Cursor::Default });
             }
             Event::PointerLeave => {
@@ -3488,6 +3518,8 @@ impl App for Shell {
             let area = k.body_area(&self.m, cx.scale());
             if k.body.on_timer(cx, area, name).taken() { return self.after(cx); }
         }
+        // the pages' text boxes, the palette's query, the notes (`window/textboxes.rs`)
+        if self.text_timer(cx, name) { return self.after(cx); }
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
@@ -3554,6 +3586,8 @@ impl App for Shell {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        // a view left without an event (a worker's switch): its text boxes let go before the frame
+        self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
         self.web_before_draw(cx);
         let (w, h) = cx.size();
@@ -3641,6 +3675,7 @@ impl App for Shell {
         crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {

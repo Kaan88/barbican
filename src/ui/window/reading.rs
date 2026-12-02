@@ -33,6 +33,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(super::folder_menu::FCmd),
+    /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
+    Edit(mdshared_ui::textfield::ContextAction),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -47,6 +49,8 @@ pub enum Cmd {
     ManageTags,
     Phish,
     DownloadAll,
+    /// Save the open message as .eml, then what Settings > Files > After export says.
+    SaveEml,
     OpenAtt(usize),
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
@@ -862,7 +866,15 @@ impl Shell {
             Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
-        if self.reader.atts.len() > 1 { items.push(Item::new(d(Cmd::DownloadAll), "&Download all attachments").icon(mdshared_ui::glyph::DOWNLOAD).sep()); }
+        // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file
+        if self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
+            items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).sep());
+        }
+        if self.reader.atts.len() > 1 {
+            let mut all = Item::new(d(Cmd::DownloadAll), "&Download all attachments").icon(mdshared_ui::glyph::DOWNLOAD);
+            if items.len() == 3 { all = all.sep(); }
+            items.push(all);
+        }
         if self.reader.conv.is_some() {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
@@ -985,6 +997,7 @@ impl Shell {
                 Err(e) => self.status = e,
             },
             Cmd::DownloadAll => self.download_all(cx),
+            Cmd::SaveEml => self.save_eml(cx),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),
@@ -1436,6 +1449,51 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Saves the open message as .eml where the user says (Bulwark useEmailExport: the name by
+    /// the file name settings), then archives or deletes it as Settings > Files > After export
+    /// says (`dlnames::post_export`); a failed or cancelled save does neither.
+    pub(super) fn save_eml(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(m) = self.rx.msg.clone() else { return };
+        let Some(id) = m["id"].as_str().map(String::from) else { return };
+        let name = crate::dlnames::eml_save_name(&m);
+        let Some(path) = crate::automation::save_file(&name, "Email message", &["eml"]) else { self.rx.last = "save cancelled".into(); return };
+        let shown = path.display().to_string();
+        // the session the message is from: After export acts only while it is still the one shown
+        let from = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+        let done = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>, res: Result<(), String>| {
+            let same = match &from { Some(c) => sh.is_live(c), None => matches!(sh.session, Session::Demo { .. }) };
+            match res {
+                Ok(()) => {
+                    sh.rx.last = format!("saved {}", shown);
+                    sh.status = format!("Saved {}", shown);
+                    if let Some(a) = crate::dlnames::post_export().filter(|_| same) {
+                        sh.rx.last.push_str(&format!(" then {a}"));
+                        sh.act(cx, vec![id], a);
+                    }
+                }
+                Err(e) => { sh.rx.last = format!("save failed: {e}"); sh.status = format!("The message could not be saved as a file: {e}"); }
+            }
+            cx.request_redraw_all();
+        };
+        match &self.session {
+            Session::Live { client, .. } => {
+                let (c, blob) = (client.clone(), m["blobId"].as_str().unwrap_or("").to_string());
+                let to = path.clone();
+                std::thread::spawn(move || {
+                    let res = c.download(&blob, &name, "message/rfc822").map_err(|e| e.to_string())
+                        .and_then(|b| crate::platform::save_from_internet(&to, &b).map_err(|e| e.to_string()));
+                    post::hop(move |sh, cx| done(sh, cx, res));
+                });
+            }
+            // the demo has no server: the message's headers and text, as a small .eml
+            _ => {
+                let res = crate::platform::save_from_internet(&path, demo_eml(&m).as_bytes()).map_err(|e| e.to_string());
+                done(self, cx, res);
+            }
+        }
+        cx.request_redraw_all();
+    }
+
     fn download_all(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(m) = self.rx.msg.clone() else { return };
         let atts: Vec<Value> = self.reader.atts.iter().filter_map(|a| m["attachments"].get(a.index).cloned()).collect();
@@ -1571,6 +1629,8 @@ impl Shell {
                 format!("ok {}", self.rx.last)
             }
             "reply-menu" => { self.reply_menu(cx); "ok".into() }
+            // the More menu's Save as .eml (a path queued by `save PATH`), then After export
+            "save-eml" => { self.save_eml(cx); format!("ok {}", self.rx.last) }
             // ctx at X Y: the open message's context menu at a point (the shots)
             "ctx" if rest.starts_with("at ") => {
                 let n: Vec<f32> = rest[3..].split_whitespace().filter_map(|v| v.parse().ok()).collect();
@@ -1710,4 +1770,15 @@ mod menu_target_tests {
         assert_eq!(still_here(&["gone".to_string()], |_| false), None);
         assert_eq!(still_here(&[], |_| true), None);
     }
+}
+
+/// The demo's message as a small .eml (it has no server copy): its sender, recipients, subject
+/// and date, and its text or preview.
+fn demo_eml(m: &Value) -> String {
+    let addrs = |k: &str| m[k].as_array().map(|a| a.iter().filter_map(|x| x["email"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let text = m["bodyValues"].as_object().and_then(|b| b.values().next()).and_then(|v| v["value"].as_str())
+        .or_else(|| m["preview"].as_str()).unwrap_or("");
+    let one = |v: &str| v.replace(['\r', '\n'], " ");
+    format!("From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+        one(&addrs("from")), one(&addrs("to")), one(m["subject"].as_str().unwrap_or("")), one(m["receivedAt"].as_str().unwrap_or("")), text.replace("\r\n", "\n").replace('\n', "\r\n"))
 }

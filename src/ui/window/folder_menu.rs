@@ -50,6 +50,10 @@ pub enum Ask {
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
     SettingsReset,
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool },
+    /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
+    /// deleting for good from then on. Asked only after the user's own act (the days set in
+    /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
+    Retention { account: String, label: String, role: String, days: i64 },
 }
 
 impl Ask {
@@ -70,6 +74,8 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
+    ask_at: Option<std::time::Instant>,
     ask_focus: crate::ui::confirm::Choice,
     ask_hover: Option<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
@@ -84,6 +90,16 @@ pub struct FolderUi {
     pub moving_folder: Option<String>,
     /// The id of the next folder the demo makes.
     demo_next: u32,
+}
+
+/// How long a question that turns on deleting for good takes no input after it comes up (a
+/// press or key meant for what was there before must not answer it).
+pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
+/// for retention).
+pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
+    matches!(a, Ask::Retention { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -363,6 +379,7 @@ impl Shell {
     pub(super) fn ask_open(&mut self, a: Ask) {
         self.fm.ask_focus = a.default_choice();
         self.fm.ask = Some(a);
+        self.fm.ask_at = Some(std::time::Instant::now());
         self.fm.ask_hover = None;
         self.fm.ask_hits.clear();
     }
@@ -407,12 +424,15 @@ impl Shell {
                     (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
                 }
             }
+            Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
     }
 
     /// The dialog's answer.
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
+        // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
+        if let Ask::Retention { account, role, days, .. } = a { return self.retention_answer(cx, &account, &role, days, yes); }
         if !yes { return cx.request_redraw_all(); }
         match a {
             Ask::Empty(id) => {
@@ -438,6 +458,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
+            Ask::Retention { .. } => {}
             Ask::TagDelete(id) => {
                 let mut defs = crate::tags::defs();
                 match crate::tags::remove(&mut defs, &id) {
@@ -481,8 +502,12 @@ impl Shell {
     /// The sidebar menus' turn at an event, before the window's own handling: the confirm dialog
     /// (modal), the rename field (it has the keyboard), a mail drag. True: taken.
     pub(super) fn folder_ui_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if self.fm.ask.is_some() {
+        if let Some(a) = self.fm.ask.clone() {
             let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+            // a question that turns on deleting for good takes nothing for a moment after it shows
+            if settling(&a, self.fm.ask_at.map(|t| t.elapsed())) && matches!(event, Event::Press { .. } | Event::Key(_) | Event::Release { .. } | Event::Text(_)) {
+                return true;
+            }
             match event {
                 Event::PointerMove { x, y } => {
                     let h = hit(self, *x, *y);
@@ -739,4 +764,24 @@ fn name_taken(parent: Option<&str>, name: &str, except: Option<&str>) -> Option<
     let taken = mail::mailboxes().iter().any(|m| m["parentId"].as_str() == parent && m["id"].as_str() != except
         && m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
     taken.then(|| "A folder with that name is already there.".to_string())
+}
+
+#[cfg(test)]
+mod careful_tests {
+    use super::*;
+    use crate::ui::confirm::{Choice, Key};
+
+    #[test]
+    fn turning_retention_on_is_hard_to_answer_yes_by_accident() {
+        let a = Ask::Retention { account: "k".into(), label: "ann@example.com".into(), role: "trash".into(), days: 30 };
+        // Cancel is the default: Enter (and Escape) answer Cancel; a repeat answers nothing
+        assert_eq!(a.default_choice(), Choice::Cancel);
+        assert!(matches!(Choice::Cancel.on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel))));
+        assert!(matches!(Choice::Cancel.on_key(&KeyName::Escape, false), Some(Key::Answer(Choice::Cancel))));
+        assert!(Choice::Cancel.on_key(&KeyName::Enter, true).is_none());
+        // input waits for it to settle; other questions do not
+        assert!(settling(&a, Some(std::time::Duration::from_millis(100))));
+        assert!(!settling(&a, Some(ASK_SETTLE)));
+        assert!(!settling(&Ask::Empty("t".into()), Some(std::time::Duration::from_millis(100))));
+    }
 }

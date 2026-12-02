@@ -6,6 +6,9 @@ use crate::ui::desk::{self, Desk, ToastDo};
 use crate::{desktop, notices, notify, reminders};
 use std::time::Instant;
 
+/// How often Trash and Junk retention looks (on a folder reload, at most this often).
+const RETENTION_EVERY: Duration = Duration::from_secs(30 * 60);
+
 /// How long a server notice stays on the status line (at least 3 s).
 const NOTICE_SHOWS: Duration = Duration::from_secs(5);
 
@@ -87,6 +90,133 @@ impl Shell {
         // the window's taskbar button may be a new one: the overlay again, once it is there
         self.timers.arm(Timer::Badge, cx.now());
         cx.request_redraw_all();
+    }
+
+    // ---------------- Trash and Junk retention ----------------
+
+    /// Deletes what Trash and Junk retention says is due where the user turned it on here
+    /// (`retention`, on a worker), at most every [`RETENTION_EVERY`]. It never asks anything:
+    /// turning it on is the user's own act (`retention_set_here`, `retention_offer`).
+    pub(super) fn retention_check(&mut self) {
+        let Session::Live { client, .. } = &self.session else { return };
+        if self.retention_at.is_some_and(|t| t.elapsed() < RETENTION_EVERY) { return; }
+        self.retention_at = Some(Instant::now());
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let prefs = settings::Settings::load();
+            let consent = crate::retention::consent();
+            let now = chrono::Utc::now().timestamp();
+            let plans = match crate::retention::scan(&c, &prefs, &consent, now) {
+                Ok(p) => p,
+                Err(e) if e == crate::retention::CLOCK_REFUSED => {
+                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.status = e; cx.request_redraw_all(); } });
+                    return;
+                }
+                Err(_) => return,
+            };
+            for p in plans { Self::retention_delete(c.clone(), p); }
+        });
+    }
+
+    /// Deletes the plan's messages (blocking: a worker) and says how many went and, when it
+    /// stopped early, why; the folders and the list are read again. A deletion that stopped is
+    /// tried again after `retention::RETRY_AFTER`, not at the next folder reload.
+    fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
+        let prefs = settings::Settings::load();
+        let res = crate::retention::apply(&c, &p, &prefs, &crate::retention::consent(), chrono::Utc::now().timestamp());
+        post::hop(move |sh, cx| {
+            if !sh.is_live(&c) { return; }
+            if let Ok(d) = &res {
+                let wait = crate::retention::look_again_after(d, RETENTION_EVERY);
+                sh.retention_at = Instant::now().checked_sub(RETENTION_EVERY.saturating_sub(wait));
+            }
+            match res {
+                // nothing went (nothing due, or a passing reason): quiet
+                Ok(d) if d.deleted == 0 => return,
+                Ok(d) => { sh.status = crate::retention::said(&p, &d); sh.reload_folders(); sh.sync_list(); }
+                Err(e) => sh.status = format!("Old mail in {} could not be deleted: {e}", p.name),
+            }
+            cx.request_redraw_all();
+        });
+    }
+
+    /// The account retention answers are for: its key (`Client::state_key`; the demo's own) and
+    /// how the question names it. None signed out.
+    pub(super) fn retention_account(&self) -> Option<(String, String)> {
+        match &self.session {
+            Session::Live { client, user } => Some((client.state_key(), user.clone())),
+            Session::Demo { account } => Some((format!("demo\n{account}"), self.accounts.get(*account).map(|a| a.email.clone()).unwrap_or_default())),
+            _ => None,
+        }
+    }
+
+    /// The days of `role` were set in mdmail's Settings: 0 turns deleting off (every account); a
+    /// number that is not the one this account said yes to asks (Cancel by default). Other
+    /// accounts get the offer in their own Trash / Junk.
+    pub(super) fn retention_set_here(&mut self, cx: &mut Cx<'_, Msg>, role: &str) {
+        let days = crate::retention::days_for(&settings::Settings::load(), role);
+        if days == 0 { crate::retention::set_consent(None, role, None); return cx.request_redraw_all(); }
+        let Some((account, label)) = self.retention_account() else { return };
+        if crate::retention::consent().get(&crate::retention::consent_key(&account, role)) == Some(&days) { return; }
+        // another number than the one said yes to: off until this one gets its yes
+        crate::retention::set_consent(Some(&account), role, None);
+        self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), days });
+        cx.request_redraw_all();
+    }
+
+    /// The Trash / Junk note's "Turn on": the same question, for the account shown.
+    pub(super) fn retention_offer(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some((role, crate::retention::Note::Offer(days))) = self.retention_note() else { return };
+        let Some((account, label)) = self.retention_account() else { return };
+        self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), days });
+        cx.request_redraw_all();
+    }
+
+    /// The answer: yes turns deleting on for this account and these days (and looks now, when
+    /// that account is still the one shown); no keeps nothing.
+    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, account: &str, role: &str, days: i64, yes: bool) {
+        let name = crate::retention::name_of(role);
+        if yes && crate::retention::days_for(&settings::Settings::load(), role) == days {
+            crate::retention::set_consent(Some(account), role, Some(days));
+            self.status = format!("{name} retention is on for this account: messages there longer than {days} {} are deleted when mdmail syncs.", if days == 1 { "day" } else { "days" });
+            if self.retention_account().is_some_and(|(a, _)| a == account) {
+                self.retention_at = None;
+                self.retention_check();
+            }
+        } else {
+            self.status = format!("Nothing is deleted from {name}. Its note offers this again.");
+        }
+        cx.request_redraw_all();
+    }
+
+    // ---------------- mailto: links ----------------
+
+    /// A mailto: link a later launch handed over (`instance`): the window comes forward (a
+    /// test's background window never does, and when Windows keeps the foreground from it its
+    /// taskbar button flashes) and the link's composer opens, or waits for the session.
+    pub(super) fn mailto_arrived(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
+        self.desk.note(format!("mailto {url}"));
+        self.show_main(cx);
+        #[cfg(windows)]
+        if !self.background {
+            if let Some(h) = hwnd_of(cx.window()) { crate::platform::win::flash_unless_foreground(h); }
+        }
+        self.mailto = Some(url);
+        self.mailto_pending(cx);
+    }
+
+    /// Opens the composer for the waiting mailto: link once there is a session (the demo's or
+    /// a live one); signed out, it waits and the status says so.
+    pub(super) fn mailto_pending(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(url) = self.mailto.clone() else { return };
+        if !self.has_folders() {
+            if self.signed_out() { self.status = "Sign in to write the message the mail link asked for.".into(); }
+            return cx.request_redraw_all();
+        }
+        self.mailto = None;
+        let m = crate::mailto::parse(&url).unwrap_or_default();
+        self.view = RailItem::Mail;
+        self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
     }
 
     pub(super) fn badge_timer(&mut self, cx: &mut Cx<'_, Msg>) {
