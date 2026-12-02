@@ -83,7 +83,9 @@ impl Conv {
         let mut open = vec![false; n];
         let newest = cards.iter().rposition(|c| !c.draft && !c.away).or_else(|| cards.iter().rposition(|c| !c.draft));
         if let Some(i) = newest { open[i] = true; }
-        if !cards.get(main).is_some_and(|c| c.draft) { if let Some(o) = open.get_mut(main) { *o = true; } }
+        // the list's message is open, a draft too (it is shown here when the composer could not
+        // take it: one is open already, or the draft is HTML)
+        if let Some(o) = open.get_mut(main) { *o = true; }
         for (i, c) in cards.iter().enumerate() { if c.unread && !c.draft { open[i] = true; } }
         let folded = fold(&open);
         let focus = cards.iter().position(|c| c.unread && !c.draft).unwrap_or(main);
@@ -132,7 +134,7 @@ impl Conv {
     /// Card `i` expanded or collapsed; nothing else changes (a folded card unfolds its run first,
     /// so what opens is on screen). Answers whether it is open.
     pub fn set_open(&mut self, i: usize, on: bool) -> bool {
-        if i >= self.len() || self.cards[i].draft { return false; }
+        if i >= self.len() || (self.cards[i].draft && i != self.main) { return false; }
         if self.is_folded(i) { self.unfold(i); }
         self.open[i] = on;
         self.focus = i;
@@ -151,7 +153,8 @@ impl Conv {
 
     /// Every message expanded (drafts stay cards), nothing folded.
     pub fn expand_all(&mut self) {
-        for (o, c) in self.open.iter_mut().zip(&self.cards) { *o = !c.draft; }
+        let main = self.main;
+        for (i, (o, c)) in self.open.iter_mut().zip(&self.cards).enumerate() { *o = !c.draft || i == main; }
         self.folded.iter_mut().for_each(|f| *f = false);
     }
 
@@ -184,7 +187,7 @@ impl Conv {
     pub fn activate(&mut self) -> Activated {
         match self.focus_entry() {
             Entry::More { first, .. } => { self.unfold(first); self.focus = first; Activated::Unfolded }
-            Entry::Card(i) if self.cards.get(i).is_some_and(|c| c.draft) => Activated::Draft(i),
+            Entry::Card(i) if i != self.main && self.cards.get(i).is_some_and(|c| c.draft) => Activated::Draft(i),
             Entry::Card(i) if i < self.len() => { let on = self.toggle(i); Activated::Toggled(i, on) }
             Entry::Card(_) => Activated::Nothing,
         }
@@ -282,8 +285,8 @@ mod tests {
     fn a_draft_is_a_card_that_never_expands() {
         let mut cards: Vec<Card> = (0..4).map(|i| card(&format!("m{i}"), &format!("2026-11-0{}T10:00:00Z", i + 1), false)).collect();
         cards[3].draft = true;
-        let mut c = Conv::new(cards, "m3");
-        // the newest real message is open, not the draft (even though the list selected it)
+        let mut c = Conv::new(cards.clone(), "m2");
+        // the newest real message is open, not the draft
         assert_eq!(c.opened(), [2]);
         assert_eq!(c.newest(), Some(2));
         assert!(!c.toggle(3));
@@ -291,6 +294,16 @@ mod tests {
         assert_eq!(c.activate(), Activated::Draft(3));
         c.expand_all();
         assert_eq!(c.opened(), [0, 1, 2]);
+        // a draft the list opened (the composer could not take it) shows its body like a message
+        let mut c = Conv::new(cards, "m3");
+        assert_eq!(c.opened(), [2, 3]);
+        assert_eq!(c.newest(), Some(2));
+        assert!(!c.toggle(3));
+        assert!(c.toggle(3));
+        c.focus = 3;
+        assert_eq!(c.activate(), Activated::Toggled(3, false));
+        c.expand_all();
+        assert_eq!(c.opened(), [0, 1, 2, 3]);
     }
 
     #[test]

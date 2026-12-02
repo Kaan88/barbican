@@ -167,7 +167,8 @@ impl Shell {
     /// header stays where it was on screen. A draft opens in the composer.
     pub(super) fn card_toggle(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(c) = self.reader.conv.as_mut() else { return };
-        if c.cards.get(i).is_some_and(|k| k.draft) { return self.card_draft(cx, i); }
+        // a draft opens the composer; the list's own message (a draft it could not take) expands
+        if i != c.main && c.cards.get(i).is_some_and(|k| k.draft) { return self.card_draft(cx, i); }
         self.reader.anchor_card(i);
         self.reader.kb_focus = false;
         let Some(c) = self.reader.conv.as_mut() else { return };
