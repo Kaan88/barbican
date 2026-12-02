@@ -19,7 +19,7 @@ Sizes: S = up to 2 days, M = up to a week, L = several weeks. Two tracks ran sid
 
 ## Order from here (2026-12-02)
 
-This replaces the 2026-11-25 order (and the release table and phase lists below wherever they disagree; those are history). The row-by-row state is `spec/parity.csv`, re-checked against main 056756d on 2026-12-02: 156 done, 60 partial, 60 missing (37 old rows + 23 new rows for the AI assistant, owner asks and toolkit adoptions), 6 unverified, 60 wont-do. A row is `done` only when the current app reaches it end to end; backend code left without a UI by the Slint removal counts as `partial`.
+This replaces the 2026-11-25 order (and the release table and phase lists below wherever they disagree; those are history). The row-by-row state is `spec/parity.csv`, re-checked against main 056756d on 2026-12-02: 156 done, 60 partial, 59 missing (37 old rows + 22 new rows for the AI assistant, owner asks and toolkit adoptions), 6 unverified, 60 wont-do; the owner's answers of 2026-12-02 are applied. A row is `done` only when the current app reaches it end to end; backend code left without a UI by the Slint removal counts as `partial`.
 
 Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVAL.md (the toolkit move), docs/AI-ASSISTANT-SPEC.md (AI milestones M1-M15), docs/mockups/ (the approved look), PLAN.md (lane notes), review/fable/report.md in the coordinator's folder (the design review).
 
@@ -37,17 +37,17 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 7. **Files depth (M).** In-app preview (WebView2 for .eml and HTML), thumbnails, multi-select, upload conflict dialog, zip download, new text file, download name rules for Files, drag to folders. [G-013, G-015 to G-019, part of G-102]
 8. **Accounts, push and notices (M).** Shared mailboxes in the sidebar and their settings; live refresh of contacts, files, identities and the open calendar on push; share and event notices kept in the centre. [G-061, G-066, S-showSharedMailAccounts, S-compactSharedMailboxes, G-044, G-045]
 9. **Desktop (S/M).** OS mailto links and the second-instance hand-off (broken: `instance::listen` is never called), start at login checked, small windows (fold the sidebar, list only, toolbar overflow). [G-101, G-089, N-006]
-10. **Contacts (S).** The directory of the server's people, a Schedule action from a contact. [N-001, N-002, G-107]
+10. **Contacts (S).** The directory of the server's people, a Schedule action from a contact (both still to be confirmed by the owner). [N-001, N-002, G-107]
 11. **Toolkit adoptions (S each).** Datepicker time list, tip with shortcut, rich cascades, drag card image, RowControls overflow items, caret, dropdown focus routing, palette route, TextArea menu accessor. [T-001 to T-007]
 12. **AI assistant (L+).** Logic M7-M12, then the UI: panel (M13), writing help (M14), settings page (M15). [AI-M07 to AI-M15]
 
-Waiting on the owner's word: a calendar Schedule / Directory view (N-003); file links in mail (G-079, waits for public links); themes beyond the built-in five (G-070, Later); contact activity (G-011, Later); compose button placement (S-composePlacement).
+Waiting on the owner's word: the Contacts Schedule action and directory (N-001, N-002); file links in mail (G-079, waits for public links); themes beyond the built-in five (G-070, Later); contact activity (G-011, Later); compose button placement (S-composePlacement).
 
 **The polish gate.** When the lanes the owner wants before polish are merged: the owner checks the final results; on the owner's OK, a Fable high review of polish and design consistency (modern conventions, usability, redundancy, clashing ideas; not a comparison with the mockups); then the fix lanes from it. Leftovers of the 2026-12-01 design review not yet given to a lane: small windows (1.7), the thin More menu (1.9), star state (2.4), the reader's shape between a message and a conversation (2.5), editor details (2.10).
 
-**After polish:** Linux (G-007, G-090, Later), real-IME check (G-091, owner), packaging and the updater (G-087, G-088): kept, but there are no releases until the owner says so. **Printing last**: cut on 2026-11-25 (G-008, G-010, G-074 stay `wont-do`); if it comes back, it is the last item.
+**After polish:** Linux (G-007, G-090, Later), real-IME check (G-091, owner), packaging and the updater (G-087, G-088): kept, but there are no releases until the owner says so. **Printing is cut** entirely (owner 2026-12-02, as docs/FEATURE-CUT.md 2026-11-25): G-008, G-010 and G-074 are `wont-do`.
 
-Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, sharing, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout, focus outline, large targets, visual alerts, rail account list.
+Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, sharing, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout; focus outline, large targets, visual alerts and the rail account list dropped (owner 2026-12-02). Settings link rows to other pages are not built: one home per setting (owner 2026-12-02). Date format region stays (owner 2026-12-02).
 
 ## Schedule (history, superseded 2026-11-25)
 
