@@ -64,7 +64,7 @@
      A CSS approximation of that stepped shadow; not pixel-exact. */
   --shadow-popup: 0 3px 3px rgba(0,0,0,calc(.035 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.045 * var(--shadow-scale))), 0 4px 16px rgba(0,0,0,calc(.04 * var(--shadow-scale)));
   /* RULE: a mock shows what the app draws. Surfaces the TOOLKIT draws (toasts, the command palette, the Settings dropdown, date pickers) take the same scale through
-     its K-shadow (gfx::set_shadow_scale, v29-pin); it truncates each box's alpha, so in the app they come out nearer 50% in light and 75-100% in dark. */
+     its K-shadow (gfx::set_shadow_scale); since toolkit #187 (v30-pin) that scale is exact, 70% in light and dark alike, as mdmail's own. */
   --shadow-toast: 0 3px 3px rgba(0,0,0,calc(.035 * var(--shadow-scale))), 0 3px 9px rgba(0,0,0,calc(.045 * var(--shadow-scale))), 0 4px 16px rgba(0,0,0,calc(.04 * var(--shadow-scale)));
   --shadow-toolkit: var(--shadow-toast);
   --shadow-toolkit-dialog: var(--shadow-toast);

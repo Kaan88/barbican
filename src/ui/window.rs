@@ -34,7 +34,9 @@ mod mail_transfer;
 mod copy_account;
 mod textboxes;
 mod thread_web;
+mod winmenu;
 
+use crate::ui::textin::UndoPass;
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
@@ -235,7 +237,7 @@ pub struct Shell {
     /// The message the reader showed when check mode took it over (several checked: the summary);
     /// leaving check mode opens it again, so Escape goes back to where the user was.
     checks_return: Option<String>,
-    menu: Option<Menu<Pick>>,
+    menu: Option<winmenu::WinMenu>,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
     /// Notices a popup opening (`popup`): the hover under it goes.
@@ -414,7 +416,7 @@ impl Shell {
             side,
             list,
             saved,
-            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
+            search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: crate::ui::textin::input("mdmail.field.search"),
             sx: SearchUi::new(),
             over_clear: false,
@@ -1496,6 +1498,9 @@ impl Shell {
     }
 
     /// "none", "soft", "normal" or "strong" as the toolkit's shadow strength (1 is its own).
+    /// Measured on toolkit 0ac7189 (#195: a strength other than 1 draws the old shadow at it, the
+    /// global scale on top): soft and strong are 98% and 92-99% of the box share mdmail drew for
+    /// them before v30-pin (`elevation` tests), so the mapping stays.
     fn shadow_strength(name: &str) -> f32 {
         match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
     }
@@ -1679,7 +1684,7 @@ impl Shell {
         Popups {
             modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
+            menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
     }
 
@@ -1721,8 +1726,10 @@ impl Shell {
         match *event {
             Event::PointerMove { x, y } => {
                 // beside the menu too: the highlight leaves with the pointer (the toolkit's
-                // routing; `owned` also holds while the menu is not placed yet)
-                let out = m.route_pointer(x, y);
+                // routing; `owned` also holds while the menu is not placed yet); a cascade's
+                // submenu opens when the pointer rests (`winmenu::TIMER`)
+                let out = m.route_pointer(x, y, std::time::Instant::now());
+                if let Some(at) = m.deadline() { cx.timer_at(winmenu::TIMER, at); }
                 if out.changed { cx.request_redraw_all(); }
                 if owned || out.over { self.drop_hover(cx); }
                 return owned || out.over;
@@ -1742,10 +1749,10 @@ impl Shell {
             }
             Event::Release { x, y, button: Button::Left } => {
                 if m.contains(x, y) {
-                    m.pointer(x, y);
-                    if let Some((a, keep)) = m.activate() {
+                    if let Some((a, keep)) = m.release(x, y) {
                         if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
                     }
+                    cx.request_redraw_all();
                 }
             }
             // over the menu only (the host's wheel event carries no point: the last move's)
@@ -1856,12 +1863,13 @@ impl Shell {
             Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(330.0)
         };
         m.set_high_contrast(high_contrast);
-        self.menu = Some(m);
+        self.menu = Some(m.into());
     }
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
-        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount)) {
-            self.rx.copy_anchor = self.menu.as_ref().map(|m| (m.rect().x, m.rect().y)).unwrap_or(self.pointer);
+        // the folders of an account open where the menu (or the accounts beside it) was
+        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount | reading::Cmd::CopyFolders(_))) {
+            self.rx.copy_anchor = self.menu.as_ref().map(|m| { let r = m.deepest().rect(); (r.x, r.y) }).unwrap_or(self.pointer);
         }
         self.menu = None;
         // one of the message's actions from the body's menu: that menu is done (`window/body_ctx.rs`)
@@ -1914,27 +1922,24 @@ impl Shell {
 
     /// Keys for the open account menu.
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {
-        let Some(m) = self.menu.as_mut() else { return };
-        match &k.name {
-            Some(KeyName::Down) => m.step(true),
-            Some(KeyName::Up) => m.step(false),
-            Some(KeyName::Escape) | Some(KeyName::Tab) => self.menu = None,
-            Some(KeyName::Enter | KeyName::Space | KeyName::Char(_)) if k.repeat => {}
-            Some(KeyName::Enter) | Some(KeyName::Space) => {
-                if let Some((a, keep)) = m.activate() {
-                    if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
-                }
+        let Some(name) = k.name.clone() else { return };
+        // a held key chooses nothing twice: Enter, Space (a tick row that keeps the menu open
+        // would flip on every repeat), a digit (its tag) or an access letter
+        if held_menu_key(&name, k.repeat) { return; }
+        // the tag flyout's number hints: 1 to 9 toggle that tag (the innermost open level)
+        if let KeyName::Char(c) = &name {
+            if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
+                if self.tag_toggle_at(cx, d as usize - 1) { return; }
             }
-            Some(KeyName::Char(c)) => {
-                // the tag flyout's number hints: 1 to 9 toggle that tag
-                if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
-                    if self.tag_toggle_at(cx, d as usize - 1) { return; }
-                }
-                let Some(m) = self.menu.as_mut() else { return };
-                if let Some(a) = m.access_key(*c) { self.menu_chose(cx, a); }
-            }
-            _ => {}
         }
+        let Some(m) = self.menu.as_mut() else { return };
+        match m.key(&name) {
+            winmenu::KeyOut::Chose(a, true) => self.menu_keep(cx, a),
+            winmenu::KeyOut::Chose(a, false) => self.menu_chose(cx, a),
+            winmenu::KeyOut::Close => self.menu = None,
+            winmenu::KeyOut::Taken => {}
+        }
+        if let Some(at) = self.menu.as_ref().and_then(|m| m.deadline()) { cx.timer_at(winmenu::TIMER, at); }
         cx.request_redraw_all();
     }
 
@@ -1943,8 +1948,7 @@ impl Shell {
     /// the selection when the row is in it, else that row alone). A held key opens it once. True:
     /// taken.
     fn list_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
-        let shift_f10 = k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt;
-        if !shift_f10 || k.repeat || !matches!(self.focus.focused(), Some(Fid::List | Fid::RowActions)) || self.modal_open() { return false; }
+        if !is_shift_f10(k) || k.repeat || !matches!(self.focus.focused(), Some(Fid::List | Fid::RowActions)) || self.modal_open() { return false; }
         let f = self.frame(cx);
         let Some(row) = self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&f), r)) else { return false };
         if self.mlist.context_key().is_none() { return false; }
@@ -2258,7 +2262,7 @@ impl Shell {
             // not drawn yet (the form just came up): the focused field still takes the keys
             let Some(r) = self.signin.rect(Part::Field(f)).or(focused.then(Rect::default)) else { continue };
             let (field, input) = &mut self.signin.fields[f as usize];
-            let outcome = field.on_event(cx, input, r, focused, event);
+            let outcome = field.on_event_pass(cx, input, r, focused, event);
             match outcome {
                 FieldOutcome::Focus => {
                     self.focus.focus(Fid::Sign(Part::Field(f)));
@@ -2290,7 +2294,7 @@ impl Shell {
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
         let focused = self.focus.is_focused(Fid::Search);
-        let outcome = self.search.on_event(cx, &mut self.search_input, r, focused, event);
+        let outcome = self.search.on_event_pass(cx, &mut self.search_input, r, focused, event);
         match outcome {
             FieldOutcome::Focus => {
                 self.sx.closed = false;
@@ -2465,6 +2469,8 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            // the keyboard's Menu key (`menukey`, or `menukey held` for a repeat of a held key)
+            "menukey" => { self.event(cx, Event::MenuKey { mods: Mods::default(), repeat: rest == "held" }); format!("ok menu {}", self.menu.is_some()) }
             // the text box with the keyboard: text, caret, selection, frame, edit menu
             "textbox" => self.textbox_state(cx),
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
@@ -3391,6 +3397,9 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
+        // message body's and a conversation card's menus, a text box's edit menu
+        let event = menu_key_as_shift_f10(event);
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a key, typed text or a press: the caret is solid from here and blinks again later
@@ -3684,6 +3693,15 @@ impl App for Shell {
             for r in super::caret::rects() { cx.request_redraw(r); }
             return;
         }
+        // a cascade's submenu: the pointer rested
+        if name == winmenu::TIMER {
+            let now = std::time::Instant::now();
+            if let Some(m) = self.menu.as_mut() {
+                if m.tick(now) { cx.request_redraw_all(); }
+                if let Some(at) = m.deadline() { cx.timer_at(winmenu::TIMER, at); }
+            }
+            return self.after(cx);
+        }
         if self.panel_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
@@ -3847,29 +3865,22 @@ impl App for Shell {
         self.draw_admin_dialog(cx, p);
         self.draw_centre(cx, p);
         self.draw_overlays(cx, p);
+        // the tag ticks as the messages have them now (a reopened Tag submenu included)
+        self.sync_tag_rows();
         if let Some(m) = self.menu.as_mut() {
-            // one elevation for every menu (ui::elevation::menu_at), whichever code opened it: the
-            // shadow is cast here (scaled by the menuShadow setting), the toolkit's own is off
-            let mut look = Self::menu_look();
-            let strength = look.shadow_strength;
-            look.shadow = false; look.soft_shadow = false;
-            m.set_look(look);
-            let area = Rect::new(0.0, 0.0, w, h);
-            m.place_in(p, area);
-            super::elevation::menu_at(p, m.rect(), look.radius, pal.dark, strength);
-            m.draw_in(p, &pal, area);
+            // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
+            // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
+            m.draw(p, &pal, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast());
         }
-        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
+        self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {
-            for (_, input) in self.signin.fields.iter_mut() { crate::ui::elevation::draw_field_menu(input, p, &pal, Rect::new(0.0, 0.0, w, h)); }
+            for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
-        // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
-        if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
         // the boxes that showed a caret are drawn again when its blink next changes
         match super::caret::end(damage) {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
@@ -3900,6 +3911,24 @@ impl App for Shell {
 }
 
 /// The hex of the light page for these colours (a dark theme uses Light's).
+/// The keyboard's Menu key (`Event::MenuKey`, toolkit #192) as the Shift+F10 it stands for: every
+/// keyboard menu mdmail opens on Shift+F10 opens on it too, held keys alike (`repeat` is kept).
+fn menu_key_as_shift_f10(event: Event) -> Event {
+    match event {
+        Event::MenuKey { repeat, .. } => Event::Key(KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat }),
+        e => e,
+    }
+}
+
+/// A held key repeating in an open menu that must choose nothing: Enter, Space, a digit (a tag
+/// toggle) or any letter (an access key). The arrows and Escape repeat as they always did.
+fn held_menu_key(name: &KeyName, repeat: bool) -> bool {
+    repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_))
+}
+
+/// Shift+F10 with neither Ctrl nor Alt: the keyboard's context-menu key.
+pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
+
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
     format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
@@ -3927,6 +3956,34 @@ mod light_page_tests {
 mod tests {
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
+
+    /// A held Enter, Space, digit or letter picks nothing in an open menu; the first press does,
+    /// and the arrows and Escape repeat.
+    #[test]
+    fn a_held_key_chooses_nothing_in_a_menu() {
+        use super::{held_menu_key, KeyName};
+        for k in [KeyName::Enter, KeyName::Space, KeyName::Char('2'), KeyName::Char('h'), KeyName::Char('D')] {
+            assert!(held_menu_key(&k, true), "{k:?} held");
+            assert!(!held_menu_key(&k, false), "{k:?} pressed");
+        }
+        for k in [KeyName::Down, KeyName::Up, KeyName::Escape] { assert!(!held_menu_key(&k, true), "{k:?}"); }
+    }
+
+    /// The Menu key is Shift+F10 (toolkit #192), with or without other keys held, and a held
+    /// Menu key stays a repeat (the menus open on the first press only).
+    #[test]
+    fn the_menu_key_is_shift_f10() {
+        use super::{is_shift_f10, menu_key_as_shift_f10, Event, KeyName, KeyPress, Mods};
+        for repeat in [false, true] {
+            let Event::Key(k) = menu_key_as_shift_f10(Event::MenuKey { mods: Mods { ctrl: true, ..Mods::default() }, repeat }) else { panic!("not a key") };
+            assert!(is_shift_f10(&k) && k.repeat == repeat && k.text.is_none(), "{k:?}");
+        }
+        // every other event goes through as it was
+        let a = Event::Key(KeyPress { name: Some(KeyName::F(10)), mods: Mods::default(), text: None, repeat: false });
+        assert!(matches!(menu_key_as_shift_f10(a), Event::Key(k) if !is_shift_f10(&k)));
+        assert!(matches!(menu_key_as_shift_f10(Event::Text("x".into())), Event::Text(t) if t == "x"));
+        assert!(!is_shift_f10(&KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, alt: true, ..Mods::default() }, text: None, repeat: false }));
+    }
 
     #[test]
     fn the_reduce_motion_setting_picks_the_animators_policy() {

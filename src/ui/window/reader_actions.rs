@@ -70,11 +70,10 @@ impl Shell {
         if action == More {
             // The button is specific to its row even if that row is part of a check selection.
             let Some(items) = self.message_menu_items(std::slice::from_ref(&id), true) else { return };
-            let mut menu = menu::Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(240.0);
-            menu.set_high_contrast(cx.high_contrast());
+            // the message menu as a cascade (Tag and Copy to account open beside their rows)
             self.mlist.set_ctx(Some(id.clone()));
             self.rx.menu_for = vec![id];
-            self.menu = Some(menu);
+            self.menu = Some(super::winmenu::WinMenu::tree(items, at, 240.0, cx.high_contrast()));
         } else if action == Tag {
             self.tag_menu_ids(cx, vec![id], true, at);
         } else if action == CopyCode {
