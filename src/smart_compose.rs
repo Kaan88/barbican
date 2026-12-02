@@ -730,6 +730,18 @@ fn closing(i: &Input, typed: &str, style: &Style, end: usize) -> Option<String> 
 /// standing on the baseline. The ghost's text box goes where the body's is, so its baseline is
 /// the line's with either caret.
 pub fn ghost_cy(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
+    if (h - line_h).abs() <= 1.0 { return y + h / 2.0; }
+    ghost_cy_box(y, h, line_h, text_h)
+}
+
+/// The top of the caret's line, where a ghost line laid out as the body's lines are starts: the
+/// caret's own top when the caret is the whole line (the very value the text area drew the line
+/// at, so the rounding is the same), else from [`ghost_cy`].
+pub fn ghost_top(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
+    if (h - line_h).abs() <= 1.0 { y } else { ghost_cy_box(y, h, line_h, text_h) - line_h / 2.0 }
+}
+
+fn ghost_cy_box(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
     if (h - line_h).abs() <= 1.0 || (h - text_h).abs() <= 1.0 { return y + h / 2.0; }
     // the ascent on the baseline: the text box's bottom is the descent below it
     let descent = (text_h - h).max(0.0);
@@ -1515,5 +1527,156 @@ mod composer_tests {
         c.from_override = Some(("Deniz Yıldırım".into(), "deniz@example.com".into()));
         typed(&mut c, "Hi Anna,\n\nok\n\nSay", true);
         assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("gılarımla,\nDeniz Yıldırım"));
+    }
+}
+
+/// The ghost drawn offscreen against the text it stands for, pixel for pixel, at the display
+/// scales Windows offers most and with either caret shape.
+#[cfg(test)]
+mod ghost_pixels {
+    use crate::ui::composer::{draw_ghost, BODY_LINE};
+    use mdshared_ui::gfx::{Face, Gfx, Painter, Rect, Rgb};
+    use mdshared_ui::textarea::{Area, AreaColors, TextArea};
+
+    const SIZE: f32 = 14.0;
+    const W: f32 = 420.0;
+    const H: f32 = 190.0;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum How { Reference, New, Old }
+
+    fn colors(text: Rgb, ghost: Rgb) -> AreaColors {
+        AreaColors { text, placeholder: ghost, selection: ghost, caret: text, found: ghost, found_current: ghost }
+    }
+
+    /// The previous placement (v29-smart 819592e and before): `Painter::text` centred on the
+    /// caret's middle, after the caret's width.
+    fn old_ghost(p: &mut Painter, inner: Rect, cr: Rect, shown: &str, ink: Rgb) {
+        let line_h = SIZE * BODY_LINE;
+        let text_h = p.paragraph_height(Face::Ui, SIZE, f32::INFINITY, "Ag");
+        let cy0 = crate::smart_compose::ghost_cy(cr.y, cr.h, line_h, text_h);
+        let clip = p.clip(inner);
+        for (i, part) in shown.split('\n').enumerate() {
+            let (gx, cy) = if i == 0 { (cr.x + cr.w.max(1.0), cy0) } else { (inner.x, cy0 + i as f32 * line_h) };
+            if !part.is_empty() { p.text(Face::Ui, SIZE, gx, cy, part, ink, (inner.right() - gx).max(0.0)); }
+        }
+        p.restore(clip);
+    }
+
+    /// The body as the composer draws it (`typed`, caret at its end) and the ghost `ghost` after
+    /// it, or (`Reference`) the body holding `typed` + `ghost` with the ghost's part in the ghost's
+    /// ink. `text_box`: the caret as tall as the text on its baseline (lane v29-caret).
+    pub(super) fn render(scale: f32, bg: Rgb, ink: Rgb, gink: Rgb, typed: &str, ghost: &str, how: How, text_box: bool) -> mdshared_text::Bitmap {
+        let mut bmp = mdshared_text::Bitmap::new((W * scale).ceil() as u32, (H * scale).ceil() as u32);
+        bmp.clear(bg);
+        let mut gfx = Gfx::new();
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            let inner = Rect::new(20.0, 16.0, W - 40.0, H - 24.0);
+            let area = Area::new(inner, Face::Ui, SIZE, scale);
+            if how == How::Reference {
+                // the typed part in the text's ink, then the accepted part drawn over it alone in
+                // the ghost's ink: the same text area, so the same layout as the accepted line
+                let full = format!("{typed}{ghost}");
+                let mut ta = TextArea::with_text(&full).line_height(BODY_LINE);
+                ta.set_caret(0);
+                let mut cut = TextArea::with_text(typed).line_height(BODY_LINE);
+                cut.set_caret(0);
+                // draw the whole line in the ghost's ink, then the typed part in the text's ink
+                ta.draw(&mut p, area, &colors(gink, gink), false, false);
+                if ink != gink {
+                    // the typed glyphs over it (the ghost's ink under them is covered at full ink)
+                    cut.draw(&mut p, area, &colors(ink, gink), false, false);
+                }
+            } else {
+                let mut ta = TextArea::with_text(typed).line_height(BODY_LINE);
+                ta.set_caret(typed.len());
+                let cr = ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret");
+                let line_h = SIZE * BODY_LINE;
+                let text_h = p.paragraph_height(Face::Ui, SIZE, f32::INFINITY, "Ag");
+                let cr = if text_box { Rect::new(cr.x, cr.y + (line_h - text_h) / 2.0, cr.w, text_h) } else { cr };
+                match how {
+                    How::New => {
+                        let prefix = &typed[typed.rfind('\n').map_or(0, |i| i + 1)..];
+                        draw_ghost(&mut p, inner, SIZE, cr, prefix, ghost, &colors(ink, gink));
+                    }
+                    _ => old_ghost(&mut p, inner, cr, ghost, gink),
+                }
+            }
+        }
+        bmp
+    }
+
+    /// Pixels of `a` and `b` that differ, leaving out those the typed text alone also inks
+    /// (`typed`: where a typed glyph reaches over the boundary, like the tail of a "y" under the
+    /// "g" after it, the two glyphs share pixels and the ghost's ink lies over the typed ink).
+    fn differing(a: &mdshared_text::Bitmap, b: &mdshared_text::Bitmap, typed: &mdshared_text::Bitmap, bg: Rgb) -> usize {
+        let px = |m: &mdshared_text::Bitmap, i: usize| [m.pixels[i * 4], m.pixels[i * 4 + 1], m.pixels[i * 4 + 2]];
+        (0..a.pixels.len() / 4).filter(|&i| {
+            let (x, y) = (px(a, i), px(b, i));
+            let off = x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 2);
+            let t = px(typed, i);
+            let typed_ink = t.iter().zip([bg[2], bg[1], bg[0]].iter()).any(|(p, q)| p.abs_diff(*q) > 2);
+            off && !typed_ink
+        }).count()
+    }
+
+    const CASES: [(&str, &str); 6] = [
+        ("H", "i Nimrod,"),
+        ("Hi ", "Ada,"),
+        ("Hi Ada,\n\nThe plan works.\n\nKi", "nd regards,\nRobin Ashgrove"),
+        ("Good m", "orning Ayşe and İrem,"),
+        ("Tamam.\n\nSay", "gılarımla,\nDeniz Yıldırım"),
+        // a long paragraph: the caret on its second line, the suggestion wrapping on with it
+        ("Thanks for the notes from Thursday, they cover everything we talked about and a bit more, Ki", "nd regards, and see you all on Monday morning at the usual place,\nRobin Ashgrove"),
+    ];
+
+    #[test]
+    fn the_ghost_is_drawn_where_its_text_goes() {
+        let (bg, ink) = ([251, 251, 251], [27, 27, 27]);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for text_box in [false, true] {
+                for (typed, ghost) in CASES {
+                    // one ink for both, so taking the suggestion changes nothing on screen
+                    let want = render(scale, bg, ink, ink, typed, ghost, How::Reference, false);
+                    let got = render(scale, bg, ink, ink, typed, ghost, How::New, text_box);
+                    let alone = render(scale, bg, ink, ink, typed, "", How::New, text_box);
+                    let n = differing(&want, &got, &alone, bg);
+                    assert_eq!(n, 0, "{n} pixels differ at {scale}x, text-box caret {text_box}, {typed:?} + {ghost:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_placement_was_off() {
+        // what the owner saw: the previous drawing differs from the accepted text at 100%
+        let (bg, ink) = ([251, 251, 251], [27, 27, 27]);
+        let want = render(1.0, bg, ink, ink, "H", "i Nimrod,", How::Reference, false);
+        let old = render(1.0, bg, ink, ink, "H", "i Nimrod,", How::Old, false);
+        let alone = render(1.0, bg, ink, ink, "H", "", How::New, false);
+        assert!(differing(&want, &old, &alone, bg) > 0);
+    }
+
+    /// Writes before/after/reference crops for review (`MDMAIL_ALIGN_OUT`): not run by default.
+    #[test]
+    #[ignore]
+    fn dump_align_crops() {
+        let Ok(dir) = std::env::var("MDMAIL_ALIGN_OUT") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (theme, bg, ink, gink) in [("light", [251, 251, 251], [27, 27, 27], [92, 92, 92]), ("dark", [32, 32, 32], [230, 230, 230], [163, 163, 163])] {
+            for scale in [1.0f32, 1.25, 1.5] {
+                for (k, (typed, ghost)) in CASES.iter().enumerate() {
+                    for (name, how) in [("accepted", How::Reference), ("before", How::Old), ("after", How::New)] {
+                        let b = render(scale, bg, ink, gink, typed, ghost, how, false);
+                        b.write_png(&dir.join(format!("{theme}-{}-{k}-{name}.png", (scale * 100.0) as u32))).unwrap();
+                        // one ink: what the equality test compares
+                        let b = render(scale, bg, ink, ink, typed, ghost, how, false);
+                        b.write_png(&dir.join(format!("{theme}-{}-{k}-{name}-same.png", (scale * 100.0) as u32))).unwrap();
+                    }
+                }
+            }
+        }
     }
 }
