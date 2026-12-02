@@ -32,6 +32,7 @@ pub(super) struct CalUi {
     error: Option<String>,
     /// A reload was asked for while one ran.
     again: bool,
+    search_event: Option<String>,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
     /// This login's webcal subscriptions as `cal_extra::subscriptions` keeps them (address,
@@ -163,7 +164,7 @@ impl Shell {
         if view { self.cal.page = Some(self.cal_new_page()); }
     }
 
-    fn cal_today(&self) -> (NaiveDate, NaiveDateTime) {
+    pub(super) fn cal_today(&self) -> (NaiveDate, NaiveDateTime) {
         if demo::mockups() { (demo_cal::mock_today(), demo_cal::mock_now()) } else { let n = Local::now().naive_local(); (n.date(), n) }
     }
 
@@ -185,6 +186,30 @@ impl Shell {
         self.cal_sync();
         if let Some(p) = self.cal.page.as_mut() { p.unpeek(); }
         self.focus.focus(Fid::Calendar);
+    }
+
+    pub(super) fn open_global_event(&mut self, id: &str, date: &str) {
+        self.open_calendar();
+        if let Some(page) = self.cal.page.as_mut() {
+            if page.editor.is_some() { self.status = "Save or close the event you’re editing first.".into(); return; }
+            if let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+                page.anchor = day;
+                page.set_view(cp::View::Day);
+            }
+        }
+        self.cal.search_event = Some(id.into());
+        self.cal_expand();
+        self.select_global_event();
+    }
+
+    fn select_global_event(&mut self) {
+        if self.view != RailItem::Calendar || !self.cal.loaded { return; }
+        let Some(id) = self.cal.search_event.take() else { return };
+        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.base == id).map(|o| o.id.clone()));
+        if let Some(id) = occurrence {
+            let details = self.cal_details(&id);
+            if let Some(page) = self.cal.page.as_mut() { page.sel = Some(id); page.details = details; }
+        } else if let Err(error) = self.cal_open_editor(&id) { self.status = error; }
     }
 
     /// Something outside the Calendar screen changed the calendar (an invitation's banner): the
@@ -292,6 +317,7 @@ impl Shell {
         }
         page.cals = cals;
         self.cal_expand();
+        self.select_global_event();
     }
 
     /// The occurrences of the range on screen, the agenda and the task list.

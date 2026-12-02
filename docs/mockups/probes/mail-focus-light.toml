@@ -1,0 +1,10 @@
+mock = "mail-focus"
+theme = "light"
+steps = ["pane off", "sleep 1", "select 3", "sleep 0.5"]
+
+[[probe]]
+id = "focus.light-page"
+kind = "present"
+rect = [670, 130, 1240, 780]
+token = "--page"
+min = 5000

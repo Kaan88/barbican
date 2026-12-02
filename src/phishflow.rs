@@ -151,6 +151,14 @@ fn undo_one(i: &UndoItem) -> Result<(), String> {
 
 pub struct Job { row: String, client: Arc<Client>, msg: Value, origin: Option<String> }
 
+impl Job {
+    pub fn for_row(row: String, client: Arc<Client>, mut msg: Value) -> Self {
+        let origin = phish::origin_mailbox(&msg);
+        msg["id"] = Value::String(crate::unified::real_id(&row).to_string());
+        Self { row, client, msg, origin }
+    }
+}
+
 /// The jobs of the confirmed report of `ids` (`client_for` gives a listed row's client), and
 /// the reasons of rows that cannot even be tried. Err: what to say instead (no address, nothing
 /// to report).
@@ -161,10 +169,8 @@ pub fn jobs(ids: &[String], client_for: impl Fn(&str) -> Option<Arc<Client>>) ->
     let mut jobs = vec![];
     let mut failed: Vec<String> = vec![];
     for row in p.ok {
-        let (Some(mut msg), Some(client)) = (mail::email(&row), client_for(&row)) else { failed.push("The account is not connected.".into()); continue };
-        let origin = phish::origin_mailbox(&msg);
-        msg["id"] = Value::String(crate::unified::real_id(&row).to_string());
-        jobs.push(Job { row, client, msg, origin });
+        let (Some(msg), Some(client)) = (mail::email(&row), client_for(&row)) else { failed.push("The account is not connected.".into()); continue };
+        jobs.push(Job::for_row(row, client, msg));
     }
     Ok((setup, jobs, failed))
 }

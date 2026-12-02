@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "hover 1240 67", "tool more", "menu-pick Block sender", "sleep 0.6", "drag-state ?? Cancel"]
+
+[[probe]]
+id = "reader.block-confirm"
+kind = "present"
+rect = [450, 340, 830, 460]
+token = "--popup"
+min = 2000

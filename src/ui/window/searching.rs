@@ -4,6 +4,30 @@
 //! the panel only writes those terms into the search text, so no new search semantics.
 
 use super::*;
+
+impl Shell {
+    /// Snippets belong to this exact list generation. Mark the batch in flight so a push or a
+    /// later page cannot ask for the same rows again.
+    pub(super) fn want_search_snippets(&mut self) {
+        if self.searching.is_none() { return; }
+        let Session::Live { client, .. } = &self.session else { return };
+        let filter = mail::list_filter();
+        if !crate::search_ui::wants_snippets(&filter) { return; }
+        let ids = crate::search_ui::missing_snippets(mail::list_ids());
+        if ids.is_empty() { return; }
+        crate::search_ui::store_snippets(ids.iter().map(|id| (id.clone(), vec![], vec![])).collect());
+        let (c, generation) = (client.clone(), mail::list_generation());
+        std::thread::spawn(move || {
+            let Ok(found) = crate::search_ui::fetch_snippets(&c, &filter, &ids) else { return };
+            if found.is_empty() { return; }
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) || mail::list_generation() != generation { return; }
+                crate::search_ui::store_snippets(found);
+                cx.request_redraw_all();
+            });
+        });
+    }
+}
 use crate::gsearch;
 use crate::search_history::{self, Suggestion};
 use crate::search_ui;

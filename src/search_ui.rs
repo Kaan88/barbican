@@ -174,6 +174,52 @@ pub fn store_snippets(found: Vec<(String, Vec<(String, bool)>, Vec<(String, bool
     SNIP.with(|s| { let mut s = s.borrow_mut(); for (id, a, b) in found { s.insert(id, (a, b)); } });
 }
 
+pub fn segments(id: &str) -> Option<(Vec<(String, bool)>, Vec<(String, bool)>)> {
+    SNIP.with(|s| s.borrow().get(id).cloned())
+}
+
+#[derive(Default)]
+struct HighlightQuery {
+    body_terms: Vec<String>,
+    body: Option<regex::Regex>,
+    subject: Option<regex::Regex>,
+}
+
+thread_local! { static HIGHLIGHTS: std::cell::RefCell<HighlightQuery> = Default::default(); }
+
+/// Query operators never become body terms; `subject:` augments only the subject matches.
+pub fn highlight_query(query: &str) {
+    fn matcher(terms: &[String]) -> Option<regex::Regex> {
+        if terms.is_empty() { return None; }
+        let mut alternatives: Vec<_> = terms.iter().map(|t| regex::escape(t)).collect();
+        alternatives.sort_by_key(|part| std::cmp::Reverse(part.len()));
+        regex::RegexBuilder::new(&alternatives.join("|")).case_insensitive(true).build().ok()
+    }
+    let parsed = gsearch::parse(query);
+    let normalize = |terms: Vec<String>| terms.into_iter().take(32)
+        .map(|term| term.trim_end_matches('*').to_string())
+        .filter(|term| !term.is_empty() && term.len() <= 128)
+        .collect::<Vec<_>>();
+    let body_terms = normalize(parsed.terms);
+    let mut subject_terms = body_terms.clone();
+    if let Some(subject) = parsed.mail.subject {
+        subject_terms.extend(normalize(gsearch::parse(&subject).terms));
+    }
+    let body = matcher(&body_terms);
+    let subject = matcher(&subject_terms);
+    HIGHLIGHTS.with(|h| *h.borrow_mut() = HighlightQuery { body_terms, body, subject });
+}
+
+pub fn body_terms() -> Vec<String> { HIGHLIGHTS.with(|h| h.borrow().body_terms.clone()) }
+
+pub fn match_ranges(text: &str, subject: bool) -> Vec<std::ops::Range<usize>> {
+    HIGHLIGHTS.with(|h| {
+        let h = h.borrow();
+        let matcher = if subject { &h.subject } else { &h.body };
+        matcher.as_ref().map(|re| re.find_iter(text).take(512).map(|m| m.range()).collect()).unwrap_or_default()
+    })
+}
+
 thread_local! { static ACCENT: std::cell::RefCell<String> = std::cell::RefCell::new("#c8234a".into()); }
 
 /// Hex form of a colour for markdown highlights.

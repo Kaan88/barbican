@@ -1,0 +1,10 @@
+mock = "mail-command-palette"
+theme = "dark"
+steps = ["open 0", "palette", "type search everything", "key Enter", "type agenda", "sleep 0.7"]
+
+[[probe]]
+id = "reader.search-all"
+kind = "present"
+rect = [332, 151, 948, 240]
+token = "--on"
+min = 1000

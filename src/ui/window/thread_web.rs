@@ -767,7 +767,11 @@ impl Shell {
             Session::Demo { .. } => {
                 let m = demo::body(id, self.demo_now).or_else(|| crate::ui::demo_mock::thread_body(id, self.demo_now))
                     .or_else(|| self.demo_out.thread.iter().find(|m| m["id"] == id).cloned());
-                let res = m.map(|m| { let p = crate::prepare_message_body(&m); (Arc::new(m), p) }).ok_or_else(|| "The demo has no such message.".to_string());
+                let res = m.map(|mut m| {
+                    if self.rx.reader_fixture { crate::tnef::demo_message(&mut m); }
+                    let prepared = crate::prepare_message_body(&m);
+                    (Arc::new(m), prepared)
+                }).ok_or_else(|| "The demo has no such message.".to_string());
                 self.card_landed(cx, id, res, hide_inline);
             }
             Session::Live { .. } => {
@@ -897,9 +901,22 @@ impl Shell {
             WebEvent::Body(hit) => {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
+            WebEvent::CopyCode(n, text) => {
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code(cx, &text); }
+            }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page
             ev @ WebEvent::Key { .. } => {
+                if let WebEvent::Key { name, mods, repeat } = &ev {
+                    if (*name == KeyName::Delete && *mods == Mods::default())
+                        || (*name == KeyName::Char('#') && !mods.ctrl && !mods.alt && settings::bool_pref("singleKeyShortcuts", true)) {
+                        let owner = w.owner.clone();
+                        if !repeat && w.place == Some(Place::Shown) && !self.modal_open() && self.menu.is_none() {
+                            if let Some(id) = owner { self.card_act(cx, vec![id], "delete"); }
+                        }
+                        return;
+                    }
+                }
                 self.body.key_card = w.owner.clone();
                 self.web_event(cx, ev);
                 self.body.key_card = None;
@@ -1166,6 +1183,15 @@ impl Shell {
             // the conversation's keyboard state (the ring) for the probes
             ("ring", _) => json!({"on": self.reader.kb_focus, "card": self.ring_card().map(|(i, _)| i)}).to_string(),
             ("none", _) => { self.conv_all(cx, false); "ok".into() }
+            ("web-key", r) => {
+                let (id, key) = r.split_once(' ').unwrap_or_default();
+                let Some(event @ WebEvent::Key { .. }) = webview::page_key(key) else { return "usage: thread web-key ID KEY".into(); };
+                let Some(tag) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| w.tag) else {
+                    return "no expanded HTML card".into();
+                };
+                self.card_web_event(cx, tag, event);
+                "ok".into()
+            }
             ("key", k) => {
                 let name = match k { "enter" => KeyName::Enter, s if s.chars().count() == 1 => KeyName::Char(s.chars().next().unwrap_or(' ')), _ => return "usage: thread key j|k|n|p|o|enter|;|:".into() };
                 if self.conv_key(cx, &name, Mods::default()) { "ok".into() } else { "not taken".into() }

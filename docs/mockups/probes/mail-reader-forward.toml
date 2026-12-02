@@ -1,0 +1,11 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "hover 1240 67", "tool more", "menu-pick Forward as attachment", "composer state ?? .eml"]
+
+[[probe]]
+id = "reader.forward-attachment"
+kind = "present"
+rect = [300, 702, 640, 740]
+token = "--text"
+ctol = 35
+min = 20

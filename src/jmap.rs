@@ -884,8 +884,23 @@ impl Client {
     /// (RFC 8620 §5.5 anchor/anchorOffset), so mail arriving meanwhile can't shift the page;
     /// an anchor the server no longer finds falls back to `position`.
     pub fn list_page(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize) -> R<ListPage> {
+        self.list_page_sorted(filter, position, anchor, limit, self.folder_list_sort())
+    }
+
+    fn folder_list_sort(&self) -> Value {
+        let mut sort = list_sort();
+        let account = &self.session["accounts"][&self.account]["accountCapabilities"]["urn:ietf:params:jmap:mail"];
+        let server = &self.session["capabilities"]["urn:ietf:params:jmap:mail"];
+        let supported = [account, server].iter().any(|cap| cap["emailQuerySortOptions"].as_array().is_some_and(|opts| opts.iter().any(|v| v == "hasKeyword")));
+        if supported {
+            sort.as_array_mut().unwrap().insert(0, json!({"property": "hasKeyword", "keyword": "$pinned", "isAscending": false}));
+        }
+        sort
+    }
+
+    fn list_page_sorted(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize, sort: Value) -> R<ListPage> {
         let mut q = json!({
-            "accountId": self.account, "filter": filter.clone(), "sort": list_sort(),
+            "accountId": self.account, "filter": filter.clone(), "sort": sort,
             "position": position, "limit": limit, "calculateTotal": true
         });
         if let Some(a) = anchor {
@@ -901,7 +916,10 @@ impl Client {
                 ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
                 ["Thread/get", {"accountId": self.account, "ids": []}, "t"]]))?;
             if r[0][0] == "error" {
-                if anchor.is_some() && r[0][1]["type"] == "anchorNotFound" { return self.list_page(filter.clone(), position, None, limit); }
+                if anchor.is_some() && r[0][1]["type"] == "anchorNotFound" { return self.list_page_sorted(filter, position, None, limit, sort); }
+                if sort[0]["property"] == "hasKeyword" && r[0][1]["type"] == "unsupportedSort" {
+                    return self.list_page_sorted(filter, position, anchor, limit, list_sort());
+                }
                 return Err(method_error(&r[0][1]));
             }
             let states = &r[1..];
@@ -933,7 +951,10 @@ impl Client {
             }, "2"]
         ]))?;
         if r[0][0] == "error" && anchor.is_some() && r[0][1]["type"] == "anchorNotFound" {
-            return self.list_page(filter.clone(), position, None, limit);
+            return self.list_page_sorted(filter, position, None, limit, sort);
+        }
+        if r[0][0] == "error" && r[0][1]["type"] == "unsupportedSort" && sort[0]["property"] == "hasKeyword" {
+            return self.list_page_sorted(filter, position, anchor, limit, list_sort());
         }
         if let Some(err) = r.iter().find(|x| x[0] == "error") { return Err(method_error(&err[1])); }
         let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
@@ -962,7 +983,7 @@ impl Client {
         let props = email_list_properties();
         let r = self.request(json!([
             ["Email/changes", {"accountId": acc, "sinceState": email_state, "maxChanges": max}, "c"],
-            ["Email/queryChanges", {"accountId": acc, "filter": filter, "sort": list_sort(),
+            ["Email/queryChanges", {"accountId": acc, "filter": filter, "sort": self.folder_list_sort(),
                 "sinceQueryState": query_state, "calculateTotal": true}, "q"],
             ["Email/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "Email/queryChanges", "path": "/added/*/id"}, "properties": props}, "a"],
             ["Email/get", {"accountId": acc, "#ids": {"resultOf": "c", "name": "Email/changes", "path": "/updated"}, "properties": props}, "u"],

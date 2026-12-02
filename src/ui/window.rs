@@ -38,6 +38,7 @@ mod thread_web;
 use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
+mod reader_actions;
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
@@ -104,6 +105,7 @@ pub enum Fid {
     Admin, AdminSide,
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
+    RowActions,
     /// The icon-only buttons of the Calendar, Contacts or Files page: one stop, the arrows move
     /// between them (`window/tips.rs`, `page_tools_key`).
     PageTools,
@@ -127,6 +129,7 @@ enum Target {
     ListGrip,
     /// A row of the message list, by its position.
     ListRow(usize),
+    RowControl(usize, mlist::RowAction),
     /// A button of the reader's toolbar.
     Tool(Tool),
     /// Another part of the reader (banner buttons, cards, conversation rows).
@@ -982,6 +985,7 @@ impl Shell {
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
         self.store_left_list();
         let load = mail::start_list(filter);
+        crate::search_ui::highlight_query(self.searching.as_deref().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
@@ -994,6 +998,7 @@ impl Shell {
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.mlist.replace(mail::list_rows());
+        self.want_search_snippets();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
         cx.request_redraw_all();
     }
@@ -1002,6 +1007,7 @@ impl Shell {
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
         self.mlist.rebuild(mail::list_rows());
+        self.want_search_snippets();
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if self.mlist.index_of(&id).is_none() && !self.reading { self.close_reader(cx); }
@@ -1039,6 +1045,7 @@ impl Shell {
             mail::MoreLanded::Append(start) => {
                 // the rows are taken, not copied; the ones there keep their places
                 if !self.mlist.append_with(|rows| mail::append_rows(rows, start)) { self.mlist.rebuild(mail::list_rows()); }
+                self.want_search_snippets();
                 cx.request_redraw_all();
             }
             mail::MoreLanded::Rebuild => self.list_changed(cx),
@@ -1303,7 +1310,10 @@ impl Shell {
         // the mark waits for the message to show: one that fails to load is not marked read
         match &self.session {
             Session::Demo { .. } => {
-                let m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
+                let mut m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
+                if self.rx.reader_fixture {
+                    if let Some(m) = m.as_mut() { crate::tnef::demo_message(m); }
+                }
                 let thread = self.listed_thread(id);
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
@@ -1560,7 +1570,17 @@ impl Shell {
             if let Some(p) = self.head_at(x, y) { return Some(Target::ListHead(p)); }
             let body = self.list_body(&f);
             if body.contains(x, y) && x < body.right() - 8.0 {
-                if let Some(Hit::Row(r)) = self.mlist.hit(body, x, y) { return Some(Target::ListRow(r)); }
+                if let Some(Hit::Row(i)) = self.mlist.hit(body, x, y) {
+                    let keyboard = self.focus.is_focused(Fid::RowActions) || self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List);
+                    let hot = matches!(self.hover, Some(Target::ListRow(r) | Target::RowControl(r, _)) if r == i)
+                        || keyboard && self.mlist.sel.cursor() == Some(i);
+                    if let (Some(rect), Some(row)) = (self.mlist.row_rect(body, i), self.mlist.rows.get(i)) {
+                        if let Some(action) = mlist::RowControls::load().hit(rect, &self.m, row, hot, x, y) {
+                            return Some(Target::RowControl(i, action));
+                        }
+                    }
+                    return Some(Target::ListRow(i));
+                }
             }
         }
         if f.rail.contains(x, y) {
@@ -1606,7 +1626,7 @@ impl Shell {
             Target::Compose => if self.folded() { strip.compose } else { side.compose },
             Target::Fold => if self.folded() { strip.unfold } else { side.fold },
             Target::TreeRow(i) => self.tree.outline.rect(side.tree, self.m.row_pitch, self.tree_scroll, i)?,
-            Target::ListRow(r) => self.mlist.row_rect(self.list_body(&f), r)?,
+            Target::ListRow(r) | Target::RowControl(r, _) => self.mlist.row_rect(self.list_body(&f), r)?,
             Target::Tool(t) => self.reader.tool_rect(t)?.inset(-2.0),
             Target::Part(rp::Part::ReplyMenu) => self.reader.tool_rect(Tool::ReplyAll)?.inset(-2.0),
             Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
@@ -1775,6 +1795,7 @@ impl Shell {
                 } else if let Some(id) = self.tree.archive_id() { self.open_folder(cx, &id); }
             }
             Target::ListHead(p) => self.head_part(cx, p),
+            Target::RowControl(i, action) => self.row_action(cx, i, action),
             _ => {}
         }
         cx.request_redraw_all();
@@ -1920,13 +1941,19 @@ impl Shell {
         let Some(name) = k.name.clone() else { return };
         if self.view == RailItem::Mail {
             match name {
-                KeyName::Delete | KeyName::Char('#') if k.repeat && mail::permanent_delete_armed() => return,
+                KeyName::Delete | KeyName::Char('#') if k.repeat => return,
                 KeyName::Escape => mail::cancel_permanent_delete(),
                 _ => {}
             }
         }
         if self.late_key(cx, &k) { return; }
+        if name == KeyName::Escape && self.view == RailItem::Mail && self.close_reader_source(cx) { return; }
         let focused = self.focus.focused();
+        if matches!(focused, Some(Fid::List | Fid::RowActions)) && !k.repeat
+            && ((name == KeyName::F(10) && k.mods.shift) || (focused == Some(Fid::RowActions) && matches!(name, KeyName::Enter | KeyName::Space))) {
+            if let Some(i) = self.mlist.sel.cursor() { self.row_action(cx, i, mlist::RowAction::More); }
+            return;
+        }
         let plain = k.mods == Mods::default();
         match name {
             KeyName::F(6) => {
@@ -2702,6 +2729,9 @@ impl Shell {
         // the list and the reader only where they are drawn
         for p in head_stops { if keep(Fid::ListHead(p)) { f.add_in_group(Fid::GList, Fid::ListHead(p)); } }
         if list && keep(Fid::List) { f.add_in_group(Fid::GList, Fid::List); }
+        if list && self.mlist.sel.cursor().is_some() && mlist::RowControls::load().shows_more() {
+            f.add_in_group(Fid::GList, Fid::RowActions);
+        }
         if empty_action { f.add_in_group(Fid::GList, Fid::EmptyAction); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
         // the composer takes the list's and the reader's place
@@ -3155,11 +3185,13 @@ impl Shell {
             self.draw_retention_note(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
         }
         let body = self.list_body(f);
-        let hover = match self.hover { Some(Target::ListRow(r)) => Some(r), _ => None };
+        let hover = match self.hover { Some(Target::ListRow(r) | Target::RowControl(r, _)) => Some(r), _ => None };
+        let button_hot = match self.hover { Some(Target::RowControl(_, action)) => Some(action), _ => None };
+        let button_focus = self.focus.is_focused(Fid::RowActions).then(|| self.mlist.sel.cursor()).flatten();
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
         let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
-        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot };
+        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
@@ -3476,6 +3508,10 @@ impl App for Shell {
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let t = self.target(cx, x, y);
+                self.rx.pressed_row = match t {
+                    Some(Target::RowControl(i, _)) => self.mlist.rows.get(i).map(|row| row.id.clone()),
+                    _ => None,
+                };
                 self.hover = t;
                 // a press anywhere but the search field takes the keyboard from it
                 if self.focus.is_focused(Fid::Search) && t != Some(Target::Search) { self.focus.blur(); }
@@ -3503,8 +3539,8 @@ impl App for Shell {
                     Some(Target::ListGrip) => { self.list.press(f.content, Axis::Horizontal, x, y); }
                     Some(Target::TreeRow(i)) => self.press_row(cx, i, x, y, clicks),
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
-                    Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete)))
-                        if clicks > 1 && mail::permanent_delete_armed() => { self.pressed = None; }
+                    Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
+                        | Target::RowControl(_, mlist::RowAction::Delete)) if clicks > 1 => { self.pressed = None; }
                     Some(t) => {
                         if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
@@ -3532,7 +3568,7 @@ impl App for Shell {
                     }
                     // the row is targeted for the menu (alone, when it is not in the selection):
                     // the selection and the reader stay as they are
-                    Some(Target::ListRow(r)) => {
+                    Some(Target::ListRow(r) | Target::RowControl(r, _)) => {
                         self.mlist.forget_tick();
                         self.mlist.context_press(r);
                         self.focus.focus(Fid::List);
@@ -3568,9 +3604,14 @@ impl App for Shell {
                 // last one ends check mode, the open message's row selected again)
                 if self.mlist.release_tick(self.list_body(&f), x, y) { self.restore_open_row(); self.selection_changed(cx); cx.request_redraw_all(); }
                 if let Some(t) = self.pressed.take() {
-                    if self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
+                    let same_row = match t {
+                        Target::RowControl(i, _) => self.mlist.rows.get(i).is_some_and(|row| Some(&row.id) == self.rx.pressed_row.as_ref()),
+                        _ => true,
+                    };
+                    if same_row && self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
                     cx.request_redraw_all();
                 }
+                self.rx.pressed_row = None;
             }
             Event::Wheel { dx, dy, .. } => {
                 let (px, py) = self.pointer;

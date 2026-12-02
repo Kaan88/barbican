@@ -85,6 +85,8 @@ pub enum WebEvent {
     /// A right-click (or Shift+F10, the Menu key) in the message: what is under it, validated
     /// (`body_menu::parse`).
     Body(crate::ui::body_menu::Hit),
+    /// Text from the app-created Copy code button of show `n`.
+    CopyCode(u64, String),
     /// A conversation card's page (`MailWeb::create_card`) measured show `n`: its height (CSS px)
     /// and whether it is wider than its view.
     Height(u64, f32, bool),
@@ -148,6 +150,12 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
     };
     let mods = Mods { ctrl: flags.contains('c'), shift: flags.contains('s'), alt: flags.contains('a'), ..Mods::default() };
     Some(WebEvent::Key { name, mods, repeat: flags.contains('r') })
+}
+
+fn page_code(json: &str) -> Option<WebEvent> {
+    if json.len() > 1024 * 1024 { return None; }
+    let (seq, text): (u64, String) = serde_json::from_str(json).ok()?;
+    (seq > 0 && !text.is_empty() && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text))
 }
 
 /// A key WebView2 raised as an accelerator (virtual key `vk`, the modifiers held): the window's
@@ -332,6 +340,7 @@ mod imp {
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
                         else if let Some(k) = b.strip_prefix("key:") { super::page_key(k) }
                         else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
+                        else if let Some(j) = b.strip_prefix("code:") { super::page_code(j) }
                         else if let Some(d) = b.strip_prefix("wheel:") { super::parse_wheel(d).map(WebEvent::Wheel) }
                         else { None };
                     if let Some(ev) = ev { send_from(tag, ev); }
@@ -413,8 +422,8 @@ mod imp {
         /// Loads a message page (hidden until laid out). Answers its show number.
         pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
             self.seq += 1;
-            let js = format!("window.__bb.show({},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
-                serde_json::Value::from(crate::mailview::mail_sandbox(script)));
+            let js = format!("window.__bb.show({},{},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+                serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
             self.run(js);
             if self.tag == 0 { super::shown(self.seq); }
             self.seq
@@ -423,8 +432,8 @@ mod imp {
         /// Shows the open message again (new colours), at the scroll position it had.
         pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
             self.seq += 1;
-            let js = format!("window.__bb.show({},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
-                serde_json::Value::from(crate::mailview::mail_sandbox(script)));
+            let js = format!("window.__bb.show({},{},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+                serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
             self.run(js);
             if self.tag == 0 { super::shown(self.seq); }
             self.seq

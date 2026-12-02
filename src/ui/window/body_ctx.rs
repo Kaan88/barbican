@@ -323,7 +323,7 @@ impl Shell {
             self.status = "The message changed: open the menu again.".into();
             return cx.request_redraw_all();
         }
-        let at = self.body.at.take();
+        self.body.at.take();
         let native = std::mem::take(&mut self.body.native);
         let refocus = std::mem::take(&mut self.body.refocus) && c.stays() && !native;
         let link = hit.link.clone();
@@ -371,98 +371,20 @@ impl Shell {
             BodyCmd::CopyLinkText => self.body_copy(&hit.link_text, None),
             BodyCmd::CopyAddress => if let Some(Link::Mail { address, .. }) = &link { self.body_copy(address, None); },
             BodyCmd::AddContact | BodyCmd::AddContactDiscard => if let Some(Link::Mail { address, .. }) = &link {
-                // a contact being edited is not replaced without asking
-                let editing = self.contacts.page.as_ref().is_some_and(|p| p.editing());
-                if editing && c == BodyCmd::AddContact {
-                    self.body_ask_discard(cx, page, hit.clone(), at);
-                    return;
-                }
                 let name = name_of(&hit.link_text, address);
-                self.open_contacts();
-                if let Some(p) = self.contacts.page.as_mut() { p.start_new_for(&name, address); }
+                self.add_sender_contact(cx, name.clone(), address.clone());
                 self.body.last = format!("add contact {address} name={name}");
             },
             BodyCmd::CopyImageAddress => if let Some(ImgSrc::Remote(u)) = hit.image.as_ref().map(|i| &i.src) { self.body_copy(u, None); },
             BodyCmd::CopyImage | BodyCmd::SaveImage => self.body_image(&page, &hit, c == BodyCmd::SaveImage),
             BodyCmd::Dismiss => self.body.last = "cancelled".into(),
-            BodyCmd::CardPhish => { self.body_ask_phish(cx, page, hit.clone(), at); return; }
-            BodyCmd::CardPhishGo => if let BodyPage::Card(id) = &page { self.card_report_phish(cx, id.clone()); },
+            BodyCmd::CardPhish | BodyCmd::CardPhishGo => if let BodyPage::Card(id) = &page {
+                self.ask_phishing(cx, vec![id.clone()]);
+                return;
+            },
         }
         if refocus && self.body_page_show(&page).is_some() { self.body_page_focus(&page, true); }
         cx.request_redraw_all();
-    }
-
-    /// "A contact is being edited": discard it and add this address, or keep it.
-    fn body_ask_discard(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: Option<(u64, String)>) {
-        let (x, y) = self.pointer;
-        let items: Vec<MarkedItem<Pick>> = vec![
-            Item::new(Pick::Body(BodyCmd::AddContactDiscard), "A contact is being edited").heading(),
-            Item::new(Pick::Body(BodyCmd::AddContactDiscard), "&Discard it and add this address").icon(icons::USER).danger(),
-            Item::new(Pick::Body(BodyCmd::Dismiss), "Cancel").icon(icons::CROSS).hint("Esc").into(),
-        ];
-        let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(260.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
-        self.body.open = Some((page, Hit { link_text: String::new(), ..hit }));
-        self.body.at = at;
-        self.body.refocus = false;
-        self.body.last = "ask: a contact is being edited".into();
-        cx.request_redraw_all();
-    }
-
-    /// "Report this message as phishing?" for a card: Report and move to Junk, or Cancel.
-    fn body_ask_phish(&mut self, cx: &mut Cx<'_, Msg>, page: BodyPage, hit: Hit, at: Option<(u64, String)>) {
-        let (x, y) = self.pointer;
-        let items: Vec<MarkedItem<Pick>> = vec![
-            Item::new(Pick::Body(BodyCmd::Dismiss), "Report this message as phishing?").heading(),
-            Item::new(Pick::Body(BodyCmd::CardPhishGo), "&Report and move to Junk").icon(icons::SHIELD).danger(),
-            Item::new(Pick::Body(BodyCmd::Dismiss), "Cancel").icon(icons::CROSS).hint("Esc").into(),
-        ];
-        let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(260.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
-        self.body.open = Some((page, hit));
-        self.body.at = at;
-        self.body.refocus = false;
-        self.body.last = "ask: report phishing".into();
-        cx.request_redraw_all();
-    }
-
-    /// Reports card `id`'s message as phishing (the banner's report, for that message): sent and
-    /// moved to Junk; its page's links go off. The demo sends nothing.
-    fn card_report_phish(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
-        let Some(m) = self.card_message(&id) else { return };
-        let Session::Live { client, .. } = &self.session else {
-            // the demo's report "succeeds": as the live one does, then the card leaves
-            self.card_reported(cx, &id);
-            self.status = "Reported as phishing. (Demo: nothing was sent.)".into();
-            self.body.last = format!("phish {id} (demo)");
-            return cx.request_redraw_all();
-        };
-        let Some(setup) = crate::phish::setup_from_settings() else { self.status = "Phishing reports are not set up (Settings > Mail).".into(); return };
-        let c = client.clone();
-        self.status = "Reporting\u{2026}".into();
-        self.body.last = format!("phish {id}");
-        std::thread::spawn(move || {
-            let r = crate::phish::report(&c, &m, &setup).map_err(|e| match e { crate::phish::Failure::NotReported(e) | crate::phish::Failure::NotMoved(e) => e });
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
-                match r {
-                    Ok(()) => { sh.card_reported(cx, &id); sh.status = "Reported as phishing.".into(); }
-                    Err(e) => sh.status = format!("The message could not be reported: {e}"),
-                }
-                cx.request_redraw_all();
-            });
-        });
-    }
-
-    /// Card `id`'s message was reported as phishing (and moved to Junk): its links go off, it is
-    /// marked, and it leaves the conversation as a message reported as spam does.
-    fn card_reported(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        self.card_links_off(id);
-        mail::mark_phishing_local(id);
-        if self.demo { self.demo_out.gone.insert(id.to_string()); }
-        self.conv_drop(cx, id);
     }
 
     fn body_copy(&mut self, text: &str, note: Option<String>) {

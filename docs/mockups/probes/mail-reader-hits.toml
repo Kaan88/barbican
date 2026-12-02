@@ -1,0 +1,11 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["search agenda", "sleep 0.5", "open 0", "sleep 0.5"]
+
+[[probe]]
+id = "reader.hit-accent"
+kind = "present"
+rect = [335, 140, 650, 235]
+token = "--accent"
+ctol = 12
+min = 5

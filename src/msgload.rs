@@ -106,6 +106,7 @@ pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: b
             let mut m = c.email_body(unified::real_id(id))?;
             if prefetch && inline_bytes(&m) > PREFETCH_INLINE_MAX { return Err("large inline images".into()); }
             inline_cid_images(c, &mut m);
+            crate::tnef::expand_message(c, &mut m);
             // a group inbox message: replies must not mark the login's own message of that id
             if let Some(a) = shared { m["__jmap"] = json!(a); }
             // the body is prepared (joined once, sanitised) here, off the UI thread, and cached

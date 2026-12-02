@@ -232,6 +232,10 @@ pub fn atts_of(m: &Value, hide_inline: bool) -> Vec<AttRow> {
 /// The text the reader shows for message `m`, and whether it came from HTML: its plain-text
 /// parts when it has them (the text body that is `text/plain`), else the text of its HTML.
 pub fn body_of(m: &Value) -> (String, bool) {
+    if m["_tnefBody"].is_object() && !crate::tnef::has_real_html_body(m) {
+        if let Some(text) = m["_tnefBody"]["text"].as_str() { return (text.into(), false); }
+        if let Some(html) = m["_tnefBody"]["html"].as_str() { return (crate::html_to_text(html), true); }
+    }
     let parts = |key: &str, ty: Option<&str>| -> Vec<String> {
         m[key].as_array().map(|a| a.iter().filter(|p| ty.is_none_or(|t| p["type"] == t)).filter_map(|p| {
             m["bodyValues"][p["partId"].as_str()?]["value"].as_str().map(String::from)
@@ -473,6 +477,7 @@ pub struct Reader {
     pub head: Option<Head>,
     pub atts: Vec<AttRow>,
     pub from_html: bool,
+    pub source_mode: bool,
     pub body: SelectableText,
     /// A text body's folded history: the whole text, where the quote starts in it, and whether
     /// it shows (the body then is the whole text, else only what comes before the quote).
@@ -564,6 +569,7 @@ impl Reader {
             head: None,
             atts: Vec::new(),
             from_html: false,
+            source_mode: false,
             body: SelectableText::new(),
             quote_full: String::new(),
             quote_at: None,
@@ -624,6 +630,7 @@ impl Reader {
     }
 
     fn reset_extras(&mut self) {
+        self.source_mode = false;
         self.quote_at = None;
         self.quote_open = false;
         self.quote_full.clear();
@@ -707,6 +714,19 @@ impl Reader {
             }
             None => { self.quote_full.clear(); self.quote_at = None; self.body.set_text(text); }
         }
+    }
+
+    pub fn replace_body_text(&mut self, text: &str, source: bool) {
+        self.source_mode = source;
+        if source {
+            self.quote_at = None;
+            self.quote_open = false;
+            self.body.set_text(text);
+        } else {
+            self.set_body_text(text);
+        }
+        self.geo.lines_for = None;
+        self.scroll.set_offset((0.0, 0.0));
     }
 
     /// Shows or folds the quoted history of a text body. False: this body has none.
@@ -1395,7 +1415,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     if !bars.is_empty() { y += 4.0; }
     let note_y = y;
-    let note = rd.from_html && !rd.html && rd.shown == Shown::Ready;
+    let note = rd.from_html && !rd.html && !rd.source_mode && rd.shown == Shown::Ready;
     if note { y += 40.0; }
     let body_x = bx;
     let body_w = if conv { bw } else { (w - body_x - pad).max(40.0) };
@@ -1403,7 +1423,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let cols_n = (((w - ax - if conv { pad + 15.0 } else { pad }) + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
     let att_h = if rd.atts.is_empty() { 0.0 } else { 30.0 + rd.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0) };
     let body_y = y;
-    let face = Face::Ui;
+    let face = if rd.source_mode { Face::Mono } else { Face::Ui };
     let body_h = if web && conv {
         // in a conversation the page is as tall as itself and the conversation scrolls it
         match super::webview::page_height() { Some(h) => (h + 1.0).clamp(24.0, PAGE_MAX), None => 240.0 }
@@ -1478,7 +1498,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let n_conv = rd.conv.as_ref().map(|c| c.len()).unwrap_or(0);
     let count = if n_conv > 1 { format!("{n_conv} messages") } else { String::new() };
     let count_w = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 16.0 };
-    let sw = p.text(Face::Semibold, m.text_subject, 24.0, subject_y + 14.0, &head.subject, pal.text, w - 48.0 - star_w - count_w - chips_w);
+    let subject_hits = crate::search_ui::match_ranges(&head.subject, true);
+    let sw = super::list::draw_hit_text(p, &pal, Face::Semibold, m.text_subject, 24.0, subject_y + 14.0,
+        &head.subject, pal.text, w - 48.0 - star_w - count_w - chips_w, &subject_hits);
     let mut cx0 = 24.0 + sw + 10.0;
     for ((c, name), cw) in head.tags.iter().zip(&chip_ws) {
         let chip = Rect::new(cx0, subject_y + 14.0 - 10.0, *cw, 20.0);
@@ -1586,15 +1608,16 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 if rd.body.text().is_empty() {
                     p.text(Face::Ui, m.text, body_x, body_y + 10.0, "This message has no text.", pal.muted, body_w);
                 } else {
-                    seltext::draw(p, &pal, body_r, face, m.text_body, &rd.body, look.focused);
                     let key = (body_w.to_bits(), rd.body.text().len());
                     if rd.geo.lines_for != Some(key) {
                         rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
                         rd.body.set_lines(&rd.geo.lines);
                         rd.geo.lines_for = Some(key);
                     }
+                    if !rd.source_mode { body_highlights(p, &pal, body_r, &rd.geo.lines, rd.body.text()); }
+                    seltext::draw(p, &pal, body_r, face, m.text_body, &rd.body, look.focused);
                     // the quoted reply, as the mock has it: a bar and small muted text (drawn over the plain lines)
-                    let shown_quote = if rd.quote_at.is_some() { if rd.quote_open { rd.quote_at } else { None } } else { quote_start(rd.body.text()) };
+                    let shown_quote = if rd.source_mode { None } else if rd.quote_at.is_some() { if rd.quote_open { rd.quote_at } else { None } } else { quote_start(rd.body.text()) };
                     if let Some(q) = shown_quote { draw_quote_lines(p, &pal, m, body_r, rd.body.text(), &rd.geo.lines, q, if conv { card_fill(&pal) } else { pal.page }); }
                 }
             }
@@ -2029,6 +2052,23 @@ fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow
 /// The quoted reply in a text body, as the mock has it: a bar and small muted text drawn over
 /// the plain lines from byte `q` on.
 #[allow(clippy::too_many_arguments)]
+fn body_highlights(p: &mut Painter, pal: &mdshared_ui::theme::Palette, body: Rect, lines: &[Line], text: &str) {
+    let hits = crate::search_ui::match_ranges(text, false);
+    if hits.is_empty() { return; }
+    let clip = p.clip(body);
+    for hit in hits {
+        let first = lines.partition_point(|line| line.range.end <= hit.start);
+        for line in lines[first..].iter().take_while(|line| line.range.start < hit.end) {
+            let start = line.range.start;
+            let left = text[start..hit.start.max(start)].chars().count();
+            let right = text[start..hit.end.min(line.range.end)].chars().count();
+            let (Some(&a), Some(&b)) = (line.stops.get(left), line.stops.get(right)) else { continue };
+            p.fill_a(Rect::new(body.x + a.min(b), body.y + line.y, (a - b).abs(), line.height), pal.accent, 0.32);
+        }
+    }
+    p.restore(clip);
+}
+
 fn draw_quote_lines(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metrics, body_r: Rect, text: &str, lines: &[Line], q: usize, bg: Rgb) {
     let mut top: Option<(f32, f32)> = None;
     for l in lines.iter().filter(|l| l.range.start >= q) {

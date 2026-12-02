@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "light"
+steps = ["open 0", "ctx list", "menu-pick Report phishing", "sleep 0.6"]
+
+[[probe]]
+id = "reader.phish-confirm"
+kind = "present"
+rect = [450, 340, 830, 456]
+token = "--popup"
+min = 2000

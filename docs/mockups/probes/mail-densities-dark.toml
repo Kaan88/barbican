@@ -1,0 +1,10 @@
+mock = "mail-densities"
+theme = "dark"
+steps = ["settings open", "settings tab appearance", "settings set density 1", "settings close", "sleep 0.5"]
+
+[[probe]]
+id = "densities.dark-page"
+kind = "present"
+rect = [290, 125, 650, 780]
+token = "--page"
+min = 5000

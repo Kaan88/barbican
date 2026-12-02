@@ -987,6 +987,7 @@ pub fn is_message_attachment(a: &Value) -> bool {
 pub fn fetch_eml(c: &Client, blob: &str) -> Result<(Value, crate::Prepared), String> {
     parse_eml(c, blob).map(|mut m| {
         crate::inline_cid_images(c, &mut m);
+        crate::tnef::expand_message(c, &mut m);
         let prepared = crate::prepare_message_body(&m);
         (m, prepared)
     })
@@ -1153,14 +1154,19 @@ pub fn copied_blob(r: &Value, blob: &str) -> Result<String, String> {
 /// §6.3). `files`: the Files account and its draft-18 shape; `parent`: the folder (None: My files).
 pub fn save_to_files(c: &Client, a: &Value, mail_acc: Option<String>, files: (&str, bool), parent: Option<&str>) -> Result<(), String> {
     let (acc, draft) = files;
-    let mut blob = a["blobId"].as_str().ok_or("The attachment has no content.")?.to_string();
-    // the blob lives in the account the message is in (a shared mailbox's own account)
     let from = mail_acc.unwrap_or_else(|| c.account.clone());
-    if let Some(req) = blob_copy_request(&from, acc, &blob) {
-        blob = copied_blob(&Value::Array(c.call(req)?), &blob)?;
-    }
     let name = a["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("attachment").to_string();
     let mime = a["type"].as_str().unwrap_or("application/octet-stream").to_string();
+    let blob = if a.get("tnef").is_some() {
+        let data = crate::tnef::fetch(c, a)?;
+        c.upload_to(acc, data, &mime)?.0
+    } else {
+        let blob = a["blobId"].as_str().ok_or("The attachment has no content.")?;
+        match blob_copy_request(&from, acc, blob) {
+            Some(req) => copied_blob(&Value::Array(c.call(req)?), blob)?,
+            None => blob.to_string(),
+        }
+    };
     let node = file_node(draft, parent, &name, &blob, &mime);
     let r = c.call(json!([["FileNode/set", {"accountId": acc, "onExists": "rename", "create": {"n": node}}, "s"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
@@ -1195,6 +1201,10 @@ pub fn junk_folder() -> Option<crate::quick_rules::Folder> {
 }
 
 // ---------------------------------------------------------------- automation (testing only)
+
+#[cfg(test)]
+#[path = "reader_live_tests.rs"]
+mod live_tests;
 
 /// Banners as text, for the automation probe `rx-banners`.
 pub fn probe() -> String {

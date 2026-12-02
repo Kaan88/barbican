@@ -60,11 +60,43 @@ gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').
 // the message's images have what they need to lay out (loaded, failed or blocked): the page will
 // not reflow under the reader once it shows (a few hundred at most are looked at)
 function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
-function fix(d){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
+function fix(d,f){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 addL.call(d,'keydown',kd,true);addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
 // the body's own right-click menu (ui/body_menu.rs JS)
-var at=window.__bb&&window.__bb.menuAttach;if(at)at(d)}}catch(e){}}
+ var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
+ readerTools(d,f)}}catch(e){}}
+ function readerTools(d,f){
+ // Mail cannot run its own script. Only these app-created buttons can post clipboard text.
+ var style=mkEl.call(d,'style');
+ style.textContent='::highlight(mdmail-search){background:#f3cb82;color:#20160d}';
+ addC.call(gDE.call(d),style);
+ var terms=f._terms;
+ if(terms.length)try{
+ var esc=function(s){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')};
+ var re=new RegExp(terms.slice().sort(function(a,b){return b.length-a.length}).map(esc).join('|'),'giu');
+ var w=gView.call(d),walker=DP.createTreeWalker.call(d,gBody.call(d),NodeFilter.SHOW_TEXT),r=new w.Highlight(),n,count=0;
+ while(r.size<1000&&count++<5000&&(n=walker.nextNode())){
+ var parent=gPE.call(n),tag=gTN.call(parent);
+ if(tag==='STYLE'||tag==='SCRIPT'||tag==='TEXTAREA'||tag==='TITLE')continue;
+ re.lastIndex=0;
+ var piece=n.nodeValue,m;
+ while(r.size<1000&&(m=re.exec(piece))){var range=DP.createRange.call(d);range.setStart(n,m.index);range.setEnd(n,re.lastIndex);r.add(range)}
+ }
+ w.CSS.highlights.set('mdmail-search',r);
+ }catch(e){}
+ var blocks=qsa.call(d,'pre');
+ for(var i=0;i<blocks.length&&i<80;i++){
+ var pre=blocks[i],code=EP.querySelector.call(pre,'code');if(!code)continue;
+ var button=mkEl.call(d,'button');button.type='button';button.textContent='Copy code';
+ button.style.cssText='float:right;position:sticky;right:0;top:0;font:12px system-ui;cursor:pointer;padding:4px 8px;margin:0 0 4px 8px';
+ (function(b,c){addL.call(b,'click',function(e){
+ e.preventDefault();e.stopPropagation();if(!e.isTrusted||cur!==f)return;
+ var text=c.textContent;if(text&&text.length<=131072)post('code:'+JSON.stringify([f._s,text]));
+ })})(button,code);
+ Node.prototype.insertBefore.call(pre,button,pre.firstChild);
+ }
+ }
 function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='loading'&&!!gBody.call(d)&&!cHas.call(gCls.call(gDE.call(d)),'mdmail-dark-pending')}catch(e){return false}}
 // the page's height, for the reader to size the body's slot to (webview.rs page_height): the
 // bottom of a 1px sentinel put after everything in the body (cleared past floats; the last block's bottom
@@ -107,14 +139,14 @@ try{addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)request
 // a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
 function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
 window.__bb={
-show:function(s,html,bg,sb){seq=s;if(nxt){nxt.remove();nxt=null}
+ show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;background:'+bg;
-f._bg=bg;f._s=s;nxt=f;var done=false,t0=0;
+ f._bg=bg;f._s=s;f._terms=terms||[];nxt=f;var done=false,t0=0;
 function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
-addL.call(f,'load',function(){try{fix(f.contentDocument)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
+ addL.call(f,'load',function(){try{fix(f.contentDocument,f)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
 (function poll(){if(done||seq!==s)return;var d=null;try{d=f.contentDocument}catch(e){}
-if(d&&laidOut(d)){fix(d);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
+ if(d&&laidOut(d)){fix(d,f);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
 requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}

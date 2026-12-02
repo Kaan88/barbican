@@ -262,8 +262,7 @@ pub fn fetch(c: &Client, a: &Value) -> Result<Vec<u8>, String> {
     let name = a["name"].as_str().unwrap_or("attachment");
     let mime = a["type"].as_str().unwrap_or("");
     let Some(t) = a.get("tnef") else { return c.download(a["blobId"].as_str().unwrap_or(""), name, mime) };
-    let parent = c.download(t["parent"].as_str().unwrap_or(""), "winmail.dat", "application/ms-tnef")?;
-    if parent.len() > MAX_PARSE_BYTES { return Err("The attachment is too large.".into()); }
+    let parent = download(c, t["parent"].as_str().unwrap_or(""))?;
     let idx = t["index"].as_u64().unwrap_or(u64::MAX) as usize;
     parse(&parent).attachments.into_iter().nth(idx).map(|f| f.data).ok_or_else(|| "The attachment is no longer in the winmail.dat.".into())
 }
@@ -271,6 +270,10 @@ pub fn fetch(c: &Client, a: &Value) -> Result<Vec<u8>, String> {
 /// Decode eligible winmail.dat files on the caller's worker. The result belongs
 /// to `shown_key(message)`; check that identity before replacing the reader state.
 pub fn expand(c: &Client, message: &Value, atts: &[Value]) -> (Option<Shown>, Vec<Value>) {
+    expand_with(message, atts, |blob| download(c, blob))
+}
+
+fn expand_with(message: &Value, atts: &[Value], fetch: impl Fn(&str) -> Result<Vec<u8>, String>) -> (Option<Shown>, Vec<Value>) {
     let real_html = has_real_html_body(message);
     let found: Vec<(usize, String)> = atts.iter().enumerate()
         .filter(|(_, a)| a.get("tnef").is_none() && is_tnef(a["name"].as_str().unwrap_or(""), a["type"].as_str().unwrap_or("")))
@@ -280,8 +283,9 @@ pub fn expand(c: &Client, message: &Value, atts: &[Value]) -> (Option<Shown>, Ve
     let mut all: Vec<Value> = vec![];
     let mut hide = std::collections::HashSet::new();
     let mut shown_body: Option<Shown> = None;
-    for (i, blob) in &found {
-        let Ok(bytes) = c.download(blob, "winmail.dat", "application/ms-tnef") else { continue };
+    // Cap the number of downloads triggered by opening any one message.
+    for (i, blob) in found.iter().take(4) {
+        let Ok(bytes) = fetch(blob) else { continue };
         if bytes.len() > MAX_PARSE_BYTES { continue; }
         let t = parse(&bytes);
         if shown_body.is_none() { shown_body = body_to_show(real_html, &t); }
@@ -291,6 +295,65 @@ pub fn expand(c: &Client, message: &Value, atts: &[Value]) -> (Option<Shown>, Ve
     }
     let list = atts.iter().enumerate().filter(|(i, _)| !hide.contains(i)).map(|(_, a)| a.clone()).chain(all).collect();
     (shown_body, list)
+}
+
+fn download(c: &Client, blob: &str) -> Result<Vec<u8>, String> {
+    c.download_capped(&c.account, blob, "application/ms-tnef", MAX_PARSE_BYTES)
+}
+
+/// Expand once on the message worker, preserving the actual body parts and headers for export.
+pub fn expand_message(c: &Client, message: &mut Value) {
+    apply_expansion(message, |message, atts| expand(c, message, atts));
+}
+
+fn apply_expansion(message: &mut Value, expand: impl FnOnce(&Value, &[Value]) -> (Option<Shown>, Vec<Value>)) {
+    let Some(atts) = message["attachments"].as_array() else { return };
+    if !atts.iter().any(|a| is_tnef(a["name"].as_str().unwrap_or(""), a["type"].as_str().unwrap_or(""))) { return; }
+    let (body, attachments) = expand(message, atts);
+    message["attachments"] = Value::Array(attachments);
+    match body {
+        Some(Shown::Html(html)) => message["_tnefBody"] = json!({"html": html}),
+        Some(Shown::Text(text)) => message["_tnefBody"] = json!({"text": text}),
+        None => {}
+    }
+}
+
+/// A small synthetic TNEF message used by the background reader mockup.
+pub(crate) fn demo_bytes() -> Vec<u8> {
+    let html = b"<p>Recovered from winmail.dat.</p><pre><code>cargo test\ncargo build --release</code></pre>";
+    let mut prop = 1u32.to_le_bytes().to_vec();
+    prop.extend(PT_BINARY.to_le_bytes());
+    prop.extend(PR_BODY_HTML.to_le_bytes());
+    prop.extend(1u32.to_le_bytes());
+    prop.extend((html.len() as u32).to_le_bytes());
+    prop.extend(html);
+    prop.resize(prop.len() + pad4(html.len()), 0);
+    let mut bytes = SIGNATURE.to_le_bytes().to_vec();
+    bytes.extend([1, 0]);
+    for (level, id, data) in [
+        (LVL_MESSAGE, ATT_MAPI_PROPS, prop.as_slice()),
+        (LVL_ATTACHMENT, ATT_ATTACH_RENDDATA, &[0; 14][..]),
+        (LVL_ATTACHMENT, ATT_ATTACH_TITLE, b"Notes.txt\0"),
+        (LVL_ATTACHMENT, ATT_ATTACH_DATA, b"Reader notes.\r\n"),
+    ] {
+        bytes.push(level);
+        bytes.extend(id.to_le_bytes());
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        bytes.extend(data.iter().fold(0u16, |n, b| n.wrapping_add(u16::from(*b))).to_le_bytes());
+    }
+    bytes
+}
+
+pub(crate) fn demo_message(message: &mut Value) {
+    let bytes = demo_bytes();
+    message["textBody"] = json!([]);
+    message["htmlBody"] = json!([]);
+    message["bodyValues"] = json!({});
+    message["attachments"] = json!([{
+        "name": "winmail.dat", "type": "application/ms-tnef", "blobId": "demo-tnef", "size": bytes.len()
+    }]);
+    apply_expansion(message, |m, atts| expand_with(m, atts, |_| Ok(bytes.clone())));
 }
 
 /// Whether the body on screen is no real body, so the winmail.dat's may replace it. Under RFC 8621

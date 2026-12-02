@@ -436,7 +436,7 @@ fn ts(m: &Value) -> i64 {
 pub fn merge_sorted(list: &mut Vec<Value>) {
     let mut seen = HashSet::new();
     list.retain(|m| seen.insert((m["__src"].as_str().unwrap_or("").to_string(), m["id"].as_str().unwrap_or("").to_string())));
-    list.sort_by_key(|m| std::cmp::Reverse(ts(m)));
+    list.sort_by_key(|m| (m["keywords"]["$pinned"] != true, std::cmp::Reverse(ts(m))));
 }
 
 /// Per-source counts of loaded rows: the position of each source's next page.
