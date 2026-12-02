@@ -1,0 +1,605 @@
+//! The Calendar screen's two small dialogs (mockups `docs/mockups/cal-import.html` and
+//! `cal-subscribe.html`), opened from the head's More menu as in Bulwark's calendar toolbar:
+//!
+//! - **Import calendar** (G-004, Bulwark ical-import-modal): the events the server read from a
+//!   .ics file, each with a tick, the calendar they go to, and, when the file carries reminders of
+//!   its own, whether to keep them (D-M4-09: kept, as Bulwark does, unless unticked);
+//! - **Subscribe to a calendar** (G-006, Bulwark ical-subscription-modal): the web address, a
+//!   name, a colour and how often it is read again. A plain http:// address is taken with a
+//!   warning under the field; an address of this computer or the local network is refused at
+//!   once (`feed_guard::precheck`), and every fetch checks again (`cal_extra::fetch_feed`).
+//!
+//! Drawing, hit-testing and keys only; the window runs what [`DAct`] asks.
+
+use super::icons;
+use super::metrics::Metrics;
+use super::textin::{self, Slot};
+use crate::cal_fmt::DateFmt;
+use mdshared_ui::controls::checkbox::{self, State};
+use mdshared_ui::controls::field::{self, FramedField};
+use mdshared_ui::controls::ChoiceLook;
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::overlay;
+use mdshared_ui::theme::Palette;
+use mdshared_ui::textfield::FieldInput;
+use serde_json::Value;
+
+/// A row of the import's event list, and the height of a field or dropdown.
+const ROW: f32 = 32.0;
+/// Rows of the event list before it scrolls.
+const LIST_ROWS: usize = 6;
+const IMPORT_W: f32 = 520.0;
+const SUB_W: f32 = 460.0;
+/// The refresh choices' labels, in `cal_extra::SUB_INTERVALS` order (Bulwark interval_*).
+const INTERVALS: [&str; 5] = ["Every 15 minutes", "Every 30 minutes", "Every hour", "Every 6 hours", "Every day"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DHit { Row(usize), All, Target, Keep, Url, Name, Swatch(usize), Interval, Choice(usize), Cancel, Ok, Card }
+
+/// What a dialog asks of the page and the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DAct {
+    None,
+    Redraw,
+    /// A key the dialog does not use.
+    Unused,
+    Close,
+    /// Import the ticked events (their indexes) into calendar `target`.
+    Import { target: String, keep_alerts: bool, picked: Vec<usize> },
+    /// Subscribe (`id` empty) or change subscription `id`; `interval` in minutes.
+    Subscribe { id: String, url: String, name: String, color: String, interval: i64 },
+}
+
+/// The import: what the server read from the file, and the user's choices.
+pub struct ImportDlg {
+    pub file: String,
+    pub events: Vec<Value>,
+    /// Each event's title and when, as the list shows them.
+    rows: Vec<(String, String)>,
+    pub picked: Vec<bool>,
+    /// The calendars it can go to: id, name, colour.
+    pub targets: Vec<(String, String, Rgb)>,
+    pub target: usize,
+    /// "2 events in this file have their own reminders." (empty: none has).
+    alerts: String,
+    pub keep_alerts: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    first: usize,
+}
+
+impl ImportDlg {
+    /// `targets`: the writable event calendars, the one to preselect first.
+    pub fn new(file: &str, events: Vec<Value>, targets: Vec<(String, String, Rgb)>, fmt: &DateFmt) -> ImportDlg {
+        let rows = events.iter().map(|e| (event_title(e), event_when(e, fmt))).collect();
+        let alerts = crate::cal_extra::alerts_note(&events);
+        ImportDlg { file: file.to_string(), picked: vec![true; events.len()], rows, events, targets, target: 0, alerts, keep_alerts: true, busy: false, error: None, first: 0 }
+    }
+
+    fn count(&self) -> usize { self.picked.iter().filter(|p| **p).count() }
+
+    fn ok_label(&self) -> String {
+        match self.count() { 1 => "Import 1 event".into(), n => format!("Import {n} events") }
+    }
+
+    fn submit(&mut self) -> DAct {
+        if self.busy || self.count() == 0 { return DAct::None; }
+        let Some((target, _, _)) = self.targets.get(self.target) else { self.error = Some("There is no calendar to import into.".into()); return DAct::Redraw };
+        let picked = self.picked.iter().enumerate().filter(|(_, p)| **p).map(|(i, _)| i).collect();
+        DAct::Import { target: target.clone(), keep_alerts: self.keep_alerts || self.alerts.is_empty(), picked }
+    }
+}
+
+/// The subscription's form.
+pub struct SubDlg {
+    /// The subscription changed (empty: a new one).
+    pub id: String,
+    pub url: FramedField,
+    pub name: FramedField,
+    url_in: FieldInput,
+    name_in: FieldInput,
+    /// 0 the address, 1 the name, 2 neither.
+    pub focus: u8,
+    pub color: usize,
+    pub interval: usize,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl SubDlg {
+    /// A new subscription; `url` and `name` filled when known (an edit, a link).
+    pub fn new(id: &str, url: &str, name: &str, color: Option<&str>, interval: i64) -> SubDlg {
+        let mut u = FramedField::new().with_placeholder("webcal://example.com/calendar.ics");
+        u.field_mut().set_text(url);
+        let mut n = FramedField::new().with_placeholder("e.g. Team events");
+        n.field_mut().set_text(name);
+        let color = color.and_then(|c| super::calendar_page::EVENT_COLORS.iter().position(|(_, h)| h.eq_ignore_ascii_case(c))).unwrap_or(0);
+        let interval = crate::cal_extra::SUB_INTERVALS.iter().position(|m| *m == interval).unwrap_or(2);
+        SubDlg { id: id.to_string(), url: u, name: n, url_in: textin::input("mdmail.field.cal-sub-url"), name_in: textin::input("mdmail.field.cal-sub-name"),
+            focus: if url.is_empty() { 0 } else { 1 }, color, interval, busy: false, error: None }
+    }
+
+    fn ready(&self) -> bool { !self.url.text().trim().is_empty() && !self.name.text().trim().is_empty() && !self.busy }
+
+    fn submit(&mut self) -> DAct {
+        if !self.ready() { return DAct::None; }
+        let raw = self.url.text().trim().to_string();
+        let Some(url) = crate::cal_extra::normalize_feed_url(&raw) else { self.error = Some("Enter a webcal:// or https:// address.".into()); return DAct::Redraw };
+        // this computer or the local network: refused before anything is sent (G-006)
+        if let Err(r) = crate::feed_guard::precheck(&url) { self.error = Some(r.message().to_string()); return DAct::Redraw; }
+        self.error = None;
+        DAct::Subscribe { id: self.id.clone(), url: raw, name: self.name.text().trim().to_string(),
+            color: super::calendar_page::EVENT_COLORS[self.color.min(7)].1.to_string(), interval: crate::cal_extra::SUB_INTERVALS[self.interval.min(4)] }
+    }
+}
+
+pub enum Dialog { Import(ImportDlg), Subscribe(SubDlg) }
+
+/// A dialog over the Calendar screen, with what the pointer does on it.
+pub struct Dlg {
+    pub d: Dialog,
+    hits: Vec<(DHit, Rect)>,
+    pub hover: Option<DHit>,
+    pressed: Option<DHit>,
+    /// The dropdown open (the import's calendar, the subscription's interval): its rows' labels.
+    drop: Option<(DHit, Vec<(String, Option<Rgb>)>, usize)>,
+    card: Rect,
+}
+
+fn event_title(e: &Value) -> String {
+    e["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("(untitled event)").to_string()
+}
+
+/// "Thu 26 Nov 09:30" or, for an all-day event, "Thu 26 Nov".
+fn event_when(e: &Value, f: &DateFmt) -> String {
+    let Some(t) = e["start"].as_str().and_then(crate::recurrence::parse_local) else { return String::new() };
+    if e["showWithoutTime"] == true { f.day(t.date()) } else { format!("{} {}", f.day(t.date()), f.time(t)) }
+}
+
+/// `text` in lines no wider than `w` (whole words).
+fn wrap(p: &mut Painter, size: f32, text: &str, w: f32) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if !line.is_empty() && p.measure(Face::Ui, size, &next) > w { out.push(std::mem::replace(&mut line, word.to_string())); } else { line = next; }
+    }
+    if !line.is_empty() { out.push(line); }
+    out
+}
+
+fn swatch(hex: &str) -> Rgb { crate::calendar::hex_color(hex).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or([0x3b, 0x82, 0xf6]) }
+
+impl Dlg {
+    pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, card: Rect::default() } }
+
+    fn hit(&self, x: f32, y: f32) -> Option<DHit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) }
+
+    fn busy(&self) -> bool { match &self.d { Dialog::Import(i) => i.busy, Dialog::Subscribe(s) => s.busy } }
+
+    /// The window asked a running import or subscription to show its result: an error keeps the
+    /// dialog with it, done closes it (the caller drops the dialog).
+    pub fn failed(&mut self, e: String) {
+        match &mut self.d { Dialog::Import(i) => { i.busy = false; i.error = Some(e); } Dialog::Subscribe(s) => { s.busy = false; s.error = Some(e); } }
+    }
+
+    /// The text field under the pointer: 0 the address, 1 the name.
+    pub fn text_at(&self, x: f32, y: f32) -> Option<u8> {
+        if self.drop.is_some() { return None; }
+        match self.hit(x, y) { Some(DHit::Url) => Some(0), Some(DHit::Name) => Some(1), _ => None }
+    }
+
+    pub fn text_focus(&self) -> Option<u8> {
+        match &self.d { Dialog::Subscribe(s) if s.focus < 2 && !s.busy => Some(s.focus), _ => None }
+    }
+
+    pub fn wants_text(&self) -> bool { self.text_focus().is_some() }
+
+    pub fn text_slots(&mut self) -> Vec<(u8, Slot<'_, u8>)> {
+        let at = |h: DHit| self.hits.iter().rev().find(|(k, _)| *k == h).map(|(_, r)| *r).unwrap_or_default();
+        let (ur, nr) = (at(DHit::Url), at(DHit::Name));
+        match &mut self.d {
+            Dialog::Subscribe(s) => vec![
+                (0, Slot { key: 0, field: textin::Field::Framed(&mut s.url), input: &mut s.url_in, r: ur }),
+                (1, Slot { key: 1, field: textin::Field::Framed(&mut s.name), input: &mut s.name_in, r: nr }),
+            ],
+            Dialog::Import(_) => vec![],
+        }
+    }
+
+    pub fn text_menu_open(&self) -> bool {
+        match &self.d { Dialog::Subscribe(s) => s.url_in.menu_open() || s.name_in.menu_open(), Dialog::Import(_) => false }
+    }
+
+    /// Field `k` takes the keyboard (a press on it).
+    pub fn focus_text(&mut self, k: u8) { if let Dialog::Subscribe(s) = &mut self.d { s.focus = k; } }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        let h = self.hit(x, y);
+        let changed = h != self.hover;
+        self.hover = h;
+        changed
+    }
+
+    pub fn press(&mut self, x: f32, y: f32) -> DAct {
+        let h = self.hit(x, y);
+        // an open dropdown takes the press: a row picks, anything else closes it
+        if self.drop.is_some() && !matches!(h, Some(DHit::Choice(_))) { self.drop = None; self.pressed = None; return DAct::Redraw; }
+        self.pressed = h.clone();
+        if let (Some(DHit::Url | DHit::Name), Dialog::Subscribe(s)) = (&h, &mut self.d) { s.focus = if h == Some(DHit::Url) { 0 } else { 1 }; }
+        DAct::Redraw
+    }
+
+    pub fn release(&mut self, x: f32, y: f32) -> DAct {
+        let Some(p) = self.pressed.take() else { return DAct::None };
+        if self.hit(x, y).as_ref() != Some(&p) { return DAct::Redraw; }
+        let busy = self.busy();
+        match p {
+            DHit::Cancel if !busy => DAct::Close,
+            DHit::Ok => self.submit(),
+            DHit::Choice(i) => {
+                if let Some((what, _, _)) = self.drop.take() {
+                    match (&mut self.d, what) {
+                        (Dialog::Import(d), DHit::Target) => if i < d.targets.len() { d.target = i; },
+                        (Dialog::Subscribe(s), DHit::Interval) => if i < INTERVALS.len() { s.interval = i; },
+                        _ => {}
+                    }
+                }
+                DAct::Redraw
+            }
+            _ if busy => DAct::Redraw,
+            DHit::Row(i) => { if let Dialog::Import(d) = &mut self.d { if let Some(t) = d.picked.get_mut(i) { *t = !*t; } } DAct::Redraw }
+            DHit::All => {
+                if let Dialog::Import(d) = &mut self.d { let all = d.count() == d.picked.len(); for t in d.picked.iter_mut() { *t = !all; } }
+                DAct::Redraw
+            }
+            DHit::Keep => { if let Dialog::Import(d) = &mut self.d { d.keep_alerts = !d.keep_alerts; } DAct::Redraw }
+            DHit::Swatch(i) => { if let Dialog::Subscribe(s) = &mut self.d { s.color = i; } DAct::Redraw }
+            DHit::Target => {
+                if let Dialog::Import(d) = &self.d { self.drop = Some((DHit::Target, d.targets.iter().map(|t| (t.1.clone(), Some(t.2))).collect(), d.target)); }
+                DAct::Redraw
+            }
+            DHit::Interval => {
+                if let Dialog::Subscribe(s) = &self.d { self.drop = Some((DHit::Interval, INTERVALS.iter().map(|l| (l.to_string(), None)).collect(), s.interval)); }
+                DAct::Redraw
+            }
+            _ => DAct::Redraw,
+        }
+    }
+
+    fn submit(&mut self) -> DAct {
+        match &mut self.d { Dialog::Import(d) => d.submit(), Dialog::Subscribe(s) => s.submit() }
+    }
+
+    /// A key. `repeat`: a held key, which never presses Import or Subscribe a second time.
+    pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> DAct {
+        if let Some((_, items, sel)) = self.drop.as_mut() {
+            match name {
+                KeyName::Escape => { self.drop = None; return DAct::Redraw; }
+                KeyName::Down => { *sel = (*sel + 1).min(items.len().saturating_sub(1)); return DAct::Redraw; }
+                KeyName::Up => { *sel = sel.saturating_sub(1); return DAct::Redraw; }
+                KeyName::Enter | KeyName::Space if !repeat => {
+                    let i = *sel;
+                    self.pressed = Some(DHit::Choice(i));
+                    let r = self.hits.iter().find(|(h, _)| *h == DHit::Choice(i)).map(|(_, r)| *r).unwrap_or_default();
+                    return self.release(r.cx(), r.cy());
+                }
+                _ => return DAct::None,
+            }
+        }
+        let busy = self.busy();
+        if *name == KeyName::Escape && !repeat {
+            // a field with text keeps its own Escape (it clears); then the dialog closes
+            if let Dialog::Subscribe(s) = &mut self.d {
+                let f = match s.focus { 0 => Some(&mut s.url), 1 => Some(&mut s.name), _ => None };
+                if let Some(f) = f { if !f.is_empty() && !busy { f.field_mut().set_text(""); return DAct::Redraw; } }
+            }
+            return if busy { DAct::None } else { DAct::Close };
+        }
+        if *name == KeyName::Enter { return if repeat { DAct::None } else { self.submit() }; }
+        match &mut self.d {
+            Dialog::Subscribe(s) if !busy => {
+                if *name == KeyName::Tab { s.focus = if s.focus == 0 { 1 } else { 0 }; return DAct::Redraw; }
+                let f = match s.focus { 0 => &mut s.url, 1 => &mut s.name, _ => return DAct::Unused };
+                match f.key(name, mods, typed, true, repeat) {
+                    field::Outcome::Unused => DAct::Unused,
+                    _ => { s.error = None; DAct::Redraw }
+                }
+            }
+            Dialog::Import(d) if !busy => match name {
+                KeyName::Char(' ') if !repeat => { let all = d.count() == d.picked.len(); for t in d.picked.iter_mut() { *t = !all; } DAct::Redraw }
+                KeyName::Down => { d.first = (d.first + 1).min(d.rows.len().saturating_sub(LIST_ROWS)); DAct::Redraw }
+                KeyName::Up => { d.first = d.first.saturating_sub(1); DAct::Redraw }
+                _ => DAct::Unused,
+            },
+            _ => DAct::None,
+        }
+    }
+
+    /// The wheel over the import's list scrolls it.
+    pub fn wheel(&mut self, dy: f32) -> bool {
+        let Dialog::Import(d) = &mut self.d else { return false };
+        if d.rows.len() <= LIST_ROWS { return false; }
+        let max = d.rows.len() - LIST_ROWS;
+        let next = if dy < 0.0 { (d.first + 1).min(max) } else { d.first.saturating_sub(1) };
+        let changed = next != d.first;
+        d.first = next;
+        changed
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool { self.card.contains(x, y) }
+
+    // ---------------- drawing ----------------
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
+        self.hits.clear();
+        p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        match &self.d {
+            Dialog::Import(_) => self.draw_import(p, pal, win, m),
+            Dialog::Subscribe(_) => self.draw_subscribe(p, pal, win, m, focused),
+        }
+        self.draw_drop(p, pal, win);
+    }
+
+    fn card(&mut self, p: &mut Painter, pal: &Palette, win: Rect, w: f32, body_h: f32) -> (Rect, Rect) {
+        let c0 = overlay::dialog_card(w.min(win.w - 32.0), body_h + overlay::DIALOG_FOOTER, win.w, win.h);
+        let card = Rect::new(c0.x + win.x, c0.y + win.y, c0.w, c0.h);
+        let foot = crate::ui::elevation::dialog_card(p, pal, card);
+        self.card = card;
+        self.hits.push((DHit::Card, card));
+        (card, foot)
+    }
+
+    fn label(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, text: &str) {
+        p.text(Face::Semibold, 12.0, x, y, text, pal.muted, w);
+    }
+
+    fn dropdown(&mut self, p: &mut Painter, pal: &Palette, r: Rect, text: &str, dot: Option<Rgb>, hit: DHit) {
+        let hot = self.hover.as_ref() == Some(&hit) || self.drop.as_ref().is_some_and(|d| d.0 == hit);
+        p.frame(r, 6.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3));
+        let mut x = r.x + 10.0;
+        if let Some(c) = dot { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c); x += 14.0; }
+        p.text(Face::Ui, 13.0, x, r.cy(), text, pal.text, r.right() - x - 26.0);
+        p.icon(icons::DOWN, 12.0, r.right() - 14.0, r.cy(), pal.muted);
+        self.hits.push((hit, r));
+    }
+
+    fn footer(&mut self, p: &mut Painter, pal: &Palette, foot: Rect, ok: &str, ok_on: bool, busy: Option<&str>) {
+        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+        let label = busy.unwrap_or(ok);
+        let sw = overlay::dialog_button_w(p, label);
+        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
+        let cw = overlay::dialog_button_w(p, "Cancel");
+        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
+        if busy.is_some() { overlay::draw_dialog_button_disabled(p, pal, cancel, "Cancel", false); }
+        else { overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(DHit::Cancel), self.pressed == Some(DHit::Cancel)); }
+        if busy.is_some() || !ok_on { overlay::draw_dialog_button_disabled(p, pal, save, label, true); }
+        else { overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(DHit::Ok), self.pressed == Some(DHit::Ok)); }
+        self.hits.push((DHit::Cancel, cancel));
+        self.hits.push((DHit::Ok, save));
+    }
+
+    fn error_line(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, e: &str, m: &Metrics) {
+        p.text(Face::Ui, m.text_small, x, y, e, if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger }, w);
+    }
+
+    fn draw_import(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics) {
+        let Dialog::Import(d) = &self.d else { return };
+        let shown = d.rows.len().clamp(1, LIST_ROWS);
+        let list_h = shown as f32 * ROW + 2.0;
+        let alerts = !d.alerts.is_empty();
+        let body_h = 76.0 + list_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 24.0 } else { 0.0 } + 20.0;
+        let (card, foot) = self.card(p, pal, win, IMPORT_W, body_h);
+        let Dialog::Import(d) = &self.d else { return };
+        let x = card.x + overlay::DIALOG_PAD;
+        let w = card.w - 2.0 * overlay::DIALOG_PAD;
+        p.text(Face::Semibold, 17.0, x, card.y + 34.0, "Import calendar", pal.text, w);
+        let n = d.rows.len();
+        let sub = format!("{} in {}", if n == 1 { "1 event".to_string() } else { format!("{n} events") }, d.file);
+        let all_label = if d.count() == n { "Deselect all" } else { "Select all" };
+        let aw = p.measure(Face::Ui, 13.0, all_label) + 12.0;
+        p.text(Face::Ui, 13.0, x, card.y + 62.0, &sub, pal.muted, w - aw - 12.0);
+        let ar = Rect::new(card.right() - overlay::DIALOG_PAD - aw, card.y + 50.0, aw, 24.0);
+        if self.hover == Some(DHit::All) { p.rbox(ar, 4.0, pal.hover); }
+        p.text(Face::Ui, 13.0, ar.x + 6.0, ar.cy(), all_label, pal.accent, aw);
+        // the events, each with its tick
+        let lr = Rect::new(x, card.y + 76.0, w, list_h);
+        p.frame(lr, 6.0, pal.field, pal.line);
+        let (first, rows, picked) = (d.first, d.rows.clone(), d.picked.clone());
+        let busy = d.busy;
+        let mut hits = vec![(DHit::All, ar)];
+        for (k, (title, when)) in rows.iter().enumerate().skip(first).take(LIST_ROWS) {
+            let row = Rect::new(lr.x + 1.0, lr.y + 1.0 + (k - first) as f32 * ROW, lr.w - 2.0, ROW);
+            if k > first { p.fill(Rect::new(row.x + 10.0, row.y, row.w - 20.0, 1.0), pal.line); }
+            if self.hover == Some(DHit::Row(k)) && !busy { p.rbox(row, 5.0, pal.hover); }
+            let tick = checkbox::rect(p, Rect::new(row.x + 10.0, row.y + 2.0, 22.0, ROW - 4.0), "");
+            checkbox::draw(p, pal, tick, "", if picked[k] { State::Checked } else { State::Unchecked }, ChoiceLook::default());
+            let ww = p.measure(Face::Ui, 12.0, when);
+            p.text(Face::Ui, 13.0, row.x + 40.0, row.cy(), title, pal.text, row.w - 60.0 - ww);
+            p.text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), when, pal.muted);
+            hits.push((DHit::Row(k), row));
+        }
+        if rows.len() > LIST_ROWS {
+            // where the list is: a thin thumb at its right edge
+            let span = lr.h - 8.0;
+            let th = (span * LIST_ROWS as f32 / rows.len() as f32).max(16.0);
+            let ty = lr.y + 4.0 + (span - th) * first as f32 / (rows.len() - LIST_ROWS) as f32;
+            p.rbox(Rect::new(lr.right() - 5.0, ty, 3.0, th), 1.5, pal.thumb);
+        }
+        self.hits.extend(hits);
+        let mut y = lr.bottom() + 18.0;
+        Self::label(p, pal, x, y, w, "Import to calendar");
+        y += 12.0;
+        let Dialog::Import(d) = &self.d else { return };
+        let (name, color) = d.targets.get(d.target).map(|t| (t.1.clone(), Some(t.2))).unwrap_or_else(|| ("No calendar".into(), None));
+        let (alerts_text, keep, error, ok_label, ok_on) = (d.alerts.clone(), d.keep_alerts, d.error.clone(), d.ok_label(), d.count() > 0 && !d.targets.is_empty());
+        self.dropdown(p, pal, Rect::new(x, y, w.min(300.0), ROW), &name, color, DHit::Target);
+        y += ROW;
+        if alerts {
+            y += 18.0;
+            let rr = checkbox::rect(p, Rect::new(x - 4.0, y, w, 28.0), "Keep the reminders in the file");
+            checkbox::draw(p, pal, rr, "Keep the reminders in the file", if keep { State::Checked } else { State::Unchecked }, ChoiceLook { hovered: self.hover == Some(DHit::Keep), ..Default::default() });
+            self.hits.push((DHit::Keep, rr));
+            y += 28.0;
+            p.text(Face::Ui, m.text_small, x + 28.0, y + 6.0, &alerts_text, pal.muted, w - 28.0);
+            y += 18.0;
+        }
+        if let Some(e) = &error { Self::error_line(p, pal, x, y + 16.0, w, e, m); }
+        self.footer(p, pal, foot, &ok_label, ok_on, busy.then_some("Importing\u{2026}"));
+    }
+
+    fn draw_subscribe(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
+        let Dialog::Subscribe(s) = &self.d else { return };
+        let warn = crate::cal_extra::url_warning(s.url.text());
+        let warn_h = if warn.is_empty() { 0.0 } else { 8.0 + 52.0 };
+        let body_h = 92.0 + 18.0 + ROW + warn_h + 16.0 + 18.0 + ROW + 16.0 + 18.0 + 28.0 + 16.0 + 18.0 + ROW + if s.error.is_some() { 26.0 } else { 0.0 } + 20.0;
+        let edit = !s.id.is_empty();
+        let (card, foot) = self.card(p, pal, win, SUB_W, body_h);
+        let x = card.x + overlay::DIALOG_PAD;
+        let w = card.w - 2.0 * overlay::DIALOG_PAD;
+        p.text(Face::Semibold, 17.0, x, card.y + 34.0, if edit { "Edit subscription" } else { "Subscribe to a calendar" }, pal.text, w);
+        p.text(Face::Ui, 13.0, x, card.y + 62.0, "Its events show in a calendar of their own and follow the web calendar.", pal.muted, w);
+        let mut y = card.y + 92.0;
+        Self::label(p, pal, x, y, w, "Web address");
+        y += 12.0;
+        let ur = Rect::new(x, y, w, ROW);
+        let Dialog::Subscribe(s) = &mut self.d else { return };
+        let busy = s.busy;
+        let on = focused && s.focus == 0 && !busy;
+        field::draw(p, pal, ur, &mut s.url, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, ur));
+        y += ROW;
+        if !warn.is_empty() {
+            // plain http: accepted, with the warning (Bulwark: the same words under the field)
+            y += 8.0;
+            let wr = Rect::new(x, y, w, 52.0);
+            p.frame(wr, 6.0, pal.warn_bg, mix(pal.warn_bg, pal.warn, 0.45));
+            p.icon(icons::WARN, 16.0, wr.x + 18.0, wr.y + 17.0, pal.warn);
+            let lines = wrap(p, m.text_small, warn, wr.w - 46.0);
+            for (i, l) in lines.iter().take(2).enumerate() { p.text(Face::Ui, m.text_small, wr.x + 34.0, wr.y + 17.0 + i as f32 * 17.0, l, pal.text, wr.w - 42.0); }
+            y += 52.0;
+        }
+        y += 16.0;
+        Self::label(p, pal, x, y, w, "Name");
+        y += 12.0;
+        let nr = Rect::new(x, y, w, ROW);
+        let on = focused && s.focus == 1 && !busy;
+        field::draw(p, pal, nr, &mut s.name, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, nr));
+        let (color, interval, error, ready) = (s.color, s.interval, s.error.clone(), s.ready());
+        self.hits.push((DHit::Url, ur));
+        self.hits.push((DHit::Name, nr));
+        y += ROW + 16.0;
+        Self::label(p, pal, x, y, w, "Colour");
+        y += 12.0;
+        for (i, (name, hex)) in super::calendar_page::EVENT_COLORS.iter().enumerate() {
+            let r = Rect::new(x + i as f32 * 32.0, y, 28.0, 28.0);
+            let c = swatch(hex);
+            if i == color { p.rbox(r, 14.0, mix(pal.popup, pal.text, 0.55)); p.rbox(r.inset(2.0), 12.0, pal.popup); }
+            else if self.hover == Some(DHit::Swatch(i)) { p.rbox(r, 14.0, pal.hover); }
+            p.rbox(r.inset(5.0), 9.0, c);
+            let _ = name;
+            self.hits.push((DHit::Swatch(i), r));
+        }
+        y += 28.0 + 16.0;
+        Self::label(p, pal, x, y, w, "Refresh");
+        y += 12.0;
+        self.dropdown(p, pal, Rect::new(x, y, 220.0, ROW), INTERVALS[interval.min(4)], None, DHit::Interval);
+        y += ROW;
+        if let Some(e) = &error { Self::error_line(p, pal, x, y + 16.0, w, e, m); }
+        let ok = if edit { "Save" } else { "Subscribe" };
+        self.footer(p, pal, foot, ok, ready, busy.then_some(if edit { "Saving\u{2026}" } else { "Subscribing\u{2026}" }));
+    }
+
+    fn draw_drop(&mut self, p: &mut Painter, pal: &Palette, win: Rect) {
+        let Some((what, items, sel)) = self.drop.clone() else { return };
+        let Some(anchor) = self.hits.iter().find(|(h, _)| *h == what).map(|(_, r)| *r) else { return };
+        let w = anchor.w.max(items.iter().map(|(s, _)| p.measure(Face::Ui, 13.0, s)).fold(0.0f32, f32::max) + 46.0);
+        let h = items.len() as f32 * 30.0 + 8.0;
+        let mut r = Rect::new(anchor.x, anchor.bottom() + 2.0, w, h);
+        if r.bottom() > win.bottom() - 8.0 { r.y = (anchor.y - h - 2.0).max(8.0); }
+        crate::ui::elevation::mid(p, r, 8.0, pal.dark);
+        p.frame(r, 8.0, pal.popup, pal.popup_line);
+        for (i, (label, dot)) in items.iter().enumerate() {
+            let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 30.0, r.w - 8.0, 30.0);
+            if self.hover == Some(DHit::Choice(i)) || (i == sel && !matches!(self.hover, Some(DHit::Choice(_)))) { p.rbox(row, 5.0, pal.hover); }
+            if i == sel { p.rbox(Rect::new(row.x, row.y + 6.0, 3.0, row.h - 12.0), 1.5, pal.accent); }
+            let mut tx = row.x + 12.0;
+            if let Some(c) = dot { p.rbox(Rect::new(tx, row.cy() - 3.5, 7.0, 7.0), 1.5, *c); tx += 14.0; }
+            p.text(Face::Ui, 13.0, tx, row.cy(), label, pal.text, row.right() - tx - 8.0);
+            self.hits.push((DHit::Choice(i), row));
+        }
+    }
+
+    /// What the automation's `cal dialog` reads.
+    pub fn state_json(&self) -> Value {
+        match &self.d {
+            Dialog::Import(d) => serde_json::json!({"kind": "import", "file": d.file, "events": d.rows.len(), "picked": d.count(), "target": d.targets.get(d.target).map(|t| t.1.clone()),
+                "alerts": d.alerts, "keep_alerts": d.keep_alerts, "busy": d.busy, "error": d.error}),
+            Dialog::Subscribe(s) => serde_json::json!({"kind": "subscribe", "id": s.id, "url": s.url.text(), "name": s.name.text(), "color": super::calendar_page::EVENT_COLORS[s.color.min(7)].1,
+                "interval": crate::cal_extra::SUB_INTERVALS[s.interval.min(4)], "warning": crate::cal_extra::url_warning(s.url.text()), "busy": s.busy, "error": s.error}),
+        }
+    }
+
+    /// The automation's typing into the subscription's fields (`cal sub url|name TEXT`).
+    pub fn set_field(&mut self, which: &str, text: &str) -> bool {
+        let Dialog::Subscribe(s) = &mut self.d else { return false };
+        match which { "url" => s.url.field_mut().set_text(text), "name" => s.name.field_mut().set_text(text), _ => return false }
+        s.error = None;
+        true
+    }
+
+    /// The automation's "press OK".
+    pub fn press_ok(&mut self) -> DAct { self.submit() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn import() -> ImportDlg {
+        let evs = vec![json!({"title": "Offsite", "start": "2026-12-03T00:00:00", "showWithoutTime": true}),
+            json!({"title": "Review", "start": "2026-12-04T10:00:00", "alerts": {"a": {"trigger": {"offset": "-PT15M"}}}})];
+        ImportDlg::new("team.ics", evs, vec![("c1".into(), "Work".into(), [1, 2, 3])], &DateFmt::default())
+    }
+
+    #[test]
+    fn an_import_takes_every_event_and_keeps_the_files_reminders_by_default() {
+        let mut d = import();
+        assert_eq!(d.alerts, "1 event in this file has its own reminders.");
+        assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![0, 1] });
+        d.picked[0] = false;
+        d.keep_alerts = false;
+        assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: false, picked: vec![1] });
+        assert_eq!(d.ok_label(), "Import 1 event");
+        d.picked[1] = false;
+        assert_eq!(d.submit(), DAct::None, "nothing ticked: nothing to import");
+    }
+
+    #[test]
+    fn a_held_enter_never_imports_twice() {
+        let mut g = Dlg::new(Dialog::Import(import()));
+        assert!(matches!(g.key(&KeyName::Enter, Mods::default(), None, false), DAct::Import { .. }));
+        assert_eq!(g.key(&KeyName::Enter, Mods::default(), None, true), DAct::None);
+    }
+
+    #[test]
+    fn a_subscription_refuses_a_local_address_and_takes_plain_http_with_its_warning() {
+        let mut s = SubDlg::new("", "", "", None, 60);
+        assert_eq!(s.submit(), DAct::None, "no address, no name: not ready");
+        s.url.field_mut().set_text("webcal://127.0.0.1:8080/cal.ics");
+        s.name.field_mut().set_text("Mine");
+        assert_eq!(s.submit(), DAct::Redraw);
+        assert!(s.error.is_some(), "a local address is refused before anything is sent");
+        s.url.field_mut().set_text("http://calendar.example.com/team.ics");
+        assert!(!crate::cal_extra::url_warning(s.url.text()).is_empty(), "plain http shows the warning");
+        assert_eq!(s.submit(), DAct::Subscribe { id: String::new(), url: "http://calendar.example.com/team.ics".into(), name: "Mine".into(), color: "#3b82f6".into(), interval: 60 });
+        assert!(s.error.is_none());
+    }
+
+    #[test]
+    fn an_edit_starts_from_the_subscription() {
+        let s = SubDlg::new("s1", "https://x.example/c.ics", "Rail", Some("#22C55E"), 360);
+        assert_eq!((s.color, s.interval, s.focus), (1, 3, 1));
+    }
+}

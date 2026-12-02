@@ -409,6 +409,15 @@ impl Editor {
         Out { form: f, event: self.event.clone(), occ: self.occ.clone(), id: self.occ_id.clone(), series: self.series }
     }
 
+    /// The event with a new start and end (a drag of an edge in the time grid), on the event's
+    /// own clock, as the editor would save it.
+    pub fn resized(&self, start: NaiveDateTime, end: NaiveDateTime) -> Out {
+        let mut f = self.form();
+        f.start = start;
+        f.end = end;
+        Out { form: f, event: self.event.clone(), occ: self.occ.clone(), id: self.occ_id.clone(), series: self.series }
+    }
+
     pub fn set_week(&mut self, first_dow: u32) { self.first_weekday = if first_dow == 0 { 6 } else { 0 }; }
 
     fn set_times(&mut self, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) {

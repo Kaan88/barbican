@@ -362,6 +362,8 @@ fn key_for_label(label: &str) -> Option<&'static str> {
     match label {
         "Light or dark" => Some("theme"),
         "Check spelling and grammar while I type" => Some("proofreading"),
+        // Bulwark's persisted calendar viewMode (S-keyless-049)
+        "Calendar opens in" => Some(crate::calendar::VIEW_MODE_KEY),
         // Settings > Files: fields of Bulwark's `filesSettings` object (src/files_view.rs)
         l => crate::files_view::row_key(l),
     }
@@ -399,6 +401,7 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "toastDuration" => vec![(json!(5), "5 seconds"), (json!(10), "10 seconds"), (json!(20), "20 seconds"), (json!(60), "1 minute"), (json!(0), "Until I close them")],
         "hoverActionsMode" => vec![(json!("inline"), "In the row"), (json!("floating"), "Floating in a corner")],
         "hoverActionsCorner" => vec![(json!("top-right"), "Top right"), (json!("top-left"), "Top left"), (json!("bottom-right"), "Bottom right"), (json!("bottom-left"), "Bottom left")],
+        crate::calendar::VIEW_MODE_KEY => vec![(json!("month"), "Month"), (json!("week"), "Week"), (json!("day"), "Day"), (json!("agenda"), "Agenda")],
         "calendarDayStartHour" => (0..13).map(|h| (json!(h), ["0:00","1:00","2:00","3:00","4:00","5:00","6:00","7:00","8:00","9:00","10:00","11:00","12:00"][h as usize])).collect(),
         "calendarDayEndHour" => (13..=24).map(|h| (json!(h), ["13:00","14:00","15:00","16:00","17:00","18:00","19:00","20:00","21:00","22:00","23:00","24:00"][(h - 13) as usize])).collect(),
         // Bulwark ReadReceiptResponse (privacy-settings.tsx)
@@ -620,7 +623,7 @@ const COMPOSING: [Group; 4] = [
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
 ];
 const CALENDAR: [Group; 3] = [
-    ("Views", "", &["calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
     ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];

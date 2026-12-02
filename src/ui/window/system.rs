@@ -451,7 +451,8 @@ impl Shell {
 
     // ---------------- calendar reminders ----------------
 
-    /// A session came up: its reminder runner and the notices it has not shown.
+    /// A session came up: its reminder runner (and the other signed-in logins', G-100) and the
+    /// notices it has not shown.
     pub(super) fn start_runners(&mut self, cx: &mut Cx<'_, Msg>) {
         let Session::Live { client, .. } = &self.session else { return };
         self.reminders = reminders::Runner::start(client);
@@ -463,6 +464,7 @@ impl Shell {
 
     pub(super) fn stop_runners(&mut self) {
         self.reminders = None;
+        self.other_reminders.clear();
         self.desk.fetched_at = None;
         self.desk.notice = None;
         self.desk.open_when_listed = None;
@@ -470,15 +472,17 @@ impl Shell {
         self.timers.cancel(Timer::Notices);
     }
 
-    /// Reads the events that can remind (`force`: a calendar changed).
+    /// Reads the events that can remind, of the session's login and of the other signed-in
+    /// ones (`force`: a calendar changed).
     pub(super) fn fetch_reminders(&mut self, cx: &mut Cx<'_, Msg>, force: bool) {
         let Session::Live { client, .. } = &self.session else { return };
-        let Some(r) = self.reminders.as_mut() else { return };
         let c = client.clone();
-        let job = r.fetch_job(now_ms(), force);
         self.desk.fetched_at = Some(cx.now());
         // looked again in a minute whatever the read does
         self.timers.arm(Timer::Reminders, cx.now());
+        self.fetch_other_reminders(&c, force);
+        let Some(r) = self.reminders.as_mut() else { return };
+        let job = r.fetch_job(now_ms(), force);
         std::thread::spawn(move || {
             let res = reminders::fetch_events(&c, job.from, job.now, job.far_due);
             post::hop(move |sh, cx| {
@@ -488,39 +492,91 @@ impl Shell {
         });
     }
 
+    /// The other signed-in logins' reminders ring too (G-100; Bulwark rings the active account's
+    /// only): each login's client (connected on a worker when it is not yet), its own runner
+    /// and acknowledged state, read as the session's is. A login signed out since loses its runner.
+    fn fetch_other_reminders(&mut self, session: &Arc<jmap::Client>, force: bool) {
+        let active = crate::unified::login_of(session);
+        let users: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).filter(|u| *u != active).collect();
+        self.other_reminders.retain(|u, _| users.contains(u));
+        for user in users {
+            let session = session.clone();
+            std::thread::spawn(move || {
+                let Some(c) = crate::unified::client(&user) else { return };
+                if !c.has(crate::calendar::CAL) { return; }
+                post::hop(move |sh, _| sh.fetch_other(user, c, session, force));
+            });
+        }
+    }
+
+    /// One other login's read (UI thread, its client connected): its runner made the first time.
+    fn fetch_other(&mut self, user: String, c: Arc<jmap::Client>, session: Arc<jmap::Client>, force: bool) {
+        // signed out, switched, or this login is the session's now
+        if !self.is_live(&session) || crate::unified::login_of(&session) == user { return; }
+        let r = match self.other_reminders.entry(user.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => match reminders::Runner::start(&c) { Some(r) => v.insert(r), None => return },
+        };
+        let job = r.fetch_job(now_ms(), force);
+        std::thread::spawn(move || {
+            let res = reminders::fetch_events(&c, job.from, job.now, job.far_due);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&session) { return; }
+                if sh.other_reminders.get_mut(&user).is_some_and(|r| r.fetched(job, res, now_ms())) { sh.reminder_tick(cx); }
+            });
+        });
+    }
+
     pub(super) fn reminder_tick(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.reminders.is_none() { return; }
+        if self.reminders.is_none() && self.other_reminders.is_empty() { return; }
         if self.desk.fetched_at.is_none_or(|t| cx.now().saturating_duration_since(t) >= Duration::from_secs(reminders::REFETCH_SECS)) {
             self.fetch_reminders(cx, false);
         }
         let prefs = settings::Settings::load();
         let (enabled, tasks) = (prefs.bool("calendarNotificationsEnabled", true), prefs.bool("enableCalendarTasks", true));
         let now = now_ms();
-        let Some(tick) = self.reminders.as_mut().map(|r| r.tick(now, enabled, tasks)) else { return };
-        self.deliver_reminders(cx, &tick.show, &tick.missed, now);
-        self.timers.arm_in(Timer::Reminders, cx.now(), Duration::from_millis(tick.wake_ms.max(500) as u64));
+        let mut wake = 60_000;
+        // the open calendar's webcal feeds are read again as their intervals pass (G-006)
+        if self.view == RailItem::Calendar { self.cal_feeds(None); }
+        if let Some(tick) = self.reminders.as_mut().map(|r| r.tick(now, enabled, tasks)) {
+            wake = tick.wake_ms;
+            let (owner, login) = (self.reminder_owner().unwrap_or_default(), self.reminder_login());
+            self.deliver_reminders(cx, &tick.show, &tick.missed, now, &owner, &login);
+        }
+        let mut users: Vec<String> = self.other_reminders.keys().cloned().collect();
+        users.sort();
+        for user in users {
+            let Some(r) = self.other_reminders.get_mut(&user) else { continue };
+            let tick = r.tick(now, enabled, tasks);
+            let owner = r.owner.clone();
+            wake = wake.min(tick.wake_ms);
+            // another login's reminder says whose it is
+            let named = |v: &[reminders::Due]| v.iter().map(|d| reminders::Due { calendar: other_login_label(&d.calendar, &user), ..d.clone() }).collect::<Vec<_>>();
+            self.deliver_reminders(cx, &named(&tick.show), &named(&tick.missed), now, &owner, &user);
+        }
+        self.timers.arm_in(Timer::Reminders, cx.now(), Duration::from_millis(wake.max(500) as u64));
     }
 
-    pub(super) fn deliver_reminders(&mut self, cx: &mut Cx<'_, Msg>, show: &[reminders::Due], missed: &[reminders::Due], now: i64) {
+    /// Reminders of login `login` (its runner's `owner` key) are shown: on screen, in the
+    /// notification centre and as notifications.
+    pub(super) fn deliver_reminders(&mut self, cx: &mut Cx<'_, Msg>, show: &[reminders::Due], missed: &[reminders::Due], now: i64, owner: &str, login: &str) {
         if show.is_empty() && missed.is_empty() { return; }
         let prefs = settings::Settings::load();
         let (dnd, sound, tone) = (prefs.bool("doNotDisturb", false), prefs.bool("calendarNotificationSound", true), notify::chosen_tone(&prefs));
         // "Show the message in notifications" off: no event title or calendar on the lock screen
         let hide = |n: notify::Note| if prefs.bool(notify::PREVIEW_KEY, true) { n } else { notify::reminder_without_content(n) };
+        let target = reminder_target(login);
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
             self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
-            let target = reminder_target(&self.reminder_login());
             self.note_centre(notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
-        let owner = self.reminder_owner().unwrap_or_default();
-        let target = reminder_target(&self.reminder_login());
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
             self.note_centre(notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
-            if let Some(n) = desk::reminder_note(d, &owner, dnd, sound, tone, now) { notify::show(hide(n)); }
+            if let Some(n) = desk::reminder_note(d, owner, dnd, sound, tone, now) { notify::show(hide(n)); }
         }
         if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
         cx.request_redraw_all();
@@ -544,15 +600,22 @@ impl Shell {
         }
     }
 
-    /// "Open" or "N min" on a reminder's notification. One of another login's (switched since)
-    /// changes nothing here.
+    /// The runner whose owner key is `owner`, and its login when it is another login's.
+    fn runner_of(&mut self, owner: &str) -> Option<(Option<String>, &mut reminders::Runner)> {
+        if self.reminders.as_ref().is_some_and(|r| r.owner == owner) { return self.reminders.as_mut().map(|r| (None, r)); }
+        self.other_reminders.iter_mut().find(|(_, r)| r.owner == owner).map(|(u, r)| (Some(u.clone()), r))
+    }
+
+    /// "Open" or "N min" on a reminder's notification: in the runner that showed it, whichever
+    /// signed-in login it is. Open shows the event's day in the calendar (another login's: the
+    /// login to switch to is named).
     fn reminder_answer(&mut self, cx: &mut Cx<'_, Msg>, key: &str, owner: &str, snooze: Option<i64>) {
-        let other = "That reminder belongs to another account.";
-        let own = self.reminder_owner().as_deref() == Some(owner);
+        let other = "That reminder belongs to an account that is not signed in here.";
+        let demo = matches!(self.session, Session::Demo { .. }) && self.reminder_owner().as_deref() == Some(owner);
         match snooze {
             Some(mins) => {
-                let demo = own && matches!(self.session, Session::Demo { .. });
-                if !demo && !desk::snooze_reminder(self.reminders.as_mut(), owner, key, mins, now_ms()) {
+                let found = self.runner_of(owner).is_some_and(|(_, r)| desk::snooze_reminder(Some(r), owner, key, mins, now_ms()));
+                if !demo && !found {
                     self.desk.note("reminder of another account: ignored");
                     self.status = other.into();
                     return;
@@ -562,14 +625,31 @@ impl Shell {
             }
             None => {
                 self.show_main(cx);
-                if !own { self.status = other.into(); return; }
-                let due = self.reminders.as_mut().and_then(|r| r.dismiss(key));
-                self.status = match due {
-                    Some(d) => format!("{}: the calendar is not built yet (U8).", if d.title.is_empty() { "(no title)" } else { &d.title }),
-                    None => "The calendar is not built yet (U8).".into(),
+                let Some((login, due)) = self.runner_of(owner).map(|(u, r)| (u, r.dismiss(key))) else {
+                    if demo { self.open_calendar(); } else { self.status = other.into(); }
+                    return;
                 };
+                match (login, due) {
+                    (None, Some(d)) => self.open_reminder(cx, &d),
+                    (None, None) => self.open_calendar(),
+                    (Some(user), d) => {
+                        let title = d.map(|d| if d.title.is_empty() { "(no title)".to_string() } else { d.title }).unwrap_or_default();
+                        self.status = format!("{title}: a reminder of {user}. Switch to that account to see it in its calendar.");
+                    }
+                }
             }
         }
+    }
+
+    /// The calendar on the day of a reminder's event, the event picked.
+    fn open_reminder(&mut self, cx: &mut Cx<'_, Msg>, d: &reminders::Due) {
+        use crate::ui::calendar_page::Act;
+        self.open_calendar();
+        let day = d.start_ms.and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.with_timezone(&chrono::Local).date_naive());
+        if let (Some(day), Some(p)) = (day, self.cal.page.as_mut()) { p.goto(day); }
+        self.cal_act(cx, Act::Range);
+        if let Some(p) = self.cal.page.as_mut() { p.sel = Some(d.event.clone()); }
+        self.cal_act(cx, Act::Select(d.event.clone()));
     }
 
     // ---------------- server notices ----------------
@@ -658,7 +738,8 @@ impl Shell {
                 let now = now_ms();
                 let due = reminders::Due { key: format!("demo-event:alert:{now}"), event: "demo-event".into(), alert: "alert".into(), fire_ms: now,
                     start_ms: Some(now + 600_000), title: "Design review".into(), calendar: "Work".into(), task: false };
-                self.deliver_reminders(cx, &[due], &[], now);
+                let (owner, login) = (self.reminder_owner().unwrap_or_default(), self.reminder_login());
+                self.deliver_reminders(cx, &[due], &[], now, &owner, &login);
                 format!("ok {}", self.status)
             }
             _ => return None,
@@ -697,6 +778,11 @@ impl Shell {
 
 /// The centre entry target of a calendar notice: the account's login, as sign-out matches it.
 fn reminder_target(login: &str) -> String { notices::calendar_target(login) }
+
+/// The calendar line of another signed-in login's reminder: its calendar and the login.
+fn other_login_label(calendar: &str, login: &str) -> String {
+    if calendar.is_empty() { login.to_string() } else { format!("{calendar} \u{b7} {login}") }
+}
 
 #[cfg(test)]
 mod tests {

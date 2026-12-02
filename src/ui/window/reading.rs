@@ -467,6 +467,27 @@ impl Shell {
                     crate::invite::answer(c, &ev, &mine, &st).map(|_| ())
                 });
             }
+            // a cancellation: asked in the banner first (G-002), then planned again on the
+            // calendar as it is now and removed, telling nobody (Bulwark handleRemoveCancelled)
+            ("invite", "remove") => step(Banner::Invite, Step::Confirm),
+            ("invite", "keep") => step(Banner::Invite, Step::Idle),
+            ("invite", "confirm-remove") => {
+                let input = crate::reader::invite_change_input();
+                self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _| {
+                    let (ev, sender, _) = input.ok_or("The cancellation is not read yet.")?;
+                    crate::invite::remove_cancelled(c, &ev, sender.as_deref()).map(|_| ())
+                });
+            }
+            // a counter proposal to an event the user organises (G-001, Bulwark handleApplyProposal):
+            // the stored event read again, changed, and the attendees told by the server
+            ("invite", "apply") => {
+                let input = crate::reader::invite_change_input();
+                self.on_server(&id, Banner::Invite, "Proposed changes applied.", move |c, _| {
+                    let (ev, sender, mine) = input.ok_or("The proposal is not read yet.")?;
+                    let zone = iana_time_zone::get_timezone().unwrap_or_default();
+                    crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
+                });
+            }
             ("phish", "confirm") => {
                 let setup = crate::phish::setup_from_settings();
                 self.on_server(&id, Banner::Phishing, "Reported as phishing.", move |c, m| {
@@ -494,7 +515,10 @@ impl Shell {
             if matches!(b, Banner::Phishing) && matches!(self.session, Session::Demo { .. }) { self.phishing_done_demo(id); }
             return;
         };
-        let (c, m, id, done) = (client.clone(), crate::reader::open_message(), id.to_string(), done.to_string());
+        // an invitation is answered, removed or applied as the login it came to (a unified row
+        // of another signed-in login is that login's), not the one on screen
+        let c = match b { Banner::Invite => crate::reader::open_client().1.unwrap_or_else(|| client.clone()), _ => client.clone() };
+        let (m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
         crate::reader::set_banner_step(&id, b, Step::Busy);
         std::thread::spawn(move || {
             let res = work(&c, &m);
@@ -505,6 +529,9 @@ impl Shell {
                 let open = crate::reader::set_banner_step(&id, b, s);
                 // the report moved the message to Junk on the server: this side follows
                 if ok && matches!(b, Banner::Phishing) { sh.phishing_done(cx, &id); }
+                // an answer, a removal or an applied proposal changed the calendar: the open
+                // calendar and the reminders read it again
+                if ok && matches!(b, Banner::Invite) { sh.calendar_changed(cx); }
                 if open { sh.refresh_banners(); cx.request_redraw_all(); }
             });
         });
@@ -1743,6 +1770,13 @@ impl Shell {
                     }
                     None => format!("no banner {key} with action {act}"),
                 }
+            }
+            // the demo's invitation as a cancellation or a counter proposal (its banner's buttons)
+            "invite-demo" => {
+                if !crate::reader::demo_invite(rest.trim()) { return Some("usage: invite-demo cancel|counter (the demo's open invitation)".into()); }
+                self.refresh_banners();
+                cx.request_redraw_all();
+                "ok".into()
             }
             "att" if rest == "confirm" => { self.risky_answer(cx, 1); format!("ok {} asked={}", self.rx.last, self.rx.risky.is_some()) }
             "att" if rest == "cancel" => { self.risky_close(); cx.request_redraw_all(); "ok".into() }
