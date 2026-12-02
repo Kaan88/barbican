@@ -484,19 +484,29 @@ pub fn subtitle(c: &Value) -> String {
 /// `MAX_IMAGE_PIXELS` by the size in its header, which is read before any pixel is allocated
 /// (D-M5-03, D-M5-A03: a 100 000 x 100 000 PNG is a few hundred bytes).
 pub fn check_image(bytes: &[u8]) -> Result<(), String> {
+    check_image_size(bytes, crate::vcard::MAX_IMAGE_PIXELS)
+}
+
+fn check_image_size(bytes: &[u8], max_pixels: u64) -> Result<(), String> {
     if bytes.len() > crate::vcard::MAX_IMAGE_BYTES { return Err("That picture is larger than 8 MiB.".into()); }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("Not an image: {e}"))?;
     let (w, h) = reader.into_dimensions().map_err(|e| format!("Not an image: {e}"))?;
-    if u64::from(w) * u64::from(h) > crate::vcard::MAX_IMAGE_PIXELS { return Err("That picture has too many pixels (more than 40 million).".into()); }
+    if u64::from(w) * u64::from(h) > max_pixels {
+        return Err(format!("That picture has too many pixels (more than {} million).", max_pixels / 1_000_000));
+    }
     Ok(())
 }
 
 /// Decode a picture after `check_image`, with the decoder's own allocation limit as well.
 fn load_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     check_image(bytes)?;
+    decode_checked(bytes, 512 * 1024 * 1024)
+}
+
+fn decode_checked(bytes: &[u8], max_alloc: u64) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("Not an image: {e}"))?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_alloc = Some(max_alloc);
     reader.limits(limits);
     reader.decode().map_err(|e| format!("Not an image: {e}"))
 }
@@ -508,11 +518,18 @@ fn decode_image(bytes: &[u8]) -> Option<Raster> {
     Some(Raster::new(rgba))
 }
 
-/// Checked address-book photos can be larger than web avatars. Fit them to the
-/// tile before they are retained by the sender cache.
+const SENDER_PHOTO_MAX_PIXELS: u64 = 16_000_000;
+const SENDER_PHOTO_MAX_ALLOC: u64 = 128 * 1024 * 1024;
+
+/// Avatars can decode several photos at once, so use tighter limits than the
+/// Contacts view. Fit each photo to the tile before caching it.
 pub(crate) fn sender_thumbnail(bytes: &[u8], edge: u32) -> Option<Raster> {
-    let img = load_checked(bytes).ok()?;
-    Some(Raster::new(img.resize_to_fill(edge, edge, image::imageops::FilterType::Triangle).to_rgba8()))
+    check_image_size(bytes, SENDER_PHOTO_MAX_PIXELS).ok()?;
+    let img = decode_checked(bytes, SENDER_PHOTO_MAX_ALLOC).ok()?;
+    // Crop before resizing so a wide or tall photo can't create a large intermediate image.
+    let side = img.width().min(img.height());
+    let square = image::imageops::crop_imm(&img, (img.width() - side) / 2, (img.height() - side) / 2, side, side);
+    Some(Raster::new(image::imageops::resize(&*square, edge, edge, image::imageops::FilterType::Triangle)))
 }
 
 pub(crate) fn photo_entry(c: &Value) -> Option<&Value> {
@@ -1244,6 +1261,24 @@ mod tests {
         image::DynamicImage::ImageRgba8(img).write_to(&mut png, image::ImageFormat::Png).unwrap();
         assert!(check_image(png.get_ref()).is_ok());
         assert!(decode_image(png.get_ref()).is_some());
+    }
+
+    #[test]
+    fn sender_thumbnails_have_a_lower_pixel_limit_than_contact_photos() {
+        let at_limit = png_claiming(4000, 4000);
+        let above_limit = png_claiming(4000, 4001);
+        assert!(check_image_size(&at_limit, SENDER_PHOTO_MAX_PIXELS).is_ok());
+        assert!(check_image(&above_limit).is_ok());
+        assert!(check_image_size(&above_limit, SENDER_PHOTO_MAX_PIXELS).unwrap_err().contains("more than 16 million"));
+        assert!(sender_thumbnail(&above_limit, 64).is_none());
+        let mut wide = image::RgbaImage::from_pixel(4097, 1, image::Rgba([0, 0, 0, 255]));
+        let center = image::Rgba([20, 40, 60, 255]);
+        wide.put_pixel(2048, 0, center);
+        let mut png = std::io::Cursor::new(vec![]);
+        wide.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let thumbnail = sender_thumbnail(png.get_ref(), 64).unwrap();
+        assert_eq!(thumbnail.dimensions(), (64, 64));
+        assert!(thumbnail.pixels().all(|pixel| *pixel == center));
     }
 
     #[test]
