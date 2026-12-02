@@ -103,7 +103,7 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
                 let g = "Mail";
                 v.push(cmd("mail:reply", g, I_REPLY, "Reply", &k("r")));
                 v.push(cmd("mail:reply-all", g, I_REPLYALL, "Reply all", &k("a")));
-                v.push(cmd("mail:forward", g, I_FORWARD, "Forward", &k("f")));
+                v.push(cmd("mail:forward", g, I_FORWARD, "Forward", if x.single_keys { "f" } else { "Ctrl + Shift + G" }));
                 v.push(cmd("mail:archive", g, I_ARCHIVE, "Archive", &k("e")));
                 v.push(cmd("mail:delete", g, I_DELETE, "Delete", &k("#")));
                 if x.mail_unread { v.push(cmd("mail:read", g, I_READ, "Mark as read", "Shift + I")); }

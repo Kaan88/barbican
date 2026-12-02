@@ -255,6 +255,7 @@ pub struct Page {
     grid_body: Rect,
     content: Rect,
     ask: Option<Ask>,
+    confirm_focus: super::confirm::Choice,
     drag: Option<Drag>,
     menu: Option<MenuState>,
     sections_open: [bool; 4],
@@ -338,7 +339,7 @@ impl Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
-            grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
+            grid_body: Rect::default(), content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
@@ -477,7 +478,12 @@ impl Page {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
             TAct::Close => { self.task_panel = None; self.task_sel = None; Act::Redraw }
-            TAct::Delete(id) => { if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); } self.ask = Some(Ask::Delete(id)); Act::Redraw }
+            TAct::Delete(id) => {
+                if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
+                self.confirm_focus = super::confirm::Choice::Cancel;
+                self.ask = Some(Ask::Delete(id));
+                Act::Redraw
+            }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
         }
     }
@@ -776,6 +782,7 @@ impl Page {
         let Some(o) = self.occ(&id).cloned() else { return Act::None };
         if o.kind != 0 { return Act::Say("Delete it from its own view.".into()); }
         if !self.writable(&o.calendar) { return Act::Say("This calendar is read-only.".into()); }
+        self.confirm_focus = super::confirm::Choice::Cancel;
         self.ask = Some(if o.rid.is_some() { Ask::Scope(ScopeFor::Delete(id)) } else { Ask::Delete(id) });
         Act::Redraw
     }
@@ -861,12 +868,22 @@ impl Page {
         }
         if let Some(a) = &self.ask {
             let scope = matches!(a, Ask::Scope(_) | Ask::SaveScope);
+            if !scope {
+                use super::confirm::{Choice, Key};
+                return match self.confirm_focus.on_key(name, false) {
+                    Some(Key::Move(choice)) => { self.confirm_focus = choice; Act::Redraw }
+                    Some(Key::Answer(Choice::Cancel)) => { self.cancel_ask(); Act::Redraw }
+                    Some(Key::Answer(Choice::Action)) => match self.ask.take() {
+                        Some(Ask::Delete(id)) => Act::Delete(id, 2), _ => Act::Redraw,
+                    },
+                    None => Act::None,
+                };
+            }
             return match name {
                 KeyName::Escape => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
-                KeyName::Enter if !scope => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), _ => Act::Redraw },
-                KeyName::Char('1') if scope => self.answer_scope(0),
-                KeyName::Char('2') if scope => self.answer_scope(1),
-                KeyName::Char('3') if scope => self.answer_scope(2),
+                KeyName::Char('1') => self.answer_scope(0),
+                KeyName::Char('2') => self.answer_scope(1),
+                KeyName::Char('3') => self.answer_scope(2),
                 _ => Act::None,
             };
         }
@@ -1042,7 +1059,7 @@ impl Page {
                     .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
             } else { title.into() };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
-            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes));
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes), self.confirm_focus);
             self.hits.push((Hit::ConfirmYes, del));
             self.hits.push((Hit::ConfirmNo, cancel));
             return;

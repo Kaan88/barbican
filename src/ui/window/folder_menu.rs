@@ -46,7 +46,17 @@ pub enum Ask {
     Contact(String), Group(String),
     File(String),
     Draft(u64),
+    Recovered(Vec<String>),
+    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
+    SettingsReset,
     Mail { ids: Vec<String>, action: String, generation: u64 },
+}
+
+impl Ask {
+    fn default_choice(&self) -> crate::ui::confirm::Choice {
+        use crate::ui::confirm::Choice::{Action, Cancel};
+        match self { Self::File(_) | Self::Mail { .. } => Action, _ => Cancel }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +70,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    ask_focus: crate::ui::confirm::Choice,
     ask_hover: Option<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
@@ -360,6 +371,7 @@ impl Shell {
     // ---------------- the confirm dialog ----------------
 
     pub(super) fn ask_open(&mut self, a: Ask) {
+        self.fm.ask_focus = a.default_choice();
         self.fm.ask = Some(a);
         self.fm.ask_hover = None;
         self.fm.ask_hits.clear();
@@ -372,7 +384,7 @@ impl Shell {
             Ask::Empty(id) => {
                 let n = mail::mailboxes().iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["totalEmails"].as_i64()).unwrap_or(0);
                 let what = if n == 1 { "The message in it is".to_string() } else { format!("The {n} messages in it are") };
-                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Empty")
+                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Delete for good")
             }
             Ask::Delete(id) => {
                 let kids = crate::folders::has_children(&mail::mailboxes(), id);
@@ -390,6 +402,13 @@ impl Shell {
                 (format!("Move “{name}” to Trash?"), "You can restore it from Trash.".into(), "Move to Trash")
             }
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::Recovered(ids) => (
+                if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
+                "Unsaved changes will be lost for good.".into(), "Discard",
+            ),
+            Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
+            Ask::SettingsReset => ("Reset all settings?".into(),
+                "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
             Ask::Mail { ids, action, .. } => {
                 let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
                 if action == "archive" {
@@ -440,11 +459,15 @@ impl Shell {
             Ask::Group(id) => self.contacts_delete_group(cx, id),
             Ask::File(id) => self.files_delete(cx, &id, false),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
+            Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
+            Ask::SettingsReset => self.settings_reset(cx),
             Ask::Mail { ids, action, generation } if generation == mail::list_generation() => {
                 let ids = ids.into_iter().filter(|id| mail::email(id).is_some()).collect();
                 self.act_with_confirm(cx, ids, &action, true);
             }
-            Ask::Draft(_) | Ask::Mail { .. } => {}
+            Ask::Mail { .. } => self.status = "The list changed. Check the selection and try again.".into(),
+            Ask::Draft(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -455,7 +478,7 @@ impl Shell {
         let (title, text, yes) = self.ask_words(&a);
         let (w, h) = cx.size();
         let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false);
+            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false, self.fm.ask_focus);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -476,9 +499,9 @@ impl Shell {
                     Some(AskHit::No) => self.ask_answer(cx, false),
                     None => {}
                 },
-                Event::Key(k) => match k.name {
-                    Some(KeyName::Escape) => self.ask_answer(cx, false),
-                    Some(KeyName::Enter) if !k.repeat => self.ask_answer(cx, true),
+                Event::Key(k) => match k.name.as_ref().and_then(|name| self.fm.ask_focus.on_key(name, k.repeat)) {
+                    Some(crate::ui::confirm::Key::Move(choice)) => self.fm.ask_focus = choice,
+                    Some(crate::ui::confirm::Key::Answer(choice)) => self.ask_answer(cx, choice == crate::ui::confirm::Choice::Action),
                     _ => {}
                 },
                 Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
@@ -708,7 +731,8 @@ impl Shell {
                 ("yes", true) => { self.ask_answer(cx, true); format!("ok {}", self.status) }
                 (_, true) => { self.ask_answer(cx, false); "ok".into() }
             },
-            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask)}).to_string(),
+            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
+                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus))}).to_string(),
         }
     }
 }

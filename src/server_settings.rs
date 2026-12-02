@@ -829,7 +829,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("toggle", &format!("server.cal.visible:{id}"), "Show in calendar", "", "", cal["isVisible"] != false));
                 if cal["isDefault"] != true {
                     out.push(row("button", &format!("server.cal.default:{id}"), "Default calendar", "New events go here.", "Set as default", false));
-                    out.push(row("button", &format!("server.cal.delete:{id}"), "", "Deletes the calendar and all its events.", if k.confirm_delete == id { "Click again to delete" } else { "Delete calendar" }, false));
+                    out.push(row("button", &format!("server.cal.delete:{id}"), "", "Deletes the calendar and all its events.", "Delete calendar", false));
                 }
             }
         }
@@ -844,7 +844,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("text", &format!("server.book.rename:{id}"), "Name", "", name, false));
                 if b["isDefault"] != true {
                     out.push(row("button", &format!("server.book.default:{id}"), "Default address book", "New contacts go here.", "Set as default", false));
-                    out.push(row("button", &format!("server.book.delete:{id}"), "", "Deletes the address book and its contacts.", if k.confirm_delete == id { "Click again to delete" } else { "Delete address book" }, false));
+                    out.push(row("button", &format!("server.book.delete:{id}"), "", "Deletes the address book and its contacts.", "Delete address book", false));
                 }
             }
         }
@@ -860,8 +860,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 let desc = if role.is_empty() { format!("{} messages", m["totalEmails"]) } else { format!("System folder ({role}), {} messages", m["totalEmails"]) };
                 out.push(row("text", &format!("server.folder.rename:{id}"), m["name"].as_str().unwrap_or(""), &desc, m["name"].as_str().unwrap_or(""), false));
                 if role.is_empty() {
-                    let label = if k.confirm_delete == id { "Click again to delete" } else { "Delete" };
-                    out.push(row("button", &format!("server.folder.delete:{id}"), "", "", label, false));
+                    out.push(row("button", &format!("server.folder.delete:{id}"), "", "", "Delete", false));
                 }
             }
         }
@@ -911,7 +910,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     if let Some(c) = t["category"].as_str().filter(|c| !c.is_empty()) { desc = if desc.is_empty() { c.into() } else { format!("{c} · {desc}") }; }
                     if t["isHTML"] == true { desc = if desc.is_empty() { "Rich text".into() } else { format!("{desc} · rich text") }; }
                     out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else if k.confirm_delete == format!("edit:{id}") { "Click again to discard what you typed" } else { "Edit" }, false));
-                    out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", if k.confirm_delete == id { "Click again to delete" } else { "Delete" }, false));
+                    out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", "Delete", false));
                 }
                 let editing = !k.tpl_edit.is_empty();
                 // the form only when asked for (or holding something typed): ten fields always open
@@ -1212,8 +1211,36 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
     None
 }
 
-/// Button actions on server pages. Returns true when the page should reload from the server.
-pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shared) -> Result<(), String> + Send>> {
+/// A Settings delete that uses the shared dialog. Locked rules, standard folders and default
+/// collections cannot be deleted here; check again when the dialog is accepted.
+pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)> {
+    let (kind, id) = key.split_once(".delete:")?;
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (items, noun, body, eligible): (&[Value], _, _, fn(&Value) -> bool) = match kind {
+        "server.folder" => (&k.mailboxes, "folder", "The server may refuse to delete a folder that is in use.", |m| m["role"].as_str().unwrap_or("").is_empty()),
+        "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
+        "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
+        "server.tpl" => (&k.templates, "template", "Existing messages are kept.", |_| true),
+        "server.rule" if !k.rules_locked => (&k.rules, "rule", "The rule will stop acting on incoming mail.", |_| true),
+        _ => return None,
+    };
+    let item = items.iter().find(|v| !id.is_empty() && v["id"] == id && eligible(v))?;
+    let name = item["name"].as_str().filter(|n| !n.trim().is_empty());
+    Some((match name { Some(n) => format!("Delete {noun} “{n}”?"), None => format!("Delete this {noun}?") }, body))
+}
+
+/// The write for a shared Settings dialog, created only after the user confirms.
+pub fn confirmed_delete(key: &str, cache: &Shared) -> Option<crate::security::Job> {
+    delete_prompt(key, cache)?;
+    button_impl(key, cache, true)
+}
+
+/// Button actions on server pages; a returned job reloads the page after the write.
+pub fn button(key: &str, cache: &Shared) -> Option<crate::security::Job> {
+    button_impl(key, cache, false)
+}
+
+fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::security::Job> {
     if key == "server.vacation.retry" {
         // the filters part is written again (with whatever else waits)
         { let mut k = cache.lock().unwrap_or_else(|e| e.into_inner()); if vac_current(&k) { k.vac_sync_dirty = true; } }
@@ -1236,10 +1263,8 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         return Some(Box::new(move |c: &Client, k: &Shared| { c.create_mailbox(&name, None)?; k.lock().unwrap_or_else(|e| e.into_inner()).new_folder.clear(); Ok(()) }));
     }
     if let Some(id) = key.strip_prefix("server.folder.delete:") {
+        if !confirmed { return None; }
         let id = id.to_string();
-        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
         return Some(Box::new(move |c: &Client, _| c.delete_mailbox(&id)));
     }
     if key == "server.cal.create" || key == "server.book.create" {
@@ -1262,9 +1287,7 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         match what {
             "default" => return Some(Box::new(move |c: &Client, _| default_collection(c, book, &id))),
             "delete" => {
-                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-                k.confirm_delete.clear();
+                if !confirmed { return None; }
                 let args = if book { json!({"destroy": [id], "onDestroyRemoveContents": true}) } else { json!({"destroy": [id], "onDestroyRemoveEvents": true}) };
                 return Some(Box::new(move |c: &Client, _| collection_set(c, book, args)));
             }
@@ -1303,10 +1326,9 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         }));
     }
     if let Some(id) = key.strip_prefix("server.rule.delete:") {
+        if !confirmed { return None; }
         let id = id.to_string();
-        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
         let rules: Vec<Value> = k.rules.iter().filter(|r| r["id"] != id.as_str()).cloned().collect();
         let (script, scripts) = (crate::sieve::generate_meta(&crate::sieve::with_rules(&k.filter_meta, &rules), &k.external, &k.sieve_ext), k.scripts.clone());
         return Some(Box::new(move |c: &Client, _| save_script(c, &script, &scripts)));
@@ -1354,10 +1376,8 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         }));
     }
     if let Some(id) = key.strip_prefix("server.tpl.delete:") {
+        if !confirmed { return None; }
         let id = id.to_string();
-        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
         return Some(Box::new(move |c: &Client, k: &Shared| {
             crate::templates::delete(c, &id)?;
             // the form was editing the template just deleted
@@ -2798,3 +2818,15 @@ mod tests {
         assert_eq!(debounce_delay(D::from_millis(900), D::from_secs(7)), D::ZERO);
     }
 }
+    #[test]
+    fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
+        let cache = Shared::default();
+        let key = "server.cal.delete:review-cal";
+        cache.lock().unwrap().calendars = vec![json!({"id": "review-cal", "name": "Review"})];
+        assert_eq!(delete_prompt(key, &cache).unwrap().0, "Delete calendar “Review”?");
+        assert!(button(key, &cache).is_none());
+        assert!(confirmed_delete(key, &cache).is_some());
+        cache.lock().unwrap().calendars[0]["isDefault"] = json!(true);
+        assert!(delete_prompt(key, &cache).is_none());
+        assert!(confirmed_delete(key, &cache).is_none());
+    }

@@ -143,7 +143,7 @@ impl Shell {
             WebEvent::Key(name, mods) => {
                 let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
                 self.focus.focus(Fid::Reader);
-                self.key(cx, KeyPress { name: Some(name), mods, text, repeat: false });
+                self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat: false }));
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::Preview(n, res) => {

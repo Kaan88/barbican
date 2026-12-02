@@ -726,8 +726,9 @@ impl Shell {
                 if page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
             }
-            Event::Key(ref k) if keys_here => {
+            Event::Key(ref k) if keys_here || asking => {
                 let Some(name) = k.name.clone() else { return false };
+                if asking && k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char('1' | '2' | '3')) { return true; }
                 if matches!(name, KeyName::F(6)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() && !page.modal() && !page.ctx_open() { self.status.clear(); cx.request_redraw_all(); return true; }
                 page.key(&name, k.mods, k.text.as_deref())

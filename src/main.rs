@@ -834,14 +834,14 @@ pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>
 /// folder (all of them when none is open), anything else in every folder except Spam and Trash;
 /// an `in:` operator in the query always names its folder.
 fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
-    let p = gsearch::parse(text);
-    if p.include_trash_and_junk { return gsearch::global_mail_filter(&p, mail::role_id); }
     if scope == "folder" {
         return match folder {
             Some(f) if f != "__scheduled" => mail::folder_filter(f, Some(text)),
             _ => gsearch::mailbox_search_filter(text, None, mail::role_id),
         };
     }
+    let p = gsearch::parse(text);
+    if p.include_trash_and_junk { return gsearch::global_mail_filter(&p, mail::role_id); }
     if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
     gsearch::global_mail_filter(&p, mail::role_id)
 }
@@ -868,6 +868,20 @@ mod search_scope_tests {
         assert!(!via.to_string().contains("inbox1"));
         // a search kept across a folder switch runs in the folder opened, scope all or not
         assert!(folder_search_filter(Some("inbox1".into()), Some("cats".into())).to_string().contains("inbox1"));
+    }
+
+    #[test]
+    fn including_spam_and_trash_expands_only_the_mailbox_condition() {
+        let expanded = gsearch::mailbox_search_filter("cats is:unread is:anything", Some("inbox1"), roles);
+        assert_eq!(expanded, json!({"operator": "AND", "conditions": [
+            {"operator": "OR", "conditions": [{"inMailbox": "inbox1"}, {"inMailbox": "mb-junk"}, {"inMailbox": "mb-trash"}]},
+            {"text": "cats"}, {"notKeyword": "$seen"}
+        ]}));
+        assert_eq!(gsearch::mailbox_search_filter("cats in:trash is:anything", Some("inbox1"), roles),
+            json!({"operator": "AND", "conditions": [{"inMailbox": "mb-trash"}, {"text": "cats"}]}));
+        assert_eq!(search_filter(Some("inbox1"), "cats is:unread is:anything", "folder"),
+            gsearch::mailbox_search_filter("cats is:unread is:anything", Some("inbox1"), mail::role_id));
+        assert_eq!(search_filter(Some("inbox1"), "cats is:anything", "all"), json!({"text": "cats"}));
     }
 }
 

@@ -156,6 +156,7 @@ fn mail(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> Actio
         return match (l, shift) {
             ("f", false) => FocusSearch,
             ("f", true) => SearchFilters,
+            ("g", true) if ctx.has_mail => Mail("forward"),
             ("e", false) => FocusSearch,
             // Windows desktop key for Mark as read
             ("q", false) => if ctx.has_mail { Mail("read!") } else { Pass },
@@ -298,7 +299,7 @@ pub const MAIL_HELP: &[Section] = &[
     Section("Email Actions", &[
         Entry("Ctrl + R / r", "Reply"),
         Entry("Ctrl + Shift + R / Shift + R", "Reply all"),
-        Entry("f", "Forward"),
+        Entry("Ctrl + Shift + G / f", "Forward"),
         Entry("s", "Star / Unstar"),
         Entry("e", "Archive"),
         Entry("Del / #", "Delete"),
@@ -697,6 +698,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forward_has_a_chord_without_single_keys_or_altgr() {
+        let c = Ctx { has_mail: true, single_keys: false, ..Default::default() };
+        assert_eq!(resolve(Place::Mail, c, "G", true, true, false), Action::Mail("forward"));
+        assert_eq!(resolve(Place::Mail, c, "G", true, true, true), Action::Pass);
+        assert_eq!(resolve(Place::Mail, Ctx { has_mail: false, ..c }, "G", true, true, false), Action::Pass);
+        assert_eq!(resolve(Place::Mail, c, "f", false, true, false), Action::FocusSearch);
+        assert_eq!(resolve(Place::Mail, c, "F", true, true, false), Action::SearchFilters);
+        assert_eq!(tip_key(0, "Forward", None, false).as_deref(), Some("Ctrl+Shift+G"));
     }
 
     #[test]

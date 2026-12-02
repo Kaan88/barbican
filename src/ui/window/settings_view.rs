@@ -85,12 +85,13 @@ impl Shell {
     /// the page's cache until a button sends it.
     fn settings_server_edit(&mut self, key: &str, value: Value) {
         if key == "server.sieve.text" {
+            let Some(save) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| l.saving.clone()) else { return };
             let text = value.as_str().unwrap_or_default().to_string();
             let saved = text.clone();
             self.settings_server_job(Box::new(move |c, cache| {
                 let scripts = cache.lock().unwrap_or_else(|e| e.into_inner()).scripts.clone();
                 crate::server_settings::save_script(c, &text, &scripts)
-            }), Some(saved));
+            }), Some((saved, save)));
             return;
         }
         match crate::server_settings::edit(key, &value, &self.srv) {
@@ -125,9 +126,10 @@ impl Shell {
 
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
     /// again. The demo has no server: it says so.
-    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<String>) {
+    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<(String, Arc<()>)>) {
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".into();
+            if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
             return;
         };
         let (c, srv) = (client.clone(), self.srv.clone());
@@ -141,7 +143,15 @@ impl Shell {
             // what the server has now
             load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
+                if !sh.is_live(&c) {
+                    if let (Some(p), Some((_, save))) = (sh.settings_page.as_mut(), script) {
+                        if p.finish_script_save(&save, None) {
+                            sh.status = "The session changed before the save could be confirmed.".into();
+                            cx.request_redraw_all();
+                        }
+                    }
+                    return;
+                }
                 let ok = r.is_ok();
                 sh.status = match r {
                     Ok(()) if script.is_some() => "Script saved and active.".into(),
@@ -150,11 +160,8 @@ impl Shell {
                     Err(e) => format!("Not saved: {e}"),
                 };
                 if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) {
-                    if let Some(l) = p.lines.as_mut().filter(|l| l.key == "server.sieve.text" && l.saving) {
-                        if let Some(text) = script.as_deref() {
-                            l.saving = false;
-                            if ok && l.area.text() == text { p.close_lines(false); }
-                        }
+                    if let Some((text, save)) = script {
+                        p.finish_script_save(&save, ok.then_some(text.as_str()));
                     }
                     p.load();
                 }
@@ -250,6 +257,24 @@ impl Shell {
         if self.settings_page.is_some() { self.open_settings(); }
     }
 
+    pub(super) fn settings_reset(&mut self, cx: &mut Cx<'_, Msg>) {
+        settings::with_live(|s| s.reset());
+        self.settings_reapply(cx);
+        self.status = "Every setting is back to its default.".into();
+    }
+
+    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64) {
+        let current = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+        if self.view == RailItem::Settings && epoch == current {
+            if let Some(job) = crate::server_settings::confirmed_delete(key, &self.srv) {
+                self.settings_server_job(job, None);
+                return;
+            }
+        }
+        self.status = "The settings changed. Check the item and try again.".into();
+        cx.request_redraw_all();
+    }
+
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
@@ -289,18 +314,7 @@ impl Shell {
                     Err(e) => format!("Not imported: {e}"),
                 };
             }
-            // Backup > Reset settings: a second press within 5 s confirms
-            "backup.reset" => {
-                let armed = self.settings_page.as_ref().is_some_and(|p| p.armed("backup.reset"));
-                if !armed {
-                    if let Some(p) = self.settings_page.as_mut() { p.arm("backup.reset"); }
-                    self.status = "Press Reset again: every setting goes back to its default, settings sync is switched back on and the defaults are sent to your other devices.".into();
-                    return;
-                }
-                settings::with_live(|s| s.reset());
-                self.settings_reapply(cx);
-                self.status = "Every setting is back to its default.".into();
-            }
+            "backup.reset" => self.ask_open(super::folder_menu::Ask::SettingsReset),
             // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
             "cache.refresh" => {
                 let r = crate::cachedata::refresh(&crate::config_dir());
@@ -350,10 +364,16 @@ impl Shell {
             k if k.starts_with("server.") && self.settings_page.as_ref().is_some_and(|p| p.waits_for_server()) => {
                 self.status = sp::SERVER_WAIT.into();
             }
-            k if k.starts_with("server.") => match crate::server_settings::button(k, &self.srv) {
-                Some(job) => self.settings_server_job(job, None),
-                None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
-            },
+            k if k.starts_with("server.") => {
+                if let Some((title, body)) = crate::server_settings::delete_prompt(k, &self.srv) {
+                    let epoch = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch });
+                } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
+                    self.settings_server_job(job, None);
+                } else if let Some(p) = self.settings_page.as_mut() {
+                    p.load();
+                }
+            }
             _ => {
                 let label = self.settings_page.as_ref().and_then(|p| p.rows.iter().find(|r| r.key == key).map(|r| r.label.clone())).unwrap_or_else(|| key.to_string());
                 self.status = format!("{label}: not built yet (U8).");

@@ -96,7 +96,7 @@ pub struct Lines {
     pub label: String,
     pub desc: String,
     pub area: TextArea,
-    pub saving: bool,
+    pub saving: Option<std::sync::Arc<()>>,
     /// Where the text (inside its frame) and the buttons were drawn.
     pub rect: Rect,
     pub save: Rect,
@@ -297,7 +297,6 @@ pub struct Page {
     /// A multi-line row open for editing.
     pub lines: Option<Lines>,
     /// A button that asks to be pressed again to act (Reset), and until when.
-    armed: Option<(String, std::time::Instant)>,
     /// The page's server data has been read since it was shown: until then a server row's
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
@@ -310,7 +309,7 @@ impl Page {
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings"), find_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![] };
+            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -569,7 +568,7 @@ impl Page {
                     "textarea" => {
                         let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look());
                         area.set_caret(r.text.len());
-                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: false, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
+                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
                     "button" => Act::Button(r.key.clone()),
@@ -583,14 +582,6 @@ impl Page {
     /// A live page whose server data has not been read since it was shown.
     pub fn waits_for_server(&self) -> bool { self.srv.is_some() && !self.server_ready }
 
-    /// Asks for a second press of button `key` within 5 seconds.
-    pub fn arm(&mut self, key: &str) { self.armed = Some((key.to_string(), std::time::Instant::now() + std::time::Duration::from_secs(5))); }
-
-    /// Whether `key` was pressed once in the last 5 seconds (and takes that press).
-    pub fn armed(&self, key: &str) -> bool {
-        self.armed.as_ref().is_some_and(|(k, until)| k == key && std::time::Instant::now() < *until)
-    }
-
     /// Opens the editor of row `i` when it is a multi-line row (the automation's `lines N`).
     pub fn open_lines(&mut self, i: usize) -> Act {
         match self.rows.get(i) {
@@ -601,11 +592,11 @@ impl Page {
 
     /// Save (`keep`) or cancel the multi-line editor.
     pub fn close_lines(&mut self, keep: bool) -> Act {
-        if self.lines.as_ref().is_some_and(|l| l.saving) { return Act::None; }
+        if self.lines.as_ref().is_some_and(|l| l.saving.is_some()) { return Act::None; }
         if keep && self.lines.as_ref().is_some_and(|l| l.key == "server.sieve.text") {
             if self.waits_for_server() { return Act::Say(SERVER_WAIT.into()); }
             let l = self.lines.as_mut().unwrap();
-            l.saving = true;
+            l.saving = Some(std::sync::Arc::new(()));
             return Act::Server(l.key.clone(), json!(l.area.text()));
         }
         let Some(l) = self.lines.take() else { return Act::None };
@@ -622,6 +613,14 @@ impl Page {
         // the form is laid out again with the new text
         self.load();
         a
+    }
+
+    /// Finish only the save started by this editor, even if it has since been reopened.
+    pub fn finish_script_save(&mut self, save: &std::sync::Arc<()>, saved_text: Option<&str>) -> bool {
+        let Some(lines) = self.lines.as_mut().filter(|l| l.saving.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, save))) else { return false };
+        lines.saving = None;
+        if saved_text == Some(lines.area.text()) { self.close_lines(false); }
+        true
     }
 
     /// A press while the editor is open: its buttons (the text area takes its own presses).
@@ -894,13 +893,13 @@ impl Page {
         l.area.draw(p, area, &colors, true, caret_on);
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
-        let save = if l.saving { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" } else { "Save" };
+        let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);
         l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
         l.cancel = Rect::new(l.save.x - 8.0 - cw, by, cw, button::HEIGHT);
         let hover = l.hover;
-        let look = |on: bool| button::Look { hovered: hover == Some(on), disabled: l.saving, ..Default::default() };
+        let look = |on: bool| button::Look { hovered: hover == Some(on), disabled: l.saving.is_some(), ..Default::default() };
         button::draw(p, pal, l.cancel, "Cancel", button::Kind::Secondary, look(false));
         button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
         p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), "Ctrl+Enter saves, Escape cancels", pal.muted, (l.cancel.x - x - 14.0).max(0.0));
@@ -1102,6 +1101,22 @@ mod tests {
         assert!(matches!(p.close_lines(true), Act::Say(_)));
         assert_eq!(p.open_lines(i), Act::Redraw);
         p.search("remote");
+        assert!(p.lines.is_none());
+    }
+
+    #[test]
+    fn a_dropped_script_save_clears_only_its_own_editor() {
+        let mut p = Page::new(false, settings::Account { email: String::new(), server: String::new(), auth: String::new() });
+        p.rows = vec![SettingRow { kind: "textarea".into(), key: "server.sieve.text".into(), label: "Script".into(), text: "keep;".into(), ..Default::default() }];
+        assert_eq!(p.open_lines(0), Act::Redraw);
+        assert!(matches!(p.close_lines(true), Act::Server(..)));
+        let first = p.lines.as_ref().unwrap().saving.clone().unwrap();
+        assert!(p.finish_script_save(&first, None));
+        assert_eq!(p.lines.as_ref().unwrap().area.text(), "keep;");
+        assert!(matches!(p.close_lines(true), Act::Server(..)));
+        let second = p.lines.as_ref().unwrap().saving.clone().unwrap();
+        assert!(!p.finish_script_save(&first, None));
+        assert!(p.finish_script_save(&second, Some("keep;")));
         assert!(p.lines.is_none());
     }
 

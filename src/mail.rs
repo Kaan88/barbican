@@ -1116,8 +1116,12 @@ pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod role_tests {
-    use super::{confirm_groups, roles_role, CONFIRM_BULK};
+    use super::{confirm_groups, roles_role, CONFIRM_BULK, CONFIRM_PAUSE};
     fn g(role: &str, ids: &[&str]) -> (String, Vec<String>) { (role.into(), ids.iter().map(|s| s.to_string()).collect()) }
+
+    fn after_double_click_pause() {
+        CONFIRM_BULK.with(|x| x.borrow_mut().as_mut().unwrap().0 -= CONFIRM_PAUSE);
+    }
 
     #[test]
     fn a_mixed_delete_that_destroys_asks_once_whatever_the_count() {
@@ -1125,6 +1129,7 @@ mod role_tests {
             CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
             let q = confirm_groups(&groups, "delete").unwrap_err();
             assert!(q.contains("for good") && q.contains("to Trash"), "{q}");
+            after_double_click_pause();
             // the second press goes through, once for the whole selection
             assert!(confirm_groups(&groups, "delete").is_ok());
             // and the arm is spent: the next delete asks again
@@ -1141,11 +1146,27 @@ mod role_tests {
         assert!(confirm_action(&ids(&["a", "b"]), "delete", true).is_err());
         // another selection asks anew (and arms for itself)
         assert!(confirm_action(&ids(&["a", "c"]), "delete", true).is_err());
+        after_double_click_pause();
         assert!(confirm_action(&ids(&["c", "a"]), "delete", true).is_ok(), "the same selection, in any order");
         // a single delete for good asks too
         assert!(confirm_action(&ids(&["a"]), "delete", true).unwrap_err().contains("for good"));
+        after_double_click_pause();
         assert!(confirm_action(&ids(&["a"]), "delete", true).is_ok());
         assert!(confirm_action(&ids(&["a"]), "delete", false).is_ok(), "a single move to Trash does not ask");
+        CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_fast_second_delete_does_not_confirm_or_restart_the_wait() {
+        use super::{ask_once_at, CONFIRM_WINDOW};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let ask = |now| ask_once_at("delete:test", true, now, || "ask".into());
+        assert!(ask(start).is_err());
+        assert!(ask(start + Duration::from_millis(200)).is_err());
+        assert!(ask(start + CONFIRM_PAUSE).is_ok());
+        assert!(ask(start + CONFIRM_PAUSE).is_err());
+        assert!(ask(start + CONFIRM_PAUSE + CONFIRM_WINDOW).is_err());
         CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
     }
 
@@ -1639,8 +1660,9 @@ pub fn mark_phishing_local(id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"][crate::phish::KEYWORD] = json!(true));
 }
 
-/// Ask once before deleting or archiving: a second request within this time goes ahead.
+/// A separate press before the permanent delete question expires.
 const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
+const CONFIRM_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
 // The armed question: when it was asked, and of what (the action and the selection's ids).
 thread_local! { static CONFIRM_BULK: std::cell::RefCell<Option<(std::time::Instant, String)>> = const { std::cell::RefCell::new(None) }; }
@@ -1681,13 +1703,25 @@ fn arm_key(action: &str, ids: &[String]) -> String {
 /// the same selection comes again within CONFIRM_WINDOW (or when not asked). Anything else asks
 /// anew.
 fn ask_once(key: &str, ask: bool, question: impl FnOnce() -> String) -> Result<(), String> {
-    let armed = CONFIRM_BULK.with(|x| x.borrow().as_ref().is_some_and(|(t, k)| t.elapsed() < CONFIRM_WINDOW && k == key));
-    if ask && !armed {
-        CONFIRM_BULK.with(|x| *x.borrow_mut() = Some((std::time::Instant::now(), key.to_string())));
-        return Err(question());
-    }
-    CONFIRM_BULK.with(|x| *x.borrow_mut() = None);
-    Ok(())
+    ask_once_at(key, ask, std::time::Instant::now(), question)
+}
+
+fn ask_once_at(key: &str, ask: bool, now: std::time::Instant, question: impl FnOnce() -> String) -> Result<(), String> {
+    CONFIRM_BULK.with(|x| {
+        let mut arm = x.borrow_mut();
+        if ask {
+            match arm.as_ref().filter(|(t, k)| k == key && now.duration_since(*t) < CONFIRM_WINDOW) {
+                Some((t, _)) if now.duration_since(*t) < CONFIRM_PAUSE => return Err(question()),
+                Some(_) => {}
+                None => {
+                    *arm = Some((now, key.to_string()));
+                    return Err(question());
+                }
+            }
+        }
+        *arm = None;
+        Ok(())
+    })
 }
 
 /// Whether deleting from a folder of this role is for good (Trash; Junk with

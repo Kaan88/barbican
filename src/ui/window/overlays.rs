@@ -372,6 +372,7 @@ impl Shell {
             keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
                 "reply" => self.reader_tool(cx, Tool::Reply),
                 "reply-all" => self.reader_tool(cx, Tool::ReplyAll),
+                "forward" => self.reader_tool(cx, Tool::Forward),
                 _ => self.reader_tool(cx, Tool::Unread),
             },
             _ => return false,

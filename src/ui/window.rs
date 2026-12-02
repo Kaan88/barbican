@@ -896,7 +896,7 @@ impl Shell {
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
-            let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+            let hits = self.demo_search(&text, true);
             return self.load_list(cx, filter, hits);
         }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
@@ -1130,10 +1130,16 @@ impl Shell {
                 if record && !self.demo { crate::search_ui::searched(&text); }
                 self.searching = Some(text.clone());
                 let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
-                let hits = match self.session { Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::search(account, &text, self.demo_now)))), _ => None };
+                let hits = self.demo_search(&text, settings::str_pref("searchDefaultScope", "all") == "folder");
                 self.load_list(cx, filter, hits);
             }
         }
+    }
+
+    fn demo_search(&self, text: &str, folder_only: bool) -> Option<DemoList> {
+        let Session::Demo { account } = self.session else { return None };
+        let folder = self.open.as_deref().filter(|f| folder_only && !matches!(*f, "__scheduled" | mail::STARRED | crate::unified::FOLDER_ID));
+        Some(self.demo_tabbed(DemoList::Search(demo::search(account, text, self.demo_now, folder))))
     }
 
     /// Escape in the search field: the text goes, and with it the results.
@@ -3126,6 +3132,7 @@ impl App for Shell {
         self.tip_event(cx, &event);
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
+        if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
         if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
@@ -3277,6 +3284,8 @@ impl App for Shell {
                     Some(Target::ListGrip) => { self.list.press(f.content, Axis::Horizontal, x, y); }
                     Some(Target::TreeRow(i)) => self.press_row(cx, i, x, clicks),
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
+                    Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete)))
+                        if clicks > 1 && mail::permanent_delete_armed() => { self.pressed = None; }
                     Some(t) => {
                         if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
                         self.pressed = Some(t);
