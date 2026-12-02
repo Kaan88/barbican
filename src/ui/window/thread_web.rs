@@ -498,7 +498,7 @@ impl Shell {
 
     /// Card `id` leaves the conversation where it is shown: its body and page go, the reply box
     /// answers the newest message left.
-    fn conv_drop(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    pub(super) fn conv_drop(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let anchor_id = self.view_anchor_id(Some(id));
         let Some(c) = self.reader.conv.as_mut() else { return };
         if !c.remove(id) { return; }

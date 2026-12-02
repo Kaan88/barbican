@@ -1471,3 +1471,10 @@ Owner: "still no context menu on mail body". WebView2's menu is off in the reade
 - Keys: a key forwarded from a card page records the card (`BodyUi.key_card`) while it is handled, so Shift+F10 opens that page's menu; a repeat (`KeyPress.repeat`, consist's flag from the page) never opens it again.
 - Automation: `body cardat ID X Y`, `body cardselect ID TEXT`, `body cardclear ID`, `body cardkey ID` (Shift+F10 and its repeat), `body scroll DY`; the probe lists the card slots and pages. Demo: in `mockups-html` the conversation card before the open message (row 8's `-m104`) is the digest's HTML page.
 - Checked in the demo (review/scripts/v29_bodymenu_cards.py): an expanded card's text, link, picture, selection, Shift+F10 once, and Delete from its menu with Confirm before deleting on (the shared question, then only that card's message goes).
+
+### v29-bodymenu card recheck fixes
+
+1. Open link and Compose to follow the page's own links-off state, read when the row is chosen (`follow_link_with(.., body_page_links_off(page))`): a card reported as phishing opens nothing even while the open message's links are on.
+2. A card's Report phishing turns its links off, marks it and drops it from the conversation (`conv_drop`, as Report spam) only once the report succeeded (the demo's counts as succeeded); a failed report changes nothing.
+3. The keyboard goes back to the page after the menu (Escape, a click beside it, a copy) when the page's show is still on screen (`body_page_show`, placed or parked under the menu: `card_show`), not only when it is placed: before, a page parked under the menu never got it back. Reader and card pages.
+4. Shift+F10 on a card drawn as text: the card whose text was last pressed in (`sel_card`), else the conversation ring's card, opens its menu at its caret line (`reader_pane::card_caret_point`); the ring on a card with a page opens that page's.

@@ -26,7 +26,7 @@
 use super::*;
 use crate::ui::actions::Kind;
 use crate::ui::body_menu::{self as bm, BodyCmd, BodyPage, Hit, ImgSrc, Link};
-use crate::ui::webview::{Place, WebEvent};
+use crate::ui::webview::Place;
 use super::reading::Cmd;
 
 /// The status while a remote picture is fetched for Copy image or Save image as.
@@ -36,6 +36,17 @@ const FETCHING: &str = "Getting the picture\u{2026}";
 /// that message is still the one shown (`shown`).
 fn fetch_current(pending: Option<&(u64, String)>, n: u64, of: &str, shown: &str) -> bool {
     pending.is_some_and(|(m, id)| *m == n && id == of) && shown == of
+}
+
+/// The address a link row opens (a web link, or a mail link's `mailto:`).
+fn link_url(link: Option<&Link>) -> Option<String> {
+    match link? { Link::Web(u) => Some(u.clone()), Link::Mail { url, .. } => Some(url.clone()) }
+}
+
+/// A card page's show, for a report or for the keyboard going back: its latest show, placed on
+/// screen or parked under the menu (the menu parks it), while the card is in the conversation.
+fn card_show(page: Option<(Option<u64>, bool, bool)>, here: bool) -> Option<u64> {
+    page.filter(|_| here).and_then(|p| p.0)
 }
 
 /// A link's text as a contact's name: one to four capitalised words of letters (a mail link's
@@ -84,7 +95,7 @@ impl Shell {
             }
             // the card page's latest show (not the last revealed: a page being replaced is not it)
             // (placed or parked under the menu: the show is what counts)
-            BodyPage::Card(id) => self.card_page(id).filter(|_| self.card_is_here(id)).and_then(|p| p.0),
+            BodyPage::Card(id) => card_show(self.card_page(id), self.card_is_here(id)),
         }
     }
 
@@ -251,6 +262,18 @@ impl Shell {
             self.body_page_js(&page, "window.__bb.menuKey()");
             return true;
         }
+        // a card drawn as text with the keyboard (its text last pressed in, or the ring on it):
+        // its menu at its caret; the ring on a card with a page: that page's menu
+        let text_card = self.reader.sel_card.clone().filter(|id| self.card_is_here(id))
+            .or_else(|| self.ring_card().map(|(_, id)| id));
+        if let Some(id) = text_card {
+            if let Some(at) = self.reader.card_caret_point(&id) {
+                self.body_text_menu_of(cx, BodyPage::Card(id), at, true);
+                return true;
+            }
+            let page = BodyPage::Card(id);
+            if self.body_page_slot(&page).is_some() { self.body_page_js(&page, "window.__bb.menuKey()"); return true; }
+        }
         if self.reader.html {
             if self.body_page_slot(&BodyPage::Reader).is_none() { return false; }
             self.body_page_js(&BodyPage::Reader, "window.__bb.menuKey()");
@@ -280,7 +303,8 @@ impl Shell {
         let Some((page, _)) = self.body.open.take() else { return };
         self.body.at = None;
         let refocus = std::mem::take(&mut self.body.refocus) && !std::mem::take(&mut self.body.native);
-        if self.menu.is_none() && refocus && self.body_page_slot(&page).is_some() { self.body_page_focus(&page, true); }
+        // (the page is parked under the menu, not placed: its show still being on screen is what counts)
+        if self.menu.is_none() && refocus && self.body_page_show(&page).is_some() { self.body_page_focus(&page, true); }
     }
 
     // ---------------- the rows ----------------
@@ -330,11 +354,12 @@ impl Shell {
                 self.body.last = "select all".into();
             }
             // the way a click goes: the browser, the composer, or nothing while links are off
+            // the way a click on that page's link goes, with that page's links-off state now (a
+            // card's own, not the open message's; read again here, it can change while the menu is up)
             BodyCmd::OpenLink | BodyCmd::ComposeTo => {
-                let url = match link { Some(Link::Web(u)) => Some(u), Some(Link::Mail { url, .. }) => Some(url), None => None };
-                if let Some(u) = url {
-                    self.body.last = format!("link {u}");
-                    self.web_event(cx, WebEvent::Link(u));
+                if let Some(u) = link_url(link.as_ref()) {
+                    self.body.last = format!("link {u}{}", if links_off { " (links off)" } else { "" });
+                    self.follow_link_with(cx, &u, links_off);
                 }
             }
             BodyCmd::CopyLink => if let Some(Link::Web(u)) = &link {
@@ -360,7 +385,7 @@ impl Shell {
             BodyCmd::CardPhish => { self.body_ask_phish(cx, page, hit.clone(), at); return; }
             BodyCmd::CardPhishGo => if let BodyPage::Card(id) = &page { self.card_report_phish(cx, id.clone()); },
         }
-        if refocus && self.body_page_slot(&page).is_some() { self.body_page_focus(&page, true); }
+        if refocus && self.body_page_show(&page).is_some() { self.body_page_focus(&page, true); }
         cx.request_redraw_all();
     }
 
@@ -404,9 +429,9 @@ impl Shell {
     /// moved to Junk; its page's links go off. The demo sends nothing.
     fn card_report_phish(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
         let Some(m) = self.card_message(&id) else { return };
-        self.card_links_off(&id);
         let Session::Live { client, .. } = &self.session else {
-            mail::mark_phishing_local(&id);
+            // the demo's report "succeeds": as the live one does, then the card leaves
+            self.card_reported(cx, &id);
             self.status = "Reported as phishing. (Demo: nothing was sent.)".into();
             self.body.last = format!("phish {id} (demo)");
             return cx.request_redraw_all();
@@ -420,12 +445,21 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 match r {
-                    Ok(()) => { mail::mark_phishing_local(&id); sh.status = "Reported as phishing.".into(); }
+                    Ok(()) => { sh.card_reported(cx, &id); sh.status = "Reported as phishing.".into(); }
                     Err(e) => sh.status = format!("The message could not be reported: {e}"),
                 }
                 cx.request_redraw_all();
             });
         });
+    }
+
+    /// Card `id`'s message was reported as phishing (and moved to Junk): its links go off, it is
+    /// marked, and it leaves the conversation as a message reported as spam does.
+    fn card_reported(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        self.card_links_off(id);
+        mail::mark_phishing_local(id);
+        if self.demo { self.demo_out.gone.insert(id.to_string()); }
+        self.conv_drop(cx, id);
     }
 
     fn body_copy(&mut self, text: &str, note: Option<String>) {
@@ -620,7 +654,33 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{fetch_current, name_of, report_current};
+    use super::{card_show, fetch_current, link_url, name_of, report_current};
+    use crate::ui::body_menu::Link;
+    use crate::ui::webview::{link_action, LinkAct};
+
+    /// Open link and Compose to go with the page's own links-off state: a card reported as
+    /// phishing opens nothing even while the open message's links are on, and the other way round.
+    #[test]
+    fn a_link_row_follows_its_own_page_links() {
+        let web = Link::Web("https://news.example.net/a".into());
+        let mail = Link::Mail { url: "mailto:a@b.example".into(), address: "a@b.example".into(), more: 0, subject: false, body: false };
+        for l in [&web, &mail] {
+            let u = link_url(Some(l)).unwrap();
+            assert_eq!(link_action(&u, true), LinkAct::Refuse, "{u}: the card's links are off");
+            assert_ne!(link_action(&u, false), LinkAct::Refuse, "{u}: the card's links are on");
+        }
+        assert_eq!(link_url(None), None);
+    }
+
+    /// A card page parked under the open menu still counts (the keyboard goes back to it after).
+    #[test]
+    fn a_parked_card_page_still_has_its_show() {
+        assert_eq!(card_show(Some((Some(3), false, false)), true), Some(3), "parked under the menu");
+        assert_eq!(card_show(Some((Some(3), true, false)), true), Some(3));
+        assert_eq!(card_show(Some((None, true, false)), true), None, "the view is on another show");
+        assert_eq!(card_show(Some((Some(3), true, false)), false), None, "the card left the conversation");
+        assert_eq!(card_show(None, true), None);
+    }
 
     /// A picture fetched for message A is dropped once the user moved to B, or a newer fetch began.
     #[test]
