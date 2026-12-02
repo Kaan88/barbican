@@ -350,9 +350,10 @@ mod imp {
             self.seq
         }
 
-        /// Show `n` is laid out: swap it in (a later show wins).
-        pub fn reveal(&mut self, n: u64) {
-            if n == self.seq { let _ = self.view.evaluate_script(&format!("window.__bb.reveal({n})")); }
+        /// Show `n` is laid out: swap it in (a later show wins); `fade`: it fades in over the
+        /// page it replaces (motion on), so no blank frame and no jump sit between the two.
+        pub fn reveal(&mut self, n: u64, fade: bool) {
+            if n == self.seq { let _ = self.view.evaluate_script(&format!("window.__bb.reveal({n},{fade})")); }
         }
 
         /// The view shows nothing.
@@ -436,7 +437,7 @@ impl MailWeb {
     pub fn shell_loaded(&mut self) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
-    pub fn reveal(&mut self, _n: u64) {}
+    pub fn reveal(&mut self, _n: u64, _fade: bool) {}
     pub fn blank(&mut self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}
     pub fn seq(&self) -> u64 { 0 }
