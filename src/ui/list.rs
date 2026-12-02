@@ -144,6 +144,16 @@ impl MessageList {
         if self.sel.contains(r) { self.ctx = None; self.sel.set_cursor(r); } else { self.ctx = Some(self.rows[r].id.clone()); }
     }
 
+    /// Shift+F10 or the Menu key on the list: the cursor's row is targeted exactly as a right press
+    /// on it ([`context_press`](Self::context_press)): alone when it is not in the selection. The
+    /// row, or `None` with no cursor.
+    pub fn context_key(&mut self) -> Option<usize> {
+        let r = self.sel.cursor().filter(|r| *r < self.rows.len())?;
+        self.forget_tick();
+        self.context_press(r);
+        Some(r)
+    }
+
     /// The slide to animate, once: the scroll it starts from (it ends at the top).
     pub fn take_slide(&mut self) -> Option<f64> { self.slide.take() }
 
@@ -517,6 +527,103 @@ pub struct Look {
     pub checks: Vec<(usize, f32)>,
     /// The row whose avatar is under the pointer (it shows the check it would get).
     pub avatar_hot: Option<usize>,
+    pub button_hot: Option<RowAction>,
+    pub button_focus: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowAction { More, Delete, Star, Read, Archive, Tag, Spam, CopyCode }
+
+impl RowAction {
+    fn from_pref(key: &str) -> Option<Self> {
+        Some(match key {
+            "delete" => Self::Delete, "star" => Self::Star, "markRead" => Self::Read,
+            "archive" => Self::Archive, "tag" => Self::Tag, "spam" => Self::Spam, _ => return None,
+        })
+    }
+
+    pub fn label(self, row: &Mail) -> &'static str {
+        match self {
+            Self::More => "Actions", Self::Delete => "Delete", Self::Star if row.flagged => "Unstar",
+            Self::Star => "Star", Self::Read if row.unread => "Mark as read", Self::Read => "Mark as unread",
+            Self::Archive => "Archive", Self::Tag => "Tag", Self::Spam => "Report spam", Self::CopyCode => "Copy verification code",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::More => icons::MORE, Self::Delete => icons::DELETE, Self::Star => icons::STAR,
+            Self::Read => icons::UNREAD, Self::Archive => icons::ARCHIVE, Self::Tag => icons::TAG,
+            Self::Spam => icons::SPAM, Self::CopyCode => mdshared_ui::glyph::COPY,
+        }
+    }
+}
+
+pub struct RowControls {
+    more: bool,
+    floating: bool,
+    corner: String,
+    actions: Vec<RowAction>,
+}
+
+impl RowControls {
+    pub fn load() -> Self {
+        use crate::settings;
+        let s = settings::snapshot();
+        Self {
+            more: settings::get_bool(&s, "showRowActionButton", false),
+            floating: settings::get_str(&s, "hoverActionsMode", "inline") == "floating",
+            corner: settings::get_str(&s, "hoverActionsCorner", "top-right"),
+            actions: settings::hover_actions_from(s.get("hoverActions")).into_iter().filter_map(RowAction::from_pref).collect(),
+        }
+    }
+
+    pub fn shows_more(&self) -> bool { self.more }
+
+    fn parts(&self, r: Rect, m: &Metrics, hot: bool) -> Vec<(RowAction, Rect)> {
+        let geo = super::skeleton::row_geo(r, m);
+        let b = geo.b;
+        let h = (b.h - 4.0).clamp(14.0, 26.0);
+        let w = 26.0;
+        let top = if geo.dense { b.cy() } else { geo.lines[0] };
+        let mut right = geo.right;
+        let mut parts = Vec::new();
+        if self.more {
+            right -= w;
+            parts.push((RowAction::More, Rect::new(right, top - h / 2.0, w, h)));
+            right -= 4.0;
+        }
+        if hot {
+            let count = self.actions.len().min(((b.w - 90.0).max(0.0) / (w + 2.0)) as usize);
+            let total = count as f32 * (w + 2.0);
+            let left = if self.floating && self.corner.ends_with("left") { b.x + 11.0 } else { right - total };
+            let y = if self.floating && self.corner.starts_with("bottom") { b.bottom() - h - 3.0 } else { top - h / 2.0 };
+            parts.extend(self.actions.iter().take(count).enumerate().map(|(i, a)| (*a, Rect::new(left + i as f32 * (w + 2.0), y, w, h))));
+        }
+        parts
+    }
+
+    fn code_rect(&self, r: Rect, m: &Metrics, row: &Mail) -> Option<Rect> {
+        let geo = super::skeleton::row_geo(r, m);
+        let right = geo.right - if self.more { 30.0 } else { 0.0 };
+        let w = 32.0 + 8.0 * row.code.chars().count() as f32;
+        (!row.code.is_empty() && !geo.dense && right - w >= geo.text_x)
+            .then(|| Rect::new(right - w, geo.lines[2] - 9.0, w, 18.0))
+    }
+
+    pub fn hit(&self, r: Rect, m: &Metrics, row: &Mail, hot: bool, x: f32, y: f32) -> Option<RowAction> {
+        self.parts(r, m, hot).iter().find(|(_, part)| part.contains(x, y)).map(|(action, _)| *action)
+            .or_else(|| self.code_rect(r, m, row).filter(|part| part.contains(x, y)).map(|_| RowAction::CopyCode))
+    }
+
+    pub fn more_rect(&self, r: Rect, m: &Metrics) -> Option<Rect> {
+        self.parts(r, m, false).into_iter().find(|(action, _)| *action == RowAction::More).map(|(_, rect)| rect)
+    }
+
+    pub fn rect_of(&self, r: Rect, m: &Metrics, row: &Mail, action: RowAction) -> Option<Rect> {
+        if action == RowAction::CopyCode { return self.code_rect(r, m, row); }
+        self.parts(r, m, true).into_iter().find(|(a, _)| *a == action).map(|(_, rect)| rect)
+    }
 }
 
 impl Look {
@@ -544,6 +651,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     // check mode: the checked rows' avatars are checks and the rows a soft tint, in place
     let checks = list.checks();
     let ctx = list.ctx_row();
+    let controls = RowControls::load();
     for e in list.sections.visible() {
         let r = list.row_box(area, e);
         match list.sections.entry(e) {
@@ -555,7 +663,19 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let cursor = look.ring && list.sel.cursor() == Some(i);
                 let check = look.check_of(i, checks && selected);
                 let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
-                draw_row(p, cols, m, r, &list.rows[i], st, sender_look);
+                let row = &list.rows[i];
+                let parts = controls.parts(r, m, hot || cursor || look.button_focus == Some(i));
+                let right = parts.iter().filter(|(action, _)| *action == RowAction::More || !controls.floating)
+                    .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
+                draw_row(p, cols, m, r, row, st, sender_look, right, controls.code_rect(r, m, row), controls.more);
+                for (action, rect) in parts {
+                    if (hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More) {
+                        p.rbox(rect, 4.0, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
+                    }
+                    if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
+                    let ink = if action == RowAction::Star && row.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted };
+                    p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
+                }
             }
             None => {}
         }
@@ -636,7 +756,8 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
 /// A row as the kit's `.mrow`: a box inset 6 at the sides with a 2 px gap under it, padding 9
 /// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
-fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState, sender_look: &super::senders::Look) {
+fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState, sender_look: &super::senders::Look,
+            line_one_right: f32, code: Option<Rect>, more: bool) {
     let pal = cols.pal;
     let geo = super::skeleton::row_geo(r, m);
     let (dense, b) = (geo.dense, geo.b);
@@ -666,7 +787,10 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
     let external = sender_look.external(&row.from_addresses);
-    let right = geo.right;
+    let snippets = crate::search_ui::segments(&row.id);
+    let subject = || match_text(&row.subject, snippets.as_ref().map(|s| s.0.as_slice()), true);
+    let preview = || match_text(&row.preview, snippets.as_ref().map(|s| s.1.as_slice()), false);
+    let right = geo.right.min(line_one_right);
     if dense {
         let size = if r.h < 30.0 { m.text_small } else { m.text };
         let y = b.cy();
@@ -681,9 +805,13 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let sx = x + col_w + 12.0;
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
-            let sw = p.text(strong, size, sx, y, &row.subject, pal.text, room.min(((b.w - 26.0) * 0.48).max(80.0)));
+            let (text, hits) = subject();
+            let sw = draw_hit_text(p, &pal, strong, size, sx, y, &text, pal.text, room.min(((b.w - 26.0) * 0.48).max(80.0)), &hits);
             let px = sx + sw + 12.0;
-            if mx - px > 40.0 { p.text(Face::Ui, size, px, y, &row.preview, pal.muted, mx - px); }
+            if mx - px > 40.0 {
+                let (text, hits) = preview();
+                draw_hit_text(p, &pal, Face::Ui, size, px, y, &text, pal.muted, mx - px, &hits);
+            }
         }
         return;
     }
@@ -697,6 +825,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
     super::senders::row_sender(p, cols, Rect::new(x, y1 - 10.0, mx - x - 4.0, 20.0), strong, m.text, &sender, sender_c, external, sender_look.high_contrast);
+    let right = geo.right - if more { 30.0 } else { 0.0 };
     // line 2: subject and the conversation's size
     let mut sx = right;
     if row.threads > 1 {
@@ -707,9 +836,16 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         p.text_center(Face::Ui, m.text_label, pill, &n, pal.muted);
         sx = pill.x - 6.0;
     }
-    p.text(strong, m.text, x, y2, &row.subject, pal.text, sx - x);
+    let (text, hits) = subject();
+    draw_hit_text(p, &pal, strong, m.text, x, y2, &text, pal.text, sx - x, &hits);
     // line 3: preview and the tags as chips (kit .chip: 20 px, radius 10, a 7 px dot and the name)
     let mut px = right;
+    if let Some(chip) = code {
+        p.rbox(chip, 9.0, pal.on);
+        p.text(Face::Semibold, m.text_small, chip.x + 8.0, chip.cy(), &row.code, pal.text, chip.w - 28.0);
+        p.icon(RowAction::CopyCode.icon(), 12.0, chip.right() - 11.0, chip.cy(), pal.muted);
+        px = chip.x - 6.0;
+    }
     for (c, name) in row.tags.iter().zip(&row.tag_names).take(3).rev() {
         let tw = p.measure(Face::Ui, 11.5, name).min(90.0);
         let w = 8.0 + 7.0 + 5.0 + tw + 8.0;
@@ -720,19 +856,50 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         p.text(Face::Ui, 11.5, chip.x + 20.0, chip.cy(), name, pal.muted, tw);
         px = chip.x - 6.0;
     }
-    if !row.code.is_empty() {
-        let w = p.measure(Face::Semibold, m.text_small, &row.code) + 12.0;
-        let chip = Rect::new(px - w, y3 - 9.0, w, 18.0);
-        p.rbox(chip, 9.0, pal.on);
-        p.text_center(Face::Semibold, m.text_small, chip, &row.code, pal.text);
-        px = chip.x - 6.0;
-    }
-    p.text(Face::Ui, 12.5, x, y3, &row.preview, pal.muted, px - x);
+    let (text, hits) = preview();
+    draw_hit_text(p, &pal, Face::Ui, 12.5, x, y3, &text, pal.muted, px - x, &hits);
 }
 
+fn match_text<'a>(text: &'a str, segments: Option<&[(String, bool)]>, subject: bool)
+    -> (std::borrow::Cow<'a, str>, Vec<std::ops::Range<usize>>) {
+    if let Some(segments) = segments.filter(|s| !s.is_empty() && !text.is_empty()) {
+        let mut shown = String::new();
+        let mut ranges = Vec::new();
+        for (part, marked) in segments {
+            let from = shown.len();
+            shown.push_str(&part.replace(['\r', '\n'], " "));
+            if *marked { ranges.push(from..shown.len()); }
+        }
+        return (shown.into(), ranges);
+    }
+    (text.into(), crate::search_ui::match_ranges(text, subject))
+}
+
+/// Keep the single shaped/elided line, overlaying only the matched glyphs in accent ink.
+pub(super) fn draw_hit_text(p: &mut Painter, pal: &Palette, face: Face, size: f32, x: f32, y: f32, text: &str, ink: Rgb, width: f32,
+                            hits: &[std::ops::Range<usize>]) -> f32 {
+    if hits.is_empty() || width <= 0.0 { return p.text(face, size, x, y, text, ink, width); }
+    let shown = p.elide(face, size, text, width);
+    let used = p.text(face, size, x, y, &shown, ink, width);
+    let prefix = if shown == text { shown.as_str() } else { shown.strip_suffix('…').unwrap_or_default() };
+    let stops = p.caret_stops(face, size, &shown);
+    for hit in hits.iter().take_while(|r| r.start < prefix.len()) {
+        let from = prefix[..hit.start].chars().count();
+        let to = prefix[..hit.end.min(prefix.len())].chars().count();
+        let (Some(&a), Some(&b)) = (stops.get(from), stops.get(to)) else { continue };
+        let clip = p.clip(Rect::new(x + a.min(b), y - size, (a - b).abs(), size * 2.0));
+        p.text(face, size, x, y, &shown, pal.accent, width);
+        p.restore(clip);
+    }
+    used
+}
 
 /// The star and the clip, right to left from `mx`; answers where they end.
 fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: f32) -> f32 {
+    if row.pinned {
+        p.icon(mdshared_ui::glyph::PIN, 13.0, mx - 6.0, y, pal.accent);
+        mx -= step;
+    }
     if row.flagged {
         p.icon(icons::STAR, 13.0, mx - 6.0, y, [0xc2, 0x8a, 0x00]);
         mx -= step;
@@ -991,6 +1158,26 @@ mod tests {
         let mut l = list(&[("Today", 3)], 600.0);
         assert!(l.toggle_check());
         assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// The keyboard's menu on the list targets the cursor row as a right press does: with A and B
+    /// checked and the cursor moved to an unchecked E, the menu acts on E alone, never on A and B.
+    #[test]
+    fn the_menu_key_targets_the_cursor_row_like_a_right_press() {
+        let mut l = list(&[("Today", 6)], 600.0);
+        l.click(0, Mods::default());
+        assert!(l.toggle_check());
+        l.key_cursor(Nav::Down);
+        l.toggle_check();
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0, 1]);
+        for _ in 0..3 { l.key_cursor(Nav::Down); }
+        assert_eq!(l.context_key(), Some(4));
+        assert_eq!(l.ctx_row(), Some(4), "E alone");
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0, 1], "the checks stay");
+        // on a checked row: the selection is the target
+        for _ in 0..3 { l.key_cursor(Nav::Up); }
+        assert_eq!(l.context_key(), Some(1));
+        assert_eq!(l.ctx_row(), None);
     }
 
     #[test]

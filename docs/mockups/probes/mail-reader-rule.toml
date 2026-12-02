@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "hover 1240 67", "tool more", "menu-pick Filter from", "sleep 0.6"]
+
+[[probe]]
+id = "reader.rule-presets"
+kind = "present"
+rect = [1030, 85, 1260, 190]
+token = "--popup"
+min = 2000

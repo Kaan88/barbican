@@ -238,6 +238,12 @@ impl Shell {
                 over(format!("verified-brand:{i}"), self.reader.card_brand_tips.get(&i)?.clone(), r)
             }
             Target::ListHead(p) => over(format!("head:{p:?}"), self.head_tip(p)?, self.head_rect(p)?),
+            Target::RowControl(i, action) => {
+                let row = self.mlist.rows.get(i)?;
+                let box_rect = self.mlist.row_rect(self.list_body(&f), i)?;
+                let rect = mlist::RowControls::load().rect_of(box_rect, &self.m, row, action)?;
+                over(format!("row:{i}:{action:?}"), action.label(row).into(), rect)
+            }
             Target::Comp(p) => {
                 let r = self.composer.as_ref()?.rect(p)?;
                 over(format!("comp:{p:?}"), self.comp_tip(p)?, r)

@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "sleep 0.8", "click 1255 63", "sleep 0.6"]
+
+[[probe]]
+id = "reader.more"
+kind = "present"
+rect = [1038, 95, 1260, 320]
+token = "--popup"
+min = 2000

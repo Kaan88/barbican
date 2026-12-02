@@ -61,7 +61,10 @@ pub enum Ask {
     SettingsReset,
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
-    Mail { ids: Vec<String>, action: String, generation: u64, card: bool },
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String> },
+    Phish { ids: Vec<String>, address: String, omitted: String },
+    BlockSender { id: String, sender: String, rule: Value },
+    ReplaceContact { name: String, address: String },
     /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
     /// deleting for good from then on. Asked only after the user's own act (the days set in
     /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
@@ -70,8 +73,7 @@ pub enum Ask {
 
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice {
-        use crate::ui::confirm::Choice::{Action, Cancel};
-        match self { Self::File(_) | Self::Mail { .. } => Action, _ => Cancel }
+        crate::ui::confirm::Choice::Cancel
     }
 }
 
@@ -508,14 +510,26 @@ impl Shell {
                 "Only messages saved in this file will be moved.".into(),
                 if *action == "archive" { "Archive" } else { "Move to Trash" },
             ),
-            Ask::Mail { ids, action, .. } => {
+            Ask::Mail { ids, action, permanent, .. } => {
                 let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
-                if action == "archive" {
+                if !permanent.is_empty() && permanent.len() != ids.len() {
+                    (format!("Delete {} for good and move {} to Trash?", permanent.len(), ids.len() - permanent.len()),
+                        "Messages deleted for good cannot be restored.".into(), "Delete messages")
+                } else if !permanent.is_empty() {
+                    (format!("Delete {what} for good?"), "This cannot be undone.".into(), "Delete for good")
+                } else if action == "archive" {
                     (format!("Archive {what}?"), "You can find archived messages in Archive.".into(), "Archive")
                 } else {
                     (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
                 }
             }
+            Ask::Phish { ids, address, omitted } => ("Report phishing?".into(),
+                format!("{}\nUndo cannot recall reports already sent. {omitted}",
+                    crate::phishflow::confirm_text(address, ids.len())), "Report phishing"),
+            Ask::BlockSender { sender, .. } => (format!("Block {sender}?"),
+                "Future messages from this sender will go to Junk.".into(), "Block sender"),
+            Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
+                "Unsaved changes to that contact will be lost.".into(), "Discard"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
     }
@@ -569,9 +583,19 @@ impl Shell {
             Ask::SettingsReset => self.settings_reset(cx),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
-            Ask::Mail { ids, action, generation, card } => {
+            Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),
+            Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
+            Ask::ReplaceContact { name, address } => self.open_sender_contact(&name, &address),
+            Ask::Mail { ids, action, generation, card, permanent } => {
                 let ids = (generation == mail::list_generation())
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
+                let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };
+                let ids = ids.filter(|ids| {
+                    let now: HashSet<_> = mail::role_groups(folder, ids).into_iter()
+                        .filter(|(role, _)| action == "delete" && mail::delete_destroys(role))
+                        .flat_map(|(_, ids)| ids).collect();
+                    now.len() == permanent.len() && permanent.iter().all(|id| now.contains(id))
+                });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
                     Some(ids) => self.act_with_confirm(cx, ids, &action, true),

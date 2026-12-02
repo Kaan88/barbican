@@ -756,7 +756,7 @@ fn load_parts(parts: &[&str], c: &jmap::Client, srv: &crate::server_settings::Sh
     k.error.is_empty()
 }
 
-fn server_queue(job: Box<dyn FnOnce() + Send>) {
+pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
     static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
     let q = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();

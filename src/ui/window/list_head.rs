@@ -187,7 +187,11 @@ impl Shell {
             }
             HeadPart::SelMore => {
                 let ids = self.targets(true);
-                let items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| Item::new(Pick::Do(self.sel_cmd(*a, &ids)), a.label()).icon(a.icon())).collect();
+                let mut items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| Item::new(Pick::Do(self.sel_cmd(*a, &ids)), a.label()).icon(a.icon())).collect();
+                // as the list's own menu: only once a report address is set (Settings > Security)
+                if self.demo || crate::phish::setup_cached().is_some() {
+                    items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
+                }
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
                 self.head_menu = Some(part);
             }
@@ -330,13 +334,13 @@ impl Shell {
         // the buttons that fit; the rest go into a "..." menu at the end
         let room = clear.x - SEL_GAP - x;
         let slots = ((room / (BTN + SEL_GAP)).floor().max(0.0)) as usize;
-        let shown = if slots >= SelAct::ALL.len() { SelAct::ALL.len() } else { slots.saturating_sub(1) };
+        let shown = slots.saturating_sub(1).min(SelAct::ALL.len());
         self.sel_hidden = SelAct::ALL[shown..].to_vec();
         for a in &SelAct::ALL[..shown] {
             self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::Sel(*a), a.icon());
             x += BTN + SEL_GAP;
         }
-        if !self.sel_hidden.is_empty() && slots >= 1 {
+        if slots >= 1 {
             self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::SelMore, icons::MORE);
         }
         self.part_fill(p, clear, HeadPart::Clear);

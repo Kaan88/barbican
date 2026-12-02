@@ -427,7 +427,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 25] = [
+pub const NOT_APPLICABLE: [(&str, &str); 21] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -444,15 +444,11 @@ pub const NOT_APPLICABLE: [(&str, &str); 25] = [
     ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
     ("showSharedMailAccounts", "shared mailboxes are not listed in the sidebar yet"),
     ("compactSharedMailboxes", "shared mailboxes are not listed in the sidebar yet"),
-    ("hoverActions", "the message list has no hover buttons yet"),
-    ("hoverActionsMode", "the message list has no hover buttons yet"),
-    ("hoverActionsCorner", "the message list has no hover buttons yet"),
     // v28-settings: rows that showed a choice and changed nothing
     ("interfaceLayout", "nothing moves with it here; its one effect, Bulwark's unread-first Inbox, is the Inbox type row"),
     ("visualAlerts", "no visual alert is built (no flashing title, no reminder that stays)"),
     ("focusRing", "the focus outline is the toolkit's, shown while the keyboard is used; it has no setting yet"),
     ("largeTargets", "control sizes are fixed by the toolkit; there is no larger set yet"),
-    ("showRowActionButton", "message rows have no actions button yet"),
     // contacts_x keeps the directory's reader (RFC 9670 principals) for when the list is built
     ("showContactsDirectory", "the Contacts view has no Directory list yet (parity N-002, waiting for the owner)"),
 ];
@@ -683,8 +679,8 @@ fn tidy(rows: Vec<SettingRow>) -> Vec<SettingRow> {
     clean
 }
 
-/// Bulwark ALL_HOVER_ACTIONS that mdmail's rows can run (the tag picker needs a menu).
-pub const HOVER_ACTIONS: [(&str, &str); 5] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read"), ("archive", "Archive"), ("spam", "Spam")];
+/// Bulwark's configurable row actions, in their settings order.
+pub const HOVER_ACTIONS: [(&str, &str); 6] = [("delete", "Delete"), ("star", "Star"), ("markRead", "Mark as read or unread"), ("archive", "Archive"), ("tag", "Tag"), ("spam", "Spam")];
 
 impl Account {
     pub fn from_client(c: Option<&crate::jmap::Client>) -> Self {
@@ -1044,6 +1040,20 @@ impl Settings {
                 // About > Fix problems > Refresh cached data (Bulwark clearCachedData, S-keyless-063)
                 "info" if label == "Refresh cached data" => out.push(text("button", "cache.refresh", label,
                     "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh")),
+                "info" if label == "Hover and swipe actions" => {
+                    out.push(row("section", "", "Message row hover actions", "Choose the quick actions shown when you point at a row."));
+                    let active = self.hover_actions();
+                    for (key, name) in HOVER_ACTIONS {
+                        out.push(toggle(&format!("hoverAction:{key}"), name, "", active.iter().any(|a| a == key)));
+                    }
+                    let mode = self.str("hoverActionsMode", "inline");
+                    out.push(select("hoverActionsMode", "Action placement", "", &["In the row", "Floating in a corner"], i32::from(mode == "floating")));
+                    if mode == "floating" {
+                        let corner = self.str("hoverActionsCorner", "top-right");
+                        let index = ["top-right", "top-left", "bottom-right", "bottom-left"].iter().position(|s| *s == corner).unwrap_or(0);
+                        out.push(select("hoverActionsCorner", "Floating corner", "", &["Top right", "Top left", "Bottom right", "Bottom left"], index as i32));
+                    }
+                }
                 // Calendar > Working days (Bulwark calendarWorkingDays: 0 = Sunday .. 6 = Saturday)
                 "info" if label == "Working days" => {
                     out.push(row("section", "", label, desc));
@@ -1357,10 +1367,7 @@ impl Settings {
 
     /// Bulwark hoverActions (default delete, star, markRead, archive).
     pub fn hover_actions(&self) -> Vec<String> {
-        match self.prefs.get("hoverActions").and_then(|v| v.as_array()) {
-            Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-            None => ["delete", "star", "markRead", "archive"].iter().map(|s| s.to_string()).collect(),
-        }
+        hover_actions_from(self.prefs.get("hoverActions")).into_iter().map(String::from).collect()
     }
 
     /// Bulwark calendarWorkingDays (default Monday to Friday).
@@ -1398,6 +1405,13 @@ impl Settings {
             }
         }
         Value::Null
+    }
+}
+
+pub(crate) fn hover_actions_from(value: Option<&Value>) -> Vec<&str> {
+    match value.and_then(Value::as_array) {
+        Some(actions) => actions.iter().filter_map(Value::as_str).collect(),
+        None => vec!["delete", "star", "markRead", "archive"],
     }
 }
 

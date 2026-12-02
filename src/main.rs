@@ -402,7 +402,17 @@ pub(crate) fn prepare_message_body(m: &Value) -> Prepared {
     let (html, text) = body_text(m);
     let is_html = m["htmlBody"].as_array().map(|a| a.iter().any(|p| p["type"] == "text/html")).unwrap_or(false);
     // a draft's marks (the composer's own comments) are not part of what is shown
-    let html = (is_html && !html.is_empty()).then(|| rte::html::without_marks(&html));
+    let mut html = (is_html && !html.is_empty()).then(|| rte::html::without_marks(&html));
+    let mut text = text;
+    if m["_tnefBody"].is_object() && !tnef::has_real_html_body(m) {
+        if let Some(body) = m["_tnefBody"]["html"].as_str() {
+            html = Some(body.to_string());
+            text = html_to_text(body);
+        } else if let Some(body) = m["_tnefBody"]["text"].as_str() {
+            html = None;
+            text = body.to_string();
+        }
+    }
     let remote = html.as_deref().is_some_and(has_remote_images);
     let sanitized = html.as_deref().map(|h| mailview::sanitize_mail_html_opts(h, false)).unwrap_or_default();
     Prepared { html, text, remote, sanitized }

@@ -54,6 +54,15 @@ pub enum Cmd {
     /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
     ManageTags,
     Phish,
+    Source,
+    ForwardAttachment,
+    Files(Option<usize>),
+    SaveFile(Value, String, bool, Option<String>),
+    Rules,
+    RuleFolders(&'static str),
+    SaveRule(Value),
+    BlockSender,
+    AddSender,
     DownloadAll,
     /// Save the open message as .eml, then what Settings > Files > After export says.
     SaveEml,
@@ -108,6 +117,8 @@ pub struct Rx {
     pub web_focus: bool,
     /// The messages the open mail menu acts on.
     pub menu_for: Vec<String>,
+    pub pressed_row: Option<String>,
+    pub reader_fixture: bool,
     pub copy_anchor: (f32, f32),
     pub place: Option<Place>,
     /// The picker's row under the pointer.
@@ -167,6 +178,11 @@ impl Shell {
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
+            WebEvent::CopyCode(n, text) => {
+                if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
+                    self.copy_code_block(cx, &text);
+                }
+            }
             // a conversation's page passes the wheel on: the pane scrolls
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
             WebEvent::Height(..) => {}
@@ -330,7 +346,7 @@ impl Shell {
         let links_off = actions::links_off_at_open(&m, carried);
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(false, &m);
-        let atts = m["attachments"].as_array().cloned().unwrap_or_default();
+        let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
         let has_html = prepared.html.is_some();
         crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
         self.rx.msg = Some(m.clone());
@@ -497,14 +513,11 @@ impl Shell {
                     crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
                 });
             }
-            ("phish", "confirm") => {
-                let setup = crate::phish::setup_from_settings();
-                self.on_server(&id, Banner::Phishing, "Reported as phishing.", move |c, m| {
-                    let s = setup.ok_or("Phishing reports are not set up (Settings > Mail).")?;
-                    crate::phish::report(c, m, &s).map_err(|e| match e { crate::phish::Failure::NotReported(e) | crate::phish::Failure::NotMoved(e) => e })
-                });
-            }
+            ("phish", "confirm") => self.ask_phishing(cx, vec![id.clone()]),
             ("phish", _) => step(Banner::Phishing, Step::Idle),
+            ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".into() }; }
+            ("source", "save") => self.save_eml(cx),
+            ("source", "close") => { self.close_reader_source(cx); }
             ("trunc", "full") => self.load_full(cx, &id),
             _ => self.status = format!("{label}: not available here."),
         }
@@ -520,8 +533,6 @@ impl Shell {
             // a finished unsubscribe is said as a toast: its banner is gone
             if matches!(b, Banner::Unsubscribe) { self.status = format!("{done} (Demo: nothing was sent.)"); }
             self.rx.last.push_str(" (demo)");
-            // the demo's report applies the local move, so it can be seen
-            if matches!(b, Banner::Phishing) && matches!(self.session, Session::Demo { .. }) { self.phishing_done_demo(id); }
             return;
         };
         // an invitation is answered, removed or applied as the login it came to (a unified row
@@ -536,41 +547,12 @@ impl Shell {
                 if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone(); }
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
                 let open = crate::reader::set_banner_step(&id, b, s);
-                // the report moved the message to Junk on the server: this side follows
-                if ok && matches!(b, Banner::Phishing) { sh.phishing_done(cx, &id); }
                 // an answer, a removal or an applied proposal changed the calendar: the open
                 // calendar and the reminders read it again
                 if ok && matches!(b, Banner::Invite) { sh.calendar_changed(cx); }
                 if open { sh.refresh_banners(); cx.request_redraw_all(); }
             });
         });
-    }
-
-    /// The phishing report went through (the server marked the message and moved it to Junk): its
-    /// links go off in the open page, and the list and the counts follow the move.
-    fn phishing_done(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        self.phishing_applied(id);
-        self.folders_changed(cx);
-        self.reload_folders();
-        self.sync_list();
-    }
-
-    /// The demo's report: the same local steps; the folder counts reach the tree after the
-    /// banner's call (it has no `Cx`).
-    fn phishing_done_demo(&mut self, id: &str) {
-        self.phishing_applied(id);
-        post::hop(|sh, cx| { sh.folders_changed(cx); cx.request_redraw_all(); });
-    }
-
-    fn phishing_applied(&mut self, id: &str) {
-        let moved = actions::phishing_local(id, self.open.as_deref().unwrap_or(""));
-        self.mlist.rebuild(mail::list_rows());
-        if crate::reader::phishing_reported(id) {
-            if let Some(head) = self.reader.head.as_mut() { head.avatar_sender.junk = true; }
-            crate::links_off_now();
-            if self.reader.html { self.show_page(); }
-        }
-        self.rx.last.push_str(if moved { " (moved to Spam)" } else { " (marked; already in Spam)" });
     }
 
     /// The header's "Unsubscribe" link: the confirm step (what goes where) shows as a banner.
@@ -599,8 +581,10 @@ impl Shell {
 
     /// "Load full message": the body again, its links kept off when they were.
     fn load_full(&mut self, _cx: &mut Cx<'_, Msg>, id: &str) {
-        let Session::Live { client, .. } = &self.session else { return };
-        let (c, id, m) = (client.clone(), id.to_string(), self.rx.msg.clone().unwrap_or_default());
+        if !matches!(self.session, Session::Live { .. }) { return; }
+        // the message's own login and account (`row_client`): its id means nothing in another
+        let Some(c) = self.reader_client() else { return };
+        let (id, m) = (id.to_string(), self.rx.msg.clone().unwrap_or_default());
         crate::reader::set_banner_step(&id, Banner::FullBody, Step::Busy);
         let off = crate::current_state().is_some_and(|s| s.3);
         std::thread::spawn(move || {
@@ -612,7 +596,7 @@ impl Shell {
                         crate::reader::full_body_loaded(&c, &id, full.clone(), prepared.clone());
                         // only the body is replaced: the thread, the banners and their steps stay
                         let allow = crate::current_state().is_some_and(|s| s.2);
-                        let atts = full["attachments"].as_array().cloned().unwrap_or_default();
+                        let atts = crate::tnef::shown_attachments(&full).as_array().cloned().unwrap_or_default();
                         let full = Arc::new(full);
                         crate::set_current(Some(crate::current_for(prepared, allow, off)), Some((full.clone(), atts)));
                         sh.rx.msg = Some(full);
@@ -654,26 +638,25 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
         if ids.is_empty() { return false; }
+        // a unified-inbox row of another signed-in login: the write goes through the active
+        // login, where its bare id is some other message of this account. Refused, never sent.
+        if let Session::Live { user, .. } = &self.session {
+            if super::reader_actions::other_login_rows(&ids, user) {
+                self.status = super::reader_actions::OTHER_LOGIN.into();
+                cx.request_redraw_all();
+                return false;
+            }
+        }
         let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam)
         let open = self.reader.guard.current().unwrap_or("").to_string();
         let groups = mail::role_groups(&folder, &ids);
-        let permanent = action == "delete" && groups.iter().any(|(role, _)| mail::delete_destroys(role));
-        if permanent && confirmed {
-            self.status = "The messages changed. Review the selection and try again.".into();
-            cx.request_redraw_all();
-            return false;
-        }
-        if let Err(q) = mail::confirm_groups(&groups, action) {
-            self.rx.last = format!("asked: {q}");
-            self.status = q;
-            cx.request_redraw_all();
-            return false;
-        }
-        if !permanent && !confirmed && mail::ordinary_action_asks(action, ids.len()) {
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: action.into(), generation: mail::list_generation(), card: folder == mail::CONV });
+        let permanent: Vec<_> = groups.iter().filter(|(role, _)| action == "delete" && mail::delete_destroys(role))
+            .flat_map(|(_, ids)| ids.iter().cloned()).collect();
+        if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: action.into(), generation: mail::list_generation(), card: folder == mail::CONV, permanent });
             cx.request_redraw_all();
             return false;
         }
@@ -746,6 +729,7 @@ impl Shell {
     }
 
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
+        if self.demo && matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
         self.mlist.rebuild(mail::list_rows());
         self.folders_changed(cx);
         if plan.close_reader {
@@ -902,12 +886,18 @@ impl Shell {
         if mark_sep { mark = mark.sep(); }
         items.push(mark.into());
         items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
+        if one && self.draft_is_ours(&ids[0]) {
+            let (key, label) = if first["keywords"]["$pinned"] == true { ("unpin", "Unpin") } else { ("pin", "Pin") };
+            items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).into());
+        }
         items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
         items.push(Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG).into());
         items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").into());
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").danger());
-        if one && !from_list { items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into()); }
+        if !from_list || self.demo || crate::phish::setup_cached().is_some() {
+            items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into());
+        }
         // "Find emails from <sender>": the search box with from:
         if let Some(addr) = first["from"][0]["email"].as_str().filter(|_| one) {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
@@ -927,11 +917,32 @@ impl Shell {
             Item::new(d(Cmd::Tag), "&Tag\u{2026}").icon(icons::TAG),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
-        // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file
-        if self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
-            items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).sep());
+        if let Some(id) = ids.first().filter(|id| self.draft_is_ours(id)) {
+            let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
+            items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
+                if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN));
         }
-        if self.reader.atts.len() > 1 {
+        // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file, read
+        // through its own login and account (not offered when that login is not connected)
+        let reachable = self.demo || self.reader_client().is_some();
+        if reachable && self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
+            items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep());
+            items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD));
+            items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD));
+            if self.can_reader_files() {
+                items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER));
+            }
+        }
+        let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));
+        if can_rules && ids.first().is_some_and(|id| self.draft_is_ours(id))
+            && (self.demo || crate::reader::rule_subject().is_some_and(|s| !s.senders.is_empty())) {
+            items.push(Item::new(d(Cmd::Rules), "Filter from this message…").icon(icons::TAG).sep());
+            items.push(Item::new(d(Cmd::BlockSender), "Block sender…").icon(icons::SPAM));
+        }
+        if self.rx.msg.as_ref().is_some_and(|m| m["from"][0]["email"].as_str().is_some_and(crate::reader::valid_email)) {
+            items.push(Item::new(d(Cmd::AddSender), "Add sender to contacts").icon(icons::USER));
+        }
+        if reachable && self.reader.atts.len() > 1 {
             let mut all = Item::new(d(Cmd::DownloadAll), "&Download all attachments").icon(mdshared_ui::glyph::DOWNLOAD);
             if items.len() == 3 { all = all.sep(); }
             items.push(all);
@@ -1040,6 +1051,7 @@ impl Shell {
         // counts): a row that went while the menu was up is not replaced by the selection
         let open = self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from));
         let live = still_here(&ids, |i| mail::email(i).is_some() || open.as_deref() == Some(i));
+        let reader_id = ids.first().map(String::as_str).unwrap_or_default();
         match c {
             Cmd::Compose(k) => match live {
                 Some(l) => self.compose_for(cx, k, l.into_iter().next()),
@@ -1060,15 +1072,17 @@ impl Shell {
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; let fl = self.reader.guard.current() != l.first().map(String::as_str); self.tag_menu_ids(cx, l, fl, p); } }
-            // the report's question is the open message's banner: only for the message the menu
-            // was opened on, and only while it is the open one
-            Cmd::Phish => match phish_target(live.as_deref(), self.reader.guard.current()) {
-                Ok(()) => match crate::reader::ask_phishing() {
-                    Ok(()) => { self.refresh_banners(); }
-                    Err(e) => self.status = e,
-                },
-                Err(e) => self.status = e.into(),
-            },
+            Cmd::Phish => self.ask_phishing(cx, ids),
+            Cmd::Source if self.reader.guard.is_open(reader_id) && self.close_reader_source(cx) => {}
+            Cmd::Source => self.reader_source(cx, reader_id),
+            Cmd::ForwardAttachment => self.forward_attachment(cx, reader_id),
+            Cmd::Files(index) => self.reader_files(cx, reader_id, index),
+            Cmd::SaveFile(file, account, draft, parent) => self.reader_save_file(reader_id, file, account, draft, parent),
+            Cmd::Rules => self.reader_rules(cx, reader_id, None),
+            Cmd::RuleFolders(kind) => self.reader_rules(cx, reader_id, Some(kind)),
+            Cmd::SaveRule(rule) => self.save_reader_rule(cx, reader_id, rule),
+            Cmd::BlockSender => self.ask_block_sender(cx, reader_id),
+            Cmd::AddSender => self.add_message_sender(cx, reader_id),
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::SaveEml => self.save_eml(cx),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
@@ -1406,10 +1420,16 @@ impl Shell {
             Part::AttMore(i) => {
                 let r = self.reader.part_rect(Part::AttMore(i)).unwrap_or_default();
                 let i = i as usize;
-                let items = vec![
+                // read through the open message's own login and account: nothing to offer when
+                // that login is not connected here
+                if !self.demo && self.reader_client().is_none() { return; }
+                let mut items = vec![
                     Item::new(Pick::Do(Cmd::OpenAtt(i)), "&Open").icon(icons::MORE),
                     Item::new(Pick::Do(Cmd::SaveAtt(i)), "&Save as...").icon(mdshared_ui::glyph::DOWNLOAD),
                 ];
+                if self.can_reader_files() {
+                    items.push(Item::new(Pick::Do(Cmd::Files(Some(i))), "Save to Files…").icon(icons::FOLDER));
+                }
                 let ids = self.targets(false);
                 self.mail_menu(cx, (r.x, r.bottom()), ids, items);
             }
@@ -1432,10 +1452,10 @@ impl Shell {
 
     // ---------------- attachments ----------------
 
-    fn att_value(&self, i: usize) -> Option<Value> {
+    pub(super) fn att_value(&self, i: usize) -> Option<Value> {
         let a = self.reader.atts.get(i)?;
         let m = self.rx.msg.as_ref()?;
-        Some(m["attachments"].get(a.index)?.clone())
+        Some(crate::tnef::shown_attachments(m).get(a.index)?.clone())
     }
 
     /// The bytes of attachment `a`: the demo's own, or a download (blocking: a worker).
@@ -1476,8 +1496,9 @@ impl Shell {
             Ok(path)
         };
         match &self.session {
-            Session::Live { client, .. } => {
-                let c = client.clone();
+            Session::Live { .. } => {
+                // through the open message's own login and account
+                let Some(c) = self.reader_client() else { self.status = format!("Could not open {name}: that account is not connected."); return cx.request_redraw_all(); };
                 std::thread::spawn(move || {
                     let res = Self::att_bytes(Some(&c), &a).and_then(|b| write(b, &name));
                     post::hop(move |sh, cx| {
@@ -1511,7 +1532,9 @@ impl Shell {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
         let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
         let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.rx.last = "save cancelled".into(); return };
-        let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+        // through the open message's own login and account
+        let c = match &self.session { Session::Live { .. } => self.reader_client(), _ => None };
+        if c.is_none() && matches!(self.session, Session::Live { .. }) { self.status = format!("Could not save {name}: that account is not connected."); return cx.request_redraw_all(); }
         std::thread::spawn(move || {
             let res = Self::att_bytes(c.as_deref(), &a).and_then(|b| crate::platform::save_from_internet(&path, &b).map_err(|e| e.to_string()));
             post::hop(move |sh, cx| {
@@ -1550,11 +1573,13 @@ impl Shell {
             cx.request_redraw_all();
         };
         match &self.session {
-            Session::Live { client, .. } => {
-                let (c, blob) = (client.clone(), m["blobId"].as_str().unwrap_or("").to_string());
+            Session::Live { .. } => {
+                let Some(c) = self.reader_client() else { return done(self, cx, Err("that account is not connected".into())) };
+                let blob = m["blobId"].as_str().unwrap_or("").to_string();
                 let to = path.clone();
+                let raw = crate::reader::source_raw();
                 std::thread::spawn(move || {
-                    let res = c.download(&blob, &name, "message/rfc822").map_err(|e| e.to_string())
+                    let res = raw.map_or_else(|| c.download(&blob, &name, "message/rfc822").map(Arc::new), Ok)
                         .and_then(|b| crate::platform::save_from_internet(&to, &b).map_err(|e| e.to_string()));
                     post::hop(move |sh, cx| done(sh, cx, res));
                 });
@@ -1570,12 +1595,12 @@ impl Shell {
 
     fn download_all(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(m) = self.rx.msg.clone() else { return };
-        let atts: Vec<Value> = self.reader.atts.iter().filter_map(|a| m["attachments"].get(a.index).cloned()).collect();
+        let atts: Vec<Value> = self.reader.atts.iter().filter_map(|a| crate::tnef::shown_attachments(&m).get(a.index).cloned()).collect();
         let name = crate::reader::bundle_name(m["subject"].as_str().unwrap_or(""));
         let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { self.rx.last = "save cancelled".into(); return };
         match &self.session {
-            Session::Live { client, .. } => {
-                let c = client.clone();
+            Session::Live { .. } => {
+                let Some(c) = self.reader_client() else { self.status = "Nothing could be downloaded: that account is not connected.".into(); return cx.request_redraw_all(); };
                 std::thread::spawn(move || {
                     let said = crate::reader::download_all_to(&c, &atts, &path);
                     post::hop(move |sh, cx| { sh.rx.last = format!("download all: {said}"); sh.status = said; cx.request_redraw_all(); });
@@ -1596,11 +1621,12 @@ impl Shell {
         let login = self.login_key();
         let Some(m) = self.rx.msg.clone() else { return };
         for a in self.reader.atts.clone() {
-            let Some(v) = m["attachments"].get(a.index).cloned() else { continue };
+            let Some(v) = crate::tnef::shown_attachments(&m).get(a.index).cloned() else { continue };
             if !self.rx.thumbs.want(&login, &v, on) { continue; }
             match &self.session {
-                Session::Live { client, .. } => {
-                    let (c, login) = (client.clone(), login.clone());
+                Session::Live { .. } => {
+                    let Some(c) = self.reader_client() else { continue };
+                    let login = login.clone();
                     std::thread::spawn(move || {
                         let r = crate::attachments::fetch_thumb(&c, &a.blob, &a.name, &a.mime);
                         post::hop(move |sh, cx| { sh.thumb_landed(&login, &a.blob, r); cx.request_redraw_all(); });
@@ -1688,6 +1714,17 @@ impl Shell {
         let mut args = rest.split_whitespace();
         Some(match cmd {
             "reader" => self.reader_probe(cx).to_string(),
+            "reader-pref" if self.demo => {
+                match rest {
+                    "showRowActionButton on" | "showRowActionButton off" => {
+                        settings::Settings::put("showRowActionButton", Some(json!(rest.ends_with("on"))));
+                    }
+                    "fixture on" => self.rx.reader_fixture = true,
+                    _ => return Some("usage: reader-pref showRowActionButton on|off | fixture on".into()),
+                }
+                cx.request_redraw_all();
+                "ok".into()
+            }
             "act" => {
                 let action = args.next().unwrap_or("");
                 let ids: Vec<String> = args.map(String::from).collect();
@@ -1892,7 +1929,7 @@ mod body_menu_target_tests {
 
 /// The demo's message as a small .eml (it has no server copy): its sender, recipients, subject
 /// and date, and its text or preview.
-fn demo_eml(m: &Value) -> String {
+pub(super) fn demo_eml(m: &Value) -> String {
     let addrs = |k: &str| m[k].as_array().map(|a| a.iter().filter_map(|x| x["email"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     let text = m["bodyValues"].as_object().and_then(|b| b.values().next()).and_then(|v| v["value"].as_str())
         .or_else(|| m["preview"].as_str()).unwrap_or("");

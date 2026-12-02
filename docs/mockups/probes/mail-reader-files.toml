@@ -1,0 +1,10 @@
+mock = "mail-3pane"
+theme = "dark"
+steps = ["open 0", "hover 1240 67", "tool more", "menu-pick Save to Files", "sleep 0.6"]
+
+[[probe]]
+id = "reader.files-folder-menu"
+kind = "present"
+rect = [1055, 85, 1260, 149]
+token = "--popup"
+min = 1000

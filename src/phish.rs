@@ -325,10 +325,10 @@ pub fn report(c: &crate::jmap::Client, m: &Value, setup: &Setup) -> Result<(), F
     let id = crate::unified::real_id(m["id"].as_str().unwrap_or("")).to_string();
     let junk = c.role_ids().map_err(Failure::NotMoved)?.get("junk").cloned().ok_or_else(|| Failure::NotMoved("This account has no Junk folder.".into()))?;
     let r = c.call(move_call(&c.account, &id, &junk)).map_err(Failure::NotMoved)?;
-    match r[0][1]["notUpdated"].get(&id).filter(|e| !e.is_null()) {
-        Some(e) => Err(Failure::NotMoved(crate::jmap::set_error(e))),
-        None => Ok(()),
-    }
+    let Some(reply) = r.first() else { return Err(Failure::NotMoved("No server response.".into())); };
+    if reply[0] == "error" { return Err(Failure::NotMoved(crate::jmap::method_error(&reply[1]))); }
+    if reply[1]["updated"].get(&id).is_some() { return Ok(()); }
+    Err(Failure::NotMoved(crate::jmap::set_error(&reply[1]["notUpdated"][&id])))
 }
 
 fn send(c: &crate::jmap::Client, m: &Value, setup: &Setup) -> Result<(), String> {

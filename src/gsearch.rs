@@ -494,6 +494,7 @@ pub fn search_mail(c: &crate::jmap::Client, p: &Parsed, roles: &std::collections
         ["Email/get", {"accountId": c.account, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
             "properties": ["id", "subject", "from", "receivedAt", "mailboxIds", "preview"]}, "g"]
     ]))?;
+    provider_replies(&r)?;
     Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default().iter().map(|m| {
         let folder = hit_folder(m, prefer);
         let from = crate::mail::sender(m);
@@ -519,6 +520,22 @@ fn card_values(c: &Value, map: &str, field: &str) -> Vec<String> {
     c[map].as_object().map(|o| o.values().filter_map(|v| v[field].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+fn provider_replies(r: &[Value]) -> Result<(), String> {
+    if let Some(error) = r.iter().find(|reply| reply[0] == "error") { return Err(crate::jmap::method_error(&error[1])); }
+    if r.len() < 2 { return Err("Incomplete search response.".into()); }
+    Ok(())
+}
+
+pub fn contact_hit(card: &Value) -> Option<Hit> {
+    if card["kind"] == "group" { return None; }
+    let name = card_name(card);
+    let email = card_values(card, "emails", "address").into_iter().next().unwrap_or_default();
+    let title = if name.is_empty() { email.clone() } else { name };
+    Some(Hit { kind: Scope::Contacts, id: card["id"].as_str()?.into(),
+        subtitle: if email != title { email } else { String::new() }, title,
+        date: card["updated"].as_str().unwrap_or("").into(), place: String::new() })
+}
+
 /// Contacts the server finds for the text (ContactCard/query `text`, RFC 9610), narrowed to
 /// cards whose name, address, company, phone or nickname has every term.
 pub fn search_contacts(c: &crate::jmap::Client, p: &Parsed) -> Result<Vec<Hit>, String> {
@@ -529,19 +546,25 @@ pub fn search_contacts(c: &crate::jmap::Client, p: &Parsed) -> Result<Vec<Hit>, 
         ["ContactCard/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "ContactCard/query", "path": "/ids"},
             "properties": ["id", "name", "emails", "organizations", "phones", "nicknames", "kind", "updated"]}, "g"]
     ]))?;
-    Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default().iter().filter(|card| card["kind"] != "group").map(|card| {
-        let name = card_name(card);
-        let email = card_values(card, "emails", "address").into_iter().next().unwrap_or_default();
-        let title = if name.is_empty() { email.clone() } else { name.clone() };
-        Hit {
-            kind: Scope::Contacts,
-            id: card["id"].as_str().unwrap_or("").into(),
-            subtitle: if email != title { email } else { String::new() },
-            title,
-            date: card["updated"].as_str().unwrap_or("").into(),
-            place: String::new(),
-        }
-    }).collect())
+    provider_replies(&r)?;
+    Ok(r[1][1]["list"].as_array().into_iter().flatten().filter_map(contact_hit).collect())
+}
+
+pub fn event_hit(e: &Value) -> Option<Hit> {
+    if e["@type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("task")) { return None; }
+    let start = e["start"].as_str().unwrap_or_default();
+    let loc = e["locations"].as_object().and_then(|o| o.values().next()).and_then(|l| l["name"].as_str()).unwrap_or("");
+    let when = start.get(..19).and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S").ok())
+        .map(|d| d.format("%a %d %b %Y %H:%M").to_string()).unwrap_or_default();
+    let recurring = e["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty());
+    Some(Hit {
+        kind: Scope::Calendar,
+        id: e["id"].as_str()?.into(),
+        title: e["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no title)").into(),
+        subtitle: [when.as_str(), loc, if recurring { "Recurring" } else { "" }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+        date: start.into(),
+        place: start.get(..10).unwrap_or("").into(),
+    })
 }
 
 /// Events the server finds (CalendarEvent/query `text`), newest first.
@@ -554,25 +577,13 @@ pub fn search_events(c: &crate::jmap::Client, p: &Parsed) -> Result<Vec<Hit>, St
         ["CalendarEvent/query", {"accountId": acc, "filter": and_all(conds), "sort": [{"property": "start", "isAscending": false}], "limit": REMOTE_LIMIT}, "q"],
         ["CalendarEvent/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"}}, "g"]
     ]))?;
+    provider_replies(&r)?;
     let mut seen = std::collections::HashSet::new();
     Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default().iter()
         .filter(|e| !e["@type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("task")))
         // a series once, not per occurrence
         .filter(|e| e["uid"].as_str().is_none_or(|u| seen.insert(u.to_string())))
-        .map(|e| {
-            let start = e["start"].as_str().unwrap_or("").to_string();
-            let loc = e["locations"].as_object().and_then(|o| o.values().next()).and_then(|l| l["name"].as_str()).unwrap_or("");
-            let when = chrono::NaiveDateTime::parse_from_str(&start[..start.len().min(19)], "%Y-%m-%dT%H:%M:%S").map(|d| d.format("%a %d %b %Y %H:%M").to_string()).unwrap_or_default();
-            let recurring = e["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty());
-            Hit {
-                kind: Scope::Calendar,
-                id: e["id"].as_str().unwrap_or("").into(),
-                title: e["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no title)").into(),
-                subtitle: [when.as_str(), loc, if recurring { "Recurring" } else { "" }].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
-                date: start.clone(),
-                place: start.get(..10).unwrap_or("").into(),
-            }
-        }).collect())
+        .filter_map(event_hit).collect())
 }
 
 /// Files have no usable server search, so the listing is filtered here (providers/files.ts):
