@@ -21,6 +21,7 @@ use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::link;
 use mdshared_ui::pane;
 use mdshared_ui::picture::Picture;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
@@ -1234,9 +1235,15 @@ impl Page {
             let clickable = l.act == "mail" || l.act == "url";
             let copy = matches!(l.act.as_str(), "mail" | "tel");
             let vw = rr.right() - tx - if copy { 38.0 } else { 14.0 };
-            let vc = if clickable && self.hover == Some(Hit::WriteLine(i)) { pal.text } else if clickable { pal.accent } else { ink };
-            for (j, line) in l.value.lines().enumerate() {
-                p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, vc, vw);
+            if clickable {
+                // an address or a site: the toolkit's link (the accent, underlined under the
+                // pointer, deeper while pressed: the mockups' `.link`), one line
+                let look = link::Look { hovered: self.hover == Some(Hit::WriteLine(i)), pressed: self.pressed == Some(Hit::WriteLine(i)), ..Default::default() };
+                link::draw_link(p, &pal, Rect::new(tx, rr.y + 17.0 - link::LINK_H / 2.0, vw.max(0.0), link::LINK_H), l.value.lines().next().unwrap_or(""), look);
+            } else {
+                for (j, line) in l.value.lines().enumerate() {
+                    p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, ink, vw);
+                }
             }
             if l.section == "DATES" && !l.label.is_empty() { p.text_right(Face::Ui, small, rr.right() - 14.0, rr.y + 17.0, &l.label, pal.muted); }
             if clickable { self.hits.push((Hit::WriteLine(i), Rect::new(tx, rr.y + 4.0, vw, 26.0))); }
