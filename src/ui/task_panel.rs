@@ -4,6 +4,7 @@
 //! against the last one written, so only what changed is sent. Choices write at once; text
 //! (title, a step, notes) writes when it is left (Enter, another place pressed, the panel closed).
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::metrics::Metrics;
 use crate::cal_extra::{self, TaskForm, TaskItem};
@@ -100,12 +101,12 @@ impl TaskPanel {
             let tm = chrono::NaiveTime::parse_from_str(&f.due_time, "%H:%M").ok();
             if let Some(tm) = tm { due.set_time(Time::new(chrono::Timelike::hour(&tm) as u8, chrono::Timelike::minute(&tm) as u8)); }
         }
-        let mut title = FramedField::new().with_placeholder("Task title").with_face(Face::Semibold);
+        let mut title = FramedField::new().with_undo().with_placeholder("Task title").with_face(Face::Semibold);
         title.set_escape_clears(false);
         title.field_mut().set_text(&f.title);
-        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.task-notes");
+        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.task-notes");
         notes.set_text(&f.notes);
-        let mut step_field = FramedField::new().with_placeholder("Add a step");
+        let mut step_field = FramedField::new().with_undo().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
@@ -342,12 +343,12 @@ impl TaskPanel {
         match self.focus {
             PFoc::Title => match name {
                 KeyName::Enter | KeyName::Escape => { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
-                _ => { let _ = self.title.key(name, mods, typed, true, false); }
+                _ => { let _ = self.title.key_pass(name, mods, typed); }
             },
             PFoc::Step => match name {
                 KeyName::Enter => { self.adding = true; self.commit_step_text(); return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
                 KeyName::Escape => { self.adding = false; self.step_field.field_mut().set_text(""); self.focus = PFoc::None; }
-                _ => { let _ = self.step_field.key(name, mods, typed, true, false); }
+                _ => { let _ = self.step_field.key_pass(name, mods, typed); }
             },
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::DueTime => { let o = self.due.time_key(name, mods); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }

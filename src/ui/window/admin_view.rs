@@ -183,7 +183,7 @@ impl Shell {
                     .map(|(i, l)| Item::new(Pick::Admin(i as u8), *l).checked(i == now).into()).collect();
                 let mut m = Menu::new_marked(items, r.x, r.bottom(), false).min_width(r.w.max(170.0)).around(r);
                 m.set_high_contrast(cx.high_contrast());
-                self.menu = Some(m);
+                self.menu = Some(m.into());
             }
             Act::Delete(id) => self.admin_delete(id),
             Act::Run(id, values) => self.admin_run(id, values),

@@ -6,6 +6,7 @@
 //! The text boxes are kept apart from the model (`inputs`) and are copied into it when a row is
 //! added or removed and when the form is saved.
 
+use crate::ui::textin::UndoPass;
 use super::{Hit, MenuCmd};
 use crate::contacts_x::{self, Field, Form, PhotoEdit};
 use crate::ui::icons;
@@ -76,7 +77,7 @@ pub struct Editor {
     name_for_tile: String,
 }
 
-fn framed(ph: &str) -> FramedField { FramedField::new().with_placeholder(ph) }
+fn framed(ph: &str) -> FramedField { FramedField::new().with_undo().with_placeholder(ph) }
 
 impl Editor {
     pub fn new(card: Option<&Value>) -> Editor {
@@ -89,7 +90,7 @@ impl Editor {
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let mut e = Editor {
-            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.contact-notes"),
+            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
             book: crate::contacts::default_book(), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
@@ -263,7 +264,7 @@ impl Editor {
             let r = self.inputs[n].r;
             if r.w <= 0.0 && !on { continue; }
             let inp = &mut self.inputs[n];
-            match inp.f.on_event(cx, &mut inp.i, r, on, event) {
+            match inp.f.on_event_pass(cx, &mut inp.i, r, on, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Input(n); cx.request_redraw_all(); return true; }
                 o if o.taken() => { if o == FieldOutcome::Edited { self.inputs[n].f.clear_error(); } return true; }
                 _ => {}
@@ -472,8 +473,8 @@ impl Editor {
         hits.push((Hit::EdSave, sr));
         // the boxes' own menus last
         let win = area;
-        for i in &mut self.inputs { crate::ui::elevation::draw_field_menu(&mut i.i, p, &pal, win); }
-        crate::ui::elevation::draw_area_menu(&mut self.notes, p, &pal, win);
+        for i in &mut self.inputs { i.i.draw_menu(p, &pal, win); }
+        self.notes.draw_menu(p, &pal, win);
     }
 
     /// Draws one text box at `r`, records its place and its hit.

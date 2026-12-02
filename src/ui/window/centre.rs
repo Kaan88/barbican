@@ -189,7 +189,7 @@ impl Shell {
         ];
         let mut m = Menu::new_marked(items, at.right(), at.bottom(), true).around(at).min_width(170.0);
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m);
+        self.menu = Some(m.into());
     }
 
     /// A choice of the centre's menu.
