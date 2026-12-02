@@ -1173,8 +1173,7 @@ impl Settings {
                         let shown = crate::trustbook::view_list(&self.prefs);
                         // what this drawing shows is what a later "Save changes" is compared with
                         crate::trustbook::note_shown(&shown);
-                        trust_rows.push(text("textarea", crate::trustbook::TEXT_KEY, "Trusted senders", "Images from these addresses always load. One address per line, from your \"Trusted Senders\" address book and this computer. Change the lines, then choose Save changes: a new line trusts that address, a removed line stops trusting it.", &crate::trust::list_text(&shown)));
-                        trust_rows.push(text("button", crate::trustbook::SAVE_KEY, "Save changes to trusted senders", "", "Save changes"));
+                        trust_rows.push(text("textarea", crate::trustbook::TEXT_KEY, "Trusted senders", "Images from these addresses always load. Add or remove one address per line. Changes apply to your Trusted Senders address book and this computer.", &crate::trust::list_text(&shown)));
                     } else {
                         trust_rows.push(text("textarea", crate::trust::TRUSTED_KEY, "Trusted senders", "Images from these addresses always load. One address per line; \"Trust sender\" in a message adds it here, and removing a line stops trusting it.", &crate::trust::list_text(&crate::trust::trusted_list(&self.prefs))));
                     }
@@ -1469,7 +1468,7 @@ mod tests {
         assert_eq!(t.text.as_str(), "30");
         assert_eq!(t.desc.as_str(), "Shown as a note in that folder. Your server's retention policy decides; 0 hides the note.");
         let j = rows.iter().find(|r| r.key == "retentionJunkDays").unwrap();
-        assert_eq!(j.label.as_str(), "Junk retention (days)");
+        assert_eq!(j.label.as_str(), "Spam retention (days)");
         assert_eq!(j.text.as_str(), "");
         // what the folder line reads back
         assert_eq!(s.int("retentionTrashDays", 0), 30);
@@ -1597,32 +1596,10 @@ pub fn date_locale() -> String {
     if ["iso", "en-GB", "en-US"].contains(&l.as_str()) { l } else { "auto".into() }
 }
 
-/// chrono pattern of a calendar date in the chosen region; `year` adds the year, `weekday` the
-/// abbreviated weekday in front ("Tue 18 Nov 2026", "Tue Nov 18, 2026", "2026-11-18").
-pub fn date_pattern(locale: &str, year: bool, weekday: bool) -> String {
-    let day = match (locale, year) {
-        ("iso", true) => "%Y-%m-%d",
-        ("iso", false) => "%m-%d",
-        ("en-US", true) => "%b %-d, %Y",
-        ("en-US", false) => "%b %-d",
-        (_, true) => "%d %b %Y",
-        (_, false) => "%d %b",
-    };
-    if weekday { format!("%a {day}") } else { day.to_string() }
-}
-
-/// The all-numeric date of "Always full date" in the chosen region.
-pub fn numeric_date_pattern(locale: &str) -> &'static str {
-    match locale { "iso" => "%Y-%m-%d", "en-US" => "%m/%d/%Y", _ => "%d/%m/%Y" }
-}
-
-/// The time of day as the timeFormat setting writes it.
-pub fn clock_pattern(h12: bool) -> &'static str { if h12 { "%-I:%M %p" } else { "%H:%M" } }
-
 /// A message's date and time as the reader and the thread show it, following the date region and
 /// the time format: "Tue 18 Nov 2026, 14:03".
 pub fn long_stamp(t: &chrono::DateTime<chrono::Local>) -> String {
-    t.format(&format!("{}, {}", date_pattern(&date_locale(), true, true), clock_pattern(h12()))).to_string()
+    crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, true)
 }
 
 /// The running program's settings (the one object every settings change goes through), so a change

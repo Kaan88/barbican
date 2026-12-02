@@ -676,7 +676,7 @@ pub(crate) fn thread_lines(c: &jmap::Client, id: &str) -> Option<(Option<String>
     let rows = list.iter().map(|m| ThreadLine {
         id: unified::same_source(id, m["id"].as_str().unwrap_or("")),
         sender: mail::sender(m),
-        date: mail::parse_time(&m["receivedAt"]).map(|t| t.format(&format!("{} {}", settings::date_pattern(&settings::date_locale(), false, false), settings::clock_pattern(settings::h12()))).to_string()).unwrap_or_default(),
+        date: mail::parse_time(&m["receivedAt"]).map(|t| cal_fmt::DateFmt::current().stamp(t.naive_local(), false, false)).unwrap_or_default(),
         preview: mail::clean_preview(m["preview"].as_str().unwrap_or("")),
         current: m["id"] == unified::real_id(id),
         unread: m["keywords"]["$seen"].as_bool() != Some(true),
@@ -859,6 +859,7 @@ fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
         };
     }
     let p = gsearch::parse(text);
+    if p.include_trash_and_junk { return gsearch::global_mail_filter(&p, mail::role_id); }
     if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
     gsearch::global_mail_filter(&p, mail::role_id)
 }
@@ -885,6 +886,20 @@ mod search_scope_tests {
         assert!(!via.to_string().contains("inbox1"));
         // a search kept across a folder switch runs in the folder opened, scope all or not
         assert!(folder_search_filter(Some("inbox1".into()), Some("cats".into())).to_string().contains("inbox1"));
+    }
+
+    #[test]
+    fn including_spam_and_trash_expands_only_the_mailbox_condition() {
+        let expanded = gsearch::mailbox_search_filter("cats is:unread is:anything", Some("inbox1"), roles);
+        assert_eq!(expanded, json!({"operator": "AND", "conditions": [
+            {"operator": "OR", "conditions": [{"inMailbox": "inbox1"}, {"inMailbox": "mb-junk"}, {"inMailbox": "mb-trash"}]},
+            {"text": "cats"}, {"notKeyword": "$seen"}
+        ]}));
+        assert_eq!(gsearch::mailbox_search_filter("cats in:trash is:anything", Some("inbox1"), roles),
+            json!({"operator": "AND", "conditions": [{"inMailbox": "mb-trash"}, {"text": "cats"}]}));
+        assert_eq!(search_filter(Some("inbox1"), "cats is:unread is:anything", "folder"),
+            gsearch::mailbox_search_filter("cats is:unread is:anything", Some("inbox1"), mail::role_id));
+        assert_eq!(search_filter(Some("inbox1"), "cats is:anything", "all"), json!({"text": "cats"}));
     }
 }
 

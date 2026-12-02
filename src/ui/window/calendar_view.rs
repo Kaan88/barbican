@@ -396,7 +396,7 @@ impl Shell {
                 let owner = p["roles"]["owner"] == true;
                 match p["participationStatus"].as_str().unwrap_or("needs-action") { "accepted" => counts[0] += 1, "tentative" => counts[1] += 1, "declined" => {}, _ => counts[2] += 1 }
                 let you = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
-                guests.push((if owner { format!("{name} (organizer)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
+                guests.push((if owner { format!("{name} (organiser)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
@@ -451,7 +451,7 @@ impl Shell {
                         calendar::rsvp_local(&mut self.cal.events, &base, &pid, &status, note.as_deref());
                         self.cal_expand();
                         let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                        self.cal_write(cx, Op::Rsvp { id: base, pid, status, note }, format!("{said} The organizer is told."));
+                        self.cal_write(cx, Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
                     }
                     None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }
@@ -738,8 +738,9 @@ impl Shell {
                 a => a,
             },
             Event::Wheel { .. } if area.contains(self.pointer.0, self.pointer.1) => return true,
-            Event::Key(ref k) if keys_here => {
+            Event::Key(ref k) if keys_here || asking => {
                 let Some(name) = k.name.clone() else { return false };
+                if asking && k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char('1' | '2' | '3')) { return true; }
                 if matches!(name, KeyName::F(6)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() && !page.modal() && !page.ctx_open() { self.status.clear(); cx.request_redraw_all(); return true; }
                 page.key(&name, k.mods, k.text.as_deref())
@@ -757,7 +758,7 @@ impl Shell {
 
     /// The Calendar screen in the content area (and its sidebar).
     pub(super) fn draw_calendar(&mut self, p: &mut Painter, f: &Frame, focused: bool) {
-        let pal = self.col.pal;
+        let cols = self.col;
         let m = self.m;
         let on = focused && self.focus.is_focused(Fid::Calendar);
         if !self.cal.loaded && !self.cal.loading && !self.cal.no_calendar && self.cal.error.is_none() { self.cal_load(false); }
@@ -771,7 +772,7 @@ impl Shell {
             if day_changed { page.today = clock.date(); }
         }
         let whole = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
-        page.draw(p, &pal, side, f.content, whole, &m, on);
+        page.draw(p, &cols, side, f.content, whole, &m, on);
     }
 
     /// `cal open|state|events|view V|goto DATE|today|prev|next|new START END TITLE|edit ID|title T|

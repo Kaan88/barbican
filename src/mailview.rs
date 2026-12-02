@@ -29,12 +29,13 @@ function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 if(t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,fw=false;
+if(e.repeat&&(k==='Delete'||k==='Enter'||k===' ')){e.preventDefault();return}
 if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0}
 else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k==='F9'||arrows&&(k==='ArrowLeft'||k==='ArrowRight')}
 // in a conversation the page does not scroll itself: its scroll keys go to the reader, unless a
 // scrolling area inside the message can still move that way
 if(!fw&&conv&&!c&&!a&&SK.indexOf(k)>=0&&!inner(t,(k==='ArrowUp'||k==='PageUp'||k==='Home'||k===' '&&e.shiftKey)?-1:1))fw=true;
-if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
+if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+(e.repeat?'r':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
 document.addEventListener('keydown',kd,true);
 // in a conversation the reader scrolls: a vertical wheel over the page goes to it
 var SK=['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '];

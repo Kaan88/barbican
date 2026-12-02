@@ -543,14 +543,18 @@ pub fn shifted_end(prev_start: NaiveDateTime, prev_end: NaiveDateTime, new_start
     (prev_end >= prev_start && new_start != prev_start).then(|| new_start + (prev_end - prev_start))
 }
 
-/// "Your time: Tue 16:00–17:00" when the form's zone `tz` isn't the user's (empty otherwise).
+/// The time range on the local clock when the form's zone differs from the user's.
 pub fn your_time(s: NaiveDateTime, e: NaiveDateTime, all_day: bool, tz: &str) -> String {
     let local = crate::agent::local_tz();
     if all_day || tz.is_empty() || tz == local { return String::new(); }
     let (ls, le) = (recurrence::zone_to_local(s, Some(tz)), recurrence::zone_to_local(e, Some(tz)));
-    let h12 = calendar::h12();
-    let day = if ls.date() != s.date() { ls.format("%a ").to_string() } else { String::new() };
-    format!("Your time: {day}{}–{}", calendar::fmt_time(ls, h12), calendar::fmt_time(le, h12))
+    let fmt = crate::cal_fmt::DateFmt::current();
+    let range = if ls.date() != le.date() {
+        format!("{}{dash}{}", fmt.stamp(ls, false, true), fmt.stamp(le, false, true), dash = crate::cal_fmt::DASH)
+    } else if ls.date() != s.date() {
+        format!("{} · {}", fmt.day(ls.date()), fmt.time_range(ls, le))
+    } else { fmt.time_range(ls, le) };
+    format!("Your time: {range}")
 }
 
 // ---------------- saving ----------------
@@ -649,8 +653,9 @@ pub fn delete_sends(e: &Value, me: &[String]) -> bool {
 
 /// The quick-create popover's line: "Friday, November 20 · 10:00 – 11:00" or "... · All day".
 pub fn quick_label(date: NaiveDate, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) -> String {
-    let h12 = calendar::h12();
-    if all_day { format!("{} · All day", date.format("%A, %B %-d")) } else { format!("{} · {} – {}", date.format("%A, %B %-d"), calendar::fmt_time(start, h12), calendar::fmt_time(end, h12)) }
+    let fmt = crate::cal_fmt::DateFmt::current();
+    let time = if all_day { "All day".into() } else { fmt.time_range(start, end) };
+    format!("{} · {time}", fmt.long_day(date))
 }
 
 /// The event the quick-create popover saves.

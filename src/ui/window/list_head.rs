@@ -56,7 +56,7 @@ impl HeadPart {
             HeadPart::More => "More",
             HeadPart::SelMore => "More actions",
             HeadPart::Check => "Select all",
-            HeadPart::Filters => "Filter the results",
+            HeadPart::Filters => "Search filters",
             HeadPart::Sel(a) => a.label(),
             _ => return None,
         })

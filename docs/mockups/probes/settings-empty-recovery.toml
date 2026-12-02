@@ -1,0 +1,13 @@
+mock = "consistency-states"
+theme = "light"
+demo = "mockups"
+steps = ["settings open", "settings tab folders", "sleep 0.6", "settings scroll 2000", "settings rows ?? Nothing to recover"]
+
+[[probe]]
+id = "2.7.inline-tile"
+pkg = "2.7"
+kind = "present"
+rect = [309, 710, 358, 799]
+token = "--pane"
+ctol = 2
+min = 500
