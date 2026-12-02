@@ -118,6 +118,7 @@ pub fn code_refused(why: &str) -> String {
     match why {
         "cut" => "Not copied: part of this code is cut off where it can't be scrolled to. Select it and copy it yourself.".into(),
         "layout" => "Not copied: this message styles its code so what shows may not be what would be copied (added text, reordered or hidden parts). Select it and copy it yourself.".into(),
+        "size" => "Not copied: this code, or the message around it, is too big to check that what would be copied is what shows. Select it and copy it yourself.".into(),
         _ => "Not copied: part of this code does not show.".into(),
     }
 }
@@ -1580,6 +1581,7 @@ mod tests {
         assert!(code_copy("a\n\n\nb\n\n\n\n\n\n\n\n\n\n", 0).is_ok());
         assert!(code_refused("cut").contains("cut off"));
         assert!(code_refused("layout").contains("styles its code"));
+        assert!(code_refused("size").contains("too big"));
     }
 
     /// A blob reaches another account as itself, by Blob/copy within one login, or downloaded
