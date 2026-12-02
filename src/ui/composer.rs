@@ -1612,6 +1612,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
         // the input's rect first (what `rect` finds), then the row: a press between the chips
         // or beside them is the input's (`part_at` takes the last that holds the point)
+        let field_parts = c.parts.len();
         c.parts.push((Part::Field(fld), r));
         c.parts.push((Part::Field(fld), rowr));
         for (i, r, open) in placed {
@@ -1655,7 +1656,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                 mdshared_ui::focus::draw_ring(p, pal, chip, 6.0);
             }
             c.parts.push((Part::Classification, chip));
-            dr.w = (dr.w - width - 8.0).max(0.0);
+            let reserved = width + 8.0;
+            dr.w = (dr.w - reserved).max(0.0);
+            for (_, hit) in &mut c.parts[field_parts..field_parts + 2] {
+                hit.w = (hit.w - reserved).max(0.0);
+            }
         }
         field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {

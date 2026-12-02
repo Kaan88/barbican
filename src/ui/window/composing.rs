@@ -1860,6 +1860,26 @@ impl Shell {
                 cx.request_redraw_all();
                 "ok".into()
             }
+            "inline-draft-demo" if self.demo => {
+                let cid = "draft-image@example.test";
+                let png = include_bytes!("../../../packaging/icons/mdmail-128.png");
+                let message = serde_json::json!({
+                    "id": "demo-cid-draft",
+                    "from": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
+                    "to": [{"name": "Ada Fernwood", "email": "ada.fernwood@example.com"}],
+                    "subject": "Inline image preview",
+                    "headers": [{"name": "Importance", "value": "high"}],
+                    "htmlBody": [{"partId": "h", "type": "text/html"}],
+                    "bodyValues": {"h": {"value": format!("<p>Here is the draft image.</p><img src=\"cid:{cid}\"><p>Thanks, Robin</p>")}},
+                    "attachments": [{"cid": cid, "blobId": "demo-png", "size": png.len(), "name": "mdmail.png", "type": "image/png"}],
+                });
+                self.compose_draft(cx, &message);
+                if let Some((k, bitmap)) = self.composer.as_mut().zip(inline_thumbnail(png)) {
+                    k.set_inline_preview(cid, bitmap);
+                }
+                cx.request_redraw_all();
+                "ok".into()
+            }
             "schedule-dialog" => { self.composer_act(cx, CPart::Schedule); "ok".into() }
             "templates" => { self.composer_act(cx, CPart::Templates); "ok".into() }
             "proofread" => {
