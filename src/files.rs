@@ -645,6 +645,7 @@ pub fn node_set(c: &Client, acc: &str, args: Value) -> Result<(), String> {
     a["accountId"] = json!(acc);
     let r = c.call(json!([["FileNode/set", a, "s"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    if r[0][0] != "FileNode/set" { return Err("The server did not confirm the file change.".into()); }
     for k in ["notCreated", "notUpdated", "notDestroyed"] {
         if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
     }
@@ -1172,3 +1173,7 @@ mod op_tests {
         assert_eq!(new_folder_plan("", " New ").unwrap(), (false, "P".into(), None, "New".into()));
     }
 }
+
+#[cfg(test)]
+#[path = "files_live_tests.rs"]
+mod live_tests;

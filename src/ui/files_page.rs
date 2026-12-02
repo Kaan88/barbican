@@ -96,7 +96,7 @@ pub enum Act {
     /// Save a file where the user says.
     Download(String),
     Zip(Vec<String>),
-    /// Open a file in its program (a double click).
+    /// Open a file (a double click or Enter).
     Open(String),
     /// Make a folder of this name in the folder on screen.
     NewFolder(String),
@@ -177,7 +177,7 @@ pub struct Page {
     pub edit: Option<Edit>,
     /// The pointer's editing of the name being typed (`ui::textin`).
     edit_in: FieldInput,
-    /// Moving a node: (its key, the folders it can go to as (key, label)).
+    /// The selected keys and the folders they can all move into.
     pub moving: Option<(Vec<String>, Vec<(String, String)>)>,
     /// Shown instead of the rows: no file storage, loading, a failed load.
     pub note: Option<String>,
@@ -243,6 +243,7 @@ impl Page {
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
     /// falls back to My files.
     pub fn refresh(&mut self) {
+        self.cancel_drag();
         if !self.is_place() && files::node(&self.cwd).is_none_or(|n| !files::is_dir(&n)) { self.cwd.clear(); }
         if self.pick && self.is_place() && !self.cwd.is_empty() { self.cwd.clear(); }
         let keep = self.sel.and_then(|i| self.rows.get(i)).map(|r| r.id.clone());
@@ -254,7 +255,8 @@ impl Page {
         // the other page's folder is left as it was
         files::set_cwd(&before);
         self.rows = rows;
-        self.selected_keys.retain(|key| self.rows.iter().any(|r| &r.id == key));
+        let visible: HashSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
+        self.selected_keys.retain(|key| visible.contains(key.as_str()));
         if self.anchor.as_ref().is_some_and(|key| !self.rows.iter().any(|r| &r.id == key)) { self.anchor = None; }
         self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.id == k));
         if self.pick { self.picked.retain(|k| files::node(k).is_some()); }
@@ -302,7 +304,10 @@ impl Page {
 
     pub fn in_trash(&self) -> bool { self.cwd == files::TRASH_LOC }
 
-    fn selected(&self) -> Option<&FileRow> { self.sel.and_then(|i| self.rows.get(i)) }
+    fn selected(&self) -> Option<&FileRow> {
+        if self.selected_keys.len() != 1 { return None; }
+        self.rows.iter().find(|r| self.selected_keys.contains(&r.id))
+    }
 
     pub fn selection(&self) -> Vec<String> {
         if self.selected_keys.is_empty() {
@@ -354,7 +359,7 @@ impl Page {
         if self.pick { return vec![Tool::Cancel, Tool::Attach]; }
         // nothing to act on: no file storage, a load running or failed
         if self.note.is_some() { return vec![Tool::Refresh]; }
-        let sel = self.selected().filter(|r| self.selected_keys.contains(&r.id));
+        let sel = self.selected();
         let file = sel.is_some_and(|r| !r.folder);
         let mut v = vec![];
         if self.in_trash() {
@@ -371,7 +376,7 @@ impl Page {
     /// Runs a toolbar button.
     pub fn tool(&mut self, t: Tool) -> Act {
         let keys = self.selection();
-        let sel = self.selected().filter(|r| keys.len() == 1 && keys.contains(&r.id)).or_else(|| (keys.len() == 1).then(|| self.rows.iter().find(|r| r.id == keys[0])).flatten()).map(|r| (r.id.clone(), r.name.clone(), r.folder));
+        let sel = self.selected().map(|r| (r.id.clone(), r.name.clone(), r.folder));
         if self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh) {
             return Act::Say("Wait for the running job to finish.".into());
         }
@@ -395,6 +400,7 @@ impl Page {
             (Tool::Download | Tool::Zip, _) if !keys.is_empty() => Act::Zip(keys),
             (Tool::Rename, Some((k, name, _))) => { self.start_edit(Some(k), false, &name); Act::Redraw }
             (Tool::Move, _) if !keys.is_empty() && !self.in_trash() => {
+                let keys = files::top_level_selection(&keys);
                 let targets = files::common_move_targets(&keys);
                 if targets.is_empty() { return Act::Say("There is no folder these items can move to.".into()); }
                 self.edit = None;
@@ -476,13 +482,14 @@ impl Page {
     /// Enter on the name: what it asks for (an empty name does nothing).
     pub fn commit_edit(&mut self) -> Act {
         let Some(e) = self.edit.as_ref() else { return Act::None };
+        if self.busy.is_some() { return Act::Say("Wait for the running job to finish.".into()); }
         let name = e.field.text().trim().to_string();
         if name.is_empty() { return Act::Say("Type a name first.".into()); }
+        if e.text_file { return Act::NewFile(name); }
         let e = self.edit.take().unwrap();
         match e.rename {
             Some(k) if files::node(&k).is_some_and(|n| n["name"].as_str() == Some(name.as_str())) => Act::Redraw,
             Some(k) => Act::Rename(k, name),
-            None if e.text_file => Act::NewFile(name),
             None => Act::NewFolder(name),
         }
     }
@@ -620,7 +627,7 @@ impl Page {
                     }
                     if clicks >= 2 && plain { return self.activate(i); }
                     if clicks == 1 && plain && !self.in_trash() && self.busy.is_none() {
-                        if let Some(rect) = self.rect_of(Hit::Row(i)) { self.drag.press(x, y, self.selection(), rect); }
+                        if let Some(rect) = self.rect_of(Hit::Row(i)) { self.drag.press(x, y, files::top_level_selection(&self.selection()), rect); }
                     }
                 }
                 Act::Redraw
@@ -799,6 +806,10 @@ impl Page {
             KeyName::Space => { if let Some(i) = self.sel { self.select(i, mods, true); } Act::Redraw }
             KeyName::Escape if !self.pick && !self.selected_keys.is_empty() => { self.selected_keys.clear(); Act::Redraw }
             KeyName::Backspace => self.up(),
+            KeyName::F(10) if mods.shift && !self.pick && !self.selected_keys.is_empty() => {
+                let rect = self.sel.and_then(|i| self.rect_of(Hit::Row(i))).unwrap_or(self.list_area);
+                Act::Menu(rect, self.row_menu())
+            }
             KeyName::F(2) if !self.pick && !self.in_trash() => self.tool(Tool::Rename),
             KeyName::Delete if !self.pick => self.tool(Tool::Delete),
             KeyName::F(5) => Act::Refresh,
@@ -1054,13 +1065,19 @@ impl Page {
             self.rows.iter().find(|row| row.id == keys[0]).map(|row| row.name.clone()).unwrap_or_default()
         } else { format!("{} items", keys.len()) };
         let width = p.measure(Face::Ui, m.text, &label).clamp(55.0, 240.0);
-        let card = Rect::new(x + 14.0, y + 10.0, width + 46.0, 32.0);
+        let badge = if keys.len() > 1 { 24.0 } else { 0.0 };
+        let card = Rect::new(x + 14.0, y + 10.0, width + 46.0 + badge, 32.0);
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
         p.icon(icons::FOLDER, m.icon, card.x + 16.0, card.cy(), pal.accent);
         p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &label, pal.text, width);
+        if badge > 0.0 {
+            let count = Rect::new(card.right() - 29.0, card.cy() - 10.0, 21.0, 20.0);
+            p.rbox(count, 10.0, pal.accent);
+            p.text_center(Face::Semibold, m.text_small, count, &keys.len().to_string(), pal.on_accent);
+        }
         dnd::end_image(p, &under, &image);
     }
 
@@ -1160,7 +1177,7 @@ impl Page {
         self.list_area = area;
         if self.loading { if let Some(phase) = self.skel { self.skeleton_rows(p, pal, area, phase); } }
         if self.rows.is_empty() && !self.loading {
-            let empty = if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
+            let empty = if !self.query.trim().is_empty() { "No matching files." } else if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
             p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
         }
         let fs = crate::files_view::settings();
@@ -1500,10 +1517,16 @@ pub fn draw_raster(p: &mut Painter, image: &crate::ui_types::Raster, area: Rect,
     p.restore(clip);
 }
 
+pub fn draw_thumb_raster(p: &mut Painter, image: &crate::ui_types::Raster, area: Rect) {
+    let x = area.w / image.width() as f32;
+    let y = area.h / image.height() as f32;
+    draw_raster(p, image, area, x.max(y) / x.min(y));
+}
+
 fn draw_thumb(cache: &mut crate::files_view::Lru<Option<crate::ui_types::Raster>>, p: &mut Painter, key: &str, area: Rect) -> bool {
     let Some(blob_key) = files::node(key).and_then(|n| crate::files_view::thumb_key(&n)) else { return false };
     let Some(Some(image)) = cache.get(&blob_key) else { return false };
-    draw_raster(p, &image, area, 1.0);
+    draw_thumb_raster(p, &image, area);
     true
 }
 

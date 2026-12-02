@@ -151,7 +151,7 @@ impl Shell {
     /// What the view said.
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
         match ev {
-            WebEvent::PdfFailed => {}
+            WebEvent::PdfFailed(_) => {}
             WebEvent::Shell => {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }

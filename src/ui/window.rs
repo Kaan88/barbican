@@ -2383,7 +2383,7 @@ impl Shell {
         Some(match cmd {
             "screenshot" if !rest.is_empty() => match shot::check(rest) {
                 // the page's pixels are WebView2's: its own picture is drawn in first
-                Ok(path) if self.shot_waits(path.clone(), reply) => return None,
+                Ok(path) if self.files_shot_waits(path.clone(), reply) || self.shot_waits(path.clone(), reply) => return None,
                 Ok(path) => {
                     self.shots.push((path, reply.clone()));
                     // answered with the next whole frame, or with an error when none comes
@@ -3733,6 +3733,7 @@ impl App for Shell {
                 }
             }
             Some(Timer::Toast) => self.toast_tick(cx),
+            Some(Timer::FilesUndo) => self.files_undo_expired(cx),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
@@ -3843,6 +3844,7 @@ impl App for Shell {
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
         self.draw_tip(p, w, h);
+        self.draw_files_overlays(p, &f);
         self.draw_modals(cx, p);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);
@@ -3891,6 +3893,7 @@ impl App for Shell {
                 // spent: when it fires it is no longer ours (`Timers::fired`)
                 self.timers.cancel(Timer::Shot);
                 self.shots_done();
+                self.files_shot_done();
                 cx.request_redraw_all();
             } else {
                 cx.request_redraw_all();

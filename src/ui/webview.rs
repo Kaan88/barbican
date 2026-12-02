@@ -67,13 +67,13 @@ pub fn parse_wheel(spec: &str) -> Option<f32> {
     spec.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(-5000.0, 5000.0))
 }
 
-#[cfg(windows)]
-const FILES_TAG: u32 = u32::MAX;
+const FILES_TAG: u32 = 1 << 31;
+pub fn file_tag(seq: u64) -> u32 { FILES_TAG | (seq as u32 & !FILES_TAG) }
 
 /// What the view tells the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebEvent {
-    PdfFailed,
+    PdfFailed(String),
     /// The shell page loaded: the navigation lock holds from now on.
     Shell,
     /// The message frame of show `n` is laid out (reveal it).
@@ -237,7 +237,7 @@ mod imp {
     fn send_from(tag: u32, ev: WebEvent) {
         match tag {
             0 => post::hop(move |sh, cx| sh.web_event(cx, ev)),
-            FILES_TAG => post::hop(move |sh, cx| sh.files_web_event(cx, ev)),
+            tag if tag & FILES_TAG != 0 => post::hop(move |sh, cx| sh.files_web_event(cx, tag, ev)),
             _ => post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)),
         };
     }
@@ -321,8 +321,8 @@ mod imp {
         /// `tag` (never 0) and its height its own (`WebEvent::Height`).
         pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> { Self::create_with(cx, tag.max(1), None) }
 
-        pub fn create_file(cx: &mut Cx<'_, Msg>, pdf: Option<Vec<u8>>) -> Result<MailWeb, String> {
-            Self::create_with(cx, FILES_TAG, pdf)
+        pub fn create_file(cx: &mut Cx<'_, Msg>, seq: u64, pdf: Option<Vec<u8>>) -> Result<MailWeb, String> {
+            Self::create_with(cx, super::file_tag(seq), pdf)
         }
 
         fn create_with(cx: &mut Cx<'_, Msg>, tag: u32, pdf: Option<Vec<u8>>) -> Result<MailWeb, String> {
@@ -353,7 +353,6 @@ mod imp {
                             .header("Content-Security-Policy", POLICY)
                             .body(Cow::Owned(bytes.as_ref().clone())).unwrap()
                     })
-                    .with_url("about:blank")
             } else { builder.with_html(crate::mailview::shell_html()) };
             let view = builder
                 .with_visible(false)
@@ -384,12 +383,12 @@ mod imp {
                     if is_pdf { return url == PDF_PATH || url == "about:blank"; }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
-                    if let Some(u) = link { send_from(if tag == FILES_TAG { tag } else { 0 }, WebEvent::Link(u)); }
+                    if let Some(u) = link { send_from(if tag & FILES_TAG != 0 { tag } else { 0 }, WebEvent::Link(u)); }
                     allow
                 })
                 .with_new_window_req_handler(move |url, _| {
                     // never a window of ours: the window applies the click-time policy
-                    if !is_pdf { send_from(if tag == FILES_TAG { tag } else { 0 }, WebEvent::Link(url)); }
+                    if !is_pdf { send_from(if tag & FILES_TAG != 0 { tag } else { 0 }, WebEvent::Link(url)); }
                     NewWindowResponse::Deny
                 })
                 .build_as_child(cx.window())
@@ -410,7 +409,7 @@ mod imp {
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
-                    send_from(if tag == FILES_TAG { tag } else { 0 }, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                    send_from(if tag & FILES_TAG != 0 { tag } else { 0 }, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
@@ -425,10 +424,24 @@ mod imp {
                 // a PDF contains an action the runtime interprets outside the document CSP.
                 // SAFETY: COM calls on the child-owning UI thread.
                 unsafe {
-                    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_ERROR_STATUS};
                     use windows::core::{w, BOOL};
                     let core = view.controller().CoreWebView2().map_err(refused)?;
-                    core.Settings().and_then(|s| s.SetIsScriptEnabled(false)).map_err(refused)?;
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        ICoreWebView2Settings3, ICoreWebView2Settings7, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN,
+                        COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT,
+                        COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS,
+                    };
+                    let settings = core.Settings().map_err(refused)?;
+                    settings.SetIsScriptEnabled(false).map_err(refused)?;
+                    if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
+                        settings.SetAreBrowserAcceleratorKeysEnabled(false).map_err(refused)?;
+                    }
+                    if let Ok(settings) = settings.cast::<ICoreWebView2Settings7>() {
+                        settings.SetHiddenPdfToolbarItems(COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT
+                            | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS
+                            | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS).map_err(refused)?;
+                    }
                     let environment = view.environment();
                     let resources = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else { return Ok(()) };
@@ -445,11 +458,31 @@ mod imp {
                         core.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL).map_err(refused)?;
                     }
                     core.add_WebResourceRequested(&resources, &mut token).map_err(refused)?;
-                    let complete = NavigationCompletedEventHandler::create(Box::new(|_, args| {
+                    let pending = Rc::new(Cell::new(None));
+                    let started = pending.clone();
+                    let nav = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        if take_pwstr(uri) == PDF_PATH {
+                            let mut id = 0;
+                            args.NavigationId(&mut id)?;
+                            started.set(Some(id));
+                        }
+                        Ok(())
+                    }));
+                    core.add_NavigationStarting(&nav, &mut token).map_err(refused)?;
+                    let complete = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args {
                             let mut ok = BOOL(0);
                             args.IsSuccess(&mut ok)?;
-                            if !ok.as_bool() { send_from(FILES_TAG, WebEvent::PdfFailed); }
+                            let mut id = 0;
+                            args.NavigationId(&mut id)?;
+                            if pending.get() == Some(id) && !ok.as_bool() {
+                                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                                args.WebErrorStatus(&mut status)?;
+                                send_from(tag, WebEvent::PdfFailed(format!("PDF navigation failed (WebView2 status {})", status.0)));
+                            }
                         }
                         Ok(())
                     }));
@@ -601,7 +634,7 @@ pub struct MailWeb;
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
-    pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _pdf: Option<Vec<u8>>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _seq: u64, _pdf: Option<Vec<u8>>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
     pub fn set_links_off(&self, _on: bool) {}

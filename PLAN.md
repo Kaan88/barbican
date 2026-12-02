@@ -1645,3 +1645,28 @@ ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c fir
 - Shift+F10 and the Menu key on the list act as a right-click on the cursor row (`MessageList::context_key`, the same as v30-pin's); Enter and Space on the Actions button stay row-specific.
 - Actions (`act_in`: star, read, move, delete, tag and the rest) on another login's unified-inbox row are refused with a reason: they were written through the active login, where the row's bare id is some other message of that account. Routing them per login is still to do. Invitations in a shared account's message now answer as that account.
 - Phishing: another login's row gives its own reason; the selection bar's More menu offers it only once an address is set; a report goes out only for the active login's own rows, and only when the message has the same blob as the confirmed one. The unused `phishflow::jobs` and `reader::ask_phishing` were removed.
+
+## v32-files — Files depth (2026-12-03)
+
+- G-013 previews supported raster images and text in Files. HTML and EML use the locked reader shell
+  with scripts disabled. Imported EML uses the global remote-content policy without trusting a From
+  header from a file. The reader's global policy also governs remote resources in standalone HTML.
+  Windows PDF preview serves one capped file from
+  memory to WebView2 and falls back to Download if the runtime cannot display it.
+- G-015 adds on-screen thumbnail loading for list, grid and image preview. Selection is keyed by
+  file ID and supports Ctrl, Shift and keyboard range selection. Sort and search work in both views.
+  Bulk move, ZIP and delete are available from the selection menu. Trash moves offer Undo and
+  permanent deletion requires confirmation. G-102 reuses the mail drag model for Files row and
+  sidebar folder targets.
+- G-016 adds Replace, Keep both, Skip and apply to all. Replace preserves the node and its shares
+  and checks the file and server state before updating. G-017 adds selection and folder ZIPs.
+  G-018 creates empty text files. G-019 applies the download filename settings to Files and ZIPs.
+  After export continues to apply to mail and mailbox exports.
+- Owner decisions: initial keyboard focus is Keep both on a conflict and Cancel on a delete.
+  In-app raster decoding covers PNG, JPEG, WebP, GIF, BMP and ICO. SVG and AVIF keep their external
+  open behavior. Windows WebView2 provides PDF rendering. Public file links, file links in mail,
+  Files sync and WOPI are cut.
+- Loopback FileNode workers verified on alice and bob for empty text, all conflict choices, blob
+  replacement, moves, ZIP, Trash and restore, and HTML and EML payloads. Fixtures were removed.
+  Background UI checks exercised range selection, ZIP, both drag targets, delete and Undo,
+  upload conflict choices and preview for raster images, text, PDF, HTML and EML.

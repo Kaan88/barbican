@@ -18,6 +18,9 @@ pub(super) struct FilePreview {
     shown: Option<Shown>,
     slot: Rect,
     use_web: bool,
+    web_error: Option<String>,
+    still: Option<crate::ui_types::Raster>,
+    shot: Option<(u64, std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
     scroll: f32,
     scroll_limit: f32,
     zoom: f32,
@@ -45,20 +48,22 @@ impl FilePreview {
     fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page) {
         self.hits.clear();
         let pal = &mdshared_ui::theme::DARK;
-        let r = Rect::new(f.rail.x, f.content.y, f.content.right() - f.rail.x, f.content.h);
-        let head = Rect::new(r.x, r.y, r.w, 56.0);
+        let r = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
+        let head = Rect::new(r.x, r.y, r.w, 52.0);
         let stage = Rect::new(r.x, head.bottom(), r.w, (r.h - head.h).max(1.0));
-        p.fill(r, [14, 15, 16]);
-        p.fill(head, [22, 23, 25]);
-        p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
-        self.button(p, Control::Close, Rect::new(r.x + 10.0, r.y + 12.0, 32.0, 32.0), "Close", icons::CROSS, pointer);
+        p.fill_a(r, [0, 0, 0], 0.82);
+        p.icon(icons::IMAGE, 16.0, r.x + 26.0, head.cy(), pal.text);
         let pos = self.order.iter().position(|key| key == &self.key).map_or(1, |i| i + 1);
         let position = format!("{pos} of {} · {}", self.order.len(), self.sub);
-        p.text(Face::Semibold, 14.0, r.x + 52.0, r.y + 20.0, &self.name, pal.text, (r.w - 380.0).max(60.0));
-        p.text(Face::Ui, 11.5, r.x + 52.0, r.y + 39.0, &position, pal.muted, (r.w - 380.0).max(60.0));
+        let name_w = p.measure(Face::Semibold, 14.0, &self.name).min((r.w * 0.30).max(40.0));
+        p.text(Face::Semibold, 14.0, r.x + 43.0, head.cy(), &self.name, pal.text, name_w);
+        if r.w >= 580.0 {
+            p.text(Face::Ui, 12.0, r.x + 53.0 + name_w, head.cy(), &position, pal.muted, (r.w - name_w - 340.0).max(0.0));
+        }
         let mut right = r.right() - 12.0;
         let fit = format!("{}%", (self.zoom * 100.0).round() as u32);
         for (id, label, icon, w) in [
+            (Control::Close, "Close", icons::CROSS, 32.0),
             (Control::Details, "Details", icons::INFO, 32.0),
             (Control::Download, "Download", icons::DOWNLOAD, 32.0),
             (Control::Rotate, "Rotate", icons::RELOAD, 32.0),
@@ -66,14 +71,17 @@ impl FilePreview {
             (Control::Fit, fit.as_str(), "", 58.0),
             (Control::ZoomOut, "Zoom out", "M3 8h10", 32.0),
         ] {
-            if !self.image() && !matches!(id, Control::Details | Control::Download) { continue; }
+            if !self.image() && !matches!(id, Control::Close | Control::Details | Control::Download) { continue; }
             right -= w;
             self.button(p, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
             right -= 6.0;
         }
-        let strip_h = if self.image() && self.order.len() > 1 { 88.0 } else { 0.0 };
+        let strip_h = if self.image() && self.order.len() > 1 { 84.0 } else { 0.0 };
         let details = if self.details { stage.w.min(280.0) } else { 0.0 };
-        let body = Rect::new(stage.x + 64.0, stage.y + 20.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 40.0).max(1.0));
+        let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
+        if self.image() && body.w > 820.0 {
+            body = Rect::new(body.cx() - 410.0, body.y, 820.0, body.h);
+        }
         self.slot = body;
         match &self.shown {
             Some(Shown::Image(image)) => files_page::draw_raster(p, image, body, self.zoom),
@@ -82,7 +90,10 @@ impl FilePreview {
                 self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll);
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
-            Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => p.fill(body, [255, 255, 255]),
+            Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
+                p.fill(body, [255, 255, 255]);
+                if let Some(still) = &self.still { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
+            }
             Some(Shown::Doc { body: html, head, .. }) => {
                 let text = model::doc_text(html, head.as_ref());
                 self.scroll_limit = Self::draw_text(p, body, &text, "WebView2 could not display this document.", &mut self.scroll);
@@ -91,11 +102,15 @@ impl FilePreview {
             None => p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted),
         }
         let y = body.cy() - 20.0;
-        if self.neighbour(false).is_some() {
-            self.button(p, Control::Previous, Rect::new(stage.x + 12.0, y, 40.0, 40.0), "Previous", icons::CHEV_LEFT, pointer);
-        }
-        if self.neighbour(true).is_some() {
-            self.button(p, Control::Next, Rect::new(stage.right() - details - 52.0, y, 40.0, 40.0), "Next", icons::CHEV_RIGHT, pointer);
+        for (control, next, x, icon) in [
+            (Control::Previous, false, body.x - 64.0, icons::CHEV_LEFT),
+            (Control::Next, true, body.right() + 24.0, icons::CHEV_RIGHT),
+        ] {
+            let rect = Rect::new(x, y, 40.0, 40.0);
+            let enabled = self.neighbour(next).is_some();
+            p.frame(rect, 20.0, if enabled && rect.contains(pointer.0, pointer.1) { pal.hover } else { pal.popup }, pal.popup_line);
+            p.icon(icon, 16.0, rect.cx(), rect.cy(), if enabled { pal.text } else { pal.faint });
+            if enabled { self.hits.push((control, rect)); }
         }
         if details > 0.0 {
             let area = Rect::new(stage.right() - details, stage.y, details, stage.h);
@@ -110,17 +125,17 @@ impl FilePreview {
         }
         if strip_h > 0.0 {
             let mid = pos.saturating_sub(1);
-            let count = ((stage.w - details - 24.0) / 78.0).clamp(1.0, 7.0) as usize;
+            let count = ((stage.w - details - 24.0) / 70.0).clamp(1.0, 9.0) as usize;
             let start = mid.saturating_sub(count / 2).min(self.order.len().saturating_sub(count));
             let end = (start + count).min(self.order.len());
-            let x = stage.x + (stage.w - details - (end - start) as f32 * 78.0) / 2.0;
+            let x = stage.x + (stage.w - details - (end - start) as f32 * 70.0) / 2.0;
             for i in start..end {
-                let tile = Rect::new(x + (i - start) as f32 * 78.0, stage.bottom() - 73.0, 70.0, 56.0);
+                let tile = Rect::new(x + (i - start) as f32 * 70.0, stage.bottom() - 66.0, 64.0, 48.0);
                 let same = self.order[i] == self.key;
-                p.frame(tile, 5.0, pal.pane, if same { pal.accent } else { pal.line });
+                p.frame(tile, 5.0, pal.pane, if same { [220, 123, 83] } else { pal.line });
                 let image = files::node(&self.order[i]).and_then(|n| model::thumb_key(&n)).and_then(|key| page.thumbs.get(&key)).flatten();
                 if let Some(image) = image {
-                    files_page::draw_raster(p, &image, tile.inset(2.0), 1.0);
+                    files_page::draw_thumb_raster(p, &image, tile.inset(2.0));
                 } else { p.icon(icons::IMAGE, 20.0, tile.cx(), tile.cy(), pal.muted); }
                 self.hits.push((Control::Image(i), tile));
             }
@@ -156,7 +171,7 @@ impl Shell {
         let mime = files::mime(&node);
         let size = node["size"].as_u64().unwrap_or(0);
         let kind = model::preview_start(&name, &mime, size);
-        let order = self.files.preview.as_ref().map(|p| p.order.clone()).unwrap_or_else(|| {
+        let mut order = self.files.preview.as_ref().map(|p| p.order.clone()).unwrap_or_else(|| {
             self.files.page.as_ref().into_iter().flat_map(|p| &p.rows).filter(|row| {
                 if row.folder { return false; }
                 files::node(&row.id).is_some_and(|n| {
@@ -166,13 +181,14 @@ impl Shell {
                 })
             }).map(|row| row.id.clone()).collect()
         });
+        if !order.iter().any(|id| id == key) { order.push(key.into()); }
         self.files_close_preview(cx);
         files::note_recent(key);
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         let sub = model::preview_sub(&name, &mime, size);
         self.files.preview = Some(FilePreview {
-            key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false,
+            key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, web_error: None, still: None, shot: None,
             scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
         });
         let kind = match kind {
@@ -191,8 +207,19 @@ impl Shell {
                 post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_preview_landed(cx, seq, shown); } });
             });
         } else {
-            let bytes = demo_file_bytes(&blob, node["name"].as_str().unwrap_or(""));
-            let shown = model::preview_bytes(&bytes, &mime, kind);
+            let name = node["name"].as_str().unwrap_or("");
+            let shown = match kind {
+                Kind::Image => demo::files_picture(name).map(Shown::Image)
+                    .unwrap_or_else(|| model::preview_bytes(&demo_file_bytes(&blob, name), &mime, kind)),
+                Kind::Eml => model::eml_preview(&json!({
+                    "subject": "Offsite travel arrangements",
+                    "from": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
+                    "to": [{"name": "Travel Team", "email": "travel@example.com"}],
+                    "htmlBody": [{"partId": "1", "type": "text/html"}],
+                    "bodyValues": {"1": {"value": "<p>The travel plan is attached to the Files folder.</p>"}}
+                })),
+                _ => model::preview_bytes(&demo_file_bytes(&blob, name), &mime, kind),
+            };
             self.files_preview_landed(cx, seq, shown);
         }
         cx.request_redraw_all();
@@ -202,7 +229,7 @@ impl Shell {
         let Some(preview) = self.files.preview.as_mut().filter(|p| p.seq == seq && self.view == RailItem::Files) else { return };
         match &mut shown {
             Shown::Doc { page, .. } => {
-                if let Ok(mut web) = MailWeb::create_file(cx, None) {
+                if let Ok(mut web) = MailWeb::create_file(cx, seq, None) {
                     web.set_links_off(true);
                     web.show(page, false, crate::mailview::FILE_BG);
                     self.files.preview_web = Some(web);
@@ -210,9 +237,9 @@ impl Shell {
                 }
             }
             Shown::Pdf(bytes) => {
-                if let Ok(web) = MailWeb::create_file(cx, Some(std::mem::take(bytes))) {
-                    self.files.preview_web = Some(web);
-                    preview.use_web = true;
+                match MailWeb::create_file(cx, seq, Some(std::mem::take(bytes))) {
+                    Ok(web) => { self.files.preview_web = Some(web); preview.use_web = true; }
+                    Err(error) => preview.web_error = Some(error),
                 }
             }
             _ => {}
@@ -221,15 +248,28 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, event: WebEvent) {
-        if self.view != RailItem::Files || self.files.preview.is_none() { return; }
+    pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
+        if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         match event {
             WebEvent::Shell => if let Some(web) = self.files.preview_web.as_mut() { web.shell_loaded(); },
             WebEvent::Ready(seq) => if let Some(web) = self.files.preview_web.as_mut() { web.reveal(seq, false); },
             WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => self.files_close_preview(cx),
-            WebEvent::PdfFailed => {
+            WebEvent::Preview(seq, result) => {
+                let Some(preview) = self.files.preview.as_mut() else { return; };
+                if preview.shot.as_ref().is_none_or(|shot| shot.0 != seq) { return; }
+                let (_, path, reply) = preview.shot.take().unwrap();
+                match result.and_then(|png| image::load_from_memory(&png).map_err(|e| e.to_string())) {
+                    Ok(image) => {
+                        preview.still = Some(Arc::new(image.into_rgba8()));
+                        self.shots.push((path, reply));
+                        if !self.timers.is_armed(Timer::Shot) { self.timers.arm(Timer::Shot, cx.now()); }
+                    }
+                    Err(error) => { let _ = reply.send(format!("error could not capture Files preview: {error}")); }
+                }
+            }
+            WebEvent::PdfFailed(error) => {
                 if let Some(web) = self.files.preview_web.take() { web.forget(cx); }
-                if let Some(preview) = self.files.preview.as_mut() { preview.use_web = false; }
+                if let Some(preview) = self.files.preview.as_mut() { preview.use_web = false; preview.web_error = Some(error); }
             }
             _ => {}
         }
@@ -238,10 +278,22 @@ impl Shell {
 
     pub(super) fn files_close_preview(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(web) = self.files.preview_web.take() { web.forget(cx); }
-        if self.files.preview.take().is_some() {
+        if let Some(preview) = self.files.preview.take() {
+            if let Some((_, _, reply)) = preview.shot { let _ = reply.send("error Files preview closed before capture".into()); }
             self.focus.focus(Fid::Files);
             cx.request_redraw_all();
         }
+    }
+
+    pub(in crate::ui::window) fn files_shot_waits(&mut self, path: std::path::PathBuf, reply: &std::sync::mpsc::Sender<String>) -> bool {
+        let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web && p.shot.is_none()) else { return false };
+        let Some(seq) = self.files.preview_web.as_mut().and_then(|web| web.preview().ok()) else { return false };
+        preview.shot = Some((seq, path, reply.clone()));
+        true
+    }
+
+    pub(in crate::ui::window) fn files_shot_done(&mut self) {
+        if let Some(preview) = self.files.preview.as_mut() { preview.still = None; }
     }
 
     pub(in crate::ui::window) fn files_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -263,7 +315,10 @@ impl Shell {
         if !prefs.show_thumbnails { return; }
         let Some(page) = self.files.page.as_mut() else { return };
         let ids = page.visible_images();
-        let ids = self.files.preview.as_ref().filter(|p| p.image()).map_or(ids.as_slice(), |p| p.order.as_slice());
+        let visible = self.files.preview.as_ref().filter(|p| p.image()).map(|p| {
+            p.hits.iter().filter_map(|(hit, _)| match hit { Control::Image(i) => p.order.get(*i).cloned(), _ => None }).collect::<Vec<_>>()
+        });
+        let ids = visible.as_deref().unwrap_or(&ids);
         let Some((cache_key, node)) = ids.iter().filter_map(|id| {
             let node = files::node(id)?;
             let cache_key = model::thumb_key(&node)?;
@@ -289,7 +344,7 @@ impl Shell {
                 });
             });
         } else {
-            let image = model::thumbnail(&name, &mime, &demo_file_bytes(&blob, &name));
+            let image = if let Some(image) = demo::files_picture(&name) { Some(image) } else { model::thumbnail(&name, &mime, &demo_file_bytes(&blob, &name)) };
             let bytes = image.as_ref().map_or(0, model::raster_bytes);
             page.thumbs.insert(cache_key, image, bytes);
             cx.request_redraw_all();
@@ -308,7 +363,7 @@ impl Shell {
             "next" => self.files_preview_control(cx, Control::Next),
             "prev" => self.files_preview_control(cx, Control::Previous),
             "state" => return self.files.preview.as_ref().map(|p| json!({
-                "key": p.key, "name": p.name, "web": p.use_web,
+                "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error,
                 "kind": match p.shown { None => "loading", Some(Shown::Image(_)) => "image", Some(Shown::Text(..)) => "text",
                     Some(Shown::Doc { .. }) => "document", Some(Shown::Pdf(_)) => "pdf", Some(Shown::Error(_)) => "error" }
             }).to_string()).unwrap_or_else(|| "closed".into()),

@@ -10,7 +10,7 @@
 //!   fetched and scaled down, and kept in a bounded cache keyed by blob id (blobs never change).
 //! * The details panel's rows (file-details-panel.tsx) and the preview of images, text and .eml
 //!   (file-preview-modal.tsx, image-preview-modal.tsx, eml-preview.tsx). PDF, audio and video
-//!   open in the default app (D-M5-15). An .eml is parsed by the server (Email/parse); its body,
+//!   use the system handler when needed. The server parses an .eml (Email/parse) and its body,
 //!   like an HTML file, is sanitised like a message's into a page for a web view (the reader's
 //!   CSP with nothing remote and no scripts), or shown as its text.
 use crate::jmap::Client;
@@ -743,13 +743,13 @@ fn no_bidi(s: &str) -> String { s.chars().filter(|c| !crate::attachments::is_bid
 /// remote content blocked and no script (`script-src 'none'`: a file's own scripts, handlers and
 /// `javascript:` links never run; a policy of its own can only narrow this one), on white.
 pub fn doc_page(body: &str) -> String {
-    doc_page_with_remote(body, false)
+    doc_page_with_remote(body, false, "")
 }
 
-fn doc_page_with_remote(body: &str, allow: bool) -> String {
+fn doc_page_with_remote(body: &str, allow: bool, header: &str) -> String {
     format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\">{}<base target=_blank><style>html,body{{background:{};color:#1f2328}}\
         body{{margin:18px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;line-height:1.45;overflow-wrap:anywhere}}\
-        img{{max-width:100%;height:auto}}pre{{white-space:pre-wrap;font-family:Consolas,'Cascadia Mono',monospace;font-size:13px;margin:0}}</style></head><body>{}</body></html>",
+        img{{max-width:100%;height:auto}}pre{{white-space:pre-wrap;font-family:Consolas,'Cascadia Mono',monospace;font-size:13px;margin:0}}</style></head><body>{header}{}</body></html>",
         crate::csp_with(allow, None), crate::mailview::FILE_BG, crate::mailview::sanitize_mail_html_opts(body, false))
 }
 
@@ -792,21 +792,7 @@ pub const CUT_NOTE: &str = "Only the beginning of the file is shown. Download it
 /// (Email/parse); everything else is downloaded and decoded here.
 pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -> Shown {
     (|| -> Result<Shown, String> {
-        if kind == Kind::Eml {
-            let m = crate::reader::parse_eml_in(c, acc, blob)?;
-            let atts = m["attachments"].as_array().map(|l| l.iter().map(|a| format!("{} ({})", no_bidi(a["name"].as_str().unwrap_or("attachment")), crate::human_size(a["size"].as_u64().unwrap_or(0)))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            let subject = no_bidi(m["subject"].as_str().unwrap_or(""));
-            let head = EmlHead {
-                from: addrs(&m["from"]), to: addrs(&m["to"]), cc: addrs(&m["cc"]),
-                date: crate::mail::parse_time(&m["sentAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
-                subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
-            };
-            let body = crate::body_html(&m);
-            // The header of an imported message can claim any sender. Only the reader's
-            // global allow policy applies to a file whose sender has not been authenticated.
-            let allow = crate::trust::loads_on_open(crate::trust::policy(&crate::settings::snapshot(), false), false);
-            return Ok(Shown::Doc { page: doc_page_with_remote(&body, allow), body, head: Some(head) });
-        }
+        if kind == Kind::Eml { return Ok(eml_preview(&crate::reader::parse_eml_in(c, acc, blob)?)); }
         let cap = match kind {
             Kind::Image | Kind::Pdf => MAX_IMAGE_BYTES,
             Kind::Html => MAX_HTML_BYTES,
@@ -817,6 +803,32 @@ pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -
     })().unwrap_or_else(Shown::Error)
 }
 
+pub fn eml_preview(m: &Value) -> Shown {
+    let atts = m["attachments"].as_array().map(|l| l.iter().map(|a|
+        format!("{} ({})", no_bidi(a["name"].as_str().unwrap_or("attachment")), crate::human_size(a["size"].as_u64().unwrap_or(0)))
+    ).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let subject = no_bidi(m["subject"].as_str().unwrap_or(""));
+    let head = EmlHead {
+        from: addrs(&m["from"]), to: addrs(&m["to"]), cc: addrs(&m["cc"]),
+        date: crate::mail::parse_time(&m["sentAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
+        subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
+    };
+    let mut header = format!("<header><h2>{}</h2>", crate::esc(&head.subject));
+    for (label, value) in [("From", &head.from), ("To", &head.to), ("Cc", &head.cc), ("Date", &head.date), ("Attachments", &head.atts)] {
+        if !value.is_empty() { header.push_str(&format!("<div><strong>{label}</strong> {}</div>", crate::esc(value))); }
+    }
+    header.push_str("</header><hr>");
+    // An imported message can claim any From address. Apply only the reader's global
+    // allow policy until the sender can be authenticated.
+    let allow = files_allow_remote();
+    let body = crate::body_html(m);
+    Shown::Doc { page: doc_page_with_remote(&body, allow, &header), body, head: Some(head) }
+}
+
+fn files_allow_remote() -> bool {
+    crate::trust::loads_on_open(crate::trust::policy(&crate::settings::snapshot(), false), false)
+}
+
 pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
     match kind {
         Kind::Image => decode_image(bytes, SHOW_EDGE).map(Shown::Image).unwrap_or_else(Shown::Error),
@@ -824,7 +836,7 @@ pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
         Kind::Pdf => Shown::Error("This file does not have a PDF header.".into()),
         Kind::Html => {
             let (body, _) = decode_text(bytes, mime, MAX_HTML_BYTES as usize);
-            Shown::Doc { page: doc_page(&body), body, head: None }
+            Shown::Doc { page: doc_page_with_remote(&body, files_allow_remote(), ""), body, head: None }
         }
         Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
         _ => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Text(text, cut) }
