@@ -98,8 +98,10 @@ reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.docu
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
 var old=cur;cur=f;
 if(fade){f.style.opacity='0';f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
-if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
-setTimeout(function(){for(var i=0;i<going.length;i++){if(going[i]!==cur)going[i].remove()}going=[]},180)}
+var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
+// each reveal removes only the frame it faded over: a quicker next reveal still has its own
+// (now fading) frame underneath until its own fade is done, so nothing flashes
+setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
 else{f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
 keep:function(){if(nxt)nxt._keep=1},
@@ -630,6 +632,19 @@ mod tests {
         // links still reach the browser, as before
         assert_eq!(nav_decision("https://example.org/a", true), Nav::Browser);
         assert_eq!(nav_decision("HTTP://example.org/a", true), Nav::Browser);
+    }
+
+    /// A reveal fades over the frame before it and removes only that one when its own fade is done:
+    /// a quicker next reveal keeps its frame underneath (no flash of the page's background).
+    #[test]
+    fn each_reveal_removes_only_the_frame_it_faded_over() {
+        let js = super::SHELL_JS;
+        let reveal = &js[js.find("reveal:function").unwrap()..js.find("keep:function").unwrap()];
+        assert!(reveal.contains("var mine=old?[old]:[]"), "{reveal}");
+        assert!(reveal.contains("for(var i=0;i<mine.length;i++)"));
+        assert!(!reveal.contains("going=[]"), "the timer must not drop frames of a later reveal");
+        // images: ready waits for their sizes, at most 350 ms after the page is laid out
+        assert!(js.contains("imgsDone(d)||Date.now()-t0>350"));
     }
 
     #[test]

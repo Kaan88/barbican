@@ -669,6 +669,12 @@ impl Shell {
     /// The composer placeholder for `kind` of the open message (or the list's single selection).
     pub(super) fn compose(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, from_list: bool) {
         let id = self.targets(from_list).first().cloned();
+        self.compose_for(cx, kind, id);
+    }
+
+    /// Answers (or forwards) message `id`: the open message's full copy when it is that one,
+    /// else the list's.
+    fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: Option<String>) {
         let m = match (&self.rx.msg, &id) {
             (Some(m), Some(i)) if m["id"] == i.as_str() => Some(m.as_ref().clone()),
             (_, Some(i)) => mail::email(i),
@@ -839,6 +845,12 @@ impl Shell {
     /// first message has the tag (Bulwark's "Tag as...", numbered).
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
         let ids = self.targets(from_list);
+        self.tag_menu_ids(cx, ids, from_list, at);
+    }
+
+    /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
+    fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
+        if ids.is_empty() { return; }
         let first = ids.first().and_then(|i| mail::email(i));
         let mut items: Vec<mdshared_ui::menu::MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
@@ -915,9 +927,15 @@ impl Shell {
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
         let ids = std::mem::take(&mut self.rx.menu_for);
-        let from_list = ids.len() != 1 || self.reader.guard.current() != ids.first().map(String::as_str);
+        // the messages the menu was opened for, as far as they are still here (the open message
+        // counts): a row that went while the menu was up is not replaced by the selection
+        let open = self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from));
+        let live = still_here(&ids, |i| mail::email(i).is_some() || open.as_deref() == Some(i));
         match c {
-            Cmd::Compose(k) => self.compose(cx, k, from_list),
+            Cmd::Compose(k) => match live {
+                Some(l) => self.compose_for(cx, k, l.into_iter().next()),
+                None => {}
+            },
             Cmd::Mail(a) if a.starts_with("find-from:") => {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
@@ -928,7 +946,7 @@ impl Shell {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
-            Cmd::Tag => { let p = self.pointer; self.rx.menu_for = ids; let ids = std::mem::take(&mut self.rx.menu_for); self.tag_menu_for(cx, ids, p); }
+            Cmd::Tag => { if let Some(l) = live { let p = self.pointer; let fl = self.reader.guard.current() != l.first().map(String::as_str); self.tag_menu_ids(cx, l, fl, p); } }
             Cmd::Phish => match crate::reader::ask_phishing() {
                 Ok(()) => { self.refresh_banners(); }
                 Err(e) => self.status = e,
@@ -943,10 +961,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn tag_menu_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, at: (f32, f32)) {
-        let from_list = self.reader.guard.current() != ids.first().map(String::as_str);
-        self.tag_menu(cx, from_list, at);
-    }
+
 
     // ---------------- the "Move to" picker ----------------
 
@@ -1625,3 +1640,27 @@ impl Shell {
 
 /// Settings > Accessibility > Single-key shortcuts.
 fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcuts", true) }
+
+/// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
+/// command then does nothing rather than fall back to the selection.
+fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
+    (!live.is_empty()).then_some(live)
+}
+
+#[cfg(test)]
+mod menu_target_tests {
+    use super::still_here;
+
+    #[test]
+    fn a_menu_acts_on_its_own_messages_and_never_on_the_selection() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        // all still listed: all of them
+        assert_eq!(still_here(&ids, |_| true), Some(ids.clone()));
+        // one went while the menu was up: the other only
+        assert_eq!(still_here(&ids, |i| i == "b"), Some(vec!["b".to_string()]));
+        // the target row vanished: nothing (the caller closes the menu, no fallback)
+        assert_eq!(still_here(&["gone".to_string()], |_| false), None);
+        assert_eq!(still_here(&[], |_| true), None);
+    }
+}

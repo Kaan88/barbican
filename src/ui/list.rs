@@ -80,6 +80,9 @@ pub struct MessageList {
     /// A slide the motion code animates (`take_slide`): new rows came in above the top of a list
     /// that sat at its top, and the view was kept on the rows it showed; the scroll it starts from.
     slide: Option<f64>,
+    /// The motion code is running a slide (`set_sliding`): a rebuild meanwhile counts as at the
+    /// top, so a second arrival slides too instead of hiding above the view.
+    sliding: bool,
 }
 
 impl MessageList {
@@ -102,8 +105,12 @@ impl MessageList {
             ctx: None,
             avatar: 32.0,
             slide: None,
+            sliding: false,
         }
     }
+
+    /// The motion code started (true) or ended (false) a slide.
+    pub fn set_sliding(&mut self, on: bool) { self.sliding = on; }
 
     /// The avatar's side in a Regular or Compact row (the metrics').
     pub fn set_avatar(&mut self, side: f32) { self.avatar = side; }
@@ -217,6 +224,7 @@ impl MessageList {
         self.checking = false;
         self.ctx = None;
         self.slide = None;
+        self.sliding = false;
         self.sections.scroll = 0.0;
         self.layout(rows);
     }
@@ -229,7 +237,8 @@ impl MessageList {
             let e = self.entry_of_row[r];
             (self.rows[r].id.clone(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
         });
-        let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 && self.slide.is_none();
+        // at the top, or on the way there (a slide pending or running): new mail slides in
+        let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 || self.slide.is_some() || self.sliding;
         let old_ids: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
         self.layout(rows);
         let new_of: HashMap<&str, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
@@ -242,7 +251,10 @@ impl MessageList {
                 // new mail above a list that sat at its top: the view stays on what it showed for
                 // this frame and slides down to the top (`take_slide`), so the new rows come in
                 // from above instead of hiding above the view
-                if at_top && self.sections.scroll > 0.0 && slid_in(&old_ids, &self.rows, &id) { self.slide = Some(self.sections.scroll); }
+                // (new rows ahead of the old first row: during a slide the row at the top of the
+                // view is not the first one)
+                let fresh = old_ids.first().is_some_and(|first| slid_in(&old_ids, &self.rows, first));
+                if at_top && self.sections.scroll > 0.0 && fresh { self.slide = Some(self.sections.scroll); }
             }
         }
     }
@@ -300,6 +312,7 @@ impl MessageList {
     /// Moves the view by `dy` px (a wheel's positive `dy` scrolls up). True when it moved.
     pub fn scroll_by(&mut self, dy: f32) -> bool {
         self.slide = None;
+        self.sliding = false;
         let before = self.scroll();
         self.sections.scroll = self.sections.clamp_scroll(before - f64::from(dy));
         self.scroll() != before
@@ -1036,6 +1049,20 @@ mod tests {
         moved.swap(0, 3);
         l.rebuild(moved);
         assert_eq!(l.take_slide(), None);
+        // two quick arrivals: the second lands while the first slides; it slides too, from where
+        // the view is, so no new row is left above the view
+        let mut l = list(&[("Today", 10)], 400.0);
+        let with_new = |n: usize, base: &[Mail]| { let mut v: Vec<Mail> = (0..n).map(|k| Mail { id: format!("n{}-{k}", base.len()), header: if k == 0 { "Today".into() } else { String::new() }, sender: "Ada".into(), ..Default::default() }).collect(); let mut b = base.to_vec(); b[0].header.clear(); v.extend(b); v };
+        let first = with_new(1, &l.rows);
+        l.rebuild(first);
+        assert_eq!(l.take_slide(), Some(80.0));
+        l.set_sliding(true);
+        l.set_scroll(30.0);
+        let second = with_new(1, &l.rows);
+        l.rebuild(second);
+        let s = l.take_slide().expect("the second arrival slides");
+        assert_eq!(s, l.scroll());
+        assert_eq!(s, 110.0, "the view kept: 30 into the slide plus the new row");
         // a wheel during the slide takes it over
         let mut l = list(&[("Today", 10)], 400.0);
         l.rebuild(fresh);

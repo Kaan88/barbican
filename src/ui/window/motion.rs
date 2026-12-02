@@ -279,13 +279,16 @@ impl Shell {
     fn motion_slide(&mut self, cx: &mut Cx<'_, Msg>) {
         let anim = cx.anim();
         let motion = mdshared_ui::anim::Motion::tween_ms(fx::SLIDE_MS, fx::EASE_OUT);
+        // a slide asked for (also mid-run: a second arrival restarts it from where the view is)
         if let Some(from) = self.mlist.take_slide() {
             if anim.animates() && self.list_shown() {
                 anim.set("list-slide", from as f32);
                 self.fx.slide_at = Some(from);
+                self.mlist.set_sliding(true);
             } else {
                 self.mlist.set_scroll(0.0);
                 self.fx.slide_at = None;
+                self.mlist.set_sliding(false);
             }
         }
         let Some(last) = self.fx.slide_at else { return };
@@ -296,6 +299,7 @@ impl Shell {
                 // arrived: at the top; taken over by the wheel: where the user put it
                 if (self.mlist.scroll() - last).abs() <= 0.5 { self.mlist.set_scroll(0.0); }
                 self.fx.slide_at = None;
+                self.mlist.set_sliding(false);
                 anim.forget("list-slide");
             }
         }
