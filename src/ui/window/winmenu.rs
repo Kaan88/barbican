@@ -163,6 +163,14 @@ impl WinMenu {
         }
     }
 
+    /// The innermost open level, to read.
+    pub fn deepest(&self) -> &Menu<Pick> {
+        match self {
+            WinMenu::Flat(m) => m,
+            WinMenu::Tree(c, _) => c.menu(c.depth().saturating_sub(1)).expect("a cascade has its root"),
+        }
+    }
+
     /// The innermost open level (the tags while the Tag submenu is open, by the keys or by
     /// the pointer resting on Tag): where the tag flyout's number keys act.
     pub fn deepest_mut(&mut self) -> &mut Menu<Pick> {
@@ -223,7 +231,9 @@ impl WinMenu {
     /// starts with `label` (access marks and case left out), the innermost first. A row that
     /// opens a submenu is rested on until it opens (`None`, and the submenu is open); any other
     /// row is the choice.
-    pub fn pick_label(&mut self, label: &str, now: Instant) -> Option<Pick> {
+    /// `None`: no open row has that label; `Some(None)`: a submenu opened; `Some(Some(id))`: the
+    /// row to choose.
+    pub fn pick_label(&mut self, label: &str, now: Instant) -> Option<Option<Pick>> {
         let WinMenu::Tree(c, _) = self else { return None };
         let want = label.trim().to_lowercase();
         let found = (0..c.depth()).rev().find_map(|k| {
@@ -234,7 +244,7 @@ impl WinMenu {
         let depth = c.depth();
         c.pointer(r.cx(), r.cy(), now);
         c.tick(now + std::time::Duration::from_secs(5));
-        if c.depth() > depth { None } else { Some(id) }
+        Some(if c.depth() > depth { None } else { Some(id) })
     }
 }
 

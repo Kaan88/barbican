@@ -172,14 +172,20 @@ impl Shell {
             Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).danger(),
             Item::new(Pick::Body(BodyCmd::CardPhish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into(),
         ];
-        if self.has_copy_targets(ids) {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep().into());
+        // Copy to account opens the accounts beside it, as in the message menu
+        let copies = self.copy_rows(ids);
+        let copy_row = items.len();
+        if !copies.is_empty() {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         if let Some(addr) = m["from"][0]["email"].as_str() {
             let who = m["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        Some(items.into_iter().map(MarkedNode::new).collect())
+        Some(items.into_iter().enumerate().map(|(i, it)| {
+            let kids = if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            MarkedNode::submenu(it, kids)
+        }).collect())
     }
 
     /// The menu's page still shows what it was opened on (the same show and message; a text body:

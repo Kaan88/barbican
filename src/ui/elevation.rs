@@ -59,6 +59,33 @@ pub fn dialog_card(p: &mut Painter, pal: &mdshared_ui::theme::Palette, r: Rect) 
     mdshared_ui::overlay::draw_dialog_card(p, pal, r)
 }
 
+/// The toolkit's shadow scale is one process-wide knob (`gfx::set_shadow_scale`, which `install`
+/// sets in the window). A test that measures under it, or that draws pictures it compares (the
+/// settings wiring's before / after pages), holds this lock: one such test at a time, the scale
+/// put back to 1 when it ends.
+#[cfg(test)]
+pub(crate) mod scale_lock {
+    static SCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The scale set to `k` while it is held; 1 again when it goes.
+    pub(crate) struct Scale(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Scale {
+        pub(crate) fn set(k: f32) -> Scale {
+            let g = SCALE.lock().unwrap_or_else(|e| e.into_inner());
+            mdshared_ui::gfx::set_shadow_scale(k);
+            Scale(g)
+        }
+    }
+
+    impl Drop for Scale {
+        fn drop(&mut self) { mdshared_ui::gfx::set_shadow_scale(1.0); }
+    }
+
+    /// The lock at the scale tests are drawn at (1), for a test that compares pictures.
+    pub(crate) fn hold() -> Scale { Scale::set(1.0) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,25 +130,7 @@ mod tests {
         sum
     }
 
-    /// The toolkit's shadow scale is one process-wide knob (`gfx::set_shadow_scale`, which
-    /// `install` sets in the window). A test that measures under it holds this guard: it sets the
-    /// scale, keeps every other such test out while it draws, and puts 1 back when it goes. Tests
-    /// that do not draw shadows to measure them never hold it.
-    struct Scale(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
-
-    static SCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    impl Scale {
-        fn set(k: f32) -> Scale {
-            let g = SCALE.lock().unwrap_or_else(|e| e.into_inner());
-            mdshared_ui::gfx::set_shadow_scale(k);
-            Scale(g)
-        }
-    }
-
-    impl Drop for Scale {
-        fn drop(&mut self) { mdshared_ui::gfx::set_shadow_scale(1.0); }
-    }
+    use super::scale_lock::Scale;
 
     /// Darkness of `draw` with the toolkit's global scale at `scale` (the real knob, as the window
     /// runs: `install`).

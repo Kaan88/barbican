@@ -138,6 +138,8 @@ impl Shell {
         })
     }
 
+    /// The Export (or Import) choices as a menu of their own: a chosen Export row whose formats
+    /// were not opened beside it (the automation's way; the folder menu opens them beside it).
     pub(super) fn folder_transfer_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str, exporting: bool, at: (f32, f32)) {
         let cmd = if exporting { FCmd::ExportAs } else { FCmd::ImportFiles };
         let (heading, first, second, glyph) = if exporting {
@@ -275,5 +277,33 @@ impl Shell {
                     cx.request_redraw_all();
                 });
             });
+    }
+}
+
+/// The formats of a folder's Export (EML files, Mailbox) or Import (files, MBOX folders): the
+/// submenu of its row in the folder menu.
+pub(super) fn transfer_rows(id: &str, exporting: bool) -> Vec<MarkedItem<Pick>> {
+    let cmd = if exporting { FCmd::ExportAs } else { FCmd::ImportFiles };
+    let (first, second, glyph) = if exporting {
+        ("EML files (.zip)…", "Mailbox (.mbox)…", mdshared_ui::glyph::DOWNLOAD)
+    } else {
+        ("Choose .eml or .mbox files…", "Keep MBOX folders…", icons::FOLDER)
+    };
+    vec![
+        Item::new(Pick::Folder(cmd(id.into(), false)), first).icon(glyph).into(),
+        Item::new(Pick::Folder(cmd(id.into(), true)), second).icon(glyph).into(),
+    ]
+}
+
+#[cfg(test)]
+mod transfer_rows_tests {
+    use super::*;
+
+    /// The formats a folder's Export and Import rows open beside them: each picks its own format.
+    #[test]
+    fn export_and_import_offer_their_two_formats() {
+        let rows = |exporting| -> Vec<Pick> { transfer_rows("f1", exporting).into_iter().map(|m| Menu::new_marked(vec![m], 0.0, 0.0, false).items[0].id.clone()).collect() };
+        assert_eq!(rows(true), vec![Pick::Folder(FCmd::ExportAs("f1".into(), false)), Pick::Folder(FCmd::ExportAs("f1".into(), true))]);
+        assert_eq!(rows(false), vec![Pick::Folder(FCmd::ImportFiles("f1".into(), false)), Pick::Folder(FCmd::ImportFiles("f1".into(), true))]);
     }
 }

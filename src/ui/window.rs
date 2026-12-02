@@ -1837,8 +1837,9 @@ impl Shell {
     }
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
-        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount)) {
-            self.rx.copy_anchor = self.menu.as_ref().map(|m| (m.rect().x, m.rect().y)).unwrap_or(self.pointer);
+        // the folders of an account open where the menu (or the accounts beside it) was
+        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount | reading::Cmd::CopyFolders(_))) {
+            self.rx.copy_anchor = self.menu.as_ref().map(|m| { let r = m.deepest().rect(); (r.x, r.y) }).unwrap_or(self.pointer);
         }
         self.menu = None;
         // one of the message's actions from the body's menu: that menu is done (`window/body_ctx.rs`)
@@ -1894,7 +1895,7 @@ impl Shell {
         let Some(name) = k.name.clone() else { return };
         // a held key chooses nothing twice: Enter, Space (a tick row that keeps the menu open
         // would flip on every repeat), a digit (its tag) or an access letter
-        if k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_)) { return; }
+        if held_menu_key(&name, k.repeat) { return; }
         // the tag flyout's number hints: 1 to 9 toggle that tag (the innermost open level)
         if let KeyName::Char(c) = &name {
             if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
@@ -3869,6 +3870,12 @@ fn menu_key_as_shift_f10(event: Event) -> Event {
     }
 }
 
+/// A held key repeating in an open menu that must choose nothing: Enter, Space, a digit (a tag
+/// toggle) or any letter (an access key). The arrows and Escape repeat as they always did.
+fn held_menu_key(name: &KeyName, repeat: bool) -> bool {
+    repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_))
+}
+
 /// Shift+F10 with neither Ctrl nor Alt: the keyboard's context-menu key.
 pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
 
@@ -3899,6 +3906,18 @@ mod light_page_tests {
 mod tests {
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
+
+    /// A held Enter, Space, digit or letter picks nothing in an open menu; the first press does,
+    /// and the arrows and Escape repeat.
+    #[test]
+    fn a_held_key_chooses_nothing_in_a_menu() {
+        use super::{held_menu_key, KeyName};
+        for k in [KeyName::Enter, KeyName::Space, KeyName::Char('2'), KeyName::Char('h'), KeyName::Char('D')] {
+            assert!(held_menu_key(&k, true), "{k:?} held");
+            assert!(!held_menu_key(&k, false), "{k:?} pressed");
+        }
+        for k in [KeyName::Down, KeyName::Up, KeyName::Escape] { assert!(!held_menu_key(&k, true), "{k:?}"); }
+    }
 
     /// The Menu key is Shift+F10 (toolkit #192), with or without other keys held, and a held
     /// Menu key stays a repeat (the menus open on the first press only).

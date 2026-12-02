@@ -133,6 +133,8 @@ impl Shell {
 
     pub(super) fn tree_menu_key(&mut self, cx: &mut Cx<'_, Msg>, key: Key, at: (f32, f32)) {
         let f = |c: FCmd| Pick::Folder(c);
+        // rows that open their choices beside them (the Import and Export formats): (row, choices)
+        let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
             Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
@@ -165,15 +167,18 @@ impl Shell {
                     let muted = mail::is_muted(id);
                     v.push(Item::new(f(FCmd::Mute(id.clone())), if muted { "Unmute notifications" } else { "Mute notifications" }).icon(icons::BELL).into());
                 }
+                // Import and Export open their formats beside them (a cascade); disabled, they open nothing
                 if !trash_or_spam {
-                    v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages…").icon(icons::FOLDER).sep()
-                        .enabled(m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none()).into());
+                    let can = m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none();
+                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(id, false))); }
+                    v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages").icon(icons::FOLDER).sep().enabled(can).into());
                 }
                 if let Some(job) = &self.fm.transfer {
                     v.push(Item::new(f(FCmd::CancelTransfer), job.cancel_label()).enabled(job.cancellable()).into());
                 } else {
-                    v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages…").icon(mdshared_ui::glyph::DOWNLOAD)
-                        .enabled(self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0).into());
+                    let can = self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0;
+                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(id, true))); }
+                    v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages").icon(mdshared_ui::glyph::DOWNLOAD).enabled(can).into());
                 }
                 if trash_or_spam {
                     let label = if role == "trash" { "&Empty Trash\u{2026}" } else { "&Empty Spam\u{2026}" };
@@ -198,11 +203,20 @@ impl Shell {
                 return cx.request_redraw_all();
             }
         };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
-        m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for.clear();
         self.fm.folder_menu_at = at;
-        self.menu = Some(m.into());
+        if opens.is_empty() {
+            let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
+            m.set_high_contrast(cx.high_contrast());
+            self.menu = Some(m.into());
+        } else {
+            let mut opens = opens.into_iter().peekable();
+            let nodes = items.into_iter().enumerate().map(|(i, it)| match opens.next_if(|(k, _)| *k == i) {
+                Some((_, kids)) => MarkedNode::submenu(it, kids.into_iter().map(MarkedNode::new).collect()),
+                None => MarkedNode::new(it),
+            }).collect();
+            self.menu = Some(WinMenu::tree(nodes, at, 220.0, cx.high_contrast()));
+        }
         self.rx.last = format!("tree menu {key:?}");
         cx.request_redraw_all();
     }
