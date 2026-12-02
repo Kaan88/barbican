@@ -3870,7 +3870,7 @@ mod tests {
     #[test]
     fn the_search_waits_for_the_typing_to_pause() {
         // every key moves the search's deadline: one search for a burst of typing
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let mut t = Timers::new();
         for k in 0..5u64 { t.arm(Timer::Search, t0 + Duration::from_millis(k * 100)); }
         assert_eq!(t.deadline(Timer::Search), Some(t0 + Duration::from_millis(400 + 300)));
