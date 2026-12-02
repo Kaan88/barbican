@@ -193,6 +193,47 @@ impl Conv {
         }
     }
 
+    /// The conversation as the server has it now (a reply sent, a message arrived, one deleted or
+    /// moved elsewhere): the cards that stay keep their place, state and fold; a card that is gone
+    /// leaves (never the list's own message, whose body the reader shows); a new one comes in at
+    /// its date, expanded unless it is a draft. Answers the ids that came in.
+    pub fn merge(&mut self, fresh: Vec<Card>) -> Vec<String> {
+        let main_id = self.cards.get(self.main).map(|c| c.id.clone()).unwrap_or_default();
+        let focus_id = self.cards.get(self.focus).map(|c| c.id.clone()).unwrap_or_default();
+        let mut keep: Vec<(Card, bool, bool)> = Vec::new();
+        for (i, c) in self.cards.iter().enumerate() {
+            match fresh.iter().find(|f| f.id == c.id) {
+                // what the server says now; a mark made here (read) stays until it says so too
+                Some(f) => keep.push((Card { unread: f.unread && c.unread, ..f.clone() }, self.open[i], self.folded[i])),
+                None if c.id == main_id => keep.push((c.clone(), self.open[i], self.folded[i])),
+                None => {}
+            }
+        }
+        let added: Vec<String> = fresh.iter().filter(|f| !self.cards.iter().any(|c| c.id == f.id)).map(|f| f.id.clone()).collect();
+        for f in fresh.into_iter().filter(|f| added.contains(&f.id)) { let open = !f.draft; keep.push((f, open, false)); }
+        // date order; a card that stays keeps its place among equal times
+        keep.sort_by(|a, b| a.0.received.cmp(&b.0.received));
+        self.cards = keep.iter().map(|k| k.0.clone()).collect();
+        self.open = keep.iter().map(|k| k.1).collect();
+        self.folded = keep.iter().map(|k| k.2).collect();
+        self.main = self.index_of(&main_id).unwrap_or(self.len().saturating_sub(1));
+        self.focus = self.index_of(&focus_id).unwrap_or(self.main);
+        added
+    }
+
+    /// Card `id` left the conversation here (deleted or reported from its menu); the list's own
+    /// message never does. True when it went.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(i) = self.index_of(id).filter(|&i| i != self.main) else { return false };
+        let (main_id, focus_id) = (self.cards[self.main].id.clone(), self.cards.get(self.focus).map(|c| c.id.clone()).unwrap_or_default());
+        self.cards.remove(i);
+        self.open.remove(i);
+        self.folded.remove(i);
+        self.main = self.index_of(&main_id).unwrap_or(0);
+        self.focus = self.index_of(&focus_id).unwrap_or(self.main);
+        true
+    }
+
     /// Card `i` was read (expanded with the mark-as-read setting): its row loses the unread mark.
     pub fn mark_read(&mut self, i: usize) { if let Some(c) = self.cards.get_mut(i) { c.unread = false; } }
 }
@@ -234,6 +275,14 @@ pub fn reveal(top: f32, bottom: f32, offset: f32, view_h: f32, content_h: f32) -
     let max = (content_h - view_h).max(0.0);
     let to = if top < offset { top } else if bottom > offset + view_h { bottom - view_h } else { offset };
     to.clamp(0.0, max)
+}
+
+/// Where the scroll goes to bring a card that came in (top..bottom) into view from `offset`:
+/// its bottom and `foot` under it (the reply bar) shown when there is room, never past its top.
+pub fn bring_in(top: f32, bottom: f32, offset: f32, view_h: f32, content_h: f32, foot: f32) -> f32 {
+    let max = (content_h - view_h).max(0.0);
+    let want = offset.max(bottom + foot - view_h).min(top - 8.0).max(offset.min(top - 8.0));
+    want.clamp(0.0, max)
 }
 
 /// A card's height part way through its expand (`frac` 0 collapsed, 1 expanded).
@@ -391,6 +440,44 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_sent_comes_in_at_the_bottom_expanded_and_nothing_else_moves() {
+        let mut c = conv(5, &[], 4);
+        c.unfold(1);
+        c.toggle(2);
+        let before = c.entries();
+        let mut fresh: Vec<Card> = (0..5).map(|i| card(&format!("m{i}"), &format!("2026-11-{:02}T10:00:00Z", i + 1), false)).collect();
+        fresh.push(card("sent", "2026-11-09T10:00:00Z", false));
+        assert_eq!(c.merge(fresh), ["sent"]);
+        assert_eq!(ids(&c), ["m0", "m1", "m2", "m3", "m4", "sent"]);
+        assert_eq!(c.opened(), [2, 4, 5]);
+        assert_eq!(&c.entries()[..before.len()], &before[..]);
+        assert_eq!(c.main, 4);
+        assert_eq!(c.newest(), Some(5));
+        // the same list again changes nothing
+        let again: Vec<Card> = c.cards.clone();
+        assert!(c.merge(again).is_empty());
+        assert_eq!(c.opened(), [2, 4, 5]);
+    }
+
+    #[test]
+    fn a_message_gone_elsewhere_leaves_and_the_rest_keep_their_state() {
+        let mut c = conv(6, &[], 5);
+        // m2 deleted from another client; the list's own message (m5) is never taken out
+        let fresh: Vec<Card> = [0, 1, 3, 4].iter().map(|&i| card(&format!("m{i}"), &format!("2026-11-{:02}T10:00:00Z", i + 1), false)).collect();
+        assert!(c.merge(fresh).is_empty());
+        assert_eq!(ids(&c), ["m0", "m1", "m3", "m4", "m5"]);
+        assert_eq!(c.main, 4);
+        assert_eq!(c.opened(), [4]);
+        // folded cards stay folded (the divider now stands for the two left)
+        assert_eq!(c.entries()[1], Entry::More { first: 1, n: 2 });
+        // a card's own Delete takes it out at once; the list's message is never taken out
+        assert!(c.remove("m4"));
+        assert!(!c.remove("m5"));
+        assert_eq!(ids(&c), ["m0", "m1", "m3", "m5"]);
+        assert_eq!(c.newest(), Some(3));
+    }
+
+    #[test]
     fn read_marks_only_the_card() {
         let mut c = conv(3, &[1], 2);
         assert!(c.cards[1].unread);
@@ -427,6 +514,18 @@ mod tests {
         assert_eq!(reveal(700.0, 760.0, 0.0, 600.0, 2000.0), 160.0);
         assert_eq!(reveal(100.0, 160.0, 500.0, 600.0, 2000.0), 100.0);
         assert_eq!(reveal(1990.0, 2050.0, 0.0, 600.0, 2000.0), 1400.0);
+    }
+
+    #[test]
+    fn a_new_card_comes_into_view_without_losing_its_top() {
+        // a short card under the view: scrolled just enough for it and the reply bar
+        assert_eq!(bring_in(900.0, 1000.0, 0.0, 800.0, 1100.0, 90.0), 290.0);
+        // a tall one: its top stays in view (8 px under the view's top)
+        assert_eq!(bring_in(900.0, 2000.0, 0.0, 800.0, 2100.0, 90.0), 892.0);
+        // already in view: no move
+        assert_eq!(bring_in(300.0, 400.0, 100.0, 800.0, 1100.0, 90.0), 100.0);
+        // never past the end
+        assert_eq!(bring_in(900.0, 1000.0, 0.0, 800.0, 950.0, 90.0), 150.0);
     }
 
     #[test]

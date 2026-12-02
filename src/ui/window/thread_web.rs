@@ -66,6 +66,9 @@ pub struct Pool {
     then: Option<(String, Kind)>,
     /// A draft card's body on its way (it opens the composer when it lands).
     draft: Option<String>,
+    /// The conversation is being fetched again (live), and another refresh was asked meanwhile.
+    refreshing: bool,
+    refresh_again: bool,
 }
 
 /// The names Reply all to a message goes to, as the reply bar says them: "A, B and C".
@@ -360,8 +363,131 @@ impl Shell {
 
     /// A mail action from a card's menu: from the card's own mailbox, never the folder shown.
     pub(super) fn card_act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
-        self.act_in(cx, ids, action, mail::CONV);
+        self.act_in(cx, ids.clone(), action, mail::CONV);
+        // a question asked first (a delete for good): nothing happened yet
+        if self.rx.last.starts_with("asked") { return; }
+        // deleted or reported: the card leaves the conversation at once (the server's answer
+        // and the next sync confirm it); archived or moved, it stays where it is
+        if matches!(action, "delete" | "spam") {
+            for id in &ids {
+                if self.demo { self.demo_out.gone.insert(id.clone()); }
+                self.conv_drop(cx, id);
+            }
+        }
     }
+
+    /// Card `id` leaves the conversation where it is shown: its body and page go, the reply box
+    /// answers the newest message left.
+    fn conv_drop(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let anchor_id = self.anchor_id();
+        let Some(c) = self.reader.conv.as_mut() else { return };
+        if !c.remove(id) { return; }
+        self.reader.cards.remove(id);
+        self.after_conv_change(anchor_id);
+        cx.request_redraw_all();
+    }
+
+    /// The id of the card the view holds still (its index changes when cards come or go).
+    fn anchor_id(&self) -> Option<(String, f32)> {
+        let (i, y) = self.reader.anchor?;
+        Some((self.reader.conv.as_ref()?.cards.get(i)?.id.clone(), y))
+    }
+
+    /// After cards came or went: the per-index motion starts again from the state, the held
+    /// card is held by its new index, the reply box names who the newest message's answer goes to.
+    fn after_conv_change(&mut self, anchor_id: Option<(String, f32)>) {
+        self.reader.card_frac.clear();
+        self.reader.row_frac.clear();
+        self.reader.anchor = anchor_id.and_then(|(id, y)| self.reader.conv.as_ref()?.index_of(&id).map(|i| (i, y)));
+        self.refresh_quick_who();
+    }
+
+    /// The open conversation again from the server (a reply sent, a push, a card's action
+    /// written): `conv_merged` brings the change in place. One fetch at a time; a refresh asked
+    /// meanwhile runs once more when it lands.
+    pub(super) fn conv_refresh(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(open) = self.reader.guard.current().map(String::from).filter(|_| self.reader.conv.is_some()) else { return };
+        match &self.session {
+            Session::Demo { .. } => { let t = self.listed_thread(&open); self.conv_merged(cx, &open, t); }
+            Session::Live { client, .. } => {
+                if self.rx.cards.refreshing { self.rx.cards.refresh_again = true; return; }
+                self.rx.cards.refreshing = true;
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let res = c.thread_emails(crate::unified::real_id(&open)).map(|mut list| {
+                        list.sort_by_key(|x| x["receivedAt"].as_str().unwrap_or("").to_string());
+                        // the next open of this conversation reads it from the cache: the new list
+                        if let Some(tid) = list.first().and_then(|m| m["threadId"].as_str()).map(String::from) {
+                            let (gen, acct) = (crate::bodycache::generation(), c.state_key());
+                            crate::bodycache::with(|b| { b.put_thread_gen(gen, &acct, &tid, list.clone()); });
+                        }
+                        list
+                    });
+                    post::hop(move |sh, cx| {
+                        sh.rx.cards.refreshing = false;
+                        if !sh.is_live(&c) { return; }
+                        if let Ok(list) = res { sh.conv_merged(cx, &open, list); }
+                        if std::mem::take(&mut sh.rx.cards.refresh_again) { sh.conv_refresh(cx); }
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The conversation of `open` as the server (or the demo) has it now, brought in place:
+    /// new cards grow in at their date, expanded, and come into view; gone ones leave.
+    pub(super) fn conv_merged(&mut self, cx: &mut Cx<'_, Msg>, open: &str, thread: Vec<Value>) {
+        // still the same conversation on screen
+        if self.reader.guard.current() != Some(open) || self.reader.conv.is_none() || thread.is_empty() { return; }
+        let (cards, _) = cards_of(open, &thread);
+        mail::set_conv_messages(thread);
+        let anchor_id = self.anchor_id();
+        let Some(c) = self.reader.conv.as_mut() else { return };
+        let added = c.merge(cards);
+        let ids: HashSet<String> = c.cards.iter().map(|k| k.id.clone()).collect();
+        self.reader.cards.retain(|k, _| ids.contains(k));
+        let anim = cx.anim();
+        for id in &added { anim.set(("thread-card", id.as_str()), 0.0f32); anim.set(("thread-row", id.as_str()), 0.0f32); }
+        self.after_conv_change(anchor_id);
+        let opened: Vec<usize> = added.iter().filter_map(|id| self.reader.conv.as_ref()?.index_of(id)).filter(|&i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i))).collect();
+        for i in opened { self.card_opened(cx, i); }
+        // the newest that came in is brought into view (gliding, no jump)
+        if let Some(last) = added.last() { self.reader.reveal_new = Some(last.clone()); }
+        cx.request_redraw_all();
+    }
+
+    /// A reply went out (or a send was taken back): the open conversation follows. The demo
+    /// has its sent message in its own thread list (`DemoOut::thread`).
+    pub(super) fn conv_after_send(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.reader.conv.is_some() { self.conv_refresh(cx); }
+    }
+
+    /// The demo sent `o`: when it answers a message of the open conversation, it joins that
+    /// conversation (as the server's Sent copy would).
+    pub(super) fn conv_demo_sent(&mut self, o: &crate::jmap::Outgoing) {
+        let Some(answering) = o.answering.as_deref() else { return };
+        let Some(c) = self.reader.conv.as_ref() else { return };
+        if c.index_of(answering).is_none() && !c.cards.iter().any(|k| crate::unified::real_id(&k.id) == answering) { return; }
+        let Some(tid) = self.rx.msg.as_ref().and_then(|m| m["threadId"].as_str().map(String::from)) else { return };
+        let n = self.demo_out.thread.len() + 1;
+        let (name, email) = crate::recipients::split_mailbox(&o.from);
+        let name = if name.trim().is_empty() { self.reader.me_name.clone() } else { name };
+        let to: Vec<Value> = o.to.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|a| { let (n, e) = crate::recipients::split_mailbox(a); json!({"name": n, "email": e}) }).collect();
+        let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let sent_box = mail::role_id("sent").unwrap_or_default();
+        let text = o.text.clone();
+        let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        self.demo_out.thread.push(json!({
+            "id": format!("demo-sent-{n}"), "threadId": tid, "mailboxIds": {sent_box: true}, "keywords": {"$seen": true},
+            "from": [{"name": name, "email": email}], "to": to, "subject": o.subject, "preview": preview,
+            "receivedAt": at, "sentAt": at, "size": text.len(), "hasAttachment": false, "attachments": [],
+            "textBody": [{"partId": "1", "type": "text/plain"}], "htmlBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": text}},
+        }));
+    }
+
+    /// A card's "Show quoted text".
 
     /// A card's "Show quoted text".
     pub(super) fn card_quote(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
@@ -398,7 +524,8 @@ impl Shell {
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         match &self.session {
             Session::Demo { .. } => {
-                let m = demo::body(id, self.demo_now).or_else(|| crate::ui::demo_mock::thread_body(id, self.demo_now));
+                let m = demo::body(id, self.demo_now).or_else(|| crate::ui::demo_mock::thread_body(id, self.demo_now))
+                    .or_else(|| self.demo_out.thread.iter().find(|m| m["id"] == id).cloned());
                 let res = m.map(|m| { let p = crate::prepare_message_body(&m); (Arc::new(m), p) }).ok_or_else(|| "The demo has no such message.".to_string());
                 self.card_landed(cx, id, res, hide_inline);
             }
@@ -620,6 +747,14 @@ impl Shell {
         }
         self.reader.card_frac = frac;
         self.reader.row_frac = rows;
+        // a card that came in: the scroll glides to it (`reader_pane::settle_scroll` sets the goal)
+        if let Some(goal) = self.reader.scroll_goal {
+            let key = "thread-scroll";
+            if let Some(from) = self.reader.scroll_from.take() { anim.set(key, from); }
+            let v = if animates { anim.value(key, goal, fluent::MOVE) } else { goal };
+            self.reader.scroll.set_offset((0.0, f64::from(v)));
+            if (v - goal).abs() < 0.5 && self.reader.reveal_new.is_none() { self.reader.scroll_goal = None; } else { self.rx.cards.moving = true; }
+        }
     }
 
     /// The conversation's state for the automation channel's `reader` probe.
@@ -650,6 +785,15 @@ impl Shell {
             ("more", _) => {
                 let first = self.reader.conv.as_ref().and_then(|c| c.entries().into_iter().find_map(|e| match e { crate::ui::thread_view::Entry::More { first, .. } => Some(first), _ => None }));
                 match first { Some(f) => { self.card_unfold(cx, f); "ok".into() } None => "no divider".into() }
+            }
+            // a card menu's mail action: `act N delete|archive|spam|read!|...`
+            ("act", r) => {
+                let (n, action) = r.split_once(' ').unwrap_or((r, ""));
+                let id = n.parse::<usize>().ok().and_then(|i| self.reader.conv.as_ref()?.cards.get(i).map(|k| k.id.clone()));
+                match (id, action.trim()) {
+                    (Some(id), a) if !a.is_empty() => { self.card_act(cx, vec![id], a); format!("ok {}", self.rx.last) }
+                    _ => "usage: thread act N ACTION".into(),
+                }
             }
             ("all", _) => { self.conv_all(cx, true); "ok".into() }
             ("none", _) => { self.conv_all(cx, false); "ok".into() }

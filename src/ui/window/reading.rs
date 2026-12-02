@@ -352,6 +352,9 @@ impl Shell {
         let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect();
         // the mockups' own six-message conversation (demo only)
         if demo::mockups() { v.extend(crate::ui::demo_mock::thread_extra(&t, self.demo_now)); }
+        // the demo's replies sent into it, less what was deleted from a card
+        v.extend(self.demo_out.thread.iter().filter(|m| m["threadId"] == t.as_str()).cloned());
+        v.retain(|m| !m["id"].as_str().is_some_and(|i| self.demo_out.gone.contains(i)));
         v
     }
 

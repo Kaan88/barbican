@@ -449,7 +449,7 @@ struct Geo {
     lines_for: Option<(u32, usize)>,
     /// Each line of the conversation: its first card, its top and the bottom of its header
     /// (content px), and the content's height.
-    cards: Vec<(usize, f32, f32)>,
+    cards: Vec<(usize, f32, f32, f32)>,
     content_h: f32,
     /// The other expanded cards' text bodies (content px), for selecting.
     card_bodies: Vec<(String, Rect)>,
@@ -516,6 +516,12 @@ pub struct Reader {
     pub card_stills: bool,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
+    /// A card that came in (a reply sent, a message arrived): it is brought into view.
+    pub reveal_new: Option<String>,
+    /// Where the scroll glides to (the window's animator moves it there), and where it was
+    /// when the glide began.
+    pub scroll_goal: Option<f32>,
+    pub scroll_from: Option<f32>,
     /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
     pub still: Option<(u32, u32, Vec<u8>)>,
     pub show_still: bool,
@@ -569,6 +575,9 @@ impl Reader {
             card_slots: Vec::new(),
             card_stills: false,
             sel_card: None,
+            reveal_new: None,
+            scroll_goal: None,
+            scroll_from: None,
             still: None,
             show_still: false,
             web_waiting: false,
@@ -608,6 +617,9 @@ impl Reader {
         self.card_slots.clear();
         self.card_stills = false;
         self.sel_card = None;
+        self.reveal_new = None;
+        self.scroll_goal = None;
+        self.scroll_from = None;
         self.geo.cards.clear();
         self.geo.card_bodies.clear();
         self.still = None;
@@ -782,6 +794,8 @@ impl Reader {
     pub fn wheel(&mut self, dx: f32, dy: f32) -> bool {
         self.anchor = None;
         self.open_scroll = false;
+        self.reveal_new = None;
+        self.scroll_goal = None;
         self.scroll.wheel(f64::from(dx), f64::from(dy), false)
     }
 
@@ -789,6 +803,8 @@ impl Reader {
     pub fn scroll_key(&mut self, name: mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
         self.anchor = None;
         self.open_scroll = false;
+        self.reveal_new = None;
+        self.scroll_goal = None;
         self.scroll.key(name, mods)
     }
 
@@ -804,7 +820,7 @@ impl Reader {
 
     /// Card `i`'s top and its header's bottom on screen, as last drawn (a divider's for its first card).
     pub fn card_screen(&self, i: usize) -> Option<(f32, f32)> {
-        let &(_, top, head) = self.geo.cards.iter().find(|(c, ..)| *c == i)?;
+        let &(_, top, head, _) = self.geo.cards.iter().find(|(c, ..)| *c == i)?;
         let oy = self.scroll.offset().1 as f32;
         Some((self.geo.view.y + top - oy, self.geo.view.y + head - oy))
     }
@@ -813,13 +829,13 @@ impl Reader {
     /// and while bodies above it load.
     pub fn anchor_card(&mut self, i: usize) {
         let oy = self.scroll.offset().1 as f32;
-        if let Some(&(_, top, _)) = self.geo.cards.iter().find(|(c, ..)| *c == i) { self.anchor = Some((i, top - oy)); }
+        if let Some(&(_, top, ..)) = self.geo.cards.iter().find(|(c, ..)| *c == i) { self.anchor = Some((i, top - oy)); }
     }
 
     /// Scrolls the least that brings card `i`'s header into view (the keyboard went there), and
     /// holds it there.
     pub fn reveal_card(&mut self, i: usize) {
-        let Some(&(_, top, head)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return };
+        let Some(&(_, top, head, _)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return };
         let oy = self.scroll.offset().1 as f32;
         let off = tv::reveal(top - 8.0, head + 8.0, oy, self.geo.view.h, self.geo.content_h);
         self.scroll.set_offset((0.0, f64::from(off)));
@@ -1346,7 +1362,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             Entry::Card(i) => layouts.get(i).map(|l| t + l.head_h.min(h)).unwrap_or(t + h),
             Entry::More { .. } => t + h,
         };
-        rd.geo.cards.push((e.first(), t, head_end));
+        rd.geo.cards.push((e.first(), t, head_end, t + h));
     }
     if conv { settle_scroll(rd, view.h, content_h); }
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
@@ -1583,6 +1599,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     p.restore(clip);
     mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);
 }
+
+/// What shows under a card brought into view: the gap and the reply bar.
+const REPLY_FOOT: f32 = 8.0 + 62.0 + 20.0;
 
 /// The tallest page a card gives room to (CSS px).
 const PAGE_MAX: f32 = 60_000.0;
@@ -1862,7 +1881,26 @@ fn draw_quote_lines(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metr
 /// A conversation's scroll for this frame: the first layout after it opened goes to its newest
 /// (or first unread) card; an anchored card stays where it was in the view.
 fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
-    let top_of = |rd: &Reader, i: usize| rd.geo.cards.iter().find(|(c, ..)| *c == i).map(|(_, t, _)| *t);
+    let top_of = |rd: &Reader, i: usize| rd.geo.cards.iter().find(|(c, ..)| *c == i).map(|(_, t, ..)| *t);
+    // a card that came in (a reply sent, a message arrived) is brought into view: the window
+    // glides the scroll to the goal (`scroll_goal`), recomputed while the card grows
+    if let Some(id) = rd.reveal_new.clone() {
+        let at = rd.conv.as_ref().and_then(|c| c.index_of(&id));
+        match at.and_then(|i| rd.geo.cards.iter().find(|(c, ..)| *c == i).copied()) {
+            Some((i, top, _, bottom)) => {
+                let off = rd.scroll.offset().1 as f32;
+                let goal = tv::bring_in(top, bottom, off, view_h, content_h, REPLY_FOOT);
+                if rd.scroll_goal.is_none() { rd.scroll_from = Some(off); }
+                rd.scroll_goal = Some(goal);
+                rd.anchor = None;
+                rd.open_scroll = false;
+                if rd.frac(i) >= 1.0 && rd.row(i) >= 1.0 { rd.reveal_new = None; }
+            }
+            None => rd.reveal_new = None,
+        }
+        return;
+    }
+    if rd.scroll_goal.is_some() { return; }
     if rd.open_scroll && rd.shown != Shown::Loading {
         rd.open_scroll = false;
         let target = rd.conv.as_ref().map(|c| c.focus).unwrap_or(0);

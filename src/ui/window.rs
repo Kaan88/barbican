@@ -986,6 +986,8 @@ impl Shell {
                         if !sh.is_live(&c) { return; }
                         let (full, again) = mail::sync_landed(&c, job, res);
                         sh.list_changed(cx);
+                        // the open conversation follows (a reply sent elsewhere, a message gone)
+                        sh.conv_refresh(cx);
                         if full { sh.reload_list(); } else if again { sh.sync_list(); }
                     });
                 });
