@@ -451,6 +451,7 @@ impl Shell {
         let (w, h) = cx.size();
         let pal = self.col.pal;
         if let Some(host) = self.ov.pal.as_mut() {
+            overlay::draw_backdrop(p, &pal, w, h);
             // the mockup's card stands at 84 of 800 (the toolkit centres it at 12% of the height it is
             // given): the window's height as it sees it is 87.5% of the real one
             host.w.draw(p, &pal, Rect::new(0.0, 0.0, w, h * 0.875), self.m.title_h, true);
