@@ -4,11 +4,12 @@
 //! Stalwart empties Trash and Junk itself only by a server-wide admin setting
 //! (`expunge-trash-after`), which JMAP gives a user no way to set, so mdmail does it on sync.
 //! Deleting is for good, so (each rule tested below):
-//! - it only ever starts from the user's own act in mdmail: setting the days in mdmail's
-//!   Settings and saying yes to the question, or "Turn on" in the Trash / Junk note and yes. The
-//!   answer is kept on this computer only (`consent.json`, never synced) with the days it was
-//!   for: a value that arrives by settings sync or an import (Bulwark's was only a note) never
-//!   deletes anything, and another number needs another yes. Nothing asks by itself;
+//! - it only ever starts from the user's own act in mdmail, for one account: setting the days
+//!   in mdmail's Settings and saying yes to the question, or "Turn on" in that account's Trash /
+//!   Junk note and yes. The answer is kept on this computer only (`consent.json`, never synced)
+//!   per account, folder and days: a value that arrives by settings sync or an import
+//!   (Bulwark's was only a note) never deletes anything, another account needs its own yes, and
+//!   another number needs another yes. Nothing asks by itself;
 //! - only the account's Trash and Junk (by role, read fresh each time, never a cached map), and
 //!   only messages in that folder and no other: destroying a message takes it out of every
 //!   folder, so one also kept elsewhere is never chosen;
@@ -18,14 +19,18 @@
 //!   folder loses its record; one the server reports changed since the last look (Email/changes,
 //!   Stalwart's backwards states included) is first seen again; when the server cannot say what
 //!   changed, every record starts again;
-//! - the clock: nothing is deleted when this computer's time is before the last look, or more
-//!   than [`CLOCK_SLACK`] ahead of the server's (its HTTP Date), or the server's is unknown;
+//! - the clock: a look writes nothing and deletes nothing unless the server's time (its HTTP
+//!   Date) is known and this computer's is within [`CLOCK_SLACK`] of it either way, and not
+//!   before the last look (a clock behind would stamp first-seen times in the past, one ahead
+//!   in the future);
 //! - just before deleting, the messages are read again and chosen again, anything changed
 //!   since the last look is left, and the destroy carries `ifInState` (the state of that read):
-//!   a message restored in between makes the server refuse, and the next look tries again. Not
-//!   while the account has mail writes waiting (a move back to the Inbox may be one);
-//! - one look at a time in this process, and the record file is read, changed and written under
-//!   one lock; the file is per account, named by a hash of its key.
+//!   a message restored in between makes the server refuse, and the next look tries again soon
+//!   ([`RETRY_AFTER`]). Not while the account has mail writes waiting (a move back to the Inbox
+//!   may be one), checked again before each chunk;
+//! - one look or deletion at a time in this process (`LOOKING`); the files are read and written
+//!   under a lock that is never held across a request; the record is per account, named by a
+//!   hash of its key.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,16 +41,18 @@ const DAY: i64 = 86_400;
 const MAX_TRACKED: usize = 20_000;
 /// How far this computer's clock may run ahead of the server's before nothing is deleted.
 pub const CLOCK_SLACK: i64 = 10 * 60;
+/// How soon a deletion that stopped early (the mail changed, writes were waiting) is tried again.
+pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The roles with a retention setting, and their setting keys and names.
-pub const ROLES: [(&str, &str, &str); 2] = [("trash", "retentionTrashDays", "Trash"), ("junk", "retentionJunkDays", "Junk")];
+pub const ROLES: [(&str, &str, &str); 2] = [("trash", "retentionTrashDays", "Trash"), ("junk", "retentionJunkDays", "Spam")];
 
 /// The days set for `role` (0: off).
 pub fn days_for(s: &crate::settings::Settings, role: &str) -> i64 {
     ROLES.iter().find(|r| r.0 == role).map_or(0, |r| s.int(r.1, 0).clamp(0, crate::settings::RETENTION_MAX))
 }
 
-/// The folder name of a role ("Trash", "Junk").
+/// The folder name of a role as the app shows it ("Trash", "Spam").
 pub fn name_of(role: &str) -> &'static str { ROLES.iter().find(|r| r.0 == role).map_or("", |r| r.2) }
 
 /// The role whose setting `key` is.
@@ -71,40 +78,56 @@ fn read_json(path: &std::path::Path) -> Value {
 
 // ---------------------------------------------------------------- the user's yes
 
-/// What the user turned on in mdmail on this computer: role -> days.
+/// What the user turned on in mdmail on this computer: `consent_key(account, role)` -> days.
 pub type Consent = BTreeMap<String, i64>;
 
-/// The user's answers (read once, then kept: only `set_consent` changes them).
+/// An account's short name in the files (a hash of its `Client::state_key`).
+pub fn account_id(account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(account.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The answer's key: the account and the folder's role.
+pub fn consent_key(account: &str, role: &str) -> String { format!("{}|{role}", account_id(account)) }
+
+/// The user's answers (read once, then kept: only `set_consent` changes them). Never held
+/// together with the files' lock.
 static CONSENT: Mutex<Option<Consent>> = Mutex::new(None);
 
 pub fn consent() -> Consent {
-    let mut c = CONSENT.lock().unwrap_or_else(|e| e.into_inner());
-    if c.is_none() {
-        let _g = lock();
-        *c = Some(consent_from(&read_json(&dir().join("consent.json"))));
-    }
-    c.clone().unwrap_or_default()
+    if let Some(c) = CONSENT.lock().unwrap_or_else(|e| e.into_inner()).clone() { return c; }
+    let read = { let _g = lock(); consent_from(&read_json(&dir().join("consent.json"))) };
+    CONSENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(read).clone()
 }
 
 fn consent_from(v: &Value) -> Consent {
     v.as_object().into_iter().flatten().filter_map(|(k, d)| Some((k.clone(), d.as_i64()?))).collect()
 }
 
-/// The user said yes (Some(days)) or turned it off (None) for `role`.
-pub fn set_consent(role: &str, days: Option<i64>) {
-    let _g = lock();
-    let f = dir().join("consent.json");
-    let mut c = consent_from(&read_json(&f));
-    match days { Some(d) if d > 0 => { c.insert(role.into(), d); } _ => { c.remove(role); } }
-    write_json(&f, &json!(c));
+/// The user said yes (Some(days)) or no longer (None) for `role` of `account`; `account` None:
+/// every account's answer for `role` goes (the days were set to 0).
+pub fn set_consent(account: Option<&str>, role: &str, days: Option<i64>) {
+    let c = {
+        let _g = lock();
+        let f = dir().join("consent.json");
+        let mut c = consent_from(&read_json(&f));
+        match (account, days) {
+            (Some(a), Some(d)) if d > 0 => { c.insert(consent_key(a, role), d); }
+            (Some(a), _) => { c.remove(&consent_key(a, role)); }
+            (None, _) => c.retain(|k, _| !k.ends_with(&format!("|{role}"))),
+        }
+        write_json(&f, &json!(c));
+        c
+    };
     *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
 }
 
-/// The days deletion is on for `role`: the setting's, when the user said yes to exactly them
-/// here. A setting alone (synced, imported) is never enough.
-pub fn enabled(prefs: &crate::settings::Settings, consent: &Consent, role: &str) -> Option<i64> {
+/// The days deletion is on for `role` of `account`: the setting's, when the user said yes to
+/// exactly them for this account here. A setting alone (synced, imported), or another
+/// account's yes, is never enough.
+pub fn enabled(prefs: &crate::settings::Settings, consent: &Consent, account: &str, role: &str) -> Option<i64> {
     let d = days_for(prefs, role);
-    (d > 0 && consent.get(role) == Some(&d)).then_some(d)
+    (d > 0 && consent.get(&consent_key(account, role)) == Some(&d)).then_some(d)
 }
 
 /// The line in the head of Trash or Junk: Bulwark's notice once deleting is on, else the offer
@@ -112,8 +135,8 @@ pub fn enabled(prefs: &crate::settings::Settings, consent: &Consent, role: &str)
 #[derive(Clone, Debug, PartialEq)]
 pub enum Note { None, On(i64), Offer(i64) }
 
-pub fn note(prefs: &crate::settings::Settings, consent: &Consent, role: &str) -> Note {
-    match (days_for(prefs, role), enabled(prefs, consent, role)) {
+pub fn note(prefs: &crate::settings::Settings, consent: &Consent, account: &str, role: &str) -> Note {
+    match (days_for(prefs, role), enabled(prefs, consent, account, role)) {
         (0, _) => Note::None,
         (d, Some(_)) => Note::On(d),
         (d, None) => Note::Offer(d),
@@ -130,12 +153,12 @@ impl Note {
     }
 }
 
-/// The question that turns deletion on: title and text.
-pub fn question(role: &str, days: i64) -> (String, String) {
+/// The question that turns deletion on for one account (`label`, its address): title and text.
+pub fn question(role: &str, days: i64, label: &str) -> (String, String) {
     let name = name_of(role);
     let d = if days == 1 { "1 day".to_string() } else { format!("{days} days") };
     (format!("Delete old mail in {name}?"),
-     format!("Messages in {name} for more than {d} are deleted\nfor good each time mdmail syncs, starting now.\nThis cannot be undone."))
+     format!("{label}: messages in {name} for more than {d}\nare deleted for good each time mdmail syncs,\nstarting now. This cannot be undone."))
 }
 
 // ---------------------------------------------------------------- the record
@@ -166,14 +189,12 @@ impl Ledger {
 
 /// The record file of an account (`Client::state_key`): its name is a hash of the key, so two
 /// accounts never share one and nothing of the address is in the name.
-pub fn file_for(account: &str) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let h = Sha256::digest(account.as_bytes());
-    dir().join(format!("{}.json", h.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()))
-}
+pub fn file_for(account: &str) -> std::path::PathBuf { dir().join(format!("{}.json", account_id(account))) }
 
-fn load(account: &str) -> Ledger { Ledger::from_json(&read_json(&file_for(account))) }
-fn save(account: &str, l: &Ledger) { write_json(&file_for(account), &l.to_json()); }
+/// The record, read under the files' lock (held for the read only).
+fn load(account: &str) -> Ledger { let _g = lock(); Ledger::from_json(&read_json(&file_for(account))) }
+/// The record written under the files' lock (held for the write only).
+fn save(account: &str, l: &Ledger) { let _g = lock(); write_json(&file_for(account), &l.to_json()); }
 
 /// The folder holds `ids` now (`now`, unix seconds): new ones are first seen now, ones that left
 /// are forgotten (moved out and back, they start again).
@@ -207,10 +228,15 @@ pub fn select(msgs: &[Value], folder: &str, seen: &BTreeMap<String, i64>, days: 
     }).collect()
 }
 
-/// Whether this computer's clock may be trusted to delete: not before the last look, and not
-/// more than [`CLOCK_SLACK`] ahead of the server's time (unknown: no).
+/// Whether this computer's clock may be trusted to stamp records and delete: the server's time
+/// known and this one within [`CLOCK_SLACK`] of it either way, and not before the last look.
 pub fn clock_ok(now: i64, last_look: Option<i64>, server_now: Option<i64>) -> bool {
-    last_look.is_none_or(|l| now >= l) && server_now.is_some_and(|s| now <= s + CLOCK_SLACK)
+    last_look.is_none_or(|l| now >= l) && server_now.is_some_and(|s| (now - s).abs() <= CLOCK_SLACK)
+}
+
+/// When to look again after a deletion: soon when it stopped early, else at the usual pace.
+pub fn look_again_after(d: &Done, every: std::time::Duration) -> std::time::Duration {
+    if d.stopped.is_some() { RETRY_AFTER.min(every) } else { every }
 }
 
 /// What a look found for one folder.
@@ -293,10 +319,12 @@ pub struct Done { pub deleted: usize, pub stopped: Option<String> }
 
 /// Destroys `ids` in chunks, each only while the account is still in `state` (`ifInState`; each
 /// answer's newState is the next chunk's). A refusal or an error stops it: what went is told.
-pub fn destroy_in_state(c: &crate::jmap::Client, ids: &[String], state: &str) -> Done {
+pub fn destroy_in_state(c: &crate::jmap::Client, ids: &[String], state: &str, may_go: &dyn Fn() -> bool) -> Done {
     let mut done = Done::default();
     let mut state = state.to_string();
     for chunk in ids.chunks(c.max_set()) {
+        // mail writes of the account waiting (a move back may be one): not now
+        if !may_go() { done.stopped = Some("mail changes are still being sent".into()); return done; }
         let r = match c.request(json!([["Email/set", {"accountId": c.account, "ifInState": state, "destroy": chunk}, "d"]])) {
             Ok(r) => r,
             Err(e) => { done.stopped = Some(e); return done; }
@@ -321,7 +349,7 @@ struct Looking;
 impl Drop for Looking { fn drop(&mut self) { LOOKING.store(false, Ordering::SeqCst); } }
 
 /// Why a look did not run.
-pub const CLOCK_REFUSED: &str = "Trash and Junk retention waits: this computer's clock is behind its last look or ahead of the mail server's.";
+pub const CLOCK_REFUSED: &str = "Trash and Spam retention waits: this computer's clock is behind its last look or ahead of the mail server's.";
 
 /// Brings the record up to date for each folder with days set, and finds what is due where the
 /// user turned deletion on (blocking: a worker). Nothing when another look runs. Folders with
@@ -330,7 +358,6 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent:
     if LOOKING.swap(true, Ordering::SeqCst) { return Ok(vec![]); }
     let _looking = Looking;
     let account = c.state_key();
-    let _g = lock();
     let mut l = load(&account);
     let before = l.clone();
     // nothing set: no records kept (set again, every message starts from then)
@@ -340,8 +367,9 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent:
         return Ok(vec![]);
     }
     let (changed, state) = changes(c, l.state.as_deref())?;
-    // the clock went back: the records are not trusted to it (nothing written, nothing deleted)
-    if l.last_look.is_some_and(|t| now < t) { return Err(CLOCK_REFUSED.into()); }
+    // the clock off the server's (either way), unknown, or before the last look: nothing is
+    // stamped, written or deleted (a clock behind would make first-seen times look older)
+    if !clock_ok(now, l.last_look, c.server_now()) { return Err(CLOCK_REFUSED.into()); }
     let roles = roles_now(c)?;
     let mut plans = vec![];
     let mut keep: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
@@ -353,7 +381,7 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent:
         let ids = folder_ids(c, folder)?;
         restart_changed(&mut seen, changed.as_ref(), now);
         note_seen(&mut seen, &ids, now);
-        if enabled(prefs, consent, role) == Some(days) && clock_ok(now, l.last_look, c.server_now()) {
+        if enabled(prefs, consent, &account, role) == Some(days) {
             let due: Vec<String> = ids.iter().filter(|i| seen.get(*i).is_some_and(|t| *t <= now - days * DAY)).cloned().collect();
             if !due.is_empty() {
                 let picked = select(&read(c, &due)?.0, folder, &seen, days, now);
@@ -378,9 +406,12 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent:
 /// destroy is refused by the server if the mail changed after that read.
 pub fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Done, String> {
     let wait = |why: &str| Ok(Done { deleted: 0, stopped: Some(why.into()) });
-    if c.state_key() != p.account || enabled(prefs, consent, &p.role) != Some(p.days) { return wait("retention changed"); }
-    if crate::writeq::global().pending_for(&crate::writeq::key(c)) > 0 { return wait("mail changes are still being sent"); }
-    let _g = lock();
+    if c.state_key() != p.account || enabled(prefs, consent, &p.account, &p.role) != Some(p.days) { return wait("retention changed"); }
+    let lane = crate::writeq::key(c);
+    let may_go = || crate::writeq::global().pending_for(&lane) == 0;
+    if !may_go() { return wait("mail changes are still being sent"); }
+    if LOOKING.swap(true, Ordering::SeqCst) { return wait("another look runs"); }
+    let _looking = Looking;
     let l = load(&p.account);
     if !clock_ok(now, l.last_look, c.server_now()) { return wait(CLOCK_REFUSED); }
     if roles_now(c)?.get(&p.role) != Some(&p.folder) { return wait("the folder changed"); }
@@ -394,7 +425,7 @@ pub fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Setting
     let mut ids = select(&msgs, &p.folder, seen, p.days, now);
     ids.retain(|i| !changed.contains(i));
     if ids.is_empty() { return Ok(Done::default()); }
-    Ok(destroy_in_state(c, &ids, &read_state))
+    Ok(destroy_in_state(c, &ids, &read_state, &may_go))
 }
 
 /// The status line after a deletion.
@@ -423,6 +454,10 @@ mod tests {
     fn prefs(pairs: &[(&str, i64)]) -> crate::settings::Settings {
         crate::settings::Settings::with_prefs(pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect())
     }
+    fn yes_for(account: &str, pairs: &[(&str, i64)]) -> Consent { pairs.iter().map(|(r, d)| (consent_key(account, r), *d)).collect() }
+    /// The tests that look or delete run one at a time (`LOOKING` is the process's).
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> { SERIAL.lock().unwrap_or_else(|e| e.into_inner()) }
 
     #[test]
     fn only_messages_in_trash_alone_and_older_than_the_days_by_both_clocks() {
@@ -463,26 +498,32 @@ mod tests {
     }
 
     #[test]
-    fn only_the_users_yes_in_mdmail_turns_deleting_on() {
+    fn only_the_users_yes_in_mdmail_for_that_account_turns_deleting_on() {
+        let (a, b) = ("https://mail.example.com\nann@example.com\nu1", "https://mail.example.com\nbob@example.com\nu2");
         // a synced or imported value alone: an offer, never deleting
         let p = prefs(&[("retentionTrashDays", 30), ("retentionJunkDays", 7)]);
         let none = Consent::new();
-        assert_eq!(enabled(&p, &none, "trash"), None);
-        assert_eq!(note(&p, &none, "trash"), Note::Offer(30));
-        assert_eq!(note(&p, &none, "trash").text(), "Delete messages here after 30 days?");
-        // yes to 30: on; another number needs another yes
-        let yes: Consent = [("trash".to_string(), 30)].into_iter().collect();
-        assert_eq!(enabled(&p, &yes, "trash"), Some(30));
-        assert_eq!(note(&p, &yes, "trash"), Note::On(30));
-        assert_eq!(note(&p, &yes, "trash").text(), "Messages here are deleted 30 days after they were moved here.");
-        assert_eq!(enabled(&prefs(&[("retentionTrashDays", 14)]), &yes, "trash"), None);
-        assert_eq!(enabled(&p, &yes, "junk"), None);
+        assert_eq!(enabled(&p, &none, a, "trash"), None);
+        assert_eq!(note(&p, &none, a, "trash"), Note::Offer(30));
+        assert_eq!(note(&p, &none, a, "trash").text(), "Delete messages here after 30 days?");
+        // yes to 30 for account a: on there; another number needs another yes
+        let yes = yes_for(a, &[("trash", 30)]);
+        assert_eq!(enabled(&p, &yes, a, "trash"), Some(30));
+        assert_eq!(note(&p, &yes, a, "trash"), Note::On(30));
+        assert_eq!(note(&p, &yes, a, "trash").text(), "Messages here are deleted 30 days after they were moved here.");
+        assert_eq!(enabled(&prefs(&[("retentionTrashDays", 14)]), &yes, a, "trash"), None);
+        assert_eq!(enabled(&p, &yes, a, "junk"), None);
+        // the same synced value for account b: b's own yes is needed
+        assert_eq!(enabled(&p, &yes, b, "trash"), None);
+        assert_eq!(note(&p, &yes, b, "trash"), Note::Offer(30));
         // nothing set: nothing at all
-        assert_eq!(note(&prefs(&[]), &yes, "trash"), Note::None);
-        assert_eq!(enabled(&prefs(&[]), &yes, "trash"), None);
-        let (t, x) = question("junk", 1);
-        assert_eq!(t, "Delete old mail in Junk?");
-        assert!(x.starts_with("Messages in Junk for more than 1 day are deleted\nfor good") && x.contains("cannot be undone"), "{x}");
+        assert_eq!(note(&prefs(&[]), &yes, a, "trash"), Note::None);
+        assert_eq!(enabled(&prefs(&[]), &yes, a, "trash"), None);
+        // the key holds no address
+        assert!(!consent_key(a, "trash").contains("ann") && consent_key(a, "trash").ends_with("|trash"));
+        let (t, x) = question("junk", 1, "ann@example.com");
+        assert_eq!(t, "Delete old mail in Spam?");
+        assert!(x.starts_with("ann@example.com: messages in Spam for more than 1 day\nare deleted for good") && x.contains("cannot be undone"), "{x}");
     }
 
     #[test]
@@ -492,7 +533,17 @@ mod tests {
         assert!(!clock_ok(NOW, None, Some(NOW - CLOCK_SLACK - 1)), "ahead of the server");
         assert!(!clock_ok(NOW, Some(NOW + 1), Some(NOW)), "before the last look");
         assert!(!clock_ok(NOW, None, None), "no server time");
-        assert!(clock_ok(NOW - DAY, None, Some(NOW)), "behind the server only deletes later");
+        assert!(!clock_ok(NOW - DAY, None, Some(NOW)), "behind: first-seen stamps would look older");
+        assert!(clock_ok(NOW - CLOCK_SLACK, None, Some(NOW)));
+        assert!(!clock_ok(NOW - CLOCK_SLACK - 1, None, Some(NOW)));
+    }
+
+    #[test]
+    fn a_stopped_deletion_is_tried_again_soon() {
+        let every = std::time::Duration::from_secs(30 * 60);
+        assert_eq!(look_again_after(&Done { deleted: 0, stopped: Some("x".into()) }, every), RETRY_AFTER);
+        assert_eq!(look_again_after(&Done { deleted: 3, stopped: Some("x".into()) }, every), RETRY_AFTER);
+        assert_eq!(look_again_after(&Done { deleted: 3, stopped: None }, every), every);
     }
 
     #[test]
@@ -515,9 +566,12 @@ mod tests {
         assert_eq!(role_of_key("theme"), None);
     }
 
-    /// A fake Stalwart for the deletion path: Trash "t", Inbox "i"; `state` moves on each write.
-    fn server(log: std::sync::Arc<Mutex<Vec<Value>>>, mismatch: bool) -> crate::jmap::Client {
-        crate::jmap::Client::fake("https://mail.example.test", "u1", &[], move |calls| {
+    /// A fake Stalwart for the deletion path: Trash "t" holding "old", Inbox "i"; `state` moves on
+    /// each write.
+    fn server(log: std::sync::Arc<Mutex<Vec<Value>>>, mismatch: bool) -> crate::jmap::Client { server_of("u1", log, mismatch) }
+
+    fn server_of(account: &str, log: std::sync::Arc<Mutex<Vec<Value>>>, mismatch: bool) -> crate::jmap::Client {
+        crate::jmap::Client::fake("https://mail.example.test", account, &[], move |calls| {
             let call = &calls[0];
             log.lock().unwrap().push(call.clone());
             let (m, a) = (call[0].as_str().unwrap(), &call[1]);
@@ -531,6 +585,7 @@ mod tests {
                     json!(["Email/get", {"state": "s5", "list": list}, "g"])
                 }
                 "Email/changes" => json!(["Email/changes", {"oldState": a["sinceState"], "newState": "s5", "hasMoreChanges": false, "created": [], "updated": ["moved"], "destroyed": []}, "c"]),
+                "Email/query" => json!(["Email/query", {"ids": if a["filter"]["inMailbox"] == "t" { json!(["old"]) } else { json!([]) }}, "q"]),
                 "Email/set" if mismatch => json!(["error", {"type": "stateMismatch"}, "d"]),
                 "Email/set" => json!(["Email/set", {"newState": "s6", "destroyed": a["destroy"]}, "d"]),
                 _ => json!(["error", {"type": "unknownMethod"}, "x"]),
@@ -540,12 +595,16 @@ mod tests {
 
     #[test]
     fn a_deletion_checks_again_and_carries_the_state_it_read() {
+        let _s = serial();
         let log = std::sync::Arc::new(Mutex::new(vec![]));
         let c = server(log.clone(), false);
         c.set_server_now(Some(NOW));
         let p = prefs(&[("retentionTrashDays", 30)]);
-        let yes: Consent = [("trash".to_string(), 30)].into_iter().collect();
         let account = c.state_key();
+        let yes = yes_for(&account, &[("trash", 30)]);
+        // another account's yes is not this one's
+        assert_eq!(apply(&c, &Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into()] },
+            &p, &yes_for("someone else", &[("trash", 30)]), NOW).unwrap().deleted, 0);
         let mut l = Ledger { state: Some("s4".into()), last_look: Some(NOW - 60), ..Default::default() };
         l.seen.insert(seen_key("trash", "t"), seen(&[("old", NOW - 40 * DAY), ("both", NOW - 40 * DAY), ("moved", NOW - 40 * DAY)]));
         save(&account, &l);
@@ -585,12 +644,62 @@ mod tests {
             let ids = calls[0][1]["destroy"].as_array().unwrap().clone();
             Ok(vec![json!(["Email/set", {"newState": "s2", "destroyed": [ids[0]], "notDestroyed": {"x": {"type": "notFound"}}}, "d"])])
         });
-        let d = destroy_in_state(&c, &["a".into(), "x".into()], "s1");
+        let d = destroy_in_state(&c, &["a".into(), "x".into()], "s1", &|| true);
         assert_eq!(d.deleted, 1);
         assert!(d.stopped.is_some());
         let p = Plan { account: "a".into(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec![] };
         assert_eq!(said(&p, &d), "Deleted 1 message from Trash that had been there more than 30 days; the rest stayed (the server kept some of them).");
         assert_eq!(said(&p, &Done { deleted: 0, stopped: Some("x".into()) }), "Nothing was deleted from Trash: x.");
+    }
+
+    #[test]
+    fn writes_waiting_stop_the_next_chunk() {
+        let sets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = sets.clone();
+        let c = crate::jmap::Client::fake("https://mail.example.test", "u5", &[], move |calls| {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![json!(["Email/set", {"newState": "s2", "destroyed": calls[0][1]["destroy"]}, "d"])])
+        });
+        let ids: Vec<String> = (0..600).map(|i| format!("m{i}")).collect();
+        // writes appear after the first chunk went (500 per chunk here): the second is not sent
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let d = destroy_in_state(&c, &ids, "s1", &|| calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0);
+        assert_eq!((d.deleted, sets.load(std::sync::atomic::Ordering::SeqCst)), (500, 1));
+        assert!(d.stopped.as_deref().unwrap().contains("still being sent"));
+        // waiting from the start: nothing is sent
+        let d = destroy_in_state(&c, &ids, "s1", &|| false);
+        assert_eq!((d.deleted, sets.load(std::sync::atomic::Ordering::SeqCst)), (0, 1));
+    }
+
+    #[test]
+    fn a_clock_behind_stamps_nothing_and_ages_nothing() {
+        let _s = serial();
+        let log = std::sync::Arc::new(Mutex::new(vec![]));
+        let c = server_of("u3", log.clone(), false);
+        let account = c.state_key();
+        let _ = std::fs::remove_file(file_for(&account));
+        let p = prefs(&[("retentionTrashDays", 30)]);
+        let yes = yes_for(&account, &[("trash", 30)]);
+        // this computer three days behind the server: refused, nothing written
+        c.set_server_now(Some(NOW));
+        assert_eq!(scan(&c, &p, &yes, NOW - 3 * DAY).unwrap_err(), CLOCK_REFUSED);
+        assert!(!file_for(&account).exists(), "no first-seen stamps from a clock behind");
+        // three days ahead: the same
+        assert_eq!(scan(&c, &p, &yes, NOW + 3 * DAY).unwrap_err(), CLOCK_REFUSED);
+        assert!(!file_for(&account).exists());
+        // no server time: the same
+        c.set_server_now(None);
+        assert!(scan(&c, &p, &yes, NOW).is_err());
+        // the clock right: first seen now, and nothing goes until 30 real days have passed
+        c.set_server_now(Some(NOW));
+        assert!(scan(&c, &p, &yes, NOW).unwrap().is_empty());
+        assert_eq!(load(&account).seen[&seen_key("trash", "t")]["old"], NOW);
+        c.set_server_now(Some(NOW + 29 * DAY));
+        assert!(scan(&c, &p, &yes, NOW + 29 * DAY).unwrap().is_empty());
+        c.set_server_now(Some(NOW + 30 * DAY));
+        let plans = scan(&c, &p, &yes, NOW + 30 * DAY).unwrap();
+        assert_eq!(plans.iter().flat_map(|p| p.ids.clone()).collect::<Vec<_>>(), ["old"]);
+        let _ = std::fs::remove_file(file_for(&account));
     }
 
     /// Live, on the local throwaway Stalwart only (alice): backdated test messages, Trash and
@@ -626,9 +735,10 @@ mod tests {
             ("old-junk", import("old-junk", &[&junk], old)),
         ].into_iter().collect();
         let all: Vec<String> = ids.values().cloned().collect();
+        let _s = serial();
         let p = prefs(&[("retentionTrashDays", 1), ("retentionJunkDays", 1)]);
-        let yes: Consent = [("trash".to_string(), 1), ("junk".to_string(), 1)].into_iter().collect();
         let account = c.state_key();
+        let yes = yes_for(&account, &[("trash", 1), ("junk", 1)]);
         let _ = std::fs::remove_file(file_for(&account));
         // the first look sees them now: nothing is due, whatever their dates
         assert!(scan(&c, &p, &yes, now).unwrap().is_empty());
@@ -636,7 +746,6 @@ mod tests {
         assert!(scan(&c, &p, &Consent::new(), now).unwrap().is_empty());
         // as if mdmail had first seen them two days ago
         {
-            let _g = lock();
             let mut l = load(&account);
             // only this test's messages: anything else in alice's Trash and Junk keeps its time
             for seen in l.seen.values_mut() { for (id, t) in seen.iter_mut() { if all.contains(id) { *t = now - 2 * DAY; } } }

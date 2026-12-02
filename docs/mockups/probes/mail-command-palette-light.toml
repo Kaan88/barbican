@@ -1,0 +1,23 @@
+mock = "mail-command-palette"
+theme = "light"
+demo = "mockups"
+steps = ["head off", "open 0", "sleep 1", "palette", "type go to cal", "sleep 0.6"]
+
+[[probe]]
+id = "S1.card-w"
+pkg = "S1"
+kind = "span"
+axis = "x"
+at = [640, 90]
+token = "--popup"
+ctol = 2
+expect = 638
+tol = 4
+
+[[probe]]
+id = "4.8.modal-backdrop"
+pkg = "4.8"
+kind = "color"
+at = [1250, 770]
+hex = "#b5b5b5"
+tol = 4

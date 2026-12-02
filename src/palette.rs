@@ -105,13 +105,13 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
                 let g = "Mail";
                 v.push(cmd("mail:reply", g, I_REPLY, "Reply", &k("r")));
                 v.push(cmd("mail:reply-all", g, I_REPLYALL, "Reply all", &k("a")));
-                v.push(cmd("mail:forward", g, I_FORWARD, "Forward", &k("f")));
+                v.push(cmd("mail:forward", g, I_FORWARD, "Forward", if x.single_keys { "f" } else { "Ctrl + Shift + G" }));
                 v.push(cmd("mail:archive", g, I_ARCHIVE, "Archive", &k("e")));
                 v.push(cmd("mail:delete", g, I_DELETE, "Delete", &k("#")));
                 if x.mail_unread { v.push(cmd("mail:read", g, I_READ, "Mark as read", "Shift + I")); }
                 else { v.push(cmd("mail:unread", g, I_MAIL, "Mark as unread", &k("u"))); }
                 v.push(cmd("mail:star", g, I_STAR, if x.mail_flagged { "Unstar" } else { "Star" }, &k("s")));
-                v.push(cmd("mail:spam", g, I_SPAM, if x.in_junk { "Not spam" } else { "Mark as spam" }, &k("!")));
+                v.push(cmd("mail:spam", g, I_SPAM, if x.in_junk { "Not spam" } else { "Report spam" }, &k("!")));
                 if x.conversation {
                     v.push(cmd("mail:expand-all", g, I_MAIL, "Expand all messages", &k(";")));
                     v.push(cmd("mail:collapse-all", g, I_MAIL, "Collapse all messages", &k(":")));

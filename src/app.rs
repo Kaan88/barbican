@@ -42,8 +42,12 @@ pub fn account_names() -> Vec<String> {
     oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect()
 }
 
-/// Two letters for an account's avatar.
+/// An avatar uses the initials of the first two words, or two letters of a single name.
 pub fn initials(s: &str) -> String {
+    let mut words = s.split_whitespace().filter_map(|word| word.chars().find(|c| c.is_alphanumeric()));
+    if let (Some(first), Some(second)) = (words.next(), words.next()) {
+        return [first, second].into_iter().flat_map(char::to_uppercase).collect();
+    }
     let letters: String = s.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
     if letters.is_empty() { "?".into() } else { letters.to_uppercase() }
 }

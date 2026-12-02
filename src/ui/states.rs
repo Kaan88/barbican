@@ -92,6 +92,16 @@ pub fn empty(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, glyph: &st
     }
 }
 
+/// The icon, title and hint of an empty state in a short inline section.
+pub fn inline_empty(p: &mut Painter, pal: &Palette, area: Rect, icon: &str, title: &str, hint: &str) {
+    let tile = Rect::new(area.x, area.cy() - 17.0, 34.0, 34.0);
+    p.frame(tile, 8.0, pal.pane, pal.line);
+    p.icon(icon, 16.0, tile.cx(), tile.cy(), pal.muted);
+    let x = tile.right() + 10.0;
+    p.text(Face::Semibold, 14.0, x, area.cy() - 7.0, title, pal.text, (area.right() - x).max(0.0));
+    p.text(Face::Ui, 12.0, x, area.cy() + 9.0, hint, pal.muted, (area.right() - x).max(0.0));
+}
+
 /// A keycap (kit `.kbd`: 20 high, 4 px corners, a 2 px foot), its left at `x`; the width it took.
 fn keycap(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, y: f32, label: &str) -> f32 {
     let w = (p.measure(Face::Ui, m.text_small, label) + 16.0).max(24.0).round();

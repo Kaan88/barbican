@@ -21,7 +21,6 @@ use crate::ui::folder_tree::{self, Section};
 use folder_tree::PENDING;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
-use mdshared_ui::overlay;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
 
 /// A choice of a sidebar menu.
@@ -43,12 +42,25 @@ pub enum FCmd {
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    Empty(String),
-    Delete(String),
-    TagDelete(String),
-    /// Turning Trash or Junk retention on (role, days): deleting for good from then on. Asked only
-    /// after the user's own act (the setting changed in Settings, the folder note's "Turn on").
-    Retention(String, i64),
+    Empty(String), Delete(String), TagDelete(String),
+    Contact(String), Group(String),
+    File(String),
+    Draft(u64),
+    Recovered(Vec<String>),
+    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
+    SettingsReset,
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool },
+    /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
+    /// deleting for good from then on. Asked only after the user's own act (the days set in
+    /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
+    Retention { account: String, label: String, role: String, days: i64 },
+}
+
+impl Ask {
+    fn default_choice(&self) -> crate::ui::confirm::Choice {
+        use crate::ui::confirm::Choice::{Action, Cancel};
+        match self { Self::File(_) | Self::Mail { .. } => Action, _ => Cancel }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +76,7 @@ pub struct FolderUi {
     pub ask: Option<Ask>,
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
     ask_at: Option<std::time::Instant>,
+    ask_focus: crate::ui::confirm::Choice,
     ask_hover: Option<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
@@ -79,25 +92,14 @@ pub struct FolderUi {
     demo_next: u32,
 }
 
-/// The confirm dialog's width.
-const ASK_W: f32 = 420.0;
-/// How long a question that deletes for good takes no input after it comes up (a press or key
-/// meant for what was there before must not answer it).
+/// How long a question that turns on deleting for good takes no input after it comes up (a
+/// press or key meant for what was there before must not answer it).
 pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// A question whose yes cannot be undone and that the user did not ask for by that very press
-/// (retention): Enter is Cancel, Cancel is the default, input settles first, a double click's
-/// second press is nothing.
-fn careful(a: &Ask) -> bool { matches!(a, Ask::Retention(..)) }
-
-/// What a key or press does to a careful question: None = nothing.
-pub fn careful_answer(enter: bool, escape: bool, settled: bool, clicks: u32, on_yes: bool, on_no: bool) -> Option<bool> {
-    if !settled { return None; }
-    if enter || escape { return Some(false); }
-    if clicks > 1 { return None; }
-    if on_yes { return Some(true); }
-    if on_no { return Some(false); }
-    None
+/// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
+/// for retention).
+pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
+    matches!(a, Ask::Retention { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -375,9 +377,11 @@ impl Shell {
     // ---------------- the confirm dialog ----------------
 
     pub(super) fn ask_open(&mut self, a: Ask) {
+        self.fm.ask_focus = a.default_choice();
         self.fm.ask = Some(a);
         self.fm.ask_at = Some(std::time::Instant::now());
         self.fm.ask_hover = None;
+        self.fm.ask_hits.clear();
     }
 
     /// The dialog's words: title, text, the button.
@@ -387,7 +391,7 @@ impl Shell {
             Ask::Empty(id) => {
                 let n = mail::mailboxes().iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["totalEmails"].as_i64()).unwrap_or(0);
                 let what = if n == 1 { "The message in it is".to_string() } else { format!("The {n} messages in it are") };
-                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Empty")
+                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Delete for good")
             }
             Ask::Delete(id) => {
                 let kids = crate::folders::has_children(&mail::mailboxes(), id);
@@ -395,15 +399,40 @@ impl Shell {
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
-            Ask::Retention(role, days) => { let (t, x) = crate::retention::question(role, *days); (t, x, "Turn on") }
+            Ask::Contact(id) => {
+                let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
+                (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
+            }
+            Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
+            Ask::File(id) => {
+                let name = crate::files::node(id).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
+                (format!("Move “{name}” to Trash?"), "You can restore it from Trash.".into(), "Move to Trash")
+            }
+            Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::Recovered(ids) => (
+                if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
+                "Unsaved changes will be lost for good.".into(), "Discard",
+            ),
+            Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
+            Ask::SettingsReset => ("Reset all settings?".into(),
+                "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::Mail { ids, action, .. } => {
+                let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
+                if action == "archive" {
+                    (format!("Archive {what}?"), "You can find archived messages in Archive.".into(), "Archive")
+                } else {
+                    (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
+                }
+            }
+            Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
     }
 
     /// The dialog's answer.
-    fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
+    pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
         // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
-        if let Ask::Retention(role, days) = a { return self.retention_answer(cx, &role, days, yes); }
+        if let Ask::Retention { account, role, days, .. } = a { return self.retention_answer(cx, &account, &role, days, yes); }
         if !yes { return cx.request_redraw_all(); }
         match a {
             Ask::Empty(id) => {
@@ -429,7 +458,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
-            Ask::Retention(..) => {}
+            Ask::Retention { .. } => {}
             Ask::TagDelete(id) => {
                 let mut defs = crate::tags::defs();
                 match crate::tags::remove(&mut defs, &id) {
@@ -437,6 +466,23 @@ impl Shell {
                     Err(e) => self.status = e,
                 }
             }
+            Ask::Contact(id) => self.contacts_delete(cx, id),
+            Ask::Group(id) => self.contacts_delete_group(cx, id),
+            Ask::File(id) => self.files_delete(cx, &id, false),
+            Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
+            Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
+            Ask::SettingsReset => self.settings_reset(cx),
+            Ask::Mail { ids, action, generation, card } => {
+                let ids = (generation == mail::list_generation())
+                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
+                match ids {
+                    Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
+                    Some(ids) => self.act_with_confirm(cx, ids, &action, true),
+                    None => self.status = "The list changed. Check the selection and try again.".into(),
+                }
+            }
+            Ask::Draft(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -445,28 +491,9 @@ impl Shell {
         self.fm.ask_hits.clear();
         let Some(a) = self.fm.ask.clone() else { return };
         let (title, text, yes) = self.ask_words(&a);
-        let pal = self.col.pal;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        let lines: Vec<&str> = text.lines().collect();
-        let card = overlay::dialog_card(ASK_W, 76.0 + 20.0 * lines.len() as f32 + overlay::DIALOG_FOOTER, w, h);
-        let foot = crate::ui::elevation::dialog_card(p, &pal, card);
-        let tw = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 17.0, card.x + overlay::DIALOG_PAD, card.y + 34.0, &title, pal.text, tw);
-        for (k, line) in lines.iter().enumerate() {
-            p.text(Face::Ui, self.m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0 + 20.0 * k as f32, line, pal.muted, tw);
-        }
-        // Cancel, then the action at the bottom right (the review's one rule for dialogs)
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let yw = overlay::dialog_button_w(p, yes);
-        let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, 32.0);
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(ok.x - 8.0 - cw, by, cw, 32.0);
-        // a careful question: Cancel is the default (the accent button, with the keyboard's ring)
-        let safe = careful(&a);
-        overlay::draw_dialog_button(p, &pal, cancel, "Cancel", safe, self.fm.ask_hover == Some(AskHit::No), false);
-        overlay::draw_dialog_button(p, &pal, ok, yes, !safe, self.fm.ask_hover == Some(AskHit::Yes), false);
-        if safe { focus::draw_ring(p, &pal, cancel, self.m.radius); }
+        let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
+            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false, self.fm.ask_focus);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -475,42 +502,25 @@ impl Shell {
     /// The sidebar menus' turn at an event, before the window's own handling: the confirm dialog
     /// (modal), the rename field (it has the keyboard), a mail drag. True: taken.
     pub(super) fn folder_ui_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if self.fm.ask.as_ref().is_some_and(careful) {
+        if let Some(a) = self.fm.ask.clone() {
             let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
-            let settled = self.fm.ask_at.is_none_or(|t| t.elapsed() >= ASK_SETTLE);
-            let answer = match event {
-                Event::PointerMove { x, y } => {
-                    let h = hit(self, *x, *y);
-                    if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
-                    None
-                }
-                Event::Press { x, y, button: Button::Left, clicks, .. } => {
-                    let h = hit(self, *x, *y);
-                    careful_answer(false, false, settled, *clicks, h == Some(AskHit::Yes), h == Some(AskHit::No))
-                }
-                Event::Key(k) if !k.repeat => careful_answer(k.name == Some(KeyName::Enter), k.name == Some(KeyName::Escape), settled, 1, false, false),
-                Event::Key(_) | Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => None,
-                _ => return false,
-            };
-            if let Some(yes) = answer { self.ask_answer(cx, yes); }
-            cx.request_redraw_all();
-            return true;
-        }
-        if self.fm.ask.is_some() {
-            let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+            // a question that turns on deleting for good takes nothing for a moment after it shows
+            if settling(&a, self.fm.ask_at.map(|t| t.elapsed())) && matches!(event, Event::Press { .. } | Event::Key(_) | Event::Release { .. } | Event::Text(_)) {
+                return true;
+            }
             match event {
                 Event::PointerMove { x, y } => {
                     let h = hit(self, *x, *y);
                     if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
                 }
-                Event::Press { x, y, button: Button::Left, .. } => match hit(self, *x, *y) {
+                Event::Press { x, y, button: Button::Left, clicks: 1 } => match hit(self, *x, *y) {
                     Some(AskHit::Yes) => self.ask_answer(cx, true),
                     Some(AskHit::No) => self.ask_answer(cx, false),
                     None => {}
                 },
-                Event::Key(k) => match k.name {
-                    Some(KeyName::Escape) => self.ask_answer(cx, false),
-                    Some(KeyName::Enter) if !k.repeat => self.ask_answer(cx, true),
+                Event::Key(k) => match k.name.as_ref().and_then(|name| self.fm.ask_focus.on_key(name, k.repeat)) {
+                    Some(crate::ui::confirm::Key::Move(choice)) => self.fm.ask_focus = choice,
+                    Some(crate::ui::confirm::Key::Answer(choice)) => self.ask_answer(cx, choice == crate::ui::confirm::Choice::Action),
                     _ => {}
                 },
                 Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
@@ -740,7 +750,8 @@ impl Shell {
                 ("yes", true) => { self.ask_answer(cx, true); format!("ok {}", self.status) }
                 (_, true) => { self.ask_answer(cx, false); "ok".into() }
             },
-            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask)}).to_string(),
+            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
+                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus))}).to_string(),
         }
     }
 }
@@ -758,20 +769,19 @@ fn name_taken(parent: Option<&str>, name: &str, except: Option<&str>) -> Option<
 #[cfg(test)]
 mod careful_tests {
     use super::*;
+    use crate::ui::confirm::{Choice, Key};
 
     #[test]
-    fn a_question_that_deletes_for_good_is_hard_to_answer_yes_by_accident() {
-        // before it has settled: nothing, not even its own buttons
-        assert_eq!(careful_answer(true, false, false, 1, false, false), None);
-        assert_eq!(careful_answer(false, false, false, 1, true, false), None);
-        // Enter is Cancel, Escape is Cancel (and nothing is kept: `retention_answer`)
-        assert_eq!(careful_answer(true, false, true, 1, false, false), Some(false));
-        assert_eq!(careful_answer(false, true, true, 1, false, false), Some(false));
-        // a double click's second press is nothing; a single click on yes is yes
-        assert_eq!(careful_answer(false, false, true, 2, true, false), None);
-        assert_eq!(careful_answer(false, false, true, 1, true, false), Some(true));
-        assert_eq!(careful_answer(false, false, true, 1, false, true), Some(false));
-        assert_eq!(careful_answer(false, false, true, 1, false, false), None);
-        assert!(careful(&Ask::Retention("trash".into(), 30)) && !careful(&Ask::Empty("t".into())));
+    fn turning_retention_on_is_hard_to_answer_yes_by_accident() {
+        let a = Ask::Retention { account: "k".into(), label: "ann@example.com".into(), role: "trash".into(), days: 30 };
+        // Cancel is the default: Enter (and Escape) answer Cancel; a repeat answers nothing
+        assert_eq!(a.default_choice(), Choice::Cancel);
+        assert!(matches!(Choice::Cancel.on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel))));
+        assert!(matches!(Choice::Cancel.on_key(&KeyName::Escape, false), Some(Key::Answer(Choice::Cancel))));
+        assert!(Choice::Cancel.on_key(&KeyName::Enter, true).is_none());
+        // input waits for it to settle; other questions do not
+        assert!(settling(&a, Some(std::time::Duration::from_millis(100))));
+        assert!(!settling(&a, Some(ASK_SETTLE)));
+        assert!(!settling(&Ask::Empty("t".into()), Some(std::time::Duration::from_millis(100))));
     }
 }

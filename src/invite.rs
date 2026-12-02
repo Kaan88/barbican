@@ -139,7 +139,7 @@ pub fn duration_secs(d: &str) -> Option<i64> {
 /// "Mon 17 Nov 2026, 10:00 – 11:00 (Europe/Berlin)". UTC events show in local time; events in
 /// another zone keep their wall clock and name the zone (no tz database here).
 pub fn when(ev: &Value, local_zone: &str) -> String {
-    use chrono::{Duration, NaiveDateTime, TimeZone};
+    use chrono::{Datelike, Duration, NaiveDateTime, TimeZone};
     let Some(start) = ev["start"].as_str().and_then(|s| NaiveDateTime::parse_from_str(s.get(..19).unwrap_or(s), "%Y-%m-%dT%H:%M:%S").ok()) else { return String::new() };
     let dur = ev["duration"].as_str().and_then(duration_secs).unwrap_or(0);
     let all_day = ev["showWithoutTime"] == true;
@@ -150,13 +150,17 @@ pub fn when(ev: &Value, local_zone: &str) -> String {
         (start, String::new())
     } else { (start, format!(" ({tz})")) };
     let e = s + Duration::seconds(dur);
+    let fmt = crate::cal_fmt::DateFmt::current();
+    let dash = crate::cal_fmt::DASH;
     if all_day {
         let last = if dur >= 86_400 { e - Duration::days(1) } else { s };
-        return if last.date() > s.date() { format!("{} – {}", s.format("%a %d %b %Y"), last.format("%a %d %b %Y")) } else { format!("{}, all day", s.format("%a %d %b %Y")) };
+        let day = fmt.date_with_weekday(s.date());
+        return if last.date() > s.date() { format!("{day}{dash}{}", fmt.date_with_weekday(last.date())) } else { format!("{day}, all day") };
     }
-    if dur == 0 { return format!("{}{zone}", s.format("%a %d %b %Y, %H:%M")); }
-    if e.date() == s.date() { format!("{} – {}{zone}", s.format("%a %d %b %Y, %H:%M"), e.format("%H:%M")) }
-    else { format!("{} – {}{zone}", s.format("%a %d %b %Y, %H:%M"), e.format("%a %d %b, %H:%M")) }
+    let start = fmt.stamp(s, true, true);
+    if dur == 0 { return format!("{start}{zone}"); }
+    let end = if e.date() == s.date() { fmt.time(e) } else { fmt.stamp(e, e.date().year() != s.date().year(), true) };
+    format!("{start}{dash}{end}{zone}")
 }
 
 /// The event's place: the first location's name (or its description).
@@ -371,8 +375,8 @@ pub fn cancel_plan(stored: &[Value], cancel: &Value, sender: Option<&str>) -> Ca
 pub fn cancel_notice(p: &CancelPlan, trusted: bool, sender: &str) -> Option<String> {
     if !p.removable() || (p.from_organizer && trusted) { return None; }
     Some(match (&p.organizer, p.from_organizer) {
-        (Some(o), false) => format!("This cancellation was sent from {sender}, but the event in your calendar is organized by {o}. Only the organizer can cancel it. Remove it yourself if you trust this message."),
-        _ => "This cancellation could not be verified as coming from the organizer. Remove the event yourself if you trust this message.".into(),
+        (Some(o), false) => format!("This cancellation was sent from {sender}, but the event in your calendar is organised by {o}. Only the organiser can cancel it. Remove it yourself if you trust this message."),
+        _ => "This cancellation could not be verified as coming from the organiser. Remove the event yourself if you trust this message.".into(),
     })
 }
 
@@ -437,7 +441,7 @@ pub fn remove_cancelled(c: &crate::jmap::Client, cancel: &Value, sender: Option<
         Removal::Nothing => return Err(ERR_GONE.into()),
         _ => {}
     }
-    if !plan.from_organizer { return Err("This cancellation did not come from the event's organizer.".into()); }
+    if !plan.from_organizer { return Err("This cancellation did not come from the event's organiser.".into()); }
     let req = removal_request(&c.account_for(CAP), &plan.removal).ok_or("Nothing to remove.")?;
     let r = c.call(req)?;
     if let Some(e) = set_failure(&r) { return Err(e); }
@@ -836,7 +840,7 @@ fn send_proposal(c: &crate::jmap::Client, p: &Proposal, series_keys: bool) -> Re
 pub fn apply_proposal(c: &crate::jmap::Client, counter: &Value, sender: Option<&str>, mine: &[String], zone: &str) -> Result<String, String> {
     let uid = counter["uid"].as_str().ok_or("This proposal names no event.")?;
     let p = proposal(&stored_all(c, uid)?, counter, sender, mine, zone).ok_or("The event is not in your calendar.")?;
-    if !p.organizer_me { return Err("You do not organize this event.".into()); }
+    if !p.organizer_me { return Err("You do not organise this event.".into()); }
     if !p.from_participant { return Err("This proposal did not come from one of the event's participants.".into()); }
     if p.patch.is_empty() { return Err("The event already has these changes.".into()); }
     match send_proposal(c, &p, true) {
@@ -864,12 +868,12 @@ pub fn trust(ev: &Value, method: &Method, from: Option<&str>, auth: &[crate::aut
     let internal = !has_auth && sd.as_ref().is_some_and(|d| mine.iter().any(|m| crate::auth::domain_of(m).as_ref() == Some(d)));
     let (s, e) = (sender.clone().unwrap_or_default(), expected.clone().unwrap_or_default());
     let mismatch_text = if from_attendee { format!("This response was sent from {s}, while the attendee answering in the calendar data is {e}") }
-        else { format!("This invitation was sent from {s}, while the organizer listed in the calendar data is {e}") };
+        else { format!("This invitation was sent from {s}, while the organiser listed in the calendar data is {e}") };
     if mismatch && (failed || !verified) { return Some((true, format!("{mismatch_text}, and the message could not be verified."))); }
     if failed { return Some((true, "Mail authentication checks for this invitation failed. Treat calendar actions with caution.".into())); }
     if mismatch { return Some((false, format!("{mismatch_text}."))); }
     if *method != Method::Unknown && !internal && !verified {
-        return Some((false, "This invitation does not include verified mail authentication. Confirm the details with the organizer if anything looks unusual.".into()));
+        return Some((false, "This invitation does not include verified mail authentication. Confirm the details with the organiser if anything looks unusual.".into()));
     }
     None
 }
@@ -1042,7 +1046,7 @@ mod tests {
         let cancel = json!({"uid": "u1", "sequence": 1, "organizerCalendarAddress": "mailto:ann@example.test"});
         let p = cancel_plan(&[e.clone()], &cancel, Some("ann@example.test"));
         assert!(p.removable() && !p.from_organizer, "the organizer written in the cancellation does not count");
-        assert!(cancel_notice(&p, true, "ann@example.test").unwrap().contains("organized by olga@acme.com"));
+        assert!(cancel_notice(&p, true, "ann@example.test").unwrap().contains("organised by olga@acme.com"));
         let p = cancel_plan(&[e], &cancel, Some("olga@acme.com"));
         assert_eq!(cancel_notice(&p, true, "olga@acme.com"), None);
         assert!(cancel_notice(&p, false, "olga@acme.com").unwrap().contains("could not be verified"));

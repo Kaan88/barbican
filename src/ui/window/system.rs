@@ -119,16 +119,20 @@ impl Shell {
     }
 
     /// Deletes the plan's messages (blocking: a worker) and says how many went and, when it
-    /// stopped early, why; the folders and the list are read again.
+    /// stopped early, why; the folders and the list are read again. A deletion that stopped is
+    /// tried again after `retention::RETRY_AFTER`, not at the next folder reload.
     fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
         let prefs = settings::Settings::load();
         let res = crate::retention::apply(&c, &p, &prefs, &crate::retention::consent(), chrono::Utc::now().timestamp());
         post::hop(move |sh, cx| {
             if !sh.is_live(&c) { return; }
+            if let Ok(d) = &res {
+                let wait = crate::retention::look_again_after(d, RETENTION_EVERY);
+                sh.retention_at = Instant::now().checked_sub(RETENTION_EVERY.saturating_sub(wait));
+            }
             match res {
-                Ok(d) if d.deleted == 0 && d.stopped.is_none() => return,
-                // nothing went for a passing reason (writes waiting, the mail moved): the next look
-                Ok(d) if d.deleted == 0 => { sh.retention_at = None; return; }
+                // nothing went (nothing due, or a passing reason): quiet
+                Ok(d) if d.deleted == 0 => return,
                 Ok(d) => { sh.status = crate::retention::said(&p, &d); sh.reload_folders(); sh.sync_list(); }
                 Err(e) => sh.status = format!("Old mail in {} could not be deleted: {e}", p.name),
             }
@@ -136,33 +140,49 @@ impl Shell {
         });
     }
 
-    /// The days of `role` were set in mdmail's Settings: 0 turns deleting off at once; a number
-    /// that is not the one the user said yes to asks (Cancel by default).
+    /// The account retention answers are for: its key (`Client::state_key`; the demo's own) and
+    /// how the question names it. None signed out.
+    pub(super) fn retention_account(&self) -> Option<(String, String)> {
+        match &self.session {
+            Session::Live { client, user } => Some((client.state_key(), user.clone())),
+            Session::Demo { account } => Some((format!("demo\n{account}"), self.accounts.get(*account).map(|a| a.email.clone()).unwrap_or_default())),
+            _ => None,
+        }
+    }
+
+    /// The days of `role` were set in mdmail's Settings: 0 turns deleting off (every account); a
+    /// number that is not the one this account said yes to asks (Cancel by default). Other
+    /// accounts get the offer in their own Trash / Junk.
     pub(super) fn retention_set_here(&mut self, cx: &mut Cx<'_, Msg>, role: &str) {
         let days = crate::retention::days_for(&settings::Settings::load(), role);
-        if days == 0 { crate::retention::set_consent(role, None); return cx.request_redraw_all(); }
-        if crate::retention::consent().get(role) == Some(&days) { return; }
+        if days == 0 { crate::retention::set_consent(None, role, None); return cx.request_redraw_all(); }
+        let Some((account, label)) = self.retention_account() else { return };
+        if crate::retention::consent().get(&crate::retention::consent_key(&account, role)) == Some(&days) { return; }
         // another number than the one said yes to: off until this one gets its yes
-        crate::retention::set_consent(role, None);
-        self.ask_open(super::folder_menu::Ask::Retention(role.to_string(), days));
+        crate::retention::set_consent(Some(&account), role, None);
+        self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), days });
         cx.request_redraw_all();
     }
 
-    /// The Trash / Junk note's "Turn on": the same question.
+    /// The Trash / Junk note's "Turn on": the same question, for the account shown.
     pub(super) fn retention_offer(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((role, crate::retention::Note::Offer(days))) = self.retention_note() else { return };
-        self.ask_open(super::folder_menu::Ask::Retention(role.to_string(), days));
+        let Some((account, label)) = self.retention_account() else { return };
+        self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), days });
         cx.request_redraw_all();
     }
 
-    /// The answer: yes turns deleting on for these days (and looks now); no keeps nothing.
-    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, role: &str, days: i64, yes: bool) {
+    /// The answer: yes turns deleting on for this account and these days (and looks now, when
+    /// that account is still the one shown); no keeps nothing.
+    pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, account: &str, role: &str, days: i64, yes: bool) {
         let name = crate::retention::name_of(role);
         if yes && crate::retention::days_for(&settings::Settings::load(), role) == days {
-            crate::retention::set_consent(role, Some(days));
-            self.status = format!("{name} retention is on: messages there longer than {days} {} are deleted when mdmail syncs.", if days == 1 { "day" } else { "days" });
-            self.retention_at = None;
-            self.retention_check();
+            crate::retention::set_consent(Some(account), role, Some(days));
+            self.status = format!("{name} retention is on for this account: messages there longer than {days} {} are deleted when mdmail syncs.", if days == 1 { "day" } else { "days" });
+            if self.retention_account().is_some_and(|(a, _)| a == account) {
+                self.retention_at = None;
+                self.retention_check();
+            }
         } else {
             self.status = format!("Nothing is deleted from {name}. Its note offers this again.");
         }

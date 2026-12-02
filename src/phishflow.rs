@@ -59,8 +59,8 @@ pub fn nothing_text(p: &Plan) -> String {
 
 /// The question (Bulwark `confirm_message`).
 pub fn confirm_text(address: &str, count: usize) -> String {
-    if count == 1 { format!("The message goes to {address} and moves to Junk.") }
-    else { format!("Each of the {count} messages goes to {address} as its own report and moves to Junk.") }
+    if count == 1 { format!("The message goes to {address} and moves to Spam.") }
+    else { format!("Each of the {count} messages goes to {address} as its own report and moves to Spam.") }
 }
 
 /// What the confirmation says is left out of a selection (nothing: empty).
@@ -75,13 +75,13 @@ pub fn left_out_text(p: &Plan) -> String {
 pub fn outcome_text(address: &str, moved: usize, not_moved: &[String], failed: &[String]) -> String {
     let mut parts: Vec<String> = vec![];
     if moved > 0 {
-        parts.push(if moved == 1 { format!("Reported to {address} and moved to Junk.") }
-                   else { format!("{moved} messages reported to {address} and moved to Junk.") });
+        parts.push(if moved == 1 { format!("Reported to {address} and moved to Spam.") }
+                   else { format!("{moved} messages reported to {address} and moved to Spam.") });
     }
     if let Some(first) = not_moved.first() {
         let n = not_moved.len();
-        parts.push(if n == 1 { format!("Reported to {address}, but the message couldn't be moved to Junk: {first}") }
-                   else { format!("Reported to {address}, but {n} messages couldn't be moved to Junk: {first}") });
+        parts.push(if n == 1 { format!("Reported to {address}, but the message couldn't be moved to Spam: {first}") }
+                   else { format!("Reported to {address}, but {n} messages couldn't be moved to Spam: {first}") });
     }
     if let Some(first) = failed.first() {
         let n = failed.len();
@@ -139,7 +139,7 @@ fn undo_one(i: &UndoItem) -> Result<(), String> {
     // only a message that is still in Junk goes back: one the user filed elsewhere since stays
     let got = i.client.call(serde_json::json!([["Email/get", {"accountId": i.client.account, "ids": [i.id], "properties": ["mailboxIds"]}, "g"]]))?;
     let still = got.first().map(|x| &x[1]["list"][0]["mailboxIds"]).and_then(|m| junk.as_ref().map(|j| m[j.as_str()].as_bool() == Some(true))).unwrap_or(false);
-    if !still { return Err("The message is no longer in Junk.".into()); }
+    if !still { return Err("The message is no longer in Spam.".into()); }
     let r = i.client.call(phish::undo_call(&i.client.account, &i.id, &i.origin, junk.as_deref()))?;
     match r.first().and_then(|x| x[1]["notUpdated"].get(&i.id)).filter(|e| !e.is_null()) {
         Some(e) => Err(crate::jmap::set_error(e)),
@@ -273,17 +273,17 @@ mod tests {
 
     #[test]
     fn the_question_names_the_address_and_the_count() {
-        assert_eq!(confirm_text("sec@example.test", 1), "The message goes to sec@example.test and moves to Junk.");
-        assert_eq!(confirm_text("sec@example.test", 3), "Each of the 3 messages goes to sec@example.test as its own report and moves to Junk.");
+        assert_eq!(confirm_text("sec@example.test", 1), "The message goes to sec@example.test and moves to Spam.");
+        assert_eq!(confirm_text("sec@example.test", 3), "Each of the 3 messages goes to sec@example.test as its own report and moves to Spam.");
     }
 
     #[test]
     fn the_toast_follows_bulwark() {
         let a = "sec@example.test";
-        assert_eq!(outcome_text(a, 1, &[], &[]), "Reported to sec@example.test and moved to Junk.");
-        assert_eq!(outcome_text(a, 3, &[], &[]), "3 messages reported to sec@example.test and moved to Junk.");
-        assert_eq!(outcome_text(a, 0, &["No Junk folder".into()], &[]), "Reported to sec@example.test, but the message couldn't be moved to Junk: No Junk folder");
-        assert!(outcome_text(a, 1, &["x".into(), "y".into()], &[]).contains("but 2 messages couldn't be moved to Junk: x"));
+        assert_eq!(outcome_text(a, 1, &[], &[]), "Reported to sec@example.test and moved to Spam.");
+        assert_eq!(outcome_text(a, 3, &[], &[]), "3 messages reported to sec@example.test and moved to Spam.");
+        assert_eq!(outcome_text(a, 0, &["No Spam folder".into()], &[]), "Reported to sec@example.test, but the message couldn't be moved to Spam: No Spam folder");
+        assert!(outcome_text(a, 1, &["x".into(), "y".into()], &[]).contains("but 2 messages couldn't be moved to Spam: x"));
         assert_eq!(outcome_text(a, 0, &[], &["Refused".into()]), "The message couldn't be reported: Refused");
         // some of each: everything is said
         let t = outcome_text(a, 2, &[], &["a".into(), "b".into()]);

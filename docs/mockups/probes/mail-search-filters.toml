@@ -1,10 +1,9 @@
-# B8 search results with filters (F/mail-search-filters). The app has no Filters button, chip row or
-# Filters panel yet (Bulwark's advanced search); these probes cover what the results list shares with the mock.
+# B8 search results with the Search filters panel open from Ctrl+Shift+F.
 # The demo's results are its own messages (content differs), so only geometry is checked.
 mock = "mail-search-filters"
 theme = "dark"
 demo = "mockups"
-steps = ["search contract from:hana has:attachment after:2020-01-01", "sleep 1", "filters", "sleep 0.5"]
+steps = ["search contract from:hana has:attachment after:2020-01-01", "sleep 1", "key Ctrl+Shift+F", "sleep 0.5"]
 
 [[probe]]
 id = "B8.title-h"

@@ -1288,11 +1288,15 @@ impl Client {
     /// one): an octets quota that counts FileNode (Stalwart's account quota lists Email,
     /// SieveScript, FileNode, CalendarEvent, ContactCard), else [`Client::quota`]'s. None: the
     /// server reports no quota.
-    pub fn files_quota(&self) -> R<Option<(u64, u64)>> {
+    pub fn files_quota(&self) -> R<Option<((u64, u64), bool)>> {
         let list = self.quotas()?;
         let files = list.iter().filter(|q| q["resourceType"] == "octets" && q["types"].as_array().is_some_and(|t| t.iter().any(|x| x == "FileNode")))
             .min_by_key(|q| q["scope"] != "account");
-        Ok(files.or_else(|| crate::quota::pick(&list)).map(|q| (q["used"].as_u64().unwrap_or(0), crate::quota::effective_limit(q))))
+        let mail = crate::quota::pick(&list);
+        Ok(files.or(mail).map(|q| {
+            let separate = !mail.is_some_and(|m| std::ptr::eq(m, q));
+            ((q["used"].as_u64().unwrap_or(0), crate::quota::effective_limit(q)), separate)
+        }))
     }
 
     // ------------------------------------------------------------------
@@ -1969,13 +1973,13 @@ pub fn stalwart_state(mut id: u64) -> String {
     out
 }
 
-/// Stalwart change ids only grow: a new state below the old one means its counters went back
-/// (a restore), and it would then answer with an empty delta. Re-fetch in full instead.
 /// An HTTP Date header ("Wed, 02 Dec 2026 12:00:00 GMT") as unix seconds.
 pub fn http_date(v: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc2822(v.trim()).ok().map(|d| d.timestamp())
 }
 
+/// Stalwart change ids only grow: a new state below the old one means its counters went back
+/// (a restore), and it would then answer with an empty delta. Re-fetch in full instead.
 pub fn went_back(since: &str, new: &str) -> bool {
     matches!((stalwart_change_id(since), stalwart_change_id(new)), (Some(a), Some(b)) if b < a)
 }

@@ -61,18 +61,17 @@ fn the_not_applicable_rows_are_not_shown() {
 
 #[test]
 fn the_date_region_orders_dates() {
-    assert_eq!(settings::date_pattern("auto", true, false), "%d %b %Y");
-    assert_eq!(settings::date_pattern("en-GB", false, false), "%d %b");
-    assert_eq!(settings::date_pattern("en-US", true, true), "%a %b %-d, %Y");
-    assert_eq!(settings::date_pattern("iso", true, false), "%Y-%m-%d");
-    assert_eq!(settings::numeric_date_pattern("auto"), "%d/%m/%Y");
-    assert_eq!(settings::numeric_date_pattern("en-US"), "%m/%d/%Y");
-    assert_eq!(settings::numeric_date_pattern("iso"), "%Y-%m-%d");
-    let t = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 11, 18, 14, 3, 0).unwrap();
-    assert_eq!(t.format(&settings::date_pattern("en-US", true, true)).to_string(), "Wed Nov 18, 2026");
-    assert_eq!(t.format(&settings::date_pattern("iso", true, false)).to_string(), "2026-11-18");
-    assert_eq!(t.format(settings::clock_pattern(true)).to_string(), "2:03 PM");
-    assert_eq!(t.format(settings::clock_pattern(false)).to_string(), "14:03");
+    use crate::cal_fmt::{DateFmt, Region};
+    let t = chrono::NaiveDate::from_ymd_opt(2026, 11, 4).unwrap().and_hms_opt(14, 3, 0).unwrap();
+    for (locale, h12, stamp, numeric) in [
+        ("auto", false, "Wed 4 Nov 2026, 14:03", "04/11/2026, 14:03"),
+        ("en-US", true, "Wed Nov 4, 2026, 2:03 PM", "11/04/2026, 2:03 PM"),
+        ("iso", false, "Wed 2026-11-04, 14:03", "2026-11-04, 14:03"),
+    ] {
+        let f = DateFmt::new(Region::of(locale), h12);
+        assert_eq!(f.stamp(t, true, true), stamp);
+        assert_eq!(f.numeric_stamp(t), numeric);
+    }
 }
 
 #[test]

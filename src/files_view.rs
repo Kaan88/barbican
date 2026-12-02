@@ -130,7 +130,7 @@ pub fn row_key(label: &str) -> Option<&'static str> {
         "Default sort" => "files:defaultSortKey",
         "Sort direction" => "files:defaultSortDir",
         "Show file icons" => "files:showIcons",
-        "Colored icons" => "files:coloredIcons",
+        "Coloured icons" => "files:coloredIcons",
         "Show thumbnails" => "files:showThumbnails",
         "Show hidden files" => "files:showHiddenFiles",
         _ => return None,
@@ -601,8 +601,8 @@ pub fn path_of(names: &[String]) -> String {
 }
 
 /// A full date and time for the panel (Bulwark formatFullDate), in the list's style.
-pub fn full_date(t: chrono::DateTime<chrono::Local>, clock: &str) -> String {
-    t.format(&format!("{}, {clock}", crate::settings::date_pattern(&crate::settings::date_locale(), true, false))).to_string()
+pub fn full_date(t: chrono::DateTime<chrono::Local>, fmt: crate::cal_fmt::DateFmt) -> String {
+    fmt.stamp(t.naive_local(), true, false)
 }
 
 // ---------------------------------------------------------------- listed nodes
@@ -665,13 +665,8 @@ pub fn names_to(k: &str) -> Vec<String> {
     names
 }
 
-fn date_of(v: &Value, clock: &str) -> String {
-    crate::mail::parse_time(v).map(|t| full_date(t, clock)).unwrap_or_default()
-}
-
-/// The clock format of the panel's dates, from the time format setting.
-pub fn clock() -> &'static str {
-    if crate::settings::str_pref("timeFormat", "24h") == "12h" { "%-I:%M %p" } else { "%H:%M" }
+fn date_of(v: &Value, fmt: crate::cal_fmt::DateFmt) -> String {
+    crate::mail::parse_time(v).map(|t| full_date(t, fmt)).unwrap_or_default()
 }
 
 /// The details panel's rows for one node (Bulwark file-details-panel.tsx).
@@ -692,7 +687,8 @@ pub struct Details {
 }
 
 /// The panel for node `key`; `owner` is the name of the account a shared file comes from.
-pub fn details(key: &str, n: &Value, owner: Option<&str>, clock: &str) -> Details {
+pub fn details(key: &str, n: &Value, owner: Option<&str>) -> Details {
+    let fmt = crate::cal_fmt::DateFmt::current();
     let name = n["name"].as_str().unwrap_or("").to_string();
     let dir = crate::files::is_dir(n);
     let mime = if dir { String::new() } else { n["type"].as_str().or(n["mediaType"].as_str()).unwrap_or("").to_string() };
@@ -702,8 +698,8 @@ pub fn details(key: &str, n: &Value, owner: Option<&str>, clock: &str) -> Detail
         kind: kind_of(&name, dir, &mime),
         typ: type_row(&name, dir, &mime),
         size: if dir { String::new() } else { crate::human_size(size) },
-        modified: date_of(&n["modified"], clock),
-        created: date_of(&n["created"], clock),
+        modified: date_of(&n["modified"], fmt),
+        created: date_of(&n["created"], fmt),
         sharing: sharing(shared_in, owner, n["shareWith"].as_object().map_or(0, |m| m.len())),
         path: path_of(&names_to(key)),
         can_preview: !dir && matches!(plan(&name, &mime, size), Plan::Preview(..)),
@@ -796,7 +792,7 @@ pub fn load_preview(c: &Client, acc: &str, blob: &str, name: &str, mime: &str, k
             let subject = no_bidi(m["subject"].as_str().unwrap_or(""));
             let head = EmlHead {
                 from: addrs(&m["from"]), to: addrs(&m["to"]), cc: addrs(&m["cc"]),
-                date: crate::mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+                date: crate::mail::parse_time(&m["sentAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
                 subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
             };
             let body = crate::body_html(&m);
@@ -953,7 +949,7 @@ Attachments: a.pdf (1 KB)
 
     #[test]
     fn settings_rows_map_to_the_object_fields() {
-        let labels = ["Show files as", "Default sort", "Sort direction", "Show file icons", "Colored icons", "Show thumbnails", "Show hidden files"];
+        let labels = ["Show files as", "Default sort", "Sort direction", "Show file icons", "Coloured icons", "Show thumbnails", "Show hidden files"];
         let keys: Vec<&str> = labels.iter().map(|l| row_key(l).unwrap()).collect();
         assert_eq!(keys, ["files:defaultViewMode", "files:defaultSortKey", "files:defaultSortDir", "files:showIcons", "files:coloredIcons", "files:showThumbnails", "files:showHiddenFiles"]);
         assert!(row_key("Show file").is_none());
@@ -1117,8 +1113,8 @@ Attachments: a.pdf (1 KB)
         assert_eq!(path_of(&["Docs".into(), "a.txt".into()]), "/Docs/a.txt");
         use chrono::TimeZone;
         let t = chrono::Local.with_ymd_and_hms(2026, 3, 4, 15, 7, 0).unwrap();
-        assert_eq!(full_date(t, "%H:%M"), "04 Mar 2026, 15:07");
-        assert_eq!(full_date(t, "%-I:%M %p"), "04 Mar 2026, 3:07 PM");
+        assert_eq!(full_date(t, crate::cal_fmt::DateFmt::default()), "4 Mar 2026, 15:07");
+        assert_eq!(full_date(t, crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::Us, true)), "Mar 4, 2026, 3:07 PM");
         assert_eq!(iso_ms(&json!("2026-01-01T00:00:00Z")), 1_767_225_600_000);
         assert_eq!(iso_ms(&json!("nope")), 0);
         assert_eq!(iso_ms(&Value::Null), 0);

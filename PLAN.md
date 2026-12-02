@@ -1293,6 +1293,54 @@ Owner's report on the real account (briefs/owner-v29 10-14).
 - Live check (local Stalwart as alice, throwaway profile under a scratch APPDATA, settings sync off, Remember me off; 14 messages imported with Email/import, two of them HTML with an inline image without width/height, four arrivals imported while the app ran; nothing sent): 16/16 pass: new mail at the top slides in (scroll 0, first row, reader kept), two arrivals 120 ms apart both show at the top, scrolled down the same row stays on top (scroll 400 -> 478), the HTML message shows with its picture and the text under it already in place (no reflow in the strip), fast switching between two HTML messages ends revealed, right-click opens nothing and retargets with the menu open, avatar clicks check in place with the reader unchanged and Escape goes back; all imported messages destroyed, folder counts identical before and after, the window never came to the front. Strips: review/img/v29-list/live-*.png.
 - Not verified: real mouse right-clicks (automation `rclick`). Known: Files still select on right-click.
 
+## v29-consist: confirmations, formatting and consistency (2026-12-02)
+
+Design review §4 and fix-list 7–8, with the Settings, Mail search and Contacts follow-ups.
+Baseline: `3f07527` (v29-list). The toolkit pin that later advanced on `origin/main` is a separate lane.
+
+- 4.1–4.2: ordinary confirmations share the dimmed card and a bottom-right footer, with Cancel
+  before the named action. Mail uses the existing confirmation preferences and Undo for reversible
+  actions; Files Trash asks and supports Restore. Permanent Mail and Files deletion still needs a
+  second Delete; Enter on a Send warning returns to editing. Side panels save on change. Contacts,
+  the Files attachment picker and Settings text editors use explicit Save or Attach. The picker
+  disables Attach until a file is selected. Sieve Save validates and activates the script; a failed
+  save keeps the text available for correction. The composer's Send stays in place.
+- 4.3–4.6: Mail, Files, Contacts and Calendar display dates through `cal_fmt` with General's region
+  and time preferences and en dashes for ranges. Avatars share the rounded-square shape, initials
+  rule and display-name colour. Use British spelling, Spam / Report spam / Not spam, Star / Unstar /
+  Starred, and Search filters in Mail versus Rules in Settings. Ctrl+Shift+F opens Search filters
+  even with a message selected; Ctrl+F retains its context and Ctrl+N opens a new Calendar event.
+- 4.7–4.9: Mail's in-place checks were already present; Files keeps its checkbox column and
+  Contacts its single selection. The command palette dims the window like the shortcuts sheet.
+  Mail and Files use the same quota units. The whole-view motion redesign is deferred.
+- Settings shows a no-match state and inline empty states for Rules, Script and Recovery; Settings
+  and Contacts have one search field each. Mail's no-results state offers Include Spam and Trash
+  and Clear filters with an empty reader. Contacts detail labels fit longer phone types, and the
+  editor presents partial birthdays as dates.
+- Already at baseline: Mail Undo, tooltips and shortcuts-sheet layout, parked drafts, toast
+  placement, consolidated Settings, Calendar Tasks, RSVP and overlap, and Mail check-in-place.
+- Evidence: `../review/img/v29-consist/{before,after}/report.md`; 52 light/dark scenes, from 34/52
+  (273/297 probes) at baseline to 52/52 (297/297). `compare/` holds paired screenshots; `behaviour/`
+  under each side captures the keyboard and confirmation checks. Both apps stayed in the
+  background on isolated demo profiles. Live server writes were not verified.
+- Toolkit request: an inline, read-only empty-state row in `Form` so Settings can use it directly.
+
+### Review follow-up
+
+- Ctrl+Shift+G forwards with single-key shortcuts off, including when the HTML reader has focus.
+- Shared confirmations show the focused button; Tab, Shift+Tab and arrows move focus,
+  Enter or Space activates it and Escape cancels. Only reversible mail and file actions default
+  to the action. Recovered drafts and Empty Trash/Spam default to Cancel. Settings resets
+  and the simple delete rows use the same dialog; identity and security changes keep their
+  existing account and permission checks and their own confirmation.
+- A stale mail selection asks the user to review it; permanent mail deletion ignores double-clicks
+  and any second press within 300 ms. A Sieve save whose session changed unlocks only that editor
+  and retains the script. Widening a folder search adds Spam and Trash beside the open folder.
+- Merged `origin/main` at `d5bc9c0` with the toolkit pin, caret, admin and smart composer work,
+  and the owner-approved privacy checker support for the co-author trailer.
+- Merged `origin/main` at `85282f0`: shared confirmations now keep a card's own mailbox context,
+  and the repeat-key guard applies to both the reader page and expanded conversation cards.
+
 ## v29-thread: conversations as cards in place, reply-all past a forward (v29-thread, 2026-12-02)
 
 Owner: the old view swapped the clicked message into the expanded slot at the bottom (the newest moved up as a row). Now as Gmail/Outlook/Apple Mail/Bulwark.
@@ -1407,3 +1455,14 @@ From the parity audit (bugs and dead settings).
 - Tests: `retention` (consent, clock, record file name, ifInState and re-check on a fake server, partial destroy), `folder_menu::careful_tests`, `writeq::an_accounts_waiting_writes_are_counted_on_their_own`, `win::only_the_users_own_flip_undoes_a_startup_apps_off` (throwaway HKCU keys), `jmap::http_dates_read`. Live (`retention::tests::live_retention`, ignored; local Stalwart, alice, 1 day, backdated imports): only this test's old Trash-only and Junk-only messages went; one also in the Inbox, a new one, an Inbox one, one moved out and one moved out and back between the look and the delete stayed; the test's messages are removed after. Stalwart sends a Date header.
 - Incident in the first live run: the test backdated every first-seen record, so 2 older messages that were already in alice's Deleted Items and Junk Mail on the local test server were deleted too. They could not be restored (Stalwart's deleted-item archive is Enterprise-only there). The test now backdates only its own messages and asserts the plan is exactly them.
 - Merged origin/main 85282f0 (v29-thread, v29-parity): the More menu keeps Save as .eml, Download all and Expand/Collapse all; parity rows re-applied on v29-parity's file (G-029, G-030, G-057, S-keyless-005, G-089, G-101 done; S-showContactsDirectory wont-do; S-postExportAction done; N-008 partial; new S-retentionTrashDays/JunkDays).
+
+### v30-desk recheck fixes (Opus recheck)
+
+- A. Clock: a look stamps, writes and deletes nothing unless the server's time is known and this computer's is within 10 min of it either way and not before the last look (`clock_ok`, checked in `scan` before anything is written; a clock behind would have made first-seen times look older). Test `a_clock_behind_stamps_nothing_and_ages_nothing` (fake server: 3 days behind and ahead refused with no file written; corrected, nothing due at 29 days, due at 30).
+- B. The yes is per account: `consent_key(account, role)` (a hash of `state_key`, no address in the file) with its days; the question names the account ("robin@example.com: messages in Trash for more than 30 days ..."); a synced value or another account's yes never deletes. Setting the days to 0 drops every account's yes for that folder.
+- C. The files' lock is taken only around a file read or write, never across a request; `consent()` reads its file without holding `CONSENT` (no lock-order cycle); `LOOKING` keeps scans and deletions single (apply takes it too). The UI thread only ever waits on a file read.
+- D. A deletion that stopped (mail changed, writes waiting) is tried again after 5 min (`RETRY_AFTER`, `look_again_after`), not at every folder reload.
+- E. Writes waiting for the account are checked before every destroy chunk (`destroy_in_state(.., may_go)`). Test `writes_waiting_stop_the_next_chunk`.
+- Nit: the `went_back` doc comment is back on `went_back`.
+- Merged origin/main 2519f7e (v29-consist): the retention question uses the shared confirm dialog (`ui::confirm`, Cancel the default choice: Enter answers Cancel, Tab/arrows move, a double click's second press is nothing) and keeps its 500 ms input hold (`folder_menu::settling`). Junk is called Spam in the app now: the row "Spam retention (days)", the note and question say Spam.
+- Live (`live_retention`, alice): the plan is asserted to be exactly the test's own messages before any delete; only its old Trash-only and Spam-only messages went. A first try of the reworked test hung (its own lock taken twice) after importing its 7 messages; they were removed by their tag, the test fixed, and alice's folders are back to Inbox 2, Archive 2, Sent 8, Trash and Spam 0.

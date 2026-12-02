@@ -419,6 +419,7 @@ pub fn save_script(c: &Client, text: &str, scripts: &[Value]) -> Result<(), Stri
     let acc = c.account_for("urn:ietf:params:jmap:sieve");
     let (blob, _) = c.upload(text.as_bytes().to_vec(), "application/sieve")?;
     let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
+    if v[0][0] == "error" { return Err(crate::jmap::method_error(&v[0][1])); }
     if let Some(err) = v[0][1]["error"].as_object() {
         return Err(format!("Not saved: {}", err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script")));
     }
@@ -725,7 +726,7 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
     let (label, desc) = match part {
         "security" => ("Password & sign-in", "Your password, two-step sign-in and app passwords are kept on your mail server. Sign in to an account to change them."),
         "vacation" => ("Out of office", "The automatic reply is kept on your mail server. Sign in to an account to set it."),
-        "filters" => ("Filters", "Your rules run on your mail server. Sign in to an account to see and change them."),
+        "filters" => ("Rules", "Sign in to see and change the rules for incoming mail."),
         "recover" => ("Recover deleted items", "Your mail server keeps deleted messages for a while. Sign in to an account to put them back."),
         "organize" => ("Your folders", "Your folders are on your mail server. Sign in to an account to create, rename and delete them."),
         "calendars" => ("Your calendars", "Sign in to an account to create, rename, colour and delete calendars."),
@@ -752,8 +753,19 @@ pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    // the demo has folders, calendars, address books and addresses; the rest needs a server
-    if k.demo && matches!(tab, "security" | "vacation" | "filters" | "recover") { return offline_rows(tab); }
+    // The demo shows read-only snapshots of empty Rules and Recovery.
+    if k.demo {
+        match tab {
+            "security" => return offline_rows(tab),
+            "vacation" => return offline_note(tab).map(|n| vec![n]),
+            "filters" => return Some(vec![
+                row("empty", "", "No rules yet", "Sign in to add rules for incoming mail.", "filter", false),
+                row("empty", "", "No active script", "Sign in to see the script your mail server runs.", "doc", false),
+            ]),
+            "recover" => return Some(vec![row("empty", "", "Nothing to recover", "Sign in to check for recoverable messages.", "archive", false)]),
+            _ => {}
+        }
+    }
     let mut out = vec![];
     if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
     let quota = if tab == "account" { quota_rows(&k.quota) } else { vec![] };
@@ -770,11 +782,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
         "vacation" => return Some(vacation_rows(&k, out, crate::vacation::block_setting_in(prefs))),
         "filters" => {
-            out.push(row("section", "", "Filters", "Rules the server applies to incoming mail, written in Sieve (RFC 5228).", "", false));
-            let active = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()).unwrap_or("none");
-            out.push(row("value", "", "Active script", &format!("{} script(s) on the server", k.scripts.len()), active, false));
-            let none = !k.rules_locked && k.rules.is_empty();
-            out.push(row("section", "", "Rules", if none { "No rules yet. Rules are shared with Bulwark; rules made by other apps are kept as they are." } else { "Rules are shared with Bulwark. Rules made by other apps are kept as they are." }, "", false));
+            out.push(row("section", "", "Rules", "Rules are applied to incoming mail from top to bottom.", "", false));
+            if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() {
+                out.push(row("empty", "", "No rules yet", "Add a rule to act on incoming mail.", "filter", false));
+            }
+            if !k.script_status.is_empty() {
+                out.push(row("value", "", &k.script_status, "", "", false));
+            }
             if k.rules_locked {
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else {
@@ -787,16 +801,23 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", "filters.new", "New rule", "Conditions on the sender, recipients, subject, any header, size, body or attachments; one or more actions.", "New rule…", false));
             }
             out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
+            if let Some(active) = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()) {
+                out.push(row("value", "", &format!("Active script: {active}"), "", "", false));
+            } else if k.error.is_empty() {
+                out.push(row("empty", "", "No active script", "Edit the script to write your own mail rules.", "doc", false));
+            }
             out.push(row("textarea", "server.sieve.text", "Script", "Example:  require \"fileinto\";  if address :is \"from\" \"news@example.com\" { fileinto \"Newsletters\"; }", &k.script_text, false));
-            out.push(row("button", "server.sieve.save", "Save and activate", &k.script_status, "Save", false));
         }
         "recover" => {
-            // nothing to put back: the heading says so (a note, not a row)
             let empty = k.error.is_empty() && k.archived.is_empty();
-            out.push(row("section", "", "Recover deleted items", if empty { "Nothing to recover: the archive is empty, or this server keeps no deleted items." } else { "Messages deleted for good stay in the server's archive for a while and can be put back." }, "", false));
+            out.push(row("section", "", "Recover deleted items", "", "", false));
+            if empty {
+                out.push(row("empty", "", "Nothing to recover", "There are no recoverable messages in the server’s archive.", "archive", false));
+            }
             for it in k.archived.iter().take(300) {
                 let id = it["id"].as_str().unwrap_or("");
-                let when = it["archivedAt"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(if crate::settings::h12() { "%d %b %Y %-I:%M %p" } else { "%d %b %Y %H:%M" }).to_string()).unwrap_or_default();
+                let when = crate::mail::parse_time(&it["archivedAt"])
+                    .map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false)).unwrap_or_default();
                 let subj = it["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
                 out.push(row("button", &format!("server.restore:{id}"), subj, &format!("{}  ·  deleted {when}", it["from"].as_str().unwrap_or("")), "Restore", false));
             }
@@ -822,7 +843,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("toggle", &format!("server.cal.visible:{id}"), "Show in calendar", "", "", cal["isVisible"] != false));
                 if cal["isDefault"] != true {
                     out.push(row("button", &format!("server.cal.default:{id}"), "Default calendar", "New events go here.", "Set as default", false));
-                    out.push(row("button", &format!("server.cal.delete:{id}"), "", "Deletes the calendar and all its events.", if k.confirm_delete == id { "Click again to delete" } else { "Delete calendar" }, false));
+                    out.push(row("button", &format!("server.cal.delete:{id}"), "", "Deletes the calendar and all its events.", "Delete calendar", false));
                 }
             }
         }
@@ -837,7 +858,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("text", &format!("server.book.rename:{id}"), "Name", "", name, false));
                 if b["isDefault"] != true {
                     out.push(row("button", &format!("server.book.default:{id}"), "Default address book", "New contacts go here.", "Set as default", false));
-                    out.push(row("button", &format!("server.book.delete:{id}"), "", "Deletes the address book and its contacts.", if k.confirm_delete == id { "Click again to delete" } else { "Delete address book" }, false));
+                    out.push(row("button", &format!("server.book.delete:{id}"), "", "Deletes the address book and its contacts.", "Delete address book", false));
                 }
             }
         }
@@ -853,8 +874,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 let desc = if role.is_empty() { format!("{} messages", m["totalEmails"]) } else { format!("System folder ({role}), {} messages", m["totalEmails"]) };
                 out.push(row("text", &format!("server.folder.rename:{id}"), m["name"].as_str().unwrap_or(""), &desc, m["name"].as_str().unwrap_or(""), false));
                 if role.is_empty() {
-                    let label = if k.confirm_delete == id { "Click again to delete" } else { "Delete" };
-                    out.push(row("button", &format!("server.folder.delete:{id}"), "", "", label, false));
+                    out.push(row("button", &format!("server.folder.delete:{id}"), "", "", "Delete", false));
                 }
             }
         }
@@ -904,7 +924,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     if let Some(c) = t["category"].as_str().filter(|c| !c.is_empty()) { desc = if desc.is_empty() { c.into() } else { format!("{c} · {desc}") }; }
                     if t["isHTML"] == true { desc = if desc.is_empty() { "Rich text".into() } else { format!("{desc} · rich text") }; }
                     out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else if k.confirm_delete == format!("edit:{id}") { "Click again to discard what you typed" } else { "Edit" }, false));
-                    out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", if k.confirm_delete == id { "Click again to delete" } else { "Delete" }, false));
+                    out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", "Delete", false));
                 }
                 let editing = !k.tpl_edit.is_empty();
                 // the form only when asked for (or holding something typed): ten fields always open
@@ -1006,7 +1026,6 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
         if let Some(x) = list.iter_mut().find(|x| x["id"] == id.as_str()) { for (pk, pv) in patch.as_object().unwrap() { x[pk] = pv.clone(); } }
         return Some(Box::new(move |c: &Client| collection_set(c, book, json!({"update": { id: patch }}))));
     }
-    if key == "server.sieve.text" { k.script_text = value.as_str().unwrap_or("").to_string(); return None; }
     if key == "server.folder.newname" { k.new_folder = value.as_str().unwrap_or("").to_string(); return None; }
     if let Some(id) = key.strip_prefix("server.folder.rename:") {
         let (id, name) = (id.to_string(), value.as_str().unwrap_or("").trim().to_string());
@@ -1206,8 +1225,36 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
     None
 }
 
-/// Button actions on server pages. Returns true when the page should reload from the server.
-pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shared) -> Result<(), String> + Send>> {
+/// A Settings delete that uses the shared dialog. Locked rules, standard folders and default
+/// collections cannot be deleted here; check again when the dialog is accepted.
+pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)> {
+    let (kind, id) = key.split_once(".delete:")?;
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (items, noun, body, eligible): (&[Value], _, _, fn(&Value) -> bool) = match kind {
+        "server.folder" => (&k.mailboxes, "folder", "The server may refuse to delete a folder that is in use.", |m| m["role"].as_str().unwrap_or("").is_empty()),
+        "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
+        "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
+        "server.tpl" => (&k.templates, "template", "Existing messages are kept.", |_| true),
+        "server.rule" if !k.rules_locked => (&k.rules, "rule", "The rule will stop acting on incoming mail.", |_| true),
+        _ => return None,
+    };
+    let item = items.iter().find(|v| !id.is_empty() && v["id"] == id && eligible(v))?;
+    let name = item["name"].as_str().filter(|n| !n.trim().is_empty());
+    Some((match name { Some(n) => format!("Delete {noun} “{n}”?"), None => format!("Delete this {noun}?") }, body))
+}
+
+/// The write for a shared Settings dialog, created only after the user confirms.
+pub fn confirmed_delete(key: &str, cache: &Shared) -> Option<crate::security::Job> {
+    delete_prompt(key, cache)?;
+    button_impl(key, cache, true)
+}
+
+/// Button actions on server pages; a returned job reloads the page after the write.
+pub fn button(key: &str, cache: &Shared) -> Option<crate::security::Job> {
+    button_impl(key, cache, false)
+}
+
+fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::security::Job> {
     if key == "server.vacation.retry" {
         // the filters part is written again (with whatever else waits)
         { let mut k = cache.lock().unwrap_or_else(|e| e.into_inner()); if vac_current(&k) { k.vac_sync_dirty = true; } }
@@ -1230,10 +1277,8 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         return Some(Box::new(move |c: &Client, k: &Shared| { c.create_mailbox(&name, None)?; k.lock().unwrap_or_else(|e| e.into_inner()).new_folder.clear(); Ok(()) }));
     }
     if let Some(id) = key.strip_prefix("server.folder.delete:") {
+        if !confirmed { return None; }
         let id = id.to_string();
-        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
         return Some(Box::new(move |c: &Client, _| c.delete_mailbox(&id)));
     }
     if key == "server.cal.create" || key == "server.book.create" {
@@ -1256,9 +1301,7 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         match what {
             "default" => return Some(Box::new(move |c: &Client, _| default_collection(c, book, &id))),
             "delete" => {
-                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-                k.confirm_delete.clear();
+                if !confirmed { return None; }
                 let args = if book { json!({"destroy": [id], "onDestroyRemoveContents": true}) } else { json!({"destroy": [id], "onDestroyRemoveEvents": true}) };
                 return Some(Box::new(move |c: &Client, _| collection_set(c, book, args)));
             }
@@ -1297,10 +1340,9 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         }));
     }
     if let Some(id) = key.strip_prefix("server.rule.delete:") {
+        if !confirmed { return None; }
         let id = id.to_string();
-        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
         let rules: Vec<Value> = k.rules.iter().filter(|r| r["id"] != id.as_str()).cloned().collect();
         let (script, scripts) = (crate::sieve::generate_meta(&crate::sieve::with_rules(&k.filter_meta, &rules), &k.external, &k.sieve_ext), k.scripts.clone());
         return Some(Box::new(move |c: &Client, _| save_script(c, &script, &scripts)));
@@ -1348,10 +1390,8 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         }));
     }
     if let Some(id) = key.strip_prefix("server.tpl.delete:") {
+        if !confirmed { return None; }
         let id = id.to_string();
-        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.confirm_delete != id { k.confirm_delete = id; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
         return Some(Box::new(move |c: &Client, k: &Shared| {
             crate::templates::delete(c, &id)?;
             // the form was editing the template just deleted
@@ -1368,33 +1408,6 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
             if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
             if let Some(e) = r[0][1]["notUpdated"].get(&id) { return Err(crate::jmap::set_error(e)); }
             k.lock().unwrap_or_else(|e| e.into_inner()).archived.retain(|x| x["id"] != id.as_str());
-            Ok(())
-        }));
-    }
-    if key == "server.sieve.save" {
-        let text = cache.lock().unwrap_or_else(|e| e.into_inner()).script_text.clone();
-        return Some(Box::new(move |c: &Client, k: &Shared| {
-            let acc = c.account_for("urn:ietf:params:jmap:sieve");
-            let (blob, _) = c.upload(text.into_bytes(), "application/sieve")?;
-            let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
-            if let Some(err) = v[0][1]["error"].as_object() {
-                let msg = err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script").to_string();
-                k.lock().unwrap_or_else(|e| e.into_inner()).script_status = format!("Not saved: {msg}");
-                return Ok(());
-            }
-            let existing = {
-                let g = k.lock().unwrap_or_else(|e| e.into_inner());
-                g.scripts.iter().find(|x| x["isActive"] == true).or(g.scripts.first()).and_then(|x| x["id"].as_str().map(String::from))
-            };
-            let r = match existing {
-                Some(id) => c.call(json!([["SieveScript/set", {"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}, "s"]]))?,
-                None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
-            };
-            let ok = r[0][1]["updated"].is_object() || r[0][1]["created"].is_object();
-            k.lock().unwrap_or_else(|e| e.into_inner()).script_status = if ok { "Saved and active.".into() } else {
-                format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
-                    .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null)))
-            };
             Ok(())
         }));
     }
@@ -1846,6 +1859,20 @@ pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
+        use super::{button, confirmed_delete, delete_prompt, Shared};
+        let cache = Shared::default();
+        let key = "server.cal.delete:review-cal";
+        cache.lock().unwrap().calendars = vec![serde_json::json!({"id": "review-cal", "name": "Review"})];
+        assert_eq!(delete_prompt(key, &cache).unwrap().0, "Delete calendar “Review”?");
+        assert!(button(key, &cache).is_none());
+        assert!(confirmed_delete(key, &cache).is_some());
+        cache.lock().unwrap().calendars[0]["isDefault"] = serde_json::json!(true);
+        assert!(delete_prompt(key, &cache).is_none());
+        assert!(confirmed_delete(key, &cache).is_none());
+    }
+
     #[test]
     fn nothing_to_manage_only_once_the_server_answered() {
         use super::{security_answered_empty as empty, Shared};

@@ -1,6 +1,7 @@
 # C1 settings, Appearance (A/settings-appearance).
 mock = "settings-appearance"
 theme = "light"
+demo = "mockups"
 steps = ["settings open", "settings tab appearance", "sleep 0.8"]
 
 [[probe]]
