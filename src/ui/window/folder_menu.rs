@@ -452,11 +452,15 @@ impl Shell {
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
             Ask::SettingsReset => self.settings_reset(cx),
-            Ask::Mail { ids, action, generation } if generation == mail::list_generation() => {
-                let ids = ids.into_iter().filter(|id| mail::email(id).is_some()).collect();
-                self.act_with_confirm(cx, ids, &action, true);
+            Ask::Mail { ids, action, generation } => {
+                let ids = (generation == mail::list_generation())
+                    .then(|| reading::still_here(&ids, |id| mail::email(id).is_some())).flatten();
+                if let Some(ids) = ids {
+                    self.act_with_confirm(cx, ids, &action, true);
+                } else {
+                    self.status = "The list changed. Check the selection and try again.".into();
+                }
             }
-            Ask::Mail { .. } => self.status = "The list changed. Check the selection and try again.".into(),
             Ask::Draft(_) => {}
         }
         cx.request_redraw_all();

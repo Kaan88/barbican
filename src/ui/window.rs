@@ -1698,6 +1698,7 @@ impl Shell {
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {
                 if let Some(text) = self.searching.as_deref() {
+                    if mail::showing_unified() { return; }
                     let parsed = crate::gsearch::parse(text);
                     let query = if parsed.include_trash_and_junk || parsed.mailbox_role.is_some() {
                         crate::search_ui::without_all_operators(text)
@@ -2546,7 +2547,8 @@ impl Shell {
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
-        let empty_action = list && self.list_flags().0 && (self.searching.is_some() || self.empty_btn.is_some());
+        let empty_action = list && self.list_flags().0
+            && if self.searching.is_some() { !mail::showing_unified() } else { self.empty_btn.is_some() };
         let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
         let files_side = ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() && !folded;
         let cal_on = self.cal_on();
@@ -3019,7 +3021,9 @@ impl Shell {
             }
         } else if empty {
             let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
-            let (glyph, heading, text, extra) = if let Some(query) = &self.searching {
+            let (glyph, heading, text, extra) = if self.searching.is_some() && mail::showing_unified() {
+                (icons::SEARCH, "No results", "Try different words.".into(), states::Extra::None)
+            } else if let Some(query) = &self.searching {
                 let parsed = crate::gsearch::parse(query);
                 let scoped = parsed.include_trash_and_junk || parsed.mailbox_role.is_some();
                 let (icon, label) = if scoped { (icons::CROSS, "Clear filters") } else { (icons::SEARCH, "Include Spam and Trash") };

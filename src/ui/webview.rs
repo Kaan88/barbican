@@ -63,7 +63,7 @@ pub enum WebEvent {
     /// Show `n` is on screen.
     Revealed(u64),
     /// A shortcut pressed in the page.
-    Key(KeyName, Mods),
+    Key { name: KeyName, mods: Mods, repeat: bool },
     /// A link was clicked (or a navigation was refused and wants the browser).
     Link(String),
     /// The page's own picture (`CapturePreview`), for request `n`: PNG bytes.
@@ -105,8 +105,8 @@ pub fn navigation(url: &str, locked: bool, links_off: bool) -> (bool, Option<Str
     }
 }
 
-/// A key the page posted (`flags|key`: c Ctrl, s Shift, a Alt), as the window's key.
-pub fn page_key(spec: &str) -> Option<(KeyName, Mods)> {
+/// A key the page posted (`flags|key`: c Ctrl, s Shift, a Alt, r repeat).
+pub fn page_key(spec: &str) -> Option<WebEvent> {
     let (flags, key) = spec.split_once('|')?;
     let name = match key {
         "Escape" => KeyName::Escape,
@@ -116,7 +116,8 @@ pub fn page_key(spec: &str) -> Option<(KeyName, Mods)> {
         k if k.chars().count() == 1 => KeyName::Char(k.chars().next()?),
         _ => return None,
     };
-    Some((name, Mods { ctrl: flags.contains('c'), shift: flags.contains('s'), alt: flags.contains('a'), ..Mods::default() }))
+    let mods = Mods { ctrl: flags.contains('c'), shift: flags.contains('s'), alt: flags.contains('a'), ..Mods::default() };
+    Some(WebEvent::Key { name, mods, repeat: flags.contains('r') })
 }
 
 /// A key WebView2 raised as an accelerator (virtual key `vk`, the modifiers held): the window's
@@ -178,7 +179,7 @@ mod imp {
     use std::rc::{Rc, Weak};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
     };
     use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationStartingEventHandler};
     use windows::core::{Interface, PWSTR};
@@ -272,7 +273,7 @@ mod imp {
                         // the first height comes before `revealed`; a later one (images, a resize) redraws
                         else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
-                        else if let Some(k) = b.strip_prefix("key:") { super::page_key(k).map(|(k, m)| WebEvent::Key(k, m)) }
+                        else if let Some(k) = b.strip_prefix("key:") { super::page_key(k) }
                         else { None };
                     if let Some(ev) = ev { send(ev); }
                 })
@@ -300,10 +301,11 @@ mod imp {
                     args.VirtualKey(&mut vk)?;
                 }
                 if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()); }
-                if let Some((k, m)) = super::accel_key(vk, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
+                if let Some((name, mods)) = super::accel_key(vk, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
+                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
-                    unsafe { args.SetHandled(true)?; }
-                    send(WebEvent::Key(k, m));
+                    unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
+                    send(WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
@@ -487,10 +489,13 @@ mod tests {
 
     #[test]
     fn keys_from_the_page_reach_the_window() {
-        assert_eq!(page_key("|r"), Some((KeyName::Char('r'), Mods::default())));
-        assert_eq!(page_key("s|R"), Some((KeyName::Char('R'), Mods { shift: true, ..Mods::default() })));
-        assert_eq!(page_key("|Escape"), Some((KeyName::Escape, Mods::default())));
-        assert_eq!(page_key("|Delete"), Some((KeyName::Delete, Mods::default())));
+        let key = |name, mods, repeat| Some(WebEvent::Key { name, mods, repeat });
+        assert_eq!(page_key("|r"), key(KeyName::Char('r'), Mods::default(), false));
+        assert_eq!(page_key("s|R"), key(KeyName::Char('R'), Mods { shift: true, ..Mods::default() }, false));
+        assert_eq!(page_key("|Escape"), key(KeyName::Escape, Mods::default(), false));
+        assert_eq!(page_key("|Delete"), key(KeyName::Delete, Mods::default(), false));
+        assert_eq!(page_key("r|Delete"), key(KeyName::Delete, Mods::default(), true));
+        assert_eq!(page_key("csr|g"), key(KeyName::Char('g'), Mods { ctrl: true, shift: true, ..Mods::default() }, true));
         assert_eq!(page_key("|ArrowLeft"), None);
         assert_eq!(page_key("nonsense"), None);
         // accelerators: F6 leaves the view, Ctrl shortcuts reach the window, editing keys stay

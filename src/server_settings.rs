@@ -1846,6 +1846,20 @@ pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     #[test]
+    fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
+        use super::{button, confirmed_delete, delete_prompt, Shared};
+        let cache = Shared::default();
+        let key = "server.cal.delete:review-cal";
+        cache.lock().unwrap().calendars = vec![serde_json::json!({"id": "review-cal", "name": "Review"})];
+        assert_eq!(delete_prompt(key, &cache).unwrap().0, "Delete calendar “Review”?");
+        assert!(button(key, &cache).is_none());
+        assert!(confirmed_delete(key, &cache).is_some());
+        cache.lock().unwrap().calendars[0]["isDefault"] = serde_json::json!(true);
+        assert!(delete_prompt(key, &cache).is_none());
+        assert!(confirmed_delete(key, &cache).is_none());
+    }
+
+    #[test]
     fn nothing_to_manage_only_once_the_server_answered() {
         use super::{security_answered_empty as empty, Shared};
         let c = Shared::default();
@@ -2818,15 +2832,3 @@ mod tests {
         assert_eq!(debounce_delay(D::from_millis(900), D::from_secs(7)), D::ZERO);
     }
 }
-    #[test]
-    fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
-        let cache = Shared::default();
-        let key = "server.cal.delete:review-cal";
-        cache.lock().unwrap().calendars = vec![json!({"id": "review-cal", "name": "Review"})];
-        assert_eq!(delete_prompt(key, &cache).unwrap().0, "Delete calendar “Review”?");
-        assert!(button(key, &cache).is_none());
-        assert!(confirmed_delete(key, &cache).is_some());
-        cache.lock().unwrap().calendars[0]["isDefault"] = json!(true);
-        assert!(delete_prompt(key, &cache).is_none());
-        assert!(confirmed_delete(key, &cache).is_none());
-    }

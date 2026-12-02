@@ -134,7 +134,7 @@ impl Shell {
                     cx.request_redraw_all();
                 }
             }
-            WebEvent::Key(KeyName::F(6), mods) => {
+            WebEvent::Key { name: KeyName::F(6), mods, .. } => {
                 // F6 leaves the page for the next pane
                 self.focus.key_used();
                 self.focus.next_group(mods.shift);
@@ -142,10 +142,10 @@ impl Shell {
                 if let Some(w) = &self.web { w.focus(false); }
                 cx.request_redraw_all();
             }
-            WebEvent::Key(name, mods) => {
+            WebEvent::Key { name, mods, repeat } => {
                 let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
                 self.focus.focus(Fid::Reader);
-                self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat: false }));
+                self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::Preview(n, res) => {
@@ -1620,8 +1620,9 @@ impl Shell {
             },
             "quote" => { let on = self.reader.toggle_quote(); cx.request_redraw_all(); format!("ok {on} open={}", self.reader.quote_open) }
             "link" => { self.follow_link(cx, rest.trim()); format!("ok {}", self.rx.links.last().cloned().unwrap_or_default()) }
-            "web-key" => match mdshared_ui::keys::parse(rest) {
-                Some(chord) => { self.web_event(cx, WebEvent::Key(chord.key, chord.mods)); "ok".into() }
+            "web-key" => match webview::page_key(rest).or_else(|| mdshared_ui::keys::parse(rest)
+                .map(|chord| WebEvent::Key { name: chord.key, mods: chord.mods, repeat: false })) {
+                Some(event) => { self.web_event(cx, event); "ok".into() }
                 None => format!("unknown key {rest}"),
             },
             "web-nav" => {
@@ -1639,7 +1640,7 @@ fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcu
 
 /// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
 /// command then does nothing rather than fall back to the selection.
-fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+pub(super) fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
     (!live.is_empty()).then_some(live)
 }

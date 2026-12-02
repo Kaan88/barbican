@@ -371,7 +371,7 @@ impl Shell {
             k if k.starts_with("server.") => {
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_server());
                 // Demo snapshots can show the confirmation even though there is no live write.
-                let prompt = self.settings_page.as_ref().filter(|_| !waiting || self.demo).and_then(|p| p.srv.as_ref()).and_then(|cache| {
+                let prompt = self.settings_page.as_ref().filter(|_| !waiting || matches!(self.session, Session::Demo { .. })).and_then(|p| p.srv.as_ref()).and_then(|cache| {
                     let (title, body) = crate::server_settings::delete_prompt(k, cache)?;
                     let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
                     Some((title, body, epoch))

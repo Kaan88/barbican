@@ -26,10 +26,11 @@ function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 if(t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
-var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,fw=false;
+ var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,fw=false;
+ if(e.repeat&&(k==='Delete'||k==='Enter'||k===' ')){e.preventDefault();return}
 if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0}
 else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k==='F9'||arrows&&(k==='ArrowLeft'||k==='ArrowRight')}
-if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
+ if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+(e.repeat?'r':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
 document.addEventListener('keydown',kd,true);
 // A message can name its own elements (<img name="URL">, <form><input name="setAttribute">):
 // named access beats the built-in members of `document` and of forms, so nothing here reads a
