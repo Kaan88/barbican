@@ -35,6 +35,16 @@ pub(super) struct CardWeb {
     bg: String,
 }
 
+impl CardWeb {
+    /// The page shows nothing and belongs to no card (blanked first, so the next card never
+    /// shows this one's HTML).
+    fn release(&mut self, bg: &str) {
+        self.owner = None;
+        self.web.blank(bg);
+        self.at = 0.0;
+    }
+}
+
 /// The card pages, and what the conversation's cards need besides the pane's state.
 #[derive(Default)]
 pub struct Pool {
@@ -107,6 +117,9 @@ impl Shell {
         self.reader.card_frac.clear();
         self.reader.row_frac.clear();
         self.reader.cards.clear();
+        // every card page is blanked and freed: a card of this conversation shown again (the
+        // same thread reopened) gets its page shown again and measured, never a stale height
+        self.release_card_pages();
         self.rx.cards.prepared.clear();
         self.rx.cards.images.clear();
         self.rx.cards.then = None;
@@ -318,7 +331,9 @@ impl Shell {
     pub(super) fn card_images(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| k.id.clone()) else { return };
         self.rx.cards.images.insert(id.clone());
-        if let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.owner.as_deref() == Some(id.as_str())) { w.owner = None; }
+        // the page is blanked before it is free: another card taking it never shows this HTML
+        let bg = crate::mailview::reader_bg();
+        if let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.owner.as_deref() == Some(id.as_str())) { w.release(&bg); }
         if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = false; b.page_shown = false; }
         cx.request_redraw_all();
     }
@@ -473,6 +488,8 @@ impl Shell {
             if conv && (top - self.rx.cards.main_at).abs() >= 0.5 { w.at(top); self.rx.cards.main_at = top; }
         }
         if on && conv { self.card_pages(cx); }
+        // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
+        if !conv { self.release_card_pages(); }
         let covered = self.rx.covered;
         for w in self.rx.cards.webs.iter_mut() {
             let slot = if on { w.owner.as_ref().and_then(|o| self.reader.card_slots.iter().find(|s| &s.id == o)) } else { None };
@@ -483,12 +500,19 @@ impl Shell {
                     w.web.place(cx, s.slot, p);
                     p
                 }
-                // alive off screen (it keeps its height), or nothing to show
-                (None, Some(_)) => { w.web.place(cx, Rect::new(0.0, 0.0, 100.0, 100.0), Place::Parked); Place::Parked }
+                // alive off screen while the conversation shows (it keeps its height); hidden
+                // while the reader is not shown (another view), and with nothing to show
+                (None, Some(_)) if on => { w.web.place(cx, Rect::new(0.0, 0.0, 100.0, 100.0), Place::Parked); Place::Parked }
                 _ => { w.web.place(cx, Rect::default(), Place::Hidden); Place::Hidden }
             };
             w.place = Some(place);
         }
+    }
+
+    /// Every card page blanked and freed.
+    pub(super) fn release_card_pages(&mut self) {
+        let bg = crate::mailview::reader_bg();
+        for w in self.rx.cards.webs.iter_mut() { if w.owner.is_some() { w.release(&bg); } }
     }
 
     /// A popup just opened over the card pages: each takes its still first (as the open
