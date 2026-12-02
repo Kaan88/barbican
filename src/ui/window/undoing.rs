@@ -60,20 +60,36 @@ impl Shell {
 
     /// Ctrl+Z / `z`: the newest action still undoable is undone. False: there was none.
     pub(super) fn undo_last(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
-        let send_live = self.undo.as_ref().is_some_and(|u| Instant::now() < u.until);
-        // a login of its rows not connected: refused before anything changes, and it stays to undo
-        let refused = match self.undo_stack.peek(Instant::now(), send_live) { Some(Entry::Mail(u)) => self.undo_refused(u), _ => None };
-        if let Some(why) = refused { self.status = why; cx.request_redraw_all(); return true; }
-        match self.undo_stack.pop(Instant::now(), send_live) {
-            Some((_, Entry::Send)) => {
-                let r = self.undo_send(cx);
-                // the draft being written could not be parked (`undo_send` keeps the send held):
-                // the send stays the newest thing Ctrl+Z reaches
-                if self.undo.as_ref().is_some_and(|u| Instant::now() < u.until) { self.undo_stack.push(Entry::Send, Instant::now()); }
-                r
-            }
-            Some((seq, Entry::Mail(u))) => { self.undo_mail(cx, seq, u); true }
+        let now = Instant::now();
+        let send_live = self.undo.as_ref().is_some_and(|u| now < u.until);
+        // refused moments ago: this Ctrl+Z goes past them (they stay, for their toast's Undo)
+        let skip: Vec<u64> = match self.rx.undo_skip.1 { Some(at) if now.saturating_duration_since(at) <= SKIP_AFTER => self.rx.undo_skip.0.clone(), _ => Vec::new() };
+        let pick = undo_pick(&self.undo_stack, now, send_live, &skip, |u| self.undo_refused(u));
+        match pick {
             None => false,
+            // a login of its rows not connected: refused before anything changes, and it stays
+            Some(Err((seq, why))) => {
+                let mut skipped = skip;
+                skipped.push(seq);
+                self.rx.undo_skip = (skipped, Some(now));
+                self.status = format!("{why} Press Ctrl+Z again to skip it; Undo on its toast still works.");
+                cx.request_redraw_all();
+                true
+            }
+            Some(Ok(seq)) => {
+                self.rx.undo_skip = (Vec::new(), None);
+                match self.undo_stack.take(seq) {
+                    Some(Entry::Send) => {
+                        let r = self.undo_send(cx);
+                        // the draft being written could not be parked (`undo_send` keeps the send
+                        // held): the send stays the newest thing Ctrl+Z reaches
+                        if self.undo.as_ref().is_some_and(|u| Instant::now() < u.until) { self.undo_stack.push(Entry::Send, Instant::now()); }
+                        r
+                    }
+                    Some(Entry::Mail(u)) => { self.undo_mail(cx, seq, u); true }
+                    None => false,
+                }
+            }
         }
     }
 
@@ -93,7 +109,7 @@ impl Shell {
     /// every account before anything changes, as an action is). The reason; None: it can go.
     fn undo_refused(&self, u: &MailUndo) -> Option<String> {
         if !matches!(self.session, Session::Live { .. }) { return None; }
-        super::reader_actions::by_source(&u.ids()).into_iter().find_map(|(_, g)| self.write_client(&g).err()).map(|e| format!("Could not undo: {e}"))
+        undo_refusal(u, |g| self.write_client(g).map(|_| ()))
     }
 
     /// Undoes mail action `u` (entry `seq`): locally at once, then on the server. "Action undone"
@@ -226,6 +242,27 @@ impl Shell {
     }
 }
 
+/// How soon a second Ctrl+Z skips the entry the first one refused.
+const SKIP_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why undo `u` can't be sent now, account by account (`write_ok` says whether rows of one account
+/// can be written; `Shell::write_client`): the first account that can't, as the status says it;
+/// None: every one can.
+pub(super) fn undo_refusal(u: &MailUndo, write_ok: impl Fn(&[String]) -> Result<(), String>) -> Option<String> {
+    super::reader_actions::by_source(&u.ids()).into_iter().find_map(|(_, g)| write_ok(&g).err()).map(|e| format!("Could not undo: {e}"))
+}
+
+/// What Ctrl+Z takes: the newest entry still undoable, past those in `skip` (refused by the
+/// Ctrl+Z just before). Ok(its number) to undo it, Err((its number, why)) when it is refused
+/// (`refused`; it stays on the stack), None: nothing to undo.
+pub(super) fn undo_pick(stack: &undo::Stack, now: Instant, send_live: bool, skip: &[u64], refused: impl Fn(&MailUndo) -> Option<String>) -> Option<Result<u64, (u64, String)>> {
+    let (seq, e) = stack.candidates(now, send_live).into_iter().find(|(s, _)| !skip.contains(s))?;
+    Some(match e {
+        Entry::Mail(u) => match refused(u) { Some(why) => Err((seq, why)), None => Ok(seq) },
+        Entry::Send => Ok(seq),
+    })
+}
+
 /// The status line for an undo the server refused: the server's reasons without the message ids
 /// it names ("x1: It no longer exists." for each), one of each.
 fn undo_error(e: &str) -> String {
@@ -254,6 +291,42 @@ pub(super) fn mail_undo_here(view: RailItem, focused: Option<Fid>, renaming: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(action: &str, ids: &[&str]) -> Entry {
+        Entry::Mail(undo::capture(action, ids.iter().enumerate().map(|(i, id)| (i, serde_json::json!({"id": id, "mailboxIds": {"in": true}, "keywords": {}}))).collect(),
+            1, vec![], None, false, false).expect("undoable"))
+    }
+
+    /// v31-xacct round 3: an undo of rows of a login that is not connected is refused with the
+    /// reason, before anything; the account on screen's own rows are not held up by it.
+    #[test]
+    fn an_undo_is_refused_while_a_login_of_its_rows_is_not_connected() {
+        let bob = crate::unified::row_id("undo-bob@example.test", None, "m1");
+        let Entry::Mail(u) = entry("archive", &["p1", bob.as_str()]) else { unreachable!() };
+        let bob_away = |g: &[String]| if g.iter().any(|i| i.contains("undo-bob")) { Err(super::super::reader_actions::not_connected("undo-bob@example.test")) } else { Ok(()) };
+        let why = undo_refusal(&u, bob_away).expect("refused");
+        assert!(why.starts_with("Could not undo: undo-bob@example.test is not connected"), "{why}");
+        assert_eq!(undo_refusal(&u, |_| Ok(())), None);
+        let Entry::Mail(own) = entry("archive", &["p2"]) else { unreachable!() };
+        assert_eq!(undo_refusal(&own, bob_away), None, "only the account on screen's rows");
+    }
+
+    /// A refused undo stays; a second Ctrl+Z moments later goes past it to the next one.
+    #[test]
+    fn a_second_ctrl_z_skips_a_refused_undo() {
+        let mut stack = undo::Stack::default();
+        let now = Instant::now();
+        let bob = crate::unified::row_id("skip-bob@example.test", None, "m1");
+        let older = stack.push(entry("archive", &["p1"]), now);
+        let newer = stack.push(entry("archive", &[bob.as_str()]), now);
+        let refused = |u: &MailUndo| u.ids().iter().any(|i| i.contains("skip-bob")).then(|| "Could not undo: away".to_string());
+        assert_eq!(undo_pick(&stack, now, false, &[], refused), Some(Err((newer, "Could not undo: away".into()))));
+        assert!(stack.contains(newer), "the refused entry stays");
+        assert_eq!(undo_pick(&stack, now, false, &[newer], refused), Some(Ok(older)), "skipped to the next");
+        assert_eq!(undo_pick(&stack, now, false, &[newer, older], refused), None);
+        // its toast's Undo still finds it
+        assert!(stack.get(newer).is_some());
+    }
 
     #[test]
     fn a_refused_undo_names_no_ids() {

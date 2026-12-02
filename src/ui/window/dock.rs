@@ -50,7 +50,7 @@ pub(super) struct Dock {
     /// The autosave generation of each upload on its way (one entry per upload).
     uploads: Vec<u64>,
     /// Generations a resumed composer left behind (old, new): a late upload follows its draft.
-    renames: Vec<(u64, u64)>,
+    pub(super) renames: Vec<(u64, u64)>,
     /// An account switch or sign-out asked failed drafts to be saved again: their answer says
     /// whether it can go now.
     switch_wait: bool,
@@ -356,7 +356,7 @@ impl Shell {
         let account = self.rec_account();
         let Some(s) = self.dock.slot(id) else { return };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id);
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id).with_missing(s.comp.missing.clone());
         crate::recovery::put(e);
     }
 
@@ -378,7 +378,7 @@ impl Shell {
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
         let id = compose::identity_id_at(k.from_index);
-        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id));
+        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id).with_missing(k.missing.clone()));
         self.dock.rec_written = Some(k.recovery.clone());
         self.dock.rec_key = key;
     }
@@ -436,6 +436,8 @@ impl Shell {
             comp.from_chosen = !e.from.is_empty();
             comp.from_addr = e.from.clone();
             comp.from_id = e.from_id.clone();
+            // the answered message's attachments were not copied: Send still asks
+            comp.missing = e.missing.clone();
             // a list read earlier this session (a composer opened before): its place in it now
             if !compose::from_list().is_empty() { super::composing::keep_chosen_from(&mut comp, 0); }
             // a generation no composer has (only uploads look slots up by it)

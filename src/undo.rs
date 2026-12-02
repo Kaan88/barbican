@@ -109,12 +109,12 @@ impl Stack {
         None
     }
 
-    /// What [`Stack::pop`] would take, left on the stack (an undo that is refused stays).
-    pub fn peek(&self, now: Instant, send_live: bool) -> Option<&Entry> {
-        self.items.iter().rev().find(|(_, at, e)| match e {
+    /// Every entry [`Stack::pop`] could still take, newest first (left on the stack).
+    pub fn candidates(&self, now: Instant, send_live: bool) -> Vec<(u64, &Entry)> {
+        self.items.iter().rev().filter(|(_, at, e)| match e {
             Entry::Send => send_live,
             Entry::Mail(_) => now.saturating_duration_since(*at) <= MAX_AGE,
-        }).map(|x| &x.2)
+        }).map(|(s, _, e)| (*s, e)).collect()
     }
 
     /// Entry `seq`, left on the stack.

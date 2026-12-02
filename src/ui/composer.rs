@@ -119,6 +119,11 @@ pub struct MentionList {
 
 /// The composer's state on screen.
 pub struct Composer {
+    /// The answered message's attachments could not be carried into the account that sends
+    /// (a reply or forward of another account's message), and why: Send asks "Send without the
+    /// attachments?" until it is answered. Kept on the composer, so it goes with it when it is
+    /// parked and resumed and into the recovered draft.
+    pub missing: Option<String>,
     /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
     /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
     pub inline: Option<InlineHead>,
@@ -254,6 +259,7 @@ impl Composer {
         let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
+            missing: None,
             inline: None,
             quiet: Vec::new(),
             priority: 0,

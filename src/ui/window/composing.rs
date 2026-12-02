@@ -125,9 +125,6 @@ pub struct CompState {
     /// The composer (its generation) whose answered message's attachments are being carried in
     /// from another account (`Shell::carry_answered`): it neither sends nor parks meanwhile.
     pub carrying: Option<u64>,
-    /// The composer (its generation) whose answered message's attachments could not be carried in,
-    /// and why: Send asks "Send without the attachments?" until it is answered.
-    pub carry_failed: Option<(u64, String)>,
 }
 
 /// Why the composer waits (`Shell::carry_answered`).
@@ -248,8 +245,7 @@ impl Shell {
             // that login is not connected here: its blobs can't be read
             let who = crate::mail::owner(id).unwrap_or_else(|| "That account".into());
             let why = format!("{who} is not connected, so the original's attachments can't be read.");
-            if let Some(k) = self.composer.as_mut() { k.note = format!("Not attached: {why}"); k.note_error = true; }
-            self.comp.carry_failed = Some((gen, why));
+            if let Some(k) = self.composer.as_mut() { k.note = format!("Not attached: {why}"); k.note_error = true; k.missing = Some(why); }
             return cx.request_redraw_all();
         };
         self.dock.upload_started(gen);
@@ -276,10 +272,19 @@ impl Shell {
     /// composer they were carried for, if it is still open (it could not park meanwhile).
     fn carried_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, atts: Vec<jmap::Attachment>, inline: Vec<(String, jmap::Attachment)>, error: Option<String>) {
         if self.comp.carrying == Some(gen) { self.comp.carrying = None; }
-        // some did not come: Send asks before it goes without them (the note can be replaced)
-        if let Some(e) = &error { self.comp.carry_failed = Some((gen, e.clone())); }
+        // some did not come: Send asks before it goes without them (the note can be replaced; the
+        // mark is the composer's own, open or parked)
+        if let Some(e) = &error { self.mark_missing(gen, e); }
         if self.composer.as_ref().is_some_and(|k| k.gen == gen) && crate::autosave::gen() == gen { compose::put_carried(Vec::new(), inline); }
         self.attachments_landed(cx, gen, atts, error);
+    }
+
+    /// The composer of generation `gen` (open, or parked since) lacks its answered message's
+    /// attachments (`why`): its Send asks first.
+    pub(super) fn mark_missing(&mut self, gen: u64, why: &str) {
+        if let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) { k.missing = Some(why.to_string()); return; }
+        let g = crate::parked::resolve_gen(&self.dock.renames, gen);
+        if let Some(s) = self.dock.slots.iter_mut().find(|s| s.comp.gen == g || s.comp.gen == gen) { s.comp.missing = Some(why.to_string()); }
     }
 
     /// The open composer waits for an answered message's attachments (`carry_answered`).
@@ -922,7 +927,7 @@ impl Shell {
                 if let Some(w) = w {
                     if w.dont && !w.kind.key().is_empty() { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
                     // "Send without the attachments": answered for this composer
-                    if w.kind == composer::WarnKind::Missing { self.comp.carry_failed = None; }
+                    if w.kind == composer::WarnKind::Missing { if let Some(k) = self.composer.as_mut() { k.missing = None; } }
                     return self.compose_send(cx, w.at);
                 }
             }
@@ -1043,8 +1048,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         // some of them could not be carried in: asked each time (Back to editing the default)
-        let gen = self.composer.as_ref().map(|k| k.gen);
-        if let Some(why) = self.comp.carry_failed.as_ref().filter(|(g, _)| Some(*g) == gen).map(|(_, w)| w.clone()) {
+        if let Some(why) = self.composer.as_ref().and_then(|k| k.missing.clone()) {
             if let Some(k) = self.composer.as_mut() {
                 k.warn = Some(composer::SendWarn::missing(&format!("Not copied: {why}"), at));
                 k.note = format!("Not attached: {why}");
@@ -1581,7 +1585,24 @@ impl Shell {
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                     "draft_saved": crate::autosave::is_saved(compose::content_key(&k.saved_form())),
                     "focus": format!("{:?}", self.focus.focused()),
+                    "missing": k.missing, "gen": k.gen,
+                    "warn": k.warn.as_ref().map(|w| format!("{:?}", w.kind)),
                 }).to_string()
+            }
+            // the answered message's attachments could not be copied in (as `carry_answered` marks
+            // it when a copy fails): `composer missing <why>`
+            "missing" => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                k.missing = Some(if arg.is_empty() { "plan.pdf: the other account did not answer".to_string() } else { arg.to_string() });
+                "ok".into()
+            }
+            // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
+            "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },
+            "resume" => {
+                let n = arg.parse::<usize>().unwrap_or(0);
+                let Some(id) = self.dock.slots.get(n).map(|s| s.id) else { return format!("no chip {n}") };
+                self.resume(cx, id);
+                "ok".into()
             }
             "set" => {
                 let (f, text) = arg.split_once(' ').unwrap_or((arg, ""));

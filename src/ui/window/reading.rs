@@ -90,6 +90,9 @@ pub enum Purpose { Cover, Shot }
 /// The reader's U5 state in the window.
 #[derive(Default)]
 pub struct Rx {
+    /// Undo entries the last Ctrl+Z refused (a login not connected) and when: a second Ctrl+Z
+    /// moments later skips them to the next one (`undoing::undo_pick`).
+    pub undo_skip: (Vec<u64>, Option<std::time::Instant>),
     /// The open message as fetched.
     pub msg: Option<Arc<Value>>,
     /// The page's show number, and the one on screen.
