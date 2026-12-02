@@ -302,11 +302,12 @@ mod row_source_tests {
         let inbox = bob.role_ids().unwrap()["inbox"].clone();
         let trash = bob.role_ids().unwrap()["trash"].clone();
         let a_inbox = alice.role_ids().unwrap()["inbox"].clone();
-        // Stalwart's ids are an account's own counters ((thread << 32) | document, base 32), so two
+        // Stalwart's ids are an account's own counters ((thread << 32) | document, in its base 32:
+        // a-z then 7 9 2 0 1 3), so two
         // accounts repeat each other's ids once their counters meet. Bob's tagged messages go in
         // (in batches while far behind) until one of them has the id of a tagged message of alice's:
         // the case the old routing got wrong (the write went to alice's message of that id)
-        let num = |id: &str| id.bytes().try_fold(0u64, |n, c| "abcdefghijklmnopqrstuvwxyz234567".bytes().position(|x| x == c).map(|d| n * 32 + d as u64));
+        let num = |id: &str| id.bytes().try_fold(0u64, |n, c| "abcdefghijklmnopqrstuvwxyz792013".bytes().position(|x| x == c).map(|d| n * 32 + d as u64));
         let mut next = 0usize;
         // made on the server (`Email/set` create with its parts inline): no upload, so Stalwart's
         // quota of temporary uploads is not used up
@@ -460,7 +461,9 @@ mod row_source_tests {
         drop(_clean);
         assert!(tagged(&alice).is_empty() && tagged(&bob).is_empty(), "every tagged message is gone");
         assert_eq!((total(&alice), total(&bob)), (alice_before, bob_before), "both accounts back as they were");
-        assert_eq!(alice_same(), alice_same_before);
+        // the colliding message of alice's was a tagged one of this test: gone with the rest; an
+        // untagged one would still be there as it was
+        if collided { assert!(alice_same().is_empty()); } else { assert_eq!(alice_same(), alice_same_before); }
         eprintln!("PASS both accounts restored");
     }
 
