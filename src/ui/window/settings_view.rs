@@ -271,9 +271,9 @@ impl Shell {
     }
 
     pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64) {
-        let current = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
-        if self.view == RailItem::Settings && epoch == current {
-            if let Some(job) = crate::server_settings::confirmed_delete(key, &self.srv) {
+        let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
+        if let Some(cache) = cache.filter(|c| self.view == RailItem::Settings && c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch) {
+            if let Some(job) = crate::server_settings::confirmed_delete(key, cache) {
                 self.settings_server_job(job, None);
                 return;
             }
@@ -368,13 +368,18 @@ impl Shell {
                     Err(e) => self.status = e,
                 }
             }
-            k if k.starts_with("server.") && self.settings_page.as_ref().is_some_and(|p| p.waits_for_server()) => {
-                self.status = sp::SERVER_WAIT.into();
-            }
             k if k.starts_with("server.") => {
-                if let Some((title, body)) = crate::server_settings::delete_prompt(k, &self.srv) {
-                    let epoch = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+                let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_server());
+                // Demo snapshots can show the confirmation even though there is no live write.
+                let prompt = self.settings_page.as_ref().filter(|_| !waiting || self.demo).and_then(|p| p.srv.as_ref()).and_then(|cache| {
+                    let (title, body) = crate::server_settings::delete_prompt(k, cache)?;
+                    let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+                    Some((title, body, epoch))
+                });
+                if let Some((title, body, epoch)) = prompt {
                     self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch });
+                } else if waiting {
+                    self.status = sp::SERVER_WAIT.into();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
                     self.settings_server_job(job, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
