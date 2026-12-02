@@ -1528,6 +1528,11 @@ impl Page {
 
     /// The rect of a hit as last drawn (automation).
     pub fn rect_of(&self, h: Hit) -> Option<Rect> { self.hits.iter().find(|x| x.0 == h).map(|x| x.1) }
+
+    pub fn folder_rect(&self, key: &str) -> Option<Rect> {
+        let index = self.nav.iter().position(|n| n.loc == key)?;
+        self.rect_of(Hit::Nav(index))
+    }
 }
 
 
@@ -1959,6 +1964,18 @@ fn scroll_to(scroll: &mut f32, view: f32, i: usize) {
 mod confirm_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stale_row_and_checkbox_hits_are_ignored() {
+        let mut page = Page::new(false);
+        let rect = Rect::new(0.0, 0.0, 100.0, 30.0);
+        for hit in [Hit::Row(22), Hit::Check(22)] {
+            page.hits = vec![(hit, rect)];
+            assert_eq!(page.press(5.0, 5.0, 1, Mods::default()), Act::None);
+            assert_eq!(page.context(5.0, 5.0), Act::None);
+            assert_eq!(page.release(5.0, 5.0), Act::None);
+        }
+    }
 
     #[test]
     fn move_keys_scroll() {

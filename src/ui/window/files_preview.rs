@@ -32,6 +32,7 @@ pub(super) struct FilePreview {
     covered_still: Option<crate::ui_types::Raster>,
     text_layout: TextLayout,
     fallback_text: Option<String>,
+    text_draw_us: u128,
     shot: Option<(u64, std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
     scroll: f32,
     scroll_limit: f32,
@@ -99,7 +100,9 @@ impl FilePreview {
             Some(Shown::Image(image)) => files_page::draw_raster(p, image, body, self.zoom),
             Some(Shown::Text(text, cut)) => {
                 let note = if *cut { model::CUT_NOTE } else if text.is_empty() { "This file is empty." } else { "" };
+                let start = std::time::Instant::now();
                 self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll, &mut self.text_layout);
+                self.text_draw_us = start.elapsed().as_micros();
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
             Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
@@ -169,8 +172,7 @@ impl FilePreview {
                 let mut end = (start + 4096).min(text.len());
                 while !text.is_char_boundary(end) { end -= 1; }
                 if end < text.len() {
-                    if let Some(i) = text[start..end].rfind('
-').filter(|i| *i >= 2048) {
+                    if let Some(i) = text[start..end].rfind('\n').filter(|i| *i >= 2048) {
                         end = start + i + 1;
                     }
                 }
@@ -188,8 +190,7 @@ impl FilePreview {
         let clip = p.clip(Rect::new(col.x, col.y, col.w, view_h));
         let first = layout.lines.partition_point(|(_, y, height)| y + height < *scroll);
         for (range, y, height) in layout.lines[first..].iter().take_while(|(_, y, _)| *y <= *scroll + view_h) {
-            let line = text[range.clone()].trim_end_matches('
-');
+            let line = text[range.clone()].trim_end_matches('\n');
             p.text(Face::Ui, 14.0, col.x, col.y + y + height / 2.0 - *scroll, line, pal.text, col.w);
         }
         p.restore(clip);
@@ -232,7 +233,7 @@ impl Shell {
         self.files.preview = Some(FilePreview {
             key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false,
             web_error: None, still: None, covered_still: None, text_layout: TextLayout::default(),
-            fallback_text: None, shot: None,
+            fallback_text: None, text_draw_us: 0, shot: None,
             scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
         });
         let kind = match kind {
@@ -355,6 +356,7 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn files_shot_waits(&mut self, path: std::path::PathBuf, reply: &std::sync::mpsc::Sender<String>) -> bool {
+        if self.files.preview_web_place != Place::Shown { return false; }
         let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web && !p.start_web && p.shot.is_none()) else { return false };
         let Some(seq) = self.files.preview_web.as_mut().and_then(|web| web.preview().ok()) else { return false };
         preview.shot = Some((seq, path, reply.clone()));
@@ -414,6 +416,9 @@ impl Shell {
         if !prefs.show_thumbnails { return; }
         let now = cx.now();
         self.files.thumb_retry.retain(|_, at| *at > now);
+        if let Some(at) = self.files.thumb_retry.values().min().copied() {
+            self.timers.arm_in(Timer::FilesThumb, now, at.saturating_duration_since(now));
+        }
         let Some(page) = self.files.page.as_mut() else { return };
         let ids = page.visible_images();
         let visible = self.files.preview.as_ref().filter(|p| p.image()).map(|p| {
@@ -465,6 +470,25 @@ impl Shell {
     }
 
     pub(super) fn files_preview_command(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> String {
+        if let Some(path) = name.strip_prefix("fixture ").filter(|_| self.demo && crate::automation::enabled()) {
+            return self.files_fixture_preview(cx, path);
+        }
+        if let Some(key) = name.strip_prefix("key ").filter(|_| self.demo && crate::automation::enabled()) {
+            let Some(p) = self.files.preview.as_ref().filter(|p| p.use_web && !p.start_web) else { return "error preview unavailable".into(); };
+            let vk = match key { "escape" => 0x1B, "left" => 0x25, "right" => 0x27, "f5" => 0x74, "f12" => 0x7B, "ctrl-p" => 0x50, "ctrl-s" => 0x53, _ => return "error unknown key".into() };
+            let Some((name, mods)) = webview::file_accel_key(vk, key.starts_with("ctrl-"), false, false) else { return "error key not handled".into() };
+            self.files_web_event(cx, webview::file_tag(p.seq), WebEvent::Key { name, mods, repeat: false });
+            return "ok".into();
+        }
+        if matches!(name, "fixture-link" | "fixture-submit") && self.demo && crate::automation::enabled() {
+            let Some(web) = self.files.preview_web.as_ref() else { return "error no WebView".into(); };
+            if name == "fixture-link" {
+                web.script("for(const f of document.querySelectorAll('iframe')){const a=f.contentDocument?.querySelector('a');if(a && f.getBoundingClientRect().width>0){a.click();break;}}");
+            } else {
+                web.script("for(const f of document.querySelectorAll('iframe')){const form=f.contentDocument?.querySelector('form');if(form && f.getBoundingClientRect().width>0){form.requestSubmit();break;}}");
+            }
+            return "ok".into();
+        }
         match name {
             "close" => self.files_close_preview(cx),
             "next" => self.files_preview_control(cx, Control::Next),
@@ -472,11 +496,61 @@ impl Shell {
             "state" => return self.files.preview.as_ref().map(|p| json!({
                 "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error,
                 "web_started": p.use_web && !p.start_web, "views": self.files.preview_web_starts,
+                "scroll": p.scroll, "scroll_limit": p.scroll_limit, "text_draw_us": p.text_draw_us,
+                "placement": format!("{:?}", self.files.preview_web_place),
                 "kind": match p.shown { None => "loading", Some(Shown::Image(_)) => "image", Some(Shown::Text(..)) => "text",
                     Some(Shown::Doc { .. }) => "document", Some(Shown::Pdf(_)) => "pdf", Some(Shown::Error(_)) => "error" }
             }).to_string()).unwrap_or_else(|| "closed".into()),
             _ => return "error preview command".into(),
         }
+        "ok".into()
+    }
+
+    // Use only demo fixtures staged beside the automation screenshots. Normal Files continues
+    // through the account-scoped worker and the server's EML parser.
+    fn files_fixture_preview(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> String {
+        use std::io::Read;
+        let Some(root) = std::env::var_os("MDMAIL_SHOTS_DIR").and_then(|p| std::fs::canonicalize(p).ok()) else {
+            return "error no screenshot fixture directory".into();
+        };
+        let Ok(path) = std::fs::canonicalize(name) else { return "error no fixture".into(); };
+        if path == root || !path.starts_with(&root) { return "error fixture outside screenshot directory".into(); }
+        let label = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let mime = crate::compose::mime_for(&label);
+        let Ok(meta) = std::fs::metadata(&path) else { return "error fixture metadata".into(); };
+        if !meta.is_file() || meta.len() > model::MAX_IMAGE_BYTES { return "error invalid fixture size".into(); }
+        let Ok(kind) = model::preview_start(&label, mime, meta.len()) else { return "error unsupported fixture".into(); };
+        self.files_close_preview(cx);
+        self.status.clear();
+        self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
+        let seq = self.files.preview_seq;
+        self.files.preview = Some(FilePreview {
+            key: "automation-fixture".into(), name: label, sub: crate::human_size(meta.len()),
+            order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
+            use_web: false, start_web: false, navigation_posted: false, web_error: None,
+            still: None, covered_still: None, text_layout: TextLayout::default(), fallback_text: None,
+            text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false,
+            hits: vec![], pressed: None,
+        });
+        std::thread::spawn(move || {
+            let limit = if matches!(kind, Kind::Text | Kind::Markdown) { model::TEXT_SHOW_BYTES as u64 + 1 } else { model::MAX_IMAGE_BYTES };
+            let mut bytes = Vec::new();
+            let shown = match std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes)) {
+                Ok(_) if kind == Kind::Eml => {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                    model::eml_preview(&json!({
+                        "subject": "Files preview fixture",
+                        "htmlBody": [{"partId": "1", "type": "text/html"}],
+                        "bodyValues": {"1": {"value": body}}
+                    }))
+                }
+                Ok(_) => model::preview_bytes(&bytes, mime, kind),
+                Err(error) => Shown::Error(error.to_string()),
+            };
+            post::hop(move |sh, cx| sh.files_preview_landed(cx, seq, shown));
+        });
+        cx.request_redraw_all();
         "ok".into()
     }
 

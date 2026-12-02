@@ -47,6 +47,7 @@ pub(super) struct FilesUi {
     pub picker: Option<Page>,
     loaded: bool,
     loading: bool,
+    load_epoch: u64,
     /// The server has no file storage: the view says so.
     no_storage: bool,
     error: Option<String>,
@@ -83,9 +84,10 @@ impl Shell {
         let web = self.files.preview_web.take();
         let seq = self.files.preview_seq;
         let starts = self.files.preview_web_starts;
+        let load_epoch = self.files.load_epoch.wrapping_add(1);
         files::reset();
         let view = self.files.page.is_some();
-        self.files = FilesUi { preview_web: web, preview_seq: seq, preview_web_starts: starts, ..Default::default() };
+        self.files = FilesUi { preview_web: web, preview_seq: seq, preview_web_starts: starts, load_epoch, ..Default::default() };
         if view { self.files.page = Some(Page::new(false)); }
     }
 
@@ -136,6 +138,7 @@ impl Shell {
 
     /// Reads the file storage (once, or `again`), then shows it.
     pub(super) fn files_load(&mut self, again: bool) {
+        let epoch = self.files.load_epoch;
         match &self.session {
             // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the files come after it, as a server's would
             Session::Demo { account } if !self.files.loaded && !super::preload::demo_latency().is_zero() => {
@@ -145,6 +148,7 @@ impl Shell {
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
                         post::hop(move |sh, cx| {
+                            if sh.files.load_epoch != epoch { return; }
                             sh.files.loading = false;
                             match demo::files(account) {
                                 Some(nodes) => {
@@ -183,7 +187,7 @@ impl Shell {
                         let res = files::fetch_nodes(&c);
                         let quota = c.files_quota().ok().flatten();
                         post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) { return; }
+                            if sh.files.load_epoch != epoch || !sh.is_live(&c) { return; }
                             sh.files.loading = false;
                             match res {
                                 Ok(l) => { files::store(l); sh.files.loaded = true; sh.files.error = None; }
@@ -617,6 +621,8 @@ impl Shell {
         self.files.zip_cancel = Some(cancel.clone());
         if let Some(page) = self.files.page.as_mut() { page.zip_progress = Some(0.0); }
         self.files_busy(format!("Downloading {name}…"));
+        cx.request_redraw_all();
+        let demo_delay = super::preload::demo_latency();
         let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
         std::thread::spawn(move || {
             let mut last = std::time::Instant::now();
@@ -635,6 +641,7 @@ impl Shell {
                 transfer::download_zip(&client, &plan, &path, &name, &cancel, &mut progress).0
             } else {
                 let mut fetch = |f: &transfer::ZipFile, out: &mut dyn std::io::Write| {
+                    if !demo_delay.is_zero() { std::thread::sleep(demo_delay); }
                     let data = demo_file_bytes(&f.blob, &f.name);
                     out.write_all(&data).map_err(|e| e.to_string())?;
                     Ok(data.len() as u64)
@@ -1088,6 +1095,18 @@ impl Shell {
         let (sub, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
         if self.signed_out() { return "error signed out".into(); }
         if sub == "preview" { return self.files_preview_command(cx, arg); }
+        if sub == "fixture-signout" && self.demo && crate::automation::enabled() {
+            self.sign_out(cx);
+            return "ok".into();
+        }
+        if sub == "fixture-conflict-key" && self.demo && crate::automation::enabled() {
+            let Some(question) = self.files.upload.as_mut() else { return "error no upload conflict".into(); };
+            if arg == "held" { question.wait_enter_release = true; }
+            if arg == "released" { self.files_enter_released(); return "ok".into(); }
+            let event = Event::Key(KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: arg == "repeat" });
+            self.files_overlay_event(cx, &event);
+            return "ok".into();
+        }
         if sub == "undo" {
             self.files_undo(cx);
             return format!("ok {}", self.status);
@@ -1111,9 +1130,21 @@ impl Shell {
         let page = if picker { self.files.picker.as_mut() } else { self.files.page.as_mut() };
         let Some(page) = page else { return "error no page".into() };
         let act = match sub {
+            "fixture-folder-rect" if self.demo && crate::automation::enabled() => {
+                return page.folder_rect(arg).map(|r| json!([r.cx(), r.cy()]).to_string()).unwrap_or_else(|| "error no folder hit".into());
+            }
+            "fixture-size" if self.demo && crate::automation::enabled() && !picker => {
+                let Some((key, size)) = arg.split_once(' ') else { return "error fixture-size KEY BYTES".into(); };
+                let Some(size) = size.parse::<u64>().ok() else { return "error fixture-size KEY BYTES".into(); };
+                let Some(node) = files::node(key) else { return "error no fixture node".into(); };
+                demo_set(&json!({"update": {files::raw_id(&node): {"size": size}}}));
+                self.files_refresh();
+                Act::Redraw
+            }
             "open" | "state" => {
                 return json!({"picker": picker, "cwd": page.cwd, "crumbs": page.crumbs.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
-                    "rows": page.rows.len(), "sel": page.sel, "selected": page.selection(), "picked": page.picked, "note": page.note, "quota": page.quota, "busy": page.busy,
+                    "rows": page.rows.len(), "sel": page.sel, "selected": page.selection(),
+                    "undo_rect": self.files.undo_rect.map(|r| [r.cx(), r.cy()]), "zip_progress": page.zip_progress, "picked": page.picked, "note": page.note, "quota": page.quota, "busy": page.busy,
                     "editing": page.edit.as_ref().map(|e| e.field.text().to_string()), "moving": page.moving.as_ref().map(|m| m.1.iter().map(|t| t.1.trim().to_string()).collect::<Vec<_>>()),
                     "tools": page.tools().iter().map(|t| t.label()).collect::<Vec<_>>(), "status": self.status}).to_string();
             }

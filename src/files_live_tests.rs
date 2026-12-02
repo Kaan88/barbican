@@ -4,6 +4,7 @@ use crate::{files_view as preview, files_x as transfer};
 use std::path::PathBuf;
 
 const URL: &str = "http://127.0.0.1:18090";
+const EML: &[u8] = b"From: Alice <alice@barbican.test>\r\nTo: Bob <bob@barbican.test>\r\nSubject: File preview fixture\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPreview body.\r\n";
 
 fn connect(user: &str, password_var: &str) -> Client {
     let password = std::env::var(password_var).expect("set the loopback test account's password");
@@ -23,7 +24,7 @@ struct Cleanup<'a> {
     folder: String,
     moved: Vec<(String, String)>,
     new_trash: Option<String>,
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 
 impl Drop for Cleanup<'_> {
@@ -44,7 +45,7 @@ impl Drop for Cleanup<'_> {
                 node_set(self.client, self.account, json!({"destroy": [trash]})).expect("cleanup empty test-created Trash");
             }
         }
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = &self.path { let _ = std::fs::remove_file(path); }
     }
 }
 
@@ -55,7 +56,7 @@ fn check_account(client: &Client, user: &str) {
     let tag = format!("v32-files-{}-{}", user, chrono::Utc::now().timestamp_millis());
     let folder = create_in(client, draft, &acc, None, &tag, None).expect("create test folder");
     let path = std::env::temp_dir().join(format!("{tag}.txt"));
-    let mut cleanup = Cleanup { client, account: &acc, folder: folder.clone(), moved: vec![], new_trash: None, path: path.clone() };
+    let mut cleanup = Cleanup { client, account: &acc, folder: folder.clone(), moved: vec![], new_trash: None, path: Some(path.clone()) };
     let sub = create_in(client, draft, &acc, Some(&folder), "Subfolder", None).expect("create target folder");
     let txt = transfer::create_new_file(client, draft, &acc, Some(&folder), path.file_name().unwrap().to_str().unwrap()).expect("create empty text file");
     let bytes = b"File content from the loopback fixture.\n";
@@ -73,6 +74,8 @@ fn check_account(client: &Client, user: &str) {
         else { assert_eq!(status, "Uploaded 1 file"); }
         store(fetch_nodes(client).expect("read after upload"));
     }
+    let kept = children(&folder).into_iter().find(|n| !is_dir(n) && raw_id(n) != txt).expect("Keep both copy");
+    let kept_id = raw_id(&kept);
     assert_eq!(children(&folder).iter().filter(|n| !is_dir(n)).count(), 2);
     let replaced = node(&txt).unwrap()["blobId"].as_str().unwrap().to_string();
     assert_ne!(replaced, original);
@@ -98,23 +101,27 @@ fn check_account(client: &Client, user: &str) {
         cleanup.new_trash = Some(id.clone());
         id
     });
-    let batch = trash_item(client, draft, &acc, Some(trash), Some(&sub), &txt).expect("move only the test file to Trash");
-    cleanup.moved.push((txt.clone(), batch));
+    for (item, parent) in [(&txt, &sub), (&kept_id, &folder)] {
+        let batch = trash_item(client, draft, &acc, Some(trash.clone()), Some(parent), item).expect("move only the test files to Trash");
+        cleanup.moved.push((item.clone(), batch));
+    }
     store(fetch_nodes(client).expect("read Trash"));
-    assert!(is_trashed(&txt));
-    let (acc, args) = restore_plan(&txt).expect("plan Undo");
-    node_set(client, &acc, args).expect("Undo a trash move");
+    assert!(is_trashed(&txt) && is_trashed(&kept_id));
+    for item in [&txt, &kept_id] {
+        let (account, args) = restore_plan(item).expect("plan Undo");
+        node_set(client, &account, args).expect("Undo a trash move");
+    }
     store(fetch_nodes(client).expect("read restored file"));
     assert_eq!(parent_of(&txt).as_deref(), Some(sub.as_str()));
-    assert!(!is_trashed(&txt));
+    assert_eq!(parent_of(&kept_id).as_deref(), Some(folder.as_str()));
+    assert!(!is_trashed(&txt) && !is_trashed(&kept_id));
 
     let html = b"<h1>Preview</h1><img src='https://example.invalid/remote.png'>";
     let (blob, _) = client.upload_to(&acc, html.to_vec(), "text/html").unwrap();
     create_in(client, draft, &acc, Some(&folder), "fixture.html", Some((&blob, "text/html"))).unwrap();
     assert!(matches!(preview::load_preview(client, &acc, &blob, "text/html", preview::Kind::Html),
         preview::Shown::Doc { page, .. } if page.contains("Preview") && page.contains("img-src data:") && page.contains("script-src 'none'")));
-    let eml = b"From: Alice <alice@barbican.test>\r\nTo: Bob <bob@barbican.test>\r\nSubject: File preview fixture\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPreview body.\r\n";
-    let (blob, _) = client.upload_to(&acc, eml.to_vec(), "message/rfc822").unwrap();
+    let (blob, _) = client.upload_to(&acc, EML.to_vec(), "message/rfc822").unwrap();
     create_in(client, draft, &acc, Some(&folder), "fixture.eml", Some((&blob, "message/rfc822"))).unwrap();
     assert!(matches!(preview::load_preview(client, &acc, &blob, "message/rfc822", preview::Kind::Eml),
         preview::Shown::Doc { page, .. } if page.contains("File preview fixture") && page.contains("Preview body.")));
@@ -126,4 +133,26 @@ fn check_account(client: &Client, user: &str) {
 fn live_files_parity() {
     check_account(&connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"), "alice");
     check_account(&connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD"), "bob");
+}
+
+#[test]
+#[ignore = "requires loopback Stalwart and 40 MiB of available temporary upload quota on alice"]
+fn live_large_eml() {
+    let client = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let acc = client.account_for(CAP);
+    let draft = draft18();
+    let tag = format!("v32-files-alice-{}", chrono::Utc::now().timestamp_millis());
+    let folder = create_in(&client, draft, &acc, None, &tag, None).expect("create test folder");
+    let _cleanup = Cleanup { client: &client, account: &acc, folder: folder.clone(), moved: vec![], new_trash: None, path: None };
+    let mut long_message = EML.to_vec();
+    long_message.resize(40 * 1024 * 1024, b'x');
+    let (blob, _) = client.upload_to(&acc, long_message, "message/rfc822").expect("upload large fixture");
+    create_in(&client, draft, &acc, Some(&folder), "large-fixture.eml", Some((&blob, "message/rfc822"))).unwrap();
+    let start = std::time::Instant::now();
+    let shown = std::thread::scope(|threads| threads.spawn(|| {
+        preview::load_preview(&client, &acc, &blob, "message/rfc822", preview::Kind::Eml)
+    }).join().expect("preview worker returned"));
+    assert!(matches!(shown, preview::Shown::Doc { page, .. }
+        if page.contains("Preview body.") && page.len() <= 2 * preview::TEXT_SHOW_BYTES));
+    eprintln!("40 MiB EML with a capped payload from Email/parse completed on the worker in {:?}", start.elapsed());
 }

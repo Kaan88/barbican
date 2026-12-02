@@ -531,6 +531,7 @@ pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, cancel: &AtomicBool,
     let file = out.into_inner().map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
+    if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
     std::fs::rename(&guard.part, target).map_err(|e| format!("Could not write the file: {e}"))?;
     guard.keep = true;
     Ok(())

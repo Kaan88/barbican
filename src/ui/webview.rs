@@ -230,10 +230,10 @@ mod imp {
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
     use mdshared_ui::host::Cx;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GetAncestor, GetForegroundWindow, IsChild, SetWindowPos,
@@ -297,31 +297,42 @@ mod imp {
 
     const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
 
+    #[derive(Clone)]
     enum FileSurface { Empty, Document, Pdf(Arc<Vec<u8>>) }
 
-    struct FileView {
-        generation: Cell<u64>,
-        surface: RefCell<FileSurface>,
-        url: RefCell<String>,
+    struct FileContent {
+        generation: u64,
+        surface: FileSurface,
+        url: String,
     }
 
-    impl FileView {
-        fn new() -> Self {
-            Self { generation: Cell::new(0), surface: RefCell::new(FileSurface::Empty), url: RefCell::new(String::new()) }
-        }
+    impl Default for FileContent {
+        fn default() -> Self { Self { generation: 0, surface: FileSurface::Empty, url: String::new() } }
+    }
 
-        fn tag(&self) -> u32 { super::file_tag(self.generation.get()) }
-        fn document(&self) -> bool { matches!(*self.surface.borrow(), FileSurface::Document) }
+    type FileView = Mutex<FileContent>;
+
+    impl FileContent {
+        fn tag(&self) -> u32 { super::file_tag(self.generation) }
+        fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
+    }
+
+    fn content(file: &FileView) -> std::sync::MutexGuard<'_, FileContent> {
+        file.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn file_response(file: &FileView, request: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
         use std::borrow::Cow;
         use wry::http::{Method, Response};
         // wry rewrites the Windows URL back to the custom scheme before calling the handler.
-        let expected = file.url.borrow();
-        let path = expected.strip_prefix(FILE_ORIGIN).unwrap_or("");
-        if request.method() == Method::GET && !path.is_empty() && request.uri().path() == path {
-            match &*file.surface.borrow() {
+        let response = {
+            let file = content(file);
+            let path = file.url.strip_prefix(FILE_ORIGIN).unwrap_or("");
+            (request.method() == Method::GET && !path.is_empty() && request.uri().path() == path)
+                .then(|| file.surface.clone())
+        };
+        if let Some(response) = response {
+            match response {
                 FileSurface::Document => return Response::builder().status(200)
                     .header("Content-Type", "text/html; charset=utf-8").header("Cache-Control", "no-store")
                     .body(Cow::Owned(crate::mailview::shell_html().into_bytes())).unwrap(),
@@ -351,7 +362,7 @@ mod imp {
         tag: u32,
         /// A card page's links are off (its message was reported as phishing).
         links_off: Rc<Cell<bool>>,
-        file: Option<Rc<FileView>>,
+        file: Option<Arc<FileView>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -387,7 +398,7 @@ mod imp {
         Ok(())
     }
 
-    fn lock_file(view: &WebView, file: &Rc<FileView>) -> windows::core::Result<()> {
+    fn lock_file(view: &WebView, file: &Arc<FileView>, ready: Rc<Cell<bool>>) -> windows::core::Result<()> {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             ICoreWebView2Settings3, ICoreWebView2Settings7, ICoreWebView2_18,
             COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS,
@@ -420,9 +431,12 @@ mod imp {
                 let mut uri = PWSTR::null();
                 args.Request()?.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
-                let internal = uri == *resource_file.url.borrow();
+                let file = content(&resource_file);
+                let internal = uri == file.url;
                 let web_resource = uri.starts_with("http://") || uri.starts_with("https://");
-                if !internal && !(web_resource && resource_file.document()) {
+                let allowed = internal || web_resource && file.document() && ready.get();
+                drop(file);
+                if !allowed {
                     let response = environment.CreateWebResourceResponse(None, 403, w!("Forbidden"), w!("Content-Length: 0"))?;
                     args.SetResponse(&response)?;
                 }
@@ -439,10 +453,11 @@ mod imp {
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
-                if take_pwstr(uri) == *nav_file.url.borrow() {
+                let file = content(&nav_file);
+                if take_pwstr(uri) == file.url {
                     let mut id = 0;
                     args.NavigationId(&mut id)?;
-                    started.set(Some((id, nav_file.tag())));
+                    started.set(Some((id, file.tag())));
                 }
                 Ok(())
             }));
@@ -490,10 +505,11 @@ mod imp {
             let links_off = Rc::new(Cell::new(false));
             let card_off = links_off.clone();
             let lock = locked.clone();
-            let file = (tag == FILES_TAG).then(|| Rc::new(FileView::new()));
+            let file = (tag == FILES_TAG).then(|| Arc::new(FileView::default()));
             let ipc_file = file.clone();
             let nav_file = file.clone();
             let popup_file = file.clone();
+            let popup_ready = locked.clone();
             let key_file = file.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
             let builder = WebViewBuilder::new_with_web_context(&mut ctx);
@@ -507,7 +523,8 @@ mod imp {
                 .with_bounds(wry::Rect { position: LogicalPosition::new(-4000.0, -4000.0).into(), size: LogicalSize::new(100.0, 100.0).into() })
                 .with_ipc_handler(move |req: wry::http::Request<String>| {
                     let tag = if let Some(file) = &ipc_file {
-                        if !file.document() || req.uri().to_string() != *file.url.borrow() { return; }
+                        let file = content(file);
+                        if !file.document() || req.uri().to_string() != file.url { return; }
                         file.tag()
                     } else { tag };
                     let b = req.body().as_str();
@@ -531,7 +548,7 @@ mod imp {
                 .with_navigation_handler(move |url| {
                     // a card's page has its own message's switch (reported as phishing), not the open one's
                     if let Some(file) = &nav_file {
-                        return url == "about:blank" || url == *file.url.borrow();
+                        return url == "about:blank" || url == content(file).url;
                     }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
@@ -541,7 +558,8 @@ mod imp {
                 .with_new_window_req_handler(move |url, _| {
                     // never a window of ours: the window applies the click-time policy
                     if let Some(file) = &popup_file {
-                        if file.document() { send_from(file.tag(), WebEvent::Link(url)); }
+                        let file = content(file);
+                        if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
                     } else { send_from(0, WebEvent::Link(url)); }
                     NewWindowResponse::Deny
                 })
@@ -564,7 +582,7 @@ mod imp {
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
-                    send_from(key_file.as_ref().map_or(0, |file| file.tag()), WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                    send_from(key_file.as_ref().map_or(0, |file| content(file).tag()), WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
@@ -574,7 +592,7 @@ mod imp {
             // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
             unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
             lock_down(&view).map_err(refused)?;
-            if let Some(file) = &file { lock_file(&view, file).map_err(refused)?; }
+            if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
             let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false) });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
@@ -596,11 +614,10 @@ mod imp {
             }
             let suffix = if document { "html" } else { "pdf" };
             let url = format!("{FILE_ORIGIN}/preview-{generation}.{suffix}");
-            file.generation.set(generation);
-            *file.url.borrow_mut() = url.clone();
-            *file.surface.borrow_mut() = if document { FileSurface::Document } else {
+            let surface = if document { FileSurface::Document } else {
                 FileSurface::Pdf(Arc::new(pdf.ok_or("There is no PDF data.")?))
             };
+            *content(file) = FileContent { generation, surface, url: url.clone() };
             self.pending.clear();
             self.locked.set(false);
             self.view.load_url(&url).map_err(|e| e.to_string())?;
@@ -610,11 +627,9 @@ mod imp {
 
         pub fn clear_file(&mut self) {
             let Some(file) = &self.file else { return };
-            if matches!(*file.surface.borrow(), FileSurface::Empty) { return; }
+            if matches!(content(file).surface, FileSurface::Empty) { return; }
             self.focus(false);
-            *file.surface.borrow_mut() = FileSurface::Empty;
-            file.url.borrow_mut().clear();
-            file.generation.set(0);
+            *content(file) = FileContent::default();
             self.pending.clear();
             self.locked.set(false);
             unsafe { let _ = self.view.webview().Stop(); }
@@ -710,7 +725,7 @@ mod imp {
         /// Asks WebView2 for its own picture; it comes back as `WebEvent::Preview(n, png)`.
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
-            let (n, tag) = (self.previews, self.file.as_ref().map_or(self.tag, |f| f.tag()));
+            let (n, tag) = (self.previews, self.file.as_ref().map_or(self.tag, |f| content(f).tag()));
             let wv = self.view.webview();
             // SAFETY: COM calls on the thread that made the view; the stream frees its memory
             // when released, and WebView2 keeps the handler and stream until it answers.
