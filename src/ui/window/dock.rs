@@ -97,6 +97,11 @@ impl Shell {
         k.sugg = None;
         k.mention = None;
         k.disarm();
+        // a chosen identity is kept by its address: the list may be read again in another order
+        if k.from_chosen && k.from_override.is_none() {
+            let a = compose::from_address(k.from_index as i32);
+            if !a.is_empty() { k.from_addr = a; k.from_id = compose::identity_id_at(k.from_index); }
+        }
         let f = k.saved_form();
         let key = compose::content_key(&f);
         let state = compose::snapshot();
@@ -340,7 +345,7 @@ impl Shell {
         let account = self.rec_account();
         let Some(s) = self.dock.slot(id) else { return };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id);
         crate::recovery::put(e);
     }
 
@@ -355,16 +360,29 @@ impl Shell {
             if let Some(r) = self.dock.rec_written.take() { crate::recovery::remove(&r); }
             return;
         }
-        if crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_autosaving(f) { return; }
+        if crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_keeping(f) { return; }
         let account = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         if k.busy == Some("Sending\u{2026}") { return; }
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
-        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o));
+        let id = compose::identity_id_at(k.from_index);
+        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id));
         self.dock.rec_written = Some(k.recovery.clone());
         self.dock.rec_key = key;
     }
+
+    /// A save of the open composer landed with content `key`: when that is what the recovery
+    /// store holds for it, its entry goes.
+    pub(super) fn recovery_saved(&mut self, key: u64) {
+        if parked::recovery_settled(key, self.dock.rec_key, self.dock.rec_written.is_some()) {
+            if let Some(r) = self.dock.rec_written.take() { crate::recovery::remove(&r); }
+            self.dock.rec_key = 0;
+        }
+    }
+
+    /// The automation channel's view of the open composer's recovery entry: (id, content key).
+    pub(super) fn dock_rec_debug(&self) -> (Option<String>, String) { (self.dock.rec_written.clone(), format!("{:x}", self.dock.rec_key)) }
 
     /// The composer went (sent, discarded, or saved and closed): its recovery entry goes.
     pub(super) fn recovery_done(&mut self, id: &str) {
@@ -403,7 +421,10 @@ impl Shell {
             comp.priority = e.priority;
             comp.from_index = e.from_index;
             comp.from_override = e.from_override.clone();
-            comp.from_chosen = true;
+            // the identity is found again by its address when the list is read (not its place)
+            comp.from_chosen = !e.from.is_empty();
+            comp.from_addr = e.from.clone();
+            comp.from_id = e.from_id.clone();
             // a generation no composer has (only uploads look slots up by it)
             comp.gen = u64::MAX - self.dock.seq;
             comp.body_dirty = true;

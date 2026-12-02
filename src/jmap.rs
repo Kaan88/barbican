@@ -1263,9 +1263,9 @@ impl Client {
     /// The identity a message goes out through. With a From override (Bulwark
     /// sendEmail): an identity whose address is the override itself, else the composer's
     /// identity `from`, else one covering the override as a wildcard (`*@domain`, RFC 8621 §6).
-    fn pick_identity_for(&self, from: &str, from_override: Option<&str>) -> R<Value> {
+    fn pick_identity_for(&self, from: &str, from_override: Option<&str>, identity_id: Option<&str>) -> R<Value> {
         let ids = self.identities()?;
-        choose_identity(&ids, from, from_override).cloned().ok_or_else(|| match from_override.filter(|o| o.contains('@')) {
+        choose_identity_by(&ids, identity_id, from, from_override).cloned().ok_or_else(|| match from_override.filter(|o| o.contains('@')) {
             Some(o) => format!("No identity of this account may send as {}.", o.trim()),
             None => "No sending identity on this account.".into(),
         })
@@ -1273,7 +1273,7 @@ impl Client {
 
     /// Save or replace a draft. Returns the new draft id.
     pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>) -> R<String> {
-        let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()))?;
+        let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let email = self.build_email(o, &ident, drafts, true)?;
@@ -1289,7 +1289,7 @@ impl Client {
         if parse_addresses(&o.to).is_empty() && parse_addresses(&o.cc).is_empty() && parse_addresses(&o.bcc).is_empty() {
             return Err("Add at least one recipient.".into());
         }
-        let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()))?;
+        let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let ident_id = ident["id"].as_str().unwrap_or("").to_string();
         // the identity's own Bcc goes with the send only (Bulwark): as envelope recipients, never
         // in the message, so the copy in Drafts (kept when the submission fails, brought back by
@@ -1603,6 +1603,9 @@ pub struct Outgoing {
     /// Bulwark's sub-address (`user+tag@domain` of the identity): the header From only, sent
     /// through the identity; the server derives MAIL FROM from the identity as usual.
     pub sub_address: Option<String>,
+    /// The chosen identity's id: two identities may share one address ("Alice Test" and "Alice
+    /// Sales"), and the address alone would always pick the first.
+    pub identity_id: Option<String>,
 }
 
 /// The Email/set create object for a message (a draft or a message to send).
@@ -1688,6 +1691,16 @@ pub fn choose_identity<'a>(ids: &'a [Value], from: &str, from_override: Option<&
         .or_else(|| ids.iter().find(|i| i["id"].as_str() == Some(from)))
         .or_else(|| from_override.and_then(|o| ids.iter().find(|i| i["email"].as_str().is_some_and(|e| wildcard_covers(e, o)))))
         .or_else(|| if from_override.is_some_and(|o| o.contains('@')) { None } else { ids.first() })
+}
+
+/// `choose_identity`, but the identity the user chose by its id (`identity_id`) first, while it
+/// still has the address being sent from and no typed sender asks for another: of two
+/// identities on one address, the chosen one, not the first.
+pub fn choose_identity_by<'a>(ids: &'a [Value], identity_id: Option<&str>, from: &str, from_override: Option<&str>) -> Option<&'a Value> {
+    let same = |i: &&Value| i["email"].as_str().is_some_and(|e| e.trim().eq_ignore_ascii_case(from.trim()));
+    identity_id.filter(|id| !id.is_empty() && from_override.is_none())
+        .and_then(|id| ids.iter().find(|i| i["id"].as_str() == Some(id)).filter(same))
+        .or_else(|| choose_identity(ids, from, from_override))
 }
 
 /// The submission envelope (RFC 8621 §7): only when MAIL FROM differs from the identity's
@@ -2238,6 +2251,13 @@ mod tests {
         assert_eq!(choose_identity(&ids, "me@a.com", Some("sales@a.com")).unwrap()["id"], "1");
         assert_eq!(choose_identity(&ids, "", Some("x@b.org")).unwrap()["id"], "2");
         assert_eq!(choose_identity(&ids, "3", None).unwrap()["id"], "3");
+        // two identities on one address: the chosen one by its id, not the first
+        let shared = vec![json!({"id": "b", "email": "alice@x", "name": "Alice Test"}), json!({"id": "c", "email": "alice@x", "name": "Alice Sales"})];
+        assert_eq!(choose_identity_by(&shared, Some("c"), "alice@x", None).unwrap()["id"], "c");
+        assert_eq!(choose_identity_by(&shared, None, "alice@x", None).unwrap()["id"], "b");
+        // an id that no longer has this address (or is gone) falls back to the address
+        assert_eq!(choose_identity_by(&shared, Some("c"), "other@x", None).map(|i| i["id"].clone()), choose_identity(&shared, "other@x", None).map(|i| i["id"].clone()));
+        assert_eq!(choose_identity_by(&shared, Some("zz"), "alice@x", None).unwrap()["id"], "b");
         assert_eq!(choose_identity(&ids, "", None).unwrap()["id"], "1");
         // an override no identity covers, with no composer identity: refused, not the first
         assert!(choose_identity(&ids, "", Some("x@other.net")).is_none());

@@ -151,6 +151,13 @@ pub struct Composer {
     pub from_override: Option<(String, String)>,
     /// The user picked From: identities read late do not change it.
     pub from_chosen: bool,
+    /// The address of the identity the user chose (or a parked or recovered draft had): a
+    /// reload of the identities finds it by this, not by its place in the list.
+    pub from_addr: String,
+    /// The chosen identity's server id (two identities may share an address).
+    pub from_id: String,
+    /// Said in the From row when the chosen identity is gone after a reload.
+    pub from_note: Option<String>,
     /// The autosave generation it opened in (late answers for another composer are dropped).
     pub gen: u64,
     /// The committed recipients of To, Cc and Bcc (a comma list, groups in RFC 5322 group
@@ -255,6 +262,9 @@ impl Composer {
             body_dirty: false,
             from_override: None,
             from_chosen: false,
+            from_addr: String::new(),
+            from_id: String::new(),
+            from_note: None,
             gen: 0,
             recip: [crate::chips::commit("", &o.to), crate::chips::commit("", &o.cc), crate::chips::commit("", &o.bcc)],
             armed: None,
@@ -1283,6 +1293,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             avatar(p, cols, Rect::new(x0 + 1.0, y + MID - 8.0, 16.0, 16.0), &label, look.high_contrast);
             p.text(Face::Ui, m.text, x0 + 1.0 + 16.0 + 12.0, y + MID, &label, pal.text, tw);
             p.icon(icons::DOWN, 12.0, x0 + 1.0 + 16.0 + 12.0 + tw + 14.0, y + MID, pal.muted);
+            // the identity a draft was written from is gone: the row says it sends from this one
+            if let Some(n) = &c.from_note {
+                let nx = x0 + 1.0 + 16.0 + 12.0 + tw + 30.0;
+                p.text(Face::Ui, m.text_small, nx, y + MID, n, pal.danger, (orr.x - 8.0 - nx).max(0.0));
+            }
         }
         c.parts.push((Part::From, fr));
         y += ROW_H;

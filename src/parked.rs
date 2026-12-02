@@ -177,6 +177,11 @@ pub fn switch_note(failed_again: bool) -> &'static str {
     if failed_again { "A draft could not be saved: open its chip to keep or discard it." } else { "A draft is still being saved. Try again in a moment." }
 }
 
+/// A save of the open composer carried content `saved`; the recovery store holds content
+/// `written` for it (`has`: an entry exists). The entry goes when the save carried exactly that
+/// content; when the user typed on after the entry was written, a newer entry follows anyway.
+pub fn recovery_settled(saved: u64, written: u64, has: bool) -> bool { has && saved == written && written != 0 }
+
 /// How the composer parked under a message comes back: under that message again when it is the
 /// one open in the reading pane (`open_here`), else in the full composer (the message may be in
 /// another folder, or gone).
@@ -283,6 +288,17 @@ mod tests {
         assert_eq!(next_after_save(&save, then, false), Next::Resume);
         assert_eq!(next_after_save(&Save::Saved, Then::Close, true), Next::Close);
         assert_eq!(next_after_save(&Save::Unsaved, Then::Resume, true), Next::Resave);
+    }
+
+    /// The open composer's recovery entry goes when the save that lands carried what it holds,
+    /// not one tick later: a crash in between must not offer a draft already in Drafts.
+    #[test]
+    fn a_landed_save_settles_the_recovery_entry_of_the_same_content() {
+        assert!(recovery_settled(42, 42, true));
+        // typed on after the entry was written: the newer entry stays until its own save
+        assert!(!recovery_settled(41, 42, true));
+        assert!(!recovery_settled(42, 42, false));
+        assert!(!recovery_settled(0, 0, true));
     }
 
     #[test]

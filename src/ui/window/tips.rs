@@ -94,6 +94,16 @@ impl Shell {
         }
     }
 
+    /// The page on screen has a popup, a question or an editor of its own open (it has the keys).
+    pub(super) fn page_popup(&self) -> bool {
+        match self.view {
+            RailItem::Calendar => self.cal.page.as_ref().is_some_and(|p| p.popup_open()),
+            RailItem::Contacts => self.contacts.page.as_ref().is_some_and(|p| p.popup_open()),
+            RailItem::Files => self.files.page.as_ref().is_some_and(|p| p.popup_open()),
+            _ => false,
+        }
+    }
+
     /// The button the page-tools stop is on: (key, tip, place).
     pub(super) fn page_tool(&self) -> Option<(String, String, Rect)> {
         let v = self.page_tools();
@@ -104,7 +114,7 @@ impl Shell {
     /// A key while the page-tools stop has the keyboard: the arrows, Home and End move between
     /// the buttons, Enter or Space presses the one it is on (as a click would). True when taken.
     pub(super) fn page_tools_key(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if self.focus.focused() != Some(Fid::PageTools) || self.modal_open() || self.menu.is_some() { return false; }
+        if self.focus.focused() != Some(Fid::PageTools) || self.modal_open() || self.menu.is_some() || self.page_popup() { return false; }
         let Event::Key(k) = event else { return false };
         let Some(name) = &k.name else { return false };
         let n = self.page_tools().len();
@@ -121,8 +131,13 @@ impl Shell {
                 self.event(cx, Event::PointerMove { x, y });
                 self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
                 self.event(cx, Event::Release { x, y, button: Button::Left });
-                // the keyboard stays on the buttons (a menu or dialog the press opened takes it)
-                if !self.modal_open() && self.menu.is_none() { self.focus.focus(Fid::PageTools); self.focus.key_used(); }
+                // the keyboard stays on the buttons; a popup of the page's own that the press opened
+                // takes it (the page hears keys only while it has the focus), as a window menu does
+                if self.page_popup() {
+                    let page = match self.view { RailItem::Calendar => Fid::Calendar, RailItem::Contacts => Fid::Contacts, _ => Fid::Files };
+                    self.focus.focus(page);
+                } else if !self.modal_open() && self.menu.is_none() { self.focus.focus(Fid::PageTools); }
+                self.focus.key_used();
             }
             _ => return false,
         }

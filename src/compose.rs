@@ -365,6 +365,35 @@ pub fn from_address(from_index: i32) -> String {
     from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or_else(|| from.trim().to_string())
 }
 
+/// Where a From the user chose (`addr`, its address) is in a freshly read identity list: the
+/// identity with that address, wherever the list now puts it; `None` when no identity has it
+/// any more (then the reply's own pick applies, and the From row says so). Addresses compare
+/// without case.
+pub fn chosen_index(list: &[String], addr: &str) -> Option<usize> {
+    let want = addr.trim().to_lowercase();
+    if want.is_empty() { return None; }
+    list.iter().position(|x| {
+        let e = x.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim()).unwrap_or(x.trim());
+        e.to_lowercase() == want
+    })
+}
+
+/// The chosen identity in a freshly read list: by its server id (`id`, in `ids`) when it is
+/// still there, which tells apart two identities that share one address; else by its address
+/// (`chosen_index`); `None` when neither is found.
+pub fn chosen_identity(list: &[String], ids: &[String], id: &str, addr: &str) -> Option<usize> {
+    (!id.is_empty()).then(|| ids.iter().position(|x| x == id)).flatten().filter(|i| *i < list.len()).or_else(|| chosen_index(list, addr))
+}
+
+/// `chosen_identity` over the identities read now.
+pub fn identity_by(id: &str, addr: &str) -> Option<usize> {
+    let (list, ids) = ST.with(|s| { let s = s.borrow(); (s.identities.clone(), s.identity_ids.clone()) });
+    chosen_identity(&list, &ids, id, addr)
+}
+
+/// The server id of identity `i` of the list read now ("" when unknown).
+pub fn identity_id_at(i: usize) -> String { ST.with(|s| s.borrow().identity_ids.get(i).cloned().unwrap_or_default()) }
+
 /// Set (or with "" remove) the sub-address tag of the message being written.
 pub fn set_sub_tag(tag: &str) {
     ST.with(|s| s.borrow_mut().sub_tag = tag.to_string());
@@ -669,6 +698,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             answering: s.answering.clone(),
             forwarding: s.forwarding,
             replaces_draft: s.draft_id.clone(),
+            identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             hold_seconds: 0,
             send_at: None,
             read_receipt: f.read_receipt,
@@ -1022,6 +1052,14 @@ pub fn save_step(close: bool, key: u64) -> SaveStep {
 /// something (a recipient, a subject, text or an attachment).
 pub fn worth_autosaving(f: &Fields) -> bool {
     if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) { return false; }
+    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
+        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
+}
+
+/// Whether the composer holds anything worth keeping on this machine (`recovery`): a recipient,
+/// a subject, text or an attachment. Unlike `worth_autosaving` it does not wait for inline images
+/// still uploading: the words are kept meanwhile.
+pub fn worth_keeping(f: &Fields) -> bool {
     !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
         && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
@@ -1790,6 +1828,45 @@ mod parked_state_tests {
         let o = outgoing(&Fields::default());
         assert_eq!(o.attachments.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), vec!["b1", "b2"]);
         reset();
+    }
+
+    /// A From chosen by address keeps its identity when the list is read again in another order,
+    /// and is let go when that identity is gone.
+    #[test]
+    fn a_chosen_from_follows_its_address_through_a_reload() {
+        let before = vec!["Robin <robin@example.com>".to_string(), "Work <robin@work.example>".to_string()];
+        assert_eq!(chosen_index(&before, "robin@work.example"), Some(1));
+        // an identity inserted before it: the index moves with it
+        let inserted = vec!["New <new@example.com>".to_string(), before[0].clone(), before[1].clone()];
+        assert_eq!(chosen_index(&inserted, "Robin@Work.Example"), Some(2));
+        // the identity removed: nothing matches (the window falls back and says so)
+        let removed = vec![before[0].clone()];
+        assert_eq!(chosen_index(&removed, "robin@work.example"), None);
+        assert_eq!(chosen_index(&before, ""), None);
+        assert_eq!(chosen_index(&["bare@example.com".to_string()], "bare@example.com"), Some(0));
+        // two identities on one address (Alice Test, Alice Sales): the id tells them apart
+        let shared = vec!["Alice Test <alice@x>".to_string(), "Alice Sales <alice@x>".to_string()];
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(chosen_identity(&shared, &ids, "b", "alice@x"), Some(1));
+        let swapped = vec![shared[1].clone(), shared[0].clone()];
+        assert_eq!(chosen_identity(&swapped, &["b".to_string(), "a".to_string()], "b", "alice@x"), Some(0));
+        // the id gone, the address still served: that identity
+        assert_eq!(chosen_identity(&shared[..1], &ids[..1], "b", "alice@x"), Some(0));
+        assert_eq!(chosen_identity(&shared[..1], &ids[..1], "z", "other@x"), None);
+    }
+
+    /// Typing in the body alone changes the autosave's quick fingerprint: the body reaches the
+    /// editor through `rte::set_doc`, which used to reset the version, so body-only edits went
+    /// unsaved (and unrecovered) until another field changed.
+    #[test]
+    fn a_body_only_edit_moves_the_quick_fingerprint() {
+        let f = Fields { to: "a@b.c".into(), ..Default::default() };
+        rte::set_doc(rte::model::Doc::from_text("first"));
+        let a = cheap_key(&f);
+        rte::set_doc(rte::model::Doc::from_text("first and more"));
+        let b = cheap_key(&f);
+        assert_ne!(a, b);
+        rte::set_doc(rte::model::Doc::default());
     }
 
     /// A recovered draft's state: its threading, files and draft id, the identities kept.

@@ -2296,8 +2296,10 @@ impl Shell {
             "view": self.view.label(),
             // the tooltip showing (`window/tips.rs`) and the parked drafts (`window/dock.rs`)
             "tip": self.tips.model.shown().map(|o| o.text.clone()),
-            "parked": self.dock.slots.iter().map(|s| json!({"subject": s.comp.text(super::composer::Fld::Subject), "inline": s.comp.inline.is_some(), "save": format!("{:?}", s.save)})).collect::<Vec<_>>(),
-            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some()})),
+            "parked": self.dock.slots.iter().map(|s| json!({"subject": s.comp.text(super::composer::Fld::Subject), "inline": s.comp.inline.is_some(), "save": format!("{:?}", s.save), "attachments": s.state.attachment_count(), "from": s.comp.from_addr, "fromId": s.comp.from_id, "draft": s.state.draft_id()})).collect::<Vec<_>>(),
+            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
+            "recovery_written": self.dock_rec_debug(),
+            "recovered": self.dock.recovered.len(),
             "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "unread": a.unread})).collect::<Vec<_>>(),
             "active": self.active,
             "folder": self.tree.selected_folder(),

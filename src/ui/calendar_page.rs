@@ -452,6 +452,14 @@ impl Page {
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
     pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() }
 
+    /// Something of the page's own is open over it and has the keyboard: the editor (and its
+    /// pickers and suggestions), a question, the head's More menu, the task panel's dropdown or
+    /// date picker, or a drag in progress. The window's page-tools stop then leaves the keys alone.
+    pub fn popup_open(&self) -> bool {
+        self.modal() || self.menu.is_some() || self.drag.is_some()
+            || self.task_panel.as_ref().is_some_and(|t| t.overlay_open())
+    }
+
     /// Hides or shows a calendar (the sidebar's tick).
     pub fn toggle_cal(&mut self, i: usize) -> Act {
         let Some(c) = self.cals.get_mut(i) else { return Act::None };

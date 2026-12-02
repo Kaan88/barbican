@@ -454,6 +454,10 @@ impl Page {
     /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
     /// its place. A toolbar button with its word drawn (narrower than an icon button is not) has
     /// none.
+    /// Something of the page's own has the keyboard: a rename or new-folder name, the delete
+    /// question, or the move target list. Its menus are the window's.
+    pub fn popup_open(&self) -> bool { self.edit.is_some() || self.confirm.is_some() || self.moving.is_some() }
+
     pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
         let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
         self.tip_for(h, *r)

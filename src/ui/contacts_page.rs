@@ -247,6 +247,10 @@ impl Page {
     }
 
     pub fn editing(&self) -> bool { matches!(self.mode, Mode::Edit(_)) }
+
+    /// Something of the page's own has the keyboard: the editor, the import review, the delete
+    /// banner or a name being typed (a new or renamed group). Its menus are the window's.
+    pub fn popup_open(&self) -> bool { !matches!(self.mode, Mode::View) || self.confirm.is_some() || self.name_edit.is_some() }
     pub fn filter(&self) -> String { contacts::current_filter() }
 
     // ---------------- data ----------------

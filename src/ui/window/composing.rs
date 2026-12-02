@@ -44,6 +44,24 @@ pub(super) fn inline_blocks_key(focus: Option<Fid>, name: &KeyName) -> bool {
             && !matches!(focus, Some(Fid::Comp(CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr))))
 }
 
+/// The identities were read again: a From the user chose is found by its address (`from_addr`)
+/// wherever the list now puts it; when no identity has that address any more the choice is let
+/// go (the caller applies the reply's own pick) and the From row says so. A choice made before
+/// any address was known keeps its place.
+pub(super) fn keep_chosen_from(k: &mut Composer, fallback: usize) {
+    if !k.from_chosen || (k.from_addr.is_empty() && k.from_id.is_empty()) { return; }
+    match compose::identity_by(&k.from_id, &k.from_addr) {
+        Some(i) => { k.from_index = i; k.from_id = compose::identity_id_at(i); k.from_note = None; }
+        None => {
+            k.from_note = Some(format!("{} is no longer one of your sending addresses", k.from_addr));
+            k.from_chosen = false;
+            k.from_addr.clear();
+            k.from_id.clear();
+            k.from_index = fallback;
+        }
+    }
+}
+
 /// A message just sent and held by the server: Undo takes it back until `until`.
 pub struct Sent {
     pub submission: String,
@@ -377,8 +395,8 @@ impl Shell {
                 let mut sh_ids = ids;
                 if let Some(pos) = sh_ids.iter().position(|i| i["email"] == login.as_str()) { let me = sh_ids.remove(pos); sh_ids.insert(0, me); }
                 let (idx, _) = compose::set_identities(&login, &base, &sh_ids, &reply);
-                // a From the user picked (or a recovered draft had) stays
-                if let Some(k) = self.composer.as_mut() { if !k.from_chosen { k.from_index = idx; } }
+                // a From the user picked (or a parked or recovered draft had) stays, by its address
+                if let Some(k) = self.composer.as_mut() { keep_chosen_from(k, idx); if !k.from_chosen { k.from_index = idx; } }
             }
         }
     }
@@ -393,7 +411,8 @@ impl Shell {
             crate::autosave::unedited(compose::content_key(&f))
         };
         let Some(k) = self.composer.as_mut() else { return };
-        // what the user picked meanwhile stays
+        // what the user picked meanwhile (or a parked or recovered draft had) stays, by its address
+        keep_chosen_from(k, idx);
         if !k.from_chosen {
             k.from_index = idx;
             if let Some((name, email)) = &over { k.note = format!("Sending as {name} <{email}>"); k.note_error = false; }
@@ -835,7 +854,7 @@ impl Shell {
                     k.from_override = Some((String::new(), e));
                     k.from_chosen = true;
                 }
-            } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; },
+            } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
         }
         cx.request_redraw_all();
     }
@@ -1063,6 +1082,8 @@ impl Shell {
                     k.from_index = u.from_index;
                     k.from_override = u.from_override;
                     k.from_chosen = true;
+                    k.from_addr = compose::from_address(u.from_index as i32);
+                    k.from_id = compose::identity_id_at(u.from_index);
                     let gen = k.gen;
                     if let Some(id) = &draft {
                         compose::set_draft_id(id, gen);
@@ -1138,6 +1159,9 @@ impl Shell {
         let ok = match &r { Ok(id) => compose::set_draft_id(id, gen), Err(_) => false };
         if r.is_err() { compose::note_save_failed(); }
         let queued = crate::autosave::finish(gen, ok.then_some(key));
+        // the server holds what the recovery store keeps: its entry goes now, not at the next tick
+        // (a crash in between would offer back a draft that is already in Drafts)
+        if ok { self.recovery_saved(key); }
         if let Some(k) = self.composer.as_mut() {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {
@@ -1433,6 +1457,11 @@ impl Shell {
                 "ok".into()
             }
             "from" => { self.composer_act(cx, CPart::From); "ok".into() }
+            // the From menu's identity `N`, as a click on it would choose it (the live checks)
+            "from-pick" => match arg.parse::<usize>() {
+                Ok(i) => { self.compose_from(cx, i); format!("ok {}", compose::from_list().get(i).cloned().unwrap_or_default()) }
+                Err(_) => "usage: composer from-pick N".into(),
+            },
             "override" => {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 if arg.is_empty() { k.open_override(); cx.request_redraw_all(); return "ok".into(); }
@@ -1483,6 +1512,36 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(list: &[(&str, &str)]) -> Vec<serde_json::Value> {
+        list.iter().map(|(id, e)| serde_json::json!({"id": id, "name": "", "email": e, "textSignature": "", "htmlSignature": ""})).collect()
+    }
+
+    /// A parked or recovered draft keeps the identity it was written from by its address when
+    /// the identities are read again: one inserted before it moves it, one removed lets the
+    /// choice go with a note in the From row.
+    #[test]
+    fn a_chosen_from_survives_a_reload_by_address() {
+        let reply = compose::ReplyFrom::default();
+        compose::set_identities("nobody@login.test", "", &ids(&[("i1", "robin@example.com"), ("i2", "robin@work.example")]), &reply);
+        let mut k = Composer::new("Reply", "", &compose::Opening::default());
+        k.from_index = compose::identity_by("", "robin@work.example").unwrap();
+        k.from_chosen = true;
+        k.from_addr = "robin@work.example".into();
+        // an identity inserted before it
+        let (idx, _) = compose::set_identities("nobody@login.test", "", &ids(&[("i0", "new@example.com"), ("i1", "robin@example.com"), ("i2", "robin@work.example")]), &reply);
+        keep_chosen_from(&mut k, idx);
+        assert!(k.from_chosen);
+        assert_eq!(compose::from_address(k.from_index as i32), "robin@work.example");
+        assert!(k.from_note.is_none());
+        // the identity removed: the choice goes, the reply's pick applies and the row says why
+        let (idx, _) = compose::set_identities("nobody@login.test", "", &ids(&[("i1", "robin@example.com")]), &reply);
+        keep_chosen_from(&mut k, idx);
+        assert!(!k.from_chosen);
+        assert_eq!(k.from_index, idx);
+        assert!(k.from_note.as_deref().is_some_and(|n| n.contains("robin@work.example")));
+        compose::clear_identities();
+    }
 
     #[test]
     fn an_inline_reply_refuses_presses_on_the_list_the_folders_and_the_search() {

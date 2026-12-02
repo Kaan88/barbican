@@ -27,10 +27,13 @@ thread_local! {
 
 pub fn with<R>(f: impl FnOnce(&mut Editor) -> R) -> R { ED.with(|e| f(&mut e.borrow_mut())) }
 
-/// Replace the composer document (opening a message); clears undo history.
+/// Replace the composer document (opening a message); clears undo history. The version moves on
+/// (never back to 0): the plain composer hands its text over through here on every edit, and the
+/// autosave's quick fingerprint (`compose::cheap_key`) notices a change by the version, so a
+/// reset version left body-only typing unsaved until another field changed.
 pub fn set_doc(doc: Doc) {
     for b in &doc.blocks { if let Kind::Image(img) = &b.kind { register_image(img); } }
-    with(|e| { e.load(doc); e.set_caret(Pos::new(0, 0)); });
+    with(|e| { let v = e.version; e.load(doc); e.version = v.wrapping_add(1); e.set_caret(Pos::new(0, 0)); });
 }
 
 pub fn doc() -> Doc { with(|e| e.doc.clone()) }
