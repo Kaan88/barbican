@@ -534,6 +534,8 @@ impl Shell {
         let now_open: Vec<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
         let ids: HashSet<String> = c.cards.iter().map(|k| k.id.clone()).collect();
         let added_cards: Vec<Card> = added.iter().filter_map(|id| c.index_of(id).map(|i| c.cards[i].clone())).collect();
+        // a held send that went (a draft card that is a message now) comes into view as a new one would
+        let went: Vec<Card> = now_open.iter().filter(|id| !was_open.contains(*id) && !added.contains(*id)).filter_map(|id| c.index_of(id).map(|i| c.cards[i].clone())).collect();
         self.reader.cards.retain(|k, _| ids.contains(k));
         let anim = cx.anim();
         for id in &added { anim.set(("thread-card", id.as_str()), 0.0f32); anim.set(("thread-row", id.as_str()), 0.0f32); }
@@ -550,7 +552,7 @@ impl Shell {
         if !quiet {
             let me = self.me();
             let mine = |k: &Card| me.iter().any(|a| a.eq_ignore_ascii_case(&k.email));
-            if let Some(k) = added_cards.iter().rev().find(|k| !k.draft && (mine(k) || (near_bottom && seen))) { self.reader.reveal_new = Some(k.id.clone()); }
+            if let Some(k) = added_cards.iter().chain(&went).filter(|k| !k.draft && (mine(k) || (near_bottom && seen))).max_by(|a, b| a.received.cmp(&b.received)) { self.reader.reveal_new = Some(k.id.clone()); }
         }
         cx.request_redraw_all();
     }
