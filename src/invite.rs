@@ -139,7 +139,7 @@ pub fn duration_secs(d: &str) -> Option<i64> {
 /// "Mon 17 Nov 2026, 10:00 – 11:00 (Europe/Berlin)". UTC events show in local time; events in
 /// another zone keep their wall clock and name the zone (no tz database here).
 pub fn when(ev: &Value, local_zone: &str) -> String {
-    use chrono::{Duration, NaiveDateTime, TimeZone};
+    use chrono::{Datelike, Duration, NaiveDateTime, TimeZone};
     let Some(start) = ev["start"].as_str().and_then(|s| NaiveDateTime::parse_from_str(s.get(..19).unwrap_or(s), "%Y-%m-%dT%H:%M:%S").ok()) else { return String::new() };
     let dur = ev["duration"].as_str().and_then(duration_secs).unwrap_or(0);
     let all_day = ev["showWithoutTime"] == true;
@@ -150,13 +150,17 @@ pub fn when(ev: &Value, local_zone: &str) -> String {
         (start, String::new())
     } else { (start, format!(" ({tz})")) };
     let e = s + Duration::seconds(dur);
+    let fmt = crate::cal_fmt::DateFmt::current();
+    let dash = crate::cal_fmt::DASH;
     if all_day {
         let last = if dur >= 86_400 { e - Duration::days(1) } else { s };
-        return if last.date() > s.date() { format!("{} – {}", s.format("%a %d %b %Y"), last.format("%a %d %b %Y")) } else { format!("{}, all day", s.format("%a %d %b %Y")) };
+        let day = fmt.date_with_weekday(s.date());
+        return if last.date() > s.date() { format!("{day}{dash}{}", fmt.date_with_weekday(last.date())) } else { format!("{day}, all day") };
     }
-    if dur == 0 { return format!("{}{zone}", s.format("%a %d %b %Y, %H:%M")); }
-    if e.date() == s.date() { format!("{} – {}{zone}", s.format("%a %d %b %Y, %H:%M"), e.format("%H:%M")) }
-    else { format!("{} – {}{zone}", s.format("%a %d %b %Y, %H:%M"), e.format("%a %d %b, %H:%M")) }
+    let start = fmt.stamp(s, true, true);
+    if dur == 0 { return format!("{start}{zone}"); }
+    let end = if e.date() == s.date() { fmt.time(e) } else { fmt.stamp(e, e.date().year() != s.date().year(), true) };
+    format!("{start}{dash}{end}{zone}")
 }
 
 /// The event's place: the first location's name (or its description).
@@ -1042,7 +1046,7 @@ mod tests {
         let cancel = json!({"uid": "u1", "sequence": 1, "organizerCalendarAddress": "mailto:ann@example.test"});
         let p = cancel_plan(&[e.clone()], &cancel, Some("ann@example.test"));
         assert!(p.removable() && !p.from_organizer, "the organizer written in the cancellation does not count");
-        assert!(cancel_notice(&p, true, "ann@example.test").unwrap().contains("organized by olga@acme.com"));
+        assert!(cancel_notice(&p, true, "ann@example.test").unwrap().contains("organised by olga@acme.com"));
         let p = cancel_plan(&[e], &cancel, Some("olga@acme.com"));
         assert_eq!(cancel_notice(&p, true, "olga@acme.com"), None);
         assert!(cancel_notice(&p, false, "olga@acme.com").unwrap().contains("could not be verified"));

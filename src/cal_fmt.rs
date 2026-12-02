@@ -83,6 +83,8 @@ impl DateFmt {
     /// "26 Nov 2026", "Nov 26, 2026", "2026-11-26".
     pub fn date(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(true, false)).to_string() }
 
+    pub fn date_with_weekday(&self, d: NaiveDate) -> String { d.format(&self.region.pattern(true, true)).to_string() }
+
     /// A date without its year when it is in `this_year`: "26 Nov", else "26 Nov 2027".
     pub fn date_near(&self, d: NaiveDate, this_year: i32) -> String { if d.year() == this_year { self.day_month(d) } else { self.date(d) } }
 
@@ -96,8 +98,10 @@ impl DateFmt {
         match self.region { Region::Gb => d.format("%A %-d %B %Y"), Region::Us => d.format("%A, %B %-d, %Y"), Region::Iso => d.format("%A %Y-%m-%d") }.to_string()
     }
 
-    /// "November 2026".
-    pub fn month_year(&self, d: NaiveDate) -> String { d.format("%B %Y").to_string() }
+    /// "November 2026" or "2026-11".
+    pub fn month_year(&self, d: NaiveDate) -> String {
+        d.format(if self.region == Region::Iso { "%Y-%m" } else { "%B %Y" }).to_string()
+    }
 
     /// A week (or any run of days, `last` included): "23–29 November 2026", "30 November –
     /// 6 December 2026", "November 23–29, 2026", "2026-11-23 – 2026-11-29".

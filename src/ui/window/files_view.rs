@@ -246,7 +246,8 @@ impl Shell {
                 self.files_set(cx, files::move_plan(&k, &dest), format!("Moved {what} to {to}"));
             }
             Act::Restore(k) => { let what = name_of(&k); self.files_set(cx, files::restore_plan(&k), format!("Restored {what}")); }
-            Act::Delete(k) => self.files_delete(cx, &k),
+            Act::Delete(k) if files::deletes_permanently(&k) => self.files_delete(cx, &k, true),
+            Act::Delete(k) => self.ask_open(super::folder_menu::Ask::File(k)),
             // public links wait for the plugin system (files_page::public_link_available)
             Act::PublicLink(_) => self.status = "Public links come with plugins.".into(),
             Act::Attach(keys) => self.files_attach(cx, keys),
@@ -255,10 +256,11 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, k: &str) {
+    pub(super) fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, k: &str, permanent: bool) {
         let name = files::node(k).and_then(|n| n["name"].as_str().map(String::from)).unwrap_or_default();
         let gone = files::deletes_permanently(k);
-        let ok = if gone { format!("Deleted {name} for good") } else { format!("Moved {name} to the trash") };
+        if permanent != gone { return self.files_done(cx, "The item changed. Review it and try again.".into()); }
+        let ok = if gone { format!("Deleted {name} for good") } else { format!("Moved {name} to Trash") };
         match &self.session {
             Session::Live { client, .. } => {
                 let Some(op) = files::delete_op(k) else { return };

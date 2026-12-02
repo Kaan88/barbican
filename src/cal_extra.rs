@@ -362,7 +362,7 @@ pub fn parse_task_due(text: &str, today: NaiveDate) -> Option<(String, NaiveDate
 
 /// The "Due Fri, Nov 20" hint under the quick-task field (empty without a date).
 pub fn quick_due_label(t: &str, today: NaiveDate) -> String {
-    parse_task_due(t, today).map(|(_, d)| format!("Due {}", d.format("%a, %b %-d"))).unwrap_or_default()
+    parse_task_due(t, today).map(|(_, d)| format!("Due {}", crate::cal_fmt::DateFmt::current().day(d))).unwrap_or_default()
 }
 
 /// A quick task's title and due date (YYYY-MM-DD, or empty); `None` for an empty title.
@@ -692,7 +692,9 @@ pub fn normalize_feed_url(url: &str) -> Option<String> {
 
 /// "Updated Nov 20 14:05" under a subscription (empty before its first refresh).
 pub fn sub_info(s: &Value) -> String {
-    s["lastRefreshed"].as_i64().map(|t| format!("Updated {}", chrono::DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&Local).format("%b %-d %H:%M").to_string()).unwrap_or_default())).unwrap_or_default()
+    s["lastRefreshed"].as_i64().and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|d| format!("Updated {}", crate::cal_fmt::DateFmt::current().stamp(d.with_timezone(&Local).naive_local(), false, false)))
+        .unwrap_or_default()
 }
 
 pub fn color_hex(c: Color) -> String { format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue()) }

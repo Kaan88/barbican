@@ -792,7 +792,7 @@ pub fn load_preview(c: &Client, acc: &str, blob: &str, name: &str, mime: &str, k
             let subject = no_bidi(m["subject"].as_str().unwrap_or(""));
             let head = EmlHead {
                 from: addrs(&m["from"]), to: addrs(&m["to"]), cc: addrs(&m["cc"]),
-                date: crate::mail::parse_time(&m["sentAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default(),
+                date: crate::mail::parse_time(&m["sentAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
                 subject: if subject.is_empty() { "(no subject)".into() } else { subject }, atts,
             };
             let body = crate::body_html(&m);

@@ -44,6 +44,7 @@ pub enum FCmd {
 pub enum Ask {
     Empty(String), Delete(String), TagDelete(String),
     Contact(String), Group(String),
+    File(String),
     Draft(u64),
     Mail { ids: Vec<String>, action: String, generation: u64 },
 }
@@ -384,6 +385,10 @@ impl Shell {
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
             }
             Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
+            Ask::File(id) => {
+                let name = crate::files::node(id).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
+                (format!("Move “{name}” to Trash?"), "You can restore it from Trash.".into(), "Move to Trash")
+            }
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
             Ask::Mail { ids, action, .. } => {
                 let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
@@ -433,6 +438,7 @@ impl Shell {
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
             Ask::Group(id) => self.contacts_delete_group(cx, id),
+            Ask::File(id) => self.files_delete(cx, &id, false),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::Mail { ids, action, generation } if generation == mail::list_generation() => {
                 let ids = ids.into_iter().filter(|id| mail::email(id).is_some()).collect();

@@ -1037,8 +1037,12 @@ impl Page {
         };
         let w = self.win;
         if opts.is_empty() {
+            let title = if let Ask::Delete(id) = &ask {
+                self.occ(id).map(|o| o.title.as_str()).or_else(|| self.tasks.iter().find(|t| &t.id == id).map(|t| t.title.as_str()))
+                    .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
+            } else { title.into() };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
-            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes));
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, "Delete", hover, self.pressed == Some(Hit::ConfirmYes));
             self.hits.push((Hit::ConfirmYes, del));
             self.hits.push((Hit::ConfirmNo, cancel));
             return;
@@ -1081,7 +1085,7 @@ impl Page {
         // the month head: its name bold, two small arrows
         let hy = nb.bottom() + 10.0;
         let head = Rect::new(area.x, hy, area.w, 28.0);
-        p.text(Face::Semibold, m.text, head.x + 12.0, head.cy(), &self.mini.format("%B %Y").to_string(), pal.text, head.w - 80.0);
+        p.text(Face::Semibold, m.text, head.x + 12.0, head.cy(), &self.fmt.month_year(self.mini), pal.text, head.w - 80.0);
         let nx = Rect::new(head.right() - 28.0, head.y, 28.0, 28.0);
         let pv = Rect::new(nx.x - 28.0, head.y, 28.0, 28.0);
         self.icon_btn(p, pal, pv, icons::CHEV_LEFT, Hit::MiniPrev, false);
