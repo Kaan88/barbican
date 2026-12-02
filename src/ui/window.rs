@@ -3349,7 +3349,8 @@ impl App for Shell {
             }
             Event::ChildFocus(child) => {
                 self.rx.web_focus = child.is_some();
-                if child.is_some() { self.focus.focus(Fid::Reader); }
+                // a click into a page: the keyboard is the page's, the conversation's ring goes
+                if child.is_some() { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
                 cx.request_redraw_all();
             }
             Event::Release { x, y, button: Button::Left } => {

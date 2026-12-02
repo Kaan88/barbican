@@ -74,6 +74,10 @@ pub struct Pool {
     flying: HashSet<String>,
     /// New mail that came in while the reader was not seen (opens once it is).
     unseen: Vec<String>,
+    /// Expanded unread cards whose mark waits until they are in view.
+    to_mark: Vec<String>,
+    /// Cards marked read here that the server has not said are read yet.
+    read_local: HashSet<String>,
     /// The conversation whose Trash and Spam messages were asked for ("Show"), and a merge that
     /// brings them in collapsed and without scrolling.
     away_for: Option<String>,
@@ -164,6 +168,16 @@ impl Shell {
         self.reader.conv = Some(conv);
         self.reader.open_scroll = true;
         self.reader.anchor = None;
+        self.rx.cards.to_mark.clear();
+        self.rx.cards.unseen.clear();
+        // not seen (the window hidden): the cards other than the list's message wait collapsed
+        if !self.conv_seen(cx) {
+            let main = self.reader.conv.as_ref().map(|c| c.main).unwrap_or(0);
+            for i in self.reader.conv.as_ref().map(|c| c.opened()).unwrap_or_default().into_iter().filter(|&i| i != main) {
+                if let Some(c) = self.reader.conv.as_mut() { c.open_quiet(i, false); self.rx.cards.unseen.push(c.cards[i].id.clone()); }
+                cx.anim().set(("thread-card", self.rx.cards.unseen.last().map(String::as_str).unwrap_or("")), 0.0f32);
+            }
+        }
         for i in self.reader.conv.as_ref().map(|c| c.opened()).unwrap_or_default() { self.card_opened(cx, i); }
         self.refresh_quick_who();
     }
@@ -272,14 +286,38 @@ impl Shell {
             self.reader.cards.entry(card.id.clone()).or_insert_with(|| CardBody::loading(head));
             self.load_card(cx, &card.id);
         }
-        if card.unread && !main {
+        // its mark waits until the card is in view and the window is seen (`conv_marks_in_view`)
+        if card.unread && !main && !self.rx.cards.to_mark.contains(&card.id) { self.rx.cards.to_mark.push(card.id.clone()); }
+    }
+
+    /// The expanded unread cards that are now in view (the reader seen) are marked read as the
+    /// setting says: at once, after the delay if still expanded, or never. A card out of view
+    /// (scrolled past, the window hidden) keeps its mark until it shows.
+    fn conv_marks_in_view(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.rx.cards.to_mark.is_empty() || !self.conv_seen(cx) { return; }
+        let view = self.reader.view_rect();
+        let pending = std::mem::take(&mut self.rx.cards.to_mark);
+        for id in pending {
+            let Some(i) = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)) else { continue };
+            if !self.reader.conv.as_ref().is_some_and(|c| c.is_open(i) && c.cards[i].unread) { continue; }
+            match self.reader.card_screen(i) {
+                Some((top, head)) if head > view.y && top < view.bottom() => self.card_mark_now(cx, &id),
+                _ => self.rx.cards.to_mark.push(id),
+            }
+        }
+    }
+
+    /// Card `id` is seen: marked read by the setting.
+    fn card_mark_now(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let card = id.to_string();
+        {
             match rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) {
-                MarkRead::Now => self.card_read(cx, &card.id),
+                MarkRead::Now => self.card_read(cx, &card),
                 MarkRead::After(d) => {
                     // one list of due marks, looked at when the timer fires for the first of them
                     // (`card_marks_due`), not a sleeping thread per card
                     let due = cx.now() + d;
-                    if !self.rx.cards.marks.iter().any(|(i, _)| *i == card.id) { self.rx.cards.marks.push((card.id.clone(), due)); }
+                    if !self.rx.cards.marks.iter().any(|(i, _)| *i == card) { self.rx.cards.marks.push((card.clone(), due)); }
                     self.arm_conv_mark(cx);
                 }
                 MarkRead::Never => {}
@@ -290,6 +328,8 @@ impl Shell {
     /// Card `id` was read: its row and the server (the list row too, when it is listed).
     fn card_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         if let Some(c) = self.reader.conv.as_mut() { if let Some(i) = c.index_of(id) { if !c.cards[i].unread { return; } c.mark_read(i); } }
+        // read here until the server says so too (a merge before the write lands keeps it read)
+        self.rx.cards.read_local.insert(id.to_string());
         self.mark_read(cx, id);
     }
 
@@ -427,6 +467,8 @@ impl Shell {
 
     /// A mail action from a card's menu: from the card's own mailbox, never the folder shown.
     pub(super) fn card_act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
+        // marked unread here: the server's state comes through the next merge as it is
+        if action.starts_with("unread") { for id in &ids { self.rx.cards.read_local.remove(id); } }
         self.act_in(cx, ids.clone(), action, mail::CONV);
         // a question asked first (a delete for good): nothing happened yet
         if self.rx.last.starts_with("asked") { return; }
@@ -528,20 +570,39 @@ impl Shell {
         let seen = self.conv_seen(cx);
         let near_bottom = self.reader.near_bottom();
         let anchor_id = self.view_anchor_id(None);
+        let read_local = self.rx.cards.read_local.clone();
         let Some(c) = self.reader.conv.as_mut() else { return };
         let was_open: HashSet<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
-        let added = c.merge(cards, seen && !quiet);
+        let was_draft: HashSet<String> = c.cards.iter().filter(|k| k.draft).map(|k| k.id.clone()).collect();
+        let mut added = c.merge(cards, seen);
+        // read here and not yet on the server: no unread dot coming back for a moment
+        let mut acked: Vec<String> = Vec::new();
+        for k in c.cards.iter_mut().filter(|k| read_local.contains(&k.id)) { if k.unread { k.unread = false; } else { acked.push(k.id.clone()); } }
+        // "Show" brought in Trash and Spam messages: they come in collapsed, out of the way; new
+        // mail in the same fetch is new mail as ever
+        let mut shown_away: Vec<String> = Vec::new();
+        if quiet {
+            shown_away = added.iter().filter(|id| c.index_of(id).is_some_and(|i| c.cards[i].away)).cloned().collect();
+            for id in &shown_away { if let Some(i) = c.index_of(id) { c.open_quiet(i, false); } }
+            added.retain(|id| !shown_away.contains(id));
+        }
+        // a held send that went while the reader was not seen opens once it is
+        let went_unseen: Vec<String> = if seen { Vec::new() } else { c.cards.iter().filter(|k| was_draft.contains(&k.id) && !k.draft).map(|k| k.id.clone()).collect() };
         let now_open: Vec<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
         let ids: HashSet<String> = c.cards.iter().map(|k| k.id.clone()).collect();
         let added_cards: Vec<Card> = added.iter().filter_map(|id| c.index_of(id).map(|i| c.cards[i].clone())).collect();
         // a held send that went (a draft card that is a message now) comes into view as a new one would
         let went: Vec<Card> = now_open.iter().filter(|id| !was_open.contains(*id) && !added.contains(*id)).filter_map(|id| c.index_of(id).map(|i| c.cards[i].clone())).collect();
         self.reader.cards.retain(|k, _| ids.contains(k));
+        for id in acked { self.rx.cards.read_local.remove(&id); }
         let anim = cx.anim();
-        for id in &added { anim.set(("thread-card", id.as_str()), 0.0f32); anim.set(("thread-row", id.as_str()), 0.0f32); }
+        for id in added.iter().chain(&shown_away) { anim.set(("thread-card", id.as_str()), 0.0f32); anim.set(("thread-row", id.as_str()), 0.0f32); }
         // new mail while the reader is not seen waits collapsed; it opens (and is marked read by
         // the setting) once the reader shows (`conv_seen_now`)
-        if !seen && !quiet { self.rx.cards.unseen.extend(added_cards.iter().filter(|k| !k.draft).map(|k| k.id.clone())); }
+        if !seen {
+            let wait: Vec<String> = added_cards.iter().filter(|k| !k.draft && !shown_away.contains(&k.id)).map(|k| k.id.clone()).chain(went_unseen).collect();
+            for id in wait { if !self.rx.cards.unseen.contains(&id) { self.rx.cards.unseen.push(id); } }
+        }
         self.after_conv_change(anchor_id);
         // every card that opened now gets its body and its mark: new ones, a held send that went
         for id in now_open.iter().filter(|id| !was_open.contains(*id)) {
@@ -549,7 +610,7 @@ impl Shell {
         }
         // what comes into view (gliding, no jump): never a draft (an autosaved reply), always a
         // message of one's own (a reply sent), new mail only when the view is at the bottom
-        if !quiet {
+        {
             let me = self.me();
             let mine = |k: &Card| me.iter().any(|a| a.eq_ignore_ascii_case(&k.email));
             if let Some(k) = added_cards.iter().chain(&went).filter(|k| !k.draft && (mine(k) || (near_bottom && seen))).max_by(|a, b| a.received.cmp(&b.received)) { self.reader.reveal_new = Some(k.id.clone()); }
@@ -560,8 +621,14 @@ impl Shell {
     /// The open single message got an answer (one's own reply, or one that arrived): it becomes
     /// a conversation in place, the message where it was and the others growing in.
     fn conv_grew(&mut self, cx: &mut Cx<'_, Msg>, open: &str, thread: &[Value]) {
-        if self.conv_visible(open, thread).0.len() < 2 { return; }
+        if self.conv_visible(open, thread).0.len() < 2 {
+            // still one message shown: the line about what Trash and Spam hold of it follows
+            self.reader.conv_hidden = self.conv_visible(open, thread).1;
+            return;
+        }
         self.conv_open(cx, open, thread);
+        // the open message's page now sits in a card: shown again on the card's fill
+        if self.reader.html { self.show_page(); }
         let seen = self.conv_seen(cx);
         let me = self.me();
         let Some(c) = self.reader.conv.as_ref() else { return };
@@ -570,7 +637,9 @@ impl Shell {
         let anim = cx.anim();
         for k in &others { anim.set(("thread-card", k.id.as_str()), 0.0f32); anim.set(("thread-row", k.id.as_str()), 0.0f32); }
         self.reader.open_scroll = false;
-        if let Some(k) = others.iter().rev().find(|k| !k.draft && (seen || me.iter().any(|a| a.eq_ignore_ascii_case(&k.email)))) { self.reader.reveal_new = Some(k.id.clone()); }
+        if let Some(k) = others.iter().rev().find(|k| !k.draft && (seen || me.iter().any(|a| a.eq_ignore_ascii_case(&k.email)))) {
+            if seen { self.reader.reveal_new = Some(k.id.clone()); }
+        }
         cx.request_redraw_all();
     }
 
@@ -586,7 +655,8 @@ impl Shell {
         if self.rx.cards.unseen.is_empty() || !self.conv_seen(cx) { return; }
         for id in std::mem::take(&mut self.rx.cards.unseen) {
             let Some(i) = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)) else { continue };
-            if let Some(c) = self.reader.conv.as_mut() { c.set_open(i, true); }
+            // (opened where they are; the keyboard's ring stays where it was)
+            if let Some(c) = self.reader.conv.as_mut() { c.open_quiet(i, true); }
             self.card_opened(cx, i);
         }
         cx.request_redraw_all();
@@ -679,6 +749,8 @@ impl Shell {
             Session::Live { .. } => {
                 // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the
                 // rest); what the user asked for (an answer, a draft) goes first
+                // already on its way: what waits for it (an answer, a draft) is served when it lands
+                if self.rx.cards.flying.contains(id) { return; }
                 let asked = self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) || self.rx.cards.draft.as_deref() == Some(id);
                 self.rx.cards.queue.retain(|q| q != id);
                 if asked { self.rx.cards.queue.insert(0, id.to_string()); } else { self.rx.cards.queue.push(id.to_string()); }
@@ -695,6 +767,7 @@ impl Shell {
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         while self.rx.cards.flying.len() < LOADS_MAX && !self.rx.cards.queue.is_empty() {
             let id = self.rx.cards.queue.remove(0);
+            if self.rx.cards.flying.contains(&id) { continue; }
             let wanted = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)).is_some_and(|i| self.reader.conv.as_ref().is_some_and(|c| c.is_open(i)))
                 || self.rx.cards.then.as_ref().is_some_and(|(t, _)| *t == id) || self.rx.cards.draft.as_deref() == Some(id.as_str());
             if !wanted {
@@ -866,7 +939,8 @@ impl Shell {
     /// message's page told whether it is in a conversation and how far it is scrolled.
     pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool) {
         let conv = self.reader.conv.is_some();
-        if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); self.rx.cards.unseen.clear(); } else { self.conv_seen_now(cx); }
+        if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); self.rx.cards.unseen.clear(); self.rx.cards.to_mark.clear(); }
+        else { self.conv_seen_now(cx); self.conv_marks_in_view(cx); }
         // the pages take the card's fill: a theme change shows the open page again in the new one
         if crate::mailview::set_conv_bg(conv.then(|| self.card_bg())) && conv && self.reader.html && self.reader.is_ready() { self.show_page(); }
         if let Some(w) = self.web.as_mut() {

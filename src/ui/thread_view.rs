@@ -141,6 +141,14 @@ impl Conv {
         on
     }
 
+    /// Card `i` expanded or collapsed without the keyboard's place moving (new mail opening when
+    /// the reader shows again, a card that waits). A folded card's run unfolds first.
+    pub fn open_quiet(&mut self, i: usize, on: bool) {
+        if i >= self.len() { return; }
+        if self.is_folded(i) { self.unfold(i); }
+        self.open[i] = on;
+    }
+
     /// The divider over card `first` shows its cards, where it was.
     pub fn unfold(&mut self, first: usize) {
         if !self.is_folded(first) { return; }
@@ -500,6 +508,20 @@ mod tests {
         assert!(!c.remove("m5"));
         assert_eq!(ids(&c), ["m0", "m1", "m3", "m5"]);
         assert_eq!(c.newest(), Some(3));
+    }
+
+    #[test]
+    fn opening_quietly_leaves_the_keyboard_where_it_was() {
+        let mut c = conv(6, &[], 5);
+        c.focus = 0;
+        c.open_quiet(2, true);
+        assert_eq!(c.focus, 0);
+        assert!(c.is_open(2));
+        // a folded card's run unfolds so what opened shows
+        assert!(!c.is_folded(2) && !c.is_folded(1));
+        c.open_quiet(2, false);
+        assert!(!c.is_open(2));
+        assert_eq!(c.focus, 0);
     }
 
     #[test]

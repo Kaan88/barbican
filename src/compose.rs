@@ -1586,6 +1586,34 @@ line two"), "{t:?}");
         assert_eq!(cc.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["c@x.test"]);
     }
 
+    /// The owner's chain, as the local Stalwart writes it (checked: mail to an account's alias gets
+    /// `Delivered-To: <the alias>` on top, and the alias is one of the account's identities):
+    /// Gmail forwards the owner's Gmail mail to their alias here. Reply all leaves the Gmail
+    /// address out whether the top Delivered-To names the alias or the primary address.
+    #[test]
+    fn the_owners_gmail_forward_chain() {
+        let (alias, primary, gmail) = ("gmail-owner@kweb.test", "owner@kweb.test", "owner@gmail.test");
+        let chain = |top: &str| json!({
+            "from": [{"name": "Krish", "email": "krish@vendor.test"}],
+            "to": [{"name": "", "email": gmail}],
+            "cc": [{"name": "DL-OPS", "email": "dl-ops@vendor.test"}],
+            "headers": [
+                {"name": "Return-Path", "value": "<krish@vendor.test>"},
+                {"name": "Delivered-To", "value": top},
+                {"name": "X-Forwarded-To", "value": alias},
+                {"name": "X-Forwarded-For", "value": format!("{gmail} {alias}")},
+                {"name": "Delivered-To", "value": gmail},
+            ],
+        });
+        let all = |m: &Value, mine: &[String]| { let (t, c) = reply_all_recipients(m, primary, mine); t.into_iter().chain(c).map(|(_, e)| e).collect::<Vec<_>>() };
+        // Stalwart names the alias it was sent to
+        assert_eq!(all(&chain(alias), &[primary.to_string()]), ["krish@vendor.test", "dl-ops@vendor.test"]);
+        // a server that names the primary address: the alias is an identity of the account
+        assert_eq!(all(&chain(primary), &[primary.to_string(), alias.to_string()]), ["krish@vendor.test", "dl-ops@vendor.test"]);
+        // neither the top Delivered-To nor an identity is the forward's destination: not trusted
+        assert_eq!(all(&chain(primary), &[primary.to_string()]), ["krish@vendor.test", gmail, "dl-ops@vendor.test"]);
+    }
+
     /// Reply knows the user's own message the way Reply all does: from an alias the server
     /// delivered to as well, not only the login and the identities.
     #[test]

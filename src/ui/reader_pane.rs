@@ -296,10 +296,11 @@ impl CardBody {
         self.atts = atts_of(&m, hide_inline);
         let (text, _) = body_of(&m);
         self.set_text(&text);
+        // the same message again (fetched twice): its page and its height stay as they are
+        let same = self.msg.as_ref().is_some_and(|o| o["id"] == m["id"]);
         self.html = html;
         self.images_blocked = html && blocked;
-        self.page_h = None;
-        self.page_shown = false;
+        if !same { self.page_h = None; self.page_shown = false; }
         self.msg = Some(m);
         self.state = Shown::Ready;
     }
@@ -1373,12 +1374,14 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         places[k] = (ya, h);
         ya += h + 8.0 * rd.row(e.first());
     }
-    // the line about what the conversation leaves out (Trash, Spam), under the cards
-    let hidden_y = ya;
-    if conv && !rd.conv_hidden.is_empty() { ya += 20.0 + 8.0; }
+    // the line about what the conversation leaves out (Trash, Spam), under the cards (under a
+    // single message too: its only answer is there)
+    let hidden_y = if conv { ya } else { y + 4.0 };
+    let hidden_h = if rd.conv_hidden.is_empty() { 0.0 } else { 20.0 + 8.0 };
+    ya += if conv { hidden_h } else { 0.0 };
     let reply_y = ya;
     let quick = conv && look.quick_reply;
-    let content_h = if quick { reply_y + 62.0 + 20.0 } else if conv { reply_y + 12.0 } else { y + 16.0 };
+    let content_h = if quick { reply_y + 62.0 + 20.0 } else if conv { reply_y + 12.0 } else { y + 16.0 + hidden_h };
     rd.scroll.set_view((f64::from(view.w), f64::from(view.h)));
     rd.scroll.set_content((f64::from(view.w), f64::from(content_h)));
     rd.geo.content_h = content_h;
@@ -1596,7 +1599,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     // the cards under it
     for k in main_at + 1..entries.len() { if seen(places[k]) { draw_entry(p, cols, m, rd, entries[k], places[k], &layouts, &geo_c, to_screen); } }
-    if conv && !rd.conv_hidden.is_empty() {
+    if !rd.conv_hidden.is_empty() {
         let label = format!("{}  \u{00b7}  Show", rd.conv_hidden);
         let lw = p.measure(Face::Ui, m.text_small, &label) + 16.0;
         let r = Rect::new(w / 2.0 - lw / 2.0, hidden_y, lw, 20.0);
@@ -1956,6 +1959,25 @@ fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_same_message_landing_twice_keeps_its_page() {
+        let m = Arc::new(json!({"id": "m1", "from": [{"name": "A", "email": "a@x.test"}], "subject": "s", "receivedAt": "2026-12-01T10:00:00Z",
+            "htmlBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": "<p>hi</p>"}}}));
+        let mut b = CardBody::loading(Head::default());
+        b.landed(m.clone(), &[], true, true, false);
+        b.page_h = Some(480.0);
+        b.page_shown = true;
+        // a second fetch of it (a Reply while it loaded) changes nothing of the page
+        b.landed(m, &[], true, true, false);
+        assert_eq!(b.page_h, Some(480.0));
+        assert!(b.page_shown);
+        // another message in the card's place starts over
+        let other = Arc::new(json!({"id": "m2", "subject": "t", "receivedAt": "2026-12-01T10:00:00Z"}));
+        b.landed(other, &[], true, true, false);
+        assert_eq!(b.page_h, None);
+        assert!(!b.page_shown);
+    }
 
     #[test]
     fn a_reply_folds_behind_its_attribution() {
