@@ -137,19 +137,62 @@ var cbox=null,gFC=Object.getOwnPropertyDescriptor(Node.prototype,'firstChild').g
 gNV=Object.getOwnPropertyDescriptor(Node.prototype,'nodeValue').get,gConn=Object.getOwnPropertyDescriptor(Node.prototype,'isConnected').get,
 gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get,qs1=EP.querySelector,CODE_MAX=131072;
 function alpha(c){var m=/rgba?\(([^)]*)\)/.exec(c||'');if(!m)return c==='transparent'?0:1;var p=m[1].split(/[,\/]/);return p.length>3?parseFloat(p[3]):1}
-// an element the reader cannot see: not laid out, hidden, faint, tiny, clipped away or moved off its block
-function unseen(el,box){var cs=gCS(el);if(cs.display==='none'||cs.visibility!=='visible'||parseFloat(cs.opacity)<0.5||parseFloat(cs.fontSize)<6||alpha(cs.color)<0.5)return true;
+// a colour as [r,g,b] (a computed rgb()/rgba(), or #rrggbb); null when it is not one
+function rgb3(c){var m=/rgba?\(([^)]*)\)/.exec(c||'');if(m){var p=m[1].split(/[\s,\/]+/).filter(function(x){return x!==''});return p.length>=3?[+p[0],+p[1],+p[2]]:null}
+m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(c||'');return m?[parseInt(m[1],16),parseInt(m[2],16),parseInt(m[3],16)]:null}
+function lum(c){var v=c.map(function(x){x/=255;return x<=0.03928?x/12.92:Math.pow((x+0.055)/1.055,2.4)});return 0.2126*v[0]+0.7152*v[1]+0.0722*v[2]}
+// what an element's text is painted on: the nearest solid background up the tree, the page's at the
+// root; null over a picture or a gradient (not judged)
+function under(el){for(var e=el;e&&gNT.call(e)===1;e=gPE.call(e)){var cs=gCS(e);if(cs.backgroundImage&&cs.backgroundImage!=='none')return null;if(alpha(cs.backgroundColor)>=0.5)return rgb3(cs.backgroundColor)}return rgb3((cur&&cur._bg)||'#ffffff')}
+// text in about the colour of what it is on (under 1.5:1) does not show
+function faint(cs,el){var fg=rgb3(cs.webkitTextFillColor||cs.color),bg=under(el);if(!fg||!bg)return false;var a=lum(fg),b=lum(bg);return (Math.max(a,b)+0.05)/(Math.min(a,b)+0.05)<1.5}
+// an element the reader cannot see: not laid out, hidden, faint, coloured like what it is on, tiny,
+// clipped away or moved off its block
+function unseen(el,box){var cs=gCS(el);if(cs.display==='none'||cs.visibility!=='visible'||parseFloat(cs.opacity)<0.5||parseFloat(cs.fontSize)<6||alpha(cs.color)<0.5||alpha(cs.webkitTextFillColor||cs.color)<0.5)return true;
 if(cs.clipPath&&cs.clipPath!=='none'||cs.clip&&cs.clip!=='auto')return true;
 var r=gBCR.call(el);if(cs.overflow!=='visible'&&(r.width<1||r.height<1))return true;
+if(faint(cs,el))return true;
 return !!box&&r.width>0&&r.height>0&&(r.right<=box[0]||r.left>=box[2]||r.bottom<=box[1]||r.top>=box[3])}
 // the block itself shows: every element up to the page's root is visible and not faded out
 function blockShows(pre){try{if(!gConn.call(pre))return false;var op=1;for(var e=pre;e&&gNT.call(e)===1;e=gPE.call(e)){var cs=gCS(e);if(cs.display==='none'||cs.visibility!=='visible')return false;op*=parseFloat(cs.opacity);if(op<0.5)return false}
-var cs2=gCS(pre);return alpha(cs2.color)>=0.5&&parseFloat(cs2.fontSize)>=6}catch(e){return false}}
-// the text of `code` that shows inside its block (`pre`, its whole scrolled area)
-function seenText(pre,code){try{var p=gBCR.call(pre),L=p.left-gSL.call(pre),T=p.top-gST.call(pre),box=[L,T,L+Math.max(gSW.call(pre),p.width),T+Math.max(gSH.call(pre),p.height)],out=[],len=0;
+var cs2=gCS(pre);return alpha(cs2.color)>=0.5&&parseFloat(cs2.fontSize)>=6&&!faint(cs2,pre)}catch(e){return false}}
+var mkR=DP.createRange,rSel=Range.prototype.selectNodeContents,rRects=Range.prototype.getClientRects,efps=DP.elementsFromPoint,nCont=Node.prototype.contains,
+gOD=Object.getOwnPropertyDescriptor(Node.prototype,'ownerDocument').get,codeOff=0,codeWhy='';
+// what of `pre`'s content the reader can reach: its whole scrolled area, cut by itself and by every
+// box around it that clips without scrolling
+function reach(pre){var p=gBCR.call(pre),L=p.left-gSL.call(pre),T=p.top-gST.call(pre),b=[L,T,L+Math.max(gSW.call(pre),p.width),T+Math.max(gSH.call(pre),p.height)];
+for(var e=pre;e&&gNT.call(e)===1;e=gPE.call(e)){var tn=gTN.call(e);if(tn==='BODY'||tn==='HTML')break;var cs=gCS(e),r=gBCR.call(e);
+if(/hidden|clip/.test(cs.overflowX)){b[0]=Math.max(b[0],r.left);b[2]=Math.min(b[2],r.right)}if(/hidden|clip/.test(cs.overflowY)){b[1]=Math.max(b[1],r.top);b[3]=Math.min(b[3],r.bottom)}}return b}
+// an element that hides what is under it: shown, not faded out, with a solid background or a
+// picture (a transparent box over text hides nothing)
+function paints(e){var cs=gCS(e);if(cs.display==='none'||cs.visibility!=='visible')return false;var op=1;for(var a=e;a&&gNT.call(a)===1;a=gPE.call(a)){op*=parseFloat(gCS(a).opacity);if(op<0.5)return false}
+var tn=String(gTN.call(e)).toUpperCase();return alpha(cs.backgroundColor)>=0.5||!!cs.backgroundImage&&cs.backgroundImage!=='none'||/^(IMG|SVG|VIDEO|CANVAS|IFRAME|OBJECT|EMBED)$/.test(tn)}
+// boxes that paint over the page without taking the pointer (pointer-events:none, positioned):
+// the hit test below does not find them
+function ghosts(d,code){var v=[],all=qsa.call(d,'*');for(var i=0;i<all.length&&i<4000;i++){var e=all[i];if(nCont.call(e,code))continue;var cs=gCS(e);
+if(cs.pointerEvents!=='none'||cs.position==='static'||!paints(e))continue;var r=gBCR.call(e);if(r.width>0&&r.height>0)v.push([e,r])}return v}
+// where text node `n` (in `par`) is: 0 on screen, 1 reachable but scrolled off screen, 2 out of
+// reach or covered by another element (left out), 3 cut by its box (part shows, part can never)
+function place(n,par,box,scr,d,gh){var rg=mkR.call(d);rSel.call(rg,n);var rs=rRects.call(rg),off=false,any=false;
+for(var i=0;i<rs.length;i++){var r=rs[i];if(r.width<=0||r.height<=0)continue;any=true;
+if(r.right<=box[0]||r.left>=box[2]||r.bottom<=box[1]||r.top>=box[3])return 2;
+if(r.left<box[0]-1||r.right>box[2]+1||r.top<box[1]-1||r.bottom>box[3]+1)return 3;
+var x=(r.left+r.right)/2,y=(r.top+r.bottom)/2;if(x<scr[0]||x>=scr[2]||y<scr[1]||y>=scr[3]){off=true;continue}
+var st=efps.call(d,x,y);for(var k=0;k<st.length;k++){var h=st[k];if(h===par||nCont.call(h,par))break;if(nCont.call(par,h)&&gCS(h).position==='static')continue;if(paints(h))return 2}
+for(var j=0;j<gh.length;j++){var q=gh[j][1];if(!nCont.call(gh[j][0],n)&&x>=q.left&&x<q.right&&y>=q.top&&y<q.bottom)return 2}}
+return any?(off?1:0):2}
+// the text of `code` that shows inside its block (`pre`, what of it can be reached): no hidden,
+// faint, background-coloured, covered or moved-away runs. `codeOff`: how much of it is scrolled
+// off screen now; `codeWhy`: why nothing is copied ("cut": text its box cuts off, so only a part
+// of it can ever be seen)
+function seenText(pre,code){codeOff=0;codeWhy='';try{var d=gOD.call(pre),box=reach(pre),out=[],len=0;
 if(!blockShows(pre))return '';for(var e=code;e&&e!==pre;e=gPE.call(e))if(unseen(e,box))return '';
-(function walk(el){for(var n=gFC.call(el);n&&len<=CODE_MAX;n=gNS.call(n)){var t=gNT.call(n);if(t===3){var v=gNV.call(n);out.push(v);len+=v.length}
+var p=gBCR.call(pre),fr=cur?gBCR.call(cur):{left:0,top:0},w=gView.call(d),gh=ghosts(d,code),
+scr=[Math.max(0,-fr.left,p.left),Math.max(0,-fr.top,p.top),Math.min(w.innerWidth,innerWidth-fr.left,p.right),Math.min(w.innerHeight,innerHeight-fr.top,p.bottom)];
+(function walk(el){for(var n=gFC.call(el);n&&len<=CODE_MAX;n=gNS.call(n)){var t=gNT.call(n);if(t===3){var v=gNV.call(n);
+if(/\S/.test(v)){var at=place(n,el,box,scr,d,gh);if(at===2)continue;if(at===3){codeWhy='cut';continue}if(at===1)codeOff+=v.length}out.push(v);len+=v.length}
 else if(t===1){var tn=gTN.call(n);if(tn==='BR'){out.push('\n');len++;continue}if(tn==='STYLE'||tn==='SCRIPT'||tn==='TEMPLATE'||tn==='NOSCRIPT')continue;if(!unseen(n,box))walk(n)}}})(code);
+if(codeWhy)return '';
 return len>CODE_MAX?'':out.join('')}catch(e){return ''}}
 function codeClear(){if(cbox){cbox.remove();cbox=null}}
 function codeStyle(dark){return 'all:initial;position:fixed;display:block;box-sizing:border-box;height:20px;padding:0 6px;margin:0;border-radius:4px;font:11px/18px system-ui,sans-serif;cursor:pointer;white-space:nowrap;opacity:1;visibility:visible;pointer-events:auto;'+
@@ -163,7 +206,7 @@ cbox=document.createElement('div');cbox.style.cssText='all:initial;position:fixe
 cbox.addEventListener('wheel',function(e){if(conv)return;e.preventDefault();try{f.contentWindow.scrollBy(e.deltaX,e.deltaY)}catch(x){}},{passive:false});
 for(var j=0;j<list.length;j++)(function(pre,code){var b=document.createElement('button');b.type='button';b.textContent='Copy code';b.style.cssText=st;b._pre=pre;b._code=code;b._f=f;
 b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();if(!e.isTrusted||cur!==f||!cbox||b.parentNode!==cbox||!codeOk(b))return;
-var t=seenText(pre,code);if(t&&t.length<=CODE_MAX)post('code:'+JSON.stringify([f._s,t]))});cbox.appendChild(b)})(list[j][0],list[j][1]);
+var t=seenText(pre,code);if(codeWhy)post('code:'+JSON.stringify([f._s,'',0,codeWhy]));else if(t&&t.length<=CODE_MAX)post('code:'+JSON.stringify([f._s,t,codeOff]))});cbox.appendChild(b)})(list[j][0],list[j][1]);
 document.body.appendChild(cbox);codePlace()}
 // each button at the top right of its block while the block is on screen and wide enough (on a
 // block shorter than the button, it hangs from the block's top edge)
@@ -210,7 +253,7 @@ cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
 dim:function(on){if(cur)cur.style.opacity=on?'0.4':'';if(cbox)cbox.style.visibility=on?'hidden':''},
 // tests and probes: where each Copy code button is and what it would copy (nothing is posted)
 codes:function(){var v=[];if(!cbox)return v;codePlace();for(var i=0;i<cbox.children.length;i++){var b=cbox.children[i],r=b.getBoundingClientRect();
-v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.left,y:r.top,w:r.width,h:r.height,text:seenText(b._pre,b._code)})}return v},
+v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.left,y:r.top,w:r.width,h:r.height,text:seenText(b._pre,b._code),off:codeOff,why:codeWhy})}return v},
 // the Files preview: Left / Right go back to the app (previous / next file), scroll keys sent from it
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
@@ -563,7 +606,13 @@ mod tests {
             "<pre id=a style='width:400px'><code>echo safe<span class=h>; rm -rf ~</span><span style='font-size:0'>;evil1</span>",
             "<span style='position:absolute;left:-9999px'>;evil2</span><span style='color:transparent'>;evil3</span><span style='opacity:0'>;evil4</span><br>done</code></pre>",
             "<pre style='opacity:0;position:fixed;left:0;top:0;width:100%;height:100%;margin:0'><code>invisible block</code></pre>",
-            "<pre style='width:400px;height:200px'><code>tall block</code></pre><pre style='width:300px;margin:0'><code>one line</code></pre></body></html>");
+            "<pre style='width:400px;height:200px'><code>tall block</code></pre><pre style='width:300px;margin:0'><code>one line</code></pre>",
+            // v31-xacct: text coloured like what it is on, text covered by another element (one that
+            // takes the pointer and one that does not), and a line its box cuts off
+            "<pre style='position:relative;width:400px;margin:0;padding:0;font:16px/20px monospace;background:#ffffff;color:#111111'><code>echo ok<span style='color:#fefefe'>;evil5</span><span style='color:#000;background:#000'>;evil6</span><br>",
+            "<span>;evil7</span><br><span>;evil8</span><br>end<b style='position:absolute;left:0;top:20px;width:400px;height:20px;background:#ffffff'></b>",
+            "<b style='position:absolute;left:0;top:40px;width:400px;height:20px;background:#ffffff;pointer-events:none'></b></code></pre>",
+            "<pre style='width:200px;overflow:hidden;white-space:pre;margin:0'><code>echo safe;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;rm -rf ~</code></pre></body></html>");
         let page = format!(r#"<!doctype html><html><body style="margin:0"><script>window.__posted=[];window.ipc={{postMessage:function(m){{window.__posted.push(m)}}}};</script>
 <script>{shell}</script><script>
 __bb.show(1,{mail},'#ffffff',{sb},[]);
@@ -594,7 +643,7 @@ console.log('RESULT'+JSON.stringify({{codes:codes,faded:faded,wide:wide,posted:w
         let _ = std::fs::remove_dir_all(&dir);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let codes = v["codes"].as_array().unwrap();
-        assert_eq!(codes.len(), 4, "{v}");
+        assert_eq!(codes.len(), 6, "{v}");
         let first = &codes[0];
         assert_eq!(first["shown"], true, "{v}");
         assert_eq!(first["ok"], true, "{v}");
@@ -607,6 +656,12 @@ console.log('RESULT'+JSON.stringify({{codes:codes,faded:faded,wide:wide,posted:w
         assert_eq!(codes[2]["text"], "tall block");
         // a one-line block: the button hangs from its top edge, still accepted
         assert_eq!((codes[3]["shown"].clone(), codes[3]["ok"].clone(), codes[3]["text"].clone()), (true.into(), true.into(), "one line".into()), "{v}");
+        // background-coloured and covered text is left out; a line cut by its box copies nothing
+        assert_eq!(codes[4]["text"], "echo ok
+
+
+end", "{v}");
+        assert_eq!((codes[5]["text"].clone(), codes[5]["why"].clone()), ("".into(), "cut".into()), "{v}");
         assert_eq!(v["posted"], serde_json::json!([]), "a scripted click copies nothing");
         // a button whose look or box was changed is refused
         assert_eq!((v["faded"].clone(), v["wide"].clone()), (false.into(), false.into()), "{v}");

@@ -298,10 +298,15 @@ impl Shell {
     }
 
     /// A message's Copy code button: the text that showed in the block goes to the clipboard,
-    /// and the toast shows the start of it.
-    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {
-        self.status = if crate::platform::copy_text(text) { reader::copied_code_text(text) } else { "Could not copy the code.".into() };
-        self.rx.last = format!("copy code {}", text.len());
+    /// and the toast shows its start, its end and its line count (`reader::code_copy`). `off`:
+    /// how much of it was scrolled off screen; `why`: the page refused it (text cut off by its box).
+    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str, off: usize, why: &str) {
+        let res = if why.is_empty() { reader::code_copy(text, off) } else { Err(reader::code_refused(why)) };
+        self.status = match res {
+            Ok(toast) => if crate::platform::copy_text(text) { toast } else { "Could not copy the code.".into() },
+            Err(why) => why,
+        };
+        self.rx.last = format!("copy code {} off {off} {why}", text.len());
         cx.request_redraw_all();
     }
 

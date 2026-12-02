@@ -909,8 +909,8 @@ impl Shell {
             WebEvent::Body(hit) => {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
-            WebEvent::CopyCode(n, text) => {
-                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text); }
+            WebEvent::CopyCode(n, text, off, why) => {
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text, off, &why); }
             }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page

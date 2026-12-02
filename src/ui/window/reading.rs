@@ -178,9 +178,9 @@ impl Shell {
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
-            WebEvent::CopyCode(n, text) => {
+            WebEvent::CopyCode(n, text, off, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
-                    self.copy_code_block(cx, &text);
+                    self.copy_code_block(cx, &text, off, &why);
                 }
             }
             // a conversation's page passes the wheel on: the pane scrolls
