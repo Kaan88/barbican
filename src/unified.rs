@@ -376,6 +376,13 @@ fn inbox_of(list: &[Value]) -> Option<&Value> {
 
 type SourcePage = (Vec<Value>, usize, HashMap<String, usize>, i64);
 
+fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Value> {
+    let selected = configured.unwrap_or_else(|| crate::shared_mail::default_all_folders(boxes));
+    let conditions: Vec<_> = boxes.iter().filter_map(|b| b["id"].as_str())
+        .filter(|id| selected.iter().any(|s| s == id)).map(|id| json!({"inMailbox": id})).collect();
+    (!conditions.is_empty()).then(|| json!({"operator": "OR", "conditions": conditions}))
+}
+
 /// One page of a source's inbox (optionally narrowed by a text search).
 fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, all_mail: bool) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
@@ -383,15 +390,10 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
     let filter = if all_mail {
         let mut conditions = Vec::new();
-        if !src.shared {
-            let prefs = crate::settings::Settings::load();
-            let selected = crate::shared_mail::ids(&prefs, crate::shared_mail::ALL_FOLDERS, &src.client.state_key())
-                .unwrap_or_else(|| crate::shared_mail::default_all_folders(&boxes));
-            let selected: Vec<_> = boxes.iter().filter_map(|b| b["id"].as_str())
-                .filter(|id| selected.iter().any(|s| s == id)).map(|id| json!({"inMailbox": id})).collect();
-            if selected.is_empty() { return Ok((vec![], 0, HashMap::new(), unread)); }
-            conditions.push(json!({"operator": "OR", "conditions": selected}));
-        }
+        let prefs = crate::settings::Settings::load();
+        let configured = (!src.shared).then(|| crate::shared_mail::ids(&prefs, crate::shared_mail::ALL_FOLDERS, &src.client.state_key())).flatten();
+        let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
+        conditions.push(scope);
         if let Some(t) = text {
             let role_id = |role: &str| boxes.iter().find(|b| b["role"] == role)
                 .and_then(|b| b["id"].as_str().map(str::to_owned));
@@ -723,6 +725,18 @@ mod tests {
         assert_eq!(shared_accounts(&s, "own"), vec!["grp".to_string()]);
         assert_eq!(source_key("u", Some("grp")), "u#grp");
         assert_eq!(source_key("u", None), "u");
+    }
+
+    #[test]
+    fn all_mail_defaults_exclude_special_folders_for_any_source() {
+        let boxes = vec![json!({"id": "in", "role": "inbox"}), json!({"id": "custom", "role": null}),
+            json!({"id": "trash", "role": "trash"}), json!({"id": "junk", "role": "junk"}),
+            json!({"id": "drafts", "role": "drafts"}), json!({"id": "sent", "role": "sent"})];
+        assert_eq!(all_mail_scope(&boxes, None), Some(json!({"operator": "OR", "conditions": [
+            {"inMailbox": "in"}, {"inMailbox": "custom"}]})));
+        assert_eq!(all_mail_scope(&boxes, Some(vec![])), None);
+        assert_eq!(all_mail_scope(&boxes, Some(vec!["sent".into()])), Some(json!({"operator": "OR", "conditions": [
+            {"inMailbox": "sent"}]})));
     }
 
     #[test]

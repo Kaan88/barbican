@@ -985,6 +985,7 @@ pub struct Look {
     pub labels: bool,
     /// Settings > Composing > Quick reply: the reply bar under a conversation's open message.
     pub quick_reply: bool,
+    pub blocked_tools: Vec<Tool>,
 }
 
 /// The page's own side margin (main.rs page: messageSpacing auto/always).
@@ -1051,10 +1052,11 @@ fn reply_halves(r: Rect) -> (Rect, Rect) {
     (Rect::new(r.x, r.y, r.w - cw, r.h), Rect::new(r.right() - cw, r.y, cw, r.h))
 }
 
-fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labelled: &[Tool]) {
+fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labelled: &[Tool], blocked: &[Tool]) {
     let pal = cols.pal;
     for (t, r) in tools {
-        let ink = if t.works() { pal.text } else { pal.faint };
+        let enabled = t.works() && !blocked.contains(t);
+        let ink = if enabled { pal.text } else { pal.faint };
         if *t == Tool::ReplyAll {
             let (main, chev) = reply_halves(*r);
             if hover == Some(*t) { p.rbox(main, m.radius, pal.hover); }
@@ -1062,7 +1064,7 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
             p.icon(t.icon(), m.icon, main.cx(), main.cy(), ink);
             continue;
         }
-        if t.works() && hover == Some(*t) { p.rbox(*r, m.radius, pal.hover); }
+        if enabled && hover == Some(*t) { p.rbox(*r, m.radius, pal.hover); }
         // a rule between the groups: before Archive and before Move
         if matches!(t, Tool::Archive | Tool::Move) && tools.iter().any(|(o, q)| *o != *t && q.right() < r.x && q.right() + 20.0 > r.x) {
             p.fill(Rect::new(r.x - 7.0, r.cy() - 14.0, 1.0, 28.0), pal.line);
@@ -1337,7 +1339,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         // the same in a conversation as for one message (Settings > Show toolbar labels)
         let (tools, labelled) = toolbar(p, m, bar, look.back, look.labels);
         rd.geo.tools = tools;
-        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled);
+        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
         p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
         view = Rect::new(area.x, bar.bottom(), area.w, (area.h - m.toolbar_h).max(0.0));
     }
@@ -1514,7 +1516,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
         let (tools, labelled) = toolbar(p, m, bar, look.back, look.labels);
-        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled);
+        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
         // on screen for the hits
         rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
     }

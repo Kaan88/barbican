@@ -363,9 +363,37 @@ pub fn session_ended(st: &Shared, srv: &server_settings::Shared, account: &str, 
 
 // ---------------- push and notifications ----------------
 
+/// EventSource does not replay missed changes. Allow a catch-up at most every 15 minutes
+/// across stream opens, independently of normal StateChange delivery.
+#[derive(Default)]
+struct ReconnectRefresh(Option<std::time::Instant>);
+
+impl ReconnectRefresh {
+    const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+    fn should_refresh(&mut self, now: std::time::Instant) -> bool {
+        if self.0.is_some_and(|last| now.saturating_duration_since(last) < Self::MIN_INTERVAL) { return false; }
+        self.0 = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn churned_streams_get_only_periodic_catch_up() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut refresh = ReconnectRefresh::default();
+    assert!(refresh.should_refresh(now));
+    for seconds in [2, 120, 240, 360, 480, 600, 720, 840, 899] {
+        assert!(!refresh.should_refresh(now + Duration::from_secs(seconds)));
+    }
+    assert!(refresh.should_refresh(now + Duration::from_secs(900)));
+    assert!(!refresh.should_refresh(now + Duration::from_secs(902)));
+}
+
 /// Live updates: listen to the JMAP event stream and hand `on_change` the data types a
-/// StateChange names (all wanted types each time the stream opens: changes made while it was
-/// down are never pushed). The stream is re-opened with exponential backoff (2 s .. 5 min, with
+/// StateChange names. The stream is re-opened with exponential backoff (2 s .. 5 min, with
 /// jitter) after it drops or goes silent. A rejected sign-in is final: `on_rejected` runs once
 /// (tell the user to sign in again) and the watcher ends. A new session ends it too.
 pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
@@ -374,6 +402,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
     std::thread::spawn(move || {
         let mut backoff = 2u64;
         let mut more = true;
+        let mut reconnect_refresh = ReconnectRefresh::default();
         loop {
             if !live() { return; }
             let started = std::time::Instant::now();
@@ -383,7 +412,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
                 let types: std::collections::HashSet<String> = match ev {
-                    jmap::PushEvent::Open => types_wanted.iter().copied().chain(["SharedMailbox", "SharedEmail"]).map(String::from).collect(),
+                    jmap::PushEvent::Open if reconnect_refresh.should_refresh(std::time::Instant::now()) => types_wanted.iter().copied().chain(["SharedMailbox", "SharedEmail"]).map(String::from).collect(),
                     jmap::PushEvent::State(v) => livesync::pushed_types(&v, &c.account),
                     _ => Default::default(),
                 };

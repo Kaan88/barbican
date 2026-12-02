@@ -462,16 +462,17 @@ impl Shell {
         let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
         let junk = mail::message_role(&id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
+        let enabled = |action| self.shared_action_error(std::slice::from_ref(&id), action, mail::CONV).is_none();
         let mut items = vec![
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
-            Item::new(d(Cmd::CardMail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).sep(),
-            Item::new(d(Cmd::CardMail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR),
-            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep(),
-            Item::new(d(Cmd::CardMail("archive".into())), "Arc&hive").icon(icons::ARCHIVE),
-            Item::new(d(Cmd::CardMail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM),
-            Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE),
+            Item::new(d(Cmd::CardMail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).enabled(enabled("read")).sep(),
+            Item::new(d(Cmd::CardMail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).enabled(enabled("star")),
+            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")).sep(),
+            Item::new(d(Cmd::CardMail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).enabled(enabled("archive")),
+            Item::new(d(Cmd::CardMail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).enabled(enabled(if junk { "notspam" } else { "spam" })),
+            Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).enabled(enabled("delete")),
             Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep(),
             Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"),
         ];

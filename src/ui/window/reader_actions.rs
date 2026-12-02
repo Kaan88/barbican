@@ -78,16 +78,21 @@ impl Shell {
             self.tag_menu_ids(cx, vec![id], true, at);
         } else if action == CopyCode {
             self.copy_code(cx, &row.code);
-        } else {
-            let junk = mail::acting_role(self.open.as_deref().unwrap_or_default(), std::slice::from_ref(&id)) == "junk";
-            let name = match action {
-                Delete => "delete", Star if row.flagged => "unstar", Star => "star",
-                Read if row.unread => "read!", Read => "unread!", Archive => "archive",
-                Spam if junk => "notspam", Spam => "spam", _ => return,
-            };
+        } else if let Some(name) = self.row_mail_action(index, action) {
             self.act(cx, vec![id], name);
         }
         cx.request_redraw_all();
+    }
+
+    pub(super) fn row_mail_action(&self, index: usize, action: mlist::RowAction) -> Option<&'static str> {
+        use mlist::RowAction::*;
+        let row = self.mlist.rows.get(index)?;
+        Some(match action {
+            Delete => "delete", Star if row.flagged => "unstar", Star => "star",
+            Read if row.unread => "read!", Read => "unread!", Archive => "archive", Tag => "tag",
+            Spam if mail::acting_role(self.open.as_deref().unwrap_or_default(), std::slice::from_ref(&row.id)) == "junk" => "notspam",
+            Spam => "spam", More | CopyCode => return None,
+        })
     }
 
     pub(super) fn copy_code(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {

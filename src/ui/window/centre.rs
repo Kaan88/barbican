@@ -116,7 +116,23 @@ fn wrap(p: &mut Painter, face: Face, size: f32, text: &str, width: f32, lines: u
 
 impl Shell {
     /// The bell's dot: an entry is unread.
-    pub(super) fn bell_unread(&self) -> usize { notices::center(|c| c.unread(), false) }
+    pub(super) fn bell_unread(&self) -> usize {
+        let owner = self.centre_owner();
+        notices::center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).count(), false)
+    }
+
+    fn centre_owner(&self) -> Option<String> {
+        match &self.session { Session::Live { client, .. } => Some(client.state_key()), _ => None }
+    }
+
+    fn centre_mark_all(&self) {
+        let save = !matches!(self.session, Session::Demo { .. });
+        let owner = self.centre_owner();
+        notices::center(|c| {
+            let ids: Vec<_> = c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect();
+            for id in ids { c.mark_read(&id); }
+        }, save);
+    }
 
     /// An entry for the centre from the shell (the demo keeps them in memory only).
     pub(super) fn note_centre(&mut self, kind: Kind, level: Level, title: &str, body: &str, target: &str) {
@@ -199,51 +215,28 @@ impl Shell {
 
     /// A choice of the centre's menu.
     pub(super) fn centre_act(&mut self, cx: &mut Cx<'_, Msg>, a: CAct) {
-        let save = !matches!(self.session, Session::Demo { .. });
         match a {
-            CAct::MarkAll => notices::center(|c| c.mark_all_read(), save),
-            CAct::Clear => self.centre_dismiss(notices::center(|c| c.entries.iter().map(|e| e.id.clone()).collect(), false)),
+            CAct::MarkAll => self.centre_mark_all(),
+            CAct::Clear => {
+                let owner = self.centre_owner();
+                let ids = notices::center(|c| c.visible_to(owner.as_deref()).map(|e| e.id.clone()).collect(), false);
+                self.centre_dismiss(ids);
+            }
         }
         cx.request_redraw_all();
     }
 
     fn centre_dismiss(&mut self, ids: Vec<String>) {
         let save = !matches!(self.session, Session::Demo { .. });
-        let (server, local): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| notices::notice_login(id).is_some());
-        notices::center(|c| { for id in local { c.remove(&id); } }, save);
-        if server.is_empty() { return; }
-        std::thread::spawn(move || {
-            let results: Vec<_> = server.into_iter().map(|id| {
-                let result = notices::dismiss_server_notice(&id);
-                (id, result)
-            }).collect();
-            post::hop(move |sh, cx| {
-                let mut error = None;
-                notices::center(|c| {
-                    for (id, result) in results {
-                        match result {
-                            Ok(()) => c.remove(&id),
-                            Err(e) if c.entries.iter().any(|n| n.id == id) => error = Some(e),
-                            Err(_) => {}
-                        }
-                    }
-                }, true);
-                if let Some(e) = error {
-                    sh.status = e;
-                    sh.ov.centre = None;
-                }
-                cx.request_redraw_all();
-            });
-        });
+        notices::center(|c| { for id in ids { c.remove(&id); } }, save);
     }
 
     /// What a press (or Enter on the focused entry) does.
     fn centre_hit(&mut self, cx: &mut Cx<'_, Msg>, h: CHit) {
-        let save = !matches!(self.session, Session::Demo { .. });
         let Some(c) = self.ov.centre.as_mut() else { return };
         match h {
             CHit::Filter(i) => { c.filter = i; c.scroll = 0.0; c.kfocus = Some(CHit::Filter(i)); }
-            CHit::MarkAll => { notices::center(|c| c.mark_all_read(), save); }
+            CHit::MarkAll => self.centre_mark_all(),
             CHit::More => {
                 let r = c.hits.iter().find(|(h, _)| *h == CHit::More).map(|(_, r)| *r).unwrap_or_default();
                 self.centre_menu(cx, r);
@@ -348,7 +341,8 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let dnd = settings::bool_pref("doNotDisturb", false);
-        let entries = notices::center(|c| c.entries.clone(), false);
+        let owner = self.centre_owner();
+        let entries: Vec<_> = notices::center(|c| c.visible_to(owner.as_deref()).cloned().collect(), false);
         let unread = entries.iter().filter(|e| !e.read).count();
         let now = chrono::Local::now();
         let ptr = self.pointer;

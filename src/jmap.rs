@@ -558,6 +558,11 @@ impl Client {
         self.live.read().unwrap_or_else(|e| e.into_inner())["accounts"][account]["accountCapabilities"].get(cap).is_some()
     }
 
+    pub fn account_read_only(&self, account: &str) -> Option<bool> {
+        let session = self.live.read().unwrap_or_else(|e| e.into_inner());
+        session["accounts"].get(account).map(|a| a["isReadOnly"] == true)
+    }
+
     pub fn session_snapshot(&self) -> Value { self.live.read().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// Tests: the session resource as the server would have sent it.
@@ -1203,7 +1208,16 @@ impl Client {
                 Err(e) if n > 0 => return Err(format!("{n} of {} were deleted, then: {e}", ids.len())),
                 Err(e) => return Err(e),
             };
-            n += r[0][1]["destroyed"].as_array().map(|a| a.len()).unwrap_or(0);
+            let result = r.first().filter(|reply| reply[0] == "Email/set" && reply[2] == "d")
+                .map(|reply| &reply[1]).unwrap_or(&Value::Null);
+            let destroyed = result["destroyed"].as_array();
+            let confirmed = chunk.iter().filter(|id| destroyed.is_some_and(|ids| ids.iter().any(|v| v == id.as_str()))).count();
+            n += confirmed;
+            let refused: Vec<_> = result["notDestroyed"].as_object().into_iter().flat_map(|errors| errors.values()).map(set_error).collect();
+            if confirmed != chunk.len() || !refused.is_empty() {
+                let reason = if refused.is_empty() { "The server did not confirm every deletion.".into() } else { refused.join("; ") };
+                return Err(format!("{n} of {} were deleted. {reason}", ids.len()));
+            }
         }
         Ok(n)
     }
@@ -1715,6 +1729,27 @@ pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>) {
 }
 
 // ----------------------------------------------------------------------
+#[cfg(test)]
+#[test]
+fn destroy_reports_refused_and_unconfirmed_ids() {
+    let c = Client::fake("https://destroy.example.test", "a", &[], |calls| {
+        let args = &calls[0][1];
+        assert_eq!(args["accountId"], "a");
+        assert_eq!(args["destroy"], json!(["ok", "denied", "missing"]));
+        Ok(vec![json!(["Email/set", {"destroyed": ["ok"], "notDestroyed": {
+            "denied": {"type": "forbidden", "description": "no right"}}}, "d"])])
+    });
+    let err = c.destroy(&["ok".into(), "denied".into(), "missing".into()]).unwrap_err();
+    assert!(err.contains("1 of 3") && err.contains("permission"), "{err}");
+    let c = Client::fake("https://destroy.example.test", "a", &[], |_| Ok(vec![
+        json!(["Email/set", {"destroyed": ["unrequested"]}, "d"])
+    ]));
+    assert!(c.destroy(&["requested".into()]).is_err());
+    assert_eq!(c.destroy(&[]), Ok(0));
+    let c = Client::fake("https://destroy.example.test", "a", &[], |_| Ok(vec![]));
+    assert!(c.destroy(&["requested".into()]).is_err());
+}
+
 // Helpers and constants
 // ----------------------------------------------------------------------
 

@@ -11,6 +11,7 @@ pub const ALL_FOLDERS: &str = "allMailFolderIds";
 pub const ALL_VIEW: &str = "enableCrossAllView";
 pub const ALL_MAIL: &str = "__all_mail";
 pub const ACCOUNT_HEADER: &str = "*"; // outside the JMAP Id alphabet
+pub const ACCOUNT_ERROR: &str = "#";
 pub const ACTION: &str = "shared-mail:";
 
 #[derive(Clone)]
@@ -18,6 +19,7 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub boxes: Vec<Value>,
+    pub error: Option<String>,
 }
 
 #[derive(Default)]
@@ -31,8 +33,18 @@ thread_local! { static SIDE: RefCell<Sidebar> = RefCell::new(Sidebar::default())
 
 pub fn clear() { SIDE.with(|s| *s.borrow_mut() = Sidebar::default()); }
 
-pub fn install(owner: String, login: String, accounts: Vec<Account>) {
-    SIDE.with(|s| *s.borrow_mut() = Sidebar { owner, login, accounts });
+pub fn install(owner: String, login: String, accounts: Vec<Account>) -> bool {
+    SIDE.with(|s| {
+        let mut before = s.borrow_mut();
+        let changed = before.owner != owner || before.login != login || catalog_changed(&before.accounts, &accounts);
+        *before = Sidebar { owner, login, accounts };
+        changed
+    })
+}
+
+fn catalog_changed(before: &[Account], after: &[Account]) -> bool {
+    let names = |accounts: &[Account]| accounts.iter().map(|a| (a.id.clone(), a.name.clone())).collect::<HashMap<_, _>>();
+    names(before) != names(after)
 }
 
 /// Resolve shares with the current Session, including a share granted since sign-in.
@@ -42,8 +54,11 @@ pub fn fetch(c: &Client, rediscover: bool) -> Result<Vec<Account>, String> {
     let mut accounts = Vec::new();
     for id in unified::shared_accounts(&session, &c.account) {
         let name = session["accounts"][&id]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_owned();
-        let boxes = unified::mailboxes_of(c, &id)?;
-        if !boxes.is_empty() { accounts.push(Account { id, name, boxes }); }
+        match unified::mailboxes_of(c, &id) {
+            Ok(boxes) if !boxes.is_empty() => accounts.push(Account { id, name, boxes, error: None }),
+            Ok(_) => {}
+            Err(error) => accounts.push(Account { id, name, boxes: vec![], error: Some(error) }),
+        }
     }
     Ok(accounts)
 }
@@ -65,6 +80,108 @@ pub fn folder_ref(id: &str) -> Option<(&str, &str, &str)> {
 }
 
 pub fn is_shared(id: &str) -> bool { folder_ref(id).is_some() }
+
+pub fn account_writable(c: &Client, account: &str) -> Result<(), &'static str> {
+    match c.account_read_only(account) {
+        Some(false) => Ok(()),
+        Some(true) => Err("This shared mail account is read-only."),
+        None => Err("This shared mail account is unavailable."),
+    }
+}
+
+fn can(folder: &Value, right: &str) -> bool { folder["myRights"][right] == true }
+
+pub fn may_add(id: &str) -> bool { folder(id).is_some_and(|b| can(&b, "mayAddItems")) }
+
+fn source_rights(action: &str, permanent: bool, read_after: bool) -> &'static [&'static str] {
+    match action {
+        "read" | "unread" | "read!" | "unread!" => &["maySetSeen"],
+        "star" | "unstar" | "pin" | "unpin" | "tag" => &["maySetKeywords"],
+        "delete" if permanent => &["mayDelete"],
+        "delete" if read_after => &["mayRemoveItems", "maySetSeen"],
+        "spam" | "notspam" => &["mayRemoveItems", "maySetKeywords"],
+        "delete" | "archive" | "move" => &["mayRemoveItems"],
+        a if a.starts_with("tag:") || a.starts_with("untag:") => &["maySetKeywords"],
+        a if a.starts_with("move:") || a.starts_with("moveto:") => &["mayRemoveItems"],
+        _ => &[],
+    }
+}
+
+fn message_rights(
+    m: &Value, rights: &[&str], folder: impl Fn(&str) -> Option<Value>,
+) -> Result<(), &'static str> {
+    let mut folders = m["mailboxIds"].as_object().into_iter().flatten()
+        .filter(|(_, member)| **member == true).map(|(id, _)| id.as_str()).peekable();
+    if folders.peek().is_none() { return Err("The shared message’s folders are unavailable."); }
+    for id in folders {
+        let b = folder(id).ok_or("The shared message’s folders are unavailable.")?;
+        for right in rights {
+            if can(&b, right) { continue; }
+            return Err(match *right {
+                "maySetSeen" => "You don’t have permission to change read status in this shared folder.",
+                "maySetKeywords" => "You don’t have permission to change flags or tags in this shared folder.",
+                "mayDelete" => "You don’t have permission to delete permanently from this shared folder.",
+                _ => "You don’t have permission to remove mail from this shared folder.",
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn check_message(c: &Client, row: &str, m: Option<&Value>, action: &str, permanent: bool, read_after: bool)
+    -> Result<(), &'static str>
+{
+    let Some((login, account, _)) = folder_ref(row) else { return Ok(()) };
+    let rights = source_rights(action, permanent, read_after);
+    if rights.is_empty() { return Ok(()); }
+    account_writable(c, account)?;
+    let m = m.ok_or("The shared message is unavailable.")?;
+    message_rights(m, rights, |id| folder(&unified::row_id(login, Some(account), id)))?;
+    let role = match action {
+        "delete" if !permanent => "trash", "archive" => "archive", "spam" => "junk", "notspam" => "inbox", _ => return Ok(()),
+    };
+    let targets = destinations(account);
+    if targets.iter().any(|b| mail::mailbox_role(&b.id) == role && may_add(&b.id)) { return Ok(()); }
+    Err("You don’t have a writable destination folder in this shared account.")
+}
+
+/// Folder constraints known to hold for every match. In an AND, any scoped operand
+/// bounds the result. An OR is bounded only when every arm names a folder.
+fn read_scope(filter: &Value) -> Option<Vec<&str>> {
+    if let Some(id) = filter["inMailbox"].as_str() { return Some(vec![id]); }
+    let children = filter["conditions"].as_array()?;
+    match filter["operator"].as_str()? {
+        "AND" => children.iter().find_map(read_scope),
+        "OR" => Some(children.iter().map(read_scope).collect::<Option<Vec<_>>>()?.into_iter().flatten().collect()),
+        _ => None,
+    }
+}
+
+pub fn check_read_filter(c: &Client, login: &str, account: &str, filter: &Value) -> Result<(), &'static str> {
+    account_writable(c, account)?;
+    let scope = read_scope(filter).filter(|ids| !ids.is_empty()).ok_or("Choose a shared folder before marking all mail read.")?;
+    if scope.iter().all(|id| folder(&unified::row_id(login, Some(account), id)).is_some_and(|b| can(&b, "maySetSeen"))) {
+        Ok(())
+    } else { Err("You don’t have permission to mark all mail read in these shared folders.") }
+}
+
+/// Validate the entire matching shared set before the first write. A search result can
+/// have another mailbox membership beyond the folder that bounded the query.
+pub fn mark_read_by_query(c: &Client, filter: Value) -> Result<usize, String> {
+    account_writable(c, &c.account)?;
+    let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
+    let ids = c.query_all("Email/query", &c.account, filter)?;
+    if ids.is_empty() { return Ok(0); }
+    let boxes = c.mailboxes()?;
+    let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+    for m in &messages {
+        message_rights(m, &["maySetSeen"], |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
+    }
+    // A message destroyed before Email/get needs no change.
+    let ids: Vec<_> = messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
+    let (n, errors) = c.set_keyword(&ids, "$seen", true)?;
+    if errors.is_empty() { Ok(n) } else { Err(errors.join("; ")) }
+}
 
 pub fn ids(prefs: &Settings, key: &str, owner: &str) -> Option<Vec<String>> {
     Some(prefs.prefs.get(key)?[owner].as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
@@ -101,6 +218,12 @@ fn account_rows(account: &Account, login: &str, compact: bool, totals: bool) -> 
     let inbox = compact.then(|| children.get("").and_then(|roots| roots.iter().copied().find(|b| b["role"] == "inbox"))).flatten();
     let root = inbox.and_then(|b| b["id"].as_str()).unwrap_or(ACCOUNT_HEADER);
     let mut out = vec![make_row(login, &account.id, root, &account.name, inbox, 0, totals)];
+    if let Some(error) = &account.error {
+        let mut row = make_row(login, &account.id, ACCOUNT_ERROR, &format!("Could not load: {error}"), None, 1, false);
+        row.muted = true;
+        out.push(row);
+        return out;
+    }
     let mut roots = children.get("").cloned().unwrap_or_default();
     if inbox.is_some() { roots.sort_by_key(|b| b["role"].as_str().is_some_and(|role| !role.is_empty())); }
     let mut stack: Vec<_> = roots.into_iter().rev().map(|b| (b, 1)).collect();
@@ -230,4 +353,96 @@ pub fn change(key: &str) {
             _ => {}
         }
     });
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOGIN: &str = "access@example.test";
+
+    fn scope(c: &Client, read_only: bool) {
+        c.set_live_session(json!({"accounts": {"team": {"isReadOnly": read_only,
+            "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
+    }
+
+    #[test]
+    fn shared_writes_require_the_account_and_every_source_and_destination_right() {
+        let c = Client::fake("https://acl.example.test", "own", &[], |_| panic!("ACL preflight must not write"));
+        let row = unified::row_id(LOGIN, Some("team"), "message");
+        let m = json!({"mailboxIds": {"in": true}});
+        let account = Account { id: "team".into(), name: "Team".into(), error: None, boxes: vec![
+            json!({"id": "in", "role": "inbox", "myRights": {"maySetSeen": true, "maySetKeywords": false, "mayRemoveItems": true}}),
+            json!({"id": "archive", "role": "archive", "myRights": {"mayAddItems": false}}),
+            json!({"id": "trash", "role": "trash", "myRights": {"mayAddItems": true}}),
+            json!({"id": "restricted", "myRights": {}}),
+        ] };
+        install("own".into(), LOGIN.into(), vec![account]);
+        scope(&c, true);
+        assert!(check_message(&c, &row, Some(&m), "read", false, false).unwrap_err().contains("read-only"));
+        scope(&c, false);
+        assert!(check_message(&c, &row, Some(&m), "read", false, false).is_ok());
+        for action in ["star", "pin", "tag:work", "untag:work", "spam"] {
+            assert!(check_message(&c, &row, Some(&m), action, false, false).unwrap_err().contains("flags or tags"), "{action}");
+        }
+        assert!(check_message(&c, &row, Some(&m), "delete", true, false).unwrap_err().contains("permanently"));
+        assert!(check_message(&c, &row, Some(&m), "archive", false, false).unwrap_err().contains("destination"));
+        assert!(check_message(&c, &row, Some(&m), "delete", false, true).is_ok());
+        assert!(check_message(&c, &row, Some(&json!({"mailboxIds": {"in": true, "restricted": true}})), "read", false, false).is_err());
+        assert!(check_read_filter(&c, LOGIN, "team", &json!({"inMailbox": "in"})).is_ok());
+        assert!(check_read_filter(&c, LOGIN, "team", &json!({"operator": "OR", "conditions": [
+            {"inMailbox": "in"}, {"inMailbox": "restricted"}]})).is_err());
+        assert!(check_read_filter(&c, LOGIN, "team", &json!({"operator": "OR", "conditions": [
+            {"inMailbox": "in"}, {"hasKeyword": "$seen"}]})).is_err());
+        clear();
+    }
+
+    #[test]
+    fn mark_all_refuses_an_unwritable_membership_before_the_first_write() {
+        let c = Client::fake("https://acl.example.test", "team", &[], |calls| match calls[0][0].as_str().unwrap() {
+            "Email/query" => Ok(vec![json!(["Email/query", {"ids": ["m"], "total": 1}, "q"])]),
+            "Email/get" => Ok(vec![json!(["Email/get", {"list": [{"id": "m", "mailboxIds": {"in": true, "locked": true}}]}, "0"])]),
+            "Mailbox/get" => Ok(vec![json!(["Mailbox/get", {"list": [
+                {"id": "in", "myRights": {"maySetSeen": true}}, {"id": "locked", "myRights": {"maySetSeen": false}}
+            ]}, "0"])]),
+            method => panic!("Unexpected request {method}"),
+        });
+        scope(&c, false);
+        assert!(mark_read_by_query(&c, json!({"inMailbox": "in"})).unwrap_err().contains("read status"));
+    }
+
+    #[test]
+    fn a_broken_account_keeps_the_others_and_puts_its_error_under_its_header() {
+        let c = Client::fake("https://acl.example.test", "own", &[], |calls| {
+            let account = calls[0][1]["accountId"].as_str().unwrap();
+            if account == "bad" { return Err("Failed to read this account".into()); }
+            Ok(vec![json!(["Mailbox/get", {"list": [{"id": "in", "name": "Inbox", "role": "inbox"}]}, "0"])])
+        });
+        c.set_live_session(json!({"accounts": {
+            "good": {"name": "Good", "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}},
+            "bad": {"name": "Bad", "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}
+        }}));
+        let accounts = fetch(&c, false).unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts.iter().find(|a| a.id == "good").unwrap().boxes.len(), 1);
+        let bad = accounts.iter().find(|a| a.id == "bad").unwrap();
+        let rows = account_rows(bad, LOGIN, true, false);
+        assert_eq!(rows[0].name, "Bad");
+        assert!(rows[1].name.contains("Failed to read this account"));
+        assert_eq!(folder_ref(&rows[1].id).unwrap().2, ACCOUNT_ERROR);
+    }
+
+    #[test]
+    fn appearance_depends_on_account_ids_and_names_only() {
+        let a = Account { id: "team".into(), name: "Team".into(), boxes: vec![], error: None };
+        let mut changed = a.clone();
+        changed.boxes = vec![json!({"id": "in", "unreadEmails": 4})];
+        changed.error = Some("temporarily unavailable".into());
+        assert!(!catalog_changed(std::slice::from_ref(&a), std::slice::from_ref(&changed)));
+        changed.name = "Work".into();
+        assert!(catalog_changed(std::slice::from_ref(&a), &[changed]));
+        assert!(catalog_changed(&[a], &[]));
+    }
 }

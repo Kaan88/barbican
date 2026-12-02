@@ -105,7 +105,7 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let role = mail::acting_role(folder, ids);
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
-    let read_after = action == "delete" && delete_how == "trash-and-read";
+    let read_after = action == "delete" && !permanent && delete_how == "trash-and-read";
     let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
     mail::adjust_counts(&deltas);
     // what each message was, before the change (an undo puts it back)

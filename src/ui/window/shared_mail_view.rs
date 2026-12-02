@@ -20,10 +20,10 @@ impl Shell {
             "id": id, "name": name, "role": role, "totalEmails": count, "unreadEmails": count.min(2),
         });
         shared::install(format!("demo{account}"), login.to_string(), vec![
-            Account { id: "studio".into(), name: "Studio".into(), boxes: vec![
+            Account { id: "studio".into(), name: "Studio".into(), error: None, boxes: vec![
                 folder("inbox", "Inbox", "inbox", 4), folder("briefs", "Briefs", "", 2), folder("drafts", "Drafts", "drafts", 0),
             ] },
-            Account { id: "travel".into(), name: "Travel desk".into(), boxes: vec![folder("inbox", "Inbox", "inbox", 1)] },
+            Account { id: "travel".into(), name: "Travel desk".into(), error: None, boxes: vec![folder("inbox", "Inbox", "inbox", 1)] },
         ]);
     }
 
@@ -41,9 +41,11 @@ impl Shell {
                 if !sh.is_live(&client) { return; }
                 sh.shared_mail.loading = false;
                 if let Ok(accounts) = result {
-                    shared::install(client.state_key(), login, accounts);
+                    let changed = shared::install(client.state_key(), login, accounts);
                     sh.folders_changed(cx);
-                    if let Some(page) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "appearance") { page.load(); }
+                    if changed {
+                        if let Some(page) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "appearance") { page.load(); }
+                    }
                 }
                 if let Some(again) = sh.shared_mail.again.take() { sh.shared_refresh(again); }
             });

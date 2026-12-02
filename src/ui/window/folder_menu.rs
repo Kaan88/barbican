@@ -147,7 +147,9 @@ impl Shell {
                 let Some((_, account, real)) = crate::shared_mail::folder_ref(id) else { return };
                 let mut items = Vec::new();
                 if let Some(box_) = crate::shared_mail::folder(id) {
-                    let can_mark = box_["myRights"]["maySetSeen"] != false && box_["unreadEmails"].as_i64().unwrap_or(0) > 0;
+                    let can_mark = matches!(&self.session, Session::Live { client, user } if
+                        crate::shared_mail::check_read_filter(client, user, account, &json!({"inMailbox": real})).is_ok())
+                        && box_["unreadEmails"].as_i64().unwrap_or(0) > 0;
                     items.push(Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as read").icon(icons::UNREAD).enabled(can_mark).into());
                 }
                 if real == crate::shared_mail::ACCOUNT_HEADER || self.tree.outline.parent(&key) == Some(&Key::Section(Section::Shared)) {

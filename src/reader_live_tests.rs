@@ -67,7 +67,7 @@ fn live_shared_mailbox() {
     let (message, _) = crate::msgload::fetch_for_open(&scoped, &row, false).unwrap();
     assert_eq!(message["subject"], tag);
     let plan = crate::mail::ApplyPlan {
-        action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false,
+        action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false, read_after: false,
         removed: false, archive_mode: String::new(), received: vec![], close_reader: false, open_next: None,
     };
     crate::mail::apply_remote(&alice, &plan).expect("star using Alice's shared permissions");
@@ -83,10 +83,9 @@ fn live_shared_mailbox() {
     crate::notices::center(|c| c.mark_read(&entry.id), true);
     crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
     assert!(crate::notices::center(|c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read), false));
-    let active = std::sync::Arc::new(connect_local(user, "MDMAIL_TEST_ALICE_PASSWORD"));
-    crate::livesync::set_current(Some(active));
-    crate::notices::dismiss_server_notice(&entry.id).expect("dismiss the test share on the server");
-    crate::livesync::set_current(None);
+    crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge the test share on the server");
+    assert!(crate::shared_mail::fetch(&alice, true).unwrap().iter().any(|a| a.id == bob.account
+        && a.boxes.iter().any(|b| b["id"] == folder.as_str())), "acknowledging a notice leaves the ACL in place");
     crate::notices::center(|c| c.remove(&entry.id), true);
     assert!(find_notices().is_empty());
     eprintln!("PASS live share notice is retained, marked read and acknowledged on dismissal");
@@ -145,9 +144,7 @@ fn live_event_notice() {
     assert_eq!(entry.kind, crate::notices::Kind::Calendar);
     assert!(!entry.read);
     crate::notices::center(|c| c.mark_read(&entry.id), true);
-    crate::livesync::set_current(Some(std::sync::Arc::new(client(user, "MDMAIL_TEST_ALICE_PASSWORD"))));
-    crate::notices::dismiss_server_notice(&entry.id).expect("acknowledge only the created test notice");
-    crate::livesync::set_current(None);
+    crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge only the created test notice");
     crate::notices::center(|c| c.remove(&entry.id), true);
     assert!(!crate::notices::list_events(&alice).unwrap().iter().any(|n| n["calendarEventId"] == event));
     drop(cleanup);

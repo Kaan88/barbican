@@ -599,6 +599,9 @@ fn account_mark(p: &crate::settings::Settings) -> &'static str {
 
 /// Whether a list filter shows the Junk folder (no sender pictures there by default).
 fn filter_in_junk(filter: &Value) -> bool {
+    if let (Some(account), Some(login), Some(id)) = (filter["__sharedAccount"].as_str(),
+        filter["__sharedLogin"].as_str(), filter["filter"]["inMailbox"].as_str())
+    { return mailbox_role(&crate::unified::row_id(login, Some(account), id)) == "junk"; }
     filter["inMailbox"].as_str().is_some_and(|id| mailbox_role(id) == "junk")
 }
 
@@ -607,9 +610,18 @@ pub fn from_addresses(m: &Value) -> Vec<String> {
         .filter_map(|f| f["email"].as_str().map(String::from)).collect()
 }
 
+fn message_mailbox_role(row: &str, mailbox: &str) -> String {
+    if crate::shared_mail::is_shared(row) {
+        return mailbox_role(&crate::unified::same_source(row, mailbox));
+    }
+    if owner(row).is_some_and(|o| o != crate::unified::active_user()) { return String::new(); }
+    mailbox_role(mailbox)
+}
+
 pub fn in_junk(m: &Value) -> bool {
     m["keywords"]["$junk"] == true || m["mailboxIds"].as_object().is_some_and(|ids| {
-        ids.iter().any(|(id, present)| *present == true && mailbox_role(id) == "junk")
+        let row = m["id"].as_str().unwrap_or("");
+        ids.iter().any(|(id, present)| *present == true && message_mailbox_role(row, id) == "junk")
     })
 }
 
@@ -1071,6 +1083,24 @@ pub const STARRED: &str = "__starred";
 
 /// Starred: flagged mail of every folder but Trash and Spam (as the global search,
 /// `gsearch::global_mail_filter`).
+#[cfg(test)]
+#[test]
+fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
+    use crate::shared_mail::{self, Account};
+    use crate::unified::row_id;
+    let login = "member@example.test";
+    install_mailboxes("own", "scope", vec![json!({"id": "same", "role": "junk"}), json!({"id": "other", "role": "inbox"})]);
+    shared_mail::install("scope".into(), login.into(), vec![Account {
+        id: "shared".into(), name: "Team".into(), error: None,
+        boxes: vec![json!({"id": "same", "role": "inbox"}), json!({"id": "other", "role": "junk"})],
+    }]);
+    let m = |folder: &str| json!({"id": row_id(login, Some("shared"), "m"), "mailboxIds": {folder: true}});
+    assert!(!in_junk(&m("same")));
+    assert!(in_junk(&m("other")));
+    assert!(in_junk(&json!({"id": "m", "mailboxIds": {"same": true}})));
+    shared_mail::clear();
+}
+
 fn starred_filter() -> Value {
     let skip: Vec<String> = ["trash", "junk"].iter().filter_map(|r| role_id(r)).collect();
     if skip.is_empty() { json!({"hasKeyword": "$flagged"}) }
@@ -1114,11 +1144,8 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
     let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
-    let scope = crate::shared_mail::folder_ref(id);
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| {
-        let folder = scope.map_or_else(|| k.clone(), |(login, account, _)| crate::unified::row_id(login, Some(account), k));
-        mailbox_role(&folder)
-    }).collect()).unwrap_or_default();
+    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.iter()
+        .filter(|(_, member)| **member == true).map(|(k, _)| message_mailbox_role(id, k)).collect()).unwrap_or_default();
     roles_role(&roles)
 }
 
@@ -1858,6 +1885,8 @@ pub struct ApplyPlan {
     pub shared: Option<String>,
     /// Delete for good (in Trash; in Junk with permanentlyDeleteJunk).
     pub permanent: bool,
+    /// Move a delete to Trash and mark it read in the same shared write.
+    pub read_after: bool,
     /// (id, receivedAt) for archiving into year / month folders.
     pub received: Vec<(String, String)>,
     pub archive_mode: String,
@@ -1906,7 +1935,8 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
             close_reader = true;
         }
     }
-    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, received, archive_mode, removed, close_reader, open_next }
+    let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
+    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, read_after, received, archive_mode, removed, close_reader, open_next }
 }
 
 /// The keyword (and the value it is set to) a mark or tag action changes.
@@ -2062,6 +2092,12 @@ pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
     if let Some(acct) = &p.shared {
         let scoped = c.scoped(acct);
         if p.action == "delete" && p.permanent { return scoped.destroy(ids).map(|_| ()); }
+        if p.action == "delete" && p.read_after {
+            let trash = scoped.role_ids()?.remove("trash").ok_or("The shared account has no Trash folder.")?;
+            let patches = ids.iter().map(|id| (id.clone(), json!({"mailboxIds": {&trash: true}, "keywords/$seen": true}))).collect();
+            return check(scoped.update("Email/set", acct, patches)?);
+        }
+        if matches!(p.action.as_str(), "spam" | "notspam") { return scoped.mark_spam(ids, p.action == "spam"); }
         if p.action == "pin" || p.action == "unpin" { return check(scoped.set_keyword(ids, "$pinned", p.action == "pin")?); }
         return crate::unified::shared_apply(c, acct, ids, &p.action);
     }
@@ -2103,6 +2139,31 @@ pub fn archive_path(received: &str, mode: &str) -> Vec<String> {
         "month" => vec![t.year().to_string(), format!("{:02}", t.month())],
         _ => vec![],
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
+    let c = Client::fake("https://shared-delete.example.test", "own", &[], |calls| {
+        let args = &calls[0][1];
+        assert_eq!(args["accountId"], "shared");
+        match calls[0][0].as_str().unwrap() {
+            "Mailbox/get" => Ok(vec![json!(["Mailbox/get", {"list": [{"id": "trash", "role": "trash"}]}, "0"])]),
+            "Email/set" if args["destroy"] == json!(["hard"]) => Ok(vec![json!(["Email/set", {"destroyed": ["hard"]}, "d"])]),
+            "Email/set" => {
+                assert_eq!(args["update"], json!({"soft": {"mailboxIds": {"trash": true}, "keywords/$seen": true}}));
+                Ok(vec![json!(["Email/set", {"updated": {"soft": null}}, "u"])])
+            }
+            other => panic!("Unexpected method {other}"),
+        }
+    });
+    let mut plan = ApplyPlan { action: "delete".into(), ids: vec!["soft".into()], shared: Some("shared".into()),
+        permanent: false, read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
+    assert_eq!(apply_remote(&c, &plan), Ok(()));
+    plan.ids = vec!["hard".into()];
+    plan.permanent = true;
+    plan.read_after = false;
+    assert_eq!(apply_remote(&c, &plan), Ok(()));
 }
 
 /// Archive into year / month folders under the Archive folder, creating them as needed.

@@ -499,7 +499,7 @@ impl Shell {
         self.other_reminders.clear();
         self.rang.clear();
         self.desk.fetched_at = None;
-        self.desk.notice = None;
+        if let Some((item, _, _)) = self.desk.notice.take() { notices::shown(item); }
         self.desk.open_when_listed = None;
         self.timers.cancel(Timer::Reminders);
         self.timers.cancel(Timer::Notices);
@@ -705,19 +705,23 @@ impl Shell {
     pub(super) fn pull_notices(&self) {
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        let owner = c.state_key();
-        if !notices::begin_pull(&owner) { return; }
+        let Some(job) = notices::begin_pull(&c) else { return };
         let old_shares = crate::shared_mail::names();
         let old_mailboxes = mail::mailboxes();
         let old_books = crate::contacts::books();
         let old_calendars = self.cal.cals.clone();
         std::thread::spawn(move || {
-            let (shares, events) = notices::pull(&c);
-            let names = notices::lookup_share_names(&c, &shares);
+            let pulled = notices::pull(&c, &job);
+            let names = notices::lookup_share_names(&c, pulled.shares());
             post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
-                let (found, again) = notices::pulled(&owner, shares, events);
-                if let Some((shares, events)) = found.filter(|(s, e)| !s.is_empty() || !e.is_empty()) {
+                let again = notices::finish_pull(&job.owner);
+                if !sh.is_live(&c) {
+                    if again && matches!(&sh.session, Session::Live { client, .. } if client.state_key() == job.owner) {
+                        sh.pull_notices();
+                    }
+                    return;
+                }
+                {
                     let login = crate::unified::login_of(&c);
                     let boxes = mail::mailboxes();
                     let books = crate::contacts::books();
@@ -738,11 +742,10 @@ impl Shell {
                                 .and_then(|b| b["name"].as_str().map(str::to_owned))
                         })
                     };
-                    let (new_shares, new_events) = notices::retain_server_notices(&c, &login, &shares, &events, &name_of);
-                    if !settings::bool_pref("doNotDisturb", false) {
-                        notices::queue_events(&owner, &new_events);
-                        notices::queue_shares(&owner, &new_shares, name_of);
+                    if let Err(error) = notices::store_pulled(&c, &login, pulled, settings::bool_pref("doNotDisturb", false), name_of) {
+                        sh.status = format!("Could not save notifications: {error}");
                     }
+                    notices::flush_acknowledgements(&c);
                     cx.request_redraw_all();
                 }
                 if again { sh.pull_notices(); }
@@ -752,10 +755,11 @@ impl Shell {
 
     /// Once a second: clear the expired status and show the next toast when the line is free.
     pub(super) fn notices_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Session::Live { client, .. } = &self.session { notices::flush_acknowledgements(client); }
         if let Some((_, text, since)) = &self.desk.notice {
             if since.elapsed() < NOTICE_SHOWS { return; }
             if self.status == *text { self.status.clear(); cx.request_redraw_all(); }
-            self.desk.notice = None;
+            if let Some((item, _, _)) = self.desk.notice.take() { notices::shown(item); }
         }
         // the line is free when it is empty, or has said the same thing for a while
         if self.desk.status_seen.as_ref().is_none_or(|(s, _)| *s != self.status) {
@@ -763,8 +767,9 @@ impl Shell {
         }
         let free = self.status.is_empty() || self.desk.status_seen.as_ref().is_some_and(|(_, t)| t.elapsed() >= 2 * NOTICE_SHOWS);
         let ready = free && !self.desk.hidden && !cx.hidden() && cx.window().is_minimized() != Some(true);
-        let notices::Next::Show(item) = notices::next(ready) else { return };
-        if settings::bool_pref("doNotDisturb", false) { return; }
+        let quiet = settings::bool_pref("doNotDisturb", false);
+        let notices::Next::Show(item) = notices::next(ready || quiet) else { return };
+        if quiet { notices::shown(item); return; }
         let t = &item.toast;
         let text = if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) };
         self.status = text.clone();

@@ -1008,6 +1008,11 @@ impl Shell {
     /// Opens a folder: selects it in the tree and loads its first page into the list state. A
     /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        if crate::shared_mail::folder_ref(id).is_some_and(|(_, _, f)| f == crate::shared_mail::ACCOUNT_ERROR) {
+            if let Some(row) = self.tree.folder(id) { self.status = row.name.clone(); }
+            cx.request_redraw_all();
+            return;
+        }
         if crate::shared_mail::folder_ref(id).is_some_and(|(_, _, f)| f == crate::shared_mail::ACCOUNT_HEADER) {
             if self.folded() {
                 self.toggle_fold(cx);
@@ -1434,6 +1439,7 @@ impl Shell {
     /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        if self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)).is_some() { return; }
         // the folder counts follow at once (they did not before U5)
         let deltas = mail::email(id).filter(|m| m["keywords"]["$seen"].as_bool() != Some(true))
             .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
@@ -3265,6 +3271,8 @@ impl Shell {
                 high_contrast: hc,
                 labels: settings::bool_pref("showToolbarLabels", true),
                 quick_reply: settings::bool_pref("quickReplyEnabled", true),
+                blocked_tools: [rp::Tool::Archive, rp::Tool::Delete, rp::Tool::Spam, rp::Tool::Move, rp::Tool::Tag, rp::Tool::Unread, rp::Tool::Star]
+                    .into_iter().filter(|tool| self.shared_tool_error(*tool).is_some()).collect(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
@@ -3300,7 +3308,15 @@ impl Shell {
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
         let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
-        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus };
+        let mut blocked_buttons = Vec::new();
+        if let Some(i) = hover.filter(|&i| self.mlist.rows.get(i).is_some_and(|row| crate::shared_mail::is_shared(&row.id))) {
+            use mlist::RowAction::*;
+            let ids = std::slice::from_ref(&self.mlist.rows[i].id);
+            let folder = self.open.as_deref().unwrap_or(mail::CONV);
+            blocked_buttons.extend([Delete, Star, Read, Archive, Tag, Spam].into_iter().filter(|&part|
+                self.row_mail_action(i, part).is_some_and(|action| self.shared_action_error(ids, action, folder).is_some())));
+        }
+        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
