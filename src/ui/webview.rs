@@ -68,6 +68,9 @@ pub enum WebEvent {
     Link(String),
     /// The page's own picture (`CapturePreview`), for request `n`: PNG bytes.
     Preview(u64, Result<Vec<u8>, String>),
+    /// A right-click (or Shift+F10, the Menu key) in the message: what is under it, validated
+    /// (`body_menu::parse`).
+    Body(crate::ui::body_menu::Hit),
 }
 
 /// What a click on a link does.
@@ -273,6 +276,7 @@ mod imp {
                         else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
                         else if let Some(k) = b.strip_prefix("key:") { super::page_key(k).map(|(k, m)| WebEvent::Key(k, m)) }
+                        else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
                         else { None };
                     if let Some(ev) = ev { send(ev); }
                 })
@@ -370,6 +374,11 @@ mod imp {
 
         pub fn seq(&self) -> u64 { self.seq }
 
+        /// Runs one of the shell's own calls (`window.__bb...`, built by the app, never from a message).
+        pub fn script(&self, js: &str) {
+            if self.locked.get() { let _ = self.view.evaluate_script(js); }
+        }
+
         /// Places the view for this frame (draw only).
         pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: super::Place) {
             let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
@@ -441,6 +450,7 @@ impl MailWeb {
     pub fn blank(&mut self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}
     pub fn seq(&self) -> u64 { 0 }
+    pub fn script(&self, _js: &str) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }

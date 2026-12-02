@@ -33,6 +33,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(super::folder_menu::FCmd),
+    /// An entry of the message body's menu (`window/body_ctx.rs`).
+    Body(crate::ui::body_menu::BodyCmd),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +148,7 @@ impl Shell {
                 self.key(cx, KeyPress { name: Some(name), mods, text, repeat: false });
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
+            WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
                 if want != n { return; }

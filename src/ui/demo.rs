@@ -20,7 +20,7 @@ pub fn allowed(asked: bool, automation: bool, profile: &str) -> bool {
 
 /// This process runs on the demo source.
 pub fn enabled() -> bool {
-    let asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "1" || v == "mockups" || v == "mockups-banners");
+    let asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "1" || v == "mockups" || v == "mockups-banners" || v == "mockups-html");
     allowed(asked, crate::automation::enabled(), crate::profile::current())
 }
 
@@ -28,12 +28,17 @@ pub fn enabled() -> bool {
 /// folders and tags are what `docs/mockups/` shows.
 pub fn mockups() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups" || v == "mockups-banners") && enabled())
+    *ON.get_or_init(|| std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups" || v == "mockups-banners" || v == "mockups-html") && enabled())
 }
 
 /// The mockup set with every reader banner on its first message (`MDMAIL_DEMO=mockups-banners`,
 /// for the banners mockup only): spam, remote images, a read receipt and an invitation.
 pub fn mockup_banners() -> bool { mockups() && std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups-banners") }
+
+/// The mockup set with the digest (the third message) as an HTML page with a web link, a mail
+/// link, an inline picture, a blocked remote one and a quote (`MDMAIL_DEMO=mockups-html`, for the
+/// body menu's shots, v29-bodymenu).
+pub fn mockup_html() -> bool { mockups() && std::env::var("MDMAIL_DEMO").is_ok_and(|v| v == "mockups-html") }
 
 fn is_mock_inbox(mailbox: &str) -> bool { mockups() && mailbox == mailbox_id(0, "inbox") }
 

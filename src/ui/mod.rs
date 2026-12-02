@@ -21,6 +21,7 @@
 //!   `window::system`).
 pub mod actions;
 pub mod background;
+pub mod body_menu;
 pub mod composer;
 pub mod contacts_page;
 pub mod files_page;

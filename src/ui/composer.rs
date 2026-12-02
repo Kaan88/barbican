@@ -1985,6 +1985,28 @@ mod tests {
         Composer::new("Reply", "m1", &o)
     }
 
+    /// The body menu's "Reply quoting selection": the reply quotes that text alone, shown open;
+    /// a forward, or the next reply, quotes as before.
+    #[test]
+    fn a_reply_can_quote_only_the_selection() {
+        let m = reply_msg();
+        compose::quote_only_next(Some("Lunch at
+"));
+        let _ = compose::start(compose::ComposeKind::Reply, Some(&m), "me@example.com", &["me@example.com".to_string()]);
+        let quoted = crate::rte::doc().blocks.into_iter().find_map(|b| match b.kind { crate::rte::model::Kind::Quoted { html, text, open, .. } => Some((html, text, open)), _ => None });
+        assert_eq!(quoted, Some(("<div>Lunch at</div>".to_string(), "Lunch at".to_string(), true)));
+        // taken: the next reply quotes the whole message, folded
+        let _ = compose::start(compose::ComposeKind::Reply, Some(&m), "me@example.com", &[]);
+        let quoted = crate::rte::doc().blocks.into_iter().find_map(|b| match b.kind { crate::rte::model::Kind::Quoted { text, open, .. } => Some((text, open)), _ => None });
+        assert!(quoted.as_ref().is_some_and(|(t, open)| t.contains("older") && !open), "{quoted:?}");
+        // a forward never takes it
+        compose::quote_only_next(Some("Lunch"));
+        let _ = compose::start(compose::ComposeKind::Forward, Some(&m), "me@example.com", &[]);
+        let quoted = crate::rte::doc().blocks.into_iter().find_map(|b| match b.kind { crate::rte::model::Kind::Quoted { text, .. } => Some(text), _ => None });
+        assert!(quoted.is_some_and(|t| t.contains("older")));
+        compose::quote_only_next(None);
+    }
+
     fn type_body(c: &mut Composer, text: &str) {
         c.body.set_text(text);
         c.body_dirty = true;

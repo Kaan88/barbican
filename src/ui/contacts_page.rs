@@ -435,6 +435,12 @@ impl Page {
         self.kb = Kb::List;
     }
 
+    /// A new contact for an address seen in a message (its body's "Add to contacts").
+    pub fn start_new_for(&mut self, name: &str, email: &str) {
+        self.start_new();
+        if let Mode::Edit(ed) = &mut self.mode { ed.prefill(name, email); }
+    }
+
     pub fn start_edit(&mut self) {
         let Some(id) = self.sel.clone() else { return };
         if self.group.is_some() { return; }

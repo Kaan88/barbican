@@ -93,6 +93,20 @@ pub fn composer_blank(f: &Fields) -> bool {
     })
 }
 
+// The next reply quotes only this text (the body menu's "Reply quoting selection").
+thread_local! {
+    static QUOTE_NEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next reply (or reply all) started quotes `text` alone, not the whole message; None takes
+/// a pending one back (the reply did not start). Taken by [`start`] whatever it starts.
+pub fn quote_only_next(text: Option<&str>) { QUOTE_NEXT.with(|q| *q.borrow_mut() = text.map(String::from)); }
+
+/// Plain text as the quote's HTML: a block per line, escaped.
+fn text_quote_html(text: &str) -> String {
+    text.lines().map(|l| format!("<div>{}</div>", if l.is_empty() { "<br>".into() } else { rte::html::esc(l) })).collect()
+}
+
 /// The quoted original of `m` as HTML (cleaned) and text.
 fn quoted_of(m: &Value) -> (String, String) {
     let (_, text) = crate::body_text(m);
@@ -106,8 +120,7 @@ fn quoted_of(m: &Value) -> (String, String) {
         let t = if text.trim().is_empty() { rte::html::html_text_nested(&h) } else { text };
         (h, t)
     } else {
-        let h = text.lines().map(|l| format!("<div>{}</div>", if l.is_empty() { "<br>".into() } else { rte::html::esc(l) })).collect::<String>();
-        (h, text)
+        (text_quote_html(&text), text)
     }
 }
 
@@ -488,6 +501,7 @@ pub struct Opening {
 /// quote into the editor and keeps the threading and carried attachments. `me`: the signed-in
 /// login; `mine`: the user's own addresses.
 pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) -> Opening {
+    let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
     let mut o = Opening::default();
@@ -512,7 +526,9 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
         let subj = m["subject"].as_str().unwrap_or("").to_string();
         let who = { let (n, e) = (crate::mail::sender(m), m["from"][0]["email"].as_str().unwrap_or("")); if n.eq_ignore_ascii_case(e) || e.is_empty() { n } else { format!("{n} <{e}>") } };
         let date = crate::mail::parse_time(&m["receivedAt"]).map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default();
-        let (qhtml, qtext) = quoted_of(m);
+        // the body menu's "Reply quoting selection": the selected text alone, shown open
+        let only = only.filter(|_| matches!(kind, ComposeKind::Reply | ComposeKind::ReplyAll)).map(|t| t.trim_matches(['\r', '\n']).to_string());
+        let (qhtml, qtext) = match &only { Some(t) => (text_quote_html(t), t.clone()), None => quoted_of(m) };
         let msgid = m["messageId"][0].as_str().map(String::from);
         let strs = |k: &str| -> Vec<String> { m[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
         let refs = thread_references(&strs("references"), &strs("inReplyTo"), msgid.as_deref());
@@ -559,7 +575,7 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                 o.subject = reply_subject(&subj);
                 let inline = inline_parts(m, &qhtml);
                 let blocks = vec![Block::para(""), Block::para(&format!("On {date}, {who} wrote:")),
-                    Block::new(Kind::Quoted { html: qhtml, text: qtext, open: false, cite: true })];
+                    Block::new(Kind::Quoted { html: qhtml, text: qtext, open: only.is_some(), cite: true })];
                 rte::set_doc(Doc { blocks });
                 ST.with(|s| {
                     let mut s = s.borrow_mut();

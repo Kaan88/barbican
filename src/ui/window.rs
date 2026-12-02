@@ -20,6 +20,7 @@ mod motion_settings;
 mod preload;
 mod overlays;
 mod reading;
+mod body_ctx;
 mod searching;
 mod settings_view;
 mod system;
@@ -220,6 +221,8 @@ pub struct Shell {
     /// leaving check mode opens it again, so Escape goes back to where the user was.
     checks_return: Option<String>,
     menu: Option<Menu<Pick>>,
+    /// The message body's own menu (`window/body_ctx.rs`).
+    body: crate::ui::body_menu::BodyUi,
     /// Notices a popup opening (`popup`): the hover under it goes.
     popup_watch: popup::Watch,
     timers: Timers,
@@ -396,6 +399,7 @@ impl Shell {
             arrived: 0,
             checks_return: None,
             menu: None,
+            body: Default::default(),
             popup_watch: Default::default(),
             timers: Timers::new(),
             push_types: HashSet::new(),
@@ -1734,6 +1738,7 @@ impl Shell {
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Folder(c) => return self.folder_cmd(cx, c),
+            Pick::Body(c) => return self.body_chose(cx, c),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
@@ -1798,6 +1803,8 @@ impl Shell {
         // (any other key, a menu, a press, the focus moving all drop it)
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
+        // Shift+F10 on the message body: its own menu (`window/body_ctx.rs`)
+        if self.body_menu_key(cx, &k) { return; }
         let Some(name) = k.name.clone() else { return };
         if self.late_key(cx, &k) { return; }
         let focused = self.focus.focused();
@@ -2110,6 +2117,8 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
+        self.body_after(cx);
         // a context menu's target lasts as long as its menu (and the flyouts it opens)
         if self.menu.is_none() {
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
@@ -2168,6 +2177,7 @@ impl Shell {
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
         if cmd == "cal" { return Some(self.cal_command(cx, rest)); }
         if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
+        if cmd == "body" { return Some(self.body_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -3282,6 +3292,11 @@ impl App for Shell {
                         self.context_menu(cx, (x, y), true);
                         if self.menu.is_none() { self.mlist.set_ctx(None); }
                         cx.request_redraw_all();
+                    }
+                    // the text of a plain-text message (drawn here, not in the page): the body's menu
+                    _ if self.reader_shown() && self.reader.on_text(x, y) => {
+                        self.focus.focus(Fid::Reader);
+                        self.body_text_menu(cx, (x, y), false);
                     }
                     _ if self.reader_shown() && f.reader.contains(x, y) && self.reader.is_ready() => {
                         self.focus.focus(Fid::Reader);

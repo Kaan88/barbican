@@ -593,6 +593,25 @@ impl Reader {
         Some((cx as f32 - self.geo.body.x, cy as f32 - self.geo.body.y))
     }
 
+    /// Whether a point is on the text of a plain-text message (drawn here, not in the page): the
+    /// body's own menu opens there (`window/body_ctx.rs`).
+    pub fn on_text(&self, x: f32, y: f32) -> bool {
+        if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() || !self.geo.view.contains(x, y) { return false; }
+        self.in_body(x, y).is_some_and(|(bx, by)| bx >= -8.0 && by >= -8.0 && bx <= self.geo.body.w + 8.0 && by <= self.geo.body.h + 8.0)
+    }
+
+    /// Where a menu from the keyboard opens on the text body: under the caret's line, on screen
+    /// (the view's top left when that line is scrolled out).
+    pub fn text_caret_point(&self) -> Option<(f32, f32)> {
+        if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() { return None; }
+        let v = self.geo.view;
+        let at = self.body.caret_line().and_then(|i| self.geo.lines.get(i)).map(|l| {
+            let (x, y) = self.scroll.to_area(v, ((self.geo.body.x) as f64, (self.geo.body.y + l.y + l.height) as f64));
+            (x + 4.0, y)
+        });
+        Some(at.filter(|(x, y)| v.contains(*x, *y)).unwrap_or((v.x + 16.0, v.y + 16.0)))
+    }
+
     /// A press in the view: starts a selection in the body. True when it was the body's.
     pub fn press(&mut self, x: f32, y: f32, mods: mdshared_ui::keys::Mods, clicks: u32) -> bool {
         if self.shown != Shown::Ready || self.html || self.geo.lines.is_empty() { return false; }
