@@ -54,6 +54,7 @@ pub mod settings_page;
 pub mod signin;
 pub mod skeleton;
 pub mod states;
+pub mod textin;
 pub mod timers;
 pub mod tips;
 pub mod webview;

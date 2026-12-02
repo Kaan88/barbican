@@ -27,6 +27,8 @@ use mdshared_ui::pane;
 use mdshared_ui::segments;
 use mdshared_ui::table::{self, Align, Column, Table};
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
+use mdshared_ui::textfield::FieldInput;
+use super::textin::{self, Field, Slot};
 use mdshared_ui::theme::Palette;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -158,8 +160,9 @@ pub enum Hit {
 pub enum Dialog {
     /// "Run this action?" (an action without input).
     Confirm { id: String },
-    /// The action's form; `focus` is a field's index, `fields.len()` the message.
-    Form { id: String, fields: Vec<(&'static str, &'static str, FramedField)>, tls: bool, message: TextArea, focus: usize },
+    /// The action's form; `focus` is a field's index, `fields.len()` the message. `inputs`: the
+    /// pointer's editing of each field (`ui::textin`).
+    Form { id: String, fields: Vec<(&'static str, &'static str, FramedField)>, inputs: Vec<FieldInput>, tls: bool, message: TextArea, focus: usize },
     Running { id: String },
     Result { id: String, res: Result<Vec<(String, String)>, String> },
 }
@@ -352,11 +355,9 @@ impl Page {
             Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) | Hit::Spark(_) => Act::None,
             Hit::DlgOk => self.dialog_ok(),
             Hit::DlgCancel => self.dialog_cancel(),
+            // the field's own input places the caret and holds its clear button (`ui::textin`)
             Hit::Field(i) => {
-                if let Some(Dialog::Form { fields, focus, .. }) = self.dialog.as_mut() {
-                    *focus = i;
-                    if let (Some((_, _, f)), Some(r)) = (fields.get_mut(i), self.dlg_hits.iter().find(|x| x.0 == Hit::Field(i)).map(|x| x.1)) { f.press(r, x, y); }
-                }
+                if let Some(Dialog::Form { focus, .. }) = self.dialog.as_mut() { *focus = i; }
                 Act::Redraw
             }
             Hit::Tls => { if let Some(Dialog::Form { tls, .. }) = self.dialog.as_mut() { *tls = !*tls; } Act::Redraw }
@@ -407,10 +408,12 @@ impl Page {
         let Some(id) = self.table.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
         let form = admin::form_fields(&id);
         self.dialog = Some(if form.is_empty() { Dialog::Confirm { id } } else {
-            let fields = form.iter().filter(|(_, _, k)| matches!(*k, "text" | "set"))
+            let fields: Vec<(&'static str, &'static str, FramedField)> = form.iter().filter(|(_, _, k)| matches!(*k, "text" | "set"))
                 .map(|(k, l, _)| (*k, *l, FramedField::new())).collect();
-            let message = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Paste the raw message");
-            Dialog::Form { id, fields, tls: false, message, focus: 0 }
+            let message = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Paste the raw message")
+                .menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.admin-message");
+            let inputs = (0..fields.len()).map(|i| textin::input(textin::timer_name(&format!("mdmail.field.admin.{i}")))).collect();
+            Dialog::Form { id, fields, inputs, tls: false, message, focus: 0 }
         });
         self.hover = None;
         Act::Redraw
@@ -1335,6 +1338,38 @@ pub fn scaled(d: &str, r: Rect) -> Path {
         }
     }
     Path::svg(&out)
+}
+
+impl textin::Fields for Page {
+    /// The action form's field, by its index.
+    type Key = usize;
+
+    fn text_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !matches!(self.dialog, Some(Dialog::Form { .. })) { return None; }
+        match self.dlg_hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) {
+            Some(Hit::Field(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn text_focus(&self) -> Option<usize> {
+        match &self.dialog { Some(Dialog::Form { fields, focus, .. }) if *focus < fields.len() => Some(*focus), _ => None }
+    }
+
+    fn text_slots(&mut self) -> Vec<Slot<'_, usize>> {
+        let hits = &self.dlg_hits;
+        let Some(Dialog::Form { fields, inputs, .. }) = self.dialog.as_mut() else { return vec![] };
+        fields.iter_mut().zip(inputs.iter_mut()).enumerate().map(|(i, ((_, _, f), input))| {
+            let r = hits.iter().find(|x| x.0 == Hit::Field(i)).map(|x| x.1).unwrap_or_default();
+            Slot { key: i, field: Field::Framed(f), input, r }
+        }).collect()
+    }
+
+    fn text_edited(&mut self, _: usize) {}
+
+    fn text_menu_open(&self) -> bool {
+        matches!(&self.dialog, Some(Dialog::Form { inputs, message, .. }) if inputs.iter().any(|i| i.menu_open()) || message.menu_open())
+    }
 }
 
 #[cfg(test)]

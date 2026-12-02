@@ -33,6 +33,8 @@ use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::tokenfield::{self, TokenField};
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
+use mdshared_ui::textfield::FieldInput;
+use crate::ui::textin::{self, Field, Slot};
 use mdshared_ui::toggle::{self, Toggle};
 use serde_json::{Map, Value};
 use std::rc::Rc;
@@ -103,6 +105,9 @@ struct Cust {
     ends: usize,
     until: DatePicker,
     count: FramedField,
+    /// The pointer's editing of `n` and `count` (`ui::textin`).
+    n_in: FieldInput,
+    count_in: FieldInput,
     focus: CFoc,
     start: NaiveDateTime,
 }
@@ -113,7 +118,7 @@ impl Cust {
         let mut days = [false; 7];
         let mut c = Cust {
             n: plain("1", "1"), unit: 1, days, nth: false, ends: 0, until: DatePicker::new(Some(date_of(start.date() + Duration::days(30)))),
-            count: plain("1", "10"), focus: CFoc::N, start,
+            count: plain("1", "10"), n_in: textin::input("mdmail.field.cal-repeat-n"), count_in: textin::input("mdmail.field.cal-repeat-count"), focus: CFoc::N, start,
         };
         if let Some(r) = rule {
             c.n.field_mut().set_text(&r.interval.to_string());
@@ -181,6 +186,10 @@ pub struct Editor {
     guest_tf: TokenField,
     guest_layout: tokenfield::Layout,
     guest_frame: Rect,
+    /// The pointer's editing of the title, the place and the guests' text (`ui::textin`).
+    title_in: FieldInput,
+    location_in: FieldInput,
+    guest_in: FieldInput,
     guests: Vec<Person>,
     sources: Option<Rc<Sources>>,
     sug: Vec<Suggestion>,
@@ -241,8 +250,9 @@ impl Editor {
         Editor {
             event: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
-            location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes"), notes_rect: Rect::default(), send: true,
+            location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
             guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
+            title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), guest_in: textin::input("mdmail.field.cal-guests"),
             guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
             cals: list, cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()),
@@ -1160,6 +1170,98 @@ impl Editor {
     }
 }
 
+/// The editor's single-line fields, for the pointer's editing (`ui::textin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKey { Title, Location, Guests, N, Count }
+
+impl Editor {
+    /// Field `k` takes the keyboard, as a left press on it would, but nothing else of a press
+    /// happens (a right press: it never holds a guest chip's remove button).
+    pub fn focus_text(&mut self, k: TextKey) {
+        match k {
+            TextKey::Title => self.focus = Foc::Title,
+            TextKey::Location => self.focus = Foc::Location,
+            TextKey::Guests => { self.focus = Foc::Guests; self.guest_tf.focus_text(); }
+            TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus = if k == TextKey::N { CFoc::N } else { CFoc::Count }; },
+        }
+    }
+
+    /// Where `h` was last drawn (nothing when it was not).
+    fn hit_rect(&self, h: &EHit) -> Rect { self.hits.iter().rev().find(|(k, _)| k == h).map(|(_, r)| *r).unwrap_or_default() }
+}
+
+impl textin::Fields for Editor {
+    type Key = TextKey;
+
+    fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
+        // a list, a calendar or the custom dialog's until date open takes the press first
+        if self.busy || self.drop.is_some() || self.start.is_open() || self.end.is_open() { return None; }
+        let top = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h);
+        match (self.cust.as_ref(), top) {
+            (Some(c), _) if c.until.is_open() => None,
+            (Some(_), Some(EHit::CN)) => Some(TextKey::N),
+            (Some(_), Some(EHit::CCount)) => Some(TextKey::Count),
+            (Some(_), _) => None,
+            (None, Some(EHit::Title)) => Some(TextKey::Title),
+            (None, Some(EHit::Location)) => Some(TextKey::Location),
+            (None, Some(EHit::Guests)) => Some(TextKey::Guests),
+            _ => None,
+        }
+    }
+
+    fn text_focus(&self) -> Option<TextKey> {
+        // while it saves, nothing edits (a menu's Paste included)
+        if self.busy { return None; }
+        if let Some(c) = self.cust.as_ref() {
+            return match c.focus { CFoc::N => Some(TextKey::N), CFoc::Count => Some(TextKey::Count), CFoc::Until => None };
+        }
+        match self.focus {
+            Foc::Title => Some(TextKey::Title),
+            Foc::Location => Some(TextKey::Location),
+            Foc::Guests if self.guest_tf.focused_token().is_none() => Some(TextKey::Guests),
+            _ => None,
+        }
+    }
+
+    fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
+        let (tr, lr, nr, cr) = (self.hit_rect(&EHit::Title), self.hit_rect(&EHit::Location), self.hit_rect(&EHit::CN), self.hit_rect(&EHit::CCount));
+        let mut v = vec![
+            Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
+            Slot { key: TextKey::Location, field: Field::Framed(&mut self.location), input: &mut self.location_in, r: lr },
+            Slot { key: TextKey::Guests, field: Field::Token(&mut self.guest_tf, self.guest_layout.clone()), input: &mut self.guest_in, r: self.guest_frame },
+        ];
+        if let Some(c) = self.cust.as_deref_mut() {
+            v.push(Slot { key: TextKey::N, field: Field::Framed(&mut c.n), input: &mut c.n_in, r: nr });
+            if c.ends == 2 { v.push(Slot { key: TextKey::Count, field: Field::Framed(&mut c.count), input: &mut c.count_in, r: cr }); }
+        }
+        v
+    }
+
+    fn text_edited(&mut self, k: TextKey) {
+        match k {
+            TextKey::Guests => {
+                self.error = None;
+                if self.guest_tf.text().trim_end().ends_with([',', ';']) { self.add_guest(); }
+                self.refresh_suggestions();
+            }
+            // the repeat's numbers take digits only, pasted or typed
+            TextKey::N | TextKey::Count => {
+                if let Some(c) = self.cust.as_deref_mut() {
+                    let f = if k == TextKey::N { &mut c.n } else { &mut c.count };
+                    let digits: String = f.text().chars().filter(|ch| ch.is_ascii_digit()).collect();
+                    if digits != f.text() { f.field_mut().set_text(&digits); }
+                }
+            }
+            TextKey::Title | TextKey::Location => {}
+        }
+    }
+
+    fn text_menu_open(&self) -> bool {
+        self.title_in.menu_open() || self.location_in.menu_open() || self.guest_in.menu_open()
+            || self.cust.as_ref().is_some_and(|c| c.n_in.menu_open() || c.count_in.menu_open())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,6 +1273,137 @@ mod tests {
     }
 
     fn dt(s: &str) -> NaiveDateTime { crate::recurrence::parse_local(s).unwrap() }
+
+    /// The editor drawn once at 1280 x 800 (its fields' rectangles are known after a draw).
+    fn drawn(e: &mut Editor, gfx: &mut mdshared_ui::gfx::Gfx) {
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let mut p = Painter::new(&mut bmp, gfx, 1.0);
+        e.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 1280.0, 800.0), &crate::ui::metrics::Metrics::DEFAULT, true, NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+    }
+
+    /// Where the title's text has `prefix` before it (half a pixel past that stop).
+    fn title_x(gfx: &mut mdshared_ui::gfx::Gfx, r: Rect, prefix: &str) -> f32 {
+        let mut bmp = mdshared_text::Bitmap::new(4, 4);
+        let mut p = Painter::new(&mut bmp, gfx, 1.0);
+        r.x + field::PAD + p.measure(Face::Semibold, field::TEXT, prefix) + 0.5
+    }
+
+    /// A press and release of the title's input at `x` (the route `FramedField::on_event` takes for
+    /// a press on the text): what it answered, the caret and the selected text.
+    fn press_title(e: &mut Editor, gfx: &mut mdshared_ui::gfx::Gfx, r: Rect, x: f32, mods: Mods, at: std::time::Instant) -> (mdshared_ui::textfield::FieldOutcome, (usize, usize), String) {
+        use crate::ui::textin::Fields;
+        let y = r.cy();
+        let mut slots = e.text_slots();
+        let s = slots.iter_mut().find(|s| s.key == TextKey::Title).unwrap();
+        assert_eq!(s.r, r, "the slot is where the title was drawn");
+        let Field::Framed(f) = &mut s.field else { panic!("a framed field") };
+        let area = f.input_area(s.r, 1.0);
+        let o = s.input.press(f.field_mut(), gfx, area, (x, y), mods, at);
+        s.input.release(f.field_mut(), gfx, area, (x, y), at);
+        (o, f.field().caret(), f.field().selected_text().to_string())
+    }
+
+    #[test]
+    fn the_title_takes_the_pointer_where_it_lands() {
+        use crate::ui::textin::Fields;
+        use mdshared_ui::textfield::FieldOutcome;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        e.set_title("Quarterly planning review");
+        drawn(&mut e, &mut gfx);
+        let r = e.hit_rect(&EHit::Title);
+        assert!(r.w > 100.0, "the title was drawn: {r:?}");
+        let x = title_x(&mut gfx, r, "Quarterly pl");
+        // the page puts a press there on the title, which has the keyboard
+        assert_eq!(e.text_at(x, r.cy()), Some(TextKey::Title));
+        assert_eq!(e.text_focus(), Some(TextKey::Title));
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let none = Mods::default();
+        // a click in the middle of "planning": the caret there (the field had it at the end)
+        assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(0)), (FieldOutcome::Focus, (12, 12), String::new()));
+        // Shift+click later in the text extends the selection from there
+        let x2 = title_x(&mut gfx, r, "Quarterly planning re");
+        assert_eq!(press_title(&mut e, &mut gfx, r, x2, Mods { shift: true, ..none }, ms(2000)).2, "anning re");
+        // a double click selects the word, a third click everything
+        assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(4000)).2, "");
+        assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(4100)).2, "planning");
+        assert_eq!(press_title(&mut e, &mut gfx, r, x, none, ms(4200)).2, "Quarterly planning review");
+    }
+
+    #[test]
+    fn a_right_press_on_a_guest_chip_holds_nothing_and_a_saving_editor_edits_nothing() {
+        use crate::ui::textin::Fields;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "UTC".into(), None);
+        e.add_guest_text("ada@example.org").unwrap();
+        drawn(&mut e, &mut gfx);
+        let (f, lay) = (e.guest_frame, e.guest_layout.clone());
+        // a point on the chip's remove button
+        let at = (0..f.w as i32).flat_map(|i| (0..f.h as i32).map(move |j| (f.x + i as f32, f.y + j as f32)))
+            .find(|&(x, y)| matches!(lay.hit(&e.guest_tf, f, x, y), tokenfield::Hit::Remove(0))).expect("the chip's remove button");
+        assert_eq!(e.text_at(at.0, at.1), Some(TextKey::Guests));
+        // a right press only gives the guests the keyboard: the later release removes nothing
+        e.focus_text(TextKey::Guests);
+        e.release(at.0, at.1);
+        assert_eq!(e.guests.len(), 1, "a right press holds no remove button");
+        assert_eq!(e.text_focus(), Some(TextKey::Guests));
+        // (a left press there does remove it on release, as before)
+        e.press(at.0, at.1, 1);
+        e.release(at.0, at.1);
+        assert!(e.guests.is_empty());
+        // while it saves, no field has the keyboard (Shift+F10 and a menu's Paste reach nothing)
+        e.busy = true;
+        assert_eq!(e.text_focus(), None);
+    }
+
+    #[test]
+    fn leaving_the_page_closes_a_fields_edit_menu() {
+        use crate::ui::textin::{self, Field, Fields};
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        e.set_title("Quarterly planning review");
+        drawn(&mut e, &mut gfx);
+        let r = e.hit_rect(&EHit::Title);
+        {
+            let mut slots = e.text_slots();
+            let s = slots.iter_mut().find(|s| s.key == TextKey::Title).unwrap();
+            let Field::Framed(f) = &mut s.field else { panic!("a framed field") };
+            let area = f.input_area(s.r, 1.0);
+            s.input.secondary_press(f.field_mut(), &mut gfx, area, (r.cx(), r.cy()), std::time::Instant::now());
+        }
+        assert!(e.text_menu_open(), "a right press opened the title's menu");
+        assert!(textin::cancel_inputs(&mut e), "the menu was closed");
+        assert!(!e.text_menu_open());
+    }
+
+    #[test]
+    fn a_dialog_over_the_editor_keeps_the_pointer_off_its_fields() {
+        use crate::ui::textin::Fields;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        drawn(&mut e, &mut gfx);
+        let r = e.hit_rect(&EHit::Title);
+        assert_eq!(e.text_at(r.cx(), r.cy()), Some(TextKey::Title));
+        // the custom repeat dialog: its "every N" box has the keyboard, the title is under it
+        e.open_cust();
+        drawn(&mut e, &mut gfx);
+        assert_eq!(e.text_at(r.cx(), r.cy()), None);
+        assert_eq!(e.text_focus(), Some(TextKey::N));
+        let n = e.hit_rect(&EHit::CN);
+        assert_eq!(e.text_at(n.cx(), n.cy()), Some(TextKey::N));
+        // a pasted word in a number box leaves its digits
+        if let Some(c) = e.cust.as_deref_mut() { c.n.field_mut().set_text("1x2"); }
+        e.text_edited(TextKey::N);
+        assert_eq!(e.cust.as_ref().unwrap().n.text(), "12");
+        // every box has a timer of its own
+        let names: Vec<&str> = e.text_slots().iter().map(|s| s.input.timer()).collect();
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "{names:?}");
+        assert!(!names.contains(&mdshared_ui::textfield::INPUT_TIMER));
+    }
 
     #[test]
     fn an_all_day_event_made_timed_gets_the_local_zone() {

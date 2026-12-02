@@ -234,8 +234,8 @@ impl Page {
     pub fn new() -> Page {
         Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
-            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
-            name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()), suggest_at: 0,
+            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
+            name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
@@ -484,7 +484,7 @@ impl Page {
     fn begin_name(&mut self, what: NameFor) {
         let mut f = FramedField::new().with_placeholder("Group name");
         if let NameFor::Rename(id) = &what { f.field_mut().set_text(&contacts::group_name(id)); f.field_mut().select_all(); }
-        self.name_edit = Some((what, f, FieldInput::new().menu_look(crate::ui::elevation::menu_look())));
+        self.name_edit = Some((what, f, crate::ui::textin::input("mdmail.field.contacts-name")));
         self.kb = Kb::Name;
     }
 
@@ -696,6 +696,39 @@ impl Page {
     }
 
     // ---------------- text boxes ----------------
+
+    /// A host timer of a text box's input (a drag past its ends, its menu's submenu delay). True
+    /// when it was one of theirs.
+    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, name: &str, text: f32) -> bool {
+        if let Mode::Edit(ed) = &mut self.mode {
+            if ed.timer(cx, name, text) { return true; }
+        }
+        if let Some((_, f, i)) = self.name_edit.as_mut() {
+            if f.on_timer(cx, i, self.name_rect, name).taken() { return true; }
+        }
+        if self.group_add.on_timer(cx, &mut self.group_add_input, self.gadd_rect, name).taken() { return true; }
+        self.search.on_timer(cx, &mut self.search_input, self.search_rect, name).taken()
+    }
+
+    /// The view is left: every text box's drag and edit menu end, their timers are cancelled.
+    pub fn text_cancel<M: 'static>(&mut self, cx: &mut Cx<'_, M>) -> bool {
+        let mut any = false;
+        let mut one = |cx: &mut Cx<'_, M>, i: &mut FieldInput| { any |= i.cancel(); let _ = cx.cancel_timer(i.timer()); };
+        one(cx, &mut self.search_input);
+        one(cx, &mut self.group_add_input);
+        if let Some((_, _, i)) = self.name_edit.as_mut() { one(cx, i); }
+        if let Mode::Edit(ed) = &mut self.mode {
+            for inp in ed.inputs.iter_mut() { one(cx, &mut inp.i); }
+            any |= crate::ui::textin::cancel_area(cx, &mut ed.notes);
+        }
+        any
+    }
+
+    /// A text box's edit menu is open (it has the pointer).
+    pub fn text_menu_open(&self) -> bool {
+        self.search_input.menu_open() || self.group_add_input.menu_open() || self.name_edit.as_ref().is_some_and(|(_, _, i)| i.menu_open())
+            || matches!(&self.mode, Mode::Edit(ed) if ed.text_menu_open())
+    }
 
     /// Routes an event to the text boxes (search, the name being typed, the group's add box, the
     /// editor's). True when one took it.

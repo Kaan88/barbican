@@ -26,6 +26,8 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::pane;
 use mdshared_ui::table::{self, Align, Column, HeaderHit, Sort, Table};
 use mdshared_ui::theme::Palette;
+use mdshared_ui::textfield::FieldInput;
+use super::textin::{self, Field, Slot};
 
 /// The measured sizes of the mockups' Files screens (docs/mockups/files-*.html).
 const CAL_H: f32 = 52.0;
@@ -171,6 +173,8 @@ pub struct Page {
     /// Pick mode: the files ticked (keys), across folders.
     pub picked: Vec<String>,
     pub edit: Option<Edit>,
+    /// The pointer's editing of the name being typed (`ui::textin`).
+    edit_in: FieldInput,
     /// Moving a node: (its key, the folders it can go to as (key, label)).
     pub moving: Option<(String, Vec<(String, String)>)>,
     /// Shown instead of the rows: no file storage, loading, a failed load.
@@ -232,7 +236,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -405,6 +409,7 @@ impl Page {
         field.field_mut().set_text(text);
         field.field_mut().select_all();
         self.moving = None;
+        self.edit_in.cancel();
         self.edit = Some(Edit { rename, field });
     }
 
@@ -513,10 +518,8 @@ impl Page {
             Some(Hit::Check(i)) if self.pick => { self.sel = Some(i); self.toggle_pick(i); Act::Redraw }
             // the browse list's check box is the selection (the actions are on one item)
             Some(Hit::Check(i)) => { self.confirm = None; self.sel = if self.sel == Some(i) { None } else { Some(i) }; Act::Redraw }
-            Some(Hit::Field) => {
-                if let Some(e) = self.edit.as_mut() { e.field.field_mut().select_all(); }
-                Act::Redraw
-            }
+            // the name's own input puts the caret where the press is (`ui::textin`)
+            Some(Hit::Field) => Act::Redraw,
             Some(_) => Act::Redraw,
             None => Act::None,
         }
@@ -1364,6 +1367,29 @@ pub fn quota_line(q: Option<(u64, u64)>) -> Option<String> {
     q.map(|_| if frac < 0.0 { text } else { format!("{text} used ({:.0}%)", frac * 100.0) })
 }
 
+impl textin::Fields for Page {
+    /// One field: the name being typed.
+    type Key = ();
+
+    fn text_at(&self, x: f32, y: f32) -> Option<()> {
+        (self.edit.is_some() && self.confirm.is_none() && self.moving.is_none() && self.hit(x, y) == Some(Hit::Field)).then_some(())
+    }
+
+    fn text_focus(&self) -> Option<()> { self.edit.as_ref().map(|_| ()) }
+
+    fn text_slots(&mut self) -> Vec<Slot<'_, ()>> {
+        let r = self.hits.iter().rev().find(|(h, _)| *h == Hit::Field).map(|(_, r)| *r).unwrap_or_default();
+        match self.edit.as_mut() {
+            Some(e) => vec![Slot { key: (), field: Field::Framed(&mut e.field), input: &mut self.edit_in, r }],
+            None => vec![],
+        }
+    }
+
+    fn text_edited(&mut self, _: ()) {}
+
+    fn text_menu_open(&self) -> bool { self.edit.is_some() && self.edit_in.menu_open() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1376,6 +1402,43 @@ mod tests {
             json!({"id": "f2", "parentId": null, "name": "notes.txt", "@type": "File", "blobId": "b2", "size": 10, "mediaType": "text/plain"}),
         ];
         files::install(nodes, "A");
+    }
+
+    #[test]
+    fn a_press_on_the_name_puts_the_caret_there_instead_of_selecting_it_all() {
+        use crate::ui::textin::{Field, Fields};
+        use mdshared_ui::textfield::FieldOutcome;
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        p.start_edit(None, "Quarterly reports");
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        {
+            let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 40.0, 240.0, 760.0), Rect::new(240.0, 40.0, 1040.0, 760.0), &Metrics::DEFAULT, true);
+        }
+        let r = p.hits.iter().find(|(h, _)| *h == Hit::Field).map(|(_, r)| *r).expect("the name was drawn");
+        let x = {
+            let mut bmp = mdshared_text::Bitmap::new(4, 4);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            r.x + field::PAD + pt.measure(Face::Ui, field::TEXT, "Quarterly rep") + 0.5
+        };
+        assert_eq!(p.text_at(x, r.cy()), Some(()));
+        // the page's own press no longer selects the whole name; its input puts the caret there
+        assert_eq!(p.press(x, r.cy(), 1), Act::Redraw);
+        {
+            let mut slots = p.text_slots();
+            let s = &mut slots[0];
+            let Field::Framed(f) = &mut s.field else { panic!("a framed field") };
+            let area = f.input_area(s.r, 1.0);
+            assert_eq!(s.input.press(f.field_mut(), &mut gfx, area, (x, r.cy()), Mods::default(), std::time::Instant::now()), FieldOutcome::Focus);
+            assert_eq!(f.field().caret(), (13, 13));
+            assert!(!f.field().has_selection());
+        }
+        // the confirm row over the list keeps the pointer off it
+        p.confirm = Some("x".into());
+        assert_eq!(p.text_at(x, r.cy()), None);
     }
 
     #[test]
