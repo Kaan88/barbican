@@ -68,7 +68,6 @@ fn form_style(pal: Option<&Palette>) -> Style {
 fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
         "textarea" => lines_preview(&r.text, &r.desc),
-        "value" if !r.text.is_empty() => r.desc.clone(),
         "button" | "meter" => r.desc.clone(),
         _ => String::new(),
     }
@@ -160,7 +159,12 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
     all.into_iter().filter(|t| store || !matches!(t.id.as_str(), "ai" | "admin")).collect()
 }
 
-/// A settings row as the form's row; `id` is its index in the page.
+/// The id bit of a note row and of a read-only value row (`form_row`): ids no control row has.
+pub const NOTE_ID: u32 = 1 << 20;
+pub const VALUE_ID: u32 = 1 << 21;
+
+/// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
+/// for a note or a read-only value).
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
         "section" | "empty" => Row::header(r.label.clone()),
@@ -179,9 +183,13 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // and Primary pill are drawn over its control by the page (`Page::draw_identities`)
         "identity" => Row::toggle(id, r.label.clone(), false).help(r.desc.clone()),
         "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
-        // a read-only value (the account's address): its text on the button, which does nothing
-        "value" if !r.text.is_empty() => Row::action(id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
-        "value" => Row::header(r.label.clone()),
+        // a read-only value (the account's address): the label and its text, muted, no control
+        // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
+        // server", `Form::show_as_note`). Their ids are their own (`VALUE_ID`, `NOTE_ID`): the
+        // form keeps a mark by id through `set_rows` and has no way to take one off, so a control
+        // row that takes the place of a value (the server's rows coming in) is never read-only
+        "value" if !r.text.is_empty() => Row::text(VALUE_ID | id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
+        "value" => Row::text(NOTE_ID | id, r.label.clone(), String::new()),
         // a usage meter (Account > Storage usage): a row with its help line, its bar drawn over
         // the control by the page (`Page::draw_meters`, the mockups' `.progress`)
         "meter" => Row::action(id, r.label.clone(), "").help(r.desc.clone()),
@@ -462,6 +470,10 @@ impl Page {
             if row.kind == "empty" {
                 // Reserve a heading and description's height, without a focusable control.
                 self.form.describe_group(&row.label, " ");
+            }
+            // a read-only value and a note (toolkit Form row marks)
+            if row.kind == "value" {
+                if row.text.is_empty() { self.form.show_as_note(NOTE_ID | r as u32); } else { self.form.show_as_value(VALUE_ID | r as u32); }
             }
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
@@ -1333,6 +1345,12 @@ mod tests {
         let demo = offline_rows("security").unwrap();
         let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
         assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
+        // drawn as read-only values (Form row marks): no control, so no keyboard stop and no press
+        let mut q = Page::new(false, settings::Account { email: String::new(), server: String::new(), auth: String::new() });
+        assert!(q.open_id("privacy"));
+        let values: Vec<u32> = q.form.rows().iter().filter_map(|r| match r { Row::Text { id, .. } if id & VALUE_ID != 0 => Some(*id), _ => None }).collect();
+        assert!(!values.is_empty(), "the offline rows are values");
+        for id in values { assert!(!q.form.focus_row(id), "a value row takes no keyboard"); }
         assert!(offline_rows("general").is_none());
     }
 
@@ -1420,6 +1438,10 @@ b@x.org
         assert!(matches!(form_row(3, &r("password")), Some(Row::Text { secret: true, .. })));
         assert!(matches!(form_row(4, &r("textarea")), Some(Row::Action { .. })));
         assert!(form_row(5, &r("mystery")).is_none());
+        // a read-only value and a note: text rows with ids of their own, marked by `decorate`
+        let v = SettingRow { text: "robin@example.com".into(), ..r("value") };
+        assert!(matches!(form_row(7, &v), Some(Row::Text { id, secret: false, .. }) if id == VALUE_ID | 7));
+        assert!(matches!(form_row(8, &r("value")), Some(Row::Text { id, .. }) if id == NOTE_ID | 8));
         let empty = SettingRow { kind: "select".into(), ..Default::default() };
         assert!(form_row(6, &empty).is_none());
     }
