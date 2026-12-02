@@ -181,6 +181,7 @@ pub struct Page {
     pub skel: Option<f32>,
     /// The quota line, when the server reports one.
     pub quota: Option<String>,
+    pub separate_quota: bool,
     /// A running job ("Uploading…").
     pub busy: Option<String>,
     pub hover: Option<Hit>,
@@ -231,7 +232,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, confirm: None, move_at: 0 }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -1265,14 +1266,14 @@ impl Page {
         }
         p.restore(clip);
         // the storage meter
-        if let (Some(meter), Some((used, total))) = (s.meter, self.meter) {
+        if let (Some(meter), Some(quota)) = (s.meter, self.meter) {
             let bar = layout::meter_bar(meter);
             let ty = bar.y - 6.0 - 9.0;
-            let text = if total > 0 { format!("{} of {}", crate::quota::format_file_size(used), crate::quota::format_file_size(total)) } else { format!("{} used", crate::quota::format_file_size(used)) };
-            p.text(Face::Ui, 12.0, meter.x, ty, "Storage", pal.muted, 60.0);
+            let (text, frac) = crate::glance::quota_meter(Some(quota));
+            let label = if self.separate_quota { "Files storage" } else { "Storage" };
+            p.text(Face::Ui, 12.0, meter.x, ty, label, pal.muted, 85.0);
             p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
-            if total > 0 {
-                let frac = (used as f32 / total as f32).clamp(0.0, 1.0);
+            if frac >= 0.0 {
                 p.rbox(bar, 2.0, mix(pal.line, pal.text, 0.18));
                 if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
             }
@@ -1356,12 +1357,8 @@ pub fn file_icon(name: &str) -> &'static str {
 /// The quota line (Bulwark storage line): "1.2 GB of 5 GB used", or what is used when there is
 /// no limit. None: the server reports none.
 pub fn quota_line(q: Option<(u64, u64)>) -> Option<String> {
-    let (used, total) = q?;
-    let u = crate::quota::format_file_size(used);
-    Some(if total == 0 { format!("{u} used") } else {
-        let pct = ((used as f64 / total as f64) * 100.0).round().min(100.0) as u32;
-        format!("{u} of {} used ({pct}%)", crate::quota::format_file_size(total))
-    })
+    let (text, frac) = crate::glance::quota_meter(q);
+    q.map(|_| if frac < 0.0 { text } else { format!("{text} used ({:.0}%)", frac * 100.0) })
 }
 
 #[cfg(test)]
@@ -1588,6 +1585,7 @@ mod tests {
         assert_eq!(quota_line(None), None);
         assert!(quota_line(Some((5, 0))).unwrap().ends_with(" used"));
         assert!(quota_line(Some((1, 4))).unwrap().ends_with("(25%)"));
+        assert_eq!(quota_line(Some((2_100_000_000, 10_000_000_000))).as_deref(), Some("2.1 GB of 10 GB used (21%)"));
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub(super) struct FilesUi {
     quota: Option<String>,
     /// The drive's (used, total) for the sidebar's meter.
     quota_raw: Option<(u64, u64)>,
+    separate_quota: bool,
     /// A reload was asked for while one ran.
     again: bool,
 }
@@ -120,8 +121,12 @@ impl Shell {
                                 Ok(l) => { files::store(l); sh.files.loaded = true; sh.files.error = None; }
                                 Err(e) => sh.files.error = Some(e),
                             }
-                            sh.files.quota = files_page::quota_line(quota);
-                            sh.files.quota_raw = quota;
+                            sh.files.quota_raw = quota.map(|(amount, _)| amount);
+                            sh.files.separate_quota = quota.is_some_and(|(_, separate)| separate);
+                            sh.files.quota = quota.and_then(|(amount, separate)| {
+                                let line = files_page::quota_line(Some(amount))?;
+                                Some(if separate { format!("Files storage: {line}") } else { line })
+                            });
                             sh.files_refresh();
                             if std::mem::take(&mut sh.files.again) { sh.files_load(true); }
                             cx.request_redraw_all();
@@ -150,6 +155,7 @@ impl Shell {
             p.loading = loading;
             p.quota = quota.clone();
             p.meter = raw;
+            p.separate_quota = self.files.separate_quota;
             p.refresh();
         }
     }
