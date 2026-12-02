@@ -8,6 +8,7 @@
 
 pub mod editor;
 
+use crate::ui::textin::UndoPass;
 use super::icons;
 use super::layout;
 use super::skeleton;
@@ -21,6 +22,7 @@ use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::link;
 use mdshared_ui::pane;
 use mdshared_ui::picture::Picture;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
@@ -235,8 +237,8 @@ impl Page {
     pub fn new() -> Page {
         Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
-            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
-            name_edit: None, group_add: FramedField::new().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
+            search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
+            name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
@@ -483,7 +485,7 @@ impl Page {
     pub fn begin_group(&mut self) { self.begin_name(NameFor::NewGroup); }
 
     fn begin_name(&mut self, what: NameFor) {
-        let mut f = FramedField::new().with_placeholder("Group name");
+        let mut f = FramedField::new().with_undo().with_placeholder("Group name");
         if let NameFor::Rename(id) = &what { f.field_mut().set_text(&contacts::group_name(id)); f.field_mut().select_all(); }
         self.name_edit = Some((what, f, crate::ui::textin::input("mdmail.field.contacts-name")));
         self.kb = Kb::Name;
@@ -739,7 +741,7 @@ impl Page {
         }
         if let Some((_, f, i)) = self.name_edit.as_mut() {
             let r = self.name_rect;
-            match f.on_event(cx, i, r, keyed && self.kb == Kb::Name, event) {
+            match f.on_event_pass(cx, i, r, keyed && self.kb == Kb::Name, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Name; cx.request_redraw_all(); return true; }
                 o if o.taken() => return true,
                 _ => {}
@@ -747,7 +749,7 @@ impl Page {
         }
         if self.gdata.is_some() {
             let r = self.gadd_rect;
-            match self.group_add.on_event(cx, &mut self.group_add_input, r, keyed && self.kb == Kb::GroupAdd, event) {
+            match self.group_add.on_event_pass(cx, &mut self.group_add_input, r, keyed && self.kb == Kb::GroupAdd, event) {
                 FieldOutcome::Focus => { self.kb = Kb::GroupAdd; cx.request_redraw_all(); return true; }
                 FieldOutcome::Edited => { self.suggest_at = 0; return true; }
                 o if o.taken() => return true,
@@ -756,7 +758,7 @@ impl Page {
         }
         if !self.editing() {
             let r = self.search_rect;
-            match self.search.on_event(cx, &mut self.search_input, r, keyed && self.kb == Kb::Search, event) {
+            match self.search.on_event_pass(cx, &mut self.search_input, r, keyed && self.kb == Kb::Search, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Search; cx.request_redraw_all(); return true; }
                 FieldOutcome::Edited => {
                     let q = self.search.text().to_string();
@@ -903,9 +905,9 @@ impl Page {
         }
         // the inputs' menus, over everything
         let win = r;
-        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, win);
-        if let Some((_, _, i)) = self.name_edit.as_mut() { crate::ui::elevation::draw_field_menu(i, p, &pal, win); }
-        crate::ui::elevation::draw_field_menu(&mut self.group_add_input, p, &pal, win);
+        self.search_input.draw_menu(p, &pal, win);
+        if let Some((_, _, i)) = self.name_edit.as_mut() { i.draw_menu(p, &pal, win); }
+        self.group_add_input.draw_menu(p, &pal, win);
     }
 
     fn look(&self, h: Hit) -> button::Look { button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() } }
@@ -1236,9 +1238,15 @@ impl Page {
             let clickable = l.act == "mail" || l.act == "url";
             let copy = matches!(l.act.as_str(), "mail" | "tel");
             let vw = rr.right() - tx - if copy { 38.0 } else { 14.0 };
-            let vc = if clickable && self.hover == Some(Hit::WriteLine(i)) { pal.text } else if clickable { pal.accent } else { ink };
-            for (j, line) in l.value.lines().enumerate() {
-                p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, vc, vw);
+            if clickable {
+                // an address or a site: the toolkit's link (the accent, underlined under the
+                // pointer, deeper while pressed: the mockups' `.link`), one line
+                let look = link::Look { hovered: self.hover == Some(Hit::WriteLine(i)), pressed: self.pressed == Some(Hit::WriteLine(i)), ..Default::default() };
+                link::draw_link(p, &pal, Rect::new(tx, rr.y + 17.0 - link::LINK_H / 2.0, vw.max(0.0), link::LINK_H), l.value.lines().next().unwrap_or(""), look);
+            } else {
+                for (j, line) in l.value.lines().enumerate() {
+                    p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, ink, vw);
+                }
             }
             if l.section == "DATES" && !l.label.is_empty() { p.text_right(Face::Ui, small, rr.right() - 14.0, rr.y + 17.0, &l.label, pal.muted); }
             if clickable { self.hits.push((Hit::WriteLine(i), Rect::new(tx, rr.y + 4.0, vw, 26.0))); }

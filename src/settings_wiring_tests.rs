@@ -426,6 +426,8 @@ fn cal_picture(s: &Settings, view: crate::ui::calendar_page::View, act: CalDo) -
 /// here, and so does a new row nobody has given a case.
 #[test]
 fn every_calendar_view_row_changes_the_calendar_page() {
+    // the pictures compared are drawn at one shadow scale: no shadow test changes it meanwhile
+    let _scale = crate::ui::elevation::scale_lock::hold();
     use crate::ui::calendar_page::View;
     // the row, its changed value, other rows it needs (set on both sides), the view, the doing
     let cases: Vec<(&str, Value, Vec<(&str, Value)>, View, CalDo)> = vec![

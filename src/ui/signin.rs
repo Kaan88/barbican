@@ -102,7 +102,10 @@ pub fn server_for(server: &str, email: &str) -> Option<String> {
 impl SignIn {
     /// A form with the last server and user filled in (`login.txt`, as the old form had).
     pub fn new(server: &str, user: &str) -> SignIn {
-        let mk = |ph: &str, timer: &'static str| (FramedField::new().with_placeholder(ph), crate::ui::textin::input(timer));
+        // undo in every field: the toolkit keeps none for a secret field (the hidden password
+        // records nothing, undo and redo do nothing and Ctrl+Z goes on to the window), and hiding
+        // the password again forgets what was typed while it showed (toolkit #194)
+        let mk = |ph: &str, timer: &'static str| (FramedField::new().with_undo().with_placeholder(ph), crate::ui::textin::input(timer));
         let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("Found from your email", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password"), mk("6-digit code", "mdmail.field.signin-code")];
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
@@ -394,6 +397,37 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
 
 #[cfg(test)]
 mod tests {
+    /// Every field has undo; the password's is inert while hidden (nothing recorded, Ctrl+Z goes
+    /// on to the window), and a password shown, typed in and hidden again cannot be taken back to
+    /// an older value after it is shown again: hiding forgets the history (toolkit #194).
+    #[test]
+    fn the_hidden_password_keeps_no_undo_and_hiding_forgets_it() {
+        use crate::ui::textin::{idle_undo_key, UndoPass};
+        use mdshared_ui::keys::{KeyName, Mods};
+        let mut f = SignIn::new("", "");
+        for x in Field::ALL { assert!(f.fields[x as usize].0.field().has_undo(), "{x:?}"); }
+        let pw = Field::Password as usize;
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let typed = |f: &mut SignIn, t: &str| for c in t.chars() { f.fields[pw].0.key_pass(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); };
+        // hidden: typing records nothing, Ctrl+Z is not the field's
+        typed(&mut f, "old");
+        assert!(!f.fields[pw].0.field().can_undo());
+        assert!(idle_undo_key(f.fields[pw].0.field(), &KeyName::Char('z'), ctrl));
+        assert_eq!(f.fields[pw].0.key_pass(&KeyName::Char('z'), ctrl, None), mdshared_ui::controls::field::Outcome::Unused);
+        assert_eq!(f.text(Field::Password), "old");
+        // shown: typing is a step
+        f.toggle_password();
+        typed(&mut f, "new");
+        assert!(f.fields[pw].0.field().can_undo());
+        // hidden again: forgotten, and still forgotten when shown once more
+        f.toggle_password();
+        assert!(!f.fields[pw].0.field().can_undo() && !f.fields[pw].0.field().can_redo());
+        f.toggle_password();
+        assert!(!f.fields[pw].0.field().can_undo(), "no older value to go back to");
+        assert_eq!(f.fields[pw].0.key_pass(&KeyName::Char('z'), ctrl, None), mdshared_ui::controls::field::Outcome::Unused);
+        assert_eq!(f.text(Field::Password), "oldnew");
+    }
+
     use super::*;
 
     /// A transport that answers without a server: the password "right" signs in.
