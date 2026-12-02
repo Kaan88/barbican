@@ -895,7 +895,6 @@ impl Shell {
         true
     }
 
-    /// The tag flyout's colour dots, over the ring each tag row has as its icon.
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
         let ids = std::mem::take(&mut self.rx.menu_for);
