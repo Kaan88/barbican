@@ -2472,6 +2472,8 @@ impl Shell {
             "search": self.search.text(),
             "focus": self.focus.focused().map(|f| format!("{f:?}")),
             "menu": self.menu.is_some(),
+            // a popup has the pointer (a dialog, a menu, a text box's edit menu): nothing under it lights
+            "field_menu": self.popups().field_menu,
             "overlay": if self.ov.pal.is_some() { "palette" } else if self.ov.sheet.is_some() { "sheet" } else if self.ov.centre.is_some() { "centre" } else { "" },
             "bell_unread": self.bell_unread(),
             "timers": super::timers::Timer::ALL.iter().filter(|t| self.timers.is_armed(**t)).map(|t| t.name()).collect::<Vec<_>>(),
