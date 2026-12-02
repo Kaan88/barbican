@@ -46,6 +46,10 @@ pub enum Cmd {
     Compose(Kind),
     Mail(String),
     Move,
+    CopyAccount,
+    CopyFolders(crate::copymsg::Place),
+    CopyTo(crate::copymsg::Dest),
+    CopyLoading(u64),
     Tag,
     /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
     ManageTags,
@@ -104,6 +108,7 @@ pub struct Rx {
     pub web_focus: bool,
     /// The messages the open mail menu acts on.
     pub menu_for: Vec<String>,
+    pub copy_anchor: (f32, f32),
     pub place: Option<Place>,
     /// The picker's row under the pointer.
     pub hover_pick: Option<usize>,
@@ -908,6 +913,9 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
+        if self.has_copy_targets(ids) {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep().into());
+        }
         Some(items)
     }
 
@@ -931,6 +939,9 @@ impl Shell {
         if self.reader.conv.is_some() {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
+        }
+        if self.has_copy_targets(&ids) {
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep());
         }
         let mut m = Menu::new(items, at.0, at.1, true).access_keys(true).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
@@ -1040,6 +1051,10 @@ impl Shell {
             }
             Cmd::Mail(a) => self.act(cx, ids, &a),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
+            Cmd::CopyAccount => self.copy_account_menu(cx, ids),
+            Cmd::CopyFolders(place) => self.copy_folder_menu(cx, ids, place),
+            Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),
+            Cmd::CopyLoading(_) => {}
             Cmd::ManageTags => {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }

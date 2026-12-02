@@ -1,0 +1,11 @@
+mock = "mail-folder-actions"
+theme = "dark"
+steps = ["open 0", "fask preview-export", "drag-state ?? Cancel"]
+
+[[probe]]
+id = "F.after-export-cancel"
+kind = "present"
+rect = [595, 420, 725, 479]
+token = "--accent"
+ctol = 3
+min = 120

@@ -29,6 +29,9 @@ mod tips;
 mod toasts;
 mod undoing;
 mod folder_menu;
+mod folder_settings;
+mod mail_transfer;
+mod copy_account;
 mod textboxes;
 mod thread_web;
 
@@ -82,6 +85,7 @@ fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fid {
     EmptyAction,
+    TransferCancel,
     GTitle, GRail, GSide, GList, GReader, GSign,
     Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
     /// A part of the sign-in form.
@@ -735,6 +739,7 @@ impl Shell {
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         self.fm.ask = None;
+        self.cancel_folder_drag();
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader.clear(0);
@@ -1674,6 +1679,7 @@ impl Shell {
         self.tip_hide();
         self.drop_hover(cx);
         self.pressed = None;
+        self.cancel_folder_drag();
         self.reader.release();
         if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
         cx.request_redraw_all();
@@ -1775,17 +1781,22 @@ impl Shell {
     }
 
     /// A press on tree row `i`: a section or the chevron folds, a folder opens.
-    fn press_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize, x: f32, clicks: u32) {
+    fn press_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize, x: f32, y: f32, clicks: u32) {
         let Some(row) = self.tree.outline.visible().get(i).cloned() else { return };
         let area = self.side_parts(self.frame(cx).side).tree;
         let chev = if top_system(&row) { tail_chevron(area, &self.m) } else { Rect::new(area.x + 6.0 + (row.depth.max(1) - 1) as f32 * self.m.indent, 0.0, 20.0, 1.0) };
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
+        if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
             Key::Section(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
         }
+        self.finish_tree_press(cx);
+    }
+
+    fn finish_tree_press(&mut self, cx: &mut Cx<'_, Msg>) {
         self.follow_selection(cx);
         self.focus.focus(Fid::Tree);
         self.focus.pointer_used();
@@ -1820,6 +1831,9 @@ impl Shell {
     }
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
+        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount)) {
+            self.rx.copy_anchor = self.menu.as_ref().map(|m| (m.rect().x, m.rect().y)).unwrap_or(self.pointer);
+        }
         self.menu = None;
         // one of the message's actions from the body's menu: that menu is done (`window/body_ctx.rs`)
         self.body_other_pick(&a);
@@ -1876,6 +1890,7 @@ impl Shell {
             Some(KeyName::Down) => m.step(true),
             Some(KeyName::Up) => m.step(false),
             Some(KeyName::Escape) | Some(KeyName::Tab) => self.menu = None,
+            Some(KeyName::Enter | KeyName::Space | KeyName::Char(_)) if k.repeat => {}
             Some(KeyName::Enter) | Some(KeyName::Space) => {
                 if let Some((a, keep)) = m.activate() {
                     if keep { self.menu_keep(cx, a); } else { self.menu_chose(cx, a); }
@@ -2700,6 +2715,7 @@ impl Shell {
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
+        if self.fm.transfer.as_ref().is_some_and(|job| job.cancellable()) { f.add_in_group(Fid::GReader, Fid::TransferCancel); }
         f.end_frame();
     }
 
@@ -2895,6 +2911,7 @@ impl Shell {
             }
             // carried mail over it: the drop target lights up (the toolkit's fade)
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
+            self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
                 p.rbox_a(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
@@ -3221,6 +3238,19 @@ fn folder_icon(code: &str) -> &'static str {
         "\u{E74D}" => icons::DELETE,
         "\u{E787}" => icons::CLOCK,
         "\u{E734}" => icons::STAR,
+        "\u{EB51}" => icons::HEART,
+        "\u{E8A4}" => mdshared_ui::glyph::BOOKMARK,
+        "\u{E8EC}" => icons::TAG,
+        "\u{E7C1}" => icons::FLAG,
+        "\u{E821}" => icons::BRIEFCASE,
+        "\u{E716}" => icons::PEOPLE,
+        "\u{EA8F}" => icons::BELL,
+        "\u{E945}" => icons::LIGHTNING,
+        "\u{E774}" => icons::GLOBE,
+        "\u{E72E}" => icons::LOCK,
+        "\u{E7B3}" => icons::EYE,
+        "\u{E8BD}" => icons::MESSAGE,
+        "\u{E119}" => icons::MAIL,
         _ => icons::FOLDER,
     }
 }
@@ -3340,6 +3370,10 @@ impl App for Shell {
         // the window) goes past every other handler to the window's own below
         let composer_modal = self.composer_modal();
         if composer_modal && self.warn_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && self.transfer_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -3467,7 +3501,7 @@ impl App for Shell {
                     Some(Target::SideGrip) => { self.side.press(body, Axis::Horizontal, x, y); }
                     Some(Target::ListGrip) if clicks == 2 => { self.list.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
                     Some(Target::ListGrip) => { self.list.press(f.content, Axis::Horizontal, x, y); }
-                    Some(Target::TreeRow(i)) => self.press_row(cx, i, x, clicks),
+                    Some(Target::TreeRow(i)) => self.press_row(cx, i, x, y, clicks),
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete)))
                         if clicks > 1 && mail::permanent_delete_armed() => { self.pressed = None; }
@@ -3493,6 +3527,9 @@ impl App for Shell {
             Event::Press { x, y, button: Button::Right, .. } => {
                 match self.target(cx, x, y) {
                     Some(Target::TreeRow(i)) => self.tree_menu(cx, i, (x, y)),
+                    Some(Target::Strip(i)) => {
+                        if let Some(key) = self.tree.strip().get(i).cloned() { self.tree_menu_key(cx, key, (x, y)); }
+                    }
                     // the row is targeted for the menu (alone, when it is not in the selection):
                     // the selection and the reader stay as they are
                     Some(Target::ListRow(r)) => {
@@ -3733,6 +3770,7 @@ impl App for Shell {
         self.sync_toasts(cx);
         let toast_page = self.toast_page(&f, w, h);
         self.draw_toasts(p, cx.anim(), toast_page);
+        self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
         self.draw_tip(p, w, h);

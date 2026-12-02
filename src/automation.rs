@@ -27,8 +27,14 @@ thread_local! {
 /// Files for a file-open picker: the paths queued by the `pick` command when automation is on,
 /// otherwise the native dialog.
 pub fn pick_files() -> Option<Vec<std::path::PathBuf>> {
+    pick_filtered_files("", &[])
+}
+
+pub fn pick_filtered_files(filter: &str, exts: &[&str]) -> Option<Vec<std::path::PathBuf>> {
     if enabled() { return PICK.with(|p| p.borrow_mut().take()); }
-    rfd::FileDialog::new().pick_files()
+    let mut d = rfd::FileDialog::new();
+    if !exts.is_empty() { d = d.add_filter(filter, exts); }
+    d.pick_files()
 }
 
 /// A save-as path: the one queued by the `save`/`savepick` command when automation is on

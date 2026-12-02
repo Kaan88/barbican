@@ -1,0 +1,11 @@
+mock = "mail-folder-actions"
+theme = "dark"
+steps = ["settings open", "settings tab folders", "fask preview-retention-role", "drag-state ?? Cancel"]
+
+[[probe]]
+id = "F.role-retention-cancel"
+kind = "present"
+rect = [485, 433, 843, 520]
+token = "--accent"
+ctol = 3
+min = 120

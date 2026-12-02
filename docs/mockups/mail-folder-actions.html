@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<meta charset="utf-8">
+<title>Mail: folder actions</title>
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+  .win { position: relative; }
+  .back { position: absolute; top: -56px; left: -24px; width: calc(100% + 48px); height: calc(100% + 56px); border: 0; }
+  .menu { z-index: 2; }
+  .drop { position: absolute; left: 96px; top: 450px; width: 170px; height: 2px; background: var(--accent); }
+  .role-content { position: absolute; inset: 41px 0 0 284px; overflow: hidden; background: var(--page); padding: 18px 28px; }
+  .role-content h1 { margin: 0; font-size: 28px; }
+  .role-content h3 { margin: 18px 0 3px; }
+  .role-content p { margin: 4px 0 12px; }
+  .role-content .set-card { width: 820px; }
+  .role-content .set-row { height: 39px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid var(--line); }
+  .role-content .set-row:last-child { border: 0; }
+  .role-content .btn { min-width: 70px; }
+  .ask-scrim { position: absolute; inset: 0; background: rgb(0 0 0 / 45%); display: grid; place-items: center; }
+  [data-theme="light"] .ask-scrim { background: rgb(0 0 0 / 28%); }
+  .ask-card { width: 420px; background: var(--popup); border: 1px solid var(--popup-line); border-radius: 12px; box-shadow: var(--shadow-dialog); }
+  .ask-card .body { min-height: 116px; padding: 20px 24px; }
+  .ask-card.single .body { min-height: 96px; }
+  .ask-card h3 { margin: 0 0 10px; font-size: 17px; }
+  .ask-card footer { display: flex; gap: 8px; justify-content: flex-end; border-top: 1px solid var(--line); padding: 14px 16px; }
+  .ask-card .focused { outline: 2px solid var(--accent); }
+  .transfer { position: absolute; top: 64px; right: 24px; width: 340px; padding: 12px; box-sizing: border-box; background: var(--popup); border: 1px solid var(--popup-line); border-radius: 8px; box-shadow: var(--shadow-dialog); }
+  .transfer .summary { display: flex; justify-content: space-between; align-items: center; }
+  .transfer .track { height: 4px; margin-top: 10px; border-radius: 2px; background: var(--line); }
+  .transfer .track span { display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--accent); }
+</style>
+<div class="mk"><a href="index.html">&larr; All mockups</a><span class="mk-t">Mail: folder actions</span></div>
+<div class="stage"><div class="win" id="win">
+  <iframe class="back" title="Mail window" scrolling="no"></iframe>
+  <div id="layer"></div>
+</div></div>
+<script>
+const dark = location.hash.includes("dark");
+document.documentElement.dataset.theme = dark ? "dark" : "light";
+const scene = location.search;
+const frame = document.querySelector(".back");
+frame.src = `mail-3pane.html#${dark ? "dark" : "light"}`;
+const row = (label, icon, cls = "") =>
+  `<div class="mi ${cls}"><span class="lead"><i class="ic ic-${icon}"></i></span><span>${label}</span></div>`;
+const sep = '<div class="msep"></div>';
+const menu = (x, y, w, rows) => `<div class="menu" style="left:${x}px;top:${y}px;min-width:${w}px">${rows}</div>`;
+let layer;
+const setRow = (label, value) => `<div class="set-row">${label}<span class="btn sm">${value}</span></div>`;
+if (/settings|icon|counter|role/.test(scene)) {
+  frame.src = `settings-shell.html#${dark ? "dark" : "light"}`;
+  layer = `<div class="role-content"><h1>Folders</h1><p class="muted">Your folders, and messages deleted for good that the server can still put back.</p>
+    <h3>Standard folder roles</h3><p class="muted">Choose the folder that serves each role.</p><div class="set-card">
+    ${["Inbox", "Drafts", "Sent", "Trash", "Spam", "Archive"].map(x => setRow(x, x)).join("")}</div>
+    <h3>Your folders</h3><p class="muted">Create, rename and delete your folders.</p><div class="set-card">
+    ${setRow("New folder", " ")}${setRow("", "Create")}${setRow("Archive", "Archive")}
+    ${setRow("Subscription", "Unsubscribe")}${setRow("Folder icon", "Default icon")}${setRow("Counter", "Default")}</div></div>`;
+  if (scene.includes("icon")) {
+    const entries = [["Folder", "folder"], ["Star", "star"], ["Heart", "heart"], ["Bookmark", "pin"],
+      ["Tag", "tag"], ["Flag", "flag"], ["Briefcase", "folder"], ["Users", "contacts"], ["Bell", "bell"],
+      ["Zap", "bolt"], ["Globe", "globe"], ["Lock", "lock"], ["Eye", "eye"], ["MessageSquare", "mail"],
+      ["Mail", "mail"], ["Inbox", "inbox"], ["Archive", "archive"], ["FileText", "doc"]];
+    layer += menu(748, 118, 200, row("Default icon", "folder") + entries.map(([n, i]) => row(n, i)).join(""));
+  } else if (scene.includes("counter")) {
+    layer += menu(748, 470, 200, ["Default", "Unread only", "Unread and total", "No counter"].map(x => row(x, "list")).join(""));
+  } else if (scene.includes("role-retention")) {
+    layer += `<div class="ask-scrim"><div class="ask-card"><div class="body">
+      <h3>Change folder role?</h3><span>Replace the Archive role with Trash here.<br>The previous Trash folder will lose that role.<br>
+      Trash retention will turn off.<br>If re-enabled, messages in that folder will be<br>deleted after 30 days.</span></div>
+      <footer><span class="btn focused">Cancel</span><span class="btn">Change role</span></footer></div></div>`;
+  } else if (scene.includes("role-confirm")) {
+    layer += `<div class="ask-scrim"><div class="ask-card"><div class="body">
+      <h3>Change folder role?</h3><span>Move the Inbox role here.<br>The previous Inbox folder will lose that role.</span></div>
+      <footer><span class="btn focused">Cancel</span><span class="btn">Change role</span></footer></div></div>`;
+  }
+} else if (scene.includes("progress")) {
+  const text = scene.includes("import") ? "Importing · 8 messages processed (40%)"
+    : scene.includes("copy") ? "Copying · 8 of 20 messages processed" : "Exporting · 8 of 20 messages processed";
+  layer = `<div class="transfer"><div class="summary"><span>${text}</span><span class="btn sm">Cancel</span></div>
+    <div class="track"><span></span></div></div>`;
+} else if (scene.includes("copy")) {
+  layer = menu(420, 288, 240, '<div class="mhead">Copy to account</div>' +
+    row("Robin (work)", "folder") + row("Support desk", "folder"));
+} else if (scene.includes("reorder")) {
+  layer = '<div class="drop"></div>' + menu(159, 464, 106, row("Travel", "folder"));
+} else if (scene.includes("after-export")) {
+  layer = `<div class="ask-scrim"><div class="ask-card single"><div class="body">
+    <h3>Archive 4 exported messages?</h3><span>Only messages saved in this file will be moved.</span></div>
+    <footer><span class="btn focused">Cancel</span><span class="btn accent">Archive</span></footer></div></div>`;
+} else if (scene.includes("export")) {
+  layer = menu(126, 375, 220, '<div class="mhead">Export messages</div>' +
+    row("EML files (.zip)…", "download") + row("Mailbox (.mbox)…", "download"));
+} else if (scene.includes("import")) {
+  layer = menu(126, 375, 240, '<div class="mhead">Import messages</div>' +
+    row("Choose .eml or .mbox files…", "folder") + row("Keep MBOX folders…", "folder"));
+} else {
+  layer = menu(126, 375, 264, row("Mark all as read", "unread") +
+    row("Mark folder and subfolders as read", "unread") + sep + row("New subfolder…", "plus") +
+    row("Rename", "edit") + row("Move to…", "move-to") + row("Pin folder", "pin") +
+    row("Mute notifications", "bell") + sep + row("Import messages…", "folder") +
+    row("Export messages…", "download") + sep + row("Delete folder…", "delete", "danger"));
+}
+document.querySelector("#layer").innerHTML = layer;
+</script>
+</html>

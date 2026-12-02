@@ -26,7 +26,7 @@ use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
 /// A choice of a sidebar menu.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FCmd {
-    MarkRead(String),
+    MarkRead(String, bool),
     /// A new folder under this one (None: at the top level).
     NewFolder(Option<String>),
     Rename(String),
@@ -37,6 +37,16 @@ pub enum FCmd {
     TagColours(String),
     TagColour(String, String),
     TagDelete(String),
+    Pin(String),
+    Mute(String),
+    Icon(String, String),
+    Counter(String, String),
+    Role(String, Option<String>),
+    Export(String),
+    ExportAs(String, bool),
+    Import(String),
+    ImportFiles(String, bool),
+    CancelTransfer,
 }
 
 /// What the confirm dialog asks about.
@@ -49,11 +59,13 @@ pub enum Ask {
     Recovered(Vec<String>),
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
     SettingsReset,
+    FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
+    AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool },
     /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
     /// deleting for good from then on. Asked only after the user's own act (the days set in
     /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
-    Retention { account: String, label: String, role: String, days: i64 },
+    Retention { account: String, label: String, role: String, folder: String, days: i64, revision: u64 },
 }
 
 impl Ask {
@@ -90,16 +102,22 @@ pub struct FolderUi {
     pub moving_folder: Option<String>,
     /// The id of the next folder the demo makes.
     demo_next: u32,
+    pub transfer: Option<super::mail_transfer::Job>,
+    folder_menu_at: (f32, f32),
+    reorder: Drag<String, FolderDrop>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderDrop { id: String, zone: &'static str }
 
 /// How long a question that turns on deleting for good takes no input after it comes up (a
 /// press or key meant for what was there before must not answer it).
 pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
-/// for retention).
+/// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
-    matches!(a, Ask::Retention { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
+    matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -107,31 +125,60 @@ impl Shell {
 
     /// The right-click menu of tree row `i` at `at`.
     pub(super) fn tree_menu(&mut self, cx: &mut Cx<'_, Msg>, i: usize, at: (f32, f32)) {
-        let Some(row) = self.tree.outline.visible().get(i).cloned() else { return };
+        let Some(key) = self.tree.outline.visible().get(i).map(|r| r.id.clone()) else { return };
+        self.tree_menu_key(cx, key, at);
+    }
+
+    pub(super) fn tree_menu_key(&mut self, cx: &mut Cx<'_, Msg>, key: Key, at: (f32, f32)) {
         let f = |c: FCmd| Pick::Folder(c);
-        let items: Vec<MarkedItem<Pick>> = match &row.id {
+        let items: Vec<MarkedItem<Pick>> = match &key {
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
             Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
             Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) => {
                 let role = mail::mailbox_role(id);
                 let system = !role.is_empty();
-                let (total, unread) = mail::mailboxes().iter().find(|m| m["id"] == id.as_str())
-                    .map(|m| (m["totalEmails"].as_i64().unwrap_or(0), m["unreadEmails"].as_i64().unwrap_or(0))).unwrap_or((0, 0));
+                let boxes = mail::mailboxes();
+                let Some(m) = boxes.iter().find(|m| m["id"] == id.as_str()) else { return };
+                let total = m["totalEmails"].as_i64().unwrap_or(0);
+                let unread = m["unreadEmails"].as_i64().unwrap_or(0);
+                let can_read = m["myRights"]["maySetSeen"] != false;
+                let trash_or_spam = matches!(role.as_str(), "trash" | "junk");
                 let mut v: Vec<MarkedItem<Pick>> = vec![
-                    Item::new(f(FCmd::MarkRead(id.clone())), "Mark all as &read").icon(icons::UNREAD).enabled(unread > 0).into(),
-                    Item::new(f(FCmd::NewFolder(Some(id.clone()))), "&New subfolder\u{2026}").icon(icons::PLUS).sep().into(),
+                    Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as &read").icon(icons::UNREAD).enabled(can_read && unread > 0).into(),
                 ];
+                if crate::folders::has_children(&boxes, id) {
+                    v.push(Item::new(f(FCmd::MarkRead(id.clone(), true)), "Mark folder and subfolders as read").icon(icons::UNREAD)
+                        .enabled(can_read && crate::folders::subtree_unread(&boxes, id) > 0).into());
+                }
+                if !trash_or_spam {
+                    v.push(Item::new(f(FCmd::NewFolder(Some(id.clone()))), "&New subfolder\u{2026}").icon(icons::PLUS).sep().into());
+                }
                 if !system {
                     v.push(Item::new(f(FCmd::Rename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2").into());
                     v.push(Item::new(f(FCmd::Move(id.clone())), "M&ove to\u{2026}").icon(icons::MOVE_TO).into());
                 }
-                if role == "trash" || role == "junk" {
+                v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Unpin folder" } else { "Pin folder" }).icon(mdshared_ui::glyph::PIN).into());
+                if !crate::folders::mute_hidden(&role) && role != "scheduled" {
+                    let muted = mail::is_muted(id);
+                    v.push(Item::new(f(FCmd::Mute(id.clone())), if muted { "Unmute notifications" } else { "Mute notifications" }).icon(icons::BELL).into());
+                }
+                if !trash_or_spam {
+                    v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages…").icon(icons::FOLDER).sep()
+                        .enabled(m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none()).into());
+                }
+                if let Some(job) = &self.fm.transfer {
+                    v.push(Item::new(f(FCmd::CancelTransfer), job.cancel_label()).enabled(job.cancellable()).into());
+                } else {
+                    v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages…").icon(mdshared_ui::glyph::DOWNLOAD)
+                        .enabled(self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0).into());
+                }
+                if trash_or_spam {
                     let label = if role == "trash" { "&Empty Trash\u{2026}" } else { "&Empty Spam\u{2026}" };
                     v.push(Item::new(f(FCmd::Empty(id.clone())), label).icon(icons::DELETE).sep().enabled(total > 0).danger());
                 }
                 // a tree that holds a system folder is not deleted (`jmap::delete_folder_tree` refuses too)
-                let holds_system = crate::folders::subtree_has_role(&mail::mailboxes(), id);
+                let holds_system = crate::folders::subtree_has_role(&boxes, id);
                 if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).sep().enabled(!holds_system).danger()); }
                 v
             }
@@ -144,8 +191,9 @@ impl Shell {
         let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for.clear();
+        self.fm.folder_menu_at = at;
         self.menu = Some(m);
-        self.rx.last = format!("tree menu {:?}", row.id);
+        self.rx.last = format!("tree menu {key:?}");
         cx.request_redraw_all();
     }
 
@@ -169,7 +217,7 @@ impl Shell {
     pub(super) fn folder_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: FCmd) {
         self.rx.last = format!("folder {c:?}");
         match c {
-            FCmd::MarkRead(id) => self.folder_mark_read(cx, &id),
+            FCmd::MarkRead(id, tree) => self.folder_mark_read(cx, &id, tree),
             FCmd::NewFolder(parent) => {
                 if let Some(i) = self.tree.add_pending(parent.as_deref()) {
                     self.reveal_tree_row(cx, i);
@@ -196,6 +244,30 @@ impl Shell {
             FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".into(),
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
+            FCmd::Pin(id) => {
+                crate::ctxmenu::toggle_pin(&id);
+                self.folders_changed(cx);
+            }
+            FCmd::Mute(id) => {
+                self.status = crate::ctxmenu::toggle_mute(&id).into();
+                self.folders_changed(cx);
+            }
+            FCmd::Icon(id, icon) => {
+                crate::ctxmenu::set_icon(&id, &icon);
+                self.folders_changed(cx);
+                self.refresh_folder_settings();
+            }
+            FCmd::Counter(id, mode) => {
+                crate::ctxmenu::set_count_mode(&id, &mode);
+                self.folders_changed(cx);
+                self.refresh_folder_settings();
+            }
+            FCmd::Role(role, target) => self.folder_role_choice(cx, role, target),
+            FCmd::Export(id) => self.folder_transfer_menu(cx, &id, true, self.fm.folder_menu_at),
+            FCmd::Import(id) => self.folder_transfer_menu(cx, &id, false, self.fm.folder_menu_at),
+            FCmd::ExportAs(id, mbox) => self.export_folder(cx, id, mbox),
+            FCmd::ImportFiles(id, keep) => self.import_folder(id, keep),
+            FCmd::CancelTransfer => self.cancel_transfer(),
         }
         cx.request_redraw_all();
     }
@@ -286,14 +358,18 @@ impl Shell {
 
     /// A folder write in the account's lane: the folders are read again after it (the local
     /// change stays meanwhile); a failure says so, and the read puts the server's back.
-    fn folder_write(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String) {
+    pub(super) fn folder_write(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String) {
         let Session::Live { client, .. } = &self.session else { self.status = done; return };
         let c = client.clone();
         crate::writeq::other(crate::writeq::global(), client, run, move |res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.status = match res { Ok(()) => done, Err(e) => format!("Could not change the folder: {e}") };
-                crate::ctxmenu::folders_changed(&c.username);
+                crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
+                if sh.view == RailItem::Settings {
+                    sh.settings_server_tab.clear();
+                    sh.settings_server_load();
+                }
                 sh.reload_folders_from(true);
                 sh.sync_list();
                 cx.request_redraw_all();
@@ -328,17 +404,26 @@ impl Shell {
     }
 
     /// Mark all as read: the list's rows at once when it shows that folder, the count, then the server.
-    fn folder_mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        if self.open.as_deref() == Some(id) {
-            let ids = mail::list_ids();
+    fn folder_mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
+        let name = self.tree.label(&Key::Folder(id.to_string()));
+        let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_string()] };
+        if self.demo {
+            let ids: Vec<_> = mail::list_ids().into_iter().filter(|id| mail::email(id)
+                .is_some_and(|m| folders.iter().any(|f| m["mailboxIds"][f] == true))).collect();
             mail::patch_local(&ids, |m| m["keywords"]["$seen"] = json!(true));
             self.mlist.rebuild(mail::list_rows());
+            mail::patch_mailboxes(|boxes| for m in boxes {
+                if m["id"].as_str().is_some_and(|id| folders.iter().any(|f| f == id)) { m["unreadEmails"] = json!(0); }
+            });
+            self.folders_changed(cx);
         }
-        mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id) { m["unreadEmails"] = json!(0); } });
-        self.folders_changed(cx);
-        let name = self.tree.label(&Key::Folder(id.to_string()));
-        let id2 = id.to_string();
-        self.folder_write(move |c| c.mark_folders_read(&[id2]).and_then(|(_, bad)| if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }), format!("{name} marked as read"));
+        let id = id.to_string();
+        let done = if tree { format!("{name} and its subfolders marked as read") } else { format!("{name} marked as read") };
+        self.folder_write(move |c| {
+            let folders = if tree { crate::folders::subtree(&c.mailboxes()?, &id) } else { folders };
+            let (_, bad) = c.mark_folders_read(&folders)?;
+            if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+        }, done);
     }
 
     // ---------------- Move to ----------------
@@ -416,6 +501,13 @@ impl Shell {
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
+            Ask::AfterFolderExport { ids, action, .. } => (
+                if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
+                else { format!("Move {} exported messages to Trash?", ids.len()) },
+                "Only messages saved in this file will be moved.".into(),
+                if *action == "archive" { "Archive" } else { "Move to Trash" },
+            ),
             Ask::Mail { ids, action, .. } => {
                 let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
                 if action == "archive" {
@@ -432,7 +524,9 @@ impl Shell {
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
         // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
-        if let Ask::Retention { account, role, days, .. } = a { return self.retention_answer(cx, &account, &role, days, yes); }
+        if let Ask::Retention { account, role, folder, days, revision, .. } = a {
+            return self.retention_answer(cx, account, role, folder, days, revision, yes);
+        }
         if !yes { return cx.request_redraw_all(); }
         match a {
             Ask::Empty(id) => {
@@ -473,6 +567,8 @@ impl Shell {
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
+            Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::Mail { ids, action, generation, card } => {
                 let ids = (generation == mail::list_generation())
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
@@ -549,7 +645,7 @@ impl Shell {
             let went_on = self.fm.rename.is_none() && matches!(event, Event::Press { .. });
             if out.taken() && !went_on { cx.request_redraw_all(); return true; }
         }
-        self.drag_event(cx, event)
+        self.folder_drag_event(cx, event) || self.drag_event(cx, event)
     }
 
     /// The rename field's timer (edge scroll, its menu). True: it was its.
@@ -571,6 +667,101 @@ impl Shell {
     }
 
     // ---------------- dragging mail ----------------
+
+    pub(super) fn arm_folder_drag(&mut self, cx: &mut Cx<'_, Msg>, row: usize, key: &Key, x: f32, y: f32) -> bool {
+        let Key::Folder(id) = key else { return false };
+        if self.fm.rename.is_some() || cx.mods().ctrl || cx.mods().shift || id == PENDING
+            || mail::is_virtual_folder(id) || !mail::mailbox_role(id).is_empty() { return false; }
+        let area = self.side_parts(self.frame(cx).side).tree;
+        let Some(rect) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, row) else { return false };
+        self.fm.reorder.press(x, y, id.clone(), rect);
+        self.focus.focus(Fid::Tree);
+        true
+    }
+
+    pub(super) fn cancel_folder_drag(&mut self) { self.fm.reorder.cancel(); }
+
+    fn folder_drop_at(&self, cx: &Cx<'_, Msg>, id: &str, x: f32, y: f32) -> Option<FolderDrop> {
+        if self.view != RailItem::Mail || self.folded() { return None; }
+        let area = self.side_parts(self.frame(cx).side).tree;
+        let i = self.tree.outline.row_at(area, self.m.row_pitch, self.tree_scroll, x, y)?;
+        let Key::Folder(target) = &self.tree.outline.visible().get(i)?.id else { return None };
+        if target == id || target == PENDING || mail::is_virtual_folder(target) { return None; }
+        let r = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
+        let fraction = (y - r.y) / r.h;
+        let zone = if fraction < 0.25 { "before" } else if fraction > 0.75 { "after" } else { "inside" };
+        let boxes = mail::mailboxes();
+        let pins = pinned_ids(&boxes);
+        let target = FolderDrop { id: target.clone(), zone };
+        plan_reorder(&boxes, &pins, id, &target).ok().filter(|p| !p.is_empty()).map(|_| target)
+    }
+
+    fn folder_drag_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !self.fm.reorder.is_pressed() { return false; }
+        match *event {
+            Event::PointerMove { x, y } => {
+                if self.fm.reorder.move_to(x, y) == Step::Nothing { return false; }
+                let target = self.fm.reorder.source().and_then(|id| self.folder_drop_at(cx, id, x, y));
+                self.fm.reorder.set_target(target);
+                self.hover = None;
+                cx.request_redraw_all();
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                if self.fm.reorder.is_dragging() {
+                    let target = self.fm.reorder.source().and_then(|id| self.folder_drop_at(cx, id, x, y));
+                    self.fm.reorder.set_target(target);
+                }
+                match self.fm.reorder.release() {
+                    Release::Click(id) if matches!(self.target(cx, x, y), Some(Target::TreeRow(i))
+                        if self.tree.outline.visible().get(i).is_some_and(|r| r.id == Key::Folder(id.clone()))) => {
+                            self.open_folder(cx, &id);
+                            self.finish_tree_press(cx);
+                        }
+                    Release::Drop { source, target } => self.reorder_folder(cx, source, target),
+                    _ => {}
+                }
+                cx.request_redraw_all();
+            }
+            Event::Key(ref k) if k.name == Some(KeyName::Escape) => {
+                self.cancel_folder_drag();
+                cx.request_redraw_all();
+            }
+            Event::PressLost { .. } => { self.cancel_folder_drag(); cx.request_redraw_all(); return false; }
+            _ => return false,
+        }
+        true
+    }
+
+    fn reorder_folder(&mut self, cx: &mut Cx<'_, Msg>, source: String, target: FolderDrop) {
+        let boxes = mail::mailboxes();
+        let pins = pinned_ids(&boxes);
+        if self.demo {
+            let Ok(patches) = plan_reorder(&boxes, &pins, &source, &target) else { return };
+            mail::patch_mailboxes(|boxes| for (id, patch) in patches {
+                if let Some(m) = boxes.iter_mut().find(|m| m["id"] == id) {
+                    if let Some(parent) = patch.get("parentId") { m["parentId"] = parent.clone(); }
+                    if let Some(order) = patch.get("sortOrder") { m["sortOrder"] = order.clone(); }
+                }
+            });
+            self.folders_changed(cx);
+            if target.zone == "inside" { self.tree.outline.expand(&Key::Folder(target.id.clone())); }
+        }
+        self.folder_write(move |c| {
+            let patches = plan_reorder(&c.mailboxes()?, &pins, &source, &target)?;
+            let expected = patches.len();
+            let (n, bad) = c.update("Mailbox/set", &c.account, patches)?;
+            if n == expected { Ok(()) } else if bad.is_empty() { Err("The server did not reorder every folder.".into()) }
+            else { Err(bad.join("; ")) }
+        }, "Folder order updated".into());
+    }
+
+    pub(super) fn draw_folder_drop(&self, p: &mut Painter, key: &Key, row: Rect, depth: usize) {
+        let Some(target) = self.fm.reorder.target().filter(|target| matches!(key, Key::Folder(id) if *id == target.id)) else { return };
+        if target.zone == "inside" { return; }
+        let x = row.x + 40.0 + (depth.max(1) - 1) as f32 * self.m.indent;
+        let y = if target.zone == "before" { row.y } else { row.bottom() - 2.0 };
+        p.rbox(Rect::new(x, y, (row.right() - x - 8.0).max(2.0), 2.0), 1.0, self.col.pal.accent);
+    }
 
     /// A plain press on list row `r`: a drag may start from it. True when the click waits for
     /// the release (the row is one of a selection of several, which a drag takes whole).
@@ -663,6 +854,7 @@ impl Shell {
 
     /// Whether tree row `key` is the drop target now, and how lit (its fade).
     pub(super) fn drop_lit(&self, key: &Key) -> bool {
+        if self.fm.reorder.target().is_some_and(|t| t.zone == "inside" && matches!(key, Key::Folder(id) if *id == t.id)) { return true; }
         match (self.fm.drag.target(), key) {
             (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k,
             (Some(MailDrop::Tag(t)), Key::Tag(k)) => t == k,
@@ -673,6 +865,19 @@ impl Shell {
     /// The card that follows the pointer while mail is carried: the subject of one message, or
     /// how many, with the count in an accent badge.
     fn draw_drag_ghost(&mut self, p: &mut Painter) {
+        if self.fm.reorder.is_dragging() {
+            if let (Some((x, y)), Some(source)) = (self.fm.reorder.pointer(), self.fm.reorder.source()) {
+                let label = self.tree.label(&Key::Folder(source.clone()));
+                let w = p.measure(Face::Ui, self.m.text, &label).clamp(60.0, 220.0);
+                let r = Rect::new(x + 14.0, y + 10.0, w + 46.0, 32.0);
+                let pal = self.col.pal;
+                crate::ui::elevation::mid(p, r, 8.0, pal.dark);
+                p.frame(r, 8.0, pal.popup, pal.popup_line);
+                p.icon(icons::FOLDER, self.m.icon, r.x + 16.0, r.cy(), pal.muted);
+                p.text(Face::Ui, self.m.text, r.x + 32.0, r.cy(), &label, pal.text, w);
+            }
+            return;
+        }
         if !self.fm.drag.is_dragging() { return; }
         let (Some((px, py)), Some(img)) = (self.fm.drag.pointer(), self.fm.drag.image()) else { return };
         let ids = self.fm.drag.source().cloned().unwrap_or_default();
@@ -745,15 +950,67 @@ impl Shell {
                 }).collect();
                 Value::Array(rows).to_string()
             }
+            "fask" if self.demo && rest == "preview-export" => {
+                self.ask_open(Ask::AfterFolderExport { folder: String::new(), ids: vec![String::new(); 4],
+                    action: "archive", summary: String::new() });
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            "fask" if self.demo && rest == "preview-retention-role" => {
+                let boxes = mail::mailboxes();
+                let Some(archive) = boxes.iter().find(|m| m["role"] == "archive").and_then(|m| m["id"].as_str()) else { return "no Archive folder".into() };
+                let consent = [(crate::retention::consent_key("demo", "trash"), 30)].into_iter().collect();
+                let Some(label) = crate::ctxmenu::role_confirm_label(&boxes, archive, Some("trash"), "demo", &consent) else { return "no question".into() };
+                self.ask_open(Ask::FolderRole { role: "trash".into(), target: Some(archive.into()), assignments: vec![], label });
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            "fask" if self.demo && rest.starts_with("preview-progress-") => {
+                use super::mail_transfer::JobKind;
+                let kind = match rest {
+                    "preview-progress-import" => JobKind::Import,
+                    "preview-progress-copy" => JobKind::Copy,
+                    "preview-progress-export" => JobKind::Export,
+                    _ => return "unknown transfer".into(),
+                };
+                self.preview_transfer(kind);
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            "fask" if self.demo && rest == "transfer-state" => self.transfer_state(),
             "fask" => match (rest, self.fm.ask.is_some()) {
                 (_, false) => "no question".into(),
                 ("yes", true) => { self.ask_answer(cx, true); format!("ok {}", self.status) }
                 (_, true) => { self.ask_answer(cx, false); "ok".into() }
             },
-            _ => json!({"dragging": self.fm.drag.is_dragging(), "target": format!("{:?}", self.fm.drag.target()), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
+            _ => json!({"dragging": self.fm.drag.is_dragging() || self.fm.reorder.is_dragging(), "target": format!("{:?}", self.fm.drag.target()),
+                "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
                 "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus))}).to_string(),
         }
     }
+}
+
+fn pinned_ids(boxes: &[Value]) -> HashSet<String> {
+    let prefs = settings::Settings::load();
+    let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
+    boxes.iter().filter_map(|m| m["id"].as_str())
+        .filter(|id| pins.contains(&mail::pin_key_of(id))).map(String::from).collect()
+}
+
+fn plan_reorder(boxes: &[Value], pins: &HashSet<String>, id: &str, target: &FolderDrop) -> Result<Vec<(String, Value)>, String> {
+    let source = boxes.iter().find(|m| m["id"] == id).ok_or("The folder is gone.")?;
+    let dest = boxes.iter().find(|m| m["id"] == target.id).ok_or("The destination folder is gone.")?;
+    if source["role"].is_string() || source["myRights"]["mayRename"] == false {
+        return Err("That folder cannot be reordered.".into());
+    }
+    if target.zone == "inside" {
+        if dest["myRights"]["mayCreateChild"] == false || matches!(dest["role"].as_str(), Some("trash" | "junk")) {
+            return Err("This folder cannot contain a subfolder.".into());
+        }
+    } else if dest["role"].is_string() || pins.contains(id) != pins.contains(&target.id) {
+        return Err("Pinned and standard folders keep their own places.".into());
+    }
+    mdnd::plan_folder_drop(boxes, pins, id, &target.id, target.zone)
 }
 
 /// The Move picker's row for the top level.
@@ -773,7 +1030,7 @@ mod careful_tests {
 
     #[test]
     fn turning_retention_on_is_hard_to_answer_yes_by_accident() {
-        let a = Ask::Retention { account: "k".into(), label: "ann@example.com".into(), role: "trash".into(), days: 30 };
+        let a = Ask::Retention { account: "k".into(), label: "ann@example.com".into(), role: "trash".into(), folder: "t".into(), days: 30, revision: 0 };
         // Cancel is the default: Enter (and Escape) answer Cancel; a repeat answers nothing
         assert_eq!(a.default_choice(), Choice::Cancel);
         assert!(matches!(Choice::Cancel.on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel))));
@@ -783,5 +1040,32 @@ mod careful_tests {
         assert!(settling(&a, Some(std::time::Duration::from_millis(100))));
         assert!(!settling(&a, Some(ASK_SETTLE)));
         assert!(!settling(&Ask::Empty("t".into()), Some(std::time::Duration::from_millis(100))));
+    }
+
+    #[test]
+    fn changing_a_delivery_role_or_moving_exported_mail_defaults_to_cancel() {
+        let role = Ask::FolderRole { role: "inbox".into(), target: Some("p".into()), assignments: vec![], label: String::new() };
+        let after = Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "delete", summary: String::new() };
+        assert!(settling(&after, Some(Duration::from_millis(100))));
+        assert!(!settling(&after, Some(ASK_SETTLE)));
+        for ask in [role, after] {
+            assert_eq!(ask.default_choice(), Choice::Cancel);
+            assert_eq!(ask.default_choice().on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel)));
+            assert_eq!(Choice::Action.on_key(&KeyName::Enter, true), None);
+        }
+    }
+
+    #[test]
+    fn folder_drop_refuses_to_put_a_parent_inside_its_child() {
+        let boxes = [
+            json!({"id": "p", "name": "Projects"}),
+            json!({"id": "c", "name": "Q3", "parentId": "p"}),
+            json!({"id": "t", "name": "Trash", "role": "trash"}),
+        ];
+        let drop = |id, zone| FolderDrop { id: String::from(id), zone };
+        let pins = HashSet::new();
+        assert!(plan_reorder(&boxes, &pins, "p", &drop("c", "inside")).is_err());
+        assert!(plan_reorder(&boxes, &pins, "p", &drop("t", "inside")).is_err());
+        assert!(plan_reorder(&boxes, &pins, "c", &drop("p", "after")).is_ok());
     }
 }
