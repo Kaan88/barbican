@@ -67,6 +67,7 @@ pub enum Action {
     Compose,
     FocusSearch,
     // mail
+    SearchFilters,
     GoTo(&'static str),
     ArmGo,
     Open,
@@ -153,10 +154,8 @@ fn mail(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> Actio
     if alt { return Pass; }
     if ctrl {
         return match (l, shift) {
-            // Bulwark desktopPcKey: Ctrl+F forwards with a message selected (Outlook) and
-            // searches elsewhere; Ctrl+Shift+F always forwards
-            ("f", false) => if ctx.has_mail { Mail("forward") } else { FocusSearch },
-            ("f", true) => if ctx.has_mail { Mail("forward") } else { Swallow },
+            ("f", false) => FocusSearch,
+            ("f", true) => SearchFilters,
             ("e", false) => FocusSearch,
             // Windows desktop key for Mark as read
             ("q", false) => if ctx.has_mail { Mail("read!") } else { Pass },
@@ -209,6 +208,7 @@ fn calendar(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> A
         return Pass;
     }
     if ctrl && !shift && !alt && l == "r" { return Refresh; }
+    if ctrl && !shift && !alt && l == "n" { return NewEvent; }
     if ctrl || alt { return Pass; }
     match t {
         _ if t == LEFT => Cal("prev"),
@@ -298,7 +298,7 @@ pub const MAIL_HELP: &[Section] = &[
     Section("Email Actions", &[
         Entry("Ctrl + R / r", "Reply"),
         Entry("Ctrl + Shift + R / Shift + R", "Reply all"),
-        Entry("Ctrl + F / Ctrl + Shift + F / f", "Forward"),
+        Entry("f", "Forward"),
         Entry("s", "Star / Unstar"),
         Entry("e", "Archive"),
         Entry("Del / #", "Delete"),
@@ -311,7 +311,8 @@ pub const MAIL_HELP: &[Section] = &[
     ]),
     Section("Global", &[
         Entry("Ctrl + N / Ctrl + Shift + M / c", "Compose new email"),
-        Entry("Ctrl + E / /", "Focus search"),
+        Entry("Ctrl + F / Ctrl + E / /", "Focus search"),
+        Entry("Ctrl + Shift + F", "Search filters"),
         Entry("F9 / F5", "Refresh emails"),
         Entry("Ctrl + 1 / Ctrl + 2 / Ctrl + 3 / Ctrl + 4", "Go to Mail, Calendar, Contacts or Files"),
         Entry("Ctrl + A", "Select all"),
@@ -335,7 +336,7 @@ pub const CALENDAR_HELP: &[Section] = &[
         Entry("Esc", "Deselect"),
     ]),
     Section("Events", &[
-        Entry("c", "New event"),
+        Entry("Ctrl + N / c", "New event"),
         Entry("Enter", "Edit the selected event"),
         Entry("Del", "Delete the selected event"),
         Entry("F5", "Refresh"),
@@ -532,7 +533,8 @@ mod tests {
         assert_eq!(resolve(Place::Mail, ctx(), DOWN, false, false, false), Action::Pass);
         assert_eq!(resolve(Place::Mail, ctx(), "o", false, false, false), Action::Open);
         assert_eq!(resolve(Place::Mail, ctx(), "x", false, false, false), Action::ToggleSelect);
-        assert_eq!(resolve(Place::Mail, ctx(), "f", false, true, false), Action::Mail("forward"));
+        assert_eq!(resolve(Place::Mail, ctx(), "f", false, true, false), Action::FocusSearch);
+        assert_eq!(resolve(Place::Mail, ctx(), "F", true, true, false), Action::SearchFilters);
         let none = Ctx { has_mail: false, ..ctx() };
         assert_eq!(resolve(Place::Mail, none, "f", false, true, false), Action::FocusSearch);
         assert_eq!(resolve(Place::Mail, none, "x", false, false, false), Action::Pass);
@@ -588,6 +590,7 @@ mod tests {
         assert_eq!(resolve(Place::Calendar, c, "p", false, false, false), Action::Cal("prev"));
         assert_eq!(resolve(Place::Calendar, c, "a", false, false, false), Action::CalView(3));
         assert_eq!(resolve(Place::Calendar, c, "c", false, false, false), Action::NewEvent);
+        assert_eq!(resolve(Place::Calendar, Ctx { single_keys: false, ..c }, "n", false, true, false), Action::NewEvent);
         assert_eq!(resolve(Place::Calendar, c, "/", false, false, false), Action::Pass);
         assert_eq!(resolve(Place::Calendar, c, "r", false, true, false), Action::Refresh);
         let open = Ctx { editor_open: true, ..c };

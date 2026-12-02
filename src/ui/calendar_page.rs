@@ -842,6 +842,11 @@ impl Page {
 
     // ---------------- keys ----------------
 
+    pub fn new_event(&self) -> Act {
+        let start = self.anchor.and_hms_opt(9, 0, 0).unwrap();
+        Act::New(start, start + Duration::hours(1), false)
+    }
+
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.key(name, mods, typed, self.today); return self.editor_act(a); } }
         if let Some(m) = self.ctx.as_mut() {
@@ -904,7 +909,7 @@ impl Page {
                 'm' => { self.set_view(View::Month); Act::Range }
                 'a' => { self.set_view(View::Agenda); Act::Range }
                 'l' => { self.set_view(View::Tasks); Act::Range }
-                'c' => { let t = self.anchor.and_hms_opt(9, 0, 0).unwrap(); Act::New(t, t + Duration::hours(1), false) }
+                'c' => self.new_event(),
                 _ => Act::Unused,
             },
             KeyName::Enter => match self.sel.clone() { Some(id) => Act::Edit(id), None => Act::Unused },

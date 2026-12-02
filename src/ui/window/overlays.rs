@@ -356,8 +356,14 @@ impl Shell {
             keys::Action::A11y => self.palette_command(cx, "a11y"),
             keys::Action::GoApp(n) => self.go_view(cx, [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files][n.min(3)]),
             keys::Action::Compose if mail => { self.palette_command(cx, "compose"); }
+            keys::Action::NewEvent if self.cal_on() => {
+                if let Some(act) = self.cal.page.as_ref().map(|p| p.new_event()) { self.cal_act(cx, act); }
+            }
             keys::Action::Refresh if mail => self.head_part(cx, super::list_head::HeadPart::Refresh),
             keys::Action::FocusSearch if mail => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            keys::Action::SearchFilters if mail && self.has_folders() && self.menu.is_none() => {
+                if self.sx.panel.is_none() { self.open_filters(cx); }
+            }
             // Mark as read / unread: the plain action, never the toggle
             keys::Action::Mail(a @ ("read!" | "unread!")) if mail && k.mods.ctrl => {
                 let ids = self.targets(false);
@@ -366,7 +372,6 @@ impl Shell {
             keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
                 "reply" => self.reader_tool(cx, Tool::Reply),
                 "reply-all" => self.reader_tool(cx, Tool::ReplyAll),
-                "forward" => self.reader_tool(cx, Tool::Forward),
                 _ => self.reader_tool(cx, Tool::Unread),
             },
             _ => return false,

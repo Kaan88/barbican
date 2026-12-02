@@ -428,14 +428,6 @@ impl Shell {
 
     /// A press or release on the dropdown, a key for it.
     pub(super) fn sx_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        // Ctrl+Shift+F opens the panel from anywhere in the mail view
-        if let Event::Key(k) = event {
-            if matches!(k.name, Some(KeyName::Char(c)) if c.eq_ignore_ascii_case(&'f')) && k.mods.ctrl && k.mods.shift && !k.repeat
-                && self.has_folders() && !self.signed_out() && self.view == RailItem::Mail && self.composer.is_none() && self.sx.panel.is_none() {
-                self.open_filters(cx);
-                return true;
-            }
-        }
         if self.sx.panel.is_some() { return self.panel_event(cx, event); }
         let Some(geo) = self.sx.geo.clone() else { return false };
         match event {
