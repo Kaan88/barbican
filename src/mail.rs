@@ -82,8 +82,8 @@ fn list_prefs() -> ListPrefs { list_prefs_from(&crate::settings::Settings::load(
 
 fn list_prefs_from(p: &crate::settings::Settings) -> ListPrefs {
     ListPrefs {
-        // Bulwark's default is false; mdmail kept its date groups until the user turns them off
-        group_by_date: p.bool("groupListByDate", true),
+        // Bulwark's default is false; mdmail kept its date groups (settings::ROW_DEFAULTS, the row shows it)
+        group_by_date: p.flag("groupListByDate"),
         show_preview: p.bool("showPreview", true),
         date_format: p.str("dateFormat", "smart"),
         h12: p.str("timeFormat", "24h") == "12h",
@@ -1006,11 +1006,11 @@ fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) 
     crate::jmap::ListPage { emails, total, threads, ..Default::default() }
 }
 
-/// Bulwark's unread-first Inbox (Mountain View layout, mvInboxType "unread-first"): the
+/// Bulwark's unread-first Inbox (Settings > Reading > Inbox type, `settings::inbox_type`): the
 /// newest `mvUnreadSectionSize` unread messages on top, then the read ones. UI thread only.
 pub fn unread_first_size(filter: &Value) -> Option<usize> {
     let p = crate::settings::Settings::load();
-    if p.str("interfaceLayout", "default") != "mountain-view" || p.str("mvInboxType", "unread-first") != "unread-first" { return None; }
+    if crate::settings::inbox_type(&p.prefs) != "unread-first" { return None; }
     let mb = filter["inMailbox"].as_str()?;
     if filter.as_object()?.len() != 1 || mailbox_role(mb) != "inbox" { return None; }
     Some(unread_section_size(p.int("mvUnreadSectionSize", 25)))

@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct Cache {
+    /// The demo's pages: no server behind them (the parts that need one say so, `offline_note`).
+    pub demo: bool,
+    /// Composing > Email templates: the New template form is open (it is closed until asked for).
+    pub tpl_open: bool,
     /// The account the pages are for (`Client::state_key`), set as the signed-in account changes
     /// (see [`set_account`]).
     pub account: String,
@@ -166,6 +170,8 @@ pub fn demo_identities() -> Shared {
     {
         let mut k = c.lock().unwrap_or_else(|e| e.into_inner());
         (k.owner, k.owner_user, k.owner_key, k.ids_loaded) = ("demo".into(), "robin@example.com".into(), "robin@example.com@demo".into(), true);
+        k.demo = true;
+        k.tpl_state = 1;
         k.identities = vec![
             json!({"id": "i1", "email": "robin@example.com", "name": "Robin Ashgrove", "mayDelete": false,
                 "textSignature": "Robin Ashgrove
@@ -383,6 +389,7 @@ fn form_fields(k: &Cache) -> crate::templates::Fields {
 }
 
 fn clear_tpl_form(k: &mut Cache) {
+    k.tpl_open = false;
     k.tpl_old = None;
     k.tpl_gen += 1;
     k.tpl_edit.clear(); k.tpl_name.clear(); k.tpl_subject.clear(); k.tpl_body.clear(); k.tpl_category.clear();
@@ -711,10 +718,29 @@ pub fn security_answered_empty(cache: &Shared) -> bool {
     k.sec.checked && k.masked_state != 0 && k.sec.cap.is_none() && !k.masked_shown
 }
 
+/// What a part that lives on the server shows without one (the demo, signed out): a heading with
+/// a line saying so (the page draws it as a note), never an endless "Loading…". Account and
+/// Composing keep their own rows.
+pub fn offline_note(part: &str) -> Option<SettingRow> {
+    let (label, desc) = match part {
+        "security" => ("Password & sign-in", "Your password, two-step sign-in and app passwords are kept on your mail server. Sign in to an account to change them."),
+        "vacation" => ("Out of office", "The automatic reply is kept on your mail server. Sign in to an account to set it."),
+        "filters" => ("Filters", "Your rules run on your mail server. Sign in to an account to see and change them."),
+        "recover" => ("Recover deleted items", "Your mail server keeps deleted messages for a while. Sign in to an account to put them back."),
+        "organize" => ("Your folders", "Your folders are on your mail server. Sign in to an account to create, rename and delete them."),
+        "calendars" => ("Your calendars", "Sign in to an account to create, rename, colour and delete calendars."),
+        "addressbooks" => ("Your address books", "Sign in to an account to create, rename and delete address books."),
+        _ => return None,
+    };
+    Some(row("section", "", label, desc, "", false))
+}
+
 /// Rows for server-backed pages; `None` for pages this module doesn't own. `prefs` are the
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // the demo has folders, calendars, address books and addresses; the rest needs a server
+    if k.demo && matches!(tab, "security" | "vacation" | "filters" | "recover") { return offline_note(tab).map(|n| vec![n]); }
     let mut out = vec![];
     if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
     let quota = if tab == "account" { quota_rows(&k.quota) } else { vec![] };
@@ -734,11 +760,11 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.push(row("section", "", "Filters", "Rules the server applies to incoming mail, written in Sieve (RFC 5228).", "", false));
             let active = k.scripts.iter().find(|x| x["isActive"] == true).and_then(|x| x["name"].as_str()).unwrap_or("none");
             out.push(row("value", "", "Active script", &format!("{} script(s) on the server", k.scripts.len()), active, false));
-            out.push(row("section", "", "Rules", "Rules are shared with Bulwark. Rules made by other apps are kept as they are.", "", false));
+            let none = !k.rules_locked && k.rules.is_empty();
+            out.push(row("section", "", "Rules", if none { "No rules yet. Rules are shared with Bulwark; rules made by other apps are kept as they are." } else { "Rules are shared with Bulwark. Rules made by other apps are kept as they are." }, "", false));
             if k.rules_locked {
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else {
-                if k.rules.is_empty() { out.push(row("value", "", "No rules yet", "", "", false)); }
                 // one row per rule: on/off, edit, reorder,
                 // run on existing mail, delete; rules run top to bottom
                 for r in &k.rules {
@@ -752,10 +778,9 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.push(row("button", "server.sieve.save", "Save and activate", &k.script_status, "Save", false));
         }
         "recover" => {
-            out.push(row("section", "", "Recover deleted items", "Messages deleted for good stay in the server's archive for a while and can be put back.", "", false));
-            if k.error.is_empty() && k.archived.is_empty() {
-                out.push(row("value", "", "Nothing to recover", "The archive is empty, or this server keeps no deleted items.", "", false));
-            }
+            // nothing to put back: the heading says so (a note, not a row)
+            let empty = k.error.is_empty() && k.archived.is_empty();
+            out.push(row("section", "", "Recover deleted items", if empty { "Nothing to recover: the archive is empty, or this server keeps no deleted items." } else { "Messages deleted for good stay in the server's archive for a while and can be put back." }, "", false));
             for it in k.archived.iter().take(300) {
                 let id = it["id"].as_str().unwrap_or("");
                 let when = it["archivedAt"].as_str().and_then(|d| crate::mail::parse_time(&json!(d))).map(|t| t.format(if crate::settings::h12() { "%d %b %Y %-I:%M %p" } else { "%d %b %Y %H:%M" }).to_string()).unwrap_or_default();
@@ -764,7 +789,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "calendars" => {
-            out.push(row("section", "", "Calendars", "Create, rename, colour, show or hide and delete your calendars. Right-click a calendar for more.", "", false));
+            out.push(row("section", "", "Calendars", "Create, rename, colour, show or hide and delete your calendars.", "", false));
             out.push(row("text", "server.cal.newname", "New calendar", "Type a name, then press Create.", &k.new_cal, false));
             out.push(row("button", "server.cal.create", "", "", "Create", false));
             for cal in &k.calendars {
@@ -789,7 +814,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "addressbooks" => {
-            out.push(row("section", "", "Address books", "Create, rename and delete your address books. Right-click an address book for more.", "", false));
+            out.push(row("section", "", "Address books", "Create, rename and delete your address books.", "", false));
             out.push(row("text", "server.book.newname", "New address book", "Type a name, then press Create.", &k.new_book, false));
             out.push(row("button", "server.book.create", "", "", "Create", false));
             for b in &k.books {
@@ -804,7 +829,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "organize" => {
-            out.push(row("section", "", "Folders", "Create, rename and delete your folders.", "", false));
+            out.push(row("section", "", "Your folders", "Create, rename and delete your folders.", "", false));
             out.push(row("text", "server.folder.newname", "New folder", "Type a name, then press Create.", &k.new_folder, false));
             out.push(row("button", "server.folder.create", "", "", "Create", false));
             let mut boxes: Vec<&Value> = k.mailboxes.iter().collect();
@@ -854,18 +879,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 if k.id_form.is_none() && !k.id_busy { out.push(row("button", "server.ident.new", "", "", "Add address", false)); }
                 identity_form_rows(&k, &mut out);
             }
-            if tab == "composing" && !list.is_empty() {
-                out.push(row("section", "", "Signatures", "Each address has its own signature, plain or formatted. It is added to new messages, replies and forwards per the options above.", "", false));
-                for i in &list {
-                    let id = i["id"].as_str().unwrap_or("");
-                    let sig = crate::identities::plain_signature(i);
-                    let line: String = sig.lines().next().unwrap_or("").chars().take(80).collect();
-                    let kind = if i["htmlSignature"].as_str().is_some_and(|h| !h.trim().is_empty()) { " (formatted)" } else { "" };
-                    out.push(row("button", &format!("server.ident.edit:{id}"), &format!("Signature for {}", i["email"].as_str().unwrap_or("")),
-                        &if sig.is_empty() { "No signature".to_string() } else { format!("{line}{kind}") }, edit_label(id), false));
-                }
-                identity_form_rows(&k, &mut out);
-            }
+            // the signatures are edited with their address on Account & addresses (Composing links there)
             if tab == "composing" {
                 out.push(row("section", "", "Email templates", "Reusable messages, shared with Bulwark (kept in your Inbox's metadata). Insert them from the composer.", "", false));
                 if k.tpl_state == 2 {
@@ -880,6 +894,18 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", if k.confirm_delete == id { "Click again to delete" } else { "Delete" }, false));
                 }
                 let editing = !k.tpl_edit.is_empty();
+                // the form only when asked for (or holding something typed): ten fields always open
+                // under the list was most of the page
+                let typed = format!("{:?}", form_fields(&k)) != format!("{:?}", crate::templates::Fields::default());
+                if !editing && !k.tpl_open && !typed {
+                    if k.tpl_state != 2 {
+                        if k.templates.is_empty() {
+                            if let Some(h) = out.iter_mut().rev().find(|r| r.kind == "section" && r.label == "Email templates") { h.desc = format!("No templates yet. {}", h.desc); }
+                        }
+                        out.push(row("button", "server.tpl.new", "", "", "New template", false));
+                    }
+                    return Some(out);
+                }
                 out.push(row("section", "", if editing { "Edit template" } else { "New template" }, "", "", false));
                 out.push(row("text", "server.tpl.name", "Name", "", &k.tpl_name, false));
                 out.push(row("text", "server.tpl.category", "Category", "Optional", &k.tpl_category, false));
@@ -893,7 +919,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("toggle", "server.tpl.fav", "Favourite", "", "", k.tpl_fav));
                 if !k.tpl_error.is_empty() { out.push(row("value", "", "Not saved", &k.tpl_error, "", false)); }
                 out.push(row("button", "server.tpl.create", "", "", if editing { "Save changes" } else { "Save template" }, false));
-                if editing { out.push(row("button", "server.tpl.cancel", "", "", "Cancel", false)); }
+                out.push(row("button", "server.tpl.cancel", "", "", "Cancel", false));
             }
             return Some(out);
         }
@@ -1266,9 +1292,14 @@ pub fn button(key: &str, cache: &Shared) -> Option<Box<dyn FnOnce(&Client, &Shar
         let (script, scripts) = (crate::sieve::generate_meta(&crate::sieve::with_rules(&k.filter_meta, &rules), &k.external, &k.sieve_ext), k.scripts.clone());
         return Some(Box::new(move |c: &Client, _| save_script(c, &script, &scripts)));
     }
+    // the New template form opens on this page only (nothing goes to the server)
+    if key == "server.tpl.new" {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_open = true;
+        return None;
+    }
     if key == "server.tpl.cancel" {
         clear_tpl_form(&mut cache.lock().unwrap_or_else(|e| e.into_inner()));
-        return Some(Box::new(|_, _| Ok(())));
+        return None;
     }
     if let Some(id) = key.strip_prefix("server.tpl.edit:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1370,7 +1401,11 @@ fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>, block_on: bool) -> Vec<Set
     use crate::vacation as vac;
     out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away. Shared with Bulwark.", "", false));
     // another account's reply is never shown (an edit would write it to this one)
-    let Some(v) = k.vacation.as_ref().filter(|_| vac_current(k)) else { out.push(row("value", "", "Loading…", "", "", false)); return out };
+    // still being read; a failed read says so above and is never "Loading…" for good
+    let Some(v) = k.vacation.as_ref().filter(|_| vac_current(k)) else {
+        if k.error.is_empty() { out.push(row("value", "", "Loading…", "", "", false)); }
+        return out;
+    };
     let f = k.vac_filters.clone().unwrap_or_default();
     let tz = vac::user_tz();
     out.push(row("toggle", "server.vacation.isEnabled", "Automatic reply", "On while the dates below apply (or always, without dates).", "", v["isEnabled"] == true));

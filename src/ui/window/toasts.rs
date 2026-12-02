@@ -11,9 +11,16 @@ use mdshared_ui::overlay::{toast_stack, toast_stack_new, RichToast, Toast, Toast
 use mdshared_ui::slider;
 use std::time::Instant;
 
-/// How long a toast stays: a plain one, and one that says something went wrong.
-pub(super) const TOAST_SHOWS: Duration = Duration::from_secs(6);
+/// How long a toast that says something went wrong stays at least.
 pub(super) const TOAST_ERROR_SHOWS: Duration = Duration::from_secs(12);
+
+/// How long a toast stays (Settings > Accessibility > Notification duration, `a11y::toast_secs`):
+/// None until it is closed; one that says something went wrong at least [`TOAST_ERROR_SHOWS`].
+pub(super) fn toast_shows(secs: u64, err: bool) -> Option<Duration> {
+    if secs == 0 { return None; }
+    let d = Duration::from_secs(secs);
+    Some(if err { d.max(TOAST_ERROR_SHOWS) } else { d })
+}
 
 /// The toasts on screen and what is needed to place and hit them.
 pub(super) struct Toasts {
@@ -58,7 +65,8 @@ impl Shell {
             if !self.status.is_empty() {
                 let err = is_error(&self.status);
                 let toast = self.status_toast(undo, err);
-                let until = (!undo).then(|| now + if err { TOAST_ERROR_SHOWS } else { TOAST_SHOWS });
+                let secs = crate::a11y::toast_secs(&settings::Settings::load().prefs);
+                let until = if undo { None } else { toast_shows(secs, err).map(|d| now + d) };
                 self.toasts.key = Some(self.toasts.stack.show(toast, until));
             }
         } else if undo {

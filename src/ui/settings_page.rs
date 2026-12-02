@@ -59,10 +59,20 @@ pub enum Act {
 /// Said when a server row is changed before the page has read the server.
 pub const SERVER_WAIT: &str = "Still reading this page from the server: try again in a moment.";
 
-/// The pages whose rows come from the server, in part or whole (`server_settings::rows`).
-pub fn server_tab(id: &str) -> bool {
-    matches!(id, "account" | "security" | "composing" | "organize" | "filters" | "vacation" | "recover" | "calendars" | "addressbooks")
+/// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
+/// each read by `server_settings::load` under its own name.
+pub const SERVER_PARTS: [&str; 9] = ["account", "security", "composing", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
+
+/// The server-backed parts of page `id` (`settings::PAGES`), in the page's order.
+pub fn server_parts(id: &str) -> Vec<&'static str> {
+    settings::page_def(id).map(|d| d.parts.iter().map(|p| p.tab).filter(|t| SERVER_PARTS.contains(t)).collect()).unwrap_or_default()
 }
+
+/// Whether page `id` shows rows from the server.
+pub fn server_tab(id: &str) -> bool { !server_parts(id).is_empty() }
+
+/// What a server part shows without a server (the demo, signed out).
+pub use crate::server_settings::offline_note;
 
 /// Where an address row's buttons were drawn: the row in `rows`, its Edit button and its overflow.
 #[derive(Clone, Debug)]
@@ -133,6 +143,13 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     })
 }
 
+/// Without the keystore (the demo, the automation) the rows kept in it are not shown: the admin
+/// key and its heading on About & backup.
+pub fn without_store_rows(mut rows: Vec<SettingRow>, store: bool) -> Vec<SettingRow> {
+    if !store { rows.retain(|r| r.key != "admin.key" && !(r.kind == "section" && r.label == "Stalwart admin")); }
+    rows
+}
+
 /// A multi-line row's help: its first line and how many more, or its own help when empty.
 fn lines_preview(text: &str, desc: &str) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -146,11 +163,21 @@ fn lines_preview(text: &str, desc: &str) -> String {
 /// The line under a page's title (`docs/mockups/settings-*.html`).
 pub fn subtitle(id: &str) -> &'static str {
     match id {
-        "account" => "The accounts signed in on this device, and the one you are looking at.",
-        "security" => "Manage your password, two-step sign-in, app passwords and your sessions.",
+        "account" => "The account you are looking at, the addresses you send from, and your other accounts.",
+        "privacy" => "Your password and sign-in, remote content, senders outside your organisation and read receipts.",
         "notifications" => "New mail, reminders and the sound they make.",
-        "general" => "Start page, times and how the app behaves.",
+        "general" => "Times, starting with Windows and the default mail app.",
         "appearance" => "Customize the look and feel of mdmail.",
+        "accessibility" => "Reading, contrast, motion and the keyboard.",
+        "reading" => "The message list, opening messages, attachments and deleting.",
+        "composing" => "Writing, replying, signatures, sending and templates.",
+        "rules" => "The automatic reply while you are away, and the rules the server runs on new mail.",
+        "folders" => "Your folders, and messages deleted for good that the server can still put back.",
+        "calendar" => "Views, working days, invitations and tasks, and your calendars.",
+        "contacts" => "The contact list, import and export, and your address books.",
+        "files" => "How files show, and how messages saved as files are named.",
+        "ai" => "The assistant's service, instructions, prompts and memory.",
+        "backup" => "Settings sync, backup, fixing problems, updates and the version.",
         _ => "",
     }
 }
@@ -160,26 +187,19 @@ pub fn tab_icon(id: &str) -> &'static str {
     use crate::ui::icons as i;
     match id {
         "account" => i::USER,
-        "security" => i::SHIELD,
-        "privacy" => i::EYE_OFF,
+        "privacy" => i::SHIELD,
         "notifications" => i::BELL,
-        "desktop" => i::SIDEBAR,
         "accessibility" => i::EYE,
-        "message_list" => i::INBOX,
         "reading" => i::MAIL,
         "composing" => i::EDIT,
-        "organize" | "files" => i::FOLDER,
-        "filters" => i::TAG,
-        "vacation" => i::CLOCK,
-        "recover" => i::RELOAD,
-        "calendar" | "calendars" => i::CALENDAR,
-        "contacts" | "addressbooks" => i::CONTACTS,
-        "spam" => i::SPAM,
+        "rules" => i::FILTER,
+        "folders" => i::FOLDER,
+        "files" => i::FOLDER_OPEN,
+        "calendar" => i::CALENDAR,
+        "contacts" => i::CONTACTS,
         "backup" => i::ARCHIVE,
         "appearance" => i::PALETTE,
-        "about" => i::INFO,
         "ai" => i::STAR,
-        "admin" => i::BUILDING,
         _ => i::GEAR,
     }
 }
@@ -322,7 +342,8 @@ impl Page {
         let cfg = crate::ai::Config::load_local();
         self.shown = (0..self.tabs.len()).filter(|&i| {
             let t = &self.tabs[i];
-            self.query.is_empty() || !filter_rows(s.rows(&t.id, &cfg, &self.account), &self.query, &t.label).is_empty()
+            // the page's own name matches even when its rows come from the server
+            self.query.is_empty() || t.label.to_lowercase().contains(&self.query) || !filter_rows(without_store_rows(s.rows(&t.id, &cfg, &self.account), self.store), &self.query, &t.label).is_empty()
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
@@ -360,21 +381,14 @@ impl Page {
     pub fn load(&mut self) {
         let s = Settings::load();
         let id = self.tab_id().to_string();
-        let mut rows = s.rows(&id, &self.config(), &self.account);
-        match &self.srv {
-            Some(srv) => rows = crate::app::with_server_rows(&s, srv, &id, rows),
-            None if matches!(id.as_str(), "filters" | "vacation" | "recover") || (server_tab(&id) && rows.iter().all(|r| r.kind == "section")) => {
-                rows = vec![SettingRow { kind: "value".into(), label: "On the server".into(), desc: "This page reads and writes the server: sign in to an account to use it.".into(), text: "Not in the demo".into(), ..Default::default() }];
-            }
-            None => {}
-        }
+        let srv = self.srv.clone();
+        // each part of the page with what the server has for it, or a note without a server
+        let rows = s.rows_with(&id, &self.config(), &self.account, &mut |part, rows| match &srv {
+            Some(srv) => crate::app::with_server_rows(&s, srv, part, rows),
+            None => match offline_note(part) { Some(note) => vec![note], None => rows },
+        });
+        let rows = without_store_rows(rows, self.store);
         self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
-        // the mockup's "Theme" heading over the theme cards
-        if id == "appearance" {
-            if let Some(i) = self.rows.iter().position(|r| r.kind == "select" && r.key == "theme") {
-                self.rows.insert(i, SettingRow { kind: "section".into(), label: "Theme".into(), ..Default::default() });
-            }
-        }
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         let mut style = Style::CLASSIC;
         style.backdrop = 0.0;
@@ -441,8 +455,10 @@ impl Page {
         true
     }
 
-    /// Shows the page with this id.
+    /// Shows the page with this id (or the old id of a page it took in: "vacation" opens Rules &
+    /// out of office).
     pub fn open_id(&mut self, id: &str) -> bool {
+        let id = settings::page_def(id).map_or(id, |d| d.id);
         match self.tabs.iter().position(|t| t.id == id) { Some(i) => self.open(i), None => false }
     }
 
@@ -1061,6 +1077,7 @@ mod tests {
         let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
         let mut p = Page::new(false, acc);
         assert!(p.open_id("vacation"));
+        assert_eq!(p.tab_id(), "rules");
         p.srv = Some(Default::default());
         p.rows = vec![SettingRow { kind: "toggle".into(), key: "server.vacation.isEnabled".into(), label: "Automatic reply".into(), ..Default::default() },
             SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
@@ -1073,7 +1090,8 @@ mod tests {
         p.rows = vec![SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
         assert_eq!(p.apply(0, FormValue::Bool(false)), Act::Server("server.rule.toggle:r1".into(), json!(false)));
         // another page shown: it waits again
-        assert!(p.open_id("filters"));
+        assert!(p.open_id("organize"));
+        assert_eq!(p.tab_id(), "folders");
         assert!(p.waits_for_server());
     }
 
@@ -1119,7 +1137,7 @@ b@x.org
         let s = Settings::with_prefs(Default::default());
         let cfg = crate::ai::Config::default();
         let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
-        let desk: Vec<String> = s.rows("desktop", &cfg, &acc).into_iter().map(|r| r.key).collect();
+        let desk: Vec<String> = s.rows("general", &cfg, &acc).into_iter().map(|r| r.key).collect();
         assert!(desk.contains(&"desktop.closeToTray".to_string()));
         let notes = s.rows("notifications", &cfg, &acc);
         let at = |k: &str| notes.iter().position(|r| r.key == k);

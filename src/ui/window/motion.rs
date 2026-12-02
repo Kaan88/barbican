@@ -230,7 +230,7 @@ impl Shell {
 
     /// Which list a skeleton stands for: the folder and the tab (a search has none of its own).
     fn shape_key(&self) -> String {
-        let grouped = crate::settings::Settings::load().bool("groupListByDate", true);
+        let grouped = crate::settings::flag_pref("groupListByDate");
         shape_key_of(&format!("{:?}|{:?}", self.tree.selected_folder(), self.tab), grouped, mail::list_unread_first().is_some(), chrono::Local::now().date_naive())
     }
 
@@ -247,7 +247,7 @@ impl Shell {
         if list_on && self.fx.list_since.is_none() {
             let known = if self.searching.is_none() { self.fx.shapes.get(&self.shape_key()).cloned() } else { None };
             let unread_first = mail::list_unread_first().is_some();
-            self.fx.list_shape = known.unwrap_or_else(|| mail::default_shape(crate::settings::Settings::load().bool("groupListByDate", true), unread_first));
+            self.fx.list_shape = known.unwrap_or_else(|| mail::default_shape(crate::settings::flag_pref("groupListByDate"), unread_first));
             // a list that showed rows a moment ago (another folder) gets its skeleton under the
             // fade at once, so no blank page sits between the old rows and the new ones; only a
             // list that was empty to begin with (the first load) waits for `SHOW_AFTER`

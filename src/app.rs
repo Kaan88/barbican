@@ -647,9 +647,9 @@ pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv
     if !query.trim().is_empty() {
         return (tabs, format!("Search: {query}"), p.search(query.trim(), conf, &acc, advanced));
     }
-    let rows = p.rows(tab, conf, &acc);
-    if tab == "security" { srv.lock().unwrap_or_else(|e| e.into_inner()).sec.advanced = advanced; }
-    (tabs, p.title(tab), with_server_rows(p, srv, tab, rows))
+    if settings::page_def(tab).is_some_and(|d| d.parts.iter().any(|x| x.tab == "security")) { srv.lock().unwrap_or_else(|e| e.into_inner()).sec.advanced = advanced; }
+    let rows = p.rows_with(tab, conf, &acc, &mut |part, rows| with_server_rows(p, srv, part, rows));
+    (tabs, p.title(tab), rows)
 }
 
 /// A page's rows with what the server-backed pages add (`server_settings::rows`): the account's

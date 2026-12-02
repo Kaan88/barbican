@@ -329,10 +329,17 @@ impl Tool {
     /// Whether it does something (all do since U5; print is cut).
     pub fn works(self) -> bool { true }
 
-    /// The label drawn beside the icon (the mockups label Reply and Move).
-    /// Without `labels` (a conversation: the mockup's thread toolbar) only Back keeps its word.
-    fn shown_label(self, labels: bool) -> Option<&'static str> {
-        match self { Tool::Back => Some("Back"), Tool::Reply if labels => Some("Reply"), Tool::Move if labels => Some("Move"), _ => None }
+    /// The label drawn beside the icon when the button has one (`labelled`, see [`toolbar`]): a
+    /// short word for each. Back always keeps its word.
+    fn shown_label(self, labelled: bool) -> Option<&'static str> {
+        match self {
+            Tool::Back => Some("Back"),
+            _ if !labelled => None,
+            Tool::Reply => Some("Reply"), Tool::ReplyAll => Some("Reply all"), Tool::Forward => Some("Forward"), Tool::Archive => Some("Archive"),
+            Tool::Delete => Some("Delete"), Tool::Spam => Some("Spam"), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
+            Tool::Unread => Some("Unread"), Tool::Star => Some("Star"),
+            Tool::Newer | Tool::Older | Tool::More => None,
+        }
     }
 }
 
@@ -638,7 +645,7 @@ pub struct Look {
     pub focused: bool,
     pub pointer_in: bool,
     pub high_contrast: bool,
-    /// Settings > Appearance > Show toolbar labels (a single message: Reply and Move say their name).
+    /// Settings > Appearance > Show toolbar labels (every button says its name while there is room).
     pub labels: bool,
     /// Settings > Composing > Quick reply: the reply bar under a conversation's open message.
     pub quick_reply: bool,
@@ -649,22 +656,43 @@ const WEB_MARGIN: f32 = 16.0;
 
 const TOOLS: [Tool; 13] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star, Tool::Newer, Tool::Older, Tool::More];
 
+/// Which buttons get their label first when "Show toolbar labels" is on and not all fit: the
+/// mockups' two (Reply, Move), then the most used.
+const LABEL_ORDER: [Tool; 10] = [Tool::Reply, Tool::Move, Tool::Archive, Tool::Delete, Tool::Forward, Tool::ReplyAll, Tool::Tag, Tool::Spam, Tool::Unread, Tool::Star];
+
 /// Lays the toolbar out in `bar`: the buttons from the left, Newer, Older and More at the right.
-fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> Vec<(Tool, Rect)> {
+/// With `labels` (Settings > Appearance > Show toolbar labels) every button of the left group
+/// gets its label while there is room, in [`LABEL_ORDER`]; the second value is those buttons.
+fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> (Vec<(Tool, Rect)>, Vec<Tool>) {
     let mut out = Vec::new();
     let btn = 32.0;
     let y = bar.cy() - btn / 2.0;
     // the kit's `.cmdbar`: 8 px padding, 2 px between buttons, a 13 px gap with a rule between the groups;
     // a button with a label is 1 + 10 + icon 16 + 6 + the label + 10 + 1 (a menu one has a 12 px chevron and a 6 px gap more)
-    let mut x = bar.x + 8.0;
-    let width = |p: &mut Painter, t: Tool| match t.shown_label(labels) {
+    let width = |p: &mut Painter, t: Tool, labelled: bool| match t.shown_label(labelled) {
         Some(l) => 44.0 + p.measure(Face::Ui, m.text, l) + if t == Tool::Move { 18.0 } else { 0.0 },
         None if t == Tool::Move => btn + 12.0,
         None => btn,
     };
     let tools: Vec<Tool> = back.then_some(Tool::Back).into_iter().chain(TOOLS.iter().copied().take(10)).collect();
+    // the right group's left edge, and the room the left group has without labels
+    let rx_end = bar.right() - 8.0 - 3.0 * btn - 3.0 * 2.0;
+    let mut plain = bar.x + 8.0;
+    for &t in &tools {
+        if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && plain > bar.x + 8.0 { plain += 11.0; }
+        plain += width(p, t, false) + 2.0;
+    }
+    let mut room = rx_end - 4.0 - (plain - 2.0);
+    let mut labelled: Vec<Tool> = vec![];
+    if labels {
+        for t in LABEL_ORDER {
+            let more = width(p, t, true) - width(p, t, false);
+            if more <= room { room -= more; labelled.push(t); }
+        }
+    }
+    let mut x = bar.x + 8.0;
     for t in tools {
-        let w = width(p, t);
+        let w = width(p, t, labelled.contains(&t));
         if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && x > bar.x + 8.0 { x += 11.0; }
         out.push((t, Rect::new(x, y, w, btn)));
         x += w + 2.0;
@@ -677,7 +705,7 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) ->
     }
     // what does not fit before the right group is left out (a narrow pane)
     out.retain(|(t, r)| matches!(t, Tool::Newer | Tool::Older | Tool::More) || r.right() <= rx - 4.0);
-    out
+    (out, labelled)
 }
 
 /// Reply all's two halves (the action, the menu of reply kinds).
@@ -687,7 +715,7 @@ fn reply_halves(r: Rect) -> (Rect, Rect) {
     (Rect::new(r.x, r.y, r.w - cw, r.h), Rect::new(r.right() - cw, r.y, cw, r.h))
 }
 
-fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labels: bool) {
+fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labelled: &[Tool]) {
     let pal = cols.pal;
     for (t, r) in tools {
         let ink = if t.works() { pal.text } else { pal.faint };
@@ -703,7 +731,7 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
         if matches!(t, Tool::Archive | Tool::Move) && tools.iter().any(|(o, q)| *o != *t && q.right() < r.x && q.right() + 20.0 > r.x) {
             p.fill(Rect::new(r.x - 7.0, r.cy() - 14.0, 1.0, 28.0), pal.line);
         }
-        match t.shown_label(labels) {
+        match t.shown_label(labelled.contains(t)) {
             Some(l) => {
                 p.icon(t.icon(), m.icon, r.x + 19.0, r.cy(), ink);
                 p.text(Face::Ui, m.text, r.x + 33.0, r.cy(), l, ink, r.w - 35.0);
@@ -970,9 +998,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let mut view = area;
     if top {
         let bar = Rect::new(area.x, area.y, area.w, m.toolbar_h);
-        let labels = rd.thread.is_empty() && look.labels;
-        rd.geo.tools = toolbar(p, m, bar, look.back, labels);
-        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), labels);
+        // the same in a conversation as for one message (Settings > Show toolbar labels)
+        let (tools, labelled) = toolbar(p, m, bar, look.back, look.labels);
+        rd.geo.tools = tools;
+        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled);
         p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
         view = Rect::new(area.x, bar.bottom(), area.w, (area.h - m.toolbar_h).max(0.0));
     }
@@ -1102,9 +1131,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let labels = rd.thread.is_empty() && look.labels;
-        let tools = toolbar(p, m, bar, look.back, labels);
-        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), labels);
+        let (tools, labelled) = toolbar(p, m, bar, look.back, look.labels);
+        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled);
         // on screen for the hits
         rd.geo.tools = tools.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
     }
