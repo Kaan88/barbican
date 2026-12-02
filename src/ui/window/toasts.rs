@@ -31,16 +31,40 @@ pub(super) struct Toasts {
     key: Option<u64>,
     /// Each drawn toast's key and place, from the last draw.
     hits: Vec<(u64, RichToast)>,
+    /// The status line's toast has no end time (Notification duration "Until I close them").
+    endless: bool,
 }
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new() }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false }
+    }
+
+    /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
+    /// was cleared or when it had no end time (it would stay for good under the new one); else it
+    /// keeps its time. `endless`: the new toast has no end time.
+    fn status_changed(&mut self, next: Option<(Toast, Option<Instant>)>, endless: bool) {
+        if let Some(k) = self.key.take() {
+            if next.is_none() || self.endless { self.stack.hide(k); }
+        }
+        self.endless = false;
+        if let Some((toast, until)) = next {
+            self.key = Some(self.stack.show(toast, until));
+            self.endless = endless;
+        }
     }
 }
 
 /// The warning triangle (the mockups' ic-warn).
 const WARN: &str = "M8 2.2l6.2 10.9a.6 .6 0 0 1-.5 .9H2.3a.6 .6 0 0 1-.5-.9zM8 6.4v3.4M7.825 11.7a.175 .175 0 1 0 .35 0a.175 .175 0 1 0-.35 0z";
+
+/// A status line's toast: the sending toast with its Undo link and seconds left (`undo`), else
+/// the text with a check or a warning, and a close button when `closable`.
+fn status_toast_of(text: &str, undo: Option<u32>, err: bool, closable: bool) -> Toast {
+    let t = Toast::new(text.to_string());
+    if let Some(secs) = undo { return t.glyph(crate::ui::icons::SEND).action("Undo").countdown(Some(secs)); }
+    t.glyph(if err { WARN } else { crate::ui::icons::CHECK_CIRCLE }).closable(closable)
+}
 
 /// Whether a status line says something went wrong (the words the shell's messages use).
 fn is_error(text: &str) -> bool {
@@ -56,19 +80,19 @@ impl Shell {
         let undo = self.undo_offered();
         if self.status != self.toasts.seen {
             self.toasts.seen = self.status.clone();
-            // the line was cleared (Escape): its toast goes; said again: the old one keeps its time
-            if let Some(k) = self.toasts.key.take() {
-                if self.status.is_empty() { self.toasts.stack.hide(k); }
-            }
             // an Undo toast does not stay when something else is said
             if !undo { self.hide_undo_toast(); }
-            if !self.status.is_empty() {
+            // the line was cleared (Escape): its toast goes; said again: the old one keeps its
+            // time, or goes when it had none
+            let next = (!self.status.is_empty()).then(|| {
                 let err = is_error(&self.status);
-                let toast = self.status_toast(undo, err);
                 let secs = crate::a11y::toast_secs(&settings::Settings::load().prefs);
                 let until = if undo { None } else { toast_shows(secs, err).map(|d| now + d) };
-                self.toasts.key = Some(self.toasts.stack.show(toast, until));
-            }
+                // a toast with no end time can always be closed
+                (self.status_toast(undo, err || (!undo && until.is_none())), until)
+            });
+            let endless = next.as_ref().is_some_and(|(_, until)| !undo && until.is_none());
+            self.toasts.status_changed(next, endless);
         } else if undo {
             // the countdown moves in place
             if let Some(k) = self.toasts.key {
@@ -82,15 +106,10 @@ impl Shell {
         }
     }
 
-    /// The toast for the status line now.
-    fn status_toast(&self, undo: bool, err: bool) -> Toast {
-        let mut t = Toast::new(self.status.clone());
-        if undo {
-            let secs = self.undo.as_ref().map(|u| u.until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32).unwrap_or(0);
-            return t.glyph(crate::ui::icons::SEND).action("Undo").countdown(Some(secs));
-        }
-        t = t.glyph(if err { WARN } else { crate::ui::icons::CHECK_CIRCLE });
-        t.closable(err)
+    /// The toast for the status line now; `closable` gives it a close button (a problem, or a
+    /// toast with no end time).
+    fn status_toast(&self, undo: bool, closable: bool) -> Toast {
+        status_toast_of(&self.status, undo.then(|| self.undo.as_ref().map(|u| u.until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32).unwrap_or(0)), is_error(&self.status), closable)
     }
 
     /// The Undo toast goes when its offer is over.
@@ -152,7 +171,7 @@ impl Shell {
     /// The close button of toast `key`.
     pub(super) fn close_toast(&mut self, key: u64) {
         self.toasts.stack.hide(key);
-        if self.toasts.key == Some(key) { self.status.clear(); self.toasts.seen.clear(); self.toasts.key = None; }
+        if self.toasts.key == Some(key) { self.status.clear(); self.toasts.seen.clear(); self.toasts.key = None; self.toasts.endless = false; }
     }
 
     /// Whether anything of the toasts is on screen or on its way.
@@ -162,6 +181,32 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toast_with_no_end_time_can_be_closed_and_goes_when_replaced() {
+        let now = Instant::now();
+        let mut t = Toasts::new();
+        // Notification duration 0, "Until I close them": no end time, a close button
+        let show = |t: &mut Toasts, text: &str| {
+            let until = toast_shows(0, false).map(|d| now + d);
+            assert!(until.is_none());
+            t.status_changed(Some((status_toast_of(text, None, false, until.is_none()), until)), until.is_none());
+        };
+        show(&mut t, "Saving\u{2026}");
+        show(&mut t, "Saved.");
+        t.stack.tick(now + Duration::from_secs(5));
+        let shown: Vec<&Toast> = t.stack.current().map(|(_, x)| x).collect();
+        assert_eq!(shown.len(), 1, "the toast of Saving… went when Saved. replaced it");
+        assert_eq!(shown[0], &status_toast_of("Saved.", None, false, true));
+        assert_ne!(shown[0], &status_toast_of("Saved.", None, false, false), "it has its close button");
+        // with an end time an ordinary toast keeps it and has no close button; a problem stays 12 s at least
+        assert_eq!(toast_shows(5, false), Some(Duration::from_secs(5)));
+        assert_eq!(toast_shows(5, true), Some(TOAST_ERROR_SHOWS));
+        assert_eq!(toast_shows(60, true), Some(Duration::from_secs(60)));
+        // cleared: it goes
+        t.status_changed(None, false);
+        assert_eq!(t.stack.current().count(), 0);
+    }
 
     #[test]
     fn errors_are_told_from_the_rest() {

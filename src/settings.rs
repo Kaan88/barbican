@@ -518,6 +518,16 @@ pub fn inbox_type(p: &Map<String, Value>) -> &'static str {
     }
 }
 
+/// A Bulwark settings file: its `mvInboxType` only counts when its Mountain View layout was
+/// chosen or the user chose the Inbox type (`explicitSettings`). Bulwark stores its default
+/// ("unread-first") for everyone, which here would turn the unread-first Inbox on in every layout.
+pub fn migrate_inbox_type(state: &mut Map<String, Value>) {
+    if !state.contains_key("mvInboxType") { return; }
+    let mountain = state.get("interfaceLayout").and_then(Value::as_str) == Some("mountain-view");
+    let chosen = state.get("explicitSettings").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "mvInboxType"));
+    if !mountain && !chosen { state.remove("mvInboxType"); }
+}
+
 /// One part of a Settings page: the rows of one source (a tab of the schema, or one mdmail
 /// builds, see [`Settings::source_rows`]), all of them or only some of its sections.
 #[derive(Clone, Copy, Debug)]
@@ -816,7 +826,7 @@ impl Settings {
         drop_plugin_keys(&mut imported);
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
-        if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); }
+        if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); migrate_inbox_type(&mut imported); }
         let (kept, dropped) = self.checked(imported);
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);

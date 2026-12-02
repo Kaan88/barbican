@@ -309,3 +309,32 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     p.search("");
     assert_eq!(p.shown().len(), p.tabs.len());
 }
+
+#[test]
+fn a_bulwark_import_turns_the_unread_first_inbox_on_only_when_it_was_chosen() {
+    let m = |v: Value| v.as_object().unwrap().clone();
+    // Bulwark stores its default for everyone: not chosen, so it goes
+    let mut p = m(json!({"mvInboxType": "unread-first", "theme": "dark"}));
+    settings::migrate_inbox_type(&mut p);
+    assert!(!p.contains_key("mvInboxType"));
+    // its Mountain View layout was chosen, or the Inbox type itself: kept
+    let mut mountain = m(json!({"mvInboxType": "unread-first", "interfaceLayout": "mountain-view"}));
+    settings::migrate_inbox_type(&mut mountain);
+    assert_eq!(mountain["mvInboxType"], json!("unread-first"));
+    let mut chosen = m(json!({"mvInboxType": "unread-first", "explicitSettings": ["mvInboxType"]}));
+    settings::migrate_inbox_type(&mut chosen);
+    assert_eq!(chosen["mvInboxType"], json!("unread-first"));
+    let mut other = m(json!({"mvInboxType": "unread-first", "explicitSettings": ["theme"]}));
+    settings::migrate_inbox_type(&mut other);
+    assert!(!other.contains_key("mvInboxType"));
+    // through an import: a Bulwark file keeps the plain Inbox, mdmail's own export keeps the choice
+    let mut s = Settings::with_prefs(Map::new());
+    s.import(&json!({"mvInboxType": "unread-first", "theme": "dark", "showPreview": true})).unwrap();
+    assert_eq!(settings::inbox_type(&s.prefs), "default");
+    let mut s = Settings::with_prefs(Map::new());
+    s.import(&json!({"version": 2, "settings": {"mvInboxType": "unread-first", "interfaceLayout": "mountain-view"}})).unwrap();
+    assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
+    let mut s = Settings::with_prefs(Map::new());
+    s.import(&json!({"app": "mdmail", "settings": {"mvInboxType": "unread-first"}})).unwrap();
+    assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
+}
