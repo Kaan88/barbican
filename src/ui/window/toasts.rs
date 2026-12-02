@@ -84,14 +84,16 @@ impl Shell {
             if !undo { self.hide_undo_toast(); }
             // the line was cleared (Escape): its toast goes; said again: the old one keeps its
             // time, or goes when it had none
+            let err = is_error(&self.status);
             let next = (!self.status.is_empty()).then(|| {
-                let err = is_error(&self.status);
                 let secs = crate::a11y::toast_secs(&settings::Settings::load().prefs);
                 let until = if undo { None } else { toast_shows(secs, err).map(|d| now + d) };
                 // a toast with no end time can always be closed
                 (self.status_toast(undo, err || (!undo && until.is_none())), until)
             });
-            let endless = next.as_ref().is_some_and(|(_, until)| !undo && until.is_none());
+            // a problem with no end time stays until it is closed (it has its close button): only
+            // an ordinary toast with no end time gives way to the next line
+            let endless = !err && next.as_ref().is_some_and(|(_, until)| !undo && until.is_none());
             self.toasts.status_changed(next, endless);
         } else if undo {
             // the countdown moves in place
@@ -206,6 +208,14 @@ mod tests {
         // cleared: it goes
         t.status_changed(None, false);
         assert_eq!(t.stack.current().count(), 0);
+        // a problem with no end time is kept when the next line comes (endless is false for it)
+        let err = status_toast_of("Could not save", None, true, true);
+        t.status_changed(Some((err.clone(), toast_shows(0, true).map(|d| now + d))), false);
+        show(&mut t, "Saved.");
+        t.stack.tick(now + Duration::from_secs(5));
+        let mut texts: Vec<&str> = t.stack.current().map(|(_, x)| x.text()).collect();
+        texts.sort();
+        assert_eq!(texts, ["Could not save", "Saved."]);
     }
 
     #[test]

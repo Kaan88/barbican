@@ -1156,3 +1156,4 @@ From the fable design review (report 2.2, 2.7, 3.1, 3.2) and its row list.
 
 - Notification duration 0 ("Until I close them"): a toast with no end time has its close button (`status_toast_of(.., closable)`, closable for a problem or no end time), and when a new status line replaces it the old one goes (`Toasts::status_changed`, `endless`); test: Saving… then Saved. leaves one closable toast.
 - A Bulwark settings import no longer turns the unread-first Inbox on: `settings::migrate_inbox_type` (in the import's non-mdmail branch, beside the sound and address-book migrations) drops `mvInboxType` unless `interfaceLayout` is "mountain-view" or the key is in `explicitSettings`; mdmail's own export keeps it. Tests 1657, release build 0 warnings.
+- An error toast with no end time (duration 0) is not hidden by the next status line: it stays until closed (only an ordinary toast with no end time gives way); in the same test.
