@@ -103,7 +103,7 @@ impl TaskPanel {
         let mut title = FramedField::new().with_placeholder("Task title").with_face(Face::Semibold);
         title.set_escape_clears(false);
         title.field_mut().set_text(&f.title);
-        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.task-notes");
+        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.task-notes");
         notes.set_text(&f.notes);
         let mut step_field = FramedField::new().with_placeholder("Add a step");
         step_field.set_escape_clears(true);

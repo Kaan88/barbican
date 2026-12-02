@@ -89,7 +89,7 @@ impl Editor {
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let mut e = Editor {
-            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.contact-notes"),
+            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
             book: crate::contacts::default_book(), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
@@ -472,8 +472,8 @@ impl Editor {
         hits.push((Hit::EdSave, sr));
         // the boxes' own menus last
         let win = area;
-        for i in &mut self.inputs { crate::ui::elevation::draw_field_menu(&mut i.i, p, &pal, win); }
-        crate::ui::elevation::draw_area_menu(&mut self.notes, p, &pal, win);
+        for i in &mut self.inputs { i.i.draw_menu(p, &pal, win); }
+        self.notes.draw_menu(p, &pal, win);
     }
 
     /// Draws one text box at `r`, records its place and its hit.

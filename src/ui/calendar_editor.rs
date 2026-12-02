@@ -250,7 +250,7 @@ impl Editor {
         Editor {
             event: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
-            location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
+            location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
             guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
             title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), guest_in: textin::input("mdmail.field.cal-guests"),
             guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),

@@ -184,7 +184,7 @@ fn measure(p: &mut Painter, text: &str) -> f32 {
 }
 
 /// Draws a tip in `r` (from `place`): the name in the text colour, the key after it muted; the
-/// frame and shadow are the shell's other tips' (`elevation::tip`).
+/// frame and shadow are the shell's other tips' (`elevation::mid`).
 pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, text: &str) {
     crate::ui::elevation::mid(p, r, 5.0, pal.dark);
     p.frame(r, 5.0, pal.popup, pal.popup_line);

@@ -2,7 +2,7 @@
 //! field and panel, the RSVP note, the Files name, the shortcuts filter): a click puts the caret
 //! where it lands, Shift+click extends the selection, a double click selects a word and a triple
 //! click everything, a drag selects and scrolls the text past the box's ends, and a right click
-//! opens Cut, Copy, Paste and Select all (`elevation::draw_field_menu`). It is the toolkit's
+//! opens Cut, Copy, Paste and Select all (`FieldInput::draw_menu`, with the toolkit's shadow). It is the toolkit's
 //! `textfield::FieldInput` beside each field; this module routes a page's events to them.
 //!
 //! The page keeps its keys (its Enter, Tab, Escape, suggestion lists and digit filters) and decides
@@ -188,7 +188,7 @@ pub fn timer<M: 'static, F: Fields + ?Sized>(cx: &mut Cx<'_, M>, page: &mut F, n
 
 /// Draws the open edit menus of the page's fields, over everything (after the page and its popups).
 pub fn draw_menus<F: Fields + ?Sized>(page: &mut F, p: &mut Painter, pal: &Palette, window: Rect) {
-    for s in page.text_slots() { super::elevation::draw_field_menu(s.input, p, pal, window); }
+    for s in page.text_slots() { s.input.draw_menu(p, pal, window); }
 }
 
 /// The pointer's cursor at `x`, `y`: the I-beam over a field a press would edit and all through a

@@ -687,8 +687,8 @@ impl Shell {
         panel.rect = rect;
         panel.geo = geo;
         let full = Rect::new(0.0, 0.0, w, h);
-        crate::ui::elevation::draw_field_menu(&mut panel.from_in, p, &pal, full);
-        crate::ui::elevation::draw_field_menu(&mut panel.words_in, p, &pal, full);
+        panel.from_in.draw_menu(p, &pal, full);
+        panel.words_in.draw_menu(p, &pal, full);
     }
 
     /// The panel's fields' timers (caret blink, double click).

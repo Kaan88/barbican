@@ -251,7 +251,7 @@ impl Composer {
         let mut fields = [mk(Face::Ui, "mdmail.field.compose-to"), mk(Face::Ui, "mdmail.field.compose-cc"), mk(Face::Ui, "mdmail.field.compose-bcc"), mk(Face::Semibold, "mdmail.field.compose-subject")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
-        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.compose");
+        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
             inline: None,
@@ -1789,10 +1789,10 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &
 
 /// Draws the fields' and the body's edit menus (last, over everything).
 pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer) {
-    for (_, i) in c.fields.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
-    if let Some((_, i)) = c.find.as_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); }
-    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { crate::ui::elevation::draw_field_menu(i, p, pal, window); } }
-    crate::ui::elevation::draw_area_menu(&mut c.body, p, pal, window);
+    for (_, i) in c.fields.iter_mut() { i.draw_menu(p, pal, window); }
+    if let Some((_, i)) = c.find.as_mut() { i.draw_menu(p, pal, window); }
+    if let Some(ov) = c.over.as_mut() { for (_, i) in ov.iter_mut() { i.draw_menu(p, pal, window); } }
+    c.body.draw_menu(p, pal, window);
     // the send warnings dialog over everything (B3's dialog helper can take this over)
     let hc = c.high_contrast;
     draw_warn(p, pal, window, c, hc);

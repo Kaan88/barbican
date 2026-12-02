@@ -3734,28 +3734,21 @@ impl App for Shell {
         self.draw_centre(cx, p);
         self.draw_overlays(cx, p);
         if let Some(m) = self.menu.as_mut() {
-            // one elevation for every menu (ui::elevation::menu_at), whichever code opened it: the
-            // shadow is cast here (scaled by the menuShadow setting), the toolkit's own is off
-            let mut look = Self::menu_look();
-            let strength = look.shadow_strength;
-            look.shadow = false; look.soft_shadow = false;
-            m.set_look(look);
+            // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
+            // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
+            m.set_look(Self::menu_look());
             let area = Rect::new(0.0, 0.0, w, h);
-            m.place_in(p, area);
-            super::elevation::menu_at(p, m.rect(), look.radius, pal.dark, strength);
             m.draw_in(p, &pal, area);
         }
-        crate::ui::elevation::draw_field_menu(&mut self.search_input, p, &pal, Rect::new(0.0, 0.0, w, h));
+        self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {
-            for (_, input) in self.signin.fields.iter_mut() { crate::ui::elevation::draw_field_menu(input, p, &pal, Rect::new(0.0, 0.0, w, h)); }
+            for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
-        // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
-        if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
         // the boxes that showed a caret are drawn again when its blink next changes
         match super::caret::end(damage) {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
