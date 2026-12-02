@@ -1,0 +1,63 @@
+# Admin dashboard while it loads (light): the cards at their places, skeleton bars in them.
+mock = "admin"
+demo = "mockups"
+theme = "light"
+steps = ["admin open overview", "admin skeleton", "sleep 0.6"]
+
+[[probe]]
+id = "AD.rail-mark"
+pkg = "AD"
+kind = "color"
+at = [7, 230]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "AD.rail-on"
+pkg = "AD"
+kind = "color"
+at = [26, 214]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.nav-on"
+pkg = "AD"
+kind = "color"
+at = [160, 130]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.head-52"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 400
+from = 60
+to = 130
+token = "--line"
+ctol = 6
+expect = 93
+tol = 1
+
+[[probe]]
+id = "AD.card-gap"
+pkg = "AD"
+kind = "edge"
+axis = "x"
+line = 150
+from = 535
+to = 560
+token = "--line"
+ctol = 6
+expect = 545
+tol = 1
+
+[[probe]]
+id = "AD.skel-bar"
+pkg = "AD"
+kind = "not-color"
+at = [340, 111]
+token = "--card-fill"
+tol = 4

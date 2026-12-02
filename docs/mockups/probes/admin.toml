@@ -1,0 +1,104 @@
+# Admin dashboard, Overview: the head (52), the card row, the chart and its side column, the third
+# row, the card fill; the rail's Admin and the sidebar's row selected.
+# (dark)
+mock = "admin"
+demo = "mockups"
+theme = "dark"
+steps = ["admin open overview", "sleep 0.6"]
+
+[[probe]]
+id = "AD.rail-mark"
+pkg = "AD"
+kind = "color"
+at = [7, 230]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "AD.rail-on"
+pkg = "AD"
+kind = "color"
+at = [26, 214]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.nav-on"
+pkg = "AD"
+kind = "color"
+at = [160, 130]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.head-52"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 400
+from = 60
+to = 130
+token = "--line"
+ctol = 6
+expect = 93
+tol = 1
+
+[[probe]]
+id = "AD.card-gap"
+pkg = "AD"
+kind = "edge"
+axis = "x"
+line = 150
+from = 535
+to = 560
+token = "--line"
+ctol = 6
+expect = 545
+tol = 1
+
+[[probe]]
+id = "AD.card-last"
+pkg = "AD"
+kind = "edge"
+axis = "x"
+line = 150
+from = 1025
+to = 1040
+token = "--line"
+ctol = 6
+expect = 1032
+tol = 1
+
+[[probe]]
+id = "AD.chart-split"
+pkg = "AD"
+kind = "edge"
+axis = "x"
+line = 240
+from = 950
+to = 990
+token = "--line"
+ctol = 6
+expect = 963
+tol = 1
+
+[[probe]]
+id = "AD.row3-top"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 1100
+from = 525
+to = 560
+token = "--line"
+ctol = 6
+expect = 533
+tol = 2
+
+[[probe]]
+id = "AD.card-fill"
+pkg = "AD"
+kind = "color"
+at = [500, 180]
+token = "--card-fill"
+tol = 4

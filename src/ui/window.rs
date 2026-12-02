@@ -12,6 +12,7 @@ mod centre;
 mod composing;
 mod dock;
 mod contacts_view;
+mod admin_view;
 mod files_view;
 mod calendar_view;
 mod list_head;
@@ -92,6 +93,8 @@ pub enum Fid {
     FilesSide, Contacts, ContactsSide,
     /// The settings page (U8).
     Settings,
+    /// The Stalwart admin view and its sidebar (`window/admin_view.rs`).
+    Admin, AdminSide,
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
     /// The icon-only buttons of the Calendar, Contacts or Files page: one stop, the arrows move
@@ -228,6 +231,8 @@ pub struct Shell {
     timers: Timers,
     push_types: HashSet<String>,
     blink: Option<Duration>,
+    /// The automation asked the background window to blink its caret (`caret-blink on`).
+    caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
     /// The status line's text as toasts (`window/toasts.rs`).
@@ -288,6 +293,8 @@ pub struct Shell {
     cal: calendar_view::CalUi,
     /// The Contacts view (v27).
     contacts: contacts_view::ContactsUi,
+    /// The Stalwart admin view (v29, `window/admin_view.rs`).
+    admin: admin_view::AdminUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
     /// from the rail's avatar, as the mockups' mail-3pane).
     show_head: bool,
@@ -404,6 +411,7 @@ impl Shell {
             timers: Timers::new(),
             push_types: HashSet::new(),
             blink: None,
+            caret_blink_bg: false,
             shots: Vec::new(),
             status: String::new(),
             toasts: toasts::Toasts::new(),
@@ -438,6 +446,7 @@ impl Shell {
             files: Default::default(),
             cal: Default::default(),
             contacts: Default::default(),
+            admin: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
             storage_at: None,
@@ -624,8 +633,10 @@ impl Shell {
         self.files_reset();
         self.cal_reset();
         self.contacts_reset();
+        self.admin_reset();
         crate::compose::clear_identities();
-        self.undo = None;
+        // a held send still goes out on the server (nothing cancels it here): it counts
+        if let Some(u) = self.undo.take() { composing::learn_style(&u); }
         // nothing of one account is undone through another
         self.undo_stack.clear();
         self.comp.rcpt = None;
@@ -831,6 +842,8 @@ impl Shell {
             0
         });
         self.session = Session::Live { client: client.clone(), user: s.user.clone() };
+        // the rail's Admin: an admin key kept for this server and account
+        self.admin_recheck();
         self.storage = None;
         self.storage_at = None;
         self.refresh_storage();
@@ -1479,7 +1492,7 @@ impl Shell {
             }
         }
         if f.rail.contains(x, y) {
-            return layout::rail_items(f.rail, &self.m).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
+            return layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
         }
         if f.side.contains(x, y) && self.has_folders() {
             if self.folded() {
@@ -1516,7 +1529,7 @@ impl Shell {
             // nothing on them changes with the pointer
             Target::Title | Target::Search => Rect::default(),
             Target::Caption(b) => layout::caption(w, match b { WinButton::Close => 0, WinButton::Max => 1, _ => 2 }),
-            Target::Rail(i) => layout::rail_items(f.rail, &self.m).into_iter().find(|(x, _)| *x == i)?.1,
+            Target::Rail(i) => layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(x, _)| *x == i)?.1,
             Target::Head if !self.folded() => side.head,
             Target::Compose => if self.folded() { strip.compose } else { side.compose },
             Target::Fold => if self.folded() { strip.unfold } else { side.fold },
@@ -1564,7 +1577,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || self.composer.as_ref().is_some_and(|k| k.any_menu_open()) };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.rect()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -1651,7 +1664,7 @@ impl Shell {
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
-                let r = layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
+                let r = layout::rail_items(self.frame(cx).rail, &self.m, self.admin_on()).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
@@ -1659,6 +1672,7 @@ impl Shell {
             Target::Rail(RailItem::Files) => self.open_files(),
             Target::Rail(RailItem::Calendar) => self.open_calendar(),
             Target::Rail(RailItem::Contacts) => self.open_contacts(),
+            Target::Rail(RailItem::Admin) => self.open_admin(),
             Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
@@ -1741,6 +1755,7 @@ impl Shell {
             Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Folder(c) => return self.folder_cmd(cx, c),
             Pick::Body(c) => return self.body_chose(cx, c),
+            Pick::Admin(i) => return self.admin_range(cx, i),
             Pick::Ident(key, asks) => {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
@@ -1854,7 +1869,7 @@ impl Shell {
                 Some(Fid::Rail(it)) => match name {
                     KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
                     KeyName::Down | KeyName::Up => {
-                        let all: Vec<RailItem> = RailItem::TOP.iter().chain(RailItem::FOOT.iter()).copied().collect();
+                        let all: Vec<RailItem> = RailItem::all(self.admin_on());
                         let i = all.iter().position(|x| *x == it).unwrap_or(0);
                         let j = if name == KeyName::Down { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() };
                         self.focus.focus(Fid::Rail(all[j]));
@@ -2180,6 +2195,7 @@ impl Shell {
         if cmd == "cal" { return Some(self.cal_command(cx, rest)); }
         if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
         if cmd == "body" { return Some(self.body_command(cx, rest)); }
+        if cmd == "admin" { return Some(self.admin_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -2201,6 +2217,8 @@ impl Shell {
             // says `rest` on the status line, so as a toast (the toasts' probes)
             "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
             "toast" => "usage: toast TEXT".into(),
+            // the background window's caret blinks (it is steady there, for steady screenshots)
+            "caret-blink" => { self.caret_blink_bg = rest.trim() == "on"; cx.request_redraw_all(); format!("caret-blink {}", self.caret_blink_bg) }
             "fold" => {
                 let want = match rest { "on" => true, "off" => false, _ => !self.folded() };
                 if want != self.folded() { self.toggle_fold(cx); }
@@ -2287,7 +2305,7 @@ impl Shell {
             },
             "menu" => {
                 let r = if self.folded() || !self.show_head || rest == "rail" {
-                    layout::rail_items(self.frame(cx).rail, &self.m).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
+                    layout::rail_items(self.frame(cx).rail, &self.m, self.admin_on()).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
                 } else {
                     self.side_parts(self.frame(cx).side).head
                 };
@@ -2516,13 +2534,17 @@ impl Shell {
         let files_side = files_side || (contacts_on && !folded);
         // the pages' icon buttons: one stop before the page's own (not over the composer's picker)
         let tools = !self.page_tools().is_empty() && (cal_on || contacts_on || (self.view == RailItem::Files && self.files.page.is_some()));
+        // the admin view's own sidebar (its sections) takes the side pane as the Files view's does
+        let admin = self.admin_on();
+        let admin_view = self.admin_view();
+        let files_side = files_side || (admin_view && !folded);
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
         // signed out the form is the only thing under the title row
         for p in &sign { f.add_in_group(Fid::GSign, Fid::Sign(*p)); }
         if sign.is_empty() {
-            for it in RailItem::TOP.iter().chain(RailItem::FOOT.iter()) { f.add_in_group(Fid::GRail, Fid::Rail(*it)); }
+            for it in RailItem::all(admin) { f.add_in_group(Fid::GRail, Fid::Rail(it)); }
         }
         // the settings view's page list and the Files view's own sidebar (drawn and handled by
         // the page, one stop for the whole page) take the side pane: the head, Compose and the
@@ -2542,7 +2564,9 @@ impl Shell {
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
         if tools { f.add_in_group(Fid::GReader, Fid::PageTools); }
         if files_on { f.add_in_group(Fid::GReader, Fid::Files); }
-        if files_side && !contacts_on && !cal_on { f.add_in_group(Fid::GSide, Fid::FilesSide); }
+        if files_side && !contacts_on && !cal_on && !admin_view { f.add_in_group(Fid::GSide, Fid::FilesSide); }
+        if admin_view { f.add_in_group(Fid::GReader, Fid::Admin); }
+        if admin_view && !folded { f.add_in_group(Fid::GSide, Fid::AdminSide); }
         if contacts_on { f.add_in_group(Fid::GReader, Fid::Contacts); }
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
@@ -2553,7 +2577,7 @@ impl Shell {
     fn focus_rect(&self, cx: &Cx<'_, Msg>, id: Fid) -> Option<Rect> {
         let f = self.frame(cx);
         match id {
-            Fid::Rail(i) => layout::rail_items(f.rail, &self.m).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
+            Fid::Rail(i) => layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
             Fid::Head => Some(self.side_parts(f.side).head),
             Fid::Comp(p) => self.composer.as_ref().and_then(|k| k.rect(p)),
             Fid::Compose if self.folded() => Some(layout::strip_parts(f.side, &self.m).compose),
@@ -2599,8 +2623,7 @@ impl Shell {
                 high_contrast: cx.high_contrast(),
                 ..field::Look::default()
             };
-            super::fieldstyle::draw_blinking(p, &pal, cx.anim(), "search", self.blink, r, &mut self.search, look, self.focus.ring_visible(Fid::Search));
-            if look.focused { cx.animating(r); }
+            super::fieldstyle::draw_blinking(p, &pal, r, &mut self.search, look, self.focus.ring_visible(Fid::Search));
             // the "/" that puts the keyboard here, while the field is empty and not in use
             if self.search.text().is_empty() && !look.focused {
                 let k = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, r.h - 12.0);
@@ -2664,7 +2687,7 @@ impl Shell {
         p.fill(f.rail, pal.title);
         cx.frost(p, f.rail);
         let inbox_unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
-        for (it, r) in layout::rail_items(f.rail, &m) {
+        for (it, r) in layout::rail_items(f.rail, &m, self.admin_on()) {
             let t = Target::Rail(it);
             if it == RailItem::Account {
                 self.button_fill(p, r, t, false);
@@ -2701,7 +2724,7 @@ impl Shell {
         if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
-        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() {
+        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on() || self.admin_view()) && !self.signed_out() {
             if !self.folded() { return; }
             let s = layout::strip_parts(f.side, &m);
             self.button_fill(p, s.unfold, Target::Fold, false);
@@ -2900,6 +2923,7 @@ impl Shell {
             return centre(p, f.content, &[("Signing in\u{2026}", Face::Ui, pal.muted)]);
         }
         if self.view == RailItem::Settings && self.settings_page.is_some() { return self.draw_settings(p, f, anim); }
+        if self.admin_view() { return self.draw_admin(p, f, focused); }
         if self.view == RailItem::Files && self.files.page.is_some() { return self.draw_files(p, f, focused); }
         if self.cal_on() { return self.draw_calendar(p, f, focused); }
         if self.view == RailItem::Contacts && self.contacts.page.is_some() { return self.draw_contacts(p, f, focused); }
@@ -2907,7 +2931,9 @@ impl Shell {
             let title = format!("{} \u{2014} not built yet", self.view.label());
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
-        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused, hc); }
+        // the composer's caret shows in the automation's background window too (as the search
+        // box's does), for its shots; the pages keep the window's own focus
+        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused || self.background, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         if self.forced == states::Forced::Error {
             let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
@@ -3113,6 +3139,8 @@ impl App for Shell {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // a key, typed text or a press: the caret is solid from here and blinks again later
+        if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
@@ -3169,6 +3197,10 @@ impl App for Shell {
         }
         // a dialog up (the window's or the composer's) has the keyboard: the title row's search does not
         if self.menu.is_none() && !self.modal_open() && self.search_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.admin_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -3366,6 +3398,11 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        // the caret's blink changes: only the boxes that show one are drawn again
+        if name == super::caret::TIMER {
+            for r in super::caret::rects() { cx.request_redraw(r); }
+            return;
+        }
         if self.panel_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
@@ -3450,6 +3487,12 @@ impl App for Shell {
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
         cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
+        // the caret of the boxes drawn below: its blink's phase this frame (`ui::caret`)
+        // steady with reduced motion, and in the automation's background window (steady shots)
+        // unless the automation asked for the blink (`caret-blink on`)
+        let typing = cx.focused() || self.background;
+        let half = if !cx.anim().animates() || (self.background && !self.caret_blink_bg) { None } else { self.blink };
+        super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
         let pal = self.col.pal;
         // what changed since the last frame is saved to blend from, before this one draws
@@ -3469,12 +3512,7 @@ impl App for Shell {
                 high_contrast: cx.high_contrast(),
                 demo_hint: self.demo.then_some("Demo: any email, the password \u{201c}demo\u{201d}."),
             };
-            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look, cx.anim(), self.blink);
-            if cx.focused() {
-                if let Some(Fid::Sign(part @ signin::Part::Field(_))) = self.focus.focused() {
-                    if let Some(r) = self.signin.rect(part) { cx.animating(r); }
-                }
-            }
+            signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
             self.sync_ime(cx);
         } else {
             if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
@@ -3512,6 +3550,7 @@ impl App for Shell {
         self.draw_modals(cx, p);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);
+        self.draw_admin_dialog(cx, p);
         self.draw_centre(cx, p);
         self.draw_overlays(cx, p);
         if let Some(m) = self.menu.as_mut() {
@@ -3536,6 +3575,11 @@ impl App for Shell {
         }
         // a TextArea menu that opened this frame had no shadow (see `draw_area_menu`): one more frame
         if crate::ui::elevation::take_area_menu_unplaced() { let now = cx.now(); cx.anim().wake_at(now); cx.animating(Rect::new(0.0, 0.0, w, h)); }
+        // the boxes that showed a caret are drawn again when its blink next changes
+        match super::caret::end(damage) {
+            Some(at) => cx.timer_at(super::caret::TIMER, at),
+            None => { cx.cancel_timer(super::caret::TIMER); }
+        }
         // the automation channel's screenshots: a frame that drew the whole window
         if !self.shots.is_empty() {
             if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {

@@ -319,6 +319,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     CHAT_USER.lock().unwrap().clear();
     bodycache::with(|b| b.clear());
     crate::listcache::with(|l| l.clear());
+    crate::smart_compose::forget_session();
     unified::clear();
     if last { settings::forget_trusted_senders(); }
     // what was read from the account's address book; the book itself stays on the server

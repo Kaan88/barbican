@@ -1781,6 +1781,13 @@
     },
     {
      "kind": "toggle",
+     "label": "Suggest greetings and sign-offs",
+     "desc": "While you write, a faint suggestion completes \"Hi\" with the recipients' names and \"Kind regards\" with your name. Press Tab to take it. It is worked out on this device from your recipients and the mail you sent; nothing is sent anywhere.",
+     "key": "smartGreetingsEnabled",
+     "default": true
+    },
+    {
+     "kind": "toggle",
      "label": "Right-to-left editing support",
      "desc": "Adds a direction button to the composer toolbar so you can set paragraphs left-to-right or right-to-left",
      "key": "rtlEditingSupport",

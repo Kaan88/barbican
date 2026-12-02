@@ -504,10 +504,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
     match tab {
         0 => vec![
             row(vec![
-                (1.0, vec![x.card("Received Messages", ib, "Messages accepted into the queue", &["queue.message-queued"], Count, Up, 0)]),
-                (1.0, vec![x.card("Sent Messages", is, "Authenticated submissions queued", &["queue.authenticated-message-queued"], Count, Up, 1)]),
-                (1.0, vec![x.card("Pending Messages", ic, "Messages waiting in the queue", &["queue.count"], Count, Down, 0)]),
-                (1.0, vec![x.card("Server Memory", im, "Resident memory of the server", &["server.memory"], Bytes, Neutral, 2)]),
+                (1.0, vec![x.card("Received messages", ib, "Messages accepted into the queue", &["queue.message-queued"], Count, Up, 0)]),
+                (1.0, vec![x.card("Sent messages", is, "Authenticated submissions queued", &["queue.authenticated-message-queued"], Count, Up, 1)]),
+                (1.0, vec![x.card("Pending messages", ic, "Messages waiting in the queue", &["queue.count"], Count, Down, 0)]),
+                (1.0, vec![x.card("Server memory", im, "Resident memory of the server", &["server.memory"], Bytes, Neutral, 2)]),
             ]),
             row(vec![
                 (2.3, vec![x.chart("Messages", &[("received", &["queue.message-queued"]), ("sent", &["queue.authenticated-message-queued"])], Count, 0, 306)]),
@@ -519,8 +519,8 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
             ]),
             row(vec![
                 (1.0, vec![
-                    { let mut p = x.card("Total Users", "\u{E716}", "Accounts in the directory", &["dir.accounts"], Count, Neutral, 1); p.height = 115; p }
-                    , { let mut p = x.card("Total Domains", "\u{E774}", "Domains served", &["dir.domains"], Count, Neutral, 1); p.height = 115; p }]),
+                    { let mut p = x.card("Total users", "\u{E716}", "Accounts in the directory", &["dir.accounts"], Count, Neutral, 1); p.height = 115; p }
+                    , { let mut p = x.card("Total domains", "\u{E774}", "Domains served", &["dir.domains"], Count, Neutral, 1); p.height = 115; p }]),
                 (1.5, vec![x.chart("Memory usage", &[("memory", &["server.memory"])], Bytes, 0, 242)]),
             ]),
         ],
@@ -538,10 +538,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
         ],
         2 => vec![
             cards(vec![
-                x.card("Queued Messages", ic, "Messages waiting in the queue", &["queue.count"], Count, Down, 0),
-                x.card("Active Sessions", "\u{E8AB}", "Outbound delivery connections", &["delivery.active-connections"], Count, Neutral, 1),
-                x.card("Session Time", "\u{E916}", "Average SMTP session duration", &["smtp.request-time"], Ms, Down, 0),
-                x.card("Delivery Time", "\u{E916}", "Average time from submission to delivery", &["delivery.total-time"], Ms, Down, 2),
+                x.card("Queued messages", ic, "Messages waiting in the queue", &["queue.count"], Count, Down, 0),
+                x.card("Active sessions", "\u{E8AB}", "Outbound delivery connections", &["delivery.active-connections"], Count, Neutral, 1),
+                x.card("Session time", "\u{E916}", "Average SMTP session duration", &["smtp.request-time"], Ms, Down, 0),
+                x.card("Delivery time", "\u{E916}", "Average time from submission to delivery", &["delivery.total-time"], Ms, Down, 2),
             ]),
             row(vec![
                 (2.0, vec![x.chart("Messages", &[("received", &["queue.message-queued"]), ("sent", &["queue.authenticated-message-queued"])], Count, 0, 300)]),
@@ -555,10 +555,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
         ],
         3 => vec![
             cards(vec![
-                x.card("Threats Blocked", "\u{E83D}", "Connections from blocked IPs", &["security.ip-blocked"], Count, Neutral, 0),
-                x.card("IPs Banned", "\u{F140}", "New fail-to-ban bans", &["security.authentication-ban", "security.abuse-ban", "security.scan-ban", "security.loiter-ban"], Count, Down, 1),
-                x.card("Auth Failures", "\u{E72E}", "Failed logins", &["auth.failed"], Count, Down, 0),
-                x.card("Spam Blocked", "\u{E7BA}", "Messages classified as spam", &["message-ingest.spam"], Count, Neutral, 2),
+                x.card("Threats blocked", "\u{E83D}", "Connections from blocked IPs", &["security.ip-blocked"], Count, Neutral, 0),
+                x.card("IPs banned", "\u{F140}", "New fail-to-ban bans", &["security.authentication-ban", "security.abuse-ban", "security.scan-ban", "security.loiter-ban"], Count, Down, 1),
+                x.card("Auth failures", "\u{E72E}", "Failed logins", &["auth.failed"], Count, Down, 0),
+                x.card("Spam blocked", "\u{E7BA}", "Messages classified as spam", &["message-ingest.spam"], Count, Neutral, 2),
             ]),
             row(vec![
                 (2.0, vec![x.chart("Fail-to-ban", &[("auth", &["security.authentication-ban"]), ("brute", &["security.abuse-ban", "security.scan-ban"]),
@@ -587,10 +587,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
         ],
         5 => vec![
             cards(vec![
-                x.card("Gateway Encrypted", "\u{E72E}", "Messages encrypted by the gateway", &["encryption.gateway-encrypted"], Count, Up, 0),
-                x.card("Gateway Plaintext", "\u{E785}", "Messages sent without encryption", &["encryption.gateway-plaintext"], Count, Down, 1),
-                x.card("Encrypted at Rest", "\u{E8B7}", "Messages encrypted at rest", &["encryption.at-rest-encrypted"], Count, Up, 0),
-                x.card("Key Lookup Time", "\u{E916}", "Average key lookup time", &["encryption.key-lookup-time"], Ms, Down, 2),
+                x.card("Gateway encrypted", "\u{E72E}", "Messages encrypted by the gateway", &["encryption.gateway-encrypted"], Count, Up, 0),
+                x.card("Gateway plaintext", "\u{E785}", "Messages sent without encryption", &["encryption.gateway-plaintext"], Count, Down, 1),
+                x.card("Encrypted at rest", "\u{E8B7}", "Messages encrypted at rest", &["encryption.at-rest-encrypted"], Count, Up, 0),
+                x.card("Key lookup time", "\u{E916}", "Average key lookup time", &["encryption.key-lookup-time"], Ms, Down, 2),
             ]),
             row(vec![
                 (2.0, vec![x.chart("Gateway", &[("encrypted", &["encryption.gateway-encrypted"]), ("plaintext", &["encryption.gateway-plaintext"]),
@@ -602,10 +602,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
         ],
         6 => vec![
             cards(vec![
-                x.card("Ingest Time", "\u{E916}", "Average message ingestion time", &["message-ingest.time"], Ms, Down, 0),
-                x.card("DNS Lookup Time", "\u{E774}", "Average DNS lookup time", &["dns.lookup-time"], Ms, Down, 1),
-                x.card("Server Memory", im, "Resident memory of the server", &["server.memory"], Bytes, Neutral, 0),
-                x.card("Memory Budget", im, "Memory budget in use", &["limit.memory-budget"], Bytes, Neutral, 2),
+                x.card("Ingest time", "\u{E916}", "Average message ingestion time", &["message-ingest.time"], Ms, Down, 0),
+                x.card("DNS lookup time", "\u{E774}", "Average DNS lookup time", &["dns.lookup-time"], Ms, Down, 1),
+                x.card("Server memory", im, "Resident memory of the server", &["server.memory"], Bytes, Neutral, 0),
+                x.card("Memory budget", im, "Memory budget in use", &["limit.memory-budget"], Bytes, Neutral, 2),
             ]),
             row(vec![(1.0, vec![x.chart("Memory", &[("server", &["server.memory"]), ("smtp buffers", &["server.buffered-memory-smtp"]),
                 ("read buffers", &["server.buffered-memory-read"])], Bytes, 2, 280)])]),
@@ -616,10 +616,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
         ],
         7 => vec![
             cards(vec![
-                x.card("Data Read", "\u{E8B7}", "Average data store read time", &["store.data-read-time"], Ms, Down, 0),
-                x.card("Data Write", "\u{E8B7}", "Average data store write time", &["store.data-write-time"], Ms, Down, 1),
-                x.card("Blob Read", "\u{E7B8}", "Average blob store read time", &["store.blob-read-time"], Ms, Down, 0),
-                x.card("Blob Write", "\u{E7B8}", "Average blob store write time", &["store.blob-write-time"], Ms, Down, 2),
+                x.card("Data read", "\u{E8B7}", "Average data store read time", &["store.data-read-time"], Ms, Down, 0),
+                x.card("Data write", "\u{E8B7}", "Average data store write time", &["store.data-write-time"], Ms, Down, 1),
+                x.card("Blob read", "\u{E7B8}", "Average blob store read time", &["store.blob-read-time"], Ms, Down, 0),
+                x.card("Blob write", "\u{E7B8}", "Average blob store write time", &["store.blob-write-time"], Ms, Down, 2),
             ]),
             row(vec![
                 (1.0, vec![x.chart("Data store", &[("read", &["store.data-read-time"]), ("write", &["store.data-write-time"])], Ms, 2, 280)]),
@@ -628,10 +628,10 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
         ],
         8 => vec![
             cards(vec![
-                x.card("Index Time", "\u{E916}", "Average indexing time", &["search-index.index-time"], Ms, Down, 0),
-                x.card("Batch Indexed", "\u{E721}", "Documents indexed", &["search-index.batch-indexed"], Count, Up, 1),
+                x.card("Index time", "\u{E916}", "Average indexing time", &["search-index.index-time"], Ms, Down, 0),
+                x.card("Batch indexed", "\u{E721}", "Documents indexed", &["search-index.batch-indexed"], Count, Up, 1),
                 x.card("Truncated", "\u{E8C6}", "Documents truncated while indexing", &["search-index.document-truncated"], Count, Down, 0),
-                x.card("Partition Retries", "\u{E72C}", "Index partition retries", &["search-index.partition-retry"], Count, Down, 2),
+                x.card("Partition retries", "\u{E72C}", "Index partition retries", &["search-index.partition-retry"], Count, Down, 2),
             ]),
             row(vec![
                 (2.0, vec![x.chart("Pending", &[("email", &["search-index.pending-email"]), ("calendar", &["search-index.pending-calendar"]),
@@ -657,9 +657,9 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
             row(vec![
                 // same 110px height as the stat cards on every other tab
                 (1.0, vec![{ let mut p = x.ratio("Hit rate", "\u{E945}", &["cache.hit"], &["cache.miss"], "Lookups served from the cache."); p.height = 110; p }]),
-                (1.0, vec![x.card("Cache Hits", "\u{E73E}", "Cache hits", &["cache.hit"], Count, Up, 0)]),
-                (1.0, vec![x.card("Cache Misses", "\u{E711}", "Cache misses", &["cache.miss"], Count, Down, 1)]),
-                (1.0, vec![x.card("Cache Size", im, "Memory used by caches", &["cache.size"], Bytes, Neutral, 2)]),
+                (1.0, vec![x.card("Cache hits", "\u{E73E}", "Cache hits", &["cache.hit"], Count, Up, 0)]),
+                (1.0, vec![x.card("Cache misses", "\u{E711}", "Cache misses", &["cache.miss"], Count, Down, 1)]),
+                (1.0, vec![x.card("Cache size", im, "Memory used by caches", &["cache.size"], Bytes, Neutral, 2)]),
             ]),
             row(vec![
                 (2.0, vec![x.chart("Lookups", &[("hit", &["cache.hit"]), ("miss", &["cache.miss"])], Count, 0, 300)]),
@@ -707,7 +707,7 @@ fn fetch(a: &Admin, names: &[&str], from: i64, to: i64) -> Result<Vec<Sample>, S
 /// status says why. Blocking: call off the UI thread.
 pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) -> (Vec<DashRow>, String) {
     let res = (|| -> Result<Data, String> {
-        let a = Admin::new(c).ok_or("Add a Stalwart admin API key in Settings → Admin.")?;
+        let a = Admin::new(c).ok_or("Add a Stalwart admin API key in Settings → About & backup → Stalwart admin.")?;
         let to = chrono::Utc::now().timestamp();
         let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
         let from = to - span;
@@ -735,8 +735,67 @@ pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) ->
     }
 }
 
+/// The dashboard's pages (tab index order of [`load_tab`]): label and the shell icon's name.
+/// "Task manager" is the WebUI's "Tasks" metrics, named apart from the Tasks list beside it.
+pub const TABS: [&str; 11] = ["Overview", "Network", "Delivery", "Security", "Message authentication", "Encryption",
+    "Performance", "Storage", "Search index", "Task manager", "Cache"];
+
+/// The time ranges of [`load_tab`], in its order.
+pub const RANGES: [&str; 4] = ["Last hour", "Last 24 hours", "Last 7 days", "Last 30 days"];
+
+/// The demo's dashboard (`MDMAIL_DEMO`): made-up samples over the window ending at `to`, run
+/// through the same layout as a server's, so the demo and the screenshots show every panel kind
+/// with data. Never calls a server.
+pub fn demo_tab(tab: usize, range: usize, h12: bool, to: i64) -> Vec<DashRow> {
+    let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
+    let from = to - span;
+    let mut samples = vec![];
+    for (k, name) in metrics(tab).into_iter().enumerate() {
+        let kind = if name.ends_with("-time") { Kind::Histogram }
+            else if ["active-connections", "memory", "queue.count", "pending", "size", "budget", "task-manager.due", "back-pressure"].iter().any(|g| name.contains(g)) { Kind::Gauge }
+            else { Kind::Counter };
+        // a level per metric: failures and spam small, passes and ham large
+        let h = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+        let small = ["fail", "spam", "ban", "blocked", "bounced", "retry", "stalled", "expired", "truncated", "bogus", "error", "warnings", "rejected", "too-large", "miss", "dsn", "report", "skipped", "plaintext", "unauthorized"].iter().any(|w| name.contains(w));
+        let base = match kind {
+            Kind::Histogram => 4.0 + (h % 40) as f64,
+            Kind::Gauge if name.contains("memory") || name.contains("size") || name.contains("budget") => 180e6 + (h % 120) as f64 * 1e6,
+            Kind::Gauge => 3.0 + (h % 30) as f64,
+            Kind::Counter if small => 1.0 + (h % 5) as f64,
+            Kind::Counter => 12.0 + (h % 50) as f64,
+        };
+        let seed = (h % 97) as f64 / 13.0 + k as f64;
+        for i in 0..buckets {
+            let x = i as f64;
+            let wave = 1.0 + 0.45 * (x / 4.0 + seed).sin() + 0.25 * (x / 9.0 + seed * 2.0).sin() + 0.1 * (x * 1.7 + seed).sin();
+            let v = (base * wave).max(0.0);
+            let t = from + ((i as f64 + 0.5) * span as f64 / buckets as f64) as i64;
+            let (count, sum) = match kind { Kind::Histogram => (10.0, v * 10.0), Kind::Counter => (v.round(), 0.0), Kind::Gauge => (v.round(), 0.0) };
+            samples.push(Sample { metric: name.to_string(), kind, t, count, sum });
+        }
+    }
+    let extra: HashMap<String, f64> = [("dir.accounts".to_string(), 128.0), ("dir.domains".to_string(), 4.0)].into_iter().collect();
+    let d = Data { from, to, buckets, samples, extra };
+    layout(tab, &Ctx { d: &d, range, h12 })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_demo_fills_every_tab() {
+        for tab in 0..super::TABS.len() {
+            let rows = super::demo_tab(tab, 1, false, 1_780_000_000);
+            assert!(!rows.is_empty(), "tab {tab}");
+            for p in rows.iter().flat_map(|r| r.cols.iter()).flat_map(|c| c.panels.iter()) {
+                match p.kind {
+                    0 | 4 => assert!(!p.value.is_empty() && p.value != "—", "tab {tab} {}", p.title),
+                    1 | 2 => assert!(!p.areas.is_empty() || !p.lines.is_empty(), "tab {tab} {}", p.title),
+                    _ => assert!(!p.bars.is_empty(), "tab {tab} {}", p.title),
+                }
+            }
+        }
+    }
+
     use super::*;
 
     fn flat_data() -> Data {

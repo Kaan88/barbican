@@ -20,6 +20,7 @@
 //! * `desk`: the tray icon, taskbar badge and what a notification asks for (U5; run by
 //!   `window::system`).
 pub mod actions;
+pub mod admin_page;
 pub mod background;
 pub mod body_menu;
 pub mod composer;
@@ -30,10 +31,12 @@ pub mod calendar_editor;
 pub mod demo_cal;
 pub mod task_panel;
 pub mod demo;
+pub mod demo_admin;
 pub mod demo_mock;
 pub mod desk;
 pub mod elevation;
 pub mod empty;
+pub mod caret;
 pub mod fieldstyle;
 pub mod fx;
 pub mod folder_tree;

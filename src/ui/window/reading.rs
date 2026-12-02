@@ -35,6 +35,8 @@ pub enum Pick {
     Folder(super::folder_menu::FCmd),
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
+    /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
+    Admin(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
