@@ -1156,8 +1156,6 @@ const BODY_LINE: f32 = 1.6;
 /// Send and its schedule caret (kit `.splitbtn`).
 const SEND_W: f32 = 96.0;
 const CARET_W: f32 = 32.0;
-/// How far past a half's edge its box is drawn (and clipped away) so the inner corners are square.
-const SPLIT_BLEED: f32 = 12.0;
 
 /// The warning fill and edge of an external recipient's chip (tokens.css `--warning-fill`, and
 /// `--warning-line`: the warning ink at 45% over the fill).
@@ -1629,12 +1627,9 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let send_label = c.busy.unwrap_or("Send");
     let tw = p.measure(Face::Semibold, m.text, send_label);
     let sr = Rect::new(x + ROW_PAD, by, SEND_W, button::HEIGHT);
-    // the two halves are one split button: rounded on the outer corners only (each half's box
-    // is drawn wider and clipped to the half, so its inner corners are square), a 1 px gap
-    // between them (kit `.splitbtn`)
-    let clip = p.clip(sr);
-    button::draw(p, pal, Rect::new(sr.x, sr.y, sr.w + SPLIT_BLEED, sr.h), "", button::Kind::Primary, lk(Part::Send));
-    p.restore(clip);
+    // the two halves are one split button: rounded on the outer corners only (the toolkit's
+    // `button::Corners`, K-mail), a 1 px gap between them (kit `.splitbtn`)
+    button::draw_corners(p, pal, sr, "", button::Kind::Primary, lk(Part::Send), button::Corners::LEFT);
     let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
     if c.busy.is_none() {
         let group = button::LEADING_ICON + button::LEADING_GAP + tw;
@@ -1648,9 +1643,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     }
     c.parts.push((Part::Send, sr));
     let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
-    let clip = p.clip(dr);
-    button::draw(p, pal, Rect::new(dr.x - SPLIT_BLEED, dr.y, dr.w + SPLIT_BLEED, dr.h), "", button::Kind::Primary, lk(Part::Schedule));
-    p.restore(clip);
+    button::draw_corners(p, pal, dr, "", button::Kind::Primary, lk(Part::Schedule), button::Corners::RIGHT);
     p.icon(icons::DOWN, 12.0, dr.cx(), dr.cy(), ink);
     c.parts.push((Part::Schedule, dr));
     // Attach, Attach from Files: subtle icon buttons
