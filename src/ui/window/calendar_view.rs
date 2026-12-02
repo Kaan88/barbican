@@ -9,6 +9,7 @@ use super::*;
 use crate::ui::calendar_editor::{Editor, Out};
 use crate::ui::calendar_page::{self as cp, Act, CalInfo, Details, Group, Page, SaveReq, View};
 use crate::ui::demo_cal;
+use crate::ui::textin::Fields as _;
 use crate::{cal_editor, cal_extra, calendar, recurrence, writeq};
 use mdshared_ui::textarea::{Area, Outcome as AreaOutcome};
 use chrono::{Local, NaiveDate, NaiveDateTime};
@@ -673,6 +674,8 @@ impl Shell {
         let keys_here = self.focus.focused() == Some(Fid::Calendar);
         let scale = cx.scale();
         let Some(page) = self.cal.page.as_mut() else { return false };
+        // the single-line fields' edit menus, drags and Shift+F10 (`ui::textin`), before the notes
+        if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         // the editor's notes: a text area of the toolkit, given every event first
         let asking = page.has_ask_pub();
         if let Some(ed) = page.editor.as_mut().filter(|e| !asking && !e.overlay_open()) {
@@ -700,21 +703,36 @@ impl Shell {
         let act = match *event {
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw_all(); }
-                return (page.modal() || page.ctx_open()) && area.contains(x, y);
+                let mine = (page.modal() || page.ctx_open()) && area.contains(x, y);
+                // the I-beam over a text field (the window's own move sets it when the move is not ours)
+                if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
+                return mine;
             }
             // the right-click menu of an event, an empty slot or a day
+            // (on a text field: its edit menu, the field taking the keyboard as a left press gives it)
             Event::Press { x, y, button: Button::Right, .. } if area.contains(x, y) => {
                 self.focus.focus(Fid::Calendar);
                 self.focus.pointer_used();
                 let Some(page) = self.cal.page.as_mut() else { return false };
-                page.context(x, y)
+                match page.text_at(x, y) {
+                    Some(at) => {
+                        let a = page.press(x, y, 1);
+                        crate::ui::textin::after_press(cx, page, Some(at), true, event);
+                        a
+                    }
+                    None => page.context(x, y),
+                }
             }
             Event::Press { x, y, button: Button::Left, clicks } if area.contains(x, y) => {
                 self.status.clear();
                 self.focus.focus(Fid::Calendar);
                 self.focus.pointer_used();
                 let Some(page) = self.cal.page.as_mut() else { return false };
-                page.press(x, y, clicks.min(3) as u8)
+                // the page decides what the press focuses; a text field it focused then puts its caret there
+                let at = page.text_at(x, y);
+                let a = page.press(x, y, clicks.min(3) as u8);
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                a
             }
             Event::Press { x, y, .. } if area.contains(x, y) => return true,
             Event::Release { x, y, button: Button::Left } => {

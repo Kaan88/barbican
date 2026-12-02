@@ -5,6 +5,9 @@ use super::*;
 use crate::ui::settings_page::{self as sp, Act, Page};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 
+/// The host timer of a settings text row's drag past its ends.
+const SETTINGS_TEXT_TIMER: &str = "mdmail.field.settings-row";
+
 /// The settings that change how a message list row reads: a change builds the rows again.
 const LIST_KEYS: [&str; 12] = [
     "groupListByDate", "showPreview", "dateFormat", "dateLocale", "timeFormat", "showTagChips", "showAttachmentChips",
@@ -416,22 +419,62 @@ impl Shell {
         if let Event::Press { x, y, .. } = *event {
             if ours(x, y) { page.find_focus = false; }
         }
+        // Shift+F10 on a text row: its edit menu, under the row
+        if let Event::Key(ref k) = *event {
+            if keyed && k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt {
+                let anchor = page.edit_menu_anchor();
+                if let (Some(items), Some(r)) = (page.edit_menu(None), anchor) {
+                    self.open_edit_menu(cx, items, (r.x + 8.0, r.bottom()));
+                    return true;
+                }
+            }
+        }
+        // the text rows' presses, drags and releases go the shaped route (caret where the pointer is)
+        let (now, mods, scale) = (cx.now(), cx.mods(), cx.scale());
         let act = match *event {
             Event::PointerMove { x, y } => {
-                if page.pointer_move(x, y) { cx.request_redraw(content); }
-                return ours(x, y);
+                let (moved, a) = page.pointer_move_with(x, y, cx.gfx().map(|g| (now, g, scale)));
+                Self::settings_text_timer(cx, page);
+                if moved { cx.request_redraw(content); }
+                // the I-beam over the search, the multi-line editor and the text rows
+                if ours(x, y) {
+                    let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));
+                    let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) } else { page.form.pointer_cursor_at(x, y) };
+                    cx.set_cursor(c.unwrap_or(Cursor::Default));
+                }
+                if a == Act::None { return ours(x, y); }
+                a
             }
             Event::Press { x, y, button: Button::Left, clicks } if ours(x, y) => {
                 self.status.clear();
                 self.focus.focus(Fid::Settings);
                 self.focus.pointer_used();
-                page.press(x, y, Mods::default(), clicks.min(3) as u8)
+                let a = page.press_with(x, y, mods, clicks.min(3) as u8, cx.gfx().map(|g| (now, g, scale)));
+                Self::settings_text_timer(cx, page);
+                a
+            }
+            // a right press on a text row: its edit menu (Cut, Copy, Paste, Select all)
+            Event::Press { x, y, button: Button::Right, .. } if ours(x, y) => {
+                if let Some(items) = page.edit_menu(Some((x, y))) {
+                    self.status.clear();
+                    self.focus.focus(Fid::Settings);
+                    self.focus.pointer_used();
+                    self.open_edit_menu(cx, items, (x, y));
+                }
+                return true;
             }
             Event::Press { x, y, .. } if ours(x, y) => return true,
             Event::Release { x, y, button: Button::Left } => {
-                let a = page.release(x, y);
+                let a = page.release_with(x, y, cx.gfx().map(|g| (now, g, scale)));
+                Self::settings_text_timer(cx, page);
                 if a == Act::None && !ours(x, y) { return false; }
                 a
+            }
+            // the window lost the keyboard or the pointer: a text drag ends (the event goes on)
+            Event::Focus(false) | Event::PressLost { .. } => {
+                page.form.cancel_text_pointer();
+                Self::settings_text_timer(cx, page);
+                return false;
             }
             Event::Wheel { dy, .. } if ours(self.pointer.0, self.pointer.1) => {
                 if page.wheel(self.pointer.0, self.pointer.1, -dy) { cx.request_redraw(content); }
@@ -454,6 +497,48 @@ impl Shell {
         if act == Act::Unused { return false; }
         self.settings_act(cx, act);
         true
+    }
+
+    /// The text rows' drag past a row's ends scrolls its text on this timer.
+    fn settings_text_timer(cx: &mut Cx<'_, Msg>, page: &sp::Page) {
+        match page.form.text_scroll_deadline() {
+            Some(at) => cx.timer_at(SETTINGS_TEXT_TIMER, at),
+            None => { cx.cancel_timer(SETTINGS_TEXT_TIMER); }
+        }
+    }
+
+    /// The settings view's text timers: a text row's edge scroll, the search field's. True: taken.
+    pub(super) fn settings_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        let Some(page) = self.settings_page.as_mut() else { return false };
+        if name == SETTINGS_TEXT_TIMER {
+            let now = cx.now();
+            let moved = cx.gfx().is_some_and(|g| page.form.tick_text_scroll(now, g));
+            Self::settings_text_timer(cx, page);
+            if moved { cx.request_redraw_all(); }
+            return true;
+        }
+        let r = page.find_rect;
+        page.find.on_timer(cx, &mut page.find_input, r, name).taken()
+    }
+
+    /// A text row's edit menu at `at`, in the window's menu (its look and shadow); a chosen item is
+    /// `Pick::Edit`.
+    fn open_edit_menu(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<Item<mdshared_ui::textfield::ContextAction>>, at: (f32, f32)) {
+        let items: Vec<MarkedItem<Pick>> = items.into_iter().map(|i| Item {
+            id: Pick::Edit(i.id), label: i.label, hint: i.hint, icon: i.icon, enabled: i.enabled, checked: i.checked, checkable: i.checkable, separator_before: i.separator_before,
+        }.into()).collect();
+        let mut m = Menu::new_marked(items, at.0, at.1, false).min_width(160.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(m);
+        cx.request_redraw_all();
+    }
+
+    /// The edit menu's choice, for the text row with the keyboard.
+    pub(super) fn settings_edit(&mut self, cx: &mut Cx<'_, Msg>, action: mdshared_ui::textfield::ContextAction) {
+        let Some(page) = self.settings_page.as_mut() else { return };
+        let a = page.edit_action(action);
+        if a != Act::None && a != Act::Unused { self.settings_act(cx, a); }
+        cx.request_redraw_all();
     }
 
     /// Draws the view in the content area.

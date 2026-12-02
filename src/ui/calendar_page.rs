@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use mdshared_ui::pane;
 use mdshared_ui::segments;
 use mdshared_ui::theme::Palette;
+use mdshared_ui::textfield::FieldInput;
+use super::textin::{self, Fields, Slot};
 
 pub const HEAD_H: f32 = 52.0;
 pub const GUTTER: f32 = 56.0;
@@ -287,6 +289,9 @@ pub struct Page {
     /// The note sent with an answer (the details panel), and whether it has the keyboard.
     pub rsvp_note: FramedField,
     pub rsvp_focus: bool,
+    /// The pointer's editing of the task field and the note (`ui::textin`).
+    task_in: FieldInput,
+    rsvp_in: FieldInput,
     /// The event the note field was filled for.
     rsvp_for: String,
 }
@@ -341,7 +346,7 @@ impl Page {
             grid_body: Rect::default(), content: Rect::default(), ask: None, drag: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
-            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(),
+            rsvp_note: { let mut f = FramedField::new().with_placeholder("Add a note for the organizer (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
         }
     }
 
@@ -1812,6 +1817,75 @@ impl Page {
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
             "tasks": self.tasks.len(), "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
         })
+    }
+}
+
+/// The screen's single-line fields, for the pointer's editing (`ui::textin`): the editor's, the
+/// task panel's, the task field and the answer's note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKey { Ed(ced::TextKey), Panel(super::task_panel::TextKey), Task, Rsvp }
+
+impl Page {
+    /// The task panel when it is the Tasks view's and nothing is asked over it.
+    fn panel_shown(&self) -> bool { self.ask.is_none() && self.editor.is_none() && self.view == View::Tasks && self.task_panel.is_some() }
+}
+
+impl Fields for Page {
+    type Key = TextKey;
+
+    fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
+        if self.ask.is_some() { return None; }
+        if let Some(ed) = self.editor.as_ref() { return ed.text_at(x, y).map(TextKey::Ed); }
+        // the right-click menu and a dropdown close on a press, and take it
+        if self.ctx.is_some() || self.menu.is_some() { return None; }
+        if self.panel_shown() {
+            let tp = self.task_panel.as_ref().unwrap();
+            if tp.contains(x, y) { return tp.text_at(x, y).map(TextKey::Panel); }
+        }
+        match self.hit(x, y) {
+            Some(Hit::TaskAdd) if self.view == View::Tasks => Some(TextKey::Task),
+            Some(Hit::RsvpNote) if self.details.is_some() => Some(TextKey::Rsvp),
+            _ => None,
+        }
+    }
+
+    fn text_focus(&self) -> Option<TextKey> {
+        if let Some(ed) = self.editor.as_ref() { return if self.ask.is_none() { ed.text_focus().map(TextKey::Ed) } else { None }; }
+        if self.panel_shown() {
+            if let Some(k) = self.task_panel.as_ref().and_then(|t| t.text_focus()) { return Some(TextKey::Panel(k)); }
+        }
+        if self.task_focus && self.view == View::Tasks { return Some(TextKey::Task); }
+        if self.rsvp_focus && self.details.is_some() { return Some(TextKey::Rsvp); }
+        None
+    }
+
+    fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
+        let at = |h: Hit| self.hits.iter().rev().find(|(k, _)| *k == h).map(|(_, r)| *r).unwrap_or_default();
+        let (task_r, rsvp_r) = (at(Hit::TaskAdd), at(Hit::RsvpNote));
+        let mut v: Vec<Slot<'_, TextKey>> = vec![];
+        if let Some(ed) = self.editor.as_mut() {
+            v.extend(ed.text_slots().into_iter().map(|s| Slot { key: TextKey::Ed(s.key), field: s.field, input: s.input, r: s.r }));
+        }
+        if let Some(tp) = self.task_panel.as_mut() {
+            v.extend(tp.text_slots().into_iter().map(|s| Slot { key: TextKey::Panel(s.key), field: s.field, input: s.input, r: s.r }));
+        }
+        v.push(Slot { key: TextKey::Task, field: textin::Field::Framed(&mut self.task_field), input: &mut self.task_in, r: task_r });
+        v.push(Slot { key: TextKey::Rsvp, field: textin::Field::Framed(&mut self.rsvp_note), input: &mut self.rsvp_in, r: rsvp_r });
+        v
+    }
+
+    fn text_edited(&mut self, k: TextKey) {
+        match k {
+            TextKey::Ed(k) => if let Some(ed) = self.editor.as_mut() { ed.text_edited(k) },
+            TextKey::Panel(k) => if let Some(tp) = self.task_panel.as_mut() { tp.text_edited(k) },
+            TextKey::Task | TextKey::Rsvp => {}
+        }
+    }
+
+    fn text_menu_open(&self) -> bool {
+        self.task_in.menu_open() || self.rsvp_in.menu_open()
+            || self.editor.as_ref().is_some_and(|e| e.text_menu_open())
+            || self.task_panel.as_ref().is_some_and(|t| t.text_menu_open())
     }
 }
 

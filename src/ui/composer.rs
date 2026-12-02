@@ -240,12 +240,12 @@ impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        let mk = |face: Face| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), FieldInput::new().menu_look(crate::ui::elevation::menu_look()));
+        let mk = |face: Face, timer: &'static str| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), crate::ui::textin::input(timer));
         // the subject is semibold (kit `.cfield` with font-weight 600)
-        let mut fields = [mk(Face::Ui), mk(Face::Ui), mk(Face::Ui), mk(Face::Semibold)];
+        let mut fields = [mk(Face::Ui, "mdmail.field.compose-to"), mk(Face::Ui, "mdmail.field.compose-cc"), mk(Face::Ui, "mdmail.field.compose-bcc"), mk(Face::Semibold, "mdmail.field.compose-subject")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
-        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::area_menu_look());
+        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
             inline: None,
@@ -428,7 +428,7 @@ impl Composer {
     /// Opens the find bar, seeded with the body's selection when it is on one line.
     pub fn open_find(&mut self) {
         let seed = self.body.find_seed().map(str::to_string);
-        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_placeholder("Find in message"), FieldInput::new().menu_look(crate::ui::elevation::menu_look())));
+        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_placeholder("Find in message"), crate::ui::textin::input("mdmail.field.compose-find")));
         if let Some(t) = seed { ff.field_mut().set_text(&t); }
         let q = ff.text().to_string();
         self.body.set_find(&q, FindOptions::default());
@@ -653,12 +653,12 @@ impl Composer {
             Some(o) => o.clone(),
             None => crate::recipients::split_mailbox(compose::from_list().get(self.from_index).map(String::as_str).unwrap_or("")),
         };
-        let mk = |ph: &str, t: &str| {
+        let mk = |ph: &str, t: &str, timer: &'static str| {
             let mut f = FramedField::new().with_placeholder(ph);
             f.field_mut().set_text(t);
-            (f, FieldInput::new().menu_look(crate::ui::elevation::menu_look()))
+            (f, crate::ui::textin::input(timer))
         };
-        self.over = Some([mk("Name", &n), mk("Address", &e)]);
+        self.over = Some([mk("Name", &n, "mdmail.field.compose-from-name"), mk("Address", &e, "mdmail.field.compose-from-address")]);
         self.over_error = None;
     }
 

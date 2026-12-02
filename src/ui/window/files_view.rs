@@ -409,11 +409,15 @@ impl Shell {
         let keys_here = picker || self.focus.focused() == Some(Fid::Files);
         let side_keys = !picker && self.focus.focused() == Some(Fid::FilesSide);
         let page = if picker { self.files.picker.as_mut().unwrap() } else { self.files.page.as_mut().unwrap() };
+        // the name field's edit menu, drag and Shift+F10 (`ui::textin`)
+        if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         let act = match *event {
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw_all(); }
                 // the picker is modal over the content
-                return area.contains(x, y) || (picker && f.content.contains(x, y));
+                let mine = area.contains(x, y) || (picker && f.content.contains(x, y));
+                if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
+                return mine;
             }
             Event::Press { x, y, button: Button::Left, clicks } if area.contains(x, y) => {
                 self.status.clear();
@@ -421,7 +425,19 @@ impl Shell {
                 let to_side = !picker && !folded && f.side.contains(x, y);
                 self.focus.focus(if to_side { Fid::FilesSide } else { Fid::Files });
                 self.focus.pointer_used();
-                page.press(x, y, clicks.min(3) as u8)
+                // a press on the name being typed puts its caret there
+                let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                let a = page.press(x, y, clicks.min(3) as u8);
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                a
+            }
+            // a right press on the name: its edit menu
+            Event::Press { x, y, button: Button::Right, .. } if area.contains(x, y) && crate::ui::textin::Fields::text_at(&*page, x, y).is_some() => {
+                self.focus.focus(Fid::Files);
+                self.focus.pointer_used();
+                let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                Act::Redraw
             }
             // a press beside the picker closes it (as Bulwark's dialog backdrop)
             Event::Press { x, y, .. } if picker && f.content.contains(x, y) && !area.contains(x, y) => Act::Cancel,

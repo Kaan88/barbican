@@ -21,6 +21,9 @@ use mdshared_ui::settings::{Form, LayoutPreview, Outcome, Row, Style, ThemeCard,
 use mdshared_ui::theme::Palette;
 use serde_json::{json, Value};
 
+/// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
+pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
+
 /// The page list's width and its rows' height.
 pub const NAV_W: f32 = 200.0;
 const NAV_ROW: f32 = 34.0;
@@ -345,7 +348,7 @@ impl Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
-            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: FieldInput::new().menu_look(crate::ui::elevation::menu_look()),
+            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, armed: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -601,7 +604,7 @@ impl Page {
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
-                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look());
+                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::area_menu_look()).timer_name("mdmail.area.settings-lines");
                         area.set_caret(r.text.len());
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
@@ -722,7 +725,13 @@ impl Page {
         match self.after_focus() { Act::None => a, b => b }
     }
 
-    pub fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u8) -> Act {
+    pub fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u8) -> Act { self.press_with(x, y, mods, clicks, None) }
+
+    /// A press on the shaped text route (`Form::pointer_press`, with the event's time, the
+    /// window's Gfx and the scale): a text row puts its caret where the press is, Shift extends
+    /// the selection, a double click selects a word and a triple click everything, and a drag
+    /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
+    pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
         if let Some(i) = self.nav_at(x, y) {
             if i != self.tab { self.open(i); }
@@ -738,16 +747,76 @@ impl Page {
             if h.more.is_some_and(|m| m.contains(x, y)) { self.more_focus = true; return self.identity_menu(h.row); }
             return Act::Redraw;
         }
-        let o = self.form.press(x, y, mods, clicks);
+        let o = match ptr {
+            Some((now, gfx, scale)) => self.form.pointer_press((x, y), mods, clicks, now, gfx, scale),
+            None => self.form.press(x, y, mods, clicks),
+        };
         let a = if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) };
         match self.after_focus() { Act::None => a, b => b }
     }
 
-    pub fn release(&mut self, x: f32, y: f32) -> Act {
+    pub fn release(&mut self, x: f32, y: f32) -> Act { self.release_with(x, y, None) }
+
+    /// The release on the route of [`press_with`](Self::press_with).
+    pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
         if self.lines.is_some() { return Act::None; }
-        if self.id_hits.iter().any(|h| self.row_rect_of(h.row).is_some_and(|r| r.contains(x, y))) { return Act::None; }
-        let o = self.form.release(x, y);
+        if self.id_hits.iter().any(|h| self.row_rect_of(h.row).is_some_and(|r| r.contains(x, y))) {
+            // a text drag let go over an address row ends there
+            if ptr.is_some() { self.form.cancel_text_pointer(); }
+            return Act::None;
+        }
+        let o = match ptr {
+            Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
+            None => self.form.release(x, y),
+        };
         self.outcome(o)
+    }
+
+    /// A move on the route of [`press_with`](Self::press_with): a text drag extends its selection
+    /// (anywhere in the window). Whether to draw again, and what a dragged control changed.
+    pub fn pointer_move_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> (bool, Act) {
+        let Some((now, gfx, _)) = ptr else { return (self.pointer_move(x, y), Act::None) };
+        if self.lines.is_some() { return (self.pointer_move(x, y), Act::None); }
+        let o = self.form.pointer_motion((x, y), Mods::default(), now, gfx);
+        let hover = self.hover_move(x, y);
+        match o {
+            Outcome::Redraw => (true, Act::None),
+            Outcome::None | Outcome::Unused => (hover, Act::None),
+            o => (true, self.outcome(o)),
+        }
+    }
+
+    /// The edit menu of the text row at `x`, `y` (or the one with the keyboard for `None`): Cut,
+    /// Copy, Paste and Select all, the row taking the keyboard. None off a text row.
+    pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textfield::ContextAction>>> {
+        if self.lines.is_some() { return None; }
+        let items = self.form.context_menu(at)?;
+        self.kb = at.is_none();
+        Some(items)
+    }
+
+    /// A chosen item of [`edit_menu`](Self::edit_menu), applied to the row with the keyboard as
+    /// typing would be.
+    pub fn edit_action(&mut self, action: mdshared_ui::textfield::ContextAction) -> Act {
+        let o = self.form.apply_context_action(action);
+        self.outcome(o)
+    }
+
+    /// Where the caret of the text row with the keyboard is, for Shift+F10's menu: the row's
+    /// bottom left (the form keeps the caret's place to itself).
+    pub fn edit_menu_anchor(&self) -> Option<Rect> { self.focused_text_row() }
+
+    /// The page's own hovers (the page list, the address rows' buttons): whether one changed.
+    fn hover_move(&mut self, x: f32, y: f32) -> bool {
+        let h = self.nav_at(x, y);
+        let changed = h != self.hover;
+        self.hover = h;
+        let over = self.id_hits.iter().find_map(|h| {
+            if h.edit.contains(x, y) { Some((h.row, false)) } else if h.more.is_some_and(|m| m.contains(x, y)) { Some((h.row, true)) } else { None }
+        });
+        let moved = over != self.id_hover;
+        self.id_hover = over;
+        changed || moved
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -1103,6 +1172,43 @@ mod tests {
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
         assert_eq!(p.rows[id as usize].text, "");
+    }
+
+    #[test]
+    fn a_text_row_takes_the_pointer_where_it_lands_and_has_an_edit_menu() {
+        use mdshared_ui::textfield::ContextAction;
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("privacy"));
+        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row");
+        let fi = p.form_index(id).unwrap() as u32;
+        // what typing would leave in the row
+        assert!(p.form.focus_row(fi));
+        for c in "abuse desk example".chars() { let _ = p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut anim = Animator::new();
+        {
+            let mut bmp = mdshared_text::Bitmap::new(1280, 3000);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 1280.0, 3000.0), 13.0, 5.0, true, &mut anim);
+        }
+        // the row's text box: where the form shows the I-beam in the row
+        let row = p.form.rect_of_row(fi as usize);
+        let y = row.cy();
+        let left = (0..row.w as i32).map(|i| row.x + i as f32).find(|&x| p.form.pointer_cursor_at(x, y) == Some(mdshared_ui::cursor::Cursor::Text)).expect("a text box in the row");
+        // a double click on the first word, on the shaped route: Cut then takes that word only
+        let t0 = std::time::Instant::now();
+        let at = left + 20.0;
+        for k in 0..2u64 {
+            p.press_with(at, y, Mods::default(), 1, Some((t0 + std::time::Duration::from_millis(80 * k), &mut gfx, 1.0)));
+            p.release_with(at, y, Some((t0 + std::time::Duration::from_millis(80 * k + 10), &mut gfx, 1.0)));
+        }
+        let items = p.edit_menu(Some((at, y))).expect("the edit menu of a text row");
+        assert_eq!(items.len(), 4);
+        let _ = p.edit_action(ContextAction::Cut);
+        assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some(" desk example"));
+        // no menu off the text boxes
+        assert!(p.edit_menu(Some((row.x + 4.0, y))).is_none());
     }
 
     #[test]
