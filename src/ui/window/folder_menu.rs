@@ -173,7 +173,7 @@ impl Shell {
             FCmd::NewFolder(parent) => {
                 if let Some(i) = self.tree.add_pending(parent.as_deref()) {
                     self.reveal_tree_row(cx, i);
-                    self.fm.rename = Some((Naming::NewFolder, Rename::new("", Select::All)));
+                    self.fm.rename = Some((Naming::NewFolder, undoable(Rename::new("", Select::All))));
                 }
             }
             FCmd::Rename(id) => {
@@ -210,7 +210,7 @@ impl Shell {
     fn start_rename(&mut self, cx: &mut Cx<'_, Msg>, key: Key, what: Naming, name: &str) {
         self.tree.outline.reveal(&key);
         if let Some(i) = self.tree.outline.visible().iter().position(|r| r.id == key) { self.reveal_tree_row(cx, i); }
-        self.fm.rename = Some((what, Rename::new(name, Select::All)));
+        self.fm.rename = Some((what, undoable(Rename::new(name, Select::All))));
     }
 
     /// The row a rename field is over, and where its field goes: the part of the row the name is
@@ -765,6 +765,9 @@ fn name_taken(parent: Option<&str>, name: &str, except: Option<&str>) -> Option<
         && m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
     taken.then(|| "A folder with that name is already there.".to_string())
 }
+
+/// A rename field with undo and redo in it (Ctrl+Z, Ctrl+Y: toolkit K-undo).
+fn undoable(mut r: Rename) -> Rename { r.field_mut().set_undo(true); r }
 
 #[cfg(test)]
 mod careful_tests {

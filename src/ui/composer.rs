@@ -246,7 +246,7 @@ impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        let mk = |face: Face, timer: &'static str| (FramedField::new().with_placeholder("").with_face(face).with_underline_edge(), crate::ui::textin::input(timer));
+        let mk = |face: Face, timer: &'static str| (FramedField::new().with_undo().with_placeholder("").with_face(face).with_underline_edge(), crate::ui::textin::input(timer));
         // the subject is semibold (kit `.cfield` with font-weight 600)
         let mut fields = [mk(Face::Ui, "mdmail.field.compose-to"), mk(Face::Ui, "mdmail.field.compose-cc"), mk(Face::Ui, "mdmail.field.compose-bcc"), mk(Face::Semibold, "mdmail.field.compose-subject")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
@@ -436,7 +436,7 @@ impl Composer {
     /// Opens the find bar, seeded with the body's selection when it is on one line.
     pub fn open_find(&mut self) {
         let seed = self.body.find_seed().map(str::to_string);
-        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_placeholder("Find in message"), crate::ui::textin::input("mdmail.field.compose-find")));
+        let (ff, _) = self.find.get_or_insert_with(|| (FramedField::new().with_undo().with_placeholder("Find in message"), crate::ui::textin::input("mdmail.field.compose-find")));
         if let Some(t) = seed { ff.field_mut().set_text(&t); }
         let q = ff.text().to_string();
         self.body.set_find(&q, FindOptions::default());
@@ -662,7 +662,7 @@ impl Composer {
             None => crate::recipients::split_mailbox(compose::from_list().get(self.from_index).map(String::as_str).unwrap_or("")),
         };
         let mk = |ph: &str, t: &str, timer: &'static str| {
-            let mut f = FramedField::new().with_placeholder(ph);
+            let mut f = FramedField::new().with_undo().with_placeholder(ph);
             f.field_mut().set_text(t);
             (f, crate::ui::textin::input(timer))
         };

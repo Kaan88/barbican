@@ -352,7 +352,7 @@ impl Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
-            find: FramedField::new().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
+            find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, id_hits: vec![], id_hover: None, more_focus: false, kb: false, lines: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();

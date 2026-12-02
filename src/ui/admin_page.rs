@@ -409,7 +409,7 @@ impl Page {
         let form = admin::form_fields(&id);
         self.dialog = Some(if form.is_empty() { Dialog::Confirm { id } } else {
             let fields: Vec<(&'static str, &'static str, FramedField)> = form.iter().filter(|(_, _, k)| matches!(*k, "text" | "set"))
-                .map(|(k, l, _)| (*k, *l, FramedField::new())).collect();
+                .map(|(k, l, _)| (*k, *l, FramedField::new().with_undo())).collect();
             let message = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Paste the raw message")
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.admin-message");
             let inputs = (0..fields.len()).map(|i| textin::input(textin::timer_name(&format!("mdmail.field.admin.{i}")))).collect();

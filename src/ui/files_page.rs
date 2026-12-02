@@ -405,7 +405,7 @@ impl Page {
     }
 
     fn start_edit(&mut self, rename: Option<String>, text: &str) {
-        let mut field = FramedField::new().with_placeholder(if rename.is_some() { "New name" } else { "Folder name" });
+        let mut field = FramedField::new().with_undo().with_placeholder(if rename.is_some() { "New name" } else { "Folder name" });
         field.field_mut().set_text(text);
         field.field_mut().select_all();
         self.moving = None;
@@ -1493,6 +1493,23 @@ mod tests {
         assert!(!p.tools().contains(&Tool::PublicLink), "public links wait for the plugin system");
         assert_eq!(p.tool(Tool::Download), Act::Download("f2".into()));
         assert_eq!(p.tool(Tool::Delete), Act::Delete("f2".into()));
+    }
+
+    /// Ctrl+Z and Ctrl+Y undo and redo typing in a one-line field (toolkit K-undo, on in every
+    /// field mdmail makes): here the new folder's name.
+    #[test]
+    fn ctrl_z_undoes_typing_in_a_one_line_field() {
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        assert_eq!(p.tool(Tool::NewFolder), Act::Redraw);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        for c in "Photos".chars() { p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
+        assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Redraw);
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "");
+        assert_eq!(p.key(&KeyName::Char('y'), ctrl, None), Act::Redraw);
+        assert_eq!(p.edit.as_ref().unwrap().field.text(), "Photos");
     }
 
     #[test]

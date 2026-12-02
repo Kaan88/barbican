@@ -76,7 +76,7 @@ pub struct Editor {
     name_for_tile: String,
 }
 
-fn framed(ph: &str) -> FramedField { FramedField::new().with_placeholder(ph) }
+fn framed(ph: &str) -> FramedField { FramedField::new().with_undo().with_placeholder(ph) }
 
 impl Editor {
     pub fn new(card: Option<&Value>) -> Editor {

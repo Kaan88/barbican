@@ -402,7 +402,7 @@ impl Shell {
             side,
             list,
             saved,
-            search: FramedField::new().with_icon(icons::SEARCH).with_placeholder("Search mail"),
+            search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: crate::ui::textin::input("mdmail.field.search"),
             sx: SearchUi::new(),
             over_clear: false,

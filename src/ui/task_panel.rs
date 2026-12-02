@@ -100,12 +100,12 @@ impl TaskPanel {
             let tm = chrono::NaiveTime::parse_from_str(&f.due_time, "%H:%M").ok();
             if let Some(tm) = tm { due.set_time(Time::new(chrono::Timelike::hour(&tm) as u8, chrono::Timelike::minute(&tm) as u8)); }
         }
-        let mut title = FramedField::new().with_placeholder("Task title").with_face(Face::Semibold);
+        let mut title = FramedField::new().with_undo().with_placeholder("Task title").with_face(Face::Semibold);
         title.set_escape_clears(false);
         title.field_mut().set_text(&f.title);
         let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.task-notes");
         notes.set_text(&f.notes);
-        let mut step_field = FramedField::new().with_placeholder("Add a step");
+        let mut step_field = FramedField::new().with_undo().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,

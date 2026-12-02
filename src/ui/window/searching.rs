@@ -240,9 +240,9 @@ impl Panel {
     fn new(raw: &str) -> Panel {
         let p = gsearch::parse(raw);
         let init = Controls::of(raw);
-        let mut from = FramedField::new().with_placeholder("Name or address");
+        let mut from = FramedField::new().with_undo().with_placeholder("Name or address");
         from.field_mut().set_text(&init.from);
-        let mut words = FramedField::new().with_placeholder("Words in the message");
+        let mut words = FramedField::new().with_undo().with_placeholder("Words in the message");
         words.field_mut().set_text(&init.words);
         Panel {
             from, from_in: crate::ui::textin::input("mdmail.field.filters-from"), words, words_in: crate::ui::textin::input("mdmail.field.filters-words"), focus: Some(1),

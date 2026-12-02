@@ -238,7 +238,7 @@ fn naive_date(d: Date) -> NaiveDate { NaiveDate::from_ymd_opt(d.year(), d.month(
 fn time_of(t: NaiveDateTime) -> Time { Time::new(t.hour() as u8, t.minute() as u8).unwrap_or_else(|| Time::new(9, 0).unwrap()) }
 
 fn plain(label: &str, text: &str) -> FramedField {
-    let mut f = FramedField::new().with_placeholder(label);
+    let mut f = FramedField::new().with_undo().with_placeholder(label);
     f.field_mut().set_text(text);
     f
 }
@@ -249,7 +249,7 @@ impl Editor {
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
         Editor {
             event: None, occ: None, occ_id: None, series: false,
-            title: { let mut t = FramedField::new().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
+            title: { let mut t = FramedField::new().with_undo().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
             location: plain("Add a place or a link", ""), notes: TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
             guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
             title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), guest_in: textin::input("mdmail.field.cal-guests"),
