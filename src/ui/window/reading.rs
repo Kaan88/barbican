@@ -583,12 +583,20 @@ impl Shell {
                 return cx.request_redraw_all();
             }
             self.status.clear();
+            // where every row sits before any group moves (each group's own capture sees the
+            // list after the groups before it took their rows out)
+            let (before, generation) = (mail::listed_rows(&ids), mail::list_generation());
             let mut planned: Vec<(actions::Planned, Vec<String>)> = Vec::new();
             let mut undo: Option<crate::undo::MailUndo> = None;
             for (_, g) in groups {
                 let mut p = actions::run_resolved(&g, action, &folder, &open, &ids);
                 if let Some(u) = p.undo.take() { match undo.as_mut() { Some(all) => all.merge(u), None => undo = Some(u) } }
                 planned.push((p, g));
+            }
+            if let Some(u) = undo.as_mut() {
+                let keep = u.ids();
+                u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| keep.iter().any(|k| k == i))).collect();
+                u.generation = generation;
             }
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
@@ -614,14 +622,14 @@ impl Shell {
         if let Session::Live { client, .. } = &self.session {
             // in order after the account's earlier writes (`writeq`): quick toggles reach the
             // server as they were made
-            let (c, deltas, revert) = (client.clone(), p.deltas, p.revert);
+            let (c, deltas, revert, group) = (client.clone(), p.deltas, p.revert, ids.to_vec());
             crate::writeq::mail(crate::writeq::global(), client, p.plan, false, move |plan, res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
                         Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
                         Err(e) => {
-                            if let Some(seq) = seq { sh.undo_failed_action(seq); }
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
                             sh.write_failed(cx, &deltas, &revert, &e);
                             sh.status = format!("Could not {}: {e}", plan.action);
                             sh.rx.last = format!("{} failed: {e}", plan.action);

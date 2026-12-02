@@ -49,6 +49,15 @@ impl MailUndo {
         self.rows.iter().filter_map(|(_, m)| m["id"].as_str().map(String::from)).collect()
     }
 
+    /// A group of this action whose write failed (its rows and counts are back already): its
+    /// messages leave the undo, and its count changes are not undone a second time. True while
+    /// messages remain.
+    pub fn drop_group(&mut self, ids: &[String], deltas: &[(String, i64, i64)]) -> bool {
+        self.rows.retain(|(_, m)| !m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)));
+        self.deltas.extend(deltas.iter().map(|(b, t, u)| (b.clone(), -t, -u)));
+        !self.rows.is_empty()
+    }
+
     /// Another group of the same action (a selection over several folders, acted on group by
     /// group) joins this one: one undo for the whole selection.
     pub fn merge(&mut self, other: MailUndo) {
@@ -113,6 +122,15 @@ impl Stack {
     /// Entry `seq` can no longer be undone (its write failed: the rows are back already).
     pub fn forget(&mut self, seq: u64) { self.items.retain(|(s, ..)| *s != seq); }
 
+    /// One group of entry `seq` failed ([`MailUndo::drop_group`]); the entry goes when no
+    /// message is left in it. True while it stays.
+    pub fn drop_group(&mut self, seq: u64, ids: &[String], deltas: &[(String, i64, i64)]) -> bool {
+        let Some(i) = self.items.iter().position(|(s, ..)| *s == seq) else { return false };
+        let keep = match &mut self.items[i].2 { Entry::Mail(u) => u.drop_group(ids, deltas), Entry::Send => true };
+        if !keep { self.items.remove(i); }
+        keep
+    }
+
     pub fn contains(&self, seq: u64) -> bool { self.items.iter().any(|(s, ..)| *s == seq) }
 
     pub fn clear(&mut self) { self.items.clear(); }
@@ -171,6 +189,18 @@ pub fn restore_patch(m: &Value, action: &str, read_after: bool) -> Value {
         p.insert(crate::jmap::keyword_path(&kw), if had(&kw) { json!(true) } else { Value::Null });
     }
     Value::Object(p)
+}
+
+/// [`restore_patch`] for the account whose folders are loaded (`loaded`): a folder the message
+/// was in that is gone since (deleted meanwhile) is left out, and a message left with none goes
+/// to `inbox`. None when there is nowhere to put it.
+pub fn restore_patch_in(m: &Value, action: &str, read_after: bool, loaded: &[String], inbox: Option<&str>) -> Option<Value> {
+    let mut p = restore_patch(m, action, read_after);
+    if let Some(o) = p.get_mut("mailboxIds").and_then(Value::as_object_mut) {
+        o.retain(|k, _| loaded.iter().any(|l| l == k));
+        if o.is_empty() { o.insert(inbox?.to_string(), json!(true)); }
+    }
+    Some(p)
 }
 
 /// The marks that undo a mark or tag: the opposite action on the messages whose value it
@@ -281,6 +311,36 @@ mod tests {
         assert_eq!(restore_patch(&ham, "spam", false), json!({"mailboxIds": {"inbox": true}, "keywords/$junk": null, "keywords/$notjunk": true}));
         let junk = msg("a", &["junk"], &["$junk"]);
         assert_eq!(restore_patch(&junk, "notspam", false), json!({"mailboxIds": {"junk": true}, "keywords/$junk": true, "keywords/$notjunk": null}));
+    }
+
+    #[test]
+    fn a_folder_deleted_since_is_left_out_and_the_inbox_takes_the_rest() {
+        let loaded = vec!["in".to_string(), "work".to_string()];
+        let m = msg("a", &["work", "gone"], &[]);
+        assert_eq!(restore_patch_in(&m, "archive", false, &loaded, Some("in")), Some(json!({"mailboxIds": {"work": true}})));
+        let only_gone = msg("b", &["gone"], &[]);
+        assert_eq!(restore_patch_in(&only_gone, "move:x", false, &loaded, Some("in")), Some(json!({"mailboxIds": {"in": true}})));
+        assert_eq!(restore_patch_in(&only_gone, "move:x", false, &loaded, None), None, "no Inbox either: not sent");
+        // a mark has no folders to check
+        assert_eq!(restore_patch_in(&m, "star", false, &loaded, None), Some(json!({"keywords/$flagged": null})));
+    }
+
+    #[test]
+    fn a_failed_group_leaves_the_rest_of_the_undo() {
+        let t0 = Instant::now();
+        let mut s = Stack::default();
+        let mut u = capture("archive", vec![(0, msg("a", &["in"], &[]))], 1, vec![("in".into(), -1, 0)], None, false, false).unwrap();
+        u.merge(capture("archive", vec![(1, msg("b", &["work"], &[]))], 1, vec![("work".into(), -1, 0)], None, false, false).unwrap());
+        let seq = s.push(Entry::Mail(u), t0);
+        assert!(s.drop_group(seq, &["b".to_string()], &[("work".into(), -1, 0)]), "a is still undoable");
+        let Some(Entry::Mail(u)) = s.take(seq) else { panic!("kept") };
+        assert_eq!(u.ids(), ["a"]);
+        // the failed group's counts net to nothing in the undo
+        let net: i64 = u.deltas.iter().filter(|d| d.0 == "work").map(|d| d.1).sum();
+        assert_eq!(net, 0);
+        let seq = s.push(Entry::Mail(u), t0);
+        assert!(!s.drop_group(seq, &["a".to_string()], &[]), "nothing left");
+        assert!(s.is_empty());
     }
 
     #[test]

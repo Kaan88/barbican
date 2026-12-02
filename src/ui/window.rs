@@ -1759,7 +1759,8 @@ impl Shell {
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
             // and the last mail actions (one stack, newest first)
-            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat && self.can_undo() && focused != Some(Fid::Search) => { self.undo_last(cx); }
+            // (`ctrl_z`: the mail stack only where mail has the keyboard, else a held send)
+            KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat => { self.ctrl_z(cx, focused); }
             // Escape on the form that "Add account" opened: back to the account that was shown
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && !self.signed_out() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
@@ -2673,7 +2674,7 @@ impl Shell {
         }
     }
 
-    fn draw_strip(&mut self, _cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+    fn draw_strip(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         let s = layout::strip_parts(f.side, &m);
@@ -2689,6 +2690,9 @@ impl Shell {
             }
             let selected = self.tree.outline.selected() == Some(k);
             self.button_fill(p, r, Target::Strip(i), selected);
+            // carried mail over it: the drop target lights up, as in the tree
+            let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
+            if lit > 0.0 { mdshared_ui::dnd::draw_lit(p, &pal, r, lit); }
             if selected {
                 p.rbox(Rect::new(r.x, r.y + 7.0, m.mark_bar_w, r.h - 14.0), 1.5, pal.accent);
             }

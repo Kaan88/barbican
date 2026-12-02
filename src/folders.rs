@@ -258,6 +258,13 @@ pub fn delete_plan(list: &[Value], id: &str, emails: &[(String, Value)], trash: 
     (updates, order)
 }
 
+/// Whether folder `id` or a folder inside it has a role (Inbox, Sent, Drafts, Trash, Junk,
+/// Archive...): such a tree is not deleted from the sidebar.
+pub fn subtree_has_role(list: &[Value], id: &str) -> bool {
+    let ids = subtree(list, id);
+    list.iter().any(|m| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)) && m["role"].as_str().is_some_and(|r| !r.is_empty()))
+}
+
 /// Whether folder `target` can take folder `id` as a child ("" is the top level): not itself,
 /// not one of its own subfolders, and not where it already is.
 pub fn can_move_folder(list: &[Value], id: &str, target: &str) -> bool {
@@ -308,6 +315,17 @@ mod tests {
             ("also".to_string(), json!({"mailboxIds": {"in": true}})),
         ], "only-here messages go to Trash, the rest stay where else they are");
         assert_eq!(order, ["c", "p"], "children first");
+    }
+
+    #[test]
+    fn a_tree_holding_a_system_folder_is_not_deleted() {
+        let list = vec![
+            json!({"id": "p", "name": "P"}), json!({"id": "arch", "name": "Archive", "role": "archive", "parentId": "p"}),
+            json!({"id": "o", "name": "O"}), json!({"id": "oc", "name": "C", "parentId": "o", "role": null}),
+        ];
+        assert!(subtree_has_role(&list, "p"));
+        assert!(subtree_has_role(&list, "arch"));
+        assert!(!subtree_has_role(&list, "o"));
     }
 
     #[test]

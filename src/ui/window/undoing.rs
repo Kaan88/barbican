@@ -37,10 +37,18 @@ impl Shell {
         Some(seq)
     }
 
-    /// The action's write failed: its rows are back already, so it has nothing to undo.
-    pub(super) fn undo_failed_action(&mut self, seq: u64) {
-        self.undo_stack.forget(seq);
-        self.hide_undo_mail_toast(seq);
+    /// One group's write of action `seq` failed: its rows and counts are back already, so they
+    /// leave the undo; the entry (and its toast) stays while other groups' messages remain.
+    pub(super) fn undo_failed_group(&mut self, seq: u64, ids: &[String], deltas: &[(String, i64, i64)]) {
+        if !self.undo_stack.drop_group(seq, ids, deltas) { self.hide_undo_mail_toast(seq); }
+    }
+
+    /// Ctrl+Z that no field took (`key`): the mail stack where mail has the keyboard
+    /// ([`mail_undo_here`]), else only a held send, as before. True: something was undone.
+    pub(super) fn ctrl_z(&mut self, cx: &mut Cx<'_, Msg>, focused: Option<Fid>) -> bool {
+        if mail_undo_here(self.view, focused, self.fm.rename.is_some()) && self.can_undo() { return self.undo_last(cx); }
+        if self.undo.is_some() && focused != Some(Fid::Search) { return self.undo_send(cx); }
+        false
     }
 
     /// Whether Ctrl+Z has something to undo.
@@ -108,9 +116,13 @@ impl Shell {
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
         // a message listed with no folder known is left where it is (an empty set is refused)
+        // the open account's messages go back only into folders still there (else the Inbox); a
+        // shared account's folders are not loaded here and are taken as they were
+        let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        let inbox = mail::role_folder("inbox");
         let patches: Vec<(String, Value)> = u.rows.iter().filter_map(|(_, m)| {
             let id = m["id"].as_str()?;
-            let p = undo::restore_patch(m, &u.action, u.read_after);
+            let p = if u.shared.is_some() { undo::restore_patch(m, &u.action, u.read_after) } else { undo::restore_patch_in(m, &u.action, u.read_after, &loaded, inbox.as_deref())? };
             p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
         }).collect();
         if patches.is_empty() { return; }
@@ -148,6 +160,37 @@ impl Shell {
                 None => "no undo toast".into(),
             },
             _ => "usage: undo [list|toast]".into(),
+        }
+    }
+}
+
+/// Whether Ctrl+Z walks the mail undo stack: in Mail, with the keyboard in the list, its head,
+/// the reader or the folder tree (or nowhere), and no rename field open. In a text field (the
+/// composer's, search, Settings, Calendar, Contacts, a rename) it does not: there only a held
+/// send is undone, as before (the toolkit's text fields have no undo of their own yet).
+pub(super) fn mail_undo_here(view: RailItem, focused: Option<Fid>, renaming: bool) -> bool {
+    view == RailItem::Mail && !renaming
+        && matches!(focused, None | Some(Fid::List | Fid::ListHead(_) | Fid::Reader | Fid::Tree | Fid::GList | Fid::GReader | Fid::GSide))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_z_undoes_mail_only_where_mail_has_the_keyboard() {
+        let mail = RailItem::Mail;
+        for f in [None, Some(Fid::List), Some(Fid::Reader), Some(Fid::Tree), Some(Fid::ListHead(HeadPart::Refresh))] {
+            assert!(mail_undo_here(mail, f, false), "{f:?}");
+        }
+        // text fields: the composer's, search, sign-in, and a rename open over the tree
+        for f in [Some(Fid::Comp(crate::ui::composer::Part::Body)), Some(Fid::Search), Some(Fid::Settings), Some(Fid::Contacts), Some(Fid::Calendar), Some(Fid::Files)] {
+            assert!(!mail_undo_here(mail, f, false), "{f:?}");
+        }
+        assert!(!mail_undo_here(mail, Some(Fid::Tree), true), "renaming a folder");
+        for v in [RailItem::Calendar, RailItem::Contacts, RailItem::Files, RailItem::Settings] {
+            assert!(!mail_undo_here(v, Some(Fid::List), false), "{v:?}");
+            assert!(!mail_undo_here(v, None, false), "{v:?}");
         }
     }
 }

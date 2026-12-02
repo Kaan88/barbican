@@ -101,7 +101,9 @@ impl Shell {
                     let label = if role == "trash" { "&Empty Trash\u{2026}" } else { "&Empty Spam\u{2026}" };
                     v.push(Item::new(f(FCmd::Empty(id.clone())), label).icon(icons::DELETE).sep().enabled(total > 0).danger());
                 }
-                if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).sep().danger()); }
+                // a tree that holds a system folder is not deleted (`jmap::delete_folder_tree` refuses too)
+                let holds_system = crate::folders::subtree_has_role(&mail::mailboxes(), id);
+                if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).sep().enabled(!holds_system).danger()); }
                 v
             }
             Key::Tag(id) => vec![
@@ -172,6 +174,7 @@ impl Shell {
                 self.folders_changed(cx);
             }
             FCmd::Empty(id) => self.ask_open(Ask::Empty(id)),
+            FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".into(),
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
         }
@@ -241,8 +244,7 @@ impl Shell {
                 self.tree.drop_pending();
                 let done = format!("Folder {name} created");
                 if matches!(self.session, Session::Live { .. }) {
-                    let n2 = name.clone();
-                    self.folder_write(move |c| c.create_mailbox(&n2, parent.as_deref()).map(|_| ()), done);
+                    self.create_folder_live(name, parent, done);
                 } else {
                     // the demo: a folder of its own, in memory
                     self.fm.demo_next += 1;
@@ -275,6 +277,32 @@ impl Shell {
                 crate::ctxmenu::folders_changed(&c.username);
                 sh.reload_folders_from(true);
                 sh.sync_list();
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    /// A new folder on the server: it shows in the tree as soon as the server gives its id (from
+    /// the Mailbox/set answer), then the folders are read again for the server's own values.
+    fn create_folder_live(&mut self, name: String, parent: Option<String>, done: String) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        let (n2, p2) = (name.clone(), parent.clone());
+        crate::writeq::other(crate::writeq::global(), client, move |c: &jmap::Client| c.create_mailbox(&n2, p2.as_deref()), move |res: Result<String, String>| {
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match res {
+                    Ok(id) => {
+                        mail::patch_mailboxes(|l| if !l.iter().any(|m| m["id"] == id.as_str()) {
+                            l.push(json!({"id": id, "name": name, "parentId": parent, "role": null, "totalEmails": 0, "unreadEmails": 0, "sortOrder": 0, "isSubscribed": true, "myRights": {"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "mayRename": true, "mayDelete": true, "mayCreateChild": true}}));
+                        });
+                        sh.folders_changed(cx);
+                        sh.status = done;
+                    }
+                    Err(e) => sh.status = format!("Could not create the folder: {e}"),
+                }
+                crate::ctxmenu::folders_changed(&c.username);
+                sh.reload_folders_from(true);
                 cx.request_redraw_all();
             });
         });
@@ -501,13 +529,22 @@ impl Shell {
 
     /// The sidebar row under the pointer as a drop target.
     fn drop_target_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<MailDrop> {
-        if !self.has_folders() || self.folded() || self.view != RailItem::Mail { return None; }
-        let area = self.side_parts(self.frame(cx).side).tree;
-        if !area.contains(x, y) { return None; }
-        let i = self.tree.outline.row_at(area, self.m.row_pitch, self.tree_scroll, x, y)?;
-        let row = self.tree.outline.visible().get(i)?;
+        if !self.has_folders() || self.view != RailItem::Mail { return None; }
+        let side = self.frame(cx).side;
+        let key = if self.folded() {
+            // the folded strip: its buttons are the same folders and tags
+            let s = layout::strip_parts(side, &self.m);
+            let strip = self.tree.strip();
+            let i = (0..strip.len()).find(|i| { let r = self.strip_rect(s.items, *i); r.contains(x, y) && r.bottom() <= s.items.bottom() })?;
+            strip.get(i)?.clone()
+        } else {
+            let area = self.side_parts(side).tree;
+            if !area.contains(x, y) { return None; }
+            let i = self.tree.outline.row_at(area, self.m.row_pitch, self.tree_scroll, x, y)?;
+            self.tree.outline.visible().get(i)?.id.clone()
+        };
         let open = self.open.clone().unwrap_or_default();
-        match &row.id {
+        match &key {
             Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
             Key::Section(_) => None,

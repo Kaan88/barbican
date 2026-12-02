@@ -743,6 +743,8 @@ impl Client {
     /// to Trash, the others just leave them (`folders::delete_plan`); then the folders, deepest
     /// first. Returns how many messages went to Trash.
     pub fn delete_folder_tree(&self, list: &[Value], id: &str) -> R<usize> {
+        // never a system folder (Inbox, Sent, Archive...), here or nested inside
+        if crate::folders::subtree_has_role(list, id) { return Err("It holds a system folder (Inbox, Sent, Archive...), which is not deleted.".into()); }
         let trash = self.role_ids()?.get("trash").cloned().ok_or("This account has no Trash folder.")?;
         let mut emails: Vec<(String, Value)> = vec![];
         for f in crate::folders::subtree(list, id) {
