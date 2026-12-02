@@ -133,3 +133,23 @@ pub const DOT: &str = "M5.5 8a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0z";
 pub const SLIDERS: &str = "M2.5 4.5h2M8 4.5h5.5M2.5 11.5h5.5M11.5 11.5h2M4.75 4.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM8.25 11.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
 /// Mockups' `ic-filter` (the results' Filters button).
 pub const FILTER: &str = "M2.5 3h11L9.5 8v5l-3-1.5V8z";
+/// docs/mockups/icons.css
+pub const GLOBE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM2 8h12M8 2C6 3.6 5 5.6 5 8s1 4.4 3 6c2-1.6 3-3.6 3-6s-1-4.4-3-6z";
+/// docs/mockups/icons.css
+pub const LOCK: &str = "M4 7h8a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5v-6A.5 .5 0 0 1 4 7zM5.5 7V5a2.5 2.5 0 0 1 5 0v2";
+/// docs/mockups/icons.css
+pub const LIGHTNING: &str = "M9 1.5L3.5 9H8l-1 5.5L12.5 7H8z";
+/// docs/mockups/icons.css
+pub const BOX: &str = "M2 3h12v3H2zM3 6v7h10V6M6.5 8.5h3";
+/// docs/mockups/icons.css
+pub const MONITOR: &str = "M2 3h12a.5 .5 0 0 1 .5 .5v7.5a.5 .5 0 0 1-.5 .5H2a.5 .5 0 0 1-.5-.5V3.5A.5 .5 0 0 1 2 3zM6 14h4M8 11.5V14";
+/// docs/mockups/icons.css
+pub const TASK: &str = "M3 2.5h10a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H3a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM5 8.2l2.2 2.2L11 6";
+/// docs/mockups/icons.css
+pub const VERIFIED: &str = "M8 1.5l1.6 1.2 2-.1.6 1.9 1.6 1.2-.7 1.9.7 1.9-1.6 1.2-.6 1.9-2-.1L8 14.5l-1.6-1.2-2 .1-.6-1.9-1.6-1.2.7-1.9-.7-1.9 1.6-1.2.6-1.9 2 .1zM5.6 8.1l1.6 1.6 3.2-3.2";
+/// docs/mockups/icons.css
+pub const KEY: &str = "M2.5 10a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM6.8 8.2L13 2M10.5 4.5l1.8 1.8M12 3l1.5 1.5";
+/// docs/mockups/icons.css
+pub const WARN: &str = "M8 2.2l6.2 10.9a.6 .6 0 0 1-.5 .9H2.3a.6 .6 0 0 1-.5-.9zM8 6.4v3.4M7.825 11.7a.175 .175 0 1 0 .35 0a.175 .175 0 1 0-.35 0z";
+/// docs/mockups/icons.css
+pub const PLAY: &str = "M4.5 3l8.5 5-8.5 5z";

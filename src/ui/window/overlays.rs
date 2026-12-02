@@ -100,7 +100,7 @@ impl Shell {
             calendars: live_has("urn:ietf:params:jmap:calendars"),
             contacts: live_has("urn:ietf:params:jmap:contacts"),
             files: live_has("urn:ietf:params:jmap:filenode"),
-            admin: false,
+            admin: self.admin_on(),
             dark: self.dark(),
             single_keys: settings::bool_pref("singleKeyShortcuts", true),
             accounts: self.accounts.iter().map(|a| a.email.clone()).collect(),
@@ -282,6 +282,7 @@ impl Shell {
             "go:calendar" => self.go_view(cx, RailItem::Calendar),
             "go:contacts" => self.go_view(cx, RailItem::Contacts),
             "go:files" => self.go_view(cx, RailItem::Files),
+            "go:admin" => self.go_view(cx, RailItem::Admin),
             "go:settings" => self.go_view(cx, RailItem::Settings),
             "compose" => { self.go_view(cx, RailItem::Mail); self.compose_new(cx, "", "", "", "", ""); }
             "search" => { self.go_view(cx, RailItem::Mail); self.focus.focus(Fid::Search); self.focus.key_used(); }
@@ -317,6 +318,7 @@ impl Shell {
             RailItem::Calendar => keys::Place::Calendar,
             RailItem::Contacts => keys::Place::Contacts,
             RailItem::Files => keys::Place::Files,
+            RailItem::Admin => keys::Place::Admin,
             RailItem::Settings => keys::Place::Settings,
             _ => keys::Place::Mail,
         }

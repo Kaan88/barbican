@@ -1,0 +1,53 @@
+# Admin Accounts (dark): the table head, rows on a 30 pitch.
+mock = "admin"
+demo = "mockups"
+theme = "dark"
+steps = ["admin open accounts", "sleep 0.4"]
+
+[[probe]]
+id = "AD.rail-mark"
+pkg = "AD"
+kind = "color"
+at = [7, 230]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "AD.rail-on"
+pkg = "AD"
+kind = "color"
+at = [26, 214]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.nav-on"
+pkg = "AD"
+kind = "color"
+at = [160, 498]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.thead-line"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 700
+from = 95
+to = 130
+token = "--line"
+ctol = 6
+expect = 122
+tol = 1
+
+[[probe]]
+id = "AD.row-pitch"
+pkg = "AD"
+kind = "pitch"
+axis = "y"
+band = [296, 299]
+from = 127
+to = 700
+expect = 30
+tol = 1
