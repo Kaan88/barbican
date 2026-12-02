@@ -440,7 +440,7 @@ impl Shell {
         let id = id.to_string();
         let loaded = self.reader.guard.current() == Some(id.as_str()) || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
         match (loaded, self.card_message(&id)) {
-            (true, Some(m)) => self.compose_answer(cx, kind, &m),
+            (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
             _ => { self.rx.cards.then = Some((id.clone(), kind)); self.load_card(cx, &id); }
         }
     }
@@ -862,7 +862,7 @@ impl Shell {
                     if self.composer.is_none() && self.draft_is_ours(id) && crate::compose::composer_draft(&m) { self.compose_draft(cx, &m); }
                     else { self.status = "This draft opens from the Drafts folder.".into(); }
                 }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, &m); }
+                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, id, &m); }
                 self.refresh_quick_who();
             }
             Err(e) => {

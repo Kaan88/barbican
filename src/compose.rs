@@ -882,6 +882,22 @@ pub fn upload_files(c: &Client, files: Vec<std::path::PathBuf>) -> (Vec<Attachme
 
 pub fn add_attachments(v: Vec<Attachment>) { ST.with(|s| s.borrow_mut().attachments.extend(v)); }
 
+/// The answered message's parts that are blobs of its own account: the attachments a forward
+/// carries and the inline pictures of the quote. Taken out of the composer (they are put back by
+/// [`put_carried`] once they are blobs of the account that sends).
+pub fn take_carried() -> (Vec<Attachment>, Vec<(String, Attachment)>) {
+    ST.with(|s| { let mut s = s.borrow_mut(); (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline)) })
+}
+
+/// Parts of [`take_carried`] back in the composer, as blobs of the account that sends.
+pub fn put_carried(atts: Vec<Attachment>, inline: Vec<(String, Attachment)>) {
+    ST.with(|s| { let mut s = s.borrow_mut(); s.attachments.extend(atts); s.quoted_inline.extend(inline); })
+}
+
+/// The answered message is another account's (a unified row of another login or a shared
+/// account): sending marks nothing here as answered or forwarded (its id here is another message).
+pub fn not_answering() { ST.with(|s| s.borrow_mut().answering = None); }
+
 /// The composer's attachments as (name, size as shown, type badge).
 pub fn attachment_rows() -> Vec<(String, String, String)> {
     ST.with(|s| s.borrow().attachments.iter().map(|a| (a.name.clone(), crate::human_size(a.size as u64), file_badge(&a.name))).collect())
@@ -2285,6 +2301,30 @@ mod parked_state_tests {
         assert_eq!(atts.len(), 1);
         assert_eq!((atts[0].blob_id.as_str(), atts[0].name.as_str()), ("demo-tnef", "winmail.dat"));
         assert_eq!(draft_body(&m).attachments.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), ["demo-tnef"]);
+        reset();
+    }
+
+    /// v31-xacct: a forward of another account's message carries the original's attachments as
+    /// blobs of that account; the window takes them out, carries them and puts them back as blobs
+    /// of the sending account, and nothing is marked forwarded here (its id is another message).
+    #[test]
+    fn another_accounts_forward_takes_its_blobs_out_and_back() {
+        reset();
+        let m = serde_json::json!({"id": "b7", "subject": "Plan", "sentAt": "2026-12-01T10:00:00Z",
+            "from": [{"email": "carol@barbican.test"}], "to": [{"email": "bob@barbican.test"}],
+            "attachments": [{"blobId": "BOB-BLOB", "name": "plan.pdf", "type": "application/pdf", "size": 10}]});
+        start(ComposeKind::Forward, Some(&m), "alice@barbican.test", &[]);
+        assert_eq!(ST.with(|s| s.borrow().answering.clone()).as_deref(), Some("b7"));
+        not_answering();
+        let (atts, inline) = take_carried();
+        assert_eq!(atts.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), ["BOB-BLOB"]);
+        assert!(inline.is_empty());
+        assert_eq!(snapshot().attachment_count(), 0, "nothing of the other account's is sent while it is carried");
+        let carried: Vec<Attachment> = atts.into_iter().map(|mut a| { a.blob_id = "ALICE-BLOB".into(); a }).collect();
+        put_carried(carried, inline);
+        let st = ST.with(|s| s.borrow().clone());
+        assert_eq!(st.attachments.iter().map(|a| a.blob_id.as_str()).collect::<Vec<_>>(), ["ALICE-BLOB"]);
+        assert_eq!(st.answering, None);
         reset();
     }
 }

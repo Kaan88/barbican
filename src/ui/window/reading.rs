@@ -793,13 +793,8 @@ impl Shell {
             (_, Some(i)) => mail::email(i),
             _ => None,
         };
-        let Some(m) = m else { self.status = "Open a message to answer it.".into(); return };
-        let login = match &self.session {
-            Session::Live { user, .. } => user.clone(),
-            _ => self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(),
-        };
-        let _ = login;
-        self.compose_answer(cx, kind, &m);
+        let (Some(m), Some(id)) = (m, id) else { self.status = "Open a message to answer it.".into(); return };
+        self.compose_answer(cx, kind, &id, &m);
     }
 
     /// A toolbar button.

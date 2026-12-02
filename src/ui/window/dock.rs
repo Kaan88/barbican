@@ -107,6 +107,13 @@ impl Shell {
         let state = compose::snapshot();
         let has_draft = state.draft_id().is_some();
         let blank = k.is_blank() || (!has_draft && crate::autosave::unedited(key));
+        // an answered message's attachments on their way in from its own account (the quote's
+        // pictures land only in the open composer)
+        if self.comp.carrying == Some(k.gen) {
+            self.status = super::composing::CARRYING.into();
+            cx.request_redraw_all();
+            return false;
+        }
         // a file on its way into a composer that holds nothing else: closing it would drop it
         if parked::uploads_block_park(blank, self.dock.uploading(k.gen)) {
             self.status = "Wait for the attachments to finish uploading.".into();

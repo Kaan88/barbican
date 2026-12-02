@@ -121,7 +121,13 @@ pub struct CompState {
     pub masked: Vec<(String, String)>,
     /// A masked address is being made (New masked address waits for it).
     pub masked_making: bool,
+    /// The composer (its generation) whose answered message's attachments are being carried in
+    /// from another account (`Shell::carry_answered`): it neither sends nor parks meanwhile.
+    pub carrying: Option<u64>,
 }
+
+/// Why the composer waits (`Shell::carry_answered`).
+pub(super) const CARRYING: &str = "Wait for the attachments to finish copying from the other account.";
 
 impl Shell {
     /// Neither the demo nor a live session (signing in again, restoring): nothing may be sent or
@@ -195,8 +201,8 @@ impl Shell {
         });
     }
 
-    /// Reply, reply all or forward of message `m`.
-    pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, m: &serde_json::Value) {
+    /// Reply, reply all or forward of message `m` (list row or card `id`).
+    pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value) {
         if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
         let o = compose::start(kind.compose(), Some(m), &me, &self.me());
@@ -217,6 +223,60 @@ impl Shell {
             // the people being answered are not flagged as outside on their chips
             if kind != actions::Kind::Forward { k.quiet = [Fld::To, Fld::Cc].iter().flat_map(|f| k.chips(*f)).map(|c| crate::recipients::split_mailbox(&c.full).1).collect(); }
         }
+        if crate::mail::foreign(id) { self.carry_answered(cx, id); }
+    }
+
+    /// Reply, reply all or forward of another account's message (a unified row of another login
+    /// or a shared account). The composer stays the active login's, as in Bulwark (it sends from
+    /// the signed-in account's identities; Forward as attachment does the same), so the
+    /// original's attachments and the quote's inline pictures, blobs of the message's own
+    /// account, are carried into this one first (`reader::carry_blob`: downloaded and uploaded
+    /// across logins, `Blob/copy` within one); until they are, the composer neither sends nor
+    /// parks. Nothing here is marked answered: the original's id is another message here.
+    fn carry_answered(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        compose::not_answering();
+        let (atts, inline) = compose::take_carried();
+        if atts.is_empty() && inline.is_empty() { return; }
+        let Session::Live { client, .. } = &self.session else { compose::put_carried(atts, inline); return };
+        let to = client.clone();
+        let Some(gen) = self.composer.as_ref().map(|k| k.gen) else { return };
+        let Some(from) = self.row_client(id) else {
+            // that login is not connected here: its blobs can't be read
+            let who = crate::mail::owner(id).unwrap_or_else(|| "That account".into());
+            if let Some(k) = self.composer.as_mut() { k.note = format!("Not attached: {who} is not connected, so the original's attachments can't be read."); k.note_error = true; }
+            return cx.request_redraw_all();
+        };
+        self.dock.upload_started(gen);
+        self.comp.carrying = Some(gen);
+        if let Some(k) = self.composer.as_mut() { k.note = "Copying the attachments\u{2026}".into(); k.note_error = false; }
+        std::thread::spawn(move || {
+            let mut errors: Vec<String> = Vec::new();
+            let mut carry = |mut a: jmap::Attachment| {
+                let part = serde_json::json!({"blobId": a.blob_id, "name": a.name, "type": a.mime});
+                match crate::reader::carry_blob(&from, &to, &to.account, &part) {
+                    Ok(blob) => { a.blob_id = blob; Some(a) }
+                    Err(e) => { errors.push(format!("{}: {e}", a.name)); None }
+                }
+            };
+            let atts: Vec<jmap::Attachment> = atts.into_iter().filter_map(&mut carry).collect();
+            let inline: Vec<(String, jmap::Attachment)> = inline.into_iter().filter_map(|(cid, a)| carry(a).map(|a| (cid, a))).collect();
+            let error = (!errors.is_empty()).then(|| errors.join("; "));
+            post::hop(move |sh, cx| if sh.is_live(&to) { sh.carried_landed(cx, gen, atts, inline, error); });
+        });
+        cx.request_redraw_all();
+    }
+
+    /// The answered message's parts are blobs of this account now (`carry_answered`): into the
+    /// composer they were carried for, if it is still open (it could not park meanwhile).
+    fn carried_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, atts: Vec<jmap::Attachment>, inline: Vec<(String, jmap::Attachment)>, error: Option<String>) {
+        if self.comp.carrying == Some(gen) { self.comp.carrying = None; }
+        if self.composer.as_ref().is_some_and(|k| k.gen == gen) && crate::autosave::gen() == gen { compose::put_carried(Vec::new(), inline); }
+        self.attachments_landed(cx, gen, atts, error);
+    }
+
+    /// The open composer waits for an answered message's attachments (`carry_answered`).
+    pub(super) fn carrying_now(&self) -> bool {
+        self.composer.as_ref().is_some_and(|k| self.comp.carrying == Some(k.gen))
     }
 
     /// Where the open composer is drawn: the whole content area, or (an inline reply) the
@@ -966,6 +1026,12 @@ impl Shell {
             return cx.request_redraw_all();
         }
         if self.compose_offline() { return cx.request_redraw_all(); }
+        // the answered message's attachments are still being carried in from its own account
+        if self.carrying_now() {
+            if let Some(k) = self.composer.as_mut() { k.note = CARRYING.into(); k.note_error = true; }
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
         // no identities yet: the server would pick the sender; ask for them again instead
         if matches!(self.session, Session::Live { .. }) && compose::from_list().is_empty() {
             match self.comp.ids_pending.clone() {
