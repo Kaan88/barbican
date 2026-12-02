@@ -276,6 +276,7 @@ b, strong, .sb6 { font-weight: var(--weight-semibold); }
   border: 1px solid var(--popup-line); border-radius: var(--radius-toast); box-shadow: var(--shadow-toast); font-size: var(--sizes-text); }
 .toast .link { font-weight: var(--weight-semibold); }    /* NEW: Bubble::toast has no action */
 .toast .ic { color: var(--muted); }
+/* centred over the reading pane (put .toasts inside it), above the composer Send row and the draft chips: window/toasts.rs, dock.rs toast_page */
 .toasts { position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; flex-direction: column-reverse; align-items: center; gap: 8px; z-index: 36; }
 .hintbubble { position: absolute; left: 6px; bottom: 6px; height: 24px; padding: 0 10px; display: flex; align-items: center; font-size: var(--sizes-text-small);
   color: var(--muted); background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--radius-tip); z-index: 35; }

@@ -20,9 +20,9 @@ id = "B4.toast-h"
 pkg = "B4"
 kind = "span"
 axis = "y"
-at = [640, 755]
-on_mock = { at = [640, 740] }
-scan = [600, 680]
+at = [974, 755]
+on_mock = { at = [974, 740] }
+scan = [900, 1040]
 token = "--popup"
 ctol = 2
 expect = 34
