@@ -33,6 +33,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(super::folder_menu::FCmd),
+    /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
+    Admin(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]

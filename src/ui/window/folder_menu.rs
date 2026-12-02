@@ -641,10 +641,10 @@ impl Shell {
         let Some(place) = self.rename_place(cx) else { return };
         let pal = self.col.pal;
         let (w, h) = cx.size();
-        let focused = cx.focused();
-        let blink = self.blink;
         let Some((_, field)) = self.fm.rename.as_mut() else { return };
-        let caret = rename::draw_blinking(p, &pal, cx.anim(), "folder-rename", blink, place, field, focused);
+        let sel = field.field().has_selection() && field.field().preedit().is_none();
+        let on = !sel && crate::ui::caret::on(true, crate::ui::caret::clip(place.frame(), place.view()));
+        let caret = rename::draw(p, &pal, place, field, on);
         rename::draw_reason(p, &pal, place, field, Rect::new(0.0, 0.0, w, h));
         let caret = if field.menu_open() { None } else { caret };
         field.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));

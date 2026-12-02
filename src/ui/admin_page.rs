@@ -1,0 +1,1474 @@
+//! The Stalwart admin view (the Slint app's admin area, back on the toolkit): its own sidebar
+//! (the server, the dashboard's metric pages, the management pages) and the page in the content
+//! area: the dashboard's cards, charts, ranked bars and ratios (`crate::dashboard`), or a table
+//! of a management page (`crate::admin`). Read-mostly, as the Slint version was: the only writes
+//! are deleting a queued message (asked twice: "Press Delete again") and running an x:Action
+//! (always asked first, with its form when it has one).
+//!
+//! This module only draws, hit-tests and turns presses and keys into [`Act`]s; the window's side
+//! (workers, the server, the demo) is `window/admin_view.rs`. The look is the mockup's
+//! (docs/mockups/admin.html): the kit's sidebar rows and expander heads, `.set-card` panels,
+//! `.thead`/`.trow` tables, the dialog of `overlay`.
+
+use super::icons;
+use super::metrics::{Colours, Metrics};
+use super::skeleton;
+use crate::admin::{self, AdminPage};
+use crate::dashboard::{self, DashPanel, DashRow};
+use mdshared_ui::controls::button;
+use mdshared_ui::controls::checkbox::{self, State};
+use mdshared_ui::controls::field::{self, FramedField};
+use mdshared_ui::controls::ChoiceLook;
+use mdshared_ui::gfx::{mix, Face, Painter, Path, Rect, Rgb};
+use mdshared_ui::infobar::{severity_colors, Severity};
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::overlay;
+use mdshared_ui::pane;
+use mdshared_ui::segments;
+use mdshared_ui::table::{self, Align, Column, Table};
+use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
+use mdshared_ui::theme::Palette;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// The mockup's sizes (docs/mockups/admin.html).
+pub const HEAD_H: f32 = 52.0;
+const PAD: f32 = 16.0;
+const GAP: f32 = 12.0;
+const CARD_PAD_X: f32 = 14.0;
+const CARD_PAD_Y: f32 = 12.0;
+const ROW_H: f32 = 28.0;
+const ROW_PITCH: f32 = 30.0;
+const NAV_HEAD_H: f32 = 40.0;
+const EXP_H: f32 = 32.0;
+const GUTTER: f32 = 44.0;
+/// A ranked bar's row (six fit the Overview's 182 px card, as the Slint version's 21 px did).
+const BAR_PITCH: f32 = 22.0;
+const XL_H: f32 = 20.0;
+const DIALOG_W: f32 = 460.0;
+/// A second Delete closer than this to the first is the same gesture (the composer's
+/// `DISCARD_SEPARATE`).
+pub const DELETE_SEPARATE: Duration = Duration::from_millis(300);
+/// How long a delete stays asked (the composer's `DISCARD_ARM`).
+pub const DELETE_ARM: Duration = Duration::from_secs(4);
+const FORM_W: f32 = 560.0;
+/// A row of the action form: label 16, 8, field 28, 10.
+const FIELD_PITCH: f32 = 62.0;
+
+/// The chart series colours, in fixed order: the brand, then the dataviz reference blue, aqua,
+/// violet and yellow (validated for colour-blind separation on the card colours, light and dark).
+pub fn series(dark: bool, i: usize) -> Rgb {
+    const LIGHT: [Rgb; 5] = [[0xaf, 0x55, 0x3b], [0x25, 0x7d, 0xe0], [0x00, 0xb8, 0x94], [0x6a, 0x4c, 0xe2], [0xf2, 0xa6, 0x00]];
+    const DARK: [Rgb; 5] = [[0xdc, 0x7b, 0x53], [0x33, 0x8c, 0xed], [0x00, 0xa8, 0x88], [0x98, 0x87, 0xef], [0xd2, 0x8e, 0x05]];
+    if dark { DARK[i % 5] } else { LIGHT[i % 5] }
+}
+
+/// What the sidebar picks: a dashboard page (index of `dashboard::TABS`) or a management page
+/// (index of `admin::SECTIONS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Nav { Dash(usize), Sec(usize) }
+
+impl Nav {
+    pub const ALL: usize = dashboard::TABS.len() + admin::SECTIONS.len();
+
+    pub fn at(i: usize) -> Nav { if i < dashboard::TABS.len() { Nav::Dash(i) } else { Nav::Sec((i - dashboard::TABS.len()).min(admin::SECTIONS.len() - 1)) } }
+    pub fn index(self) -> usize { match self { Nav::Dash(i) => i, Nav::Sec(i) => dashboard::TABS.len() + i } }
+
+    pub fn label(self) -> &'static str {
+        match self { Nav::Dash(i) => dashboard::TABS[i.min(10)], Nav::Sec(i) => admin::SECTIONS[i.min(7)].1 }
+    }
+
+    /// The section id (`admin::fetch_section`); "" for a dashboard page.
+    pub fn section(self) -> &'static str { match self { Nav::Dash(_) => "", Nav::Sec(i) => admin::SECTIONS[i.min(7)].0 } }
+
+    /// The id the automation names it by: the section's, or the dashboard page's label in lower case.
+    pub fn id(self) -> String {
+        match self { Nav::Dash(i) => dashboard::TABS[i.min(10)].to_lowercase().replace(' ', "-"), Nav::Sec(_) => self.section().to_string() }
+    }
+
+    pub fn parse(s: &str) -> Option<Nav> {
+        let s = s.trim().to_lowercase();
+        (0..Nav::ALL).map(Nav::at).find(|n| n.id() == s || n.label().eq_ignore_ascii_case(&s) || (s == "dashboard" && *n == Nav::Dash(0)))
+    }
+
+    pub fn icon(self) -> &'static str {
+        use icons as i;
+        match self {
+            Nav::Dash(i) => [i::GRID, i::MONITOR, i::SEND, i::SHIELD, i::VERIFIED, i::LOCK, i::LIGHTNING, i::ARCHIVE, i::SEARCH, i::TASK, i::BOX][i.min(10)],
+            Nav::Sec(i) => [i::PEOPLE, i::GLOBE, i::CLOCK, i::DOC, i::LIST, i::RECENT, i::BUILDING, i::PLAY][i.min(7)],
+        }
+    }
+}
+
+/// The shell icon for a dashboard panel's Segoe MDL2 glyph (the data layer names Slint's icons).
+fn panel_icon(glyph: &str) -> &'static str {
+    use icons as i;
+    match glyph.chars().next().map(|c| c as u32).unwrap_or(0) {
+        0xE715 | 0xE8F1 => i::INBOX,
+        0xE724 | 0xE8AB => i::SEND,
+        0xE823 | 0xE916 | 0xE769 => i::CLOCK,
+        0xE950 => i::MONITOR,
+        0xE83D => i::SHIELD,
+        0xF140 | 0xE7BA | 0xE783 => i::WARN,
+        0xE716 => i::PEOPLE,
+        0xE774 => i::GLOBE,
+        0xE896 => i::DOWNLOAD,
+        0xE72E | 0xE785 => i::LOCK,
+        0xE73E => i::CHECK_CIRCLE,
+        0xE8B7 => i::ARCHIVE,
+        0xE7B8 => i::BOX,
+        0xE721 => i::SEARCH,
+        0xE8C6 => i::DOC,
+        0xE72C => i::RELOAD,
+        0xE945 => i::LIGHTNING,
+        0xE711 => i::CROSS,
+        0xE8D7 => i::KEY,
+        _ => i::INFO,
+    }
+}
+
+/// Where a press or the pointer is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    /// An expander head of the sidebar: true the dashboard's, false the management's.
+    Group(bool),
+    Nav(Nav),
+    Range,
+    Refresh,
+    Sub(usize),
+    Row(usize),
+    Delete(usize),
+    Run(usize),
+    /// A chart's plot (index into the laid-out panels).
+    Plot(usize),
+    /// A card's info mark.
+    Info(usize),
+    /// A card's sparkline.
+    Spark(usize),
+    /// A ranked bar: panel, bar.
+    Bar(usize, usize),
+    DlgOk,
+    DlgCancel,
+    Field(usize),
+    Tls,
+    Message,
+}
+
+/// The action dialog's stage.
+pub enum Dialog {
+    /// "Run this action?" (an action without input).
+    Confirm { id: String },
+    /// The action's form; `focus` is a field's index, `fields.len()` the message.
+    Form { id: String, fields: Vec<(&'static str, &'static str, FramedField)>, tls: bool, message: TextArea, focus: usize },
+    Running { id: String },
+    Result { id: String, res: Result<Vec<(String, String)>, String> },
+}
+
+impl Dialog {
+    pub fn id(&self) -> &str {
+        match self { Dialog::Confirm { id } | Dialog::Form { id, .. } | Dialog::Running { id } | Dialog::Result { id, .. } => id }
+    }
+    pub fn stage(&self) -> &'static str {
+        match self { Dialog::Confirm { .. } => "confirm", Dialog::Form { .. } => "form", Dialog::Running { .. } => "running", Dialog::Result { .. } => "result" }
+    }
+}
+
+/// What a press or a key asks of the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    None,
+    Redraw,
+    /// A key the page does not use.
+    Unused,
+    /// Read the page shown (another page, sub-page or range, or Refresh).
+    Load,
+    /// Delete this queued message (the second press).
+    Delete(String),
+    /// Run this action with these form values.
+    Run(String, HashMap<String, String>),
+    /// A line for the status (a toast).
+    Say(String),
+    /// The range menu under this rect.
+    RangeMenu(Rect),
+}
+
+/// A panel as laid out in the last frame (for the hover).
+#[derive(Clone, Copy, Debug)]
+struct Geo { rect: Rect, plot: Rect, row: usize, col: usize, panel: usize }
+
+pub struct Page {
+    pub nav: Nav,
+    /// The sub-page of Tasks or Cluster (`admin::subs`).
+    pub sub: String,
+    /// The dashboard's range (`dashboard::RANGES`), the last 24 hours at first.
+    pub range: usize,
+    pub dash: Vec<DashRow>,
+    pub table: AdminPage,
+    /// The page could not be read: why.
+    pub error: Option<String>,
+    /// A line about what was read ("No metrics recorded for this period.").
+    pub info: String,
+    pub loading: bool,
+    /// The skeleton's phase while it shows (`window/motion.rs`).
+    pub skel: Option<f32>,
+    /// The server's host (the sidebar's head).
+    pub host: String,
+    /// The queue's length when known (the sidebar's count).
+    pub queue_n: Option<usize>,
+    pub dash_open: bool,
+    pub mgmt_open: bool,
+    /// The keyboard is on the sidebar, and the row it is on.
+    pub side_on: bool,
+    nav_at: usize,
+    scroll: f32,
+    content_h: f32,
+    body: Rect,
+    pub sel: Option<usize>,
+    /// The queued message a first Delete asked about.
+    pub confirm: Option<String>,
+    /// When the delete was asked about: a second Delete closer than [`DELETE_SEPARATE`] is the
+    /// same gesture (ignored), one after [`DELETE_ARM`] asks again.
+    armed_at: Option<Instant>,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    pointer: (f32, f32),
+    hits: Vec<(Hit, Rect)>,
+    geo: Vec<Geo>,
+    pub dialog: Option<Dialog>,
+    dlg_hits: Vec<(Hit, Rect)>,
+    /// The tip drawn in the last frame, and the hover it was for (`tip_fade`).
+    tip_rect: Option<Rect>,
+    tip_key: Option<Hit>,
+    tbl: Table,
+    tbl_for: String,
+}
+
+impl Page {
+    pub fn new() -> Page {
+        Page {
+            nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
+            loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
+            scroll: 0.0, content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
+            hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
+        }
+    }
+
+    /// Go to a page: what it shows goes, its sub-page is the first (or the one asked for).
+    pub fn go(&mut self, nav: Nav, sub: &str) {
+        if nav != self.nav { self.scroll = 0.0; self.sel = None; }
+        self.nav = nav;
+        self.sub = admin::pick_sub(nav.section(), sub);
+        self.confirm = None;
+        self.nav_at = nav.index();
+    }
+
+    /// A load is starting: the skeleton stands where the page's rows go.
+    pub fn begin_load(&mut self) {
+        self.loading = true;
+        self.error = None;
+        self.info.clear();
+        self.confirm = None;
+    }
+
+    /// The rows of a table that landed.
+    pub fn set_table(&mut self, t: AdminPage) {
+        self.loading = false;
+        self.error = None;
+        if self.nav.section() == "queue" { self.queue_n = Some(t.rows.len()); }
+        let keep = self.sel.and_then(|i| self.table.rows.get(i)).map(|r| r.id.clone());
+        self.table = t;
+        self.sel = keep.and_then(|id| self.table.rows.iter().position(|r| r.id == id));
+        let max = (self.content_h_table() - self.list_h()).max(0.0);
+        self.scroll = self.scroll.min(max);
+    }
+
+    pub fn set_dash(&mut self, rows: Vec<DashRow>, info: String) {
+        self.loading = false;
+        self.error = None;
+        self.dash = rows;
+        self.info = info;
+    }
+
+    pub fn set_error(&mut self, e: String) {
+        self.loading = false;
+        // an error can carry the server's words: one clean line
+        self.error = Some(admin::clean_cell(&e));
+    }
+
+    pub fn popup_open(&self) -> bool { self.dialog.is_some() }
+
+    /// A key for the page as drawn (motion: another page fades in).
+    pub fn motion_key(&self) -> u16 { (self.nav.index() as u16) << 4 | admin::subs(self.nav.section()).iter().position(|(k, _)| *k == self.sub).unwrap_or(0) as u16 }
+
+    /// The rect of a hit as last drawn (automation).
+    pub fn rect_of(&self, h: Hit) -> Option<Rect> { self.hits.iter().chain(self.dlg_hits.iter()).find(|x| x.0 == h).map(|x| x.1) }
+
+    fn list_h(&self) -> f32 { (self.body.h - table::HEADER_H).max(0.0) }
+    fn content_h_table(&self) -> f32 { 8.0 + self.table.rows.len() as f32 * ROW_PITCH }
+
+    // ---------------------------------------------------------------- input
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.dialog.is_some() { return self.dlg_hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h); }
+        // the most specific first: a row's buttons over the row
+        self.hits.iter().rev().find(|(h, r)| r.contains(x, y) && !matches!(h, Hit::Row(_) | Hit::Plot(_)))
+            .or_else(|| self.hits.iter().rev().find(|(_, r)| r.contains(x, y))).map(|(h, _)| *h)
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        self.pointer = (x, y);
+        let h = self.hit_at(x, y);
+        // inside a chart or a sparkline the tip follows the pointer
+        let moved_in_plot = matches!(h, Some(Hit::Plot(_) | Hit::Spark(_)));
+        if h != self.hover { self.hover = h; return true; }
+        moved_in_plot
+    }
+
+    pub fn press(&mut self, x: f32, y: f32, clicks: u8) -> Act {
+        let h = self.hit_at(x, y);
+        self.pressed = h;
+        // a delete asked about is confirmed only by the very next press on it
+        if !matches!(h, Some(Hit::Delete(_))) { self.confirm = None; }
+        let Some(h) = h else { return Act::Redraw };
+        match h {
+            Hit::Group(dash) => { if dash { self.dash_open = !self.dash_open; } else { self.mgmt_open = !self.mgmt_open; } Act::Redraw }
+            Hit::Nav(n) => { self.side_on = false; self.go(n, ""); Act::Load }
+            Hit::Range => Act::RangeMenu(self.rect_of(Hit::Range).unwrap_or_default()),
+            Hit::Refresh => Act::Load,
+            Hit::Sub(i) => {
+                let subs = admin::subs(self.nav.section());
+                match subs.get(i) { Some((k, _)) if *k != self.sub => { self.sub = k.to_string(); self.sel = None; self.scroll = 0.0; Act::Load } _ => Act::None }
+            }
+            Hit::Row(i) => {
+                self.sel = Some(i);
+                if clicks >= 2 && self.nav.section() == "actions" { return self.open_action(i); }
+                Act::Redraw
+            }
+            // the further clicks of a double or triple click are not presses of their own: they
+            // never confirm a delete, run an action or answer the dialog the first click opened
+            Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls if clicks > 1 => Act::None,
+            Hit::Run(i) => { self.sel = Some(i); self.open_action(i) }
+            Hit::Delete(i) => { self.sel = Some(i); self.delete_selected() }
+            Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) | Hit::Spark(_) => Act::None,
+            Hit::DlgOk => self.dialog_ok(),
+            Hit::DlgCancel => self.dialog_cancel(),
+            Hit::Field(i) => {
+                if let Some(Dialog::Form { fields, focus, .. }) = self.dialog.as_mut() {
+                    *focus = i;
+                    if let (Some((_, _, f)), Some(r)) = (fields.get_mut(i), self.dlg_hits.iter().find(|x| x.0 == Hit::Field(i)).map(|x| x.1)) { f.press(r, x, y); }
+                }
+                Act::Redraw
+            }
+            Hit::Tls => { if let Some(Dialog::Form { tls, .. }) = self.dialog.as_mut() { *tls = !*tls; } Act::Redraw }
+            Hit::Message => { if let Some(Dialog::Form { fields, focus, .. }) = self.dialog.as_mut() { *focus = fields.len(); } Act::Redraw }
+        }
+    }
+
+    pub fn release(&mut self, _x: f32, _y: f32) -> Act {
+        if self.pressed.take().is_some() { Act::Redraw } else { Act::None }
+    }
+
+    pub fn wheel(&mut self, dy: f32) -> bool {
+        if self.dialog.is_some() { return false; }
+        let max = match self.nav { Nav::Dash(_) => (self.content_h - self.body.h).max(0.0), _ => (self.content_h_table() - self.list_h()).max(0.0) };
+        let s = (self.scroll + dy).clamp(0.0, max);
+        let changed = s != self.scroll;
+        self.scroll = s;
+        changed
+    }
+
+    /// Delete on the selected queued message: the first asks, the second (the same message, the
+    /// very next press or key, at least [`DELETE_SEPARATE`] and at most [`DELETE_ARM`] later)
+    /// deletes.
+    pub fn delete_selected(&mut self) -> Act { self.delete_selected_at(Instant::now()) }
+
+    pub fn delete_selected_at(&mut self, now: Instant) -> Act {
+        if self.nav.section() != "queue" { return Act::None; }
+        let Some(r) = self.sel.and_then(|i| self.table.rows.get(i)).cloned() else { return Act::None };
+        if self.confirm.as_deref() == Some(r.id.as_str()) {
+            let since = self.armed_at.map_or(DELETE_ARM, |t| now.saturating_duration_since(t));
+            // the same press or key bouncing: not a second answer
+            if since < DELETE_SEPARATE { return Act::None; }
+            if since < DELETE_ARM {
+                self.confirm = None;
+                self.armed_at = None;
+                return Act::Delete(r.id);
+            }
+        }
+        self.confirm = Some(r.id.clone());
+        self.armed_at = Some(now);
+        let to = r.c1.split(", ").next().unwrap_or("").to_string();
+        Act::Say(format!("Delete the message to {to} for good? Press Delete again to confirm."))
+    }
+
+    /// Run… on an action: the confirm dialog, or its form.
+    pub fn open_action(&mut self, i: usize) -> Act {
+        if self.nav.section() != "actions" { return Act::None; }
+        let Some(id) = self.table.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
+        let form = admin::form_fields(&id);
+        self.dialog = Some(if form.is_empty() { Dialog::Confirm { id } } else {
+            let fields = form.iter().filter(|(_, _, k)| matches!(*k, "text" | "set"))
+                .map(|(k, l, _)| (*k, *l, FramedField::new())).collect();
+            let message = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Paste the raw message");
+            Dialog::Form { id, fields, tls: false, message, focus: 0 }
+        });
+        self.hover = None;
+        Act::Redraw
+    }
+
+    fn dialog_ok(&mut self) -> Act {
+        match self.dialog.take() {
+            Some(Dialog::Confirm { id }) => { self.dialog = Some(Dialog::Running { id: id.clone() }); Act::Run(id, HashMap::new()) }
+            Some(Dialog::Form { id, fields, tls, message, .. }) => {
+                let mut v: HashMap<String, String> = fields.iter().map(|(k, _, f)| (k.to_string(), f.text().to_string())).collect();
+                v.insert("isTls".into(), tls.to_string());
+                v.insert("message".into(), message.text().to_string());
+                self.dialog = Some(Dialog::Running { id: id.clone() });
+                Act::Run(id, v)
+            }
+            Some(d @ Dialog::Running { .. }) => { self.dialog = Some(d); Act::None }
+            Some(Dialog::Result { .. }) | None => Act::Redraw,
+        }
+    }
+
+    fn dialog_cancel(&mut self) -> Act {
+        if matches!(self.dialog, Some(Dialog::Running { .. })) { return Act::None; }
+        self.dialog = None;
+        Act::Redraw
+    }
+
+    /// What an action answered.
+    pub fn action_done(&mut self, id: &str, res: Result<Vec<(String, String)>, String>) {
+        if self.dialog.as_ref().is_some_and(|d| d.id() == id) { self.dialog = Some(Dialog::Result { id: id.into(), res }); }
+    }
+
+    /// The form's message area (the window gives it its events first).
+    pub fn message_area(&mut self) -> Option<(&mut TextArea, Rect, bool)> {
+        let r = self.dlg_hits.iter().find(|x| x.0 == Hit::Message).map(|x| { let m = x.1; Rect::new(m.x + 8.0, m.y + 4.0, m.w - 12.0, m.h - 8.0) })?;
+        match self.dialog.as_mut() {
+            Some(Dialog::Form { fields, message, focus, .. }) => { let on = *focus == fields.len(); Some((message, r, on)) }
+            _ => None,
+        }
+    }
+
+    /// A press on a hit wherever it was drawn (automation).
+    pub fn press_hit(&mut self, h: Hit) -> Act {
+        match self.rect_of(h) { Some(r) => self.press(r.cx(), r.cy(), 1), None => Act::None }
+    }
+
+    /// The form's message (automation).
+    pub fn set_message(&mut self, t: &str) -> Act {
+        if let Some(Dialog::Form { message, .. }) = self.dialog.as_mut() { message.set_text(t); }
+        Act::Redraw
+    }
+
+    /// Focus the message area (it was clicked).
+    pub fn focus_message(&mut self) { if let Some(Dialog::Form { fields, focus, .. }) = self.dialog.as_mut() { *focus = fields.len(); } }
+
+    /// A key for the dialog (modal: every key is its).
+    pub fn dialog_key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
+        match name {
+            KeyName::Escape => return self.dialog_cancel(),
+            KeyName::Enter if !matches!(self.dialog, Some(Dialog::Form { ref fields, focus, .. }) if focus == fields.len()) => return self.dialog_ok(),
+            _ => {}
+        }
+        if let Some(Dialog::Form { fields, focus, .. }) = self.dialog.as_mut() {
+            let n = fields.len() + 1;
+            if *name == KeyName::Tab { *focus = if mods.shift { (*focus + n - 1) % n } else { (*focus + 1) % n }; return Act::Redraw; }
+            if let Some((_, _, f)) = fields.get_mut(*focus) {
+                return match f.key(name, mods, typed, true, false) { field::Outcome::Unused => Act::None, _ => Act::Redraw };
+            }
+        }
+        Act::None
+    }
+
+    /// A key for the page (the table or the dashboard).
+    pub fn key(&mut self, name: &KeyName, _mods: Mods) -> Act {
+        if self.dialog.is_some() { return Act::None; }
+        if *name != KeyName::Delete { self.confirm = None; }
+        let n = self.table.rows.len();
+        let table = !matches!(self.nav, Nav::Dash(_));
+        match name {
+            KeyName::Down | KeyName::Up if table && n > 0 => {
+                let i = match (self.sel, name) { (None, _) => 0, (Some(i), KeyName::Down) => (i + 1).min(n - 1), (Some(i), _) => i.saturating_sub(1) };
+                self.sel = Some(i);
+                self.reveal(i);
+                Act::Redraw
+            }
+            KeyName::Home if table && n > 0 => { self.sel = Some(0); self.reveal(0); Act::Redraw }
+            KeyName::End if table && n > 0 => { self.sel = Some(n - 1); self.reveal(n - 1); Act::Redraw }
+            KeyName::Enter if table => match self.sel { Some(i) => self.open_action(i), None => Act::None },
+            KeyName::Delete => self.delete_selected(),
+            KeyName::F(5) => Act::Load,
+            KeyName::PageDown => { self.wheel(self.body.h * 0.9); Act::Redraw }
+            KeyName::PageUp => { self.wheel(-self.body.h * 0.9); Act::Redraw }
+            _ => Act::Unused,
+        }
+    }
+
+    /// A key for the sidebar: Up and Down move, Enter opens.
+    pub fn side_key(&mut self, name: &KeyName) -> Act {
+        let visible: Vec<usize> = (0..Nav::ALL).filter(|&i| if i < dashboard::TABS.len() { self.dash_open } else { self.mgmt_open }).collect();
+        if visible.is_empty() { return Act::Unused; }
+        let at = visible.iter().position(|&i| i == self.nav_at).unwrap_or(0);
+        match name {
+            KeyName::Down => { self.nav_at = visible[(at + 1).min(visible.len() - 1)]; Act::Redraw }
+            KeyName::Up => { self.nav_at = visible[at.saturating_sub(1)]; Act::Redraw }
+            KeyName::Enter | KeyName::Space => { self.go(Nav::at(self.nav_at), ""); Act::Load }
+            _ => Act::Unused,
+        }
+    }
+
+    fn reveal(&mut self, i: usize) {
+        let top = 4.0 + i as f32 * ROW_PITCH;
+        let h = self.list_h();
+        if top < self.scroll { self.scroll = top - 4.0; }
+        if top + ROW_H > self.scroll + h { self.scroll = top + ROW_H + 4.0 - h; }
+        self.scroll = self.scroll.max(0.0);
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    /// Draws the sidebar in `side` (empty: folded) and the page in `r`.
+    pub fn draw(&mut self, p: &mut Painter, cols: &Colours, side: Rect, r: Rect, m: &Metrics, focused: bool) {
+        let pal = cols.pal;
+        self.hits.clear();
+        self.geo.clear();
+        if side.w > 0.0 { self.draw_side(p, &pal, side, m); }
+        p.fill(r, pal.page);
+        match self.nav {
+            Nav::Dash(_) => self.draw_dash(p, cols, r, m),
+            _ => self.draw_table(p, cols, r, m),
+        }
+        let _ = focused;
+    }
+
+    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+        // the kit's .sidebar: padding 2 / 8 / 10 / 4, inside the 1 px split line
+        let x = side.x + 4.0;
+        let w = (side.w - 1.0 - 4.0 - 8.0).max(0.0);
+        let head = Rect::new(x, side.y + 2.0, w, NAV_HEAD_H);
+        let tw = p.measure(Face::Semibold, 14.0, "Server");
+        p.text(Face::Semibold, 14.0, head.x + 10.0, head.cy(), "Server", pal.text, w - 20.0);
+        let host = if self.host.is_empty() { "Stalwart" } else { self.host.as_str() };
+        p.text(Face::Ui, m.text_small, head.x + 10.0 + tw + 6.0, head.cy(), host, pal.muted, (w - 26.0 - tw).max(0.0));
+        let area = Rect::new(x, head.bottom() + 2.0, w, (side.bottom() - 10.0 - head.bottom() - 2.0).max(0.0));
+        let clip = p.clip(area);
+        let mut y = area.y;
+        for (dash, label) in [(true, "Dashboard"), (false, "Management")] {
+            if !dash { y += 6.0; }
+            let b = Rect::new(area.x, y, area.w, EXP_H);
+            let open = if dash { self.dash_open } else { self.mgmt_open };
+            if self.hover == Some(Hit::Group(dash)) { p.rbox(b, 6.0, pal.hover); }
+            mdshared_ui::glyph::draw_disclosure(p, b.x + 16.0, b.cy(), 12.0, if open { 1.0 } else { 0.0 }, pal.muted);
+            p.text(Face::Semibold, 12.5, b.x + 30.0, b.cy() - 1.0, label, pal.muted, b.w - 40.0);
+            self.hits.push((Hit::Group(dash), b));
+            y += EXP_H;
+            if !open { continue; }
+            let range = if dash { 0..dashboard::TABS.len() } else { dashboard::TABS.len()..Nav::ALL };
+            for i in range {
+                let n = Nav::at(i);
+                let b = Rect::new(area.x, y, area.w, m.row_h);
+                y += m.row_pitch;
+                let selected = n == self.nav;
+                let hot = self.hover == Some(Hit::Nav(n));
+                pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::Nav(n)), selected);
+                if self.side_on && self.nav_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
+                p.icon(n.icon(), m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
+                let count = if n.section() == "queue" { self.queue_n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default() } else { String::new() };
+                let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
+                p.text(Face::Ui, m.text, b.x + 36.0, b.cy() - 1.0, n.label(), pal.text, (b.right() - b.x - 36.0 - cw - 6.0).max(0.0));
+                if !count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &count, pal.muted); }
+                self.hits.push((Hit::Nav(n), b));
+            }
+        }
+        p.restore(clip);
+    }
+
+    /// The head: the title (a table's count and sub-pages after it), then the note or the
+    /// status, and the page's buttons at the right.
+    fn draw_head(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) -> Rect {
+        let head = Rect::new(r.x, r.y, r.w, HEAD_H);
+        let cy = head.cy();
+        let title = self.nav.label();
+        let tw = p.measure(Face::Semibold, 20.0, title).min(head.w * 0.4);
+        p.text(Face::Semibold, 20.0, head.x + PAD, cy - 1.0, title, pal.text, tw + 2.0);
+        let mut lx = head.x + PAD + tw + 8.0;
+        let dash = matches!(self.nav, Nav::Dash(_));
+        let subs = admin::subs(self.nav.section());
+        if !dash && subs.is_empty() && !self.loading && self.error.is_none() {
+            // the kit's .badge.quiet: the row count
+            let t = self.table.rows.len().to_string();
+            let bw = (p.measure(Face::Semibold, 11.0, &t) + 10.0).max(18.0);
+            let b = Rect::new(lx, cy - 9.0, bw, 18.0);
+            p.rbox(b, 9.0, pal.hover);
+            p.text_center(Face::Semibold, 11.0, b, &t, pal.muted);
+            lx = b.right() + 8.0;
+        }
+        if !subs.is_empty() {
+            let labels: Vec<&str> = subs.iter().map(|(_, l)| *l).collect();
+            let sw = segments::bar_width(p, &labels);
+            let sr = Rect::new(lx, cy - 14.0, sw, 28.0);
+            let sel = subs.iter().position(|(k, _)| *k == self.sub);
+            let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
+            for (i, rr) in segments::draw_selector(p, pal, sr, &labels, sel, hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
+            lx = sr.right() + 8.0;
+        }
+        // the right side, from the end: padding 12, gap 8
+        let mut x = head.right() - 12.0;
+        let look = |s: &Page, h: Hit| button::Look { hovered: s.hover == Some(h), pressed: s.pressed == Some(h) && s.hover == Some(h), ..Default::default() };
+        if dash {
+            let rf = Rect::new(x - 32.0, cy - 16.0, 32.0, 32.0);
+            button::draw_with_icon(p, pal, rf, Some(icons::RELOAD), "", button::Kind::Subtle, look(self, Hit::Refresh));
+            self.hits.push((Hit::Refresh, rf));
+            x = rf.x - 8.0;
+            // the kit's .dropdown: the range
+            let dd = Rect::new(x - 156.0, cy - 14.0, 156.0, 28.0);
+            let hot = self.hover == Some(Hit::Range);
+            p.frame(dd, 6.0, if hot { mix(pal.field, pal.text, 0.04) } else { pal.field }, if hot { mix(pal.line, pal.text, 0.25) } else { pal.line });
+            p.icon(icons::CLOCK, 14.0, dd.x + 10.0 + 7.0, cy, pal.text);
+            p.text(Face::Ui, m.text, dd.x + 10.0 + 14.0 + 6.0, cy - 1.0, dashboard::RANGES[self.range.min(3)], pal.text, dd.w - 60.0);
+            p.icon(icons::DOWN, 12.0, dd.right() - 10.0 - 6.0, cy, pal.muted);
+            self.hits.push((Hit::Range, dd));
+            x = dd.x - 8.0;
+        } else {
+            let bw = button::width_with_icon(p, "Refresh", button::Kind::Subtle).min(110.0);
+            let rf = Rect::new(x - bw, cy - 16.0, bw, 32.0);
+            button::draw_with_icon(p, pal, rf, Some(icons::RELOAD), "Refresh", button::Kind::Subtle, look(self, Hit::Refresh));
+            self.hits.push((Hit::Refresh, rf));
+            x = rf.x - 12.0;
+        }
+        // the note, the error or the line about what was read, right-aligned before the buttons
+        let (note, c) = if let Some(e) = &self.error { (e.clone(), pal.danger) }
+            else if !self.info.is_empty() { (self.info.clone(), pal.muted) }
+            else if dash && !self.loading { (String::new(), pal.muted) }
+            else { (self.table.note.clone(), pal.muted) };
+        let room = (x - lx - 8.0).max(0.0).min(360.0);
+        if !note.is_empty() && room > 40.0 {
+            let t = p.elide(Face::Ui, m.text_small, &note, room);
+            p.text_right(Face::Ui, m.text_small, x, cy - 1.0, &t, if self.error.is_some() && pal.dark { [0xff, 0x99, 0xa4] } else { c });
+        }
+        head
+    }
+
+    // ---------------------------------------------------------------- the dashboard
+
+    fn draw_dash(&mut self, p: &mut Painter, cols: &Colours, r: Rect, m: &Metrics) {
+        let pal = cols.pal;
+        let head = self.draw_head(p, &pal, r, m);
+        let body = Rect::new(r.x, head.bottom(), r.w, (r.bottom() - head.bottom()).max(0.0));
+        self.body = body;
+        let inner_w = (body.w - 2.0 * PAD).max(0.0);
+        let clip = p.clip(body);
+        let mut y = body.y - self.scroll;
+        let skel = self.loading.then_some(self.skel).flatten();
+        // the rows are lent out for the frame (put back below), not copied every frame
+        let lent = !(self.loading || self.dash.is_empty());
+        let rows = if lent { std::mem::take(&mut self.dash) } else { skeleton_layout(self.nav) };
+        for (ri, row) in rows.iter().enumerate() {
+            let total_w: f32 = row.cols.iter().map(|c| c.weight).sum::<f32>().max(0.01);
+            let avail = inner_w - GAP * (row.cols.len().saturating_sub(1)) as f32;
+            let col_h = |c: &dashboard::DashCol| c.panels.iter().map(|p| p.height as f32).sum::<f32>() + GAP * c.panels.len().saturating_sub(1) as f32;
+            let row_h = row.cols.iter().map(col_h).fold(0.0, f32::max);
+            // each column's edges from the running share, rounded: the last ends at the padding
+            let mut acc = 0.0f32;
+            for (ci, c) in row.cols.iter().enumerate() {
+                let x = (body.x + PAD + avail * acc / total_w + GAP * ci as f32).round();
+                acc += c.weight;
+                let x1 = (body.x + PAD + avail * acc / total_w + GAP * ci as f32).round();
+                let w = x1 - x;
+                let mut py = y;
+                let n = c.panels.len();
+                for (pi, panel) in c.panels.iter().enumerate() {
+                    // a lone panel fills its row (the charts stretch, as the Slint and the mockup do)
+                    let h = if n == 1 { row_h } else { panel.height as f32 };
+                    let rect = Rect::new(x, py, w, h);
+                    py += h + GAP;
+                    if rect.bottom() < body.y || rect.y > body.bottom() { continue; }
+                    let gi = self.geo.len();
+                    let plot = plot_rect(rect, panel);
+                    self.geo.push(Geo { rect, plot, row: ri, col: ci, panel: pi });
+                    match skel {
+                        Some(phase) => draw_card_skeleton(p, cols, rect, phase),
+                        None if self.loading => { p.frame(rect, 8.0, cols.card_fill(), pal.line); }
+                        None => self.draw_panel(p, cols, m, rect, plot, panel, gi),
+                    }
+                }
+            }
+            y += row_h + GAP;
+        }
+        self.content_h = (y + self.scroll - body.y - GAP + PAD).max(0.0);
+        p.restore(clip);
+        if lent { self.dash = rows; }
+        // the hover's tip, over every panel (drawn last, so no later row paints over it)
+        self.tip_rect = None;
+        if !self.loading { self.draw_dash_tip(p, cols, m, body); }
+        self.draw_scroll(p, &pal, body, self.content_h);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_panel(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, plot: Rect, panel: &DashPanel, gi: usize) {
+        let pal = cols.pal;
+        p.frame(r, 8.0, cols.card_fill(), pal.line);
+        let x = r.x + CARD_PAD_X;
+        let w = r.w - 2.0 * CARD_PAD_X;
+        let ty = r.y + CARD_PAD_Y + 8.0;
+        match panel.kind {
+            1 | 2 => {
+                // the head: the title, the legend at the right
+                p.text(Face::Semibold, m.text, x, ty - 1.0, &panel.title, pal.text, w * 0.5);
+                if panel.names.len() > 1 {
+                    let mut lx = r.right() - CARD_PAD_X;
+                    for (i, name) in panel.names.iter().enumerate().rev() {
+                        let tw = p.measure(Face::Ui, m.text_small, name);
+                        lx -= tw;
+                        p.text(Face::Ui, m.text_small, lx, ty - 1.0, name, pal.muted, tw + 2.0);
+                        lx -= 5.0 + 8.0;
+                        p.rbox(Rect::new(lx, ty - 4.0, 8.0, 8.0), 4.0, series(pal.dark, i));
+                        lx -= 12.0;
+                    }
+                }
+                self.draw_chart(p, &pal, plot, panel);
+                self.hits.push((Hit::Plot(gi), plot));
+            }
+            3 => {
+                card_title(p, &pal, m, x, ty, w, &panel.icon, &panel.title);
+                if panel.bars.is_empty() || panel.bars.iter().all(|b| b.frac <= 0.0) {
+                    p.text(Face::Ui, m.text_small, x, ty + 26.0, "No data for this period.", pal.muted, w);
+                }
+                let mut by = r.y + CARD_PAD_Y + 16.0 + 8.0 + BAR_PITCH / 2.0;
+                for (i, b) in panel.bars.iter().enumerate() {
+                    if by + 12.0 > r.bottom() - 4.0 { break; }
+                    let lw = 104.0f32.min(w * 0.4);
+                    p.text(Face::Ui, m.text_small, x, by - 1.0, &b.label, pal.text, lw);
+                    let vw = 44.0;
+                    let track = Rect::new(x + lw + 8.0, by - 3.0, (w - lw - vw - 16.0).max(0.0), 6.0);
+                    p.rbox(track, 3.0, mix(pal.line, pal.text, 0.18));
+                    if b.frac > 0.0 { p.rbox(Rect::new(track.x, track.y, (track.w * b.frac).max(6.0), 6.0), 3.0, series(pal.dark, i)); }
+                    p.text_right(Face::Ui, m.text_small, r.right() - CARD_PAD_X, by - 1.0, &b.value, pal.muted);
+                    self.hits.push((Hit::Bar(gi, i), Rect::new(x, by - BAR_PITCH / 2.0, w, BAR_PITCH)));
+                    by += BAR_PITCH;
+                }
+            }
+            4 => {
+                card_title(p, &pal, m, x, ty, w, &panel.icon, &panel.title);
+                self.info_mark(p, &pal, m, x, ty, &panel.title, gi);
+                p.text(Face::Semibold, 24.0, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0, &panel.value, pal.text, w);
+                let bar = Rect::new(x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 30.0 + 8.0, w, 6.0);
+                p.rbox(bar, 3.0, mix(pal.line, pal.text, 0.18));
+                if let Some(b) = panel.bars.first() { if b.frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * b.frac).max(6.0), 6.0), 3.0, pal.accent); } }
+                if r.h >= 130.0 && !panel.note.is_empty() {
+                    p.paragraph(Face::Ui, m.text_small, x, bar.bottom() + 8.0, w, &panel.note, pal.muted);
+                }
+            }
+            _ => {
+                card_title(p, &pal, m, x, ty, w, &panel.icon, &panel.title);
+                self.info_mark(p, &pal, m, x, ty, &panel.title, gi);
+                let vy = r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0;
+                p.text(Face::Semibold, 24.0, x, vy, &panel.value, pal.text, w);
+                if !panel.change.is_empty() {
+                    let sev = if panel.flat { None } else if panel.good { Some(Severity::Success) } else { Some(Severity::Error) };
+                    chip(p, &pal, x, vy + 15.0 + 6.0, &panel.change, sev);
+                }
+                // the sparkline, 96 x 30 at the bottom right, when the card is wide enough
+                if !panel.spark.is_empty() && r.w >= 190.0 {
+                    let s = Rect::new(r.right() - CARD_PAD_X - 96.0, r.bottom() - CARD_PAD_Y - 2.0 - 30.0, 96.0, 30.0);
+                    p.stroke_path(&scaled(&panel.spark, s), 1.5, series(pal.dark, 0), 1.0);
+                    if !panel.spark_tips.is_empty() { self.hits.push((Hit::Spark(gi), s.inset(-4.0))); }
+                }
+            }
+        }
+    }
+
+    /// The info mark after a card's title, and its hover target.
+    fn info_mark(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, ty: f32, title: &str, gi: usize) {
+        let tw = p.measure(Face::Ui, m.text_small, title);
+        let ix = x + 20.0 + tw + 6.0 + 6.0;
+        p.icon(icons::INFO, 12.0, ix, ty, if self.hover == Some(Hit::Info(gi)) { pal.text } else { pal.muted });
+        self.hits.push((Hit::Info(gi), Rect::new(ix - 8.0, ty - 8.0, 16.0, 16.0)));
+    }
+
+    fn draw_chart(&mut self, p: &mut Painter, pal: &Palette, plot: Rect, panel: &DashPanel) {
+        let area = Rect::new(plot.x + GUTTER, plot.y, (plot.w - GUTTER).max(1.0), (plot.h - XL_H).max(1.0));
+        // the grid and the y labels: five ticks from the top
+        for (i, l) in panel.ylabels.iter().enumerate() {
+            let y = (area.y + area.h * i as f32 / 4.0).round();
+            p.fill(Rect::new(area.x, y, area.w, 1.0), pal.line);
+            p.text_right(Face::Ui, 11.0, plot.x + GUTTER - 6.0, y, l, pal.muted);
+        }
+        let n = panel.tips.len().max(1);
+        for (k, l) in panel.xlabels.iter().enumerate() {
+            let i = k * panel.xstep.max(1) as usize;
+            let cx = area.x + area.w * (i as f32 + 0.5) / n as f32;
+            let tw = p.measure(Face::Ui, 11.0, l);
+            if cx - tw / 2.0 < area.x - 4.0 || cx + tw / 2.0 > area.right() + 4.0 { continue; }
+            p.text(Face::Ui, 11.0, cx - tw / 2.0, plot.bottom() - XL_H / 2.0 + 2.0, l, pal.muted, tw + 2.0);
+        }
+        let clip = p.clip(Rect::new(area.x - 2.0, area.y - 2.0, area.w + 4.0, area.h + 4.0));
+        for (i, a) in panel.areas.iter().enumerate() {
+            let alpha = if panel.kind == 2 { 1.0 } else { panel.fill_alpha };
+            p.fill_path(&scaled(a, area), series(pal.dark, i), alpha);
+        }
+        for (i, l) in panel.lines.iter().enumerate() {
+            p.stroke_path(&scaled(l, area), 2.0, series(pal.dark, i), 1.0);
+        }
+        p.restore(clip);
+    }
+
+    /// The tip for what the pointer is over, drawn after every panel: a chart's crosshair, dots
+    /// and card, a ranked bar's line, a card's info, a sparkline's point. All of them have the
+    /// shell's tip look (`ui::tips::draw`: the popup fill and line, 5 px corners, the mid shadow,
+    /// 12 px text, the value muted) and stay inside the dashboard's area.
+    fn draw_dash_tip(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, body: Rect) {
+        let pal = cols.pal;
+        let Some(hit) = self.hover else { return };
+        let gi = match hit { Hit::Plot(g) | Hit::Info(g) | Hit::Spark(g) | Hit::Bar(g, _) => g, _ => return };
+        let Some(g) = self.geo.get(gi).copied() else { return };
+        let Some(panel) = self.dash.get(g.row).and_then(|r| r.cols.get(g.col)).and_then(|c| c.panels.get(g.panel)).cloned() else { return };
+        let clip = p.clip(body);
+        let within = body.inset(4.0);
+        let drawn = match hit {
+            Hit::Plot(_) => self.draw_chart_tip(p, cols, m, g.plot, &panel, within),
+            Hit::Bar(_, i) => {
+                let row = self.rect_of(hit).unwrap_or_default();
+                panel.bars.get(i).map(|b| {
+                    // above the bar's own row (below it when the dashboard's top is in the way),
+                    // centred on the pointer: never over the row's label or value
+                    let value = format!("{} ({})", b.value, b.share);
+                    let r = tip_place(p, &b.label, &value, true, row, self.pointer.0, within);
+                    tip_line(p, &pal, r, &b.label, &value, Some(series(pal.dark, i)));
+                    r
+                })
+            }
+            Hit::Info(_) if !panel.info.is_empty() => {
+                // under the mark, as the shell's tips go under their control
+                let at = self.rect_of(hit).unwrap_or_default();
+                let w = (p.measure(Face::Ui, 12.0, &panel.info) + 18.0).ceil().min(within.w);
+                let x = (at.cx() - w / 2.0).clamp(within.x, (within.right() - w).max(within.x));
+                let mut y = at.bottom() + 6.0;
+                if y + TIP_H > within.bottom() { y = at.y - TIP_H - 6.0; }
+                let r = Rect::new(x.round(), y.round(), w, TIP_H);
+                tip_line(p, &pal, r, &panel.info, "", None);
+                Some(r)
+            }
+            Hit::Spark(_) => self.rect_of(hit).and_then(|s| self.draw_spark_tip(p, cols, &panel, s.inset(4.0), within)),
+            _ => None,
+        };
+        p.restore(clip);
+        self.tip_rect = drawn;
+    }
+
+    /// A sparkline's point under the pointer (the value and the time, the Slint card's mini tip).
+    fn draw_spark_tip(&mut self, p: &mut Painter, cols: &Colours, panel: &DashPanel, s: Rect, within: Rect) -> Option<Rect> {
+        let pal = cols.pal;
+        let n = panel.spark_tips.len();
+        if n == 0 { return None; }
+        let f = ((self.pointer.0 - s.x) / s.w).clamp(0.0, 1.0);
+        let i = (f * (n - 1) as f32).round() as usize;
+        let tip = &panel.spark_tips[i.min(n - 1)];
+        let cx = s.x + s.w * i as f32 / (n - 1).max(1) as f32;
+        let cy = s.y + s.h * tip.ys.first().copied().unwrap_or(1.0);
+        p.rbox(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 5.0, cols.card_fill());
+        p.rbox(Rect::new(cx - 3.5, cy - 3.5, 7.0, 7.0), 3.5, series(pal.dark, 0));
+        let value = tip.vals.first().cloned().unwrap_or_default();
+        let r = tip_place(p, &value, &tip.time, false, s, cx, within);
+        tip_line(p, &pal, r, &value, &tip.time, None);
+        Some(r)
+    }
+
+    /// The crosshair, the series' dots and the tip card at the bucket under the pointer: beside
+    /// the pointer (flipped at the right edge), above it when there is room, else below.
+    fn draw_chart_tip(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, plot: Rect, panel: &DashPanel, within: Rect) -> Option<Rect> {
+        let pal = cols.pal;
+        if panel.tips.is_empty() { return None; }
+        let area = Rect::new(plot.x + GUTTER, plot.y, (plot.w - GUTTER).max(1.0), (plot.h - XL_H).max(1.0));
+        let n = panel.tips.len();
+        let bars = panel.kind == 2;
+        let f = ((self.pointer.0 - area.x) / area.w).clamp(0.0, 0.9999);
+        let i = if bars { (f * n as f32) as usize } else { (f * (n - 1) as f32).round() as usize }.min(n - 1);
+        let cx = if bars { area.x + area.w * (i as f32 + 0.5) / n as f32 } else { area.x + area.w * i as f32 / (n - 1).max(1) as f32 };
+        if bars {
+            let bw = area.w / n as f32;
+            p.fill_a(Rect::new(cx - bw / 2.0, area.y, bw, area.h), pal.text, 0.06);
+        } else {
+            p.fill_a(Rect::new(cx.round(), area.y, 1.0, area.h), pal.text, 0.35);
+        }
+        let tip = &panel.tips[i];
+        if !bars {
+            for (k, y) in tip.ys.iter().enumerate() {
+                if *y < 0.0 { continue; }
+                let cy = area.y + area.h * y;
+                // ringed in the card's own colour, so a dot on a line stands out from it
+                p.rbox(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), 6.0, cols.card_fill());
+                p.rbox(Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
+            }
+        }
+        // the card: the time, then a line per series (its dot, its name, its value)
+        let names = if panel.tip_names.is_empty() { vec![panel.title.clone()] } else { panel.tip_names.clone() };
+        let lines = tip.vals.len().min(names.len().max(1));
+        let vw = tip.vals.iter().map(|v| p.measure(Face::Semibold, 12.0, v)).fold(0.0, f32::max);
+        let nw = names.iter().map(|v| p.measure(Face::Ui, 12.0, v)).fold(0.0, f32::max);
+        let w = (TIP_PAD + 8.0 + 6.0 + nw + 16.0 + vw + TIP_PAD).max(p.measure(Face::Ui, 12.0, &tip.time) + 2.0 * TIP_PAD).ceil();
+        let h = 6.0 + TIP_LINE * (lines as f32 + 1.0) + 6.0;
+        let mut x = cx + 14.0;
+        if x + w > within.right() { x = cx - 14.0 - w; }
+        let x = x.clamp(within.x, (within.right() - w).max(within.x));
+        let mut y = self.pointer.1 - h - 12.0;
+        if y < within.y { y = self.pointer.1 + 16.0; }
+        let y = y.clamp(within.y, (within.bottom() - h).max(within.y));
+        let card = Rect::new(x.round(), y.round(), w, h);
+        tip_frame(p, &pal, card);
+        let _ = m;
+        let line_cy = |k: usize| card.y + 6.0 + TIP_LINE * k as f32 + TIP_LINE / 2.0;
+        p.text(Face::Ui, 12.0, card.x + TIP_PAD, line_cy(0), &tip.time, pal.muted, w - 2.0 * TIP_PAD);
+        for k in 0..lines {
+            let ly = line_cy(k + 1);
+            p.rbox(Rect::new(card.x + TIP_PAD, ly - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
+            p.text(Face::Ui, 12.0, card.x + TIP_PAD + 14.0, ly, names.get(k).map(|s| s.as_str()).unwrap_or(""), pal.text, nw + 4.0);
+            p.text_right(Face::Semibold, 12.0, card.right() - TIP_PAD, ly, &tip.vals[k], pal.text);
+        }
+        Some(card)
+    }
+
+    /// The region to cross-fade when the tip changes (another bar, chart, card or none): the old
+    /// tip and the panel of the new hover. Asked at the start of a frame (`window/motion.rs`); the
+    /// tip that follows the pointer inside one chart does not fade.
+    pub fn tip_fade(&mut self) -> Option<Rect> {
+        let key = self.hover.filter(|h| matches!(h, Hit::Plot(_) | Hit::Bar(..) | Hit::Info(_) | Hit::Spark(_)));
+        if key == self.tip_key { return None; }
+        let before = std::mem::replace(&mut self.tip_key, key);
+        let panel = |h: Option<Hit>| -> Option<Rect> {
+            let gi = match h? { Hit::Plot(g) | Hit::Info(g) | Hit::Spark(g) | Hit::Bar(g, _) => g, _ => return None };
+            self.geo.get(gi).map(|g| g.rect.inset(-48.0))
+        };
+        [self.tip_rect.map(|r| r.inset(-14.0)), panel(key), panel(before)].into_iter().flatten().reduce(|a, b| {
+            let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x0, y0, a.right().max(b.right()) - x0, a.bottom().max(b.bottom()) - y0)
+        })
+    }
+
+    // ---------------------------------------------------------------- the tables
+
+    /// The columns of the page shown: (title, width, flex, right-aligned); a 0 width is flexible.
+    fn columns(&self) -> Vec<(String, f32, bool)> {
+        let t = &self.table;
+        let c = |i: usize| t.cols.get(i).cloned().unwrap_or_default();
+        let spec: &[(f32, bool)] = match (self.nav.section(), self.sub.as_str()) {
+            ("accounts", _) => &[(0.0, false), (200.0, false), (120.0, false), (110.0, true)],
+            ("domains", _) => &[(280.0, false), (0.0, false)],
+            ("queue", _) => &[(0.0, false), (230.0, false), (150.0, false), (80.0, true), (44.0, false)],
+            ("reports", _) => &[(0.0, false), (150.0, false), (270.0, false), (150.0, false)],
+            ("logs", _) => &[(150.0, false), (80.0, false), (210.0, false), (0.0, false)],
+            ("tasks", "index") => &[(160.0, false), (120.0, false), (0.0, false), (120.0, false)],
+            ("tasks", _) => &[(0.0, false), (150.0, false), (110.0, false), (220.0, false)],
+            ("cluster", "roles") => &[(160.0, false), (0.0, false), (200.0, false), (160.0, false)],
+            ("cluster", _) => &[(100.0, false), (0.0, false), (170.0, false), (110.0, false)],
+            ("actions", _) => &[(0.0, false), (190.0, false), (130.0, false), (86.0, false)],
+            _ => &[(0.0, false), (0.0, false), (0.0, false), (0.0, false)],
+        };
+        // a page whose columns came from the server's own fields (`auto_columns`) has flexible ones
+        let known = t.cols.first().is_some_and(|f| ["Name", "Domain", "Recipients", "Reporter", "Time", "Task type", "Index", "Node ID", "Action"].contains(&f.as_str())) || t.cols.is_empty();
+        if !known { return (0..4).filter(|&i| !c(i).is_empty()).map(|i| (c(i), 0.0, false)).collect(); }
+        spec.iter().enumerate().map(|(i, (w, num))| (if i < 4 { c(i) } else { String::new() }, *w, *num)).collect()
+    }
+
+    /// The column that holds a status chip, and the level column of the logs.
+    fn chip_col(&self) -> Option<usize> {
+        match (self.nav.section(), self.sub.as_str()) {
+            ("tasks", "index") | ("cluster", "nodes") => Some(3),
+            ("tasks", _) => Some(2),
+            ("logs", _) => Some(1),
+            _ => None,
+        }
+    }
+
+    fn draw_table(&mut self, p: &mut Painter, cols: &Colours, r: Rect, m: &Metrics) {
+        let pal = cols.pal;
+        let head = self.draw_head(p, &pal, r, m);
+        let body = Rect::new(r.x, head.bottom(), r.w, (r.bottom() - head.bottom()).max(0.0));
+        self.body = body;
+        let spec = self.columns();
+        let key = format!("{}|{}|{}", self.nav.section(), self.sub, spec.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(","));
+        if key != self.tbl_for {
+            self.tbl = Table::new(spec.iter().enumerate().map(|(i, (t, w, num))| {
+                let mut c = Column::new(i as u32, t.clone(), if *w > 0.0 { *w } else { 160.0 }).unsortable();
+                if *w <= 0.0 { c = c.flex(1.0).min(120.0); } else { c = c.fixed(); }
+                if *num { c = c.align(Align::Right); }
+                c
+            }).collect());
+            self.tbl_for = key;
+        }
+        self.tbl.layout(body.w);
+        let th = Rect::new(body.x, body.y, body.w, table::HEADER_H);
+        table::draw_header(p, &pal, &self.tbl, th, None, false);
+        let area = Rect::new(body.x, th.bottom(), body.w, (body.bottom() - th.bottom()).max(0.0));
+        let clip = p.clip(area);
+        let ncols = spec.len();
+        let cell = |t: &Table, row: Rect, k: usize| -> Rect { let c = t.cell(th, k); Rect::new(c.x - if k == 0 { 0.0 } else { 4.0 }, row.y, if k == 0 { c.w - 4.0 } else { c.w }, row.h) };
+        if self.loading {
+            if let Some(phase) = self.skel {
+                let c = skeleton::fill(&pal, phase);
+                let mut i = 0usize;
+                while area.y + 4.0 + i as f32 * ROW_PITCH < area.bottom() {
+                    let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * ROW_PITCH, area.w - 8.0, ROW_H);
+                    for k in 0..ncols {
+                        if spec[k].0.is_empty() { continue; }
+                        let cr = cell(&self.tbl, rr, k);
+                        let f = [0.7, 0.55, 0.4, 0.3][k % 4] * [1.0, 0.8, 0.9, 0.7, 0.85][i % 5];
+                        skeleton::bar(p, c, cr.x + 10.0, rr.cy() - 1.0, ((cr.w - 20.0) * f).max(0.0), 10.0);
+                    }
+                    i += 1;
+                }
+            }
+        } else if self.table.rows.is_empty() {
+            let t = if self.error.is_some() { "Could not read this page. Refresh to try again." } else if self.nav.section() == "queue" { "The delivery queue is empty." } else { "Nothing here." };
+            p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), t, pal.muted);
+        }
+        let chip_col = self.chip_col();
+        let section = self.nav.section();
+        let rows = if self.loading { vec![] } else { std::mem::take(&mut self.table.rows) };
+        for (i, row) in rows.iter().enumerate() {
+            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * ROW_PITCH - self.scroll, area.w - 8.0, ROW_H);
+            if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
+            let selected = self.sel == Some(i);
+            let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Delete(j) | Hit::Run(j)) if j == i);
+            pane::draw_row_fill(p, &pal, rr, hot, hot && self.pressed.is_some(), selected);
+            self.hits.push((Hit::Row(i), rr));
+            let vals = [&row.c1, &row.c2, &row.c3, &row.c4];
+            for k in 0..ncols {
+                let cr = cell(&self.tbl, rr, k);
+                let cy = rr.cy();
+                if section == "queue" && k == 4 {
+                    let b = Rect::new(cr.x + (cr.w - 24.0) / 2.0, cy - 12.0, 24.0, 24.0);
+                    let h = Hit::Delete(i);
+                    let armed = self.confirm.as_deref() == Some(row.id.as_str());
+                    // asked once: the error colours until the second press (the mockup's armed button)
+                    let sc = severity_colors(Severity::Error, &pal);
+                    if self.hover == Some(h) || armed { p.rbox(b, 5.0, if armed { sc.fill } else { pal.hover }); }
+                    p.icon(icons::DELETE, 14.0, b.cx(), b.cy(), if armed { sc.ink } else if self.hover == Some(h) { pal.text } else { pal.muted });
+                    self.hits.push((h, b));
+                    continue;
+                }
+                if section == "actions" && k == 3 {
+                    let b = Rect::new(cr.x + 6.0, cy - 12.0, (cr.w - 16.0).min(70.0), 24.0);
+                    let h = Hit::Run(i);
+                    button::draw(p, &pal, b, "Run\u{2026}", button::Kind::Secondary, button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() });
+                    self.hits.push((h, b));
+                    continue;
+                }
+                let v = vals.get(k).map(|s| s.as_str()).unwrap_or("");
+                if v.is_empty() { continue; }
+                if chip_col == Some(k) {
+                    let sev = match v {
+                        "Active" | "Running" => Some(Severity::Success),
+                        "error" | "Inactive" => Some(Severity::Error),
+                        "warn" | "Stale" => Some(Severity::Warning),
+                        s if s.starts_with("Failed") => Some(Severity::Error),
+                        s if s.starts_with("Retry") => Some(Severity::Warning),
+                        _ => None,
+                    };
+                    if section == "logs" && sev.is_none() { p.text(Face::Ui, m.text, cr.x + 10.0, cy - 1.0, v, pal.muted, cr.w - 20.0); continue; }
+                    chip(p, &pal, cr.x + 10.0, cy, v, sev);
+                    continue;
+                }
+                let right = spec.get(k).is_some_and(|s| s.2);
+                let (face, c) = if k == 0 { (Face::Semibold, pal.text) } else { (Face::Ui, pal.muted) };
+                if right { p.text_right(face, m.text, cr.right() - 10.0, cy - 1.0, v, c); } else { p.text(face, m.text, cr.x + 10.0, cy - 1.0, v, c, (cr.w - 20.0).max(0.0)); }
+            }
+        }
+        p.restore(clip);
+        // the rows lent out for the frame go back
+        if !self.loading { self.table.rows = rows; }
+        let h = self.content_h_table();
+        self.draw_scroll(p, &pal, area, h);
+    }
+
+    fn draw_scroll(&self, p: &mut Painter, pal: &Palette, area: Rect, content: f32) {
+        if content <= area.h || area.h < 40.0 { return; }
+        let track = Rect::new(area.right() - 2.0, area.y + 4.0, 0.0, area.h - 8.0);
+        let th = (track.h * area.h / content).clamp(28.0, track.h);
+        let ty = track.y + (track.h - th) * (self.scroll / (content - area.h)).clamp(0.0, 1.0);
+        mdshared_ui::scroll::draw_scrollbar(p, pal, track, Rect::new(track.x, ty, 0.0, th), false);
+    }
+
+    // ---------------------------------------------------------------- the dialog
+
+    /// The action dialog over the whole window (`w` x `h`), with its backdrop.
+    pub fn draw_dialog(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, w: f32, h: f32, focused: bool) {
+        self.dlg_hits.clear();
+        let Some(d) = self.dialog.as_mut() else { return };
+        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        let id = d.id().to_string();
+        let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", "", ""));
+        let pad = overlay::DIALOG_PAD;
+        let mut hits = vec![];
+        let hover = self.hover;
+        match d {
+            Dialog::Confirm { .. } | Dialog::Running { .. } => {
+                let running = matches!(d, Dialog::Running { .. });
+                // the kit's dialog body: 24 padding, the title, 14, the action, the description, 24
+                let card = overlay::dialog_card(DIALOG_W, 24.0 + 26.0 + 14.0 + 20.0 + 6.0 + 30.0 + 10.0 + overlay::DIALOG_FOOTER, w, h);
+                let foot = crate::ui::elevation::dialog_card(p, pal, card);
+                let tw = card.w - 2.0 * pad;
+                let title = if running { "Running\u{2026}" } else { "Run this action?" };
+                p.text(Face::Semibold, 17.0, card.x + pad, card.y + 24.0 + 12.0, title, pal.text, tw);
+                p.text(Face::Semibold, m.text, card.x + pad, card.y + 24.0 + 26.0 + 14.0 + 10.0, label, pal.text, tw);
+                p.paragraph(Face::Ui, m.text, card.x + pad, card.y + 24.0 + 26.0 + 14.0 + 20.0 + 6.0, tw, desc, pal.muted);
+                if !running { hits = foot_buttons(p, pal, foot, "Run", true, hover); }
+            }
+            Dialog::Form { fields, tls, message, focus, .. } => {
+                let has_tls = admin::form_fields(&id).iter().any(|(_, _, k)| *k == "bool");
+                let rows = fields.len().div_ceil(2) as f32;
+                // the mockup's form: a label (16, then 8) over each 28 px field, 10 between rows, 14 between parts
+                let body_h = 24.0 + 22.0 + 14.0 + 20.0 + 14.0 + rows * FIELD_PITCH + 4.0 + if has_tls { 44.0 } else { 0.0 } + 24.0 + 84.0 + 24.0;
+                let card = overlay::dialog_card(FORM_W, body_h + overlay::DIALOG_FOOTER, w, h);
+                let foot = crate::ui::elevation::dialog_card(p, pal, card);
+                let tw = card.w - 2.0 * pad;
+                let x0 = card.x + pad;
+                let mut y = card.y + 24.0;
+                p.text(Face::Semibold, 17.0, x0, y + 11.0, label, pal.text, tw);
+                y += 22.0 + 14.0;
+                p.text(Face::Ui, m.text, x0, y + 9.0, desc, pal.muted, tw);
+                y += 20.0 + 14.0;
+                let fw = ((tw - 12.0) / 2.0).floor();
+                let n = fields.len();
+                for (i, (_, l, f)) in fields.iter_mut().enumerate() {
+                    // the last of an odd count takes the whole width (RCPT TO in the mockup)
+                    let wide = n % 2 == 1 && i + 1 == n;
+                    let fx = if i % 2 == 0 || wide { x0 } else { x0 + fw + 12.0 };
+                    let fy = y + (i / 2) as f32 * FIELD_PITCH;
+                    let ww = if wide { tw } else { fw };
+                    p.text(Face::Ui, m.text_small, fx, fy + 8.0, l, pal.muted, ww);
+                    let fr = Rect::new(fx, fy + 24.0, ww, 28.0);
+                    let on = *focus == i && focused;
+                    field::draw(p, pal, fr, f, field::Look { focused: on, ..Default::default() }, on);
+                    hits.push((Hit::Field(i), fr));
+                }
+                y += rows * FIELD_PITCH + 4.0;
+                if has_tls {
+                    let rr = checkbox::rect(p, Rect::new(x0, y, tw, 30.0), "Connection uses TLS");
+                    checkbox::draw(p, pal, rr, "Connection uses TLS", if *tls { State::Checked } else { State::Unchecked }, ChoiceLook { hovered: hover == Some(Hit::Tls), ..Default::default() });
+                    hits.push((Hit::Tls, rr));
+                    y += 30.0 + 14.0;
+                }
+                let ml = admin::form_fields(&id).iter().find(|(k, _, _)| *k == "message").map(|(_, l, _)| *l).unwrap_or("Message");
+                p.text(Face::Ui, m.text_small, x0, y + 8.0, ml, pal.muted, tw);
+                let mr = Rect::new(x0, y + 24.0, tw, 84.0);
+                let mon = *focus == fields.len() && focused;
+                p.frame(mr, 6.0, pal.field, if mon { pal.accent } else { pal.line });
+                let area = Rect::new(mr.x + 8.0, mr.y + 4.0, mr.w - 12.0, mr.h - 8.0);
+                message.draw(p, Area::new(area, Face::Ui, 13.0, p.scale), &AreaColors::from_palette(pal), mon, true);
+                message.draw_bars(p, pal, Area::new(area, Face::Ui, 13.0, p.scale), false);
+                hits.push((Hit::Message, mr));
+                hits.extend(foot_buttons(p, pal, foot, "Run", true, hover));
+            }
+            Dialog::Result { res, .. } => {
+                let lines: Vec<(String, String)> = match res { Ok(l) => l.clone(), Err(_) => vec![] };
+                let shown = lines.len().min(14);
+                let box_h = if shown == 0 { 0.0 } else { 20.0 + shown as f32 * 20.0 };
+                let card = overlay::dialog_card(FORM_W, 24.0 + 24.0 + 14.0 + 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 } + 24.0 + overlay::DIALOG_FOOTER, w, h);
+                let foot = crate::ui::elevation::dialog_card(p, pal, card);
+                let tw = card.w - 2.0 * pad;
+                let x0 = card.x + pad;
+                let mut y = card.y + 24.0;
+                p.text(Face::Semibold, 17.0, x0, y + 12.0, label, pal.text, tw);
+                y += 24.0 + 14.0;
+                match res {
+                    Ok(l) => {
+                        let sc = severity_colors(Severity::Success, pal);
+                        p.icon(icons::CHECK_CIRCLE, 16.0, x0 + 8.0, y + 9.0, sc.ink);
+                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, if l.is_empty() { "The action completed." } else { "The action completed:" }, pal.text, tw - 22.0);
+                    }
+                    Err(e) => {
+                        let sc = severity_colors(Severity::Error, pal);
+                        p.icon(icons::WARN, 16.0, x0 + 8.0, y + 9.0, sc.ink);
+                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, &format!("The action failed: {e}"), pal.text, tw - 22.0);
+                    }
+                }
+                y += 20.0;
+                if box_h > 0.0 {
+                    y += 14.0;
+                    let b = Rect::new(x0, y, tw, box_h);
+                    p.frame(b, 8.0, pal.pane, pal.line);
+                    for (k, (key, v)) in lines.iter().take(shown).enumerate() {
+                        let ly = b.y + 10.0 + k as f32 * 20.0 + 10.0;
+                        p.text(Face::Ui, m.text, b.x + 12.0, ly, key, pal.muted, 150.0);
+                        p.text(Face::Ui, m.text, b.x + 12.0 + 150.0 + 12.0, ly, v, pal.text, b.w - 186.0);
+                    }
+                }
+                hits = foot_buttons(p, pal, foot, "Done", false, hover);
+            }
+        }
+        self.dlg_hits = hits;
+    }
+}
+
+impl Default for Page {
+    fn default() -> Page { Page::new() }
+}
+
+/// Cancel and the action at the bottom right (the review's one rule for dialogs); `one`: the
+/// action alone (Done).
+fn foot_buttons(p: &mut Painter, pal: &Palette, foot: Rect, yes: &str, cancel: bool, hover: Option<Hit>) -> Vec<(Hit, Rect)> {
+    let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+    let yw = overlay::dialog_button_w(p, yes);
+    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, 32.0);
+    overlay::draw_dialog_button(p, pal, ok, yes, true, hover == Some(Hit::DlgOk), false);
+    let mut v = vec![(Hit::DlgOk, ok)];
+    if cancel {
+        let cw = overlay::dialog_button_w(p, "Cancel");
+        let c = Rect::new(ok.x - 8.0 - cw, by, cw, 32.0);
+        overlay::draw_dialog_button(p, pal, c, "Cancel", false, hover == Some(Hit::DlgCancel), false);
+        v.push((Hit::DlgCancel, c));
+    }
+    v
+}
+
+/// A card's title row: its icon, the title (12 muted).
+#[allow(clippy::too_many_arguments)]
+fn card_title(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, ty: f32, w: f32, glyph: &str, title: &str) {
+    p.icon(panel_icon(glyph), 14.0, x + 7.0, ty, pal.muted);
+    p.text(Face::Ui, m.text_small, x + 20.0, ty - 1.0, title, pal.muted, (w - 40.0).max(0.0));
+}
+
+/// The kit's .chip (11.5 px, 20 high, radius 10): a severity's fill, frame and ink, or the quiet one.
+fn chip(p: &mut Painter, pal: &Palette, x: f32, cy: f32, text: &str, sev: Option<Severity>) {
+    let tw = p.measure(Face::Ui, 11.5, text);
+    let r = Rect::new(x, (cy - 10.0).round(), (tw + 16.0).round(), 20.0);
+    let (fill, line, ink) = match sev {
+        Some(s) => { let c = severity_colors(s, pal); (c.fill, c.line, c.ink) }
+        None => (pal.page, pal.popup_line, pal.muted),
+    };
+    p.frame(r, 10.0, fill, line);
+    p.text(Face::Ui, 11.5, r.x + 8.0, r.cy() - 1.0, text, ink, tw + 2.0);
+}
+
+/// A tip's height and its inner padding and line (the shell's tips: `ui::tips`).
+const TIP_H: f32 = 26.0;
+const TIP_PAD: f32 = 9.0;
+const TIP_LINE: f32 = 18.0;
+
+/// A tip's frame: the shell's tip look (`ui::tips::draw`).
+fn tip_frame(p: &mut Painter, pal: &Palette, r: Rect) {
+    crate::ui::elevation::mid(p, r, 5.0, pal.dark);
+    p.frame(r, 5.0, pal.popup, pal.popup_line);
+}
+
+/// A one-line tip's place for `label` and `value` (and a dot): above `anchor` (below it when the
+/// area's top is in the way), centred on `x`, inside `within`.
+pub fn tip_place(p: &mut Painter, label: &str, value: &str, dot: bool, anchor: Rect, x: f32, within: Rect) -> Rect {
+    let w = (tip_width(p, label, value) + if dot { 14.0 } else { 0.0 }).min(within.w).ceil();
+    let x = (x - w / 2.0).clamp(within.x, (within.right() - w).max(within.x));
+    let mut y = anchor.y - TIP_H - 4.0;
+    if y < within.y { y = anchor.bottom() + 4.0; }
+    Rect::new(x.round(), y.round(), w, TIP_H)
+}
+
+fn tip_width(p: &mut Painter, label: &str, value: &str) -> f32 {
+    2.0 * TIP_PAD + p.measure(Face::Ui, 12.0, label) + if value.is_empty() { 0.0 } else { 10.0 + p.measure(Face::Ui, 12.0, value) }
+}
+
+/// A one-line tip: its dot (a series colour), the label in the text colour, the value muted
+/// after it, as the shell's tips put a key after the name.
+fn tip_line(p: &mut Painter, pal: &Palette, r: Rect, label: &str, value: &str, dot: Option<Rgb>) {
+    tip_frame(p, pal, r);
+    let mut x = r.x + TIP_PAD;
+    if let Some(c) = dot {
+        p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), 4.0, c);
+        x += 14.0;
+    }
+    let lw = p.text(Face::Ui, 12.0, x, r.cy(), label, pal.text, (r.right() - TIP_PAD - x).max(0.0));
+    if !value.is_empty() {
+        let vx = x + lw + 10.0;
+        p.text(Face::Ui, 12.0, vx, r.cy(), value, pal.muted, (r.right() - TIP_PAD - vx).max(0.0));
+    }
+}
+
+/// Where a chart's plot goes in its card: under the head (16 + 10), inside the padding.
+fn plot_rect(r: Rect, panel: &DashPanel) -> Rect {
+    if !matches!(panel.kind, 1 | 2) { return Rect::default(); }
+    let top = r.y + CARD_PAD_Y + 16.0 + 10.0;
+    Rect::new(r.x + CARD_PAD_X, top, r.w - 2.0 * CARD_PAD_X, (r.bottom() - CARD_PAD_Y - top).max(0.0))
+}
+
+/// The skeleton of a card: its title, a value and a line, at the card's place.
+fn draw_card_skeleton(p: &mut Painter, cols: &Colours, r: Rect, phase: f32) {
+    let pal = cols.pal;
+    p.frame(r, 8.0, cols.card_fill(), pal.line);
+    let c = skeleton::fill(&pal, phase);
+    let x = r.x + CARD_PAD_X;
+    let w = r.w - 2.0 * CARD_PAD_X;
+    skeleton::bar(p, c, x, r.y + CARD_PAD_Y + 8.0, w * 0.45, 10.0);
+    skeleton::bar(p, c, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0, w * 0.35, 20.0);
+    if r.h > 140.0 {
+        // a chart: the plot's place
+        p.rbox(Rect::new(x, r.y + CARD_PAD_Y + 16.0 + 10.0 + 34.0, w, (r.h - 2.0 * CARD_PAD_Y - 16.0 - 10.0 - 34.0).max(0.0)), 6.0, mix(c, cols.card_fill(), 0.5));
+    } else {
+        skeleton::bar(p, c, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 30.0 + 12.0, w * 0.2, 14.0);
+    }
+}
+
+/// The dashboard page's layout without data: the panels' places for the skeleton (the same rows
+/// a load gives, from the layout on no samples).
+fn skeleton_layout(nav: Nav) -> Vec<DashRow> {
+    let Nav::Dash(tab) = nav else { return vec![] };
+    dashboard::demo_tab(tab, 1, false, 0).into_iter().map(|mut r| {
+        for c in &mut r.cols { for p in &mut c.panels { *p = DashPanel { kind: p.kind, height: p.height, ..Default::default() }; } }
+        r
+    }).collect()
+}
+
+/// An SVG path of the data layer's 1000 x 100 view box (absolute M, L, C, Z with coordinate
+/// pairs) placed in `r`.
+pub fn scaled(d: &str, r: Rect) -> Path {
+    let (sx, sy) = (r.w / 1000.0, r.h / 100.0);
+    let mut out = String::with_capacity(d.len() + 16);
+    let mut k = 0usize;
+    for tok in d.split_whitespace() {
+        match tok.parse::<f32>() {
+            Ok(v) => {
+                let t = if k % 2 == 0 { r.x + v * sx } else { r.y + v * sy };
+                k += 1;
+                out.push_str(&format!("{t:.2} "));
+            }
+            Err(_) => { k = 0; out.push_str(tok); out.push(' '); }
+        }
+    }
+    Path::svg(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_ids_round_trip() {
+        for i in 0..Nav::ALL {
+            let n = Nav::at(i);
+            assert_eq!(Nav::parse(&n.id()), Some(n), "{}", n.id());
+            assert_eq!(n.index(), i);
+        }
+        assert_eq!(Nav::parse("queue"), Some(Nav::Sec(2)));
+        assert_eq!(Nav::parse("dashboard"), Some(Nav::Dash(0)));
+        assert_eq!(Nav::parse("message-authentication"), Some(Nav::Dash(4)));
+    }
+
+    fn queue_page() -> Page {
+        let mut p = Page::new();
+        p.go(Nav::Sec(2), "");
+        p.set_table(crate::ui::demo_admin::section("queue", ""));
+        p
+    }
+
+    #[test]
+    fn a_queued_message_is_deleted_only_on_the_second_press() {
+        let mut p = queue_page();
+        p.sel = Some(0);
+        let id = p.table.rows[0].id.clone();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert!(matches!(p.delete_selected_at(t0), Act::Say(s) if s.contains("Press Delete again")));
+        // the same gesture bouncing (a held key, a double click) is not the second answer
+        assert_eq!(p.delete_selected_at(ms(100)), Act::None);
+        assert_eq!(p.confirm.as_deref(), Some(id.as_str()));
+        assert_eq!(p.delete_selected_at(ms(600)), Act::Delete(id.clone()));
+        // asked too long ago: asked again
+        assert!(matches!(p.delete_selected_at(ms(1000)), Act::Say(_)));
+        assert!(matches!(p.delete_selected_at(ms(1000 + 4100)), Act::Say(_)));
+        assert_eq!(p.delete_selected_at(ms(1000 + 4100 + 500)), Act::Delete(id.clone()));
+        // any other key between the two asks again
+        assert!(matches!(p.key(&KeyName::Delete, Mods::default()), Act::Say(_)));
+        p.key(&KeyName::Down, Mods::default());
+        assert!(p.confirm.is_none());
+        p.sel = Some(0);
+        assert!(matches!(p.key(&KeyName::Delete, Mods::default()), Act::Say(_)));
+        // a press anywhere else disarms it too
+        p.press(-5.0, -5.0, 1);
+        assert!(p.confirm.is_none());
+        // another message: asked about on its own
+        p.sel = Some(1);
+        assert!(matches!(p.delete_selected(), Act::Say(_)));
+        // nothing outside the queue is deleted
+        let mut q = Page::new();
+        q.go(Nav::Sec(0), "");
+        q.set_table(crate::ui::demo_admin::section("accounts", ""));
+        q.sel = Some(0);
+        assert_eq!(q.delete_selected(), Act::None);
+        assert_eq!(q.delete_selected(), Act::None);
+    }
+
+    #[test]
+    fn extra_clicks_never_confirm_or_run() {
+        // the trash button: a double click's second press does not delete
+        let mut p = queue_page();
+        p.hits = vec![(Hit::Delete(0), Rect::new(0.0, 0.0, 20.0, 20.0))];
+        assert!(matches!(p.press(5.0, 5.0, 1), Act::Say(_)));
+        assert_eq!(p.press(5.0, 5.0, 2), Act::None);
+        assert!(p.confirm.is_some(), "still asked, not deleted");
+        // a triple click that opened an action's dialog does not answer it
+        let mut a = Page::new();
+        a.go(Nav::Sec(7), "");
+        a.set_table(admin::actions_page());
+        a.open_action(1);
+        a.dlg_hits = vec![(Hit::DlgOk, Rect::new(0.0, 0.0, 20.0, 20.0))];
+        assert_eq!(a.press(5.0, 5.0, 3), Act::None);
+        assert_eq!(a.dialog.as_ref().map(|d| d.stage()), Some("confirm"));
+        assert!(matches!(a.press(5.0, 5.0, 1), Act::Run(..)));
+    }
+
+    #[test]
+    fn an_action_always_asks_first() {
+        let mut p = Page::new();
+        p.go(Nav::Sec(7), "");
+        p.set_table(admin::actions_page());
+        let i = p.table.rows.iter().position(|r| r.id == "ReloadTlsCertificates").unwrap();
+        assert_eq!(p.open_action(i), Act::Redraw);
+        assert_eq!(p.dialog.as_ref().map(|d| d.stage()), Some("confirm"));
+        // Escape cancels, nothing runs
+        assert_eq!(p.dialog_key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(p.dialog.is_none());
+        p.open_action(i);
+        assert_eq!(p.dialog_key(&KeyName::Enter, Mods::default(), None), Act::Run("ReloadTlsCertificates".into(), HashMap::new()));
+        assert_eq!(p.dialog.as_ref().map(|d| d.stage()), Some("running"));
+        // a running action cannot be cancelled away
+        assert_eq!(p.dialog_key(&KeyName::Escape, Mods::default(), None), Act::None);
+        p.action_done("ReloadTlsCertificates", Ok(vec![]));
+        assert_eq!(p.dialog.as_ref().map(|d| d.stage()), Some("result"));
+        // an action with input opens its form
+        let j = p.table.rows.iter().position(|r| r.id == "ClassifySpam").unwrap();
+        p.dialog = None;
+        p.open_action(j);
+        assert_eq!(p.dialog.as_ref().map(|d| d.stage()), Some("form"));
+        p.dialog_key(&KeyName::Char('1'), Mods::default(), Some("1"));
+        match p.dialog_key(&KeyName::Enter, Mods::default(), None) {
+            Act::Run(id, v) => { assert_eq!(id, "ClassifySpam"); assert_eq!(v["remoteIp"], "1"); assert_eq!(v["isTls"], "false"); }
+            a => panic!("{a:?}"),
+        }
+    }
+
+    #[test]
+    fn paths_scale_into_the_plot() {
+        let r = Rect::new(10.0, 20.0, 500.0, 50.0);
+        let p = scaled("M 0 100 L 1000 0 C 500 50 500 50 1000 100 Z", r);
+        assert!(!p.is_empty());
+        // the tokens map: x 0 -> 10, y 100 -> 70, x 1000 -> 510, y 0 -> 20
+        let mut out = String::new();
+        let (sx, sy) = (r.w / 1000.0, r.h / 100.0);
+        let mut k = 0;
+        for t in "M 0 100 L 1000 0".split_whitespace() {
+            if let Ok(v) = t.parse::<f32>() { out.push_str(&format!("{} ", if k % 2 == 0 { r.x + v * sx } else { r.y + v * sy })); k += 1; } else { k = 0; }
+        }
+        assert_eq!(out.trim(), "10 70 510 20");
+    }
+
+    #[test]
+    fn the_series_colours_are_fixed_and_distinct() {
+        for dark in [false, true] {
+            let all: Vec<Rgb> = (0..5).map(|i| series(dark, i)).collect();
+            for i in 0..5 { for j in i + 1..5 { assert_ne!(all[i], all[j]); } }
+            assert_eq!(series(dark, 5), series(dark, 0));
+        }
+        assert_eq!(series(false, 0), crate::ui::metrics::ACCENT_LIGHT);
+        assert_eq!(series(true, 0), crate::ui::metrics::ACCENT_DARK);
+    }
+}

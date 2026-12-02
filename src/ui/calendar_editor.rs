@@ -623,7 +623,7 @@ impl Editor {
         // every N unit
         p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "Repeat every", pal.text, 100.0);
         let nr = Rect::new(x0 + 96.0, y, 64.0, ROW);
-        field::draw(p, pal, nr, &mut c.n, field::Look { focused: c.focus == CFoc::N, ..Default::default() }, c.focus == CFoc::N && focused);
+        field::draw(p, pal, nr, &mut c.n, field::Look { focused: c.focus == CFoc::N, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::N && focused, nr));
         self.hits.push((EHit::CN, nr));
         let n = Cust::number(&c.n, 999);
         let unit_label = if n == 1 { UNITS[c.unit.min(3)].trim_end_matches('s').to_string() } else { UNITS[c.unit.min(3)].to_string() };
@@ -657,7 +657,7 @@ impl Editor {
             self.hits.push((EHit::CUntil, self.until_r));
         } else if c.ends == 2 {
             let cr = Rect::new(ex, y, 64.0, ROW);
-            field::draw(p, pal, cr, &mut c.count, field::Look { focused: c.focus == CFoc::Count, ..Default::default() }, c.focus == CFoc::Count && focused);
+            field::draw(p, pal, cr, &mut c.count, field::Look { focused: c.focus == CFoc::Count, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::Count && focused, cr));
             self.hits.push((EHit::CCount, cr));
             let k = Cust::number(&c.count, 9999);
             p.text(Face::Ui, 13.0, cr.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
@@ -990,7 +990,7 @@ impl Editor {
         // title and calendar
         let cal_w = 170.0;
         let tr = Rect::new(x0, y, iw - cal_w - GAP, 40.0);
-        field::draw(p, pal, tr, &mut self.title, field::Look { focused: self.focus == Foc::Title, ..Default::default() }, self.focus == Foc::Title && focused);
+        field::draw(p, pal, tr, &mut self.title, field::Look { focused: self.focus == Foc::Title, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Title && focused, tr));
         self.hits.push((EHit::Title, tr));
         let cal = self.cals.get(self.cal).cloned().unwrap_or_default();
         self.dropdown(p, pal, Rect::new(tr.right() + GAP, y + 4.0, cal_w, 32.0), &cal.1, EHit::Cal, Some(cal.2));
@@ -1053,7 +1053,7 @@ impl Editor {
         // where
         self.icon_row(p, pal, x0, y, icons::INFO);
         let lr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
-        field::draw(p, pal, lr, &mut self.location, field::Look { focused: self.focus == Foc::Location, ..Default::default() }, self.focus == Foc::Location && focused);
+        field::draw(p, pal, lr, &mut self.location, field::Look { focused: self.focus == Foc::Location, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Location && focused, lr));
         self.hits.push((EHit::Location, lr));
         y += ROW + GAP;
         // guests
@@ -1063,7 +1063,7 @@ impl Editor {
         let lay = self.guest_tf.layout(p, gr);
         let fr = Rect::new(gr.x, gr.y, gr.w, lay.height.max(ROW));
         let hov_rm = match lay.hit(&self.guest_tf, fr, self.ptr.0, self.ptr.1) { tokenfield::Hit::Remove(i) => Some(i), _ => None };
-        tokenfield::draw(p, pal, fr, &mut self.guest_tf, &lay, tokenfield::Look { focused: self.focus == Foc::Guests && focused, hovered_remove: hov_rm, ..Default::default() }, self.focus == Foc::Guests && focused);
+        tokenfield::draw(p, pal, fr, &mut self.guest_tf, &lay, tokenfield::Look { focused: self.focus == Foc::Guests && focused, hovered_remove: hov_rm, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Guests && focused, fr));
         self.hits.push((EHit::Guests, fr));
         self.guest_frame = fr;
         self.guest_layout = lay;
@@ -1081,7 +1081,8 @@ impl Editor {
         p.frame(nr, 6.0, pal.field, if self.focus == Foc::Notes && focused { pal.accent } else { mix(pal.line, pal.text, 0.3) });
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(pal);
-        self.notes.draw(p, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, self.focus == Foc::Notes && focused, true);
+        let on = self.focus == Foc::Notes && focused;
+        super::caret::draw_area(p, &mut self.notes, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, on, super::caret::on(on, nr));
         self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), false);
         self.hits.push((EHit::Notes, nr));
         y = nr.bottom() + GAP;

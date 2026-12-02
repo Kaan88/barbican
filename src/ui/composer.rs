@@ -1346,7 +1346,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
                 let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
                 let caret = look.caret_on && fl.focused;
-                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, caret);
+                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, crate::ui::caret::on(caret, r));
                 c.parts.push((part, r));
             }
         }
@@ -1474,7 +1474,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
         let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
-        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, caret);
+        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
         }
@@ -1488,7 +1488,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, LABEL_W);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
-        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, caret); }
+        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, crate::ui::caret::on(caret, fr)); }
         c.parts.push((Part::Find, fr));
         let label = c.find_label();
         let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
@@ -1538,12 +1538,14 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
-    let caret = c.body.draw(p, body_area, &colors, focused, look.caret_on && focused);
+    // v29-caret's text-height caret; the line it stands in places the suggestion
+    let lined = super::caret::draw_area_lined(p, &mut c.body, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
+    let caret = lined.map(|l| l.1);
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
     // the body without the keyboard drops it too (it is not shown, and Tab is not its)
     if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
-    if let (true, Some(g), Some(cr)) = (focused, c.ghost_shown(), caret) {
+    if let (true, Some(g), Some((line, _))) = (focused, c.ghost_shown(), lined) {
         // the name line goes under the caret's line when that is free; over text, or over the
         // "•••" pill that sits right under the last line, it would hide them, so then it follows
         // on the same line after a return mark
@@ -1553,7 +1555,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
         let at = g.at.min(c.body.text().len());
         let prefix = &c.body.text()[c.body.text()[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-        draw_ghost(p, inner, m.text_body, cr, prefix, &shown, &colors);
+        draw_ghost(p, inner, m.text_body, line, prefix, &shown, &colors);
     }
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
@@ -1735,17 +1737,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     caret_abs
 }
 
-/// Draws a suggestion (`shown`) after the caret `cr` of the body whose text area is `inner` at
+/// Draws a suggestion (`shown`) after the caret of the body whose text area is `inner` at
 /// `size`, `prefix` being the caret's paragraph up to the caret. The paragraph and the suggestion
 /// are laid out together in a read-only text area of the body's face, size, line height and
 /// width, placed where the paragraph is, and drawn clipped to what follows the caret: the very
 /// layout the line gets when the suggestion is taken (kerning, sub-pixel positions, wrapping and
-/// rounding included), at any display scale and with either caret shape (the whole line, or the
-/// text box on the baseline).
-pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, cr: Rect, prefix: &str, shown: &str, colors: &AreaColors) {
-    let line_h = size * BODY_LINE;
-    let text_h = p.paragraph_height(Face::Ui, size, f32::INFINITY, "Ag");
-    let top = crate::smart_compose::ghost_top(cr.y, cr.h, line_h, text_h);
+/// rounding included), at any display scale, whatever caret is drawn there.
+pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &str, shown: &str, colors: &AreaColors) {
+    // `line`: the caret's line as the text area gives it (`caret::draw_area_lined`), its top the
+    // very value the line was drawn at, so the rounding is the line's
+    let (cr, top, line_h) = (line, line.y, size * BODY_LINE);
     // which visual line of its paragraph the caret is on: the paragraph laid out alone, unseen
     let mut probe = TextArea::with_text(prefix).line_height(BODY_LINE);
     probe.set_caret(prefix.len());

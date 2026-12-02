@@ -1392,7 +1392,8 @@ impl Shell {
             ring: self.focus.focused().is_some_and(|id| self.focus.ring_visible(id)),
             hover: match self.hover { Some(Target::Comp(p)) => Some(p), _ => None },
             pressed: match self.pressed { Some(Target::Comp(p)) => Some(p), _ => None },
-            caret_on: focused,
+            // the Files picker over the composer has the keyboard
+            caret_on: focused && self.files.picker.is_none(),
             high_contrast: hc,
         };
         let live = matches!(self.session, Session::Live { .. });

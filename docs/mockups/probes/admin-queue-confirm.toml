@@ -1,0 +1,74 @@
+# Admin delivery queue: the first Delete asks ("Press Delete again"): the row selected, the
+# trash button armed in the error colours, the toast over the content (dark).
+mock = "admin"
+demo = "mockups"
+theme = "dark"
+steps = ["admin open queue", "admin select 0", "admin delete", "sleep 0.6"]
+
+[[probe]]
+id = "AD.rail-mark"
+pkg = "AD"
+kind = "color"
+at = [7, 230]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "AD.rail-on"
+pkg = "AD"
+kind = "color"
+at = [26, 214]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.nav-on"
+pkg = "AD"
+kind = "color"
+at = [160, 558]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "AD.thead-line"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 700
+from = 95
+to = 130
+token = "--line"
+ctol = 6
+expect = 122
+tol = 1
+
+[[probe]]
+id = "AD.row-sel-h"
+pkg = "AD"
+kind = "span"
+axis = "y"
+at = [700, 141]
+token = "--on"
+ctol = 4
+expect = 28
+tol = 1
+
+[[probe]]
+id = "AD.armed"
+pkg = "AD"
+kind = "present"
+rect = [1240, 129, 1268, 153]
+hex = "#34201e"
+ctol = 3
+min = 150
+
+[[probe]]
+id = "AD.toast-top"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 640
+from = 700
+to = 760
+expect = 736
+tol = 2

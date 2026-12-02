@@ -724,30 +724,6 @@ fn closing(i: &Input, typed: &str, style: &Style, end: usize) -> Option<String> 
     (out != ",").then_some(out)
 }
 
-/// Where the ghost's text is centred vertically, from the caret's rectangle (`y`, `h`): the
-/// body's text box sits centred in its line (`line_h` tall) with its baseline inside, and the
-/// caret may be the whole line, the text box on the baseline (`text_h` tall), or the ascent
-/// standing on the baseline. The ghost's text box goes where the body's is, so its baseline is
-/// the line's with either caret.
-pub fn ghost_cy(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
-    if (h - line_h).abs() <= 1.0 { return y + h / 2.0; }
-    ghost_cy_box(y, h, line_h, text_h)
-}
-
-/// The top of the caret's line, where a ghost line laid out as the body's lines are starts: the
-/// caret's own top when the caret is the whole line (the very value the text area drew the line
-/// at, so the rounding is the same), else from [`ghost_cy`].
-pub fn ghost_top(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
-    if (h - line_h).abs() <= 1.0 { y } else { ghost_cy_box(y, h, line_h, text_h) - line_h / 2.0 }
-}
-
-fn ghost_cy_box(y: f32, h: f32, line_h: f32, text_h: f32) -> f32 {
-    if (h - line_h).abs() <= 1.0 || (h - text_h).abs() <= 1.0 { return y + h / 2.0; }
-    // the ascent on the baseline: the text box's bottom is the descent below it
-    let descent = (text_h - h).max(0.0);
-    y + h + descent - text_h / 2.0
-}
-
 // ---- the style table: kept counts, and what this session saw in its caches
 
 static SAVED: Mutex<Option<Style>> = Mutex::new(None);
@@ -1333,18 +1309,6 @@ mod tests {
         assert!(spot("Hi\n\n-- \nRobin\nKi", 16, None).is_none(), "below the signature");
     }
 
-    #[test]
-    fn the_ghost_sits_on_the_line_whatever_the_caret() {
-        // body 14 px at 1.6 lines: line 22.4, text box 19 (ascent 15, descent 4), line at y 100
-        let (line_h, text_h) = (22.4, 19.0);
-        let centre = 100.0 + 11.2;
-        // the whole line
-        assert!((ghost_cy(100.0, 22.4, line_h, text_h) - centre).abs() < 0.01);
-        // the text box on the baseline (centred in the line)
-        assert!((ghost_cy(101.7, 19.0, line_h, text_h) - centre).abs() < 0.01);
-        // the ascent standing on the baseline (baseline at 101.7 + 15)
-        assert!((ghost_cy(101.7, 15.0, line_h, text_h) - centre).abs() < 0.01);
-    }
 
     #[test]
     fn counts_are_merged_with_the_file_and_written_whole() {
@@ -1553,8 +1517,7 @@ mod ghost_pixels {
     /// caret's middle, after the caret's width.
     fn old_ghost(p: &mut Painter, inner: Rect, cr: Rect, shown: &str, ink: Rgb) {
         let line_h = SIZE * BODY_LINE;
-        let text_h = p.paragraph_height(Face::Ui, SIZE, f32::INFINITY, "Ag");
-        let cy0 = crate::smart_compose::ghost_cy(cr.y, cr.h, line_h, text_h);
+        let cy0 = cr.y + cr.h / 2.0;
         let clip = p.clip(inner);
         for (i, part) in shown.split('\n').enumerate() {
             let (gx, cy) = if i == 0 { (cr.x + cr.w.max(1.0), cy0) } else { (inner.x, cy0 + i as f32 * line_h) };
@@ -1565,8 +1528,9 @@ mod ghost_pixels {
 
     /// The body as the composer draws it (`typed`, caret at its end) and the ghost `ghost` after
     /// it, or (`Reference`) the body holding `typed` + `ghost` with the ghost's part in the ghost's
-    /// ink. `text_box`: the caret as tall as the text on its baseline (lane v29-caret).
-    pub(super) fn render(scale: f32, bg: Rgb, ink: Rgb, gink: Rgb, typed: &str, ghost: &str, how: How, text_box: bool) -> mdshared_text::Bitmap {
+    /// ink. `merged`: the body drawn as the composer draws it since v29-caret (`caret::draw_area_lined`,
+    /// a caret as tall as the text), else with the toolkit's own whole-line caret.
+    pub(super) fn render(scale: f32, bg: Rgb, ink: Rgb, gink: Rgb, typed: &str, ghost: &str, how: How, merged: bool) -> mdshared_text::Bitmap {
         let mut bmp = mdshared_text::Bitmap::new((W * scale).ceil() as u32, (H * scale).ceil() as u32);
         bmp.clear(bg);
         let mut gfx = Gfx::new();
@@ -1591,10 +1555,11 @@ mod ghost_pixels {
             } else {
                 let mut ta = TextArea::with_text(typed).line_height(BODY_LINE);
                 ta.set_caret(typed.len());
-                let cr = ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret");
-                let line_h = SIZE * BODY_LINE;
-                let text_h = p.paragraph_height(Face::Ui, SIZE, f32::INFINITY, "Ag");
-                let cr = if text_box { Rect::new(cr.x, cr.y + (line_h - text_h) / 2.0, cr.w, text_h) } else { cr };
+                let cr = if merged {
+                    crate::ui::caret::draw_area_lined(&mut p, &mut ta, area, &colors(ink, gink), true, false).expect("a caret").0
+                } else {
+                    ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret")
+                };
                 match how {
                     How::New => {
                         let prefix = &typed[typed.rfind('\n').map_or(0, |i| i + 1)..];
@@ -1635,14 +1600,14 @@ mod ghost_pixels {
     fn the_ghost_is_drawn_where_its_text_goes() {
         let (bg, ink) = ([251, 251, 251], [27, 27, 27]);
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            for text_box in [false, true] {
+            for merged in [false, true] {
                 for (typed, ghost) in CASES {
                     // one ink for both, so taking the suggestion changes nothing on screen
                     let want = render(scale, bg, ink, ink, typed, ghost, How::Reference, false);
-                    let got = render(scale, bg, ink, ink, typed, ghost, How::New, text_box);
-                    let alone = render(scale, bg, ink, ink, typed, "", How::New, text_box);
+                    let got = render(scale, bg, ink, ink, typed, ghost, How::New, merged);
+                    let alone = render(scale, bg, ink, ink, typed, "", How::New, merged);
                     let n = differing(&want, &got, &alone, bg);
-                    assert_eq!(n, 0, "{n} pixels differ at {scale}x, text-box caret {text_box}, {typed:?} + {ghost:?}");
+                    assert_eq!(n, 0, "{n} pixels differ at {scale}x, v29-caret drawing {merged}, {typed:?} + {ghost:?}");
                 }
             }
         }

@@ -1,0 +1,37 @@
+# Admin dashboard: the tip of the hovered ranked bar (Rejections, first row) sits above its own
+# row in the tip look, the row itself left clear (light).
+mock = "admin"
+demo = "mockups"
+theme = "light"
+steps = ["admin open overview", "sleep 0.4", "hover 1150 386", "sleep 0.5"]
+
+[[probe]]
+id = "AD.tip-bar-top"
+pkg = "AD"
+kind = "edge"
+axis = "y"
+line = 1150
+from = 341
+to = 380
+token = "--popup-line"
+ctol = 6
+expect = 345
+tol = 3
+
+[[probe]]
+id = "AD.tip-bar-frame"
+pkg = "AD"
+kind = "present"
+rect = [980, 342, 1262, 373]
+token = "--popup-line"
+ctol = 3
+min = 40
+
+[[probe]]
+id = "AD.row-clear"
+pkg = "AD"
+kind = "absent"
+rect = [985, 377, 1258, 396]
+token = "--popup-line"
+ctol = 1
+max = 0
