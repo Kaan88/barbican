@@ -6,8 +6,36 @@
 //! `files` automation command. The page itself is `ui::files_page`.
 
 use super::*;
-use crate::files;
+use crate::{files, files_x as transfer};
+
+struct UploadQuestion {
+    cwd: String,
+    job: transfer::Job,
+    asking: transfer::Asking,
+    original: Vec<Value>,
+    all: bool,
+    hits: Vec<(ConflictButton, Rect)>,
+    pressed: Option<ConflictButton>,
+    focus: usize,
+    sample: Option<LocalFileSample>,
+    sample_stamp: Arc<()>,
+    wait_enter_release: bool,
+}
+
+struct LocalFileSample {
+    size: u64,
+    modified: Option<chrono::DateTime<chrono::Local>>,
+    picture: Option<crate::ui_types::Raster>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictButton { All, Skip, Keep, Replace }
+
 use crate::ui::files_page::{self, Act, Page};
+
+#[path = "files_preview.rs"]
+mod preview;
+use preview::FilePreview;
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
 
@@ -19,6 +47,7 @@ pub(super) struct FilesUi {
     pub picker: Option<Page>,
     loaded: bool,
     loading: bool,
+    load_epoch: u64,
     /// The server has no file storage: the view says so.
     no_storage: bool,
     error: Option<String>,
@@ -29,14 +58,36 @@ pub(super) struct FilesUi {
     /// A reload was asked for while one ran.
     again: bool,
     search_file: Option<(String, String)>,
+    upload: Option<UploadQuestion>,
+    undo: Vec<(String, String)>,
+    undo_rect: Option<Rect>,
+    retired_undo_rect: Option<Rect>,
+    undo_pressed: bool,
+    undo_until: Option<std::time::Instant>,
+    preview: Option<FilePreview>,
+    preview_web: Option<crate::ui::webview::MailWeb>,
+    preview_seq: u64,
+    preview_web_place: crate::ui::webview::Place,
+    preview_web_starts: u32,
+    thumb_retry: std::collections::HashMap<String, std::time::Instant>,
+    zip_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    thumb_work: Option<String>,
 }
 
 impl Shell {
     /// Another session or account: nothing of the last one's files is kept.
-    pub(super) fn files_reset(&mut self) {
+    pub(super) fn files_reset(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.files_close_preview(cx);
+        self.timers.cancel(Timer::FilesUndo);
+        self.timers.cancel(Timer::FilesThumb);
+        self.files_cancel_zip();
+        let web = self.files.preview_web.take();
+        let seq = self.files.preview_seq;
+        let starts = self.files.preview_web_starts;
+        let load_epoch = self.files.load_epoch.wrapping_add(1);
         files::reset();
         let view = self.files.page.is_some();
-        self.files = FilesUi::default();
+        self.files = FilesUi { preview_web: web, preview_seq: seq, preview_web_starts: starts, load_epoch, ..Default::default() };
         if view { self.files.page = Some(Page::new(false)); }
     }
 
@@ -64,7 +115,7 @@ impl Shell {
         if let Some(page) = self.files.page.as_mut() {
             page.open(&place);
             if id != place {
-                page.sel = page.rows.iter().position(|row| row.id == id);
+                if let Some(i) = page.rows.iter().position(|row| row.id == id) { page.select(i, Mods::default(), false); }
                 page.details = page.sel.is_some();
             }
         }
@@ -87,6 +138,7 @@ impl Shell {
 
     /// Reads the file storage (once, or `again`), then shows it.
     pub(super) fn files_load(&mut self, again: bool) {
+        let epoch = self.files.load_epoch;
         match &self.session {
             // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the files come after it, as a server's would
             Session::Demo { account } if !self.files.loaded && !super::preload::demo_latency().is_zero() => {
@@ -96,6 +148,7 @@ impl Shell {
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
                         post::hop(move |sh, cx| {
+                            if sh.files.load_epoch != epoch { return; }
                             sh.files.loading = false;
                             match demo::files(account) {
                                 Some(nodes) => {
@@ -134,7 +187,7 @@ impl Shell {
                         let res = files::fetch_nodes(&c);
                         let quota = c.files_quota().ok().flatten();
                         post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) { return; }
+                            if sh.files.load_epoch != epoch || !sh.is_live(&c) { return; }
                             sh.files.loading = false;
                             match res {
                                 Ok(l) => { files::store(l); sh.files.loaded = true; sh.files.error = None; }
@@ -214,8 +267,12 @@ impl Shell {
             Act::Refresh => { self.status.clear(); self.files_load(true); }
             Act::Upload => self.files_upload(cx),
             Act::Download(k) => self.files_download(cx, &k),
+            Act::Zip(keys) => self.files_zip(cx, &keys),
+            Act::CancelZip => self.files_cancel_zip(),
+            Act::NewFile(name) => self.files_new_text(cx, &name),
             Act::Open(k) => {
                 let Some(n) = files::node(&k) else { return };
+                if crate::files_view::opens_in_app(&n) { self.files_preview(cx, &k); return; }
                 // the name as it is written to disk (bidi marks and bad characters gone), so
                 // the check sees the type Windows will see
                 let name = crate::attachments::safe_file_name(&name_of(&k));
@@ -223,6 +280,10 @@ impl Shell {
                 match &self.session {
                     // a type Windows runs is never opened from here: saved only
                     _ if crate::platform::risky_attachment(&name) => self.status = format!("{name} could run code: download it instead."),
+                    _ if crate::automation::enabled() => {
+                        files::note_recent(&k);
+                        self.status = format!("Automation: external open requested for {name}.");
+                    }
                     Session::Live { client, .. } => {
                         files::note_recent(&k);
                         self.status = format!("Opening {name}\u{2026}");
@@ -260,81 +321,354 @@ impl Shell {
                 let plan = files::node(&k).map(|n| (files::acc_of(&n), json!({"update": {files::raw_id(&n): {"name": name}}})));
                 self.files_set(cx, plan, format!("Renamed to {name}"));
             }
-            Act::Move(k, dest) => {
-                let to = if dest.is_empty() { "My files".to_string() } else { name_of(&dest) };
-                let what = name_of(&k);
-                self.files_set(cx, files::move_plan(&k, &dest), format!("Moved {what} to {to}"));
-            }
+            Act::MoveMany(keys, to) => self.files_move_many(cx, &keys, &to),
             Act::Restore(k) => { let what = name_of(&k); self.files_set(cx, files::restore_plan(&k), format!("Restored {what}")); }
-            Act::Delete(k) if files::deletes_permanently(&k) => self.files_delete(cx, &k, true),
-            Act::Delete(k) => self.ask_open(super::folder_menu::Ask::File(k)),
+            Act::DeleteMany(keys) => {
+                let items = files::top_level_selection(&keys).into_iter()
+                    .filter(|key| files::node(key).is_some())
+                    .map(|key| { let permanent = files::deletes_permanently(&key); (key, permanent) }).collect::<Vec<_>>();
+                if !items.is_empty() { self.ask_open(super::folder_menu::Ask::Files(items)); }
+            }
             Act::Attach(keys) => self.files_attach(cx, keys),
             Act::Cancel => { self.files.picker = None; self.focus.focus(Fid::Comp(super::super::composer::Part::Body)); }
         }
         cx.request_redraw_all();
     }
 
-    pub(super) fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, k: &str, permanent: bool) {
-        let name = files::node(k).and_then(|n| n["name"].as_str().map(String::from)).unwrap_or_default();
-        let gone = files::deletes_permanently(k);
-        if permanent != gone { return self.files_done(cx, "The item changed. Review it and try again.".into()); }
-        let ok = if gone { format!("Deleted {name} for good") } else { format!("Moved {name} to Trash") };
-        match &self.session {
-            Session::Live { client, .. } => {
-                let Some(op) = files::delete_op(k) else { return };
-                let c = client.clone();
-                std::thread::spawn(move || {
-                    let res = files::delete(&c, &op);
-                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, res.map(|_| ok).unwrap_or_else(|e| format!("Could not delete {name}: {e}"))); } });
-                });
-            }
-            _ => {
-                let Some(n) = files::node(k) else { return };
-                let id = files::raw_id(&n);
-                if gone { demo_set(&json!({"destroy": [id]})); } else {
-                    let trash = files::with_nodes(|ns| ns.iter().find(|x| x["name"] == files::TRASH_NAME && x["parentId"].is_null()).map(files::raw_id));
-                    let trash = trash.unwrap_or_else(|| { demo_set(&json!({"create": {"t": {"@type": "Directory", "parentId": null, "name": files::TRASH_NAME}}})); "demo-new-t".into() });
-                    demo_set(&json!({"update": {id: {"parentId": trash}}}));
-                }
-                self.files_done(cx, ok);
-            }
+    fn files_busy(&mut self, msg: String) {
+        if let Some(page) = self.files.page.as_mut() { page.busy = Some(msg); }
+    }
+
+    fn files_move_many(&mut self, cx: &mut Cx<'_, Msg>, keys: &[String], to: &str) {
+        if self.files.page.as_ref().is_none_or(|p| p.busy.is_some()) { return; }
+        let keys = files::top_level_selection(keys);
+        let plans: Option<Vec<_>> = keys.iter().map(|key| files::move_plan(key, to)).collect();
+        let Some(plans) = plans.filter(|p| !p.is_empty()) else {
+            self.status = "That folder can no longer accept the selection.".into();
+            return;
+        };
+        self.files_run_plans(cx, plans, "Moving items…", "Moved");
+    }
+
+    fn files_run_plans(&mut self, cx: &mut Cx<'_, Msg>, plans: Vec<(String, Value)>, busy: &str, verb: &'static str) {
+        let total = plans.len();
+        self.files_busy(busy.into());
+        if let Session::Live { client, .. } = &self.session {
+            let c = client.clone();
+            std::thread::spawn(move || {
+                let errors = plans.into_iter().filter_map(|(acc, args)| files::node_set(&c, &acc, args).err()).collect::<Vec<_>>();
+                let message = operation_result(verb, total, &errors);
+                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, message); } });
+            });
+        } else {
+            for (_, args) in plans { demo_set(&args); }
+            self.files_done(cx, operation_result(verb, total, &[]));
         }
     }
 
-    /// Upload: files from the picker, each streamed from disk into the folder on screen (a name
-    /// taken already gets a number, Bulwark's "keep both").
-    fn files_upload(&mut self, cx: &mut Cx<'_, Msg>) {
-        let cwd = self.files.page.as_ref().map(|p| p.cwd.clone()).unwrap_or_default();
-        if let Err(e) = crate::files_x::no_trash(&cwd) { self.status = e; return; }
-        let Some(picked) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        let n = picked.len();
-        match &self.session {
-            Session::Live { client, .. } => {
-                let job = crate::files_x::Job::Files(picked);
-                let choices = std::collections::HashMap::new();
-                let t = match crate::files_x::upload_target(&job, &cwd, &choices) { Ok(t) => t, Err(e) => { self.status = e; return; } };
-                if let Some(p) = self.files.page.as_mut() { p.busy = Some(if n == 1 { "Uploading 1 file\u{2026}".into() } else { format!("Uploading {n} files\u{2026}") }); }
-                let c = client.clone();
-                std::thread::spawn(move || {
-                    let said = crate::files_x::run_upload(&c, &t, job, &choices);
-                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, said); } });
-                });
-            }
-            _ => {
-                let (_, parent) = files::target(&cwd);
-                let mut create = serde_json::Map::new();
-                let mut used = crate::files_x::taken_names(&files::children(&cwd));
-                for (i, f) in picked.iter().enumerate() {
-                    let name = f.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-                    // a name taken already gets a number, as the server path does
-                    let name = crate::files_x::numbered_name(&name, &used);
-                    used.insert(name.clone());
-                    let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-                    create.insert(format!("u{i}"), json!({"@type": "File", "parentId": parent, "name": name, "blobId": "demo-upload", "size": size, "mediaType": crate::compose::mime_for(&name)}));
+    pub(super) fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<(String, bool)>) {
+        if self.files.page.as_ref().is_none_or(|p| p.busy.is_some()) { return; }
+        if items.iter().any(|(key, permanent)| files::node(key).is_none() || files::deletes_permanently(key) != *permanent) {
+            self.status = "The selection changed. Review it and try again.".into();
+            return;
+        }
+        let total = items.len();
+        self.files_busy("Deleting items…".into());
+        if let Session::Live { client, .. } = &self.session {
+            let c = client.clone();
+            let ops: Vec<_> = items.into_iter().filter_map(|(key, _)| files::delete_op(&key).map(|op| (key, op))).collect();
+            std::thread::spawn(move || {
+                let attempted = ops.len();
+                let mut undo = Vec::new();
+                let mut purged = 0;
+                let mut errors = Vec::new();
+                let mut trash_folders = std::collections::BTreeMap::new();
+                for (key, mut op) in ops {
+                    if let files::DeleteOp::Trash { acc, draft, trash, .. } = &mut op {
+                        if trash.is_none() {
+                            let created = trash_folders.entry(acc.clone()).or_insert_with(|| files::create_in(&c, *draft, acc, None, files::TRASH_NAME, None));
+                            match created {
+                                Ok(id) => *trash = Some(id.clone()),
+                                Err(e) => { errors.push(e.clone()); continue; }
+                            }
+                        }
+                    }
+                    match files::delete(&c, &op) {
+                        Ok(Some(batch)) => undo.push((key, batch)),
+                        Ok(None) => purged += 1,
+                        Err(e) => errors.push(e),
+                    }
                 }
-                demo_set(&json!({"create": create}));
-                self.files_done(cx, if n == 1 { "Uploaded 1 file".into() } else { format!("Uploaded {n} files") });
+                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_deleted(cx, total, attempted, purged, undo, errors); } });
+            });
+        } else {
+            let mut undo = vec![];
+            let mut purged = 0;
+            for (i, (key, permanent)) in items.into_iter().enumerate() {
+                let Some(node) = files::node(&key) else { continue };
+                let id = files::raw_id(&node);
+                if permanent {
+                    demo_set(&json!({"destroy": [id]}));
+                    purged += 1;
+                    continue;
+                }
+                let trash = files::with_nodes(|ns| ns.iter().find(|n| n["name"] == files::TRASH_NAME && n["parentId"].is_null()).map(files::raw_id));
+                let trash = trash.unwrap_or_else(|| {
+                    demo_set(&json!({"create": {"trash": {"@type": "Directory", "name": files::TRASH_NAME}}}));
+                    "demo-new-trash".into()
+                });
+                let ms = chrono::Utc::now().timestamp_millis();
+                let cid = format!("batch-{ms}-{i}");
+                let batch = format!("demo-new-{cid}");
+                let name = files::trash_batch_name(node["parentId"].as_str(), ms + i as i64);
+                demo_set(&json!({"create": {cid: {"@type": "Directory", "parentId": trash, "name": name}}}));
+                demo_set(&json!({"update": {id: {"parentId": batch}}}));
+                undo.push((key, batch));
             }
+            self.files_deleted(cx, total, purged + undo.len(), purged, undo, vec![]);
+        }
+    }
+
+    fn files_deleted(&mut self, cx: &mut Cx<'_, Msg>, requested: usize, attempted: usize, purged: usize, undo: Vec<(String, String)>, errors: Vec<String>) {
+        self.timers.cancel(Timer::FilesUndo);
+        let now = cx.now();
+        self.files.undo_until = (!undo.is_empty()).then(|| now + Timer::FilesUndo.delay());
+        if self.files.undo_until.is_some() { self.timers.arm(Timer::FilesUndo, now); }
+        let trashed = undo.len();
+        self.files.undo = undo;
+        let count = |n: usize| format!("{n} {}", if n == 1 { "item" } else { "items" });
+        let mut parts = vec![];
+        if trashed > 0 { parts.push(format!("Moved {} to Trash", count(trashed))); }
+        if purged > 0 { parts.push(format!("Deleted {} for good", count(purged))); }
+        if let Some(error) = errors.first() { parts.push(format!("Failed to delete {} ({error})", count(errors.len()))); }
+        let skipped = requested.saturating_sub(attempted);
+        if skipped > 0 { parts.push(format!("Skipped {}", count(skipped))); }
+        self.files_done(cx, parts.join(" · "));
+    }
+
+    fn files_can_undo(&self) -> bool {
+        !self.files.undo.is_empty() && !self.files.loading
+            && self.files.undo_until.is_some_and(|t| t > std::time::Instant::now())
+            && self.files.page.as_ref().is_some_and(|p| p.busy.is_none())
+    }
+
+    fn files_undo(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.files_can_undo() { return; }
+        self.timers.cancel(Timer::FilesUndo);
+        let undo = std::mem::take(&mut self.files.undo);
+        let total = undo.len();
+        let plans: Vec<_> = undo.into_iter().filter_map(|(key, batch)| {
+            let node = files::node(&key)?;
+            (node["parentId"] == batch).then(|| files::restore_plan(&key)).flatten()
+        }).collect();
+        if plans.len() != total {
+            self.status = "The deleted items changed. Check Trash before restoring them.".into();
+            cx.request_redraw_all();
+            return;
+        }
+        self.files_run_plans(cx, plans, "Restoring items…", "Restored");
+    }
+
+    fn files_upload(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(page) = self.files.page.as_ref() else { return };
+        if page.busy.is_some() || page.in_list() || page.in_trash() { return; }
+        let cwd = page.cwd.clone();
+        let Some(picked) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
+        let job = transfer::Job::Files(picked);
+        let children = files::children(&cwd);
+        let existing = transfer::existing_entries(&children);
+        let conflicts = transfer::find_conflicts(&transfer::incoming(&job), &existing);
+        if conflicts.is_empty() {
+            self.files_run_upload(cx, &cwd, job, Default::default());
+        } else {
+            self.files.upload = Some(UploadQuestion {
+                cwd, job, asking: transfer::Asking::new(conflicts), original: children,
+                all: false, hits: vec![], pressed: None, focus: 2, sample: None, sample_stamp: Arc::new(()),
+                wait_enter_release: native_enter_held(),
+            });
+            self.files_busy("Upload waiting for your choices".into());
+            self.files_inspect_conflict();
+        }
+    }
+
+    fn files_conflict_answer(&mut self, cx: &mut Cx<'_, Msg>, choice: transfer::Choice) {
+        let Some(question) = self.files.upload.as_mut() else { return };
+        question.asking.answer(choice, question.all);
+        if !question.asking.done() {
+            question.pressed = None;
+            question.focus = 2;
+            self.files_inspect_conflict();
+            cx.request_redraw_all();
+            return;
+        }
+        let question = self.files.upload.take().unwrap();
+        let existing = files::children(&question.cwd);
+        let version = |nodes: &[Value], name: &str| nodes.iter()
+            .find(|n| n["name"] == name && !files::is_dir(n))
+            .map(|n| (files::raw_id(n), n["blobId"].clone(), n["modified"].clone()));
+        if question.asking.choices.iter().any(|(name, choice)| *choice == transfer::Choice::Replace
+            && version(&question.original, name) != version(&existing, name)) {
+            self.files_done(cx, "An existing file changed. Start the upload again to review the conflict.".into());
+            return;
+        }
+        self.files_run_upload(cx, &question.cwd, question.job, question.asking.choices);
+    }
+
+    fn files_inspect_conflict(&mut self) {
+        let Some(u) = self.files.upload.as_mut() else { return; };
+        let Some((conflict, _)) = u.asking.current() else { return; };
+        let path = match &u.job {
+            transfer::Job::Files(paths) => paths.iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == conflict.name)),
+            transfer::Job::Folder(path) => Some(path),
+        }.cloned();
+        let Some(path) = path else { return; };
+        u.sample = None;
+        u.sample_stamp = Arc::new(());
+        let stamp = u.sample_stamp.clone();
+        let name = conflict.name.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let sample = std::fs::metadata(&path).ok().map(|meta| {
+                let cap = crate::files_view::MAX_THUMB_BYTES;
+                let mime = crate::compose::mime_for(&name);
+                let picture = if crate::files_view::can_thumb(&name, mime, meta.len(), true, true) {
+                    std::fs::File::open(path).ok().and_then(|file| {
+                        let mut bytes = Vec::new();
+                        file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+                        (bytes.len() as u64 <= cap).then(|| crate::files_view::thumbnail(&name, mime, &bytes)).flatten()
+                    })
+                } else { None };
+                LocalFileSample { size: meta.len(), modified: meta.modified().ok().map(chrono::DateTime::from), picture }
+            });
+            post::hop(move |sh, cx| {
+                let Some(u) = sh.files.upload.as_mut().filter(|u| Arc::ptr_eq(&u.sample_stamp, &stamp)) else { return; };
+                u.sample = sample;
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    fn files_run_upload(&mut self, cx: &mut Cx<'_, Msg>, cwd: &str, job: transfer::Job, choices: std::collections::HashMap<String, transfer::Choice>) {
+        if !cwd.is_empty() && files::node(cwd).is_none_or(|n| !files::is_dir(&n)) {
+            self.files_done(cx, "The upload folder is no longer available.".into());
+            return;
+        }
+        let target = match transfer::upload_target(&job, cwd, &choices) {
+            Ok(target) => target,
+            Err(error) => { self.files_done(cx, error); return; }
+        };
+        let names: Vec<_> = transfer::incoming(&job).into_iter().map(|item| item.name).collect();
+        self.files_busy(format!("Uploading {}…", if names.len() == 1 { names[0].clone() } else { format!("{} files", names.len()) }));
+        if let Session::Live { client, .. } = &self.session {
+            let c = client.clone();
+            std::thread::spawn(move || {
+                let said = transfer::run_upload(&c, &target, job, &choices);
+                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, said); } });
+            });
+        } else if let transfer::Job::Files(paths) = job {
+            let mut changes = 0;
+            let steps = transfer::plan_file_uploads(&names, &target.existing, &target.taken, &choices);
+            for (i, (path, step)) in paths.iter().zip(steps).enumerate() {
+                let mime = crate::compose::mime_for(&names[i]);
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let args = match step {
+                    transfer::Step::Skip => continue,
+                    transfer::Step::Replace(id) => json!({"update": {id: {"size": size, "mediaType": mime, "blobId": format!("demo-replacement-{}", demo_blob_serial())}}}),
+                    transfer::Step::Create(name) => json!({"create": {"upload": {"@type": "File", "parentId": target.parent, "name": name, "blobId": "demo-upload", "size": size, "mediaType": mime}}}),
+                };
+                demo_set(&args);
+                changes += 1;
+            }
+            self.files_done(cx, format!("Uploaded {changes} of {} files", names.len()));
+        }
+    }
+
+    fn files_new_text(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some(page) = self.files.page.as_ref() else { return };
+        if page.in_list() || page.in_trash() { return; }
+        let cwd = page.cwd.clone();
+        if let Session::Live { client, .. } = &self.session {
+            let c = client.clone();
+            let (name, draft, acc, parent) = match transfer::new_file_plan(&c, &cwd, name) {
+                Ok(plan) => plan,
+                Err(error) => { self.status = error; return; }
+            };
+            if let Some(page) = self.files.page.as_mut() { page.edit = None; }
+            self.files_busy(format!("Creating {name}…"));
+            std::thread::spawn(move || {
+                let result = transfer::create_new_file(&c, draft, &acc, parent.as_deref(), &name);
+                let message = result.map(|_| format!("Created {name}")).unwrap_or_else(|e| format!("Could not create {name}: {e}"));
+                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, message); } });
+            });
+        } else {
+            let (_, parent) = files::target(&cwd);
+            if let Some(page) = self.files.page.as_mut() { page.edit = None; }
+            let name = transfer::numbered_name(name, &transfer::taken_names(&files::children(&cwd)));
+            demo_set(&json!({"create": {"text": {"@type": "File", "parentId": parent, "name": name, "blobId": "demo-empty-text", "size": 0, "mediaType": "text/plain"}}}));
+            self.files_done(cx, format!("Created {name}"));
+        }
+    }
+
+    fn files_zip(&mut self, cx: &mut Cx<'_, Msg>, keys: &[String]) {
+        let folder = self.files.page.as_ref().and_then(|page| page.crumbs.last()).map_or("", |crumb| crumb.1.as_str());
+        let (plan, name) = match transfer::zip_of(&files::top_level_selection(keys), folder) {
+            Ok(plan) => plan,
+            Err(error) => { self.status = error; return; }
+        };
+        let name = download_name(&name);
+        let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { return };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.files.zip_cancel = Some(cancel.clone());
+        if let Some(page) = self.files.page.as_mut() { page.zip_progress = Some(0.0); }
+        self.files_busy(format!("Downloading {name}…"));
+        cx.request_redraw_all();
+        let demo_delay = super::preload::demo_latency();
+        let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
+        std::thread::spawn(move || {
+            let mut last = std::time::Instant::now();
+            let mut progress = |fraction: f32, file: &str| {
+                if last.elapsed() < std::time::Duration::from_millis(100) && fraction < 1.0 { return; }
+                last = std::time::Instant::now();
+                let job = cancel.clone();
+                let message = format!("Downloading ZIP · {:.0}% · {file}", fraction * 100.0);
+                post::hop(move |sh, cx| {
+                    if job.load(std::sync::atomic::Ordering::Relaxed) || !sh.files_same_zip(&job) { return; }
+                    if let Some(page) = sh.files.page.as_mut() { page.zip_progress = Some(fraction); page.busy = Some(message); }
+                    cx.request_redraw_all();
+                });
+            };
+            let message = if let Some(client) = client {
+                transfer::download_zip(&client, &plan, &path, &name, &cancel, &mut progress).0
+            } else {
+                let mut fetch = |f: &transfer::ZipFile, out: &mut dyn std::io::Write| {
+                    if !demo_delay.is_zero() { std::thread::sleep(demo_delay); }
+                    let data = demo_file_bytes(&f.blob, &f.name);
+                    out.write_all(&data).map_err(|e| e.to_string())?;
+                    Ok(data.len() as u64)
+                };
+                match transfer::save_zip(&plan, &path, &cancel, &mut fetch, &mut progress) {
+                    Ok(()) => format!("Saved {name}"),
+                    Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => "Download cancelled".into(),
+                    Err(e) => format!("Could not save {name}: {e}"),
+                }
+            };
+            post::hop(move |sh, cx| {
+                if !sh.files_same_zip(&cancel) { return; }
+                sh.files.zip_cancel = None;
+                if let Some(page) = sh.files.page.as_mut() { page.zip_progress = None; }
+                sh.files_done(cx, message);
+            });
+        });
+    }
+
+    fn files_same_zip(&self, job: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.files.zip_cancel.as_ref().is_some_and(|current| Arc::ptr_eq(current, job))
+    }
+
+    fn files_cancel_zip(&mut self) {
+        if let Some(cancel) = &self.files.zip_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.files_busy("Cancelling ZIP…".into());
         }
     }
 
@@ -342,7 +676,8 @@ impl Shell {
     /// place once whole; marked as from the internet.
     fn files_download(&mut self, cx: &mut Cx<'_, Msg>, k: &str) {
         let Some(n) = files::node(k) else { return };
-        let name = crate::sanitize_name(n["name"].as_str().unwrap_or("file"));
+        let source_name = n["name"].as_str().unwrap_or("file");
+        let name = download_name(source_name);
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
         let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
         let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.status = "Download cancelled".into(); return };
@@ -359,7 +694,7 @@ impl Shell {
                 });
             }
             _ => {
-                let res = crate::platform::save_from_internet(&path, &demo::blob_bytes(&blob, &name));
+                let res = crate::platform::save_from_internet(&path, &demo_file_bytes(&blob, source_name));
                 self.status = match res { Ok(()) => format!("Saved {}", path.display()), Err(e) => format!("Could not save {name}: {e}") };
                 if let Some(p) = self.files.page.as_mut() { p.busy = None; }
             }
@@ -453,7 +788,7 @@ impl Shell {
                 self.focus.pointer_used();
                 // a press on the name being typed puts its caret there
                 let at = crate::ui::textin::Fields::text_at(&*page, x, y);
-                let a = page.press(x, y, clicks.min(3) as u8);
+                let a = page.press(x, y, clicks.min(3) as u8, cx.mods());
                 crate::ui::textin::after_press(cx, page, at, true, event);
                 a
             }
@@ -478,6 +813,7 @@ impl Shell {
                 if a == Act::None && !area.contains(x, y) { return false; }
                 a
             }
+            Event::PressLost { .. } => { page.cancel_drag(); cx.request_redraw_all(); return false; }
             Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
                 if page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
@@ -490,13 +826,7 @@ impl Shell {
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }
-                if name == KeyName::Delete && k.repeat && page.confirm.is_some() { return true; }
-                if name == KeyName::Escape && !self.status.is_empty() && !picker {
-                    page.confirm = None;
-                    self.status.clear();
-                    cx.request_redraw_all();
-                    return true;
-                }
+                if k.repeat && matches!(name, KeyName::Delete | KeyName::Enter | KeyName::Space) { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if keys_here => {
@@ -508,6 +838,184 @@ impl Shell {
         if act == Act::Unused { return picker; }
         self.files_act(cx, act);
         true
+    }
+
+    /// Files' overlays get input before global shortcuts and the title search.
+    pub(super) fn files_overlay_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.view != RailItem::Files || self.signed_out() { return false; }
+        if self.files_preview_event(cx, event) { return true; }
+        if let Some(u) = self.files.upload.as_mut() {
+            let at = |x, y| u.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(b, _)| *b);
+            let choice = match event {
+                Event::Press { x, y, button: Button::Left, .. } => { u.pressed = at(*x, *y); None }
+                Event::Release { x, y, button: Button::Left } => {
+                    let hit = at(*x, *y);
+                    u.pressed.take().filter(|b| Some(*b) == hit)
+                }
+                Event::PressLost { .. } => { u.pressed = None; None }
+                Event::Key(k) if !k.repeat => match k.name {
+                    Some(KeyName::Escape) => {
+                        self.files.upload = None;
+                        self.files_done(cx, "Upload cancelled".into());
+                        return true;
+                    }
+                    Some(KeyName::Tab) => {
+                        let step = if k.mods.shift { 3 } else { 1 };
+                        u.focus = (u.focus + step) % 4;
+                        if u.focus == 0 && u.asking.current().is_some_and(|(_, n)| n == 1) {
+                            u.focus = (u.focus + step) % 4;
+                        }
+                        None
+                    }
+                    Some(KeyName::Enter) if u.wait_enter_release => None,
+                    Some(KeyName::Space | KeyName::Enter) => Some([ConflictButton::All, ConflictButton::Skip, ConflictButton::Keep, ConflictButton::Replace][u.focus]),
+                    _ => None,
+                },
+                Event::PointerMove { .. } => { cx.set_cursor(Cursor::Default); None }
+                Event::Key(_) | Event::Text(_) | Event::Wheel { .. } | Event::Press { .. } | Event::Release { .. } => None,
+                _ => return false,
+            };
+            match choice {
+                Some(ConflictButton::All) => u.all = !u.all,
+                Some(ConflictButton::Skip) => self.files_conflict_answer(cx, transfer::Choice::Skip),
+                Some(ConflictButton::Keep) => self.files_conflict_answer(cx, transfer::Choice::Keep),
+                Some(ConflictButton::Replace) => self.files_conflict_answer(cx, transfer::Choice::Replace),
+                None => {}
+            }
+            cx.request_redraw_all();
+            return true;
+        }
+        if let Event::PointerMove { x, y } = *event {
+            if self.files.retired_undo_rect.is_some_and(|r| !r.contains(x, y)) { self.files.retired_undo_rect = None; }
+        }
+        if let Event::Key(k) = event {
+            if k.mods.ctrl && !k.repeat && matches!(k.name, Some(KeyName::Char('z' | 'Z')))
+                && self.focus.focused() != Some(Fid::Search)
+                && self.files.page.as_ref().is_some_and(|p| !p.popup_open()) && self.files_can_undo() {
+                self.files_undo(cx);
+                return true;
+            }
+        }
+        match *event {
+            Event::Press { x, y, button: Button::Left, .. } if self.files.undo_rect.or(self.files.retired_undo_rect).is_some_and(|r| r.contains(x, y)) => {
+                self.files.undo_pressed = true;
+                return true;
+            }
+            Event::Release { x, y, button: Button::Left } if std::mem::take(&mut self.files.undo_pressed) => {
+                if self.files.undo_rect.is_some_and(|r| r.contains(x, y)) && self.files_can_undo() { self.files_undo(cx); }
+                return true;
+            }
+            Event::PressLost { .. } => self.files.undo_pressed = false,
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn files_enter_released(&mut self) {
+        if let Some(question) = self.files.upload.as_mut() { question.wait_enter_release = false; }
+    }
+
+    pub(super) fn files_undo_expired(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.files.undo.clear();
+        self.files.undo_until = None;
+        // Keep the last drawn hit rect until the next frame and consume a release
+        // whose press already belonged to the Undo button.
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn draw_files_overlays(&mut self, p: &mut Painter, f: &Frame) {
+        if self.view == RailItem::Files && !self.signed_out() {
+            self.draw_upload_question(p, f);
+            self.draw_files_preview(p, f);
+            self.draw_files_status(p, f);
+        }
+    }
+
+    fn draw_upload_question(&mut self, p: &mut Painter, f: &Frame) {
+        use mdshared_ui::controls::button::{self, Kind, Look};
+        let Some(question) = self.files.upload.as_mut() else { return; };
+        let Some((conflict, remaining)) = question.asking.current() else { return; };
+        let pal = &self.col.pal;
+        let area = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
+        let w = (area.w - 24.0).clamp(1.0, 480.0);
+        let rect = Rect::new(area.cx() - w / 2.0, area.cy() - 188.0, w, 376.0);
+        let queue = transfer::incoming(&question.job);
+        let panel_w = 340.0_f32.min(area.w - 24.0);
+        let panel_h = 44.0 + queue.len().min(4) as f32 * 40.0;
+        let panel = Rect::new(area.right() - panel_w - 20.0, area.bottom() - panel_h - 20.0, panel_w, panel_h);
+        crate::ui::elevation::low(p, panel, 8.0, pal.dark);
+        p.frame(panel, 8.0, pal.popup, pal.popup_line);
+        p.text(Face::Semibold, 13.0, panel.x + 14.0, panel.y + 22.0,
+            &format!("Upload · {} {}", queue.len(), if queue.len() == 1 { "file" } else { "files" }), pal.text, panel.w - 28.0);
+        p.fill(Rect::new(panel.x + 1.0, panel.y + 43.0, panel.w - 2.0, 1.0), pal.line);
+        for (i, item) in queue.iter().take(4).enumerate() {
+            let y = panel.y + 60.0 + i as f32 * 40.0;
+            let status = if item.name == conflict.name { "Waiting for you" } else { "Queued" };
+            p.icon(files_page::file_icon(&item.name), 14.0, panel.x + 22.0, y, files_page::file_tint(&item.name));
+            p.text(Face::Ui, 12.0, panel.x + 38.0, y, &item.name, pal.text, (panel.w - 155.0).max(1.0));
+            p.text_right(Face::Ui, 11.0, panel.right() - 14.0, y, status, pal.muted);
+            p.rbox(Rect::new(panel.x + 38.0, y + 12.0, panel.w - 52.0, 4.0), 2.0, pal.line);
+        }
+        p.fill_a(area, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        crate::ui::elevation::high(p, rect, 10.0, pal.dark);
+        p.frame(rect, 10.0, pal.popup, pal.popup_line);
+        let name = &conflict.name;
+        let x = rect.x + 25.0;
+        p.text(Face::Semibold, 18.0, x, rect.y + 36.0, &format!("{name} already exists."), pal.text, w - 44.0);
+        let existing = question.original.iter().find(|n| n["name"] == *name && !files::is_dir(n));
+        let (icon, tint) = (files_page::file_icon(name), files_page::file_tint(name));
+        let folder = if question.cwd.is_empty() { "My files".into() } else {
+            files::node(&question.cwd).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_else(|| "Folder".into())
+        };
+        let existed = existing.as_ref().map(|n| {
+            let size = crate::human_size(n["size"].as_u64().unwrap_or(0));
+            let changed = crate::mail::parse_time(&n["modified"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default();
+            if changed.is_empty() { size } else { format!("{size} · {changed}") }
+        }).unwrap_or_default();
+        let arrives = question.sample.as_ref().map(|sample| {
+            let size = crate::human_size(sample.size);
+            sample.modified.as_ref().map_or(size.clone(), |date| format!("{size} · {}", crate::settings::long_stamp(date)))
+        }).unwrap_or_default();
+        for (i, (label, sub)) in [(format!("In {folder}"), existed), ("Uploading".into(), arrives)].into_iter().enumerate() {
+            let y = rect.y + 62.0 + i as f32 * 70.0;
+            let tile = Rect::new(x, y, 56.0, 56.0);
+            p.frame(tile, 6.0, pal.pane, pal.line);
+            let image = if i == 0 {
+                existing.and_then(crate::files_view::thumb_key)
+                    .and_then(|key| self.files.page.as_mut()?.thumbs.get(&key)).flatten()
+            } else {
+                question.sample.as_ref().and_then(|sample| sample.picture.clone())
+                    .or_else(|| self.demo.then(|| demo::files_picture("lake-house-2.jpg")).flatten().filter(|_| crate::files_view::is_image_name(name)))
+            };
+            if let Some(image) = image { files_page::draw_thumb_raster(p, &image, tile); }
+            else { p.icon(icon, 26.0, tile.cx(), tile.cy(), tint); }
+            p.text(Face::Semibold, 13.0, x + 64.0, y + 16.0, &label, pal.text, w - 110.0);
+            p.text(Face::Ui, 12.0, x + 64.0, y + 35.0, &sub, pal.muted, w - 110.0);
+        }
+        p.paragraph(Face::Ui, 12.0, x, rect.y + 202.0, w - 44.0,
+            "Replace updates the existing file and keeps its shares. Keep both adds a numbered copy.", pal.muted);
+        let all = Rect::new(x, rect.y + 250.0, w - 44.0, 26.0);
+        let tick = Rect::new(x, all.y + 5.0, 16.0, 16.0);
+        question.hits.clear();
+        if remaining > 1 {
+            p.frame(tick, 3.0, if question.all { pal.accent } else { pal.field }, if question.focus == 0 { pal.accent } else { pal.muted });
+            if question.all { p.icon(icons::CHECK, 12.0, tick.cx(), tick.cy(), pal.on_accent); }
+            p.text(Face::Ui, 13.0, x + 24.0, all.cy(), &format!("Do this for all {remaining} conflicts"), pal.text, all.w - 24.0);
+            question.hits.push((ConflictButton::All, all));
+        }
+        let y = rect.bottom() - 52.0;
+        p.fill(Rect::new(rect.x + 1.0, y - 20.0, w - 2.0, 1.0), pal.line);
+        for (index, choice, label, x, width, kind) in [
+            (1, ConflictButton::Skip, "Skip", x, 64.0, Kind::Secondary),
+            (2, ConflictButton::Keep, "Keep both", rect.right() - 222.0, 100.0, Kind::Secondary),
+            (3, ConflictButton::Replace, "Replace", rect.right() - 113.0, 88.0, Kind::Primary),
+        ] {
+            let b = Rect::new(x, y, width, 32.0);
+            let look = Look { hovered: b.contains(self.pointer.0, self.pointer.1), pressed: question.pressed == Some(choice), ..Default::default() };
+            button::draw(p, pal, b, label, kind, look);
+            if question.focus == index { p.outline(b.inset(-2.0), 6.0, pal.accent); }
+            question.hits.push((choice, b));
+        }
     }
 
     /// A menu of the page's tools (the details' More, the sort button, a right click).
@@ -541,7 +1049,7 @@ impl Shell {
         if !self.files.loaded && !self.files.loading && !self.files.no_storage && self.files.error.is_none() { self.files_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
         if let Some(page) = self.files.page.as_mut() { page.side_on = focused && self.focus.is_focused(Fid::FilesSide); page.draw(p, &pal, side, f.content, &m, on); }
-        self.draw_files_status(p, f);
+        if let Some(page) = self.files.page.as_ref() { page.draw_drag(p, &pal, &m); }
     }
 
     /// The picker over the composer.
@@ -558,14 +1066,27 @@ impl Shell {
     }
 
     fn draw_files_status(&mut self, p: &mut Painter, f: &Frame) {
-        if self.status.is_empty() { return; }
+        let prior = self.files.undo_rect.take();
+        let undo = self.files_can_undo();
+        if !undo && prior.is_some_and(|r| r.contains(self.pointer.0, self.pointer.1)) {
+            self.files.retired_undo_rect = prior;
+        }
+        if self.status.is_empty() && !undo { return; }
+        let label = if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.as_str() };
         let pal = self.col.pal;
         let m = self.m;
-        let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);
+        let w = (p.measure(Face::Ui, m.text_small, label) + if undo { 91.0 } else { 28.0 }).min(f.content.w - 24.0);
         let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 74.0, w, 30.0);
         crate::ui::elevation::low(p, r, 6.0, pal.dark);
         p.frame(r, 6.0, pal.popup, pal.line);
-        p.text_center(Face::Ui, m.text_small, r, &self.status, pal.text);
+        let text = if undo { Rect::new(r.x + 8.0, r.y, r.w - 72.0, r.h) } else { r };
+        p.text_center(Face::Ui, m.text_small, text, label, pal.text);
+        if undo {
+            let btn = Rect::new(r.right() - 60.0, r.y, 58.0, r.h);
+            p.text_center(Face::Semibold, m.text_small, btn, "Undo", pal.accent);
+            self.files.undo_rect = Some(btn);
+            self.files.retired_undo_rect = None;
+        }
     }
 
     /// `files open|state|rows|cd KEY|up|select N|tool NAME|name TEXT|enter|target N|pick N|picker`
@@ -573,6 +1094,33 @@ impl Shell {
     pub(super) fn files_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {
         let (sub, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
         if self.signed_out() { return "error signed out".into(); }
+        if sub == "preview" { return self.files_preview_command(cx, arg); }
+        if sub == "fixture-signout" && self.demo && crate::automation::enabled() {
+            self.sign_out(cx);
+            return "ok".into();
+        }
+        if sub == "fixture-conflict-key" && self.demo && crate::automation::enabled() {
+            let Some(question) = self.files.upload.as_mut() else { return "error no upload conflict".into(); };
+            if arg == "held" { question.wait_enter_release = true; }
+            if arg == "released" { self.files_enter_released(); return "ok".into(); }
+            let event = Event::Key(KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: arg == "repeat" });
+            self.files_overlay_event(cx, &event);
+            return "ok".into();
+        }
+        if sub == "undo" {
+            self.files_undo(cx);
+            return format!("ok {}", self.status);
+        }
+        if sub == "conflict" {
+            if arg == "state" {
+                return self.files.upload.as_ref().and_then(|u| u.asking.current()).map(|(c, count)| json!({"name": c.name, "remaining": count}).to_string()).unwrap_or_else(|| "closed".into());
+            }
+            let (choice, all) = arg.split_once(' ').unwrap_or((arg, ""));
+            let Some(choice) = transfer::Choice::parse(choice) else { return "error conflict choice".into() };
+            if let Some(u) = self.files.upload.as_mut() { u.all = all == "all"; }
+            self.files_conflict_answer(cx, choice);
+            return "ok".into();
+        }
         if sub == "open" || (self.view != RailItem::Files && self.files.picker.is_none()) {
             if sub != "open" { return "error the Files view is not open (files open)".into(); }
             self.open_files();
@@ -582,9 +1130,21 @@ impl Shell {
         let page = if picker { self.files.picker.as_mut() } else { self.files.page.as_mut() };
         let Some(page) = page else { return "error no page".into() };
         let act = match sub {
+            "fixture-folder-rect" if self.demo && crate::automation::enabled() => {
+                return page.folder_rect(arg).map(|r| json!([r.cx(), r.cy()]).to_string()).unwrap_or_else(|| "error no folder hit".into());
+            }
+            "fixture-size" if self.demo && crate::automation::enabled() && !picker => {
+                let Some((key, size)) = arg.split_once(' ') else { return "error fixture-size KEY BYTES".into(); };
+                let Some(size) = size.parse::<u64>().ok() else { return "error fixture-size KEY BYTES".into(); };
+                let Some(node) = files::node(key) else { return "error no fixture node".into(); };
+                demo_set(&json!({"update": {files::raw_id(&node): {"size": size}}}));
+                self.files_refresh();
+                Act::Redraw
+            }
             "open" | "state" => {
                 return json!({"picker": picker, "cwd": page.cwd, "crumbs": page.crumbs.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
-                    "rows": page.rows.len(), "sel": page.sel, "picked": page.picked, "note": page.note, "quota": page.quota, "busy": page.busy,
+                    "rows": page.rows.len(), "sel": page.sel, "selected": page.selection(),
+                    "undo_rect": self.files.undo_rect.map(|r| [r.cx(), r.cy()]), "zip_progress": page.zip_progress, "picked": page.picked, "note": page.note, "quota": page.quota, "busy": page.busy,
                     "editing": page.edit.as_ref().map(|e| e.field.text().to_string()), "moving": page.moving.as_ref().map(|m| m.1.iter().map(|t| t.1.trim().to_string()).collect::<Vec<_>>()),
                     "tools": page.tools().iter().map(|t| t.label()).collect::<Vec<_>>(), "status": self.status}).to_string();
             }
@@ -593,21 +1153,32 @@ impl Shell {
             "view" => { page.grid = arg == "grid"; Act::Redraw }
             "details" => { page.details = arg != "off"; Act::Redraw }
             "up" => page.up(),
-            "select" => { match arg.parse::<usize>().ok().filter(|i| *i < page.rows.len()) { Some(i) => { page.sel = Some(i); Act::Redraw } None => return "error no such row".into() } }
+            "select" => {
+                let row = arg.parse::<usize>().ok().filter(|i| *i < page.rows.len())
+                    .or_else(|| page.rows.iter().position(|r| r.id == arg));
+                let Some(i) = row else { return "error no such row".into() };
+                page.select(i, Mods::default(), false);
+                Act::Redraw
+            }
+            "toggle" | "range" => {
+                let Some(i) = arg.parse::<usize>().ok().filter(|i| *i < page.rows.len()) else { return "error no such row".into() };
+                page.select(i, Mods { shift: sub == "range", ..Mods::default() }, sub == "toggle");
+                Act::Redraw
+            }
             "activate" => match page.sel { Some(i) => page.activate(i), None => return "error nothing selected".into() },
             "tool" => match files_page::Tool::parse(arg) { Some(t) => page.tool(t), None => return "error no such tool".into() },
             "name" => match page.edit.as_mut() { Some(e) => { e.field.field_mut().set_text(arg); Act::Redraw } None => return "error no name is being typed".into() },
             "enter" => page.commit_edit(),
             "target" => {
                 let Some((k, t)) = page.moving.take() else { return "error not moving".into() };
-                match arg.parse::<usize>().ok().and_then(|i| t.get(i)) { Some((d, _)) => Act::Move(k, d.clone()), None => return "error no such folder".into() }
+                match arg.parse::<usize>().ok().and_then(|i| t.get(i)) { Some((d, _)) => Act::MoveMany(k, d.clone()), None => return "error no such folder".into() }
             }
             "pick" => match arg.parse::<usize>() { Ok(i) => { page.toggle_pick(i); Act::Redraw } Err(_) => return "usage: files pick N".into() },
             // the press of a drawn tool (after a frame), as the pointer would
             "press" => {
                 let Some(t) = files_page::Tool::parse(arg) else { return "error no such tool".into() };
                 let Some(r) = page.rect_of(files_page::Hit::Tool(t)) else { return "error not drawn".into() };
-                page.press(r.cx(), r.cy(), 1);
+                page.press(r.cx(), r.cy(), 1, Mods::default());
                 page.release(r.cx(), r.cy())
             }
             _ => return "usage: files open|view grid|list|details on|off|state|rows|cd KEY|up|select N|activate|tool NAME|press NAME|name TEXT|enter|target N|pick N".into(),
@@ -616,6 +1187,44 @@ impl Shell {
         cx.request_redraw_all();
         format!("ok {}", self.status)
     }
+}
+
+fn demo_blob_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn native_enter_held() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RETURN};
+        // SAFETY: only samples the current key state.
+        unsafe { GetAsyncKeyState(VK_RETURN.0.into()) < 0 }
+    }
+    #[cfg(not(windows))]
+    { false }
+}
+
+fn operation_result(verb: &str, total: usize, errors: &[String]) -> String {
+    let done = total.saturating_sub(errors.len());
+    match errors.first() {
+        None => format!("{verb} {done} {}", if done == 1 { "item" } else { "items" }),
+        Some(error) => format!("{verb} {done} of {total} items ({error})"),
+    }
+}
+
+fn download_name(name: &str) -> String {
+    crate::attachments::safe_file_name(&crate::dlnames::attachment_download_filename(name, &crate::dlnames::Opts::load()))
+}
+
+fn demo_file_bytes(blob: &str, name: &str) -> Vec<u8> {
+    if blob == "demo-empty-text" { return vec![]; }
+    if name.to_ascii_lowercase().ends_with(".pdf") { return demo::files_pdf(); }
+    if name.to_ascii_lowercase().ends_with(".html") {
+        return b"<h1>Offsite</h1><p>Venue, travel and meeting notes.</p>".to_vec();
+    }
+    if crate::files_view::is_image_name(name) { return demo::image_bytes(640, 420); }
+    demo::blob_bytes(blob, name)
 }
 
 /// Saves a blob at `path`, streamed into a part file beside it and moved over it once whole
@@ -663,7 +1272,7 @@ fn demo_set(args: &Value) {
             for (cid, n) in c {
                 let mut n = n.clone();
                 n["id"] = json!(format!("demo-new-{cid}"));
-                if n["@type"] == "File" && n["blobId"].is_string() { n["blobId"] = json!(format!("demo-new-{cid}")); }
+                if n["blobId"] == "demo-upload" { n["blobId"] = json!(format!("demo-upload-{}", demo_blob_serial())); }
                 n["modified"] = json!(now);
                 let id = n["id"].as_str().unwrap_or("").to_string();
                 // a creation id met again (the demo makes "n" each time): the next free one

@@ -1,0 +1,23 @@
+mock = "files-preview"
+theme = "dark"
+demo = "mockups"
+steps = ["files open", "files cd fd-offsite", "files select fo-1", "files activate", "files preview state ?? image"]
+
+[[probe]]
+id = "C4.preview-photo"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [640, 338]
+chroma = 32
+ctol = 85
+expect = 820
+tol = 4
+
+[[probe]]
+id = "C4.preview-dark"
+pkg = "C4"
+kind = "not-color"
+at = [90, 360]
+token = "--page"
+tol = 12

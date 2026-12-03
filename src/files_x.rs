@@ -157,7 +157,7 @@ pub fn plan_zip(nodes: &[Value], keys: &[String]) -> ZipPlan {
         let Some(blob) = n["blobId"].as_str().filter(|b| !b.is_empty()) else { return };
         let size = n["size"].as_u64().unwrap_or(0);
         plan.files.push(ZipFile { path, acc: acc_of(n), blob: blob.into(), name: n["name"].as_str().unwrap_or("file").into(), mime: mime(n), size, modified: n["modified"].as_str().map(String::from) });
-        plan.total_bytes += size;
+        plan.total_bytes = plan.total_bytes.saturating_add(size);
     }
     let by_key: HashMap<&str, &Value> = nodes.iter().filter_map(|n| n["_key"].as_str().map(|k| (k, n))).collect();
     for k in keys {
@@ -186,6 +186,27 @@ fn local_time(iso: Option<&str>) -> chrono::NaiveDateTime {
         .unwrap_or_else(|| chrono::Local::now().naive_local())
 }
 
+struct ProgressWriter<'a> {
+    inner: &'a mut dyn std::io::Write,
+    bytes: u64,
+    total: u64,
+    path: &'a str,
+    notify: &'a mut dyn FnMut(f32, &str),
+}
+
+impl std::io::Write for ProgressWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(data)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        if self.total > 0 {
+            (self.notify)((self.bytes as f32 / self.total as f32).min(0.99), self.path);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
 /// Write the plan's zip into `out`: empty folders first, then each file as `fetch` streams it
 /// (Bulwark buildZip, files-zip.ts:86-115). `progress(fraction, current path)`.
 pub fn write_zip<W: std::io::Write>(plan: &ZipPlan, out: W, cancel: &AtomicBool,
@@ -197,8 +218,12 @@ pub fn write_zip<W: std::io::Write>(plan: &ZipPlan, out: W, cancel: &AtomicBool,
     for f in &plan.files {
         if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
         progress(if plan.total_bytes > 0 { done as f32 / plan.total_bytes as f32 } else { 0.0 }, &f.path);
-        z.add_file(&f.path, local_time(f.modified.as_deref()), Some(cancel), &mut |w| fetch(f, w).map(|_| ()))?;
-        done += f.size;
+        z.add_file(&f.path, local_time(f.modified.as_deref()), Some(cancel), &mut |w| {
+            let mut stream = ProgressWriter { inner: w, bytes: done, total: plan.total_bytes, path: &f.path, notify: progress };
+            fetch(f, &mut stream)?;
+            done = stream.bytes;
+            Ok(())
+        })?;
     }
     if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
     progress(1.0, "");
@@ -298,6 +323,20 @@ pub fn replace_args(acc: &str, id: &str, blob: &str) -> Value {
     json!({"accountId": acc, "update": { id: {"blobId": blob, "modified": null} }})
 }
 
+fn replace_reviewed_blob(c: &Client, acc: &str, id: &str, blob: &str, reviewed: &Value) -> Result<(), String> {
+    let r = c.call(json!([["FileNode/get", {"accountId": acc, "ids": [id],
+        "properties": ["id", "name", "parentId", "blobId", "modified"]}, "check"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    let current = &r[0][1]["list"][0];
+    if ["id", "name", "parentId", "blobId", "modified"].iter().any(|p| current[*p] != reviewed[*p]) {
+        return Err("The existing file changed. Review it again before replacing it.".into());
+    }
+    let state = r[0][1]["state"].as_str().ok_or("The server did not return the current file state.")?;
+    let mut args = replace_args(acc, id, blob);
+    args["ifInState"] = json!(state);
+    crate::files::node_set(c, acc, args)
+}
+
 pub fn replace_blob(c: &Client, acc: &str, id: &str, blob: &str) -> Result<(), String> {
     let r = c.call(json!([["FileNode/set", replace_args(acc, id, blob), "r"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
@@ -361,6 +400,7 @@ pub struct UploadTarget {
     pub parent: Option<String>,
     pub existing: Vec<(String, bool, String)>,
     pub taken: HashSet<String>,
+    replacement_versions: HashMap<String, Value>,
     /// What is in the account already, for a folder merged into another (Replace).
     pub ix: ChildIndex,
 }
@@ -373,7 +413,9 @@ pub fn upload_target(job: &Job, cwd: &str, choices: &HashMap<String, Choice>) ->
         Job::Folder(root) if choices.get(&file_name(root, "Folder")) == Some(&Choice::Replace) => crate::files::with_nodes(|n| child_index(n, &acc)),
         _ => ChildIndex::new(),
     };
-    Ok(UploadTarget { draft: crate::files::draft18(), acc, parent, existing: existing_entries(&kids), taken: taken_names(&kids), ix })
+    let replacement_versions = kids.iter().filter(|n| !is_dir(n) && n["name"].as_str().is_some_and(|name| choices.get(name) == Some(&Choice::Replace)))
+        .map(|n| (raw_id(n), n.clone())).collect();
+    Ok(UploadTarget { draft: crate::files::draft18(), acc, parent, existing: existing_entries(&kids), taken: taken_names(&kids), replacement_versions, ix })
 }
 
 /// Nothing is uploaded or created in the Trash view (Bulwark).
@@ -402,10 +444,15 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
         match job {
             Job::Files(files) => {
                 let names: Vec<String> = files.iter().map(|f| file_name(f, "file")).collect();
+                let mut replaced = HashSet::new();
                 for ((f, name), step) in files.iter().zip(&names).zip(plan_file_uploads(&names, existing, taken, choices)) {
                     let r = match step {
                         Step::Skip => { skipped += 1; continue; }
-                        Step::Replace(id) => put(f, name).and_then(|blob| replace_blob(c, acc, &id, &blob)),
+                        Step::Replace(id) if replaced.insert(id.clone()) => put(f, name).and_then(|blob| {
+                            let reviewed = t.replacement_versions.get(&id).ok_or("The existing file must be reviewed before replacing it.")?;
+                            replace_reviewed_blob(c, acc, &id, &blob, reviewed)
+                        }),
+                        Step::Replace(_) => { skipped += 1; continue; }
                         Step::Create(new) => put(f, name).and_then(|blob| crate::files::create_in(c, draft, acc, parent.as_deref(), &new, Some((&blob, crate::compose::mime_for(name)))).map(|_| ())),
                     };
                     match r { Ok(()) => done += 1, Err(e) => failed.push(format!("{name}: {e}")) }
@@ -484,6 +531,7 @@ pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, cancel: &AtomicBool,
     let file = out.into_inner().map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
+    if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
     std::fs::rename(&guard.part, target).map_err(|e| format!("Could not write the file: {e}"))?;
     guard.keep = true;
     Ok(())
@@ -500,23 +548,13 @@ pub fn download_zip(c: &Client, plan: &ZipPlan, target: &std::path::Path, zip_na
     }
 }
 
-/// "Download as zip" for nodes, or for everything in the folder on screen (`keys` empty): the
-/// plan and the zip's name, or why there is nothing to download.
-pub fn zip_of(keys: &[String]) -> Result<(ZipPlan, String), String> {
-    let (keys, names, folder) = if keys.is_empty() {
-        let kids = crate::files::children(&crate::files::cwd());
-        let folder = crate::files::crumbs().last().map(|c| c.1.clone()).unwrap_or_default();
-        (kids.iter().map(key).collect::<Vec<_>>(), kids.iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>(), folder)
-    } else {
-        let names = crate::files::with_nodes(|nodes| {
-            let want: HashSet<&str> = keys.iter().map(String::as_str).collect();
-            nodes.iter().filter(|n| n["_key"].as_str().is_some_and(|k| want.contains(k))).map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
-        });
-        (keys.to_vec(), names, String::new())
-    };
+/// The selection's ZIP plan and filename, with the current folder name for a multi-selection.
+pub fn zip_of(keys: &[String], folder: &str) -> Result<(ZipPlan, String), String> {
+    let names: Vec<_> = keys.iter().filter_map(|id| crate::files::node(id))
+        .filter_map(|node| node["name"].as_str().map(str::to_owned)).collect();
     if names.is_empty() { return Err("There is nothing to download.".into()); }
-    let name = zip_name(&names, &folder);
-    let plan = crate::files::with_nodes(|n| plan_zip(n, &keys));
+    let name = zip_name(&names, folder);
+    let plan = crate::files::with_nodes(|n| plan_zip(n, keys));
     if let Some(p) = plan_problem(&plan) { return Err(format!("Couldn't download {name}: {p}")); }
     Ok((plan, name))
 }
