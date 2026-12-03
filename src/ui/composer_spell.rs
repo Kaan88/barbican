@@ -18,8 +18,20 @@ pub struct Checked {
 pub struct Spelling {
     pub wanted: Checked,
     pub checked: Checked,
-    view: Option<(Rect, f32, f32)>,
+    body_revision: u64,
+    wanted_body: Option<u64>,
+    view: Option<View>,
     marks: Vec<Mark>,
+}
+
+type Scrollbars = (Option<(Rect, Rect)>, Option<(Rect, Rect)>);
+
+#[derive(PartialEq)]
+struct View {
+    area: Rect,
+    size: f32,
+    scale: f32,
+    bars: Scrollbars,
 }
 
 struct Mark {
@@ -52,12 +64,18 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
 }
 
 impl Spelling {
-    pub fn want(&mut self, text: &str) -> bool {
+    pub fn want(&mut self) -> bool {
         let revision = crate::rte::spell::revision();
-        if self.wanted.revision == revision && self.wanted.text.as_ref() == text { return false; }
-        self.wanted = Checked { text: Arc::from(text), issues: Arc::default(), revision };
+        if self.wanted_body == Some(self.body_revision) && self.wanted.revision == revision { return false; }
+        self.wanted_body = Some(self.body_revision);
+        self.wanted = Checked { revision, ..Checked::default() };
         self.invalidate();
         true
+    }
+
+    pub fn snapshot(&mut self, text: &str) -> Checked {
+        self.wanted.text = Arc::from(text);
+        self.wanted.clone()
     }
 
     pub fn accept(&mut self, result: Checked) -> bool {
@@ -68,12 +86,15 @@ impl Spelling {
     }
 
     pub fn matches(&self, result: &Checked) -> bool {
-        self.wanted.revision == result.revision && Arc::ptr_eq(&self.wanted.text, &result.text)
+        self.wanted_body == Some(self.body_revision) && self.wanted.revision == result.revision
+            && Arc::ptr_eq(&self.wanted.text, &result.text)
     }
 
-    pub fn rearm(&mut self) { self.wanted = Checked::default(); }
+    pub fn rearm(&mut self) { self.wanted_body = None; }
 
-    pub fn invalidate(&mut self) { self.view = None; self.marks.clear(); }
+    pub fn body_changed(&mut self) { self.body_revision = self.body_revision.wrapping_add(1); }
+
+    fn invalidate(&mut self) { self.view = None; self.marks.clear(); }
 
     pub fn pending(&self) -> bool { !self.matches(&self.checked) }
 
@@ -87,13 +108,14 @@ impl Spelling {
     }
 
     pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, ink: Rgb) {
-        if body.preedit().is_some() { self.invalidate(); return; }
-        let view = (area.rect, area.size, p.scale);
+        if body.preedit().is_some() || self.issues().is_empty() { return; }
+        let view = View { area: area.rect, size: area.size, scale: p.scale, bars: body.bars(p.gfx, area) };
         let clip = p.clip(area.rect);
-        if self.view != Some(view) {
+        if self.view.as_ref() != Some(&view) {
             self.marks.clear();
-            let issues = if self.matches(&self.checked) { self.checked.issues.as_ref() } else { &[] };
-            collect(p, body, area, issues, 0, &mut self.marks);
+            let issues = self.checked.issues.as_ref();
+            let band = visible_issues(p, body, area, issues);
+            for i in band { collect_word(p, body, area, i, issues[i].clone(), &mut self.marks); }
             self.view = Some(view);
         }
         for mark in &self.marks {
@@ -106,18 +128,21 @@ impl Spelling {
     }
 }
 
-/// Reject off-screen groups before asking the toolkit for individual word rectangles.
-fn collect(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>], first: usize, out: &mut Vec<Mark>) {
-    let Some((lo, hi)) = issues.first().zip(issues.last()) else { return };
-    let rects = body.range_rects(p.gfx, area, lo.start..hi.end);
-    if !rects.iter().any(|r| r.bottom() > area.rect.y && r.y < area.rect.bottom()) { return; }
-    if issues.len() > 1 {
-        let mid = issues.len() / 2;
-        collect(p, body, area, &issues[..mid], first, out);
-        collect(p, body, area, &issues[mid..], first + mid, out);
-        return;
-    }
-    for rect in rects {
+/// The pinned toolkit exposes range geometry and scrollbar thumbs. Locate
+/// the viewport with prefix and suffix probes, then get individual word
+/// rectangles only for that band. The probes also work inside a wrapped
+/// paragraph longer than the viewport.
+fn visible_issues(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>]) -> Range<usize> {
+    let Some((first, last)) = issues.first().zip(issues.last()) else { return 0..0 };
+    let mut shows = |range| body.range_rects(p.gfx, area, range).iter()
+        .any(|r| r.bottom() > area.rect.y && r.y < area.rect.bottom());
+    let start = issues.partition_point(|issue| !shows(first.start..issue.end));
+    let end = issues.partition_point(|issue| shows(issue.start..last.end));
+    start..end
+}
+
+fn collect_word(p: &mut Painter, body: &mut TextArea, area: Area, issue: usize, range: Range<usize>, out: &mut Vec<Mark>) {
+    for rect in body.range_rects(p.gfx, area, range) {
         if rect.bottom() <= area.rect.y || rect.y >= area.rect.bottom() { continue; }
         let px = p.px();
         let left = rect.x.max(area.rect.x);
@@ -129,7 +154,7 @@ fn collect(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usi
         let mut path: Vec<_> = (0..=steps).map(point).collect();
         path.extend((0..=steps).rev().map(|i| { let (x, y) = point(i); (x, y + 1.6 * px) }));
         let underline = Rect::new(left, y, right - left, 3.2 * px);
-        out.push(Mark { issue: first, rect, underline, path });
+        out.push(Mark { issue, rect, underline, path });
     }
 }
 

@@ -30,6 +30,7 @@ pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea:
 struct InlineImage {
     marker: String,
     number: usize,
+    visible: std::cell::Cell<bool>,
     block: crate::rte::model::Block,
     thumbnail: Option<crate::ui_types::Raster>,
 }
@@ -54,7 +55,7 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
                 if !plain.contains(&marker) { break marker; }
             };
             let original = std::mem::replace(block, Block::para(&marker));
-            images.push(InlineImage { marker, number, block: original, thumbnail: None });
+            images.push(InlineImage { marker, number, block: original, thumbnail: None, visible: std::cell::Cell::new(true) });
             number += 1;
         }
     }
@@ -263,6 +264,7 @@ pub struct Composer {
     pub proofreading: bool,
     images: Vec<InlineImage>,
     image_page: usize,
+    images_dirty: std::cell::Cell<bool>,
     body_rect: Rect,
 }
 
@@ -357,6 +359,7 @@ impl Composer {
             proofreading: false,
             images,
             image_page: 0,
+            images_dirty: std::cell::Cell::new(true),
             body_rect: Rect::default(),
         }
     }
@@ -530,14 +533,12 @@ impl Composer {
     }
 
     pub fn spelling_at(&self, x: f32, y: f32) -> Option<(std::ops::Range<usize>, String)> {
-        if !self.body_rect.contains(x, y) || self.body.preedit().is_some()
-            || self.spelling.checked.text.as_ref() != self.body.text() { return None; }
+        if !self.body_rect.contains(x, y) || self.body.preedit().is_some() { return None; }
         let range = self.spelling.at(x, y)?;
         Some((range.clone(), self.body.text()[range].to_string()))
     }
 
     pub fn spelling_step(&mut self, forward: bool) {
-        if self.spelling.checked.text.as_ref() != self.body.text() { return; }
         let selection = self.body.selection();
         let issues = self.spelling.issues();
         let issue = if forward {
@@ -547,7 +548,6 @@ impl Composer {
         };
         if let Some(range) = issue {
             self.body.select_range(range.clone());
-            self.spelling.invalidate();
         }
     }
 
@@ -638,6 +638,7 @@ impl Composer {
             Some(q) => q.doc(self.body.text()),
             None => crate::rte::model::Doc::from_text(self.body.text()),
         };
+        self.images_dirty.set(true);
         self.restore_inline_blocks(&mut doc);
         crate::rte::set_doc(doc);
         if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
@@ -645,18 +646,19 @@ impl Composer {
     }
 
     fn visible_images(&self) -> impl Iterator<Item = &InlineImage> {
-        self.images.iter().filter(|image| self.body.text().contains(&image.marker))
+        if self.images_dirty.replace(false) && !self.images.is_empty() {
+            let visible: std::collections::HashSet<_> = crate::rte::image_markers()
+                .find_iter(self.body.text()).map(|m| m.as_str()).collect();
+            for image in &self.images { image.visible.set(visible.contains(image.marker.as_str())); }
+        }
+        self.images.iter().filter(|image| image.visible.get())
     }
 
     fn restore_inline_blocks(&self, doc: &mut crate::rte::model::Doc) {
         use crate::rte::model::{Block, Kind};
         let markers = crate::rte::image_markers();
         let mut blocks = Vec::with_capacity(doc.blocks.len());
-        for mut block in std::mem::take(&mut doc.blocks) {
-            if let Kind::Quoted { html, text, .. } = &mut block.kind {
-                *html = crate::rte::strip_image_markers(html).into_owned();
-                *text = crate::rte::strip_image_markers(text).into_owned();
-            }
+        for block in std::mem::take(&mut doc.blocks) {
             if block.kind != Kind::Para {
                 blocks.push(block);
                 continue;
@@ -716,6 +718,8 @@ impl Composer {
         self.body.set_text(&text);
         self.body.set_caret(0);
         self.quote = quote;
+        self.spelling.body_changed();
+        self.images_dirty.set(true);
         self.body_dirty = false;
     }
 
@@ -724,6 +728,8 @@ impl Composer {
 
     /// Follows an edit of the body (one at a time, so the quote's place is known).
     pub fn track_quote(&mut self) {
+        self.spelling.body_changed();
+        self.images_dirty.set(true);
         if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
     }
 
@@ -739,6 +745,7 @@ impl Composer {
             if self.body.text() != new { self.body.set_text(&new); }
         }
         self.body.set_caret(caret);
+        self.track_quote();
         self.body_dirty = true;
         self.note.clear();
     }
@@ -2167,10 +2174,28 @@ mod tests {
         c.sync_body();
         let saved = compose::outgoing(&c.form());
         assert_eq!(saved.inline.len(), 1);
-        assert!(!saved.text.contains("Inline image") && !saved.text.contains(&marker));
+        assert!(saved.text.contains("[Inline image 42]") && !saved.text.contains(&marker));
         let html = saved.html.unwrap();
-        assert!(!html.contains("Inline image"));
+        assert!(html.contains("[Inline image 42]") && !html.contains(&marker));
         assert_eq!(html.matches("cid:test@example.test").count(), 2, "both markers refer to the same MIME part");
+    }
+
+    #[test]
+    fn reloading_the_body_hides_old_spelling_until_the_new_check_arrives() {
+        let _scope = crate::settings::CacheScope::new();
+        crate::rte::set_doc(crate::rte::model::Doc::from_text("mispell"));
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        assert!(c.spelling.want());
+        let mut checked = c.spelling.snapshot(c.body.text());
+        checked.issues = vec![0..7].into();
+        assert!(c.spelling.accept(checked.clone()));
+        assert_eq!(c.spelling.issues(), &[0..7]);
+        crate::rte::set_doc(crate::rte::model::Doc::from_text("correct"));
+        c.reload_body();
+        assert!(c.spelling.issues().is_empty());
+        assert!(!c.spelling.accept(checked));
+        assert!(c.spelling.want());
+        assert!(!c.spelling.want());
     }
 
     #[test]

@@ -43,6 +43,124 @@ impl Drop for Cleanup<'_> {
 
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_composer_recheck() {
+    use crate::{compose, ui::composer::Composer};
+    use crate::jmap::Outgoing;
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v33composer{}", chrono::Utc::now().timestamp_millis());
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let mut outgoing = Outgoing {
+        from: "alice@barbican.test".into(), to: "bob@barbican.test".into(),
+        subject: format!("{tag} rejected"), text: tag.clone(), ..Default::default()
+    };
+    let draft = alice.save_draft(&outgoing, None).unwrap();
+    let drafts = alice.role_ids().unwrap().remove("drafts").unwrap();
+    let draft_ids = || alice.query_all("Email/query", &alice.account, json!({"inMailbox": drafts})).unwrap();
+    let before = draft_ids();
+    outgoing.replaces_draft = Some(draft.clone());
+    outgoing.send_at = Some((chrono::Utc::now() + chrono::Duration::days(8)).timestamp_millis());
+    assert!(alice.max_delayed_send() > 8 * 86400, "fixture must let the attempt reach SMTP");
+    let error = alice.send_message(&outgoing).unwrap_err();
+    assert!(error.contains("later than the server allows"), "{error}");
+    assert_eq!(alice.max_delayed_send(), 7 * 86400, "the rejection came from SMTP");
+    let after = draft_ids();
+    assert_eq!(before.len(), after.len(), "failed sends must not add a draft");
+    assert_eq!(matching(&alice, &tag).iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), [&draft]);
+    eprintln!("PASS eight-day rejection left {} drafts and kept the original", after.len());
+
+    // Send the exact subject, using the unique test tag in the body for cleanup.
+    let body_tag = format!("{tag}subject");
+    for account in [&alice, &bob] {
+        let tagged = body_tag.clone();
+        cleanup.extra.push(Box::new(move || {
+            let ids = account.query_all("Email/query", &account.account, json!({"body": tagged})).unwrap()
+                .into_iter().filter_map(|id| id.as_str().map(String::from)).collect::<Vec<_>>();
+            if !ids.is_empty() { assert_eq!(account.destroy(&ids).unwrap(), ids.len()); }
+        }));
+    }
+    alice.send_message(&Outgoing {
+        subject: "[Internal] x".into(), text: body_tag.clone(), send_at: None, replaces_draft: None,
+        ..outgoing.clone()
+    }).unwrap();
+    let receive = |client: &Client, filter: Value| {
+        for _ in 0..80 {
+            let ids = client.query_all("Email/query", &client.account, filter.clone()).unwrap();
+            if let Some(id) = ids.first().and_then(Value::as_str) { return client.email_full(id, false).unwrap(); }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        panic!("loopback delivery did not arrive");
+    };
+    let received = receive(&bob, json!({"body": body_tag}));
+    assert_eq!(received["subject"], "[Internal] x");
+    assert!(crate::classification::Label::from_draft(&received).is_none());
+    eprintln!("PASS unlabeled delivery kept [Internal] x exactly");
+
+    // Outlook-style raw MIME with a generic content type and an unhelpful extension.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([51, 110, 166, 255]))
+        .write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let logo = base64::engine::general_purpose::STANDARD.encode(&png);
+    let cid = format!("{tag}@barbican.test");
+    let bg = format!("background-{cid}");
+    let raw = format!("From: Bob <bob@barbican.test>\r\nTo: Alice <alice@barbican.test>\r\n\
+        Subject: {tag} Outlook\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=fixture\r\n\r\n\
+        --fixture\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+        <table background=\"cid:{bg}\"><tr><td style=\"background-image:url(cid:{bg})\">See [Inline image 2] in my last mail.\r\n\
+        <img src=\"cid:{cid}\"></td></tr></table>\r\n\
+        --fixture\r\nContent-Type: application/octet-stream\r\nContent-ID: <{cid}>\r\n\
+        Content-Disposition: inline; filename=logo.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n{logo}\r\n\
+        --fixture\r\nContent-Type: application/octet-stream\r\nContent-ID: <{bg}>\r\n\
+        Content-Disposition: inline; filename=background.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n{logo}\r\n--fixture--\r\n");
+    let inbox = alice.role_ids().unwrap().remove("inbox").unwrap();
+    let blob = alice.upload(raw.into_bytes(), "message/rfc822").unwrap().0;
+    let response = alice.call(json!([["Email/import", {"accountId": alice.account, "emails": {
+        "outlook": {"blobId": blob, "mailboxIds": {inbox: true}, "keywords": {}}
+    }}, "fixture"]])).unwrap();
+    let msg_id = response[0][1]["created"]["outlook"]["id"].as_str().unwrap();
+    let (original, _) = crate::msgload::fetch_for_open(&alice, msg_id, false).unwrap();
+    assert_eq!(original["__cidImageMime"][&cid], "image/png");
+    let opened = compose::start(compose::ComposeKind::Reply, Some(&original), "alice@barbican.test", &[]);
+    let mut compose_box = Composer::new("Reply", msg_id, &opened);
+    assert!(compose_box.insert_body_text("I can still read [Inline image 2]."));
+    compose_box.body_dirty = true;
+    compose_box.track_quote();
+    compose_box.sync_body();
+    let mut reply = compose::outgoing(&compose_box.form());
+    reply.from = "alice@barbican.test".into();
+    reply.subject = format!("{tag} reply");
+    assert_eq!(reply.inline.len(), 2, "the background and img are both CID parts");
+    let saved = alice.save_draft(&reply, None).unwrap();
+    let (message, _) = crate::msgload::fetch_for_open(&alice, &saved, false).unwrap();
+    assert_eq!(message["__cidImageMime"][&cid], "image/png");
+    assert!(compose::composer_draft(&message), "own quoted draft should reopen in composer");
+    let (opened, _) = compose::start_draft(&message);
+    let mut compose_box = Composer::new("Draft", "", &opened);
+    assert!(compose_box.insert_body_text("Reopened. "));
+    compose_box.body_dirty = true;
+    compose_box.track_quote();
+    compose_box.sync_body();
+    let mut edited = compose::outgoing(&compose_box.form());
+    edited.from = "alice@barbican.test".into();
+    alice.send_message(&edited).unwrap();
+    let received = receive(&bob, json!({"subject": format!("{tag} reply")}));
+    let (html, text) = crate::body_text(&received);
+    assert!(html.contains("I can still read [Inline image 2].") && html.contains("See [Inline image 2] in my last mail."));
+    assert!(text.contains("[Inline image 2]"));
+    assert!(html.contains(&format!("background=\"cid:{bg}\"")) && html.contains(&format!("url(cid:{bg})")));
+    for id in [cid, bg] {
+        let att = received["attachments"].as_array().unwrap().iter().find(|a| a["cid"] == id).unwrap();
+        assert_eq!(att["type"], "application/octet-stream");
+        assert_eq!(bob.download(att["blobId"].as_str().unwrap(), "logo.bin", "application/octet-stream").unwrap(), png);
+    }
+    eprintln!("PASS reopened own reply with octet-stream img and background and delivered both Content-IDs byte-for-byte");
+    drop(cleanup);
+    assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_composer_parity() {
     use crate::{classification::Label, compose, tplflow, ui::composer::Composer};
     use crate::jmap::{Attachment, Outgoing};

@@ -192,7 +192,7 @@ fn cid_html(m: &Value) -> String {
 
 /// The cid parts of `m` that `html` references (Bulwark collectInlineImageCids).
 fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
-    let cids = rte::html::image_cids(html);
+    let cids = rte::html::cid_references(html);
     m["attachments"].as_array().map(|a| a.iter().filter_map(|a| {
         let cid = a["cid"].as_str()?.trim_matches(['<', '>']).to_string();
         cids.contains(&cid).then(|| (cid, Attachment {
@@ -728,7 +728,9 @@ pub fn composer_draft(m: &Value) -> bool {
     let html = cid_html(m);
     let cids = rte::html::image_cids(&html);
     let parts = inline_parts(m, &html);
-    if cids.iter().any(|cid| !parts.iter().any(|(id, a)| id == cid && !a.blob_id.is_empty() && a.mime.starts_with("image/"))) {
+    if cids.iter().any(|cid| !parts.iter().any(|(id, a)| id == cid && !a.blob_id.is_empty()
+        && (a.mime.starts_with("image/") || (a.mime.eq_ignore_ascii_case("application/octet-stream")
+            && (m["__cidImageMime"][cid].is_string() || raster_filename(&a.name)))))) {
         return false;
     }
     let blocks = rte::html::import_with_quotes(&rte::html::clean_draft_html(&html));
@@ -769,7 +771,7 @@ fn draft_body(m: &Value) -> DraftBody {
 fn quoted_inline_of(doc: &Doc, inline: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
     let is_image = |cid: &str| doc.blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid)));
     inline.iter().filter(|(cid, _)| !is_image(cid) && doc.blocks.iter().any(|b| matches!(&b.kind,
-        Kind::Quoted { html, .. } if rte::html::image_cids(html).contains(cid)))).cloned().collect()
+        Kind::Quoted { html, .. } if rte::html::cid_references(html).contains(cid)))).cloned().collect()
 }
 
 /// The inline images a message goes out with: those of the editor that have an uploaded blob, then
@@ -846,7 +848,7 @@ pub fn quote_has_inline_images(quote: Option<&str>) -> bool {
     ST.with(|s| {
         let s = s.borrow();
         !s.quoted_inline.is_empty()
-            && rte::html::image_cids(html).iter().any(|cid| s.quoted_inline.iter().any(|(id, _)| id == cid))
+            && rte::html::cid_references(html).iter().any(|cid| s.quoted_inline.iter().any(|(id, _)| id == cid))
     })
 }
 
@@ -968,6 +970,20 @@ pub fn rename_attachment(i: usize, name: &str) {
 
 pub fn remove_attachment(i: usize) {
     ST.with(|s| { let mut s = s.borrow_mut(); if i < s.attachments.len() { s.attachments.remove(i); } });
+}
+
+fn raster_filename(name: &str) -> bool {
+    matches!(mime_for(name), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+}
+
+pub fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
 }
 
 pub fn mime_for(name: &str) -> &'static str {

@@ -73,9 +73,10 @@ fn unprefix(subject: &str) -> String {
     let mut removed = false;
     loop {
         if let Some((label, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            if Label::from_name(label).is_some() {
+            if Label::from_name(label.trim_end_matches(':').trim_end()).is_some_and(|l| l.sensitivity().is_some()) {
                 removed = true;
-                rest = tail.trim_start();
+                let tail = tail.trim_start();
+                rest = tail.strip_prefix(':').unwrap_or(tail).trim_start();
                 continue;
             }
         }
@@ -103,6 +104,8 @@ mod tests {
         assert_eq!(send_subject(subject, Some(Label::Confidential)), "[Confidential] Re: Fwd: Budget");
         assert_eq!(send_subject("Re: [Project] [Confidential] Budget", None), "Re: [Project] [Confidential] Budget");
         assert_eq!(send_subject("Re[2]: AW: 回复： [Confidential] Budget", None), "Re[2]: AW: 回复： Budget");
+        assert_eq!(send_subject("Re: [CONFIDENTIAL]: [Internal] Budget", None), "Re: [Internal] Budget");
+        assert_eq!(send_subject("[Public] Budget", None), "[Public] Budget");
     }
 
     #[test]

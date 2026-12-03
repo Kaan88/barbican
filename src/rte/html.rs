@@ -907,6 +907,35 @@ pub fn plain_image_draft(html: &str) -> bool {
     })
 }
 
+fn cid_pattern() -> &'static regex::Regex {
+    static CID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\bcid:([^\s"'<>();]+)"#).unwrap()
+    });
+    &CID
+}
+
+/// A local MIME reference. The quote sanitizer accepts only IDs that can be
+/// emitted in either an HTML attribute or a quoted CSS URL.
+pub fn cid_url(url: &str) -> Option<&str> {
+    let prefix = url.get(..4)?;
+    let id = &url[4..];
+    (prefix.eq_ignore_ascii_case("cid:") && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b))).then_some(id)
+}
+
+/// MIME references anywhere in the HTML, including background attributes
+/// and CSS URLs. The editor's import gate separately checks img sources.
+pub fn cid_references(html: &str) -> Vec<String> {
+    let decoded = decode_entities(html);
+    cid_pattern().captures_iter(&decoded).map(|m| m[1].to_string()).collect()
+}
+
+pub fn replace_cid(html: &str, cid: &str, replacement: &str) -> String {
+    cid_pattern().replace_all(html, |m: &regex::Captures<'_>| {
+        if m[1] == *cid { replacement.to_string() } else { m[0].to_string() }
+    }).into_owned()
+}
+
 pub fn image_cids(html: &str) -> Vec<String> {
     tokenize(html).into_iter().filter_map(|token| {
         let Tok::Open { name, attrs, .. } = token else { return None };

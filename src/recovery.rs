@@ -86,13 +86,13 @@ impl Entry {
         let Some(source) = self.html.as_deref() else {
             return (Doc::from_text(&self.text), Vec::new(), parts.is_empty());
         };
-        let cids = html::image_cids(source);
+        let cids = html::cid_references(source);
         if cids.iter().any(|id| !parts.iter().any(|(cid, ..)| cid == id)) {
             return fallback();
         }
         let mut ids = std::collections::HashSet::new();
         if parts.iter().any(|(cid, blob, _, mime, _)| {
-            cid.is_empty() || blob.is_empty() || !mime.starts_with("image/")
+            cid.is_empty() || blob.is_empty() || mime.is_empty()
                 || !cids.contains(cid) || !ids.insert(cid)
         }) { return fallback(); }
         let inline: Vec<_> = parts.iter().map(|(cid, blob, name, mime, size)| (
@@ -109,15 +109,23 @@ impl Entry {
 
     /// What a save of a recovered draft sends.
     pub fn to_outgoing(&self) -> Outgoing {
-        let (doc, quoted, complete) = self.document();
+        let (mut doc, quoted, complete) = self.document();
+        for block in &mut doc.blocks {
+            if block.kind == crate::rte::model::Kind::Para {
+                for run in &mut block.runs {
+                    if let std::borrow::Cow::Owned(text) = crate::rte::strip_image_markers(&run.text) {
+                        run.text = text;
+                    }
+                }
+            }
+        }
         let images = doc.blocks.iter().filter_map(|b| {
             let crate::rte::model::Kind::Image(i) = &b.kind else { return None };
             Some((i.cid.clone()?, Attachment { blob_id: i.blob_id.clone()?, name: i.name.clone(), mime: i.mime.clone(), size: i.size }))
         });
         let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
-            html: self.html.as_ref().filter(|_| complete)
-                .map(|_| crate::rte::strip_image_markers(&crate::rte::html::export(&doc)).into_owned()),
+            html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
             subject: self.subject.clone(), text: crate::rte::strip_image_markers(&self.text).into_owned(), attachments: self.attachments(),

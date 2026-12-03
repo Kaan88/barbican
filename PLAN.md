@@ -1652,6 +1652,14 @@ ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c fir
 - The loopback MIME fixtures exercised a Bulwark-format inbound SIO-Label and the documented Confidential headers on mail delivered to Bob. The signed-in native window opened the rich CID draft in the reader and typing plus the autosave wait left its server HTML byte-identical. After a hard kill, the restarted window's Restore button saved the edit with the original PNG bytes. The recovered draft reopened, took another edit and sent to Bob with the same PNG bytes. An invalid replacement blob left the original server draft intact.
 - The full suite passed 1,979 unit tests and the version-resource test. A New York DST unit test rejects a skipped spring time and chooses the first occurrence of a repeated fall time. The warning-free release passed all 102 mockshot probes across ten light and dark composer screens. Review images are in `review/img/v32-composer/round2/`.
 
+### v32-composer recheck
+
+- Literal `[Inline image N]` text is preserved throughout composer, quotes and recovery. Only internal image-marker graphemes are handled as tokens.
+- Failed submission copies are retired without removing the original. Failed deletions of retired copies are retried on the next save for the account.
+- Only Confidential and Strictly confidential have configured subject prefixes. The send path strips these case-insensitively and accepts a trailing colon.
+- The editor gate checks image elements. MIME binding also follows other local CID references in quotes, including background attributes and CSS background URLs. An octet-stream part can qualify as a raster image through its filename or detected PNG, JPEG, GIF or WebP content.
+- Spelling snapshots follow a body revision, including asynchronous reloads. The word geometry is cached by viewport and the image list by body content.
+
 ## v31-reader — Reader, sender, search and row actions
 
 - Reader and attached messages decode bounded `winmail.dat` containers, unwrap their attachments and prefer the normal MIME body when present. Reader More adds source, forward as `.eml`, Save to Files, quick Sieve rules, confirmed Block sender, and a prefilled Contacts editor. Body context menus reuse their existing message commands.

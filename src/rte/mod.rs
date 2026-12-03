@@ -167,14 +167,14 @@ fn new_cid() -> String {
     format!("img{}@mdmail", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// Remove internal composer image markers and copies of the old numbered placeholders.
+/// Remove internal composer image markers.
 pub fn strip_image_markers(text: &str) -> std::borrow::Cow<'_, str> {
     image_markers().replace_all(text, "")
 }
 
 pub fn image_markers() -> &'static regex::Regex {
     static MARKERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"▧[\u{fe00}-\u{fe0f}]+|\[Inline image [0-9]+\]").unwrap()
+        regex::Regex::new(r"▧[\u{fe00}-\u{fe0f}]+").unwrap()
     });
     &MARKERS
 }

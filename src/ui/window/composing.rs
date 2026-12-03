@@ -608,16 +608,16 @@ impl Shell {
     pub(super) fn schedule_spelling(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.view != RailItem::Mail { return; }
         let Some(composer) = self.composer.as_mut() else { return };
-        if composer.spelling.want(composer.body.text()) {
+        if composer.spelling.want() {
             use crate::ui::composer_spell::{DEBOUNCE, TIMER};
             cx.timer_at(TIMER, cx.now() + DEBOUNCE);
             cx.request_redraw_all();
         }
     }
 
-    pub(super) fn check_spelling(&self) {
-        let Some(c) = self.composer.as_ref() else { return };
-        let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.wanted.clone());
+    pub(super) fn check_spelling(&mut self) {
+        let Some(c) = self.composer.as_mut() else { return };
+        let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.snapshot(c.body.text()));
         crate::ui::composer_spell::submit(move || {
             let checked = crate::ui::composer_spell::check(&old, wanted);
             post::hop(move |sh, cx| {
@@ -635,11 +635,6 @@ impl Shell {
         {
             let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
             let k = self.composer.as_mut().unwrap();
-            if matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { button: Button::Left, .. }
-                | Event::Release { button: Button::Left, .. } | Event::Wheel { .. })
-                || matches!(event, Event::PointerMove { .. }) && k.body.is_dragging() {
-                k.spelling.invalidate();
-            }
             let on_bin = match *event {
                 Event::Press { x, y, .. } | Event::Release { x, y, .. } => k.part_at(x, y) == Some(CPart::Discard),
                 Event::Key(ref kp) => focused == Some(CPart::Discard) && matches!(kp.name, Some(KeyName::Enter | KeyName::Space)),
@@ -1198,7 +1193,6 @@ impl Shell {
             // Keep the text area's right-click selection and paste position.
             composer.body.secondary_press(gfx, area, (x, y));
             composer.body.close_menu();
-            composer.spelling.invalidate();
         }
         let item = |action, label: &str| Item::new(Pick::Spelling(range.clone(), word.clone(), action), menu::escape_access(label)).into();
         let mut items: Vec<MarkedItem<Pick>> = crate::rte::spell::suggestions(&word).into_iter()
@@ -1233,7 +1227,6 @@ impl Shell {
             SpellAction::Edit(action) => {
                 use mdshared_ui::textarea::MenuAction;
                 let changed = c.body.apply_menu(action);
-                if changed { c.spelling.invalidate(); }
                 if changed && !matches!(action, MenuAction::Copy | MenuAction::SelectAll) {
                     c.body_dirty = true;
                     c.track_quote();
@@ -1863,6 +1856,7 @@ impl Shell {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 if f == "body" {
                     k.body.set_text(&text.replace("\\n", "\n"));
+                    k.track_quote();
                     k.body_dirty = true;
                     cx.request_redraw_all();
                     return "ok".into();
