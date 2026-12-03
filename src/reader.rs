@@ -122,6 +122,9 @@ pub fn code_refused(why: &str) -> String {
     match why {
         "cut" => "Not copied: part of this code is cut off where it can't be scrolled to. Select it and copy it yourself.".into(),
         w if w.starts_with("cut") && w[3..].parse::<u64>().is_ok() => format!("Not copied: line {} of this code is cut off where it can't be scrolled to. Select it and copy it yourself.", &w[3..]),
+        // a scrolling block: what is scrolled out of view in it can't be checked
+        "scrolled" => "Not copied: part of this code is scrolled out of view inside its box, so what would be copied can't be checked. Select it and copy it yourself.".into(),
+        w if w.starts_with("scrolled") && w[8..].parse::<u64>().is_ok() => format!("Not copied: line {} of this code is scrolled out of view inside its box, so what would be copied can't be checked. Select it and copy it yourself.", &w[8..]),
         "layout" => "Not copied: this message styles its code so what shows may not be what would be copied (added text, reordered or hidden parts). Select it and copy it yourself.".into(),
         "size" => "Not copied: this code, or the message around it, is too big to check that what would be copied is what shows. Select it and copy it yourself.".into(),
         _ => "Not copied: part of this code does not show.".into(),
@@ -1603,6 +1606,7 @@ mod tests {
         assert!(code_copy("rm -rf\u{ad}~", 0).unwrap_err().contains("soft hyphens"));
         assert!(code_refused("cut2").contains("line 2 of this code is cut off"));
         assert!(code_refused("cut").contains("part of this code is cut off"));
+        assert!(code_refused("scrolled4").contains("line 4 of this code is scrolled out of view"));
     }
 
     /// A blob reaches another account as itself, by Blob/copy within one login, or downloaded

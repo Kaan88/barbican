@@ -167,7 +167,7 @@ fn page_code(json: &str) -> Option<WebEvent> {
     let off = v.get(2).and_then(|o| o.as_u64()).unwrap_or(0) as usize;
     let mut why: String = v.get(3).and_then(|w| w.as_str()).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
     // a cut: which line (`code_refused` says it)
-    if why == "cut" { if let Some(line) = v.get(4).and_then(|l| l.as_u64()).filter(|l| *l > 0) { why = format!("cut{}", line.min(9_999_999)); } }
+    if why == "cut" || why == "scrolled" { if let Some(line) = v.get(4).and_then(|l| l.as_u64()).filter(|l| *l > 0) { why = format!("{why}{}", line.min(9_999_999)); } }
     (seq > 0 && (!text.is_empty() || !why.is_empty()) && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text, off, why))
 }
 
