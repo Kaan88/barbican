@@ -2100,6 +2100,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Origin/main was still `b97dd9c` after fetching. The full suite passed 2,130 unit tests and two integration tests. Eight Copy code tests passed, including five in headless Edge. The live test was skipped because the test passwords were absent. The release build had zero warnings.
 - All 22 probes passed across four background dialog captures in light, dark and More contrast. A background keyboard check verified that WebView Space leaves the dialog open, Enter cancels on initial focus, and Tab moves the visible focus ring. The normal window's GDI readback was outside these background checks. Comparisons are in `../review/img/v32-copycode7/`.
 
+### v32-copycode recheck of 37ee263
+
+- Every visible non-ASCII grapheme has an accent tint in light and dark, with an underline in More contrast. Glyphs retain their shaping, and the existing labels still identify invisibles and ambiguous combining sequences. F2 toggles the exact Unicode code point labels beside the glyphs and remeasures the rows for scrolling.
+- The summary counts all non-ASCII Unicode scalar values, including characters that use existing whitespace or invisible marks. The earlier punctuation list and [Unicode confusables](https://www.unicode.org/reports/tr39/) only control the wording about ASCII lookalikes. Copy retains the original text.
+- The confirmation controls and the frame and native focus guard are as documented in the preceding recheck. The pinned host still needs a per-frame post-present callback with the frame ID and success or failure, including Win32 `BitBlt` failures.
+- Origin/main remained `b97dd9c` after fetching. The full suite passed 2,136 unit tests and two integration tests. Eight Copy code tests passed, including five in headless Edge. The live test was skipped because the test passwords were absent. The release built with zero warnings.
+- All 26 probes passed across four background dialog captures in light, dark and More contrast. The sample includes the Latin iota path, Greek filename, and German, Turkish and Chinese comments. A separate background check showed and hid the F2 labels while preserving the original text. The foreground watchers recorded no activation. Images are in `../review/img/v32-copycode8/`.
+
 ## v31-pin2: toolkit Q1–Q8 (2026-12-03)
 
 - Pin Cargo.toml and Cargo.lock from 0ac7189 to f43818dfb6c31b84beef3e31d90246824a0c1ca3.

@@ -2066,6 +2066,7 @@ impl Shell {
             "code": self.rx.code.as_ref().map(|d| json!({"rows": d.preview.rows.iter().map(crate::code_preview::row_text).collect::<Vec<_>>(),
                 "gutter": d.preview.rows.iter().map(|r| [r.first, r.last]).collect::<Vec<_>>(), "lines": d.preview.lines, "chars": d.preview.chars,
                 "hidden": d.preview.hidden, "bidi": d.preview.bidi, "summary": d.preview.summary(), "warning": d.preview.warning(),
+                "show_code_points": d.show_points,
                 "focus": format!("{:?}", d.focus), "offset": d.scroll.offset(), "card": d.card, "text": d.preview.text})),
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),

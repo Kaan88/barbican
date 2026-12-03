@@ -66,8 +66,8 @@ pub struct Laid {
 const LEFT: f32 = 12.0;
 
 /// Measures the segments and places tab stops on that measured horizontal axis.
-pub fn lay(p: &mut Painter, preview: &Preview, cell: f32) -> Laid {
-    let mut known: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
+fn lay(p: &mut Painter, preview: &Preview, cell: f32, show_points: bool) -> Laid {
+    let mut known = std::collections::HashMap::new();
     let mut out = Laid::default();
     // Segment advances are rounded to whole logical pixels. Keep the tab grid on the same
     // axis so rounding at one stop cannot make the next (consecutive) tab almost zero wide.
@@ -75,16 +75,21 @@ pub fn lay(p: &mut Painter, preview: &Preview, cell: f32) -> Laid {
     for r in &preview.rows {
         let (mut x, mut v) = (0.0f32, Vec::with_capacity(r.segs.len()));
         for s in &r.segs {
-            let m = match known.get(s.text.as_str()) {
-                Some(w) => *w,
-                None => {
-                    let w = p.measure(Face::Mono, FONT, &s.text);
-                    if s.look != Look::Text || s.text.len() <= 8 { known.insert(s.text.as_str(), w); }
-                    w
-                }
+            let w = if s.look == Look::Tab {
+                tab_stop - x.rem_euclid(tab_stop)
+            } else {
+                let key = (s.text.as_str(), s.look == Look::Unicode);
+                let mut measure = || {
+                    let glyph = p.measure(Face::Mono, FONT, &s.text);
+                    let points = if show_points && s.look == Look::Unicode {
+                        p.measure(Face::Mono, FONT, &s.code_points()).ceil()
+                    } else { 0.0 };
+                    (glyph, points)
+                };
+                let (glyph, points) = if s.look != Look::Text || s.text.len() <= 8 { *known.entry(key).or_insert_with(measure) }
+                    else { measure() };
+                glyph.max(s.width as f32 * cell).ceil() + points
             };
-            let w = if s.look == Look::Tab { tab_stop - x.rem_euclid(tab_stop) }
-                else { m.max(s.width as f32 * cell).ceil() };
             v.push((x, w));
             x += w;
         }
@@ -147,6 +152,7 @@ pub struct CodeDialog {
     pub geo: Option<Geo>,
     /// The segments as measured (on the first draw).
     pub laid: Option<Laid>,
+    pub show_points: bool,
     pending_frame: Option<Instant>,
     verified_frame: bool,
     presented: Option<Presented>,
@@ -163,7 +169,7 @@ pub struct CodeDialog {
 impl CodeDialog {
     pub fn new(preview: Preview, back_to_page: bool, card: Option<String>) -> CodeDialog {
         CodeDialog { preview, back_to_page, card, focus: Hit::Cancel, hover: None, pressed: None, scroll: ScrollArea::new(), cell: 0.0, geo: None,
-            laid: None, pending_frame: None, verified_frame: false, presented: None, copy_focus_at: None,
+            laid: None, show_points: false, pending_frame: None, verified_frame: false, presented: None, copy_focus_at: None,
             pointer_was_outside: false, pointer_entered_copy: false, native_input: None, show: None, drag: None }
     }
 
@@ -249,6 +255,10 @@ impl CodeDialog {
             KeyName::Tab if !repeat && !mods.ctrl && !mods.alt => {
                 self.focus = if self.focus == Hit::Copy { Hit::Cancel } else { Hit::Copy };
                 self.copy_focus_at = None;
+            }
+            KeyName::F(2) if !repeat && !mods.ctrl && !mods.alt && self.preview.non_ascii > 0 => {
+                self.show_points = !self.show_points;
+                self.laid = None;
             }
             k => { self.scroll.key(k.clone(), mods); }
         }
@@ -351,8 +361,10 @@ impl CodeDialog {
         let x = card.x + pad;
         let w = card.w - 2.0 * pad;
         p.text(Face::Semibold, 17.0, x, card.y + 34.0, TITLE, pal.text, w);
-        p.text(Face::Ui, 13.0, x, card.y + 60.0, &self.preview.summary(), muted, w);
-        let mut y = card.y + 76.0;
+        let summary = self.preview.summary();
+        let summary_h = p.paragraph_height(Face::Ui, 13.0, w, &summary);
+        p.paragraph(Face::Ui, 13.0, x, card.y + 60.0 - 8.0, w, &summary, muted);
+        let mut y = card.y + 76.0 + (summary_h - 16.0).max(0.0);
         if let Some(text) = &warning {
             // wrapped, never cut: the band grows with it
             let th = p.paragraph_height(Face::Semibold, 12.5, w - 20.0, text);
@@ -361,8 +373,13 @@ impl CodeDialog {
             p.paragraph(Face::Semibold, 12.5, r.x + 10.0, r.y + (r.h - th) / 2.0, r.w - 20.0, text, pal.text);
             y += r.h + 8.0;
         }
-        p.text(Face::Ui, 12.0, x, y + 8.0, LEGEND, muted, w);
-        y += 22.0;
+        let legend = if self.preview.non_ascii == 0 { LEGEND.into() } else {
+            let toggle = if self.show_points { "Hide" } else { "Show" };
+            format!("{LEGEND}   F2 {toggle} code points")
+        };
+        let legend_h = p.paragraph_height(Face::Ui, 12.0, w, &legend);
+        p.paragraph(Face::Ui, 12.0, x, y, w, &legend, muted);
+        y += legend_h.max(16.0) + 6.0;
         let frame = Rect::new(x, y, w, (foot.y - 16.0 - y).max(LINE_H * 2.0));
         p.frame(frame, 6.0, pal.field, if hc { pal.text } else { pal.line });
         let digits = self.preview.rows.last().map(|r| r.last).unwrap_or(1).to_string().len().max(2);
@@ -371,7 +388,7 @@ impl CodeDialog {
         p.fill(Rect::new(gutter.right(), gutter.y, 1.0, gutter.h), pal.line);
         let code = Rect::new(gutter.right() + 1.0, frame.y + 1.0, frame.right() - 1.0 - gutter.right() - 1.0, frame.h - 2.0);
         // the content: the widest row as measured, a little room around the text
-        if self.laid.is_none() { self.laid = Some(lay(p, &self.preview, self.cell)); }
+        if self.laid.is_none() { self.laid = Some(lay(p, &self.preview, self.cell, self.show_points)); }
         let laid = self.laid.take().unwrap_or_default();
         let content_w = laid.widest + 2.0 * LEFT;
         let content_h = self.preview.rows.len() as f32 * LINE_H + 12.0;
@@ -403,6 +420,17 @@ impl CodeDialog {
                 let clip = p.clip(Rect::new(sx, band, sw, LINE_H));
                 match s.look {
                     Look::Text => { p.text(Face::Mono, FONT, sx, cy, &s.text, pal.text, f32::INFINITY); }
+                    Look::Unicode => {
+                        let glyph_w = if self.show_points { p.measure(Face::Mono, FONT, &s.text).max(s.width as f32 * self.cell).ceil() }
+                            else { sw };
+                        let mark_w = (glyph_w - 1.0).max(1.0);
+                        p.fill_a(Rect::new(sx, cy - 8.0, mark_w, 16.0), pal.accent, if pal.dark { 0.24 } else { 0.16 });
+                        if hc { p.fill(Rect::new(sx, cy + 7.0, mark_w, 1.0), pal.text); }
+                        p.text(Face::Mono, FONT, sx, cy, &s.text, pal.text, f32::INFINITY);
+                        if self.show_points {
+                            p.text(Face::Mono, FONT, sx + glyph_w, cy, &s.code_points(), muted, f32::INFINITY);
+                        }
+                    }
                     Look::Space | Look::Tab => {
                         // in high contrast a white-space mark is boxed, so a typed "→" or "·" differs
                         if hc { p.frame(Rect::new(sx, cy - 8.0, sw, 16.0), 3.0, pal.field, pal.text); }
@@ -721,15 +749,57 @@ mod tests {
     }
 
     fn draw(d: &mut CodeDialog, gfx: &mut mdshared_ui::gfx::Gfx, hc: bool) -> Vec<u8> {
+        draw_palette(d, gfx, &mdshared_ui::theme::LIGHT, hc)
+    }
+
+    fn draw_palette(d: &mut CodeDialog, gfx: &mut mdshared_ui::gfx::Gfx, pal: &Palette, hc: bool) -> Vec<u8> {
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
         {
             let mut p = Painter::new(&mut bmp, gfx, 1.0);
-            d.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 1280.0, 800.0), hc);
+            d.draw(&mut p, pal, Rect::new(0.0, 0.0, 1280.0, 800.0), hc);
         }
         bmp.pixels
     }
 
     fn at(px: &[u8], x: u32, y: u32) -> [u8; 3] { let i = ((y * 1280 + x) * 4) as usize; [px[i + 2], px[i + 1], px[i]] }
+
+    #[test]
+    fn unicode_tint_differs_from_ascii_in_both_themes_and_more_contrast() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for pal in [mdshared_ui::theme::LIGHT, mdshared_ui::theme::DARK] {
+            for hc in [false, true] {
+                let mut d = dialog("l\u{0196}");
+                let px = draw_palette(&mut d, &mut gfx, &pal, hc);
+                let g = d.geo.unwrap();
+                let segs = &d.laid.as_ref().unwrap().segs[0];
+                let x = (g.code.x + LEFT + 2.0) as u32;
+                let ux = x + segs[1].0 as u32;
+                let cy = (g.code.y + 6.0 + LINE_H / 2.0) as u32;
+                assert_eq!(at(&px, x, cy - 7), pal.field);
+                assert_ne!(at(&px, ux, cy - 7), pal.field);
+                if hc { assert_eq!(at(&px, ux, cy + 7), pal.text); }
+            }
+        }
+    }
+
+    #[test]
+    fn the_code_point_toggle_remeasures_the_row_and_keeps_the_original_text() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut d = dialog("x\u{0196}y");
+        draw(&mut d, &mut gfx, false);
+        let width = d.laid.as_ref().unwrap().rows[0];
+        let time = later(&d);
+        assert_eq!(d.key(&KeyName::F(2), Mods::default(), false, time, true), None);
+        assert!(d.show_points && d.laid.is_none());
+        assert_eq!(d.key(&KeyName::F(2), Mods::default(), true, time, true), None);
+        assert!(d.show_points);
+        draw(&mut d, &mut gfx, false);
+        assert!(d.laid.as_ref().unwrap().rows[0] > width + d.cell * 7.0);
+        assert_eq!(d.preview.text, "x\u{0196}y");
+        assert_eq!(d.key(&KeyName::F(2), Mods::default(), false, time, true), None);
+        draw(&mut d, &mut gfx, false);
+        assert_eq!(d.laid.as_ref().unwrap().rows[0], width);
+    }
 
     #[test]
     fn the_dialog_draws_marks_where_the_hidden_characters_are() {
