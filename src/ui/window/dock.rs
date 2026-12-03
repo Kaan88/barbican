@@ -154,8 +154,14 @@ impl Shell {
         true
     }
 
+    pub(super) fn draft_ids_in_use(&self) -> Vec<String> {
+        let active = self.composer.as_ref().and_then(|_| compose::snapshot().draft_id().map(String::from));
+        active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect()
+    }
+
     /// Saves parked draft `id` to the server (over its earlier draft, if it has one).
     fn park_save(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
+        let protected = self.draft_ids_in_use();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let Some(s) = self.dock.slot(id) else { return };
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
@@ -169,7 +175,7 @@ impl Shell {
                 let c = client.clone();
                 let replace = o.replaces_draft.clone();
                 std::thread::spawn(move || {
-                    let r = c.save_draft(&o, replace.as_deref());
+                    let r = c.save_draft(&o, replace.as_deref(), &protected);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         sh.park_saved(cx, id, r.map(|d| (d, key)));

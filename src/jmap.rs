@@ -3,6 +3,10 @@ use serde_json::{json, Value};
 use serde_json::Map;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const RETIRED_DRAFT_TTL: Duration = Duration::from_secs(3 * 60);
+type RetiredDrafts = HashMap<String, HashMap<String, Instant>>;
 
 pub struct Client {
     http: reqwest::blocking::Client,
@@ -32,7 +36,7 @@ pub struct Client {
     // The SMTP submission policy can enforce a smaller limit than JMAP advertises.
     hold_limit: Arc<std::sync::atomic::AtomicU64>,
     // Replaced drafts and rejected send copies still awaiting server cleanup, by account.
-    retired_drafts: Arc<std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>>,
+    retired_drafts: Arc<std::sync::Mutex<RetiredDrafts>>,
     /// Tests: answers the method calls instead of the server (see [`Client::fake`]).
     #[cfg(test)]
     fake: Option<Arc<FakeServer>>,
@@ -1486,7 +1490,11 @@ impl Client {
     /// Remove a draft copy the editor no longer needs. A server may return a per-ID
     /// failure even when Email/set itself succeeds. Keep those IDs for the next save.
     fn retire_draft(&self, id: &str) {
-        let cleared = (|| -> R<bool> {
+        if !self.try_retire_draft(id) { self.defer_retirement(id, Instant::now()); }
+    }
+
+    fn try_retire_draft(&self, id: &str) -> bool {
+        (|| -> R<bool> {
             let found = self.get_all("Email/get", &self.account, &[json!(id)], Some(&json!(["keywords"])))?;
             // A client can send or remove a queued duplicate before we retry it.
             if !found.first().is_some_and(|m| m["keywords"]["$draft"] == true) { return Ok(true); }
@@ -1494,23 +1502,30 @@ impl Client {
             let res = &r[0][1];
             Ok(res["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|v| v == id))
                 || res["notDestroyed"][id]["type"] == "notFound")
-        })().unwrap_or(false);
-        if !cleared {
-            self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner())
-                .entry(self.account.clone()).or_default().insert(id.to_string());
+        })().unwrap_or(false)
+    }
+
+    fn defer_retirement(&self, id: &str, queued: Instant) {
+        let mut drafts = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = drafts.entry(self.account.clone()).or_default();
+        pending.retain(|_, at| at.elapsed() < RETIRED_DRAFT_TTL);
+        if queued.elapsed() < RETIRED_DRAFT_TTL {
+            let at = pending.entry(id.to_string()).or_insert(queued);
+            *at = (*at).min(queued);
         }
     }
 
-    fn retry_retired_drafts(&self, current: &str, replacing: Option<&str>) {
+    fn retry_retired_drafts(&self, current: &str, replacing: Option<&str>, protected: &[String]) {
         let pending = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner())
             .remove(&self.account).unwrap_or_default();
-        for id in pending {
-            if id != current && Some(id.as_str()) != replacing { self.retire_draft(&id); }
+        for (id, at) in pending {
+            if at.elapsed() >= RETIRED_DRAFT_TTL || id == current || Some(id.as_str()) == replacing { continue; }
+            if protected.contains(&id) || !self.try_retire_draft(&id) { self.defer_retirement(&id, at); }
         }
     }
 
-    /// Save or replace a draft. Returns the new draft id.
-    pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>) -> R<String> {
+    /// Save or replace a draft. Keep open and parked draft IDs out of background cleanup.
+    pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>, protected: &[String]) -> R<String> {
         let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
@@ -1526,7 +1541,7 @@ impl Client {
         let id = created_id(&r[0][1], "d")?;
         // Email/set may partially succeed. Keep the older draft until every new MIME
         // part has been accepted. A failed cleanup leaves both copies available.
-        self.retry_retired_drafts(&id, replace);
+        self.retry_retired_drafts(&id, replace, protected);
         if let Some(old) = replace.filter(|old| *old != id) { self.retire_draft(old); }
         Ok(id)
     }
@@ -2464,9 +2479,13 @@ mod tests {
         });
         client.retire_draft("retired");
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
-        client.retry_retired_drafts("new", Some("open"));
+        let queued = Instant::now() - RETIRED_DRAFT_TTL;
+        client.retired_drafts.lock().unwrap().get_mut("a").unwrap().insert("expired".into(), queued);
+        client.retry_retired_drafts("new", Some("open"), &["retired".into()]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        client.retry_retired_drafts("new", Some("open"), &[]);
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        client.retry_retired_drafts("newer", None);
+        client.retry_retired_drafts("newer", None, &[]);
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
@@ -2554,7 +2573,7 @@ mod tests {
         });
         let o = Outgoing { from: "ann@example.test".into(), to: "bob@example.test".into(), subject: "Re: plan".into(), text: "Here.".into(),
             missing_attachments: Some("plan.pdf: no\r\nanswer".into()), ..Default::default() };
-        assert_eq!(c.save_draft(&o, None).unwrap(), "D1");
+        assert_eq!(c.save_draft(&o, None, &[]).unwrap(), "D1");
         let calls = seen.lock().unwrap().clone();
         let set = calls.iter().find(|x| x[0] == "Email/set").expect("the draft written");
         let email = &set[1]["create"]["d"];

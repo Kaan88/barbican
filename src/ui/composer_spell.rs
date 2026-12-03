@@ -137,36 +137,49 @@ impl Spelling {
     }
 }
 
-/// The pinned toolkit exposes range geometry and scrollbar thumbs. Locate
-/// the viewport with prefix and suffix probes, then get individual word
-/// rectangles only for that band. The probes also work inside a wrapped
-/// paragraph longer than the viewport.
+/// Use one word's geometry to classify its line, even in a long wrapped paragraph.
+/// The toolkit returns no geometry at all for a completely offscreen paragraph.
+/// In that case test the remaining portion of the search for visible text.
 fn visible_issues(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>], previous: &Range<usize>) -> Range<usize> {
-    let Some((first, last)) = issues.first().zip(issues.last()) else { return 0..0 };
-    let mut shows = |range| body.range_rects(p.gfx, area, range).iter()
-        .any(|r| r.bottom() > area.rect.y && r.y < area.rect.bottom());
-    let start = partition_near(issues.len(), previous.start, |i| !shows(first.start..issues[i].end));
-    let end = partition_near(issues.len(), previous.end, |i| shows(issues[i].start..last.end));
+    visible_issue_band(issues, previous, area.rect, |range| body.range_rects(p.gfx, area, range))
+}
+
+fn visible_issue_band(issues: &[Range<usize>], previous: &Range<usize>, view: Rect, mut rects: impl FnMut(Range<usize>) -> Vec<Rect>) -> Range<usize> {
+    let top = view.y;
+    let bottom = view.bottom();
+    let intersects = |r: &Rect| r.bottom() > top && r.y < bottom;
+    let start = partition_near(issues.len(), previous.start, |i, rest| {
+        let rs = rects(issues[i].clone());
+        if rs.is_empty() {
+            !rects(issues[rest.start].start..issues[i].end).iter().any(intersects)
+        } else { rs.iter().all(|r| r.bottom() <= top) }
+    });
+    let end = partition_near(issues.len(), previous.end, |i, rest| {
+        let rs = rects(issues[i].clone());
+        if rs.is_empty() {
+            rects(issues[i].start..issues[rest.end - 1].end).iter().any(intersects)
+        } else { rs.iter().any(|r| r.y < bottom) }
+    });
     start..end
 }
 
 /// An edit usually leaves either edge in the same place. Confirm each old
 /// edge before probing farther, since the toolkit reshapes a paragraph for
 /// each range request.
-fn partition_near(len: usize, previous: usize, mut before_edge: impl FnMut(usize) -> bool) -> usize {
+fn partition_near(len: usize, previous: usize, mut before_edge: impl FnMut(usize, Range<usize>) -> bool) -> usize {
     let hint = previous.min(len);
     let mut start = 0;
     let mut end = len;
-    if hint > 0 && !before_edge(hint - 1) {
+    if hint > 0 && !before_edge(hint - 1, start..end) {
         end = hint - 1;
-    } else if hint < len && before_edge(hint) {
+    } else if hint < len && before_edge(hint, start..end) {
         start = hint + 1;
     } else {
         return hint;
     }
     while start < end {
         let middle = start + (end - start) / 2;
-        if before_edge(middle) { start = middle + 1; } else { end = middle; }
+        if before_edge(middle, start..end) { start = middle + 1; } else { end = middle; }
     }
     start
 }
@@ -274,8 +287,23 @@ mod tests {
     fn viewport_edges_are_found_with_any_previous_position() {
         for hint in 0..=10 {
             for edge in 0..=9 {
-                assert_eq!(partition_near(9, hint, |i| i < edge), edge);
+                assert_eq!(partition_near(9, hint, |i, search| { assert!(search.contains(&i)); i < edge }), edge);
             }
+        }
+    }
+
+    #[test]
+    fn a_view_inside_one_wrapped_paragraph_skips_entire_offscreen_paragraphs() {
+        let issues: Vec<_> = (0..10).map(|i| (i * 5)..(i * 5 + 4)).collect();
+        let viewport = Rect::new(0.0, 40.0, 200.0, 25.0);
+        // The toolkit reports geometry for lines of the intersecting paragraph,
+        // including its offscreen lines, and none for the paragraphs before and after.
+        for hint in [0..1, 3..4, 8..10] {
+            let band = visible_issue_band(&issues, &hint, viewport, |range| {
+                (2..8).filter(|i| range.start < issues[*i].end && issues[*i].start < range.end)
+                    .map(|i| Rect::new(0.0, i as f32 * 10.0, 20.0, 10.0)).collect()
+            });
+            assert_eq!(band, 4..7);
         }
     }
 

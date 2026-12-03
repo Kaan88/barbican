@@ -784,6 +784,16 @@ impl Shell {
                 Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => k.quote_pill() && k.parts_rect(CPart::Quote).contains(x, y),
                 _ => false,
             };
+            // Printable keys and committed text replace the current selection. Other editing
+            // commands, including undo and IME composition, can touch a different range.
+            let typed = match event {
+                Event::Text(text) => !text.is_empty(),
+                Event::Key(key) => mdshared_ui::keys::types_text(key.mods)
+                    && key.text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)),
+                _ => false,
+            };
+            let replacement = (typed && focused == Some(CPart::Body) && !k.body.menu_open() && k.body.preedit().is_none())
+                .then(|| k.body_replacement(k.body.selection()));
             let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
                 AreaOutcome::Edited
             } else if !on_pill {
@@ -792,7 +802,10 @@ impl Shell {
             match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
-                    k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
+                    k.body_dirty = true;
+                    if let Some(edit) = replacement { k.track_replacement(edit); } else { k.track_quote(); }
+                    k.note.clear();
+                    k.discard_armed = None;
                     self.refresh_composer_mentions();
                     self.ghost_refresh();
                     return true;
@@ -1294,8 +1307,7 @@ impl Shell {
         if c.busy.is_some() || c.body.text().get(range.clone()) != Some(word) { return; }
         match action {
             SpellAction::Replace(text) => {
-                c.body_dirty |= c.body.replace_range(range, &text);
-                c.track_quote();
+                c.replace_body_range(range, &text);
                 c.note.clear();
             }
             SpellAction::Add => crate::rte::spell::add(word),
@@ -1707,12 +1719,13 @@ impl Shell {
                 k.saved_without_from = o.from.is_empty();
                 let gen = crate::autosave::begin_save(key);
                 if close { k.busy = Some("Saving\u{2026}"); }
+                let protected = self.draft_ids_in_use();
                 match &self.session {
                     Session::Live { client, .. } => {
                         let c = client.clone();
                         let replace = o.replaces_draft.clone();
                         std::thread::spawn(move || {
-                            let r = c.save_draft(&o, replace.as_deref());
+                            let r = c.save_draft(&o, replace.as_deref(), &protected);
                             post::hop(move |sh, cx| {
                                 if !sh.is_live(&c) { return; }
                                 sh.saved(cx, gen, key, r, close);

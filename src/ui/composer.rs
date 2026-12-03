@@ -30,9 +30,15 @@ pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea:
 struct InlineImage {
     marker: String,
     number: usize,
-    visible: std::cell::Cell<bool>,
+    occurrences: std::cell::Cell<usize>,
     block: crate::rte::model::Block,
     thumbnail: Option<crate::ui_types::Raster>,
+}
+
+pub(super) struct BodyReplacement {
+    old_len: usize,
+    replaced: std::ops::Range<usize>,
+    markers: Vec<usize>,
 }
 
 fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quote::QuoteView>, Vec<InlineImage>) {
@@ -55,7 +61,7 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
                 if !plain.contains(&marker) { break marker; }
             };
             let original = std::mem::replace(block, Block::para(&marker));
-            images.push(InlineImage { marker, number, block: original, thumbnail: None, visible: std::cell::Cell::new(true) });
+            images.push(InlineImage { marker, number, block: original, thumbnail: None, occurrences: std::cell::Cell::new(1) });
             number += 1;
         }
     }
@@ -656,13 +662,78 @@ impl Composer {
         self.body_dirty = false;
     }
 
-    fn visible_images(&self) -> impl Iterator<Item = &InlineImage> {
-        if self.images_dirty.replace(false) && !self.images.is_empty() {
-            let visible: std::collections::HashSet<_> = crate::rte::image_markers()
-                .find_iter(self.body.text()).map(|m| m.as_str()).collect();
-            for image in &self.images { image.visible.set(visible.contains(image.marker.as_str())); }
+    fn marker_counts(&self, text: &str) -> Vec<usize> {
+        let mut counts = vec![0; self.images.len()];
+        if !counts.is_empty() {
+            for token in crate::rte::image_markers().find_iter(text) {
+                if let Some(i) = self.images.iter().position(|image| image.marker == token.as_str()) {
+                    counts[i] += 1;
+                }
+            }
         }
-        self.images.iter().filter(|image| image.visible.get())
+        counts
+    }
+
+    fn refresh_image_counts(&self) {
+        if self.images_dirty.replace(false) {
+            for (image, count) in self.images.iter().zip(self.marker_counts(self.body.text())) {
+                image.occurrences.set(count);
+            }
+        }
+    }
+
+    fn visible_images(&self) -> impl Iterator<Item = &InlineImage> {
+        self.refresh_image_counts();
+        self.images.iter().filter(|image| image.occurrences.get() != 0)
+    }
+
+    // Include both boundary paragraphs. A replacement can merge two paragraphs or split one.
+    fn edited_paragraphs(text: &str, range: std::ops::Range<usize>) -> &str {
+        let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let end = text[range.end..].find('\n').map_or(text.len(), |i| range.end + i);
+        &text[start..end]
+    }
+
+    pub(super) fn body_replacement(&self, replaced: std::ops::Range<usize>) -> BodyReplacement {
+        let text = self.body.text();
+        let markers = if self.images.is_empty() {
+            Vec::new()
+        } else {
+            self.refresh_image_counts();
+            self.marker_counts(Self::edited_paragraphs(text, replaced.clone()))
+        };
+        BodyReplacement { old_len: text.len(), replaced, markers }
+    }
+
+    pub(super) fn track_replacement(&mut self, edit: BodyReplacement) {
+        let text = self.body.text();
+        let start = edit.replaced.start;
+        let Some(n) = text.len().checked_sub(edit.old_len - edit.replaced.len()) else {
+            self.track_quote();
+            return;
+        };
+        let end = start + n;
+        let range = start..end;
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            self.track_quote();
+            return;
+        }
+        if !self.images.is_empty() {
+            let counts = self.marker_counts(Self::edited_paragraphs(text, range));
+            for ((image, before), after) in self.images.iter().zip(edit.markers).zip(counts) {
+                image.occurrences.set(image.occurrences.get().saturating_sub(before) + after);
+            }
+        }
+        if let Some(q) = &mut self.quote { q.track_replacement(text, edit.old_len, edit.replaced, end); }
+        self.spelling.body_changed();
+    }
+
+    pub(super) fn replace_body_range(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
+        let edit = self.body_replacement(range.clone());
+        if !self.body.replace_range(range, text) { return false; }
+        self.track_replacement(edit);
+        self.body_dirty = true;
+        true
     }
 
     fn restore_inline_blocks(&self, doc: &mut crate::rte::model::Doc) {
@@ -1043,11 +1114,9 @@ impl Composer {
     pub fn ghost_take(&mut self) -> bool {
         let Some(g) = self.ghost.take() else { return false };
         if !g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key()) { return false; }
-        if !self.body.replace_range(g.at..g.at, &g.insert) { return false; }
+        if !self.replace_body_range(g.at..g.at, &g.insert) { return false; }
         // an undo brings back this text and caret: the same suggestion is not offered there again
         self.ghost_taken = Some((g.at, g.key));
-        self.body_dirty = true;
-        self.track_quote();
         true
     }
 
@@ -1085,10 +1154,8 @@ impl Composer {
         let (text, at) = compose::mention_apply(&old, mn.start, caret, &pick.label);
         let tail = old.len() - caret;
         let ins = text[mn.start..text.len() - tail].to_string();
-        self.body.replace_range(mn.start..caret, &ins);
+        self.replace_body_range(mn.start..caret, &ins);
         self.body.set_caret(at.min(self.body.text().len()));
-        self.body_dirty = true;
-        self.track_quote();
         if pick.adds {
             let f = if adds_cc { Fld::Cc } else { Fld::To };
             let one = crate::recipients::format_recipient(&pick.name, &pick.email);
@@ -2242,6 +2309,15 @@ mod tests {
         let html = saved.html.unwrap();
         assert!(html.contains("[Inline image 42]") && !html.contains(&marker));
         assert_eq!(html.matches("cid:test@example.test").count(), 2, "both markers refer to the same MIME part");
+
+        let first = c.body.text().find(&marker).unwrap();
+        assert!(c.replace_body_range(first..first + marker.len(), ""));
+        assert_eq!(c.visible_images().count(), 1, "the other paragraph still has a copy");
+        let last = c.body.text().find(&marker).unwrap();
+        assert!(c.replace_body_range(last..last + marker.len(), ""));
+        assert_eq!(c.visible_images().count(), 0);
+        assert!(c.replace_body_range(first..first, &format!("{marker}\n")));
+        assert_eq!(c.visible_images().count(), 1);
     }
 
     #[test]
