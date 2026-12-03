@@ -1523,7 +1523,8 @@ impl Page {
         }
         if self.menu.is_some() && *name == KeyName::Escape { self.menu = None; return Act::Redraw; }
         if self.view == View::Tasks {
-            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures()) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
+            let tab_into_panel = *name == KeyName::Tab && !self.task_focus;
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures() || tab_into_panel) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
         }
         if self.task_focus && self.view == View::Tasks {
             match name {

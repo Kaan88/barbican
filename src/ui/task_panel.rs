@@ -12,7 +12,7 @@ use chrono::{Datelike, NaiveDate};
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
-use super::calendar_dropdown::{self, Drop};
+use super::calendar_dropdown::{self, Drop, Stop};
 use mdshared_ui::dropdown::InputOutcome;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
@@ -129,7 +129,7 @@ impl TaskPanel {
     pub fn scroll_pos(&self) -> f32 { self.scroll }
     pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
     /// The panel has the keyboard or a popup open: keys are its.
-    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() }
+    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() }
     /// A press is held on one of its buttons.
     pub fn pressing(&self) -> bool { self.pressed.is_some() || self.due.is_open() }
     /// Something else was pressed: popups close, text in the fields is written.
@@ -302,6 +302,18 @@ impl TaskPanel {
         match hit { PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat), _ => None }
     }
 
+    fn dropdown_for(&self, kind: DropKind, anchor: Rect) -> Drop<DropKind> {
+        let (items, selected) = match kind {
+            DropKind::List => (self.lists.iter().map(|l| (l.1.clone(), Some(l.2))).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
+            DropKind::Repeat => {
+                let mut items: Vec<_> = REPEATS.iter().map(|s| (s.to_string(), None)).collect();
+                if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
+                (items, self.repeat as usize)
+            }
+        };
+        Drop::new(kind, anchor, items, selected)
+    }
+
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> Option<TAct> {
         if self.due.is_open() { return None; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
@@ -312,15 +324,7 @@ impl TaskPanel {
             let (x, y) = calendar_dropdown::press_point(event)?;
             let kind = Self::drop_kind(&self.hit_at(x, y)?)?;
             let anchor = self.hits.iter().find(|(hit, _)| Self::drop_kind(hit) == Some(kind))?.1;
-            let (items, selected) = match kind {
-                DropKind::List => (self.lists.iter().map(|l| (l.1.clone(), Some(l.2))).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
-                DropKind::Repeat => {
-                    let mut items: Vec<_> = REPEATS.iter().map(|s| (s.to_string(), None)).collect();
-                    if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
-                    (items, self.repeat as usize)
-                }
-            };
-            self.drop = Some(Drop::new(kind, anchor, items, selected));
+            self.drop = Some(self.dropdown_for(kind, anchor));
         }
         let (kind, out) = Drop::route(&mut self.drop, cx, keyed, event)?;
         match out {
@@ -347,11 +351,40 @@ impl TaskPanel {
         if self.adding && !t.is_empty() { self.steps.push((t, false)); self.step_field.field_mut().set_text(""); }
     }
 
+    fn tab(&mut self, back: bool) -> TAct {
+        use Stop::{Dropdown, Field};
+        let mut order = vec![(Field(PFoc::Title), PHit::Title), (Field(PFoc::Due), PHit::Due)];
+        if self.due.time().is_some() { order.push((Field(PFoc::DueTime), PHit::Due)); }
+        order.extend([(Dropdown(DropKind::List), PHit::List), (Dropdown(DropKind::Repeat), PHit::Repeat)]);
+        if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
+        order.push((Field(PFoc::Notes), PHit::Notes));
+        let current = self.drop.as_ref().map_or(Field(self.focus), |d| Dropdown(d.kind));
+        let stops: Vec<_> = order.iter().map(|(stop, _)| *stop).collect();
+        let next = calendar_dropdown::next_stop(&stops, current, back);
+        let anchor = order.iter().find(|(stop, _)| *stop == next)
+            .and_then(|(_, hit)| self.hits.iter().find(|(h, _)| h == hit).map(|(_, r)| *r));
+        if let Some(r) = anchor {
+            let dy = if r.y < self.body.y { r.y - self.body.y } else { (r.bottom() - self.body.bottom()).max(0.0) };
+            self.scroll = (self.scroll + dy).clamp(0.0, (self.content_h - self.body.h).max(0.0));
+        }
+        match next {
+            Field(focus) => { self.focus = focus; self.drop = None; }
+            Dropdown(kind) => { self.focus = PFoc::None; self.drop = anchor.map(|r| self.dropdown_for(kind, r)); }
+        }
+        if matches!(current, Field(PFoc::Title | PFoc::Notes | PFoc::Step)) {
+            if current == Field(PFoc::Step) && self.step_field.text().trim().is_empty() { self.adding = false; }
+            self.commit_step_text();
+            return self.flush_idle();
+        }
+        TAct::Redraw
+    }
+
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> TAct {
         let labels = self.labels();
         let td = date_of(self.today);
         let (r, area) = (self.due_r, self.rect);
         if self.due.is_open() { let o = self.due.key(name, mods, r, area, td, &labels); if o != Outcome::Unused { return if o == Outcome::Changed { self.flush_idle() } else { TAct::Redraw }; } }
+        if *name == KeyName::Tab { return self.tab(mods.shift); }
         match self.focus {
             PFoc::Title => match name {
                 KeyName::Enter | KeyName::Escape => { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; }

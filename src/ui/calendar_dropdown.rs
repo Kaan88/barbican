@@ -18,6 +18,16 @@ impl<K> Drop<K> {
         Self { kind, anchor, widget }
     }
 
+    pub fn reselect(mut self) -> Self {
+        self.widget = self.widget.reselect(true);
+        self
+    }
+
+    pub fn with_placeholder(mut self, text: impl Into<String>) -> Self {
+        self.widget = self.widget.with_placeholder(text);
+        self
+    }
+
     pub fn is_open(&self) -> bool { self.widget.is_open() }
 
     pub fn set_anchor(&mut self, anchor: Rect) {
@@ -38,7 +48,12 @@ impl<K> Drop<K> {
             None => drop.widget.input_event(cx, drop.anchor, keyed, event),
         };
         let kind = drop.kind.clone();
-        if finished(was_open, drop.is_open(), keyed, event) {
+        // The toolkit closes an open list on Tab. The form still needs the current stop to
+        // continue its own traversal from that field.
+        if keyed && is_tab(event) {
+            return Some((kind, InputOutcome::Unused));
+        }
+        if finished(was_open, drop.is_open(), keyed, event, &outcome) {
             *active = None;
             cx.request_redraw_all();
         } else if let Some(menu) = drop.widget.menu_mut() {
@@ -51,6 +66,10 @@ impl<K> Drop<K> {
         if let Some(menu) = self.widget.menu_mut() { menu.set_look(super::elevation::menu_look()); }
         dropdown::draw_dropdown_menu(p, pal, &mut self.widget, area);
     }
+}
+
+fn is_tab(event: &Event) -> bool {
+    matches!(event, Event::Key(k) if k.name == Some(KeyName::Tab))
 }
 
 fn opens_on(key: &KeyName, mods: Mods) -> bool {
@@ -66,6 +85,7 @@ fn opens_on(key: &KeyName, mods: Mods) -> bool {
 fn key_gate(open: bool, keyed: bool, event: &Event) -> Option<InputOutcome<usize>> {
     if open || !keyed { return None; }
     match event {
+        _ if is_tab(event) => Some(InputOutcome::Unused),
         Event::Key(k) if k.name.as_ref().is_some_and(|name| opens_on(name, k.mods)) => {
             k.repeat.then_some(InputOutcome::Taken)
         }
@@ -74,8 +94,11 @@ fn key_gate(open: bool, keyed: bool, event: &Event) -> Option<InputOutcome<usize
     }
 }
 
-fn finished(was_open: bool, open: bool, keyed: bool, event: &Event) -> bool {
-    !open && (was_open || keyed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)))
+fn finished(was_open: bool, open: bool, keyed: bool, event: &Event, out: &InputOutcome<usize>) -> bool {
+    !open && (was_open
+        || keyed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape))
+        || matches!(event, Event::Release { button: Button::Left, .. }) && *out == InputOutcome::Redraw
+        || matches!(event, Event::PressLost { button: Button::Left }))
 }
 
 pub(super) fn press_point(event: &Event) -> Option<(f32, f32)> {
@@ -85,18 +108,34 @@ pub(super) fn press_point(event: &Event) -> Option<(f32, f32)> {
     }
 }
 
-/// A different press or Tab when closed leaves the field. A press while open goes to the menu.
+/// A press elsewhere leaves a closed field. A press while open goes to the menu.
 pub(super) fn leaves<K>(drop: &Drop<K>, event: &Event) -> bool {
     match event {
         Event::Focus(false) => true,
         Event::Press { x, y, .. } => !drop.is_open() && !drop.anchor.contains(*x, *y),
-        Event::Key(k) => !drop.is_open() && k.name == Some(KeyName::Tab),
         _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stop<F, K> { Field(F), Dropdown(K) }
+
+pub(super) fn next_stop<T: Copy + PartialEq>(stops: &[T], current: T, back: bool) -> T {
+    match (stops.iter().position(|stop| *stop == current), back) {
+        (Some(i), true) => stops[(i + stops.len() - 1) % stops.len()],
+        (Some(i), false) => stops[(i + 1) % stops.len()],
+        (None, true) => stops[stops.len() - 1],
+        (None, false) => stops[0],
     }
 }
 
 pub(super) fn draw_field(p: &mut Painter, pal: &Palette, r: Rect, label: &str, dot: Option<Rgb>, hovered: bool, focused: bool) {
     let widget = Dropdown::new([((), label)], 0).with_dots([dot]);
+    dropdown::draw_dropdown(p, pal, r, &widget, Look { hovered, focused, ..Default::default() });
+}
+
+pub(super) fn draw_placeholder(p: &mut Painter, pal: &Palette, r: Rect, text: &str, hovered: bool, focused: bool) {
+    let widget = Dropdown::new([((), "")], 0).with_placeholder(text);
     dropdown::draw_dropdown(p, pal, r, &widget, Look { hovered, focused, ..Default::default() });
 }
 
@@ -137,9 +176,19 @@ mod tests {
     fn a_choice_or_cancel_releases_dropdown_focus_even_when_the_value_stays_the_same() {
         let enter = key(KeyName::Enter, Mods::default(), false);
         let escape = key(KeyName::Escape, Mods::default(), false);
-        assert!(finished(true, false, true, &enter));
-        assert!(finished(true, false, true, &escape));
-        assert!(finished(false, false, true, &escape));
-        assert!(!finished(false, true, true, &enter));
+        let redraw = InputOutcome::Redraw;
+        assert!(finished(true, false, true, &enter, &redraw));
+        assert!(finished(true, false, true, &escape, &redraw));
+        assert!(finished(false, false, true, &escape, &redraw));
+        assert!(!finished(false, true, true, &enter, &redraw));
+    }
+
+    #[test]
+    fn tab_leaves_a_closed_field_and_an_abandoned_press_retires_its_focus() {
+        let tab = key(KeyName::Tab, Mods::default(), false);
+        assert_eq!(key_gate(false, true, &tab), Some(InputOutcome::Unused));
+        let release = Event::Release { x: 0.0, y: 0.0, button: Button::Left };
+        assert!(finished(false, false, true, &release, &InputOutcome::Redraw));
+        assert!(!finished(false, false, true, &release, &InputOutcome::Unused));
     }
 }
