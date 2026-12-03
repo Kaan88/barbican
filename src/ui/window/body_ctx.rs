@@ -272,6 +272,7 @@ impl Shell {
         if let Some(it) = m.items.get_mut(first_msg) { it.separator_before = true; }
         self.body.rows = m.items.iter().map(|i| (i.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), i.enabled)).collect();
         self.rx.menu_for = ids;
+        self.rx.menu_expand = false;
         self.menu = Some(m.into());
         self.body.open = Some((page.clone(), hit));
         self.body.at = Some((seq, id));
@@ -413,7 +414,7 @@ impl Shell {
             BodyCmd::CopyImage | BodyCmd::SaveImage => self.body_image(&page, &hit, c == BodyCmd::SaveImage),
             BodyCmd::Dismiss => self.body.last = "cancelled".into(),
             BodyCmd::CardPhish | BodyCmd::CardPhishGo => if let BodyPage::Card(id) = &page {
-                self.ask_phishing(cx, vec![id.clone()]);
+                self.ask_phishing(cx, vec![id.clone()], false);
                 return;
             },
         }

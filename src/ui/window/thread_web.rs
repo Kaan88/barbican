@@ -153,12 +153,12 @@ impl Shell {
         // what Trash and Spam hold of another conversation stays out until asked for
         if self.rx.cards.away_for.as_deref() != Some(id) { self.rx.cards.away_for = None; }
         let (shown, hidden) = self.conv_visible(id, thread);
+        mail::set_conv_messages(thread.to_vec());
         self.reader.conv_hidden = hidden;
         let thread = shown.as_slice();
-        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); mail::set_conv_messages(Vec::new()); return; }
+        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
         // each card acts from its own mailbox (`mail::CONV`), so the thread's mailboxes are kept
-        mail::set_conv_messages(thread.to_vec());
         let (cards, main) = cards_of(id, thread);
         let conv = Conv::new(cards, &main);
         // the cards start where their state says, not where an earlier visit left them
@@ -205,18 +205,10 @@ impl Shell {
     /// opened from Trash or Junk, all of them. The list's own message always shows.
     /// Answers the messages shown and the line about the rest ("2 messages in Trash"; empty when
     /// nothing is left out). "Show" on that line (`ConvHidden`) shows them for this conversation.
-    fn conv_visible(&self, open: &str, thread: &[Value]) -> (Vec<Value>, String) {
+    pub(super) fn conv_visible(&self, open: &str, thread: &[Value]) -> (Vec<Value>, String) {
         let viewing = mail::mailbox_role(self.open.as_deref().unwrap_or(""));
-        if viewing == "trash" || viewing == "junk" || self.rx.cards.away_for.as_deref() == Some(open) { return (thread.to_vec(), String::new()); }
-        let real = crate::unified::real_id(open);
-        let (mut trash, mut junk) = (0usize, 0usize);
-        let shown = thread.iter().filter(|m| {
-            if m["id"] == real || m["id"] == open { return true; }
-            let roles = mail::message_roles(&crate::unified::same_source(open, m["id"].as_str().unwrap_or("")), m);
-            let away = !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk");
-            if away { if roles.iter().any(|r| r == "junk") { junk += 1; } else { trash += 1; } }
-            !away
-        }).cloned().collect();
+        let show_away = matches!(viewing.as_str(), "trash" | "junk") || self.rx.cards.away_for.as_deref() == Some(open);
+        let (shown, trash, junk) = mail::conversation_visibility(open, thread, show_away);
         (shown, hidden_line(trash, junk))
     }
 
@@ -341,7 +333,7 @@ impl Shell {
     }
 
     /// Card `id` was read: its row and the server (the list row too, when it is listed).
-    fn card_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    pub(super) fn card_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         if let Some(c) = self.reader.conv.as_mut() { if let Some(i) = c.index_of(id) { if !c.cards[i].unread { return; } c.mark_read(i); } }
         // read here until the server says so too (a merge before the write lands keeps it read)
         self.rx.cards.read_local.insert(id.to_string());
@@ -413,7 +405,7 @@ impl Shell {
         let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
         // the menus the keys open (v moves, l tags) are the ring card's too, as its actions are
         match crate::shortcuts::mail_key_action(&text) {
-            Some("move-menu") => { self.open_picker_for(cx, vec![id]); return true; }
+            Some("move-menu") => { self.open_picker_for(cx, vec![id], false); return true; }
             Some("tag-menu") => {
                 let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default();
                 self.tag_menu_ids(cx, vec![id], false, (r.x, r.bottom()));
@@ -504,7 +496,7 @@ impl Shell {
     pub(super) fn card_act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
         // marked unread here: the server's state comes through the next merge as it is
         if action.starts_with("unread") { for id in &ids { self.rx.cards.read_local.remove(id); } }
-        if !self.act_in(cx, ids.clone(), action, mail::CONV, confirmed) { return; }
+        if !self.act_in(cx, ids.clone(), action, mail::CONV, confirmed, false) { return; }
         // deleted or reported: the card leaves the conversation at once (the server's answer
         // and the next sync confirm it); archived or moved, it stays where it is
         if matches!(action, "delete" | "spam") {
@@ -597,7 +589,14 @@ impl Shell {
         // still the same message on screen
         if self.reader.guard.current() != Some(open) || thread.is_empty() { return; }
         let quiet = std::mem::take(&mut self.rx.cards.quiet_merge);
-        if self.reader.conv.is_none() { return self.conv_grew(cx, open, &thread); }
+        let reveal = if quiet {
+            let old: HashSet<_> = self.reader.conv.iter().flat_map(|c| c.cards.iter().map(|k| k.id.as_str())).collect();
+            mail::unread_open_ids(open, &thread).into_iter().filter(|id| id != open && !old.contains(id.as_str())).collect()
+        } else { Vec::new() };
+        if self.reader.conv.is_none() {
+            self.conv_grew(cx, open, &thread);
+            return self.mark_revealed(cx, open, reveal);
+        }
         let (thread, hidden) = self.conv_visible(open, &thread);
         self.reader.conv_hidden = hidden;
         let (cards, _) = cards_of(open, &thread);
@@ -651,6 +650,14 @@ impl Shell {
             if let Some(k) = added_cards.iter().chain(&went).filter(|k| !k.draft && (mine(k) || (near_bottom && seen))).max_by(|a, b| a.received.cmp(&b.received)) { self.reader.reveal_new = Some(k.id.clone()); }
         }
         cx.request_redraw_all();
+        self.mark_revealed(cx, open, reveal);
+    }
+
+    fn mark_revealed(&mut self, cx: &mut Cx<'_, Msg>, open: &str, ids: Vec<String>) {
+        if ids.is_empty() { return; }
+        self.rx.open_auto_read.extend(ids);
+        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true);
+        self.mark_when_shown(cx, open, plan);
     }
 
     /// The open single message got an answer (one's own reply, or one that arrived): it becomes
@@ -965,8 +972,23 @@ impl Shell {
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
         let want: Vec<String> = self.reader.other_open().into_iter().filter(|id| self.reader.cards.get(id).is_some_and(|b| b.html && b.state == rp::Shown::Ready)).collect();
         let bg = crate::mailview::reader_bg();
+        let prefs = settings::snapshot();
         for w in self.rx.cards.webs.iter_mut() {
-            let keep = w.owner.as_ref().is_some_and(|o| want.contains(o)) && w.bg == bg;
+            let wanted = w.owner.as_ref().is_some_and(|o| want.contains(o));
+            // a theme change: the page is shown again in the new colours and fades in over its
+            // old frame, as the open message's does (`MailWeb::reshow`); blanked first, the card
+            // cut to an empty page of the new colour ahead of the window's own cross-fade (v32-flicker2)
+            if wanted && w.bg != bg {
+                let id = w.owner.clone().unwrap_or_default();
+                if let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) {
+                    let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs);
+                    w.seq = w.web.reshow(&html, script, &page_bg);
+                    w.bg = bg.clone();
+                    if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
+                    continue;
+                }
+            }
+            let keep = wanted && w.bg == bg;
             if !keep && w.owner.is_some() {
                 if let Some(b) = w.owner.take().and_then(|o| self.reader.cards.get_mut(&o)) { b.page_shown = false; b.page_h = None; }
                 w.web.blank(&bg);
@@ -987,7 +1009,7 @@ impl Shell {
             };
             let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) else { continue };
             let images = self.rx.cards.images.contains(&id);
-            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &settings::snapshot());
+            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
             let w = &mut self.rx.cards.webs[at];
             w.web.set_links_off(crate::ui::actions::links_off_at_open(&m, false));
             w.seq = w.web.show(&html, script, &page_bg);

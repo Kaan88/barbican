@@ -562,7 +562,7 @@ impl Shell {
             // Mark as read / unread: the plain action, never the toggle
             keys::Action::Mail(a @ ("read!" | "unread!")) if mail && k.mods.ctrl => {
                 let ids = self.targets(false);
-                self.act(cx, ids, a);
+                self.act(cx, ids, a, false);
             }
             keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
                 "reply" => self.compose(cx, crate::ui::actions::Kind::Reply, false),

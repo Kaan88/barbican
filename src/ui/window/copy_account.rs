@@ -94,8 +94,23 @@ impl Shell {
         if changed { cx.request_redraw_all(); }
     }
 
+    pub(super) fn ask_copy_messages(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, dest: copymsg::Dest, expand: bool) {
+        if expand {
+            let (again, target) = (ids.clone(), dest.clone());
+            if self.with_complete_rows(cx, &ids, move |sh, cx| sh.ask_copy_messages(cx, again, target, true)) { return; }
+        }
+        let conversations = (expand && mail::all_conversation_rows(&ids)).then_some(ids.len());
+        let ids = if expand { mail::action_ids(&ids) } else { ids };
+        if let Some(conversations) = conversations.filter(|n| ids.len() > 1 || *n > 1) {
+            self.ask_open(super::folder_menu::Ask::CopyConversation { ids, dest, generation: mail::list_generation(), conversations });
+            cx.request_redraw_all();
+        } else {
+            self.copy_messages(cx, ids, dest);
+        }
+    }
+
     pub(super) fn copy_messages(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, dest: copymsg::Dest) {
-        let Some(ids) = super::reading::still_here(&ids, |id| mail::email(id).is_some() || self.card_is_here(id)
+        let Some(ids) = super::reading::still_here(&ids, |id| mail::has_email(id) || self.card_is_here(id)
             || self.rx.msg.as_ref().is_some_and(|m| m["id"] == id)) else { return };
         if self.demo {
             self.status = "Demo: the selected messages would be copied; the originals stay here.".into();

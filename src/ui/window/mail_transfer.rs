@@ -184,7 +184,7 @@ impl Shell {
                     &mut |m| c.download_capped(&c.account, &m.blob_id, "message/rfc822", mailexport::MAX_MESSAGE),
                     &cancel, &mut progress))
             } else {
-                let page = demo::page(demo_account, &id, 0, demo::total(demo_account, &id), demo_now);
+                let page = demo::page(demo_account, &id, 0, demo::total(demo_account, &id), demo_now, false);
                 let entries = page.emails.iter().filter_map(|m| {
                     let id = m["id"].as_str()?.to_string();
                     let keywords = m["keywords"].as_object().into_iter().flatten()
@@ -256,7 +256,7 @@ impl Shell {
         let role = if action == "archive" { "archive" } else { "trash" };
         if self.demo {
             if let Some(target) = mail::role_id(role).filter(|id| id != &folder) {
-                self.act(cx, ids, &format!("move:{target}"));
+                self.act(cx, ids, &format!("move:{target}"), false);
             }
             return;
         }

@@ -576,7 +576,7 @@ impl Shell {
             Act::Move(id, to, all_day, scope) => self.cal_write(cx, Op::Move { id, to, all_day, scope }, "Event moved.".into()),
             Act::Resize(id, start, end, scope) => self.cal_write(cx, Op::Resize { id, start, end, scope }, "Event changed.".into()),
             Act::TaskDone(id, done) => self.cal_write(cx, Op::TaskDone(id, done), String::new()),
-            Act::TaskPatch(id, patch) => self.cal_write(cx, Op::TaskPatch(id, patch), String::new()),
+            Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(cx, Op::TaskPatch(id, patch), String::new()),
             Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
             Act::NewTask(text) => {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
@@ -1170,8 +1170,9 @@ impl Shell {
             _ => return false,
         };
         if matches!(act, Act::Unused) { return self.cal.modal(); }
+        let continue_tab = matches!(act, Act::TaskPatchAndTab(..));
         self.cal_act(cx, act);
-        true
+        !continue_tab
     }
 
     /// The Calendar screen in the content area (and its sidebar).

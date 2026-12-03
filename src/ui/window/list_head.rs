@@ -116,7 +116,7 @@ impl Shell {
     }
 
     /// The list shown again from the top (a tab, refresh in the demo).
-    fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.searching.is_some() {
             self.searching = None;
             self.run_search(cx, false);
@@ -171,9 +171,9 @@ impl Shell {
     /// then the list and the counts are fetched again.
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
         let filter = mail::list_filter();
-        let virtual_list = filter["unified"] == true || filter["scheduled"] == true;
+        let virtual_list = mail::is_virtual(&filter);
         match &self.session {
-            Session::Live { .. } if !virtual_list => {
+            Session::Live { .. } if !virtual_list || filter["__sharedAccount"].is_string() => {
                 if let Some(account) = filter["__sharedAccount"].as_str() {
                     self.mark_query_read(cx, Some(account), filter["filter"].clone());
                 } else { self.mark_query_read(cx, None, filter); }
@@ -181,10 +181,10 @@ impl Shell {
             // the demo, and the virtual lists (no one query finds them): the loaded rows
             _ => {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone())
-                    .filter(|i| mail::email(i).is_some_and(|m| m["keywords"]["$seen"] != true)).collect();
+                    .filter(|i| mail::email(i).is_some_and(|m| crate::thread_rows::unread(&m))).collect();
                 let n = ids.len();
                 // refused (a login of those rows is not connected): the reason stays on screen
-                if n > 0 && !self.act(cx, ids, "read!") { return; }
+                if n > 0 && !self.act(cx, ids, "read!", true) { return; }
                 self.status = marked_note(n);
             }
         }
@@ -242,6 +242,7 @@ impl Shell {
                 let ids = self.targets(true);
                 let c = self.sel_cmd(a, &ids);
                 self.rx.menu_for = ids;
+                self.rx.menu_expand = true;
                 self.mail_cmd(cx, c);
             }
         }

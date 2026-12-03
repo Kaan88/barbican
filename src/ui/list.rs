@@ -248,13 +248,13 @@ impl MessageList {
         // the place: the first row at or below the top of the view, and its distance from it
         let place = self.top_row().map(|r| {
             let e = self.entry_of_row[r];
-            (self.rows[r].id.clone(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
+            (self.rows[r].list_key(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
         });
         // at the top, or on the way there (a slide pending or running): new mail slides in
         let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 || self.slide.is_some() || self.sliding;
-        let old_ids: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
+        let old_ids: Vec<String> = self.rows.iter().map(Mail::list_key).collect();
         self.layout(rows);
-        let new_of: HashMap<&str, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+        let new_of: HashMap<String, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.list_key(), i)).collect();
         self.sel.remap(|i| old_ids.get(i).and_then(|id| new_of.get(id.as_str()).copied()));
         if self.sel.is_empty() { self.checking = false; }
         if let Some((id, off)) = place {
@@ -501,8 +501,8 @@ impl MessageList {
 /// Whether the rows above `top` in `rows` are all new (none of `old`): new mail came in above the
 /// row that was at the top, rather than rows moving about.
 fn slid_in(old: &[String], rows: &[Mail], top: &str) -> bool {
-    let Some(at) = rows.iter().position(|r| r.id == top) else { return false };
-    at > 0 && rows[..at].iter().all(|r| !old.iter().any(|o| *o == r.id))
+    let Some(at) = rows.iter().position(|r| r.list_key() == top) else { return false };
+    at > 0 && rows[..at].iter().all(|r| !old.contains(&r.list_key()))
 }
 
 /// The rows' groups: a new group at every row with a heading. Rows before the first heading
@@ -827,7 +827,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let x = geo.text_x;
     // the letters of the first two words, as the reader and the switcher draw them
     let pic = (st.check <= 0.0 && !st.avatar_hot).then(|| sender_look.picture(&row.avatar_sender)).flatten();
-    draw_avatar_check(p, cols, geo.avatar, &row.sender, &super::reader_pane::initials(&row.sender), st.check, st.avatar_hot && st.check <= 0.0, pic.as_ref());
+    draw_avatar_check(p, cols, geo.avatar, &row.sender, &row.initials, st.check, st.avatar_hot && st.check <= 0.0, pic.as_ref());
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
@@ -914,6 +914,14 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
     if row.attach {
         p.icon(icons::CLIP, 13.0, mx - 6.0, y, pal.muted);
         mx -= step;
+    }
+    if row.conversation.is_some() {
+        for (on, icon) in [(row.answered, icons::REPLY), (row.forwarded, icons::FWD)] {
+            if on {
+                p.icon(icon, 13.0, mx - 6.0, y, pal.muted);
+                mx -= step;
+            }
+        }
     }
     mx
 }

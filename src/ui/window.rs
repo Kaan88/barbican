@@ -1104,7 +1104,7 @@ impl Shell {
         self.want_search_snippets();
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
-            if self.mlist.index_of(&id).is_none() && !self.reading { self.close_reader(cx); }
+            if mail::email(&id).is_none() && !self.reading { self.close_reader(cx); }
         }
         cx.request_redraw_all();
     }
@@ -1117,8 +1117,8 @@ impl Shell {
             (Session::Demo { account }, Some(src)) => {
                 let n = mail::page_size();
                 let page = match src {
-                    DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now),
-                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now),
+                    DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now, mail::list_collapsed()),
+                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
                 };
                 self.more_landed(cx, &m, Ok(page));
             }
@@ -1190,7 +1190,7 @@ impl Shell {
         let c = client.clone();
         let Some(job) = mail::start_reload() else { return };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
+            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 mail::reload_landed(&c, &job, res);
@@ -1209,7 +1209,7 @@ impl Shell {
         self.reload_folders_from(true);
         let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
+            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());
@@ -1406,8 +1406,7 @@ impl Shell {
         let seq = self.reader.opening(id, listed.as_ref(), &me);
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
-        let unseen = listed.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), unseen) } else { MarkRead::Never };
+        let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) } else { MarkRead::Never };
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         // the mark waits for the message to show: one that fails to load is not marked read
         match &self.session {
@@ -1419,7 +1418,7 @@ impl Shell {
                 if let (Some(b), Some(m)) = (self.rx.demo_body.as_ref(), m.as_mut()) {
                     for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
                 }
-                let thread = self.listed_thread(id);
+                let thread = if crate::msgload::threading(&settings::snapshot()) { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();
@@ -1466,9 +1465,17 @@ impl Shell {
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
         match plan {
-            MarkRead::Now => self.mark_read(cx, id),
+            MarkRead::Now => self.mark_open_conversation(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
             MarkRead::Never => {}
+        }
+    }
+
+    fn mark_open_conversation(&mut self, cx: &mut Cx<'_, Msg>, main: &str) {
+        for id in std::mem::take(&mut self.rx.open_auto_read) {
+            let is_card = id != main && self.reader.conv.as_ref().is_some_and(|c| c.index_of(&id).is_some());
+            if is_card { self.card_read(cx, &id); }
+            else { self.mark_read(cx, &id); }
         }
     }
 
@@ -1478,7 +1485,7 @@ impl Shell {
         if self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)).is_some() { return; }
         // the folder counts follow at once (they did not before U5)
         // (not for another account's row: its folders are not the ones counted here)
-        let deltas = mail::email(id).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
+        let deltas = mail::email(id).or_else(|| mail::conv_message(id)).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
             .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
         mail::adjust_counts(&deltas);
         if !deltas.is_empty() { self.folders_changed(cx); }
@@ -1658,7 +1665,7 @@ impl Shell {
         if r.notices { self.pull_notices(); }
         // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
         if (r.list && !self.shared_has_open()) ||
-            ((shared_changed || types.contains("SharedEmail")) && (mail::showing_unified() || self.shared_has_open()))
+            ((shared_changed || types.contains("SharedEmail")) && mail::showing_aggregate_mail())
         { self.sync_list(); }
         cx.request_redraw_all();
     }
@@ -4019,7 +4026,7 @@ impl App for Shell {
             Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
             Some(Timer::MarkRead) => {
                 if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
-                    self.mark_read(cx, &id);
+                    self.mark_open_conversation(cx, &id);
                     if let Some(r) = self.mlist.index_of(&id).and_then(|i| self.mlist.row_rect(self.list_body(&self.frame(cx)), i)) { cx.request_redraw(r); }
                 }
             }

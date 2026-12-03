@@ -188,7 +188,24 @@ pub fn body(k: usize, mailbox: &str, now: i64) -> Value {
 /// thread shows the first, "3 more messages" and the one before the open message. They are not
 /// in the list, so they have no body (the demo opens none of them).
 pub fn thread_extra(thread_id: &str, now: i64) -> Vec<Value> {
-    let Some((mailbox, "t8")) = thread_id.rsplit_once('-') else { return Vec::new() };
+    let Some((mailbox, k)) = thread_id.rsplit_once("-t") else { return Vec::new() };
+    let Some(k) = k.parse::<usize>().ok().filter(|&k| k < ROWS.len()) else { return Vec::new() };
+    if k != 8 {
+        return (0..ROWS[k].thread.saturating_sub(1)).map(|i| {
+            let mut m = message(k, mailbox, now);
+            let own = i % 2 == 1;
+            let at = stamp(received(now, k) - chrono::Duration::days(3) - chrono::Duration::hours((10 - i) as i64));
+            m["id"] = json!(format!("{mailbox}-m{}", 200 + k * 10 + i));
+            m["receivedAt"] = json!(at);
+            m["sentAt"] = json!(at);
+            m["keywords"] = json!({"$seen": true});
+            m["hasAttachment"] = json!(false);
+            m["attachments"] = json!([]);
+            if own { m["from"] = json!([{"name": "Robin Ashgrove", "email": "robin@example.com"}]); }
+            m["preview"] = json!(if own { "Thanks, I'll take a look." } else { "Here are my notes from our last discussion." });
+            m
+        }).collect();
+    }
     let base = received(now, 8);
     let rows: [(&str, &str, &str, i64); 5] = [
         ("Lena Sorrel", "lena.sorrel@example.org", "Here is the list for the move. Steps 1 to 3 are on me, 4 and 5 need the old box.", 90),
@@ -209,14 +226,21 @@ pub fn thread_extra(thread_id: &str, now: i64) -> Vec<Value> {
     }).collect()
 }
 
+pub fn replies(mailbox: &str, now: i64) -> impl Iterator<Item = Value> + '_ {
+    (0..ROWS.len()).flat_map(move |i| thread_extra(&format!("{mailbox}-t{i}"), now))
+}
+
 /// The body of one of [`thread_extra`]'s messages (a card of the thread mockup expanded): its list
 /// values with a short text; the one just before the open message is a small HTML page, so a card
 /// shows a page of its own.
 pub fn thread_body(id: &str, now: i64) -> Option<Value> {
     let (mailbox, k) = id.rsplit_once("-m")?;
     let k: usize = k.parse().ok()?;
-    if !(100..105).contains(&k) { return None; }
-    let mut m = thread_extra(&format!("{mailbox}-t8"), now).into_iter().nth(k - 100)?;
+    let mut m = if (100..105).contains(&k) {
+        thread_extra(&format!("{mailbox}-t8"), now).into_iter().nth(k - 100)?
+    } else if k >= 200 {
+        thread_extra(&format!("{mailbox}-t{}", (k - 200) / 10), now).into_iter().nth((k - 200) % 10)?
+    } else { return None };
     let first = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
     let preview = m["preview"].as_str().unwrap_or("").to_string();
     if k == 104 && crate::ui::demo::mockup_html() {

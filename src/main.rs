@@ -110,6 +110,7 @@ mod search_history;
 mod signout;
 mod smart_compose;
 mod trust;
+mod thread_rows;
 mod trustbook;
 mod search_ui;
 mod dnd;
@@ -864,6 +865,9 @@ fn body_html(m: &Value) -> String {
 /// The list query for a folder and/or a search: a search in All inboxes stays within the merged
 /// inboxes (Bulwark searchUnifiedEmails); the Scheduled view lists held sends.
 pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -> Value {
+    if let Some(m) = mailbox.as_deref().filter(|id| unified::parse_row(id).is_some_and(|(_, a, _)| a.is_some())) {
+        return mail::folder_filter(m, text.as_deref());
+    }
     match (mailbox, text) {
         (Some(m), t) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),

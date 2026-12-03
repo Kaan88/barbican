@@ -1,6 +1,4 @@
-# Contacts, list and detail (light): the list pane 320 wide, 48 px rows, the selected row, the
-# editor's accent button absent, the detail's accent Email button.
-# steps unverified: written without running the app (no GUI in the lane that built the screen).
+# Contacts list and detail in light mode, including the lead envelope on the first email row.
 mock = "contacts-list-detail"
 theme = "light"
 demo = "mockups"
@@ -37,3 +35,13 @@ kind = "color"
 at = [1200, 700]
 token = "--page"
 tol = 3
+
+
+[[probe]]
+id = "C6.email-envelope"
+pkg = "C6"
+kind = "ink-width"
+rect = [646, 251, 661, 272]
+delta = 55
+expect = 10
+tol = 2

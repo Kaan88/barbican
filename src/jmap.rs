@@ -33,6 +33,7 @@ pub struct Client {
     /// The server's clock as its last answer's HTTP Date said (unix seconds) and when that was
     /// here, shared with `scoped` clients (`server_now`).
     clock: Arc<std::sync::Mutex<Option<(i64, std::time::Instant)>>>,
+    search_hits: Arc<std::sync::Mutex<SearchHitCache>>,
     // The SMTP submission policy can enforce a smaller limit than JMAP advertises.
     hold_limit: Arc<std::sync::atomic::AtomicU64>,
     // Replaced drafts and rejected send copies still awaiting server cleanup, by account.
@@ -46,6 +47,14 @@ pub struct Client {
 pub type FakeServer = dyn Fn(&Value) -> R<Vec<Value>> + Send + Sync;
 
 type R<T> = Result<T, String>;
+
+struct SearchHits {
+    ids: std::collections::HashSet<String>,
+    complete: bool,
+}
+
+type SearchHitCache = std::collections::VecDeque<((String, String, String), Arc<SearchHits>)>;
+
 
 fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
@@ -287,6 +296,7 @@ impl Client {
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
+            search_hits: Default::default(),
             hold_limit: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             retired_drafts: Default::default(),
             #[cfg(test)]
@@ -308,6 +318,7 @@ impl Client {
             // the role map is per account
             roles: std::sync::Mutex::new(None),
             clock: self.clock.clone(),
+            search_hits: self.search_hits.clone(),
             hold_limit: self.hold_limit.clone(),
             retired_drafts: self.retired_drafts.clone(),
             #[cfg(test)]
@@ -330,6 +341,7 @@ impl Client {
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
+            search_hits: Default::default(),
             hold_limit: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             retired_drafts: Default::default(),
             fake: Some(Arc::new(answer)),
@@ -927,7 +939,7 @@ impl Client {
 
     /// One page of a list. Returns (emails, total, thread sizes by thread id).
     pub fn list(&self, filter: Value, position: usize, limit: usize) -> R<(Vec<Value>, usize, HashMap<String, usize>)> {
-        let p = self.list_page(filter, position, None, limit)?;
+        let p = self.list_page(filter, position, None, limit, false)?;
         Ok((p.emails, p.total, p.threads))
     }
 
@@ -935,26 +947,30 @@ impl Client {
     /// Email/changes, Thread/changes). With `anchor` the page starts right after that message
     /// (RFC 8620 §5.5 anchor/anchorOffset), so mail arriving meanwhile can't shift the page;
     /// an anchor the server no longer finds falls back to `position`.
-    pub fn list_page(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize) -> R<ListPage> {
-        self.list_page_sorted(filter, position, anchor, limit, self.folder_list_sort())
+    pub fn list_page(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> R<ListPage> {
+        self.list_page_sorted(filter, position, anchor, limit, self.folder_list_sort(collapse), collapse)
     }
 
-    fn folder_list_sort(&self) -> Value {
+    fn folder_list_sort(&self, collapse: bool) -> Value {
         let mut sort = list_sort();
+        // For a collapsed query the pin ranks the thread, leaving the newest
+        // message first among its own replies.
+        let property = if collapse { "someInThreadHaveKeyword" } else { "hasKeyword" };
         let account = &self.session["accounts"][&self.account]["accountCapabilities"]["urn:ietf:params:jmap:mail"];
         let server = &self.session["capabilities"]["urn:ietf:params:jmap:mail"];
-        let supported = [account, server].iter().any(|cap| cap["emailQuerySortOptions"].as_array().is_some_and(|opts| opts.iter().any(|v| v == "hasKeyword")));
+        let supported = [account, server].iter().any(|cap| cap["emailQuerySortOptions"].as_array().is_some_and(|opts| opts.iter().any(|v| v == property)));
         if supported {
-            sort.as_array_mut().unwrap().insert(0, json!({"property": "hasKeyword", "keyword": "$pinned", "isAscending": false}));
+            sort.as_array_mut().unwrap().insert(0, json!({"property": property, "keyword": "$pinned", "isAscending": false}));
         }
         sort
     }
 
-    fn list_page_sorted(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize, sort: Value) -> R<ListPage> {
+    fn list_page_sorted(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize, sort: Value, collapse: bool) -> R<ListPage> {
         let mut q = json!({
             "accountId": self.account, "filter": filter.clone(), "sort": sort,
             "position": position, "limit": limit, "calculateTotal": true
         });
+        if collapse { q["collapseThreads"] = json!(true); }
         if let Some(a) = anchor {
             q["anchor"] = json!(a);
             q["anchorOffset"] = json!(1);
@@ -968,9 +984,9 @@ impl Client {
                 ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
                 ["Thread/get", {"accountId": self.account, "ids": []}, "t"]]))?;
             if r[0][0] == "error" {
-                if anchor.is_some() && r[0][1]["type"] == "anchorNotFound" { return self.list_page_sorted(filter, position, None, limit, sort); }
-                if sort[0]["property"] == "hasKeyword" && r[0][1]["type"] == "unsupportedSort" {
-                    return self.list_page_sorted(filter, position, anchor, limit, list_sort());
+                if anchor.is_some() && r[0][1]["type"] == "anchorNotFound" { return self.list_page_sorted(filter, position, None, limit, sort, collapse); }
+                if sort[0]["property"] != "receivedAt" && r[0][1]["type"] == "unsupportedSort" {
+                    return self.list_without_pin_sort(filter, position, anchor, limit, collapse);
                 }
                 return Err(method_error(&r[0][1]));
             }
@@ -981,7 +997,9 @@ impl Client {
             let order: HashMap<&str, usize> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
             emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
             let tids: Vec<Value> = emails.iter().filter_map(|m| m["threadId"].as_str().map(String::from)).collect::<std::collections::BTreeSet<_>>().into_iter().map(Value::from).collect();
-            let threads = thread_sizes(&self.get_all("Thread/get", &self.account, &tids, None)?);
+            let thread_list = self.get_all("Thread/get", &self.account, &tids, None)?;
+            let threads = thread_sizes(&thread_list);
+            if collapse { self.fill_conversations(&self.account, &filter, &mut emails, &thread_list, r[0][1]["queryState"].as_str())?; }
             return Ok(ListPage {
                 emails, total: r[0][1]["total"].as_u64().unwrap_or(0) as usize, threads,
                 query_state: r[0][1]["queryState"].as_str().map(String::from),
@@ -1003,18 +1021,23 @@ impl Client {
             }, "2"]
         ]))?;
         if r[0][0] == "error" && anchor.is_some() && r[0][1]["type"] == "anchorNotFound" {
-            return self.list_page_sorted(filter, position, None, limit, sort);
+            return self.list_page_sorted(filter, position, None, limit, sort, collapse);
         }
-        if r[0][0] == "error" && r[0][1]["type"] == "unsupportedSort" && sort[0]["property"] == "hasKeyword" {
-            return self.list_page_sorted(filter, position, anchor, limit, list_sort());
+        if r[0][0] == "error" && r[0][1]["type"] == "unsupportedSort" && sort[0]["property"] != "receivedAt" {
+            return self.list_without_pin_sort(filter, position, anchor, limit, collapse);
         }
         if let Some(err) = r.iter().find(|x| x[0] == "error") { return Err(method_error(&err[1])); }
         let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
+        let ids = r[0][1]["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, id)| Some((id.as_str()?, i))).collect();
+        emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
         for m in &mut emails { self.annotate_sender(m, false); }
+        let threads = r[2][1]["list"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if collapse { self.fill_conversations(&self.account, &filter, &mut emails, threads, r[0][1]["queryState"].as_str())?; }
         Ok(ListPage {
             total: r[0][1]["total"].as_u64().unwrap_or(0) as usize,
             emails,
-            threads: thread_sizes(r[2][1]["list"].as_array().map(|v| v.as_slice()).unwrap_or(&[])),
+            threads: thread_sizes(threads),
             query_state: r[0][1]["queryState"].as_str().map(String::from),
             email_state: r[1][1]["state"].as_str().map(String::from),
             thread_state: r[2][1]["state"].as_str().map(String::from),
@@ -1022,21 +1045,151 @@ impl Client {
         })
     }
 
+    fn list_without_pin_sort(&self, filter: Value, pos: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> R<ListPage> {
+        let mut page = self.list_page_sorted(filter, pos, anchor, limit, list_sort(), collapse)?;
+        // This state belongs to the fallback sort, so don't feed it to the
+        // preferred sort's queryChanges.
+        page.can_calculate_changes = false;
+        Ok(page)
+    }
+
+    /// Fetch the other messages of the returned threads, then intersect them with
+    /// the view's filter. Bodies and search snippets still belong to the representative.
+    /// Fetch a bounded set of recent members. Full membership is resolved on demand
+    /// before a conversation-wide action. Thread/get still supplies the full count.
+    pub fn fill_conversations(&self, account: &str, filter: &Value, rows: &mut [Value], threads: &[Value], state: Option<&str>) -> R<()> {
+        const RECENT: usize = crate::thread_rows::HYDRATION_LIMIT;
+        let leads: std::collections::HashSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        let mut ids = std::collections::BTreeSet::new();
+        let mut partial = std::collections::HashSet::new();
+        for thread in threads {
+            let Some(all) = thread["emailIds"].as_array() else { continue };
+            let others = all.iter().rev().filter_map(Value::as_str).filter(|id| !leads.contains(id));
+            ids.extend(others.take(RECENT - 1));
+            if all.len() > RECENT {
+                if let Some(key) = thread["id"].as_str() { partial.insert(key.to_string()); }
+            }
+        }
+        let ids: Vec<_> = ids.into_iter().map(Value::from).collect();
+        let props = email_list_properties();
+        let others = self.get_all("Email/get", account, &ids, Some(&props))?;
+        let hits = if others.iter().any(|m| crate::thread_rows::matches(filter, m).is_none()) {
+            Some(self.conversation_hits(account, filter, state)?)
+        } else { None };
+        let mut groups = HashMap::<String, Vec<Value>>::new();
+        for m in others {
+            let Some(t) = m["threadId"].as_str() else { continue; };
+            let includes = crate::thread_rows::matches(filter, &m).unwrap_or_else(|| {
+                let h = hits.as_ref().unwrap();
+                let matches = m["id"].as_str().is_some_and(|id| h.ids.contains(id));
+                if !matches && !h.complete { partial.insert(t.to_string()); }
+                matches
+            });
+            if includes { groups.entry(t.to_string()).or_default().push(m); }
+        }
+        let login = crate::unified::login_of(self);
+        let me = if login.contains('@') { login.as_str() } else { self.session["username"].as_str().unwrap_or(&self.username) };
+        for row in rows {
+            let key = row["threadId"].as_str().unwrap_or("").to_string();
+            let members = groups.remove(&key).unwrap_or_default();
+            crate::thread_rows::attach(row, members, me);
+            if partial.contains(&key) { row["__threadPartial"] = json!(true); }
+            else if let Some(obj) = row.as_object_mut() { obj.remove("__threadPartial"); }
+        }
+        Ok(())
+    }
+
+    fn conversation_hits(&self, account: &str, filter: &Value, state: Option<&str>) -> R<Arc<SearchHits>> {
+        const LIMIT: usize = 4096;
+        const CACHE_SIZE: usize = 8;
+        if state.is_none() { return self.bounded_hits(account, filter, LIMIT).map(Arc::new); }
+        let key = (self.key_for(account), filter.to_string(), state.unwrap_or("").to_string());
+        // Serialize a cache miss so prefetch, push and paging cannot all scan the
+        // same result for the same account and state.
+        let mut cache = self.search_hits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = cache.iter().position(|(k, _)| k == &key) {
+            let entry = cache.remove(i).unwrap();
+            let value = entry.1.clone();
+            cache.push_front(entry);
+            return Ok(value);
+        }
+        let value = Arc::new(self.bounded_hits(account, filter, LIMIT)?);
+        cache.push_front((key, value.clone()));
+        cache.truncate(CACHE_SIZE);
+        Ok(value)
+    }
+
+    fn bounded_hits(&self, account: &str, filter: &Value, cap: usize) -> R<SearchHits> {
+        let mut ids = std::collections::HashSet::new();
+        let mut position = 0;
+        let mut state = None;
+        while position < cap {
+            let r = self.call(json!([["Email/query", {"accountId": account, "filter": filter,
+                "sort": list_sort(), "position": position, "limit": (cap - position).min(1024), "calculateTotal": true}, "hits"]]))?;
+            let p = r.first().map(|r| &r[1]).ok_or("The server did not return search results.")?;
+            let now = p["queryState"].as_str().unwrap_or("");
+            if state.as_deref().is_some_and(|old| old != now) { return Ok(SearchHits { ids, complete: false }); }
+            state = Some(now.to_string());
+            let page = p["ids"].as_array().ok_or("The server did not return search ids.")?;
+            position += page.len();
+            ids.extend(page.iter().filter_map(Value::as_str).map(String::from));
+            if page.is_empty() || p["total"].as_u64().is_some_and(|n| position as u64 >= n) {
+                return Ok(SearchHits { ids, complete: true });
+            }
+        }
+        Ok(SearchHits { ids, complete: false })
+    }
+
+    /// Resolve an incomplete row on user action. Stalwart can scope full-text to
+    /// the thread. Other servers use Thread/get and the ordinary search cap.
+    pub fn complete_conversation(&self, filter: &Value, thread: &str) -> R<Vec<Value>> {
+        const ACTION_LIMIT: usize = 16_384;
+        let real_ids = if self.is_stalwart() {
+            let scoped = json!({"operator": "AND", "conditions": [filter, {"inThread": thread}]});
+            match self.bounded_hits(&self.account, &scoped, ACTION_LIMIT) {
+                Ok(hits) if hits.complete => Some(hits.ids.into_iter().map(Value::from).collect::<Vec<_>>()),
+                Ok(_) => return Err("This conversation has too many matching messages for one action.".into()),
+                Err(_) => None,
+            }
+        } else { None };
+        let exact = real_ids.is_some();
+        let ids = match real_ids {
+            Some(ids) => ids,
+            None => {
+                let threads = self.get_all("Thread/get", &self.account, &[json!(thread)], None)?;
+                threads.first().and_then(|t| t["emailIds"].as_array().cloned()).unwrap_or_default()
+            }
+        };
+        if ids.len() > ACTION_LIMIT { return Err("This conversation has too many messages for one action.".into()); }
+        let rows = self.get_all("Email/get", &self.account, &ids, Some(&email_list_properties()))?;
+        if exact { return Ok(rows.into_iter().filter(|m| m["threadId"] == thread).collect()); }
+        let hits = if rows.iter().any(|m| crate::thread_rows::matches(filter, m).is_none()) {
+            let hits = self.bounded_hits(&self.account, filter, ACTION_LIMIT)?;
+            if !hits.complete { return Err("This search is too broad to resolve all conversation members. Narrow the search first.".into()); }
+            Some(hits.ids)
+        } else { None };
+        Ok(rows.into_iter().filter(|m| crate::thread_rows::matches(filter, m).unwrap_or_else(|| {
+            m["id"].as_str().is_some_and(|id| hits.as_ref().is_some_and(|h| h.contains(id)))
+        })).collect())
+    }
+
     /// What changed in a list since its states, in one request (RFC 8620 §5.2/§5.6):
     /// Email/changes (messages updated in place), Email/queryChanges (membership and position),
     /// Thread/changes (conversation sizes), and the Email/get / Thread/get of what moved.
     /// `Ok(None)`: no delta possible (cannotCalculateChanges, tooManyChanges, a state that went
     /// backwards, too many changes): re-query the list instead.
-    pub fn list_delta(&self, filter: &Value, query_state: &str, email_state: &str, thread_state: &str) -> R<Option<ListDelta>> {
+    pub fn list_delta(&self, filter: &Value, query_state: &str, email_state: &str, thread_state: &str, collapse: bool, loaded: &[Value]) -> R<Option<ListDelta>> {
         const MAX: usize = 256;
         if self.max_calls() < 7 { return Ok(None); }
         let max = MAX.min(self.max_get());
         let acc = &self.account;
         let props = email_list_properties();
+        let mut query = json!({"accountId": acc, "filter": filter, "sort": self.folder_list_sort(collapse),
+            "sinceQueryState": query_state, "calculateTotal": true});
+        if collapse { query["collapseThreads"] = json!(true); }
         let r = self.request(json!([
             ["Email/changes", {"accountId": acc, "sinceState": email_state, "maxChanges": max}, "c"],
-            ["Email/queryChanges", {"accountId": acc, "filter": filter, "sort": self.folder_list_sort(),
-                "sinceQueryState": query_state, "calculateTotal": true}, "q"],
+            ["Email/queryChanges", query, "q"],
             ["Email/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "Email/queryChanges", "path": "/added/*/id"}, "properties": props}, "a"],
             ["Email/get", {"accountId": acc, "#ids": {"resultOf": "c", "name": "Email/changes", "path": "/updated"}, "properties": props}, "u"],
             ["Thread/changes", {"accountId": acc, "sinceState": thread_state, "maxChanges": max}, "tc"],
@@ -1061,7 +1214,7 @@ impl Client {
         }
         let mut threads = thread_sizes(r[5][1]["list"].as_array().map(|v| v.as_slice()).unwrap_or(&[]));
         threads.extend(thread_sizes(r[6][1]["list"].as_array().map(|v| v.as_slice()).unwrap_or(&[])));
-        Ok(Some(ListDelta {
+        let mut delta = ListDelta {
             removed: qc["removed"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             added: qc["added"].as_array().map(|a| a.iter().filter_map(|x| Some((x["id"].as_str()?.to_string(), x["index"].as_u64()? as usize))).collect()).unwrap_or_default(),
             emails,
@@ -1071,7 +1224,32 @@ impl Client {
             query_state: new_query_state.to_string(),
             email_state: ec.new_state,
             thread_state: tc.new_state,
-        }))
+        };
+        if collapse {
+            let mut rows = loaded.to_vec();
+            let mut total = loaded.len();
+            apply_list_delta(&mut rows, &mut total, &mut HashMap::new(), &delta);
+            if rows.len() < loaded.len().min(total) { return Ok(None); }
+            // A keyword or mailbox change to an older reply may leave the query id
+            // unchanged. Refresh those threads too, and leave unrelated cached rows alone.
+            let created: Vec<_> = ec.created.iter().filter(|id| !delta.emails.contains_key(*id)).cloned().map(Value::from).collect();
+            let created = self.get_all("Email/get", acc, &created, Some(&json!(["id", "threadId"])))?;
+            let touched: std::collections::HashSet<_> = delta.emails.values().chain(&created).filter_map(crate::thread_rows::key)
+                .chain(delta.threads.keys().map(String::as_str)).collect();
+            let destroyed: std::collections::HashSet<_> = ec.destroyed.iter().map(String::as_str).collect();
+            rows.retain(|m| !crate::thread_rows::is_conversation(m)
+                || crate::thread_rows::key(m).is_some_and(|t| touched.contains(t))
+                || crate::thread_rows::members(m).any(|m| m["id"].as_str().is_some_and(|id| destroyed.contains(id))));
+            let ids: Vec<_> = rows.iter().filter_map(|m| m["threadId"].as_str()).collect::<std::collections::BTreeSet<_>>()
+                .into_iter().map(Value::from).collect();
+            let threads = self.get_all("Thread/get", acc, &ids, None)?;
+            self.fill_conversations(acc, filter, &mut rows, &threads, Some(new_query_state))?;
+            delta.threads.extend(thread_sizes(&threads));
+            for row in rows {
+                if let Some(id) = row["id"].as_str() { delta.emails.insert(id.to_string(), row); }
+            }
+        }
+        Ok(Some(delta))
     }
 
     /// Legacy helper: first page of a folder or a text search.
@@ -1176,12 +1354,42 @@ impl Client {
         self.update("Email/set", &self.account, ids.iter().map(|i| (i.clone(), json!({ key.clone(): v.clone() }))).collect())
     }
 
+    /// Write independent messages in bounded batches and retain each refusal.
+    pub fn email_set_report(&self, updates: &[(String, Value)], destroys: &[String]) -> Vec<(String, String)> {
+        let mut failure = Vec::new();
+        let work: Vec<_> = updates.iter().map(|(id, value)| (id, Some(value))).chain(destroys.iter().map(|id| (id, None))).collect();
+        for batch in work.chunks(self.max_set()) {
+            let update: Map<String, Value> = batch.iter().filter_map(|(id, patch)| Some(((*id).clone(), (*patch)?.clone()))).collect();
+            let destroy: Vec<_> = batch.iter().filter_map(|(id, patch)| patch.is_none().then_some(*id)).collect();
+            let reply = self.call(json!([["Email/set", {"accountId": self.account, "update": update, "destroy": destroy}, "set"]]));
+            match reply {
+                Ok(reply) => {
+                    let reply = &reply[0][1];
+                    for (id, patch) in batch {
+                        let bad = if patch.is_some() { "notUpdated" } else { "notDestroyed" };
+                        let ok = if patch.is_some() { reply["updated"].get(id.as_str()).is_some() }
+                            else { reply["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|value| value == id.as_str())) };
+                        if let Some(err) = reply[bad].get(id.as_str()) { failure.push(((*id).clone(), set_error(err))); }
+                        else if !ok { failure.push(((*id).clone(), "The server did not confirm the change.".into())); }
+                    }
+                }
+                Err(error) => failure.extend(batch.iter().map(|(id, _)| ((*id).clone(), error.clone()))),
+            }
+        }
+        failure
+    }
+
     /// Move: replace all mailboxes with `target`.
     pub fn move_to(&self, ids: &[String], target: &str) -> R<(usize, Vec<String>)> {
         self.update("Email/set", &self.account, ids.iter().map(|i| (i.clone(), json!({"mailboxIds": { target: true }}))).collect())
     }
 
     pub fn move_to_role(&self, ids: &[String], role: &str) -> R<(usize, Vec<String>)> {
+        let t = self.move_destination(role)?;
+        self.move_to(ids, &t)
+    }
+
+    pub fn move_destination(&self, role: &str) -> R<String> {
         let roles = self.role_ids()?;
         let t = match roles.get(role) {
             Some(t) => t.clone(),
@@ -1194,7 +1402,7 @@ impl Client {
             }
             None => return Err(format!("This account has no {role} folder.")),
         };
-        self.move_to(ids, &t)
+        Ok(t)
     }
 
     /// Longest server-side hold in seconds: the submission account capability `maxDelayedSend`
@@ -2554,6 +2762,44 @@ pub fn changed_types(change: &Value, account: &str) -> HashMap<String, String> {
     change["changed"][account].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default()
 }
 
+#[cfg(test)]
+#[test]
+fn list_query_and_changes_use_the_same_collapse_sort_and_filter() {
+    for collapse in [false, true] {
+        let filter = json!({"inMailbox": "inbox", "notKeyword": "$seen"});
+        let filter_in = filter.clone();
+        let c = Client::fake("https://example.test", "a", &[], move |args| {
+            Ok(args.as_array().unwrap().iter().map(|call| {
+                let method = call[0].as_str().unwrap();
+                let args = &call[1];
+                let response = match method {
+                    "Email/query" | "Email/queryChanges" => {
+                        assert_eq!(args["filter"], filter_in);
+                        assert_eq!(args["sort"], list_sort());
+                        assert_eq!(args["collapseThreads"].as_bool().unwrap_or(false), collapse);
+                        if method == "Email/query" {
+                            assert_eq!(args["anchor"], "last");
+                            assert_eq!(args["anchorOffset"], 1);
+                            assert!(args.get("position").is_none());
+                            json!({"ids": [], "total": 0, "queryState": "q", "canCalculateChanges": true})
+                        } else {
+                            assert_eq!(args["sinceQueryState"], "q");
+                            json!({"removed": [], "added": [], "total": 0, "newQueryState": "q"})
+                        }
+                    }
+                    "Email/changes" | "Thread/changes" => json!({"oldState": args["sinceState"], "newState": args["sinceState"],
+                        "created": [], "updated": [], "destroyed": [], "hasMoreChanges": false}),
+                    _ => json!({"list": [], "state": "s"}),
+                };
+                json!([method, response, call[2]])
+            }).collect())
+        });
+        let page = c.list_page(filter.clone(), 1, Some("last"), 50, collapse).unwrap();
+        assert_eq!(page.query_state.as_deref(), Some("q"));
+        assert!(c.list_delta(&filter, "q", "s", "s", collapse, &[]).unwrap().is_some());
+    }
+}
+
 /// Percent-encode a URI template value (RFC 6570 level 1, as RFC 8620 §6.2 asks).
 pub fn pct(s: &str) -> String {
     s.bytes().map(|b| match b {
@@ -2569,6 +2815,10 @@ pub fn valid_keyword(k: &str) -> bool {
 
 /// The patch path of a keyword (RFC 8620 §5.3: a JSON Pointer, `~` and `/` escaped); keywords
 /// are case-insensitive and sent lower-case.
+pub fn mailbox_path(id: &str) -> String {
+    format!("mailboxIds/{}", id.replace('~', "~0").replace('/', "~1"))
+}
+
 pub fn keyword_path(k: &str) -> String {
     format!("keywords/{}", k.to_lowercase().replace('~', "~0").replace('/', "~1"))
 }
