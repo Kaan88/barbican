@@ -266,10 +266,12 @@ pub fn cancel_area<M: 'static>(cx: &mut Cx<'_, M>, ta: &mut mdshared_ui::textare
 mod tests {
     use super::*;
 
-    /// Every one-line field the app makes undoes and redoes (Ctrl+Z, Ctrl+Y): a `FramedField::new()`
-    /// or `TextField::new()` in the sources turns undo on in the same statement (`with_undo()`,
-    /// `set_undo(true)`, within its next two lines), unless the line says `// no undo:` with why.
-    /// Secret fields record nothing anyway (the toolkit's rule), so they need no exception.
+    /// Every one-line field the app makes undoes and redoes (Ctrl+Z, Ctrl+Y): a `FramedField::new()`,
+    /// `FramedField::default()` or `TextField::new()` in the sources turns undo on in the statement
+    /// that makes it (`.with_undo()` or `.set_undo(true)` before the statement ends), or, when that
+    /// statement binds it (`let f = TextField::new();`), in the very next one (`f.set_undo(true);`).
+    /// Comments and string literals do not count. A line that says `// no undo:` with why is let
+    /// through. Secret fields record nothing anyway (the toolkit's rule), so they need no exception.
     #[test]
     fn every_one_line_field_has_undo() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -283,17 +285,108 @@ mod tests {
         let mut missing = Vec::new();
         for f in files {
             let text = std::fs::read_to_string(&f).unwrap();
+            let code = code_only(&text);
             let lines: Vec<&str> = text.lines().collect();
-            for (i, l) in lines.iter().enumerate() {
-                let code = l.split("//").next().unwrap_or("");
-                if !(code.contains("FramedField::new()") || code.contains("TextField::new()")) || l.contains("// no undo:") { continue; }
-                let near = lines[i..(i + 3).min(lines.len())].join(" ");
-                if !(near.contains("with_undo()") || near.contains("set_undo(true)")) {
-                    missing.push(format!("{}:{}", f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap_or(&f).display(), i + 1));
+            for made in ["FramedField::new()", "FramedField::default()", "TextField::new()"] {
+                let mut from = 0;
+                while let Some(at) = code[from..].find(made).map(|i| i + from) {
+                    from = at + made.len();
+                    // a path that only ends in the name (`my::TextField::new()` is still one; `XTextField` is not)
+                    if code[..at].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_') { continue; }
+                    let line = code[..at].matches('\n').count();
+                    if lines.get(line).is_some_and(|l| l.contains("// no undo:")) { continue; }
+                    if !field_has_undo(&code, at) { missing.push(format!("{}:{}", f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap_or(&f).display(), line + 1)); }
                 }
             }
         }
         assert!(missing.is_empty(), "one-line fields without undo: {missing:?}");
+    }
+
+    /// `text` with comments and the insides of string and char literals blanked (newlines kept, so
+    /// offsets and line numbers stay).
+    fn code_only(text: &str) -> String {
+        let b: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+        while i < b.len() {
+            let c = b[i];
+            if c == '/' && b.get(i + 1) == Some(&'/') {
+                while i < b.len() && b[i] != '\n' { out.push(' '); i += 1; }
+            } else if c == '/' && b.get(i + 1) == Some(&'*') {
+                let mut depth = 0;
+                while i < b.len() {
+                    if b[i] == '/' && b.get(i + 1) == Some(&'*') { depth += 1; out.push_str("  "); i += 2; continue; }
+                    if b[i] == '*' && b.get(i + 1) == Some(&'/') { depth -= 1; out.push_str("  "); i += 2; if depth == 0 { break } continue; }
+                    out.push(blank(b[i])); i += 1;
+                }
+            } else if c == 'r' && (b.get(i + 1) == Some(&'#') || b.get(i + 1) == Some(&'"')) && !(i > 0 && (b[i - 1].is_alphanumeric() || b[i - 1] == '_')) {
+                // a raw string: r"..", r#".."#, r##".."##
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while b.get(j) == Some(&'#') { hashes += 1; j += 1; }
+                if b.get(j) != Some(&'"') { out.push(c); i += 1; continue; }
+                for _ in i..=j { out.push(' '); }
+                i = j + 1;
+                while i < b.len() {
+                    if b[i] == '"' && (0..hashes).all(|k| b.get(i + 1 + k) == Some(&'#')) { for _ in 0..=hashes { out.push(' '); } i += 1 + hashes; break; }
+                    out.push(blank(b[i])); i += 1;
+                }
+            } else if c == '"' {
+                out.push(' '); i += 1;
+                while i < b.len() && b[i] != '"' { if b[i] == '\\' { out.push(' '); i += 1; } if i < b.len() { out.push(blank(b[i])); i += 1; } }
+                out.push(' '); i += 1;
+            } else if c == '\'' && (b.get(i + 2) == Some(&'\'') || (b.get(i + 1) == Some(&'\\') && b[i + 2..].iter().take(10).any(|x| *x == '\''))) {
+                // a char literal ('"', '\'', '\u{1f}'); a lifetime ('a) stays
+                out.push(' '); i += 1;
+                while i < b.len() && b[i] != '\'' { if b[i] == '\\' { out.push(' '); i += 1; } if i < b.len() { out.push(' '); i += 1; } }
+                out.push(' '); i += 1;
+            } else { out.push(c); i += 1; }
+        }
+        out
+    }
+
+    /// Whether the field made at `at` in `code` (`code_only`) turns undo on in its own statement,
+    /// or (bound by `let`) in the next one.
+    fn field_has_undo(code: &str, at: usize) -> bool {
+        let b = code.as_bytes();
+        let (mut depth, mut end) = (0i32, at);
+        while end < b.len() {
+            match b[end] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => { if depth == 0 { break } depth -= 1; }
+                b';' | b',' if depth == 0 => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        let stmt = &code[at..end];
+        if stmt.contains(".with_undo()") || stmt.contains(".set_undo(true)") { return true; }
+        // `let [mut] name = ...::new();` then `name.set_undo(true);`
+        if b.get(end) != Some(&b';') { return false; }
+        let before = code[..at].trim_end();
+        let Some(lhs) = before.strip_suffix('=') else { return false };
+        let lhs = lhs.trim_end();
+        let name: String = lhs.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        let head = lhs[..lhs.len() - name.len()].trim_end();
+        if name.is_empty() || !(head.ends_with("let") || head.ends_with("let mut")) { return false; }
+        code[end + 1..].trim_start().starts_with(&format!("{name}.set_undo(true);"))
+    }
+
+    /// The guard reads statements, not lines: undo turned on after the statement ends, in a
+    /// comment or in a string does not count, `FramedField::default()` counts.
+    #[test]
+    fn the_undo_guard_reads_whole_statements() {
+        let has = |src: &str| { let c = code_only(src); let at = c.find("Field::").map(|i| c[..i].rfind(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(0, |j| j + 1)).unwrap(); field_has_undo(&c, at) };
+        assert!(has("let f = FramedField::new().with_undo().with_placeholder(\"x\");"));
+        assert!(has("let f = FramedField::new()\n    .with_placeholder(\"x\")\n    .with_undo();"));
+        assert!(has("let mut f = TextField::new(); f.set_undo(true);"));
+        assert!(has("Sheet { filter: { let mut f = TextField::new(); f.set_undo(true); f }, x: 1 }"));
+        assert!(!has("let f = FramedField::new(); let g = 1; f.set_undo(true);"), "not the next statement");
+        assert!(!has("let f = FramedField::new(); // .with_undo()"), "a comment");
+        assert!(!has("let f = FramedField::new().with_placeholder(\".with_undo()\");"), "a string");
+        assert!(!has("let f = FramedField::default();\nlet g = FramedField::new().with_undo();"), "the next field's undo is not this one's");
+        assert!(!has("S { a: FramedField::new(), b: FramedField::new().with_undo() }"), "the next field in a struct literal");
     }
 
     #[test]

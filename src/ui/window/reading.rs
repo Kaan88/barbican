@@ -90,6 +90,9 @@ pub enum Purpose { Cover, Shot }
 /// The reader's U5 state in the window.
 #[derive(Default)]
 pub struct Rx {
+    /// The list row the shown message (`msg`) was shown for: its page's reports and menus are of
+    /// that row only (`body_ctx::page_is_open`).
+    pub shown_row: Option<String>,
     /// Undo entries the last Ctrl+Z refused (a login not connected) and when: a second Ctrl+Z
     /// moments later skips them to the next one (`undoing::undo_pick`).
     pub undo_skip: (Vec<u64>, Option<std::time::Instant>),
@@ -255,6 +258,7 @@ impl Shell {
         crate::set_current(None, None);
         crate::reader::detach();
         self.rx.msg = None;
+        self.rx.shown_row = None;
         self.rx.closed.clear();
         self.risky_close();
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
@@ -361,6 +365,7 @@ impl Shell {
         let has_html = prepared.html.is_some();
         crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
         self.rx.msg = Some(m.clone());
+        self.rx.shown_row = Some(id.to_string());
         self.rx.closed.clear();
         self.risky_close();
         // a line about the message before (a refused link, an action) goes with it; the note that
