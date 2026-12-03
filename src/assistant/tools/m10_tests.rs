@@ -167,6 +167,12 @@ fn routing_and_back_referenced_writes_require_danger_approval_in_automatic() {
 fn automatic_requires_approval_for_folder_changes_and_case_varied_methods() {
     let reference = json!({"resultOf":"q", "name":"Core/echo", "path":"/value"});
     for (name, args) in [
+        ("eMaIl/SeT", json!({"create":{"new":{"mailboxIds":{"destination":true}}}})),
+        ("EMAIL/COPY", json!({"create":{"copy":{"id":"M1","mailboxIds":{"destination":true}}}})),
+        ("Email/set", json!({"#create":reference})),
+        ("Email/copy", json!({"#create":reference,"onSuccessDestroyOriginal":false})),
+        ("Email/set", json!({"#create":null})),
+        ("Email/copy", json!({"#create":{}})),
         ("EMAIL/SET", json!({"update":{"m":{"mailboxIds":{"destination":true}}}})),
         ("Email/set", json!({"update":{"m":{"mailboxIds/original":null, "mailboxIds/destination":true}}})),
         ("Email/set", json!({"update":{"m":{"#mailboxIds":reference}}})),
@@ -193,6 +199,9 @@ fn automatic_requires_approval_for_folder_changes_and_case_varied_methods() {
     }
     for name in ["EMAIL/GET", "Mailbox/QUERYCHANGES", "ParticipantIdentity/GET", "CalendarEvent/GETAvailability"] {
         assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name}]})), Risk::Read);
+    }
+    for name in ["Email/set", "Email/copy"] {
+        assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name,"args":{"create":{}}}]})), Risk::Change);
     }
     for (name, patch) in [("Email/set", json!({"keywords/$seen":true})), ("Mailbox/set", json!({"name":"Renamed"}))] {
         assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name,"args":{"update":{"id":patch}}}]})), Risk::Change);

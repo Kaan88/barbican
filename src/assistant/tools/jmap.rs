@@ -173,6 +173,9 @@ fn routing(call: &Value) -> Option<&'static str> {
     let method = method.to_ascii_lowercase();
     match kind.as_str() {
         kind if kind.ends_with("identity") => Some("Changes where your mail goes or where recipients reply."),
+        "email" if matches!(method.as_str(), "set" | "copy") && any_key(&call["args"], &|key, value, reference| {
+            key == "create" && (reference || value.as_object().is_some_and(|items| !items.is_empty()))
+        }) => Some("Adds messages to a mailbox."),
         "email" if method == "set" && update_has(call, &["mailboxids"]) => Some("Changes which folders show your mail."),
         "mailbox" if method == "set" && update_has(call, &["parentid", "role"]) => Some("Changes a folder's position or its role in handling mail."),
         "sievescript" => Some("Changes mail filtering and can change where your mail goes."),
