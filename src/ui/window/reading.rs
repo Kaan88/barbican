@@ -1064,7 +1064,7 @@ impl Shell {
         if !copies.is_empty() {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
-        let tags = self.tag_rows(ids);
+        let tags = self.tag_rows(ids, from_list);
         Some(items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
@@ -1120,7 +1120,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
-        let tags = self.tag_rows(&ids);
+        let tags = self.tag_rows(&ids, false);
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
@@ -1159,8 +1159,7 @@ impl Shell {
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
     pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
-        let tag_ids = if from_list { mail::action_ids(&ids) } else { ids.clone() };
-        let items = self.tag_rows(&tag_ids);
+        let items = self.tag_rows(&ids, from_list);
         if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
         let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
@@ -1175,11 +1174,11 @@ impl Shell {
     /// The tag flyout's rows for `ids`: a tick row per tag that keeps the menu open, its colour dot
     /// and number key, checked where the first message has the tag; then Create tag and Manage
     /// tags. The tag button's menu and the message menu's Tag submenu alike.
-    pub(super) fn tag_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
+    pub(super) fn tag_rows(&self, ids: &[String], from_list: bool) -> Vec<MarkedItem<Pick>> {
         // the list's copy, or the open message when it is that one (not in the list's copy)
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
         let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
-            let on = first.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, &format!("$label:{}", t.id)));
+            let on = menu_has_tag(first.as_ref(), &t.id, from_list);
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
             if i < 9 { it = it.hint((i + 1).to_string()); }
@@ -1228,7 +1227,8 @@ impl Shell {
     pub(super) fn sync_tag_rows(&mut self) {
         let first = menu_message(&self.rx.menu_for, |i| mail::email(i), self.rx.msg.as_deref());
         let Some(m) = self.menu.as_mut() else { return };
-        m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| has_tag(first.as_ref(), tag)));
+        let from_list = self.rx.menu_expand;
+        m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| menu_has_tag(first.as_ref(), tag, from_list)));
     }
 
     /// A mail command chosen from a menu.
@@ -2120,6 +2120,14 @@ fn tag_of(id: &Pick) -> Option<String> {
 
 /// Whether the message `m` has tag `tag` (its `$label:` keyword).
 fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
+
+fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
+    if from_list {
+        message.is_some_and(|m| crate::thread_rows::any_keyword(m, &format!("$label:{tag}")))
+    } else {
+        has_tag(message, tag)
+    }
+}
 
 /// What a press on a tag row does, by its tick: untag a ticked tag, tag an unticked one.
 fn tag_press(it: &Item<Pick>) -> Option<String> {

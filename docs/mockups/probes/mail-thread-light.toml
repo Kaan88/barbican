@@ -6,7 +6,10 @@ steps = ['shell ?? "list_total":12', "settings open", "settings tab reading", "s
          "settings close", 'shell ?? "list_total":23', "settings open", "settings tab reading",
          "settings set disableThreading on", "settings close", 'shell ?? "list_total":12',
          "open 8", "sleep 1.5", 'list-rows ?? "sender":"Lena Sorrel, Corin Vale","threads":6', 'reader ?? -m104',
-         "act-row delete", "drag-state ?? conversations: Some(1)", "fask yes",
+         "reader-tool delete ?? delete a0-inbox-m8 ok", 'shell ?? "list_total":12', "undo ?? undo delete a0-inbox-m8",
+         "open 8", "sleep 1.5", "web-key s|!", "reader ?? spam a0-inbox-m8 ok",
+         'shell ?? "list_total":12', "undo ?? undo spam a0-inbox-m8",
+         "open 8", "sleep 1.5", "act-row delete", "drag-state ?? Move this conversation to Trash?", "fask yes",
          'shell ?? "list_total":11', 'undo list ?? "stack":1', "undo",
          'shell ?? "list_total":12', "open 8", "sleep 1.5", 'reader ?? -m104']
 

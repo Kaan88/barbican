@@ -569,8 +569,9 @@ impl Shell {
                     None => format!("{} messages", ids.len()),
                 };
                 if !permanent.is_empty() && permanent.len() != ids.len() {
-                    (format!("Delete {} for good and move {} to Trash?", permanent.len(), ids.len() - permanent.len()),
-                        "Messages deleted for good cannot be restored.".into(), "Delete messages")
+                    (format!("Delete {what}?"),
+                        format!("Messages deleted for good cannot be restored. {} will be deleted for good and {} moved to Trash.",
+                            permanent.len(), ids.len() - permanent.len()), "Delete messages")
                 } else if !permanent.is_empty() {
                     (format!("Delete {what} for good?"), "This cannot be undone.".into(), "Delete for good")
                 } else if action == "archive" {
@@ -1088,7 +1089,8 @@ impl Shell {
             },
             _ => json!({"dragging": self.fm.drag.is_dragging() || self.fm.reorder.is_dragging(), "target": format!("{:?}", self.fm.drag.target()),
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
-                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus))}).to_string(),
+                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
+                "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0)}).to_string(),
         }
     }
 }

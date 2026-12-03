@@ -822,10 +822,12 @@ fn build_rows(st: &ListState, p: &crate::settings::Settings) -> Vec<Mail> {
     let ctx = RowCtx::new(p, st);
     if st.collapse {
         // Keep the server's query order for anchors and delta indexes. Pins
-        // still lead each loaded section on servers without the thread sort.
+        // still lead each displayed page on servers without the thread sort.
         let mut ordered: Vec<_> = st.emails.iter().collect();
         let (unread, rest) = ordered.split_at_mut(st.section.min(st.emails.len()));
-        for group in [unread, rest] { group.sort_by_key(|m| !crate::thread_rows::any_keyword(m, "$pinned")); }
+        for group in std::iter::once(unread).chain(rest.chunks_mut(ctx.lp.per_page)) {
+            group.sort_by_key(|m| !crate::thread_rows::any_keyword(m, "$pinned"));
+        }
         return render_rows(st, ordered.into_iter(), 0, String::new(), &ctx);
     }
     build_rows_from(st, 0, String::new(), &ctx)
@@ -2313,7 +2315,7 @@ fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
             }
             if *i == usize::MAX { continue; }
             let at = (*i).min(l.emails.len());
-            if at < l.section { l.section += 1; }
+            if at < l.section || (l.unread_first.is_some() && m["__unreadSection"] == true) { l.section += 1; }
             let mut m = m.clone();
             // marks or tags that failed while the row was out: the server's values
             if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
@@ -3230,6 +3232,63 @@ mod tests {
         check_paths("unified-tint", unified, &settings(&[("tintListRowsByAccount", json!("tint"))]));
     }
 
+    #[test]
+    fn card_delete_promotes_a_sibling_without_shrinking_the_unread_section() {
+        let mut first = rich("top", "Alice", "2026-12-03T10:02:00Z", false, false, None);
+        let sibling = rich("sibling", "Bob", "2026-12-03T10:01:00Z", false, false, None);
+        first["__unreadSection"] = json!(true);
+        crate::thread_rows::attach(&mut first, vec![sibling], "");
+        let mut state = list_state(vec![first, rich("read", "Carol", "2026-12-03T10:00:00Z", true, false, None)]);
+        state.total = 2;
+        state.section = 1;
+        state.checked.insert("top".into());
+        LIST.with(|l| *l.borrow_mut() = state);
+        remove_local(&["top".into()]);
+        LIST.with(|l| {
+            let state = l.borrow();
+            assert_eq!((state.section, state.total), (1, 2));
+            assert_eq!(state.emails[0]["id"], "sibling");
+            assert_eq!(state.emails[0]["__unreadSection"], true);
+            assert!(state.checked.contains("sibling"));
+        });
+        remove_local(&["sibling".into()]);
+        LIST.with(|l| assert_eq!((l.borrow().section, l.borrow().total), (0, 1)));
+    }
+
+    #[test]
+    fn kept_conversations_retain_members_when_delta_only_has_raw_messages() {
+        let mut first = json!({"id": "top", "threadId": "t", "keywords": {}});
+        let sibling = json!({"id": "sibling", "threadId": "t", "keywords": {}});
+        crate::thread_rows::attach(&mut first, vec![sibling], "");
+        let mut state = list_state(vec![first]);
+        state.kept.insert("top".into());
+        let delta = crate::jmap::ListDelta {
+            removed: vec!["top".into()],
+            emails: HashMap::from([
+                ("top".into(), json!({"id": "top", "threadId": "t", "keywords": {"$seen": true}})),
+                ("sibling".into(), json!({"id": "sibling", "threadId": "t", "keywords": {"$seen": true}})),
+            ]),
+            ..Default::default()
+        };
+        apply_delta_keeping(&mut state, &delta);
+        assert!(state.extra.contains("top"));
+        assert_eq!(crate::thread_rows::members(&state.emails[0]).count(), 2);
+        assert!(!crate::thread_rows::unread(&state.emails[0]));
+    }
+
+    #[test]
+    fn marking_the_last_unread_unified_card_clears_the_conversation_badge() {
+        let mut first = rich("alice|top", "Alice", "2026-12-03T10:01:00Z", true, false, None);
+        let sibling = rich("alice|sibling", "Bob", "2026-12-03T10:00:00Z", false, false, None);
+        crate::thread_rows::attach(&mut first, vec![sibling], "");
+        let state = list_state(vec![first]);
+        let mut rows = build_rows(&state, &prefs());
+        assert!(rows.iter().find(|row| row.id == "alice|top").unwrap().unread);
+        LIST.with(|l| *l.borrow_mut() = state);
+        mark_read_local(&mut rows, "alice|sibling");
+        assert!(!rows.iter().find(|row| row.id == "alice|top").unwrap().unread);
+    }
+
     /// Settings > Message list > Show tags in the list, and General > Date format region.
     #[test]
     fn the_tag_chips_and_the_date_region_follow_their_settings() {
@@ -3471,9 +3530,32 @@ mod tests {
         let g = cached_list(&["a", "b", "c"]);
         let m = start_more().expect("a next page");
         let (landed, _) = more_loaded(&m, Ok(lpage(&["d", "e"])));
-        assert!(matches!(landed, MoreLanded::Append(_)));
+        assert_eq!(landed, if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(3) });
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
         assert_eq!(shown_ids().len(), 5);
+    }
+
+    #[test]
+    fn a_delta_started_before_a_card_delete_cannot_restore_that_card() {
+        let client = test_client();
+        let generation = cached_list(&["top"]);
+        let states = SyncStates { account: client.state_key(), query: "q".into(), email: "e".into(), thread: "t".into() };
+        LIST.with(|l| {
+            let mut state = l.borrow_mut();
+            state.sync = Some(states.clone());
+            crate::thread_rows::attach(&mut state.emails[0], vec![json!({"id": "sibling"})], "");
+        });
+        let SyncStart::Delta(job) = start_sync(&client) else { panic!("expected a delta"); };
+        remove_local(&["sibling".into()]);
+        let delta = crate::jmap::ListDelta {
+            emails: HashMap::from([("top".into(), job.loaded[0].clone())]),
+            query_state: "new-query".into(),
+            ..Default::default()
+        };
+        assert_eq!(sync_landed(&client, job, Ok(Some(delta))), (false, false));
+        assert_eq!(list_generation(), generation);
+        assert!(email("sibling").is_none());
+        LIST.with(|l| assert_eq!(l.borrow().sync.as_ref(), Some(&states)));
     }
 
     #[test]
