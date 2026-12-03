@@ -1767,8 +1767,14 @@ impl Shell {
                 self.act(cx, ids, action);
                 format!("ok {}", self.rx.last)
             }
-            "tool" => {
-                let t = match rest { "reply" => Tool::Reply, "reply-all" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
+            "tool" | "reader-tool" if matches!(rest, "reply" | "reply-all") => {
+                let kind = if rest == "reply-all" { Kind::ReplyAll } else { Kind::Reply };
+                self.compose(cx, kind, false);
+                format!("ok {}", self.rx.last)
+            }
+            "quick-reply" => { self.quick_reply(cx); "ok".into() }
+            "tool" | "reader-tool" => {
+                let t = match rest { "primary-reply" => Tool::Reply, "alternate-reply" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
                     "spam" => Tool::Spam, "move" => Tool::Move, "tag" => Tool::Tag, "unread" => Tool::Unread, "star" => Tool::Star, "more" => Tool::More, _ => return Some("usage: tool reply|reply-all|forward|archive|delete|spam|move|tag|unread|star|more".into()) };
                 self.reader_tool(cx, t);
                 format!("ok {}", self.rx.last)

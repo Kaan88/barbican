@@ -36,9 +36,9 @@ pub fn message_template(index: usize, destination: &Value) -> Option<(&'static s
 pub const VACATION_SCRIPT_NAME: &str = "vacation";
 pub const MANAGED_SCRIPT_NAME: &str = "managed";
 
-/// Newer Stalwart uses the reserved document 0 (encoded as `a`) for its managed rules.
+/// Both names are reserved for server-managed replies; neither is a filter write target.
 pub fn is_vacation_script(script: &Value) -> bool {
-    script["name"] == VACATION_SCRIPT_NAME || (script["name"] == MANAGED_SCRIPT_NAME && script["id"] == "a")
+    matches!(script["name"].as_str(), Some(VACATION_SCRIPT_NAME | MANAGED_SCRIPT_NAME))
 }
 
 pub fn active_vacation_script(scripts: &[Value]) -> Option<&str> {
@@ -47,7 +47,8 @@ pub fn active_vacation_script(scripts: &[Value]) -> Option<&str> {
 
 pub fn vacation_include(scripts: &[Value], target_text: Option<&str>) -> &'static str {
     if active_vacation_script(scripts) == Some(MANAGED_SCRIPT_NAME)
-        || target_text.is_some_and(|text| text.lines().any(|line| line.trim() == r#"include :personal :optional "managed";"#))
+        || target_text.is_some_and(|text| text.lines().any(|line| matches!(line.trim(),
+            r#"include :personal :optional "managed";"# | r#"include :personal :optional :once "managed";"#)))
     { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME }
 }
 /// Stalwart refuses a subject of 512 bytes or more and a body of 2048 or more (vacation-settings.tsx).
@@ -234,7 +235,7 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     match &next_forward { Some(f) => m["vacationForward"] = f.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationForward")); } }
     match &next_audience { Some(a) => m["vacationAudience"] = a.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationAudience")); } }
     let external = readable.map(|p| p.external.clone()).unwrap_or_default();
-    let content = sieve::generate_meta_with_vacation(&m, &external, ext, vacation_include(scripts, target_text));
+    let content = sieve::generate_meta_with_vacation(&m, &external, ext, vacation_include(scripts, target_text), true);
     Ok(Plan::Write { target: target.and_then(|t| t["id"].as_str().map(String::from)), content, activate: req.enabled || forwarding || target_active })
 }
 
@@ -969,6 +970,17 @@ mod tests {
     fn script(id: &str, name: &str, active: bool) -> Value { json!({"id": id, "name": name, "isActive": active, "blobId": format!("b{id}")}) }
 
     #[test]
+    fn a_managed_script_with_any_id_is_never_the_filter_write_target() {
+        let managed = script("other-id", "managed", true);
+        let legacy = script("legacy", "vacation", false);
+        assert!(target_script(&[managed.clone(), legacy.clone()]).is_none());
+        let scripts = [managed, legacy, script("rules", "my rules", false)];
+        assert_eq!(active_vacation_script(&scripts), Some("managed"));
+        assert_eq!(target_script(&scripts).unwrap()["id"], "rules");
+        assert_eq!(vacation_include(&scripts[1..], Some(r#"include :personal :optional :once "managed";"#)), "managed");
+    }
+
+    #[test]
     fn forwarding_writes_the_include_and_the_block() {
         let scripts = vec![script("1", "vacation", true)];
         let fwd = json!({"enabled": true, "to": "ann@example.test", "keepCopy": true});
@@ -1014,7 +1026,7 @@ mod tests {
         // the vacation script took over from the filters: the include puts them back
         let Plan::Write { target, content, activate } = plan_sync(&on, &scripts, Some(&base), &ext()).unwrap() else { panic!() };
         assert_eq!(target.as_deref(), Some("2"));
-        assert!(activate && content.contains(r#"include :personal :optional "vacation";"#) && content.contains("# Rule: News"));
+        assert!(activate && content.contains(r#"include :personal :optional :once "vacation";"#) && content.contains("# Rule: News"));
         // switched off again: the include goes, the filters stay active
         let scripts = vec![script("1", "vacation", false), script("2", "filters", true)];
         let off = SyncRequest { enabled: false, ..on };
@@ -1236,7 +1248,7 @@ mod tests {
         let Plan::Write { target, content, activate } = plan_sync(&on, &scripts, Some(hand), &ext()).unwrap() else { panic!("the hand-written rules must be put back in front of the vacation script") };
         assert_eq!(target.as_deref(), Some("2"));
         assert!(activate);
-        assert!(content.contains(r#"include :personal :optional "vacation";"#), "{content}");
+        assert!(content.contains(r#"include :personal :optional :once "vacation";"#), "{content}");
         assert!(content.contains(r#"fileinto "News";"#), "{content}");
         // its require is kept, so the script validates
         let require = content.lines().find(|l| l.starts_with("require")).unwrap();

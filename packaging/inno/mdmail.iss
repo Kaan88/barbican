@@ -129,6 +129,7 @@ Root: HKCU; Subkey: "Software\Clients\Mail\mdmail"; ValueType: none; Flags: unin
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: none; ValueName: "mdmail"; Flags: uninsdeletevalue dontcreatekey
 Root: HKCU; Subkey: "Software\Classes\mdmail.Url.webcal"; ValueType: none; Flags: uninsdeletekey dontcreatekey
 Root: HKCU; Subkey: "Software\Classes\mdmail.File.Calendar"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\mdmail\Calendar"; ValueType: none; Flags: uninsdeletekeyifempty dontcreatekey
 Root: HKCU; Subkey: "Software\mdmail\Calendar\Capabilities"; ValueType: none; Flags: uninsdeletekey dontcreatekey
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: none; ValueName: "mdmail Calendar"; Flags: uninsdeletevalue dontcreatekey
 

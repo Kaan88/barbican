@@ -48,6 +48,7 @@ pub struct Cache {
     pub vac_forward_dirty: bool,
     pub vac_template: usize,
     vac_message: Option<Value>,
+    vac_message_switch: Option<bool>,
     pub vac_audience_dirty: Option<Option<Value>>,
     /// The filters script still has to follow the reply (its last write failed).
     pub vac_sync_dirty: bool,
@@ -518,7 +519,7 @@ fn store_mailboxes(cache: &Shared, account: &str, boxes: Vec<Value>) {
 
 fn clear_vacation(k: &mut Cache) {
     k.vac_epoch += 1;
-    k.vac_message = None;
+    (k.vac_message, k.vac_message_switch) = (None, None);
     k.vac_account.clear();
     k.vacation = None;
     k.vac_filters = None;
@@ -591,7 +592,12 @@ impl FilterScript {
             metadata["includeVacation"] = json!(true);
         }
         let include = crate::vacation::vacation_include(&self.scripts, Some(&self.text));
-        let text = crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include);
+        // Keep a single existing Bulwark include byte-for-byte during an unrelated rule edit.
+        // New includes and scripts with possible handwritten includes use :once.
+        let keep_bulwark_include = !standalone_vacation(&self.scripts) && include == crate::vacation::VACATION_SCRIPT_NAME
+            && self.text.lines().filter(|line| line.trim() == r#"include :personal :optional "vacation";"#).count() == 1
+            && !parsed.external.contains(r#""vacation""#);
+        let text = crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include, !keep_bulwark_include);
         save_script_at(c, &text, &self.scripts, &self.state)
     }
 }
@@ -1063,7 +1069,9 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
 /// Apply an edit locally (instant) and return a server write to run in the background.
 pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&Client) -> Result<(), String> + Send>> {
     // a device setting, through the live settings: before the cache's lock, never under it
-    if key == "server.vacation.block" { crate::settings::set_pref("vacationBlockCalendar", json!(value.as_bool().unwrap_or(true))); }
+    if key == "server.vacation.block" && !vacation_draft_dirty(&cache.lock().unwrap_or_else(|e| e.into_inner())) {
+        crate::settings::set_pref("vacationBlockCalendar", json!(value.as_bool().unwrap_or(true)));
+    }
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(field) = key.strip_prefix("server.sec.") {
         crate::security::edit(&mut k.sec, field, value);
@@ -1387,23 +1395,29 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         return None;
     }
     if key == "server.vacation.discardMessage" {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).vac_message = None;
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        (k.vac_message, k.vac_message_switch) = (None, None);
         return None;
     }
-    if key == "server.vacation.saveMessage" {
+    if matches!(key, "server.vacation.saveMessage" | "server.vacation.saveAndSwitch") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = save_vacation_message(&mut k) {
+        let enabled = if key == "server.vacation.saveAndSwitch" { Some(k.vac_message_switch?) } else { None };
+        if let Err(err) = save_vacation_message(&mut k, enabled) {
             return Some(Box::new(move |_, _| Err(err)));
         }
         return Some(Box::new(vacation_run));
     }
     if key == "server.vacation.retry" {
         // the filters part is written again (with whatever else waits)
-        { let mut k = cache.lock().unwrap_or_else(|e| e.into_inner()); if vac_current(&k) { k.vac_sync_dirty = true; } }
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if vacation_draft_dirty(&k) { return Some(Box::new(|_, _| Err(VACATION_DRAFT_FIRST.into()))); }
+        if vac_current(&k) { k.vac_sync_dirty = true; }
         return Some(Box::new(|c: &Client, k: &Shared| vacation_run(c, k)));
     }
     if key == "server.vacation.forwardSave" {
-        let edit = apply_edit("forwardSave", &Value::Null, &mut cache.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if vacation_draft_dirty(&k) { return Some(Box::new(|_, _| Err(VACATION_DRAFT_FIRST.into()))); }
+        let edit = apply_edit("forwardSave", &Value::Null, &mut k);
         return match edit {
             // what else is waiting still goes out
             Edit::Refuse(m) => Some(Box::new(move |c: &Client, k: &Shared| refused(c, k, m))),
@@ -1573,8 +1587,12 @@ fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>, block_on: bool) -> Vec<Set
     out.push(row("text", "server.vacation.subject", "Subject", "Leave empty to reuse the original subject.", msg["subject"].as_str().unwrap_or(""), false));
     out.push(row("textarea", "server.vacation.textBody", "Message", "Plain text. Editing it replaces the formatted version.", msg["textBody"].as_str().unwrap_or(""), false));
     out.push(row("textarea", "server.vacation.htmlBody", "Message (HTML)", "The formatted version recipients see. Only basic formatting and http, https and mailto links are kept. The plain text is made from it.", msg["htmlBody"].as_str().unwrap_or(""), false));
-    if k.vac_message.is_some() {
-        out.push(row("button", "server.vacation.saveMessage", "Unsaved message", "Save to replace the reply on your mail server.", "Save message", false));
+    if vacation_draft_dirty(k) {
+        out.push(row("button", "server.vacation.saveMessage", "Unsaved message", VACATION_DRAFT_FIRST, "Save message", false));
+        if let Some(on) = k.vac_message_switch.filter(|on| *on != (v["isEnabled"] == true)) {
+            let label = if on { "Save message and turn on" } else { "Save message and turn off" };
+            out.push(row("button", "server.vacation.saveAndSwitch", "", "Confirms the message and automatic reply change together.", label, false));
+        }
         out.push(row("button", "server.vacation.discardMessage", "", "", "Discard edits", false));
     }
     if f.forward_available {
@@ -1607,12 +1625,21 @@ fn vacation_template_rows(k: &Cache, v: &Value, out: &mut Vec<SettingRow>) {
     }
 }
 
+const VACATION_DRAFT_FIRST: &str = "Save or discard your message edits first.";
+
+fn vacation_draft_dirty(k: &Cache) -> bool {
+    k.vac_message.as_ref().zip(k.vacation.as_ref()).is_some_and(|(draft, saved)| {
+        ["subject", "textBody", "htmlBody"].iter().any(|&field| draft[field].as_str().unwrap_or("") != saved[field].as_str().unwrap_or(""))
+    })
+}
+
 fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {
     if !vac_current(k) { return; }
     let Some(v) = k.vacation.as_ref() else { return };
     let msg = k.vac_message.get_or_insert_with(|| json!({
         "subject": v["subject"], "textBody": v["textBody"], "htmlBody": v["htmlBody"],
     }));
+    if msg[field].as_str().unwrap_or("") == text { return; }
     msg[field] = json!(text);
     match field {
         "textBody" => {
@@ -1627,18 +1654,21 @@ fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {
         }
         _ => {}
     }
+    if !vacation_draft_dirty(k) { (k.vac_message, k.vac_message_switch) = (None, None); }
 }
 
-fn save_vacation_message(k: &mut Cache) -> Result<(), String> {
+fn save_vacation_message(k: &mut Cache, enabled: Option<bool>) -> Result<(), String> {
     if !vac_current(k) { return Err("The reply is still loading.".into()); }
     let Some(msg) = k.vac_message.as_ref() else { return Err("There is no unsaved message.".into()); };
     let v = k.vacation.as_mut().ok_or("The reply is still loading.")?;
     let (text, html) = body_parts(msg, 0);
-    crate::vacation::check_message(v["isEnabled"] == true, msg["subject"].as_str().unwrap_or(""), &text, html.as_deref())?;
+    let on = enabled.unwrap_or(v["isEnabled"] == true);
+    crate::vacation::check_message(on, msg["subject"].as_str().unwrap_or(""), &text, html.as_deref())?;
+    if enabled.is_some() { v["isEnabled"] = json!(on); }
     for field in ["subject", "textBody", "htmlBody"] { v[field] = msg[field].clone(); }
     k.vac_src = 0;
     k.vac_reply_dirty = true;
-    k.vac_message = None;
+    (k.vac_message, k.vac_message_switch) = (None, None);
     Ok(())
 }
 
@@ -1944,6 +1974,10 @@ fn edit_vacation(field: &str, value: &Value, k: &mut Cache, shared: Shared) -> O
     if matches!(field, "subject" | "textBody" | "htmlBody") {
         edit_vacation_message(k, field, value.as_str().unwrap_or_default());
         return None;
+    }
+    if vacation_draft_dirty(k) {
+        if field == "isEnabled" { k.vac_message_switch = value.as_bool(); }
+        return Some(Box::new(|_| Err(VACATION_DRAFT_FIRST.into())));
     }
     // every job runs the waiting write first: it replaces the debounce timer of a write still
     // waiting (typing, then a switch within the delay), which would then never run
@@ -2554,8 +2588,8 @@ mod tests {
 
     #[test]
     fn the_block_switch_and_a_refusal_leave_the_reply_draft_unsaved() {
-        for refusal in [false, true] {
-            let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "")));
+        for what in ["block", "forwardEnabled", "fromDate", "isEnabled"] {
+            let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Old message")));
             {
                 let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let v = k.vacation.as_mut().unwrap();
@@ -2564,20 +2598,21 @@ mod tests {
                 k.vac_saved = Some(reply_of(v, false));
             }
             assert!(edit_vacation("textBody", &json!("Back on Monday"), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone()).is_none());
-            let job = if refusal {
-                edit_vacation("forwardEnabled", &json!(true), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone())
-            } else {
-                edit_vacation("block", &json!(false), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone())
-            }.expect("a job");
+            let value = if what == "fromDate" { json!("2026-10-02") } else { json!(true) };
+            let job = edit_vacation(what, &value, &mut shared.lock().unwrap(), shared.clone()).expect("a refusal");
             let log = Log::default();
             let c = fake("A", &log, server(json!({})));
-            let res = job(&c);
-            if refusal { assert!(matches!(&res, Err(m) if m.contains("forward")), "{res:?}"); } else { assert_eq!(res, Ok(())); }
+            assert_eq!(job(&c), Err(VACATION_DRAFT_FIRST.into()));
+            for action in ["forwardSave", "retry"] {
+                assert_eq!(button(&format!("server.vacation.{action}"), &shared).unwrap()(&c, &shared), Err(VACATION_DRAFT_FIRST.into()));
+            }
             assert!(sets(&log).is_empty());
-            button("server.vacation.saveMessage", &shared).expect("explicit save")(&c, &shared).unwrap();
+            let action = if what == "isEnabled" { "saveAndSwitch" } else { "saveMessage" };
+            button(&format!("server.vacation.{action}"), &shared).expect("explicit save")(&c, &shared).unwrap();
             let s = sets(&log);
             assert_eq!(s.len(), 1);
             assert_eq!(s[0]["update"]["singleton"]["textBody"], "Back on Monday");
+            if what == "isEnabled" { assert_eq!(s[0]["update"]["singleton"]["isEnabled"], true); }
             assert!(!shared.lock().unwrap_or_else(|e| e.into_inner()).vac_reply_dirty);
         }
     }
@@ -3111,7 +3146,7 @@ mod tests {
             if include {
                 assert_eq!(result.as_deref(), Ok("2"));
                 let uploaded = log.iter().find(|(name, _)| name == "blob/upload").unwrap().1["text"].as_str().unwrap();
-                assert!(uploaded.contains(r#"include :personal :optional "vacation";"#));
+                assert!(uploaded.contains(r#"include :personal :optional :once "vacation";"#));
             } else {
                 assert!(result.unwrap_err().contains("cannot combine"));
                 assert!(log.iter().all(|(m, _)| m != "SieveScript/set" && m != "blob/upload"));
@@ -3152,7 +3187,7 @@ mod tests {
             assert_eq!(k.vacation, old);
             assert!(take_run_plan(&mut k).unwrap().is_none());
             assert!(k.vac_message.as_ref().unwrap()["textBody"].as_str().unwrap().contains("Thank you"));
-            save_vacation_message(&mut k).unwrap();
+            save_vacation_message(&mut k, None).unwrap();
             let plan = take_run_plan(&mut k).unwrap().unwrap();
             assert!(!plan.patch.contains_key("isEnabled"));
             assert!(plan.patch["textBody"].as_str().unwrap().contains("Thank you"));

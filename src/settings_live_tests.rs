@@ -100,6 +100,63 @@ fn flagged(c: &jmap::Client, ids: &[&str]) -> Vec<bool> {
 
 #[test]
 #[ignore = "uses the disposable loopback Alice/Bob accounts on port 18091"]
+fn settings_live_vacation_recheck() {
+    assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").as_deref(), Ok("18091"));
+    let _scope = crate::settings::CacheScope::new();
+    crate::settings::set_pref("vacationBlockCalendar", json!(false));
+    let alice = connect(ALICE, &std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("fixture password"));
+    let bob = connect(BOB, &std::env::var("MDMAIL_TEST_BOB_PASSWORD").expect("fixture password"));
+    let shared = cache(&alice);
+    set_vacation(&alice, json!({"isEnabled":false,"subject":"Old fixture reply","textBody":"This message must not be sent"}));
+    srv::load("vacation", &alice, &shared);
+    let before = vacation(&alice);
+    assert!(srv::edit("server.vacation.subject", &json!("Confirmed fixture reply"), &shared).is_none());
+    assert!(srv::edit("server.vacation.textBody", &json!("New message approved together with the switch"), &shared).is_none());
+    let switch = srv::edit("server.vacation.isEnabled", &json!(true), &shared).expect("refusal");
+    assert!(switch(&alice).unwrap_err().contains("Save or discard your message edits first"));
+    assert_eq!(vacation(&alice), before);
+    run(&alice, &shared, "server.vacation.saveAndSwitch").unwrap();
+    bob.send(ALICE, "test combined switch", "Loopback review", None).unwrap();
+    let mail = wait_mail(&bob, "inbox", "Confirmed fixture reply");
+    let parts = call(&bob, "Email/get", json!({"accountId":bob.account,"ids":[mail["id"]],"properties":["bodyValues"],"fetchTextBodyValues":true}));
+    assert!(parts["list"][0]["bodyValues"].as_object().unwrap().values().any(|part| {
+        part["value"].as_str().is_some_and(|text| text.contains("New message approved together with the switch"))
+    }));
+    assert!(matching(&bob, "inbox", "Old fixture reply").is_empty());
+    eprintln!("PASS draft switch refused; explicit confirmation saved and delivered the new reply");
+
+    set_vacation(&alice, json!({"isEnabled":true,"subject":"Rule plus managed reply"}));
+    let active = srv::read_filter_script(&alice).unwrap();
+    assert_eq!(crate::vacation::active_vacation_script(&active.scripts), Some("managed"));
+    srv::update_rules(&alice, &shared, &active.state, &Value::Null, |_| {
+        vec![rule("recheck", "Mark the review mail", subject("One managed rule"), json!([{"type":"mark_read"}]))]
+    }).unwrap();
+    let include = r#"include :personal :optional :once "managed";"#;
+    let filters = srv::read_filter_script(&alice).unwrap();
+    assert_eq!(filters.text.matches(include).count(), 1);
+    assert_eq!(vacation(&alice)["isEnabled"], true);
+    bob.send(ALICE, "One managed rule, reply on", "Loopback review", None).unwrap();
+    assert_eq!(wait_mail(&alice, "inbox", "One managed rule, reply on")["keywords"]["$seen"], true);
+    wait_mail(&bob, "inbox", "Rule plus managed reply");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(matching(&bob, "inbox", "Rule plus managed reply").len(), 1);
+    eprintln!("PASS active rule ran and Bob received exactly one reply; VacationResponse reported on");
+
+    set_vacation(&alice, json!({"isEnabled":false,"subject":"Disabled from another client"}));
+    assert_eq!(vacation(&alice)["isEnabled"], false);
+    assert_eq!(srv::read_filter_script(&alice).unwrap().text, filters.text);
+    srv::load("vacation", &alice, &shared);
+    assert_eq!(shared.lock().unwrap().vacation.as_ref().unwrap()["isEnabled"], false);
+    bob.send(ALICE, "One managed rule, reply off", "Loopback review", None).unwrap();
+    assert_eq!(wait_mail(&alice, "inbox", "One managed rule, reply off")["keywords"]["$seen"], true);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(matching(&bob, "inbox", "Rule plus managed reply").len(), 1);
+    assert!(matching(&bob, "inbox", "Disabled from another client").is_empty());
+    eprintln!("PASS another client's switch-off prevented a reply with the include still present and the rule running");
+}
+
+#[test]
+#[ignore = "uses the disposable loopback Alice/Bob accounts on port 18091"]
 fn settings_live_review() {
     assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").as_deref(), Ok("18091"));
     let _scope = crate::settings::CacheScope::new();
@@ -168,7 +225,7 @@ fn settings_live_review() {
     set_vacation(&alice, json!({"isEnabled":true,"subject":"Review vacation reply","textBody":"Saved before selecting a template", "htmlBody":"<p>Saved before selecting a template</p>"}));
     let active_vacation = srv::read_filter_script(&alice).unwrap();
     let vacation_script = crate::vacation::active_vacation_script(&active_vacation.scripts).expect("standalone vacation script");
-    let include = format!(r#"include :personal :optional "{vacation_script}";"#);
+    let include = format!(r#"include :personal :optional :once "{vacation_script}";"#);
     assert!(srv::save_raw_script(&alice, "keep;", &active_vacation.text).unwrap_err().contains("automatic replies"));
     eprintln!("PASS 8 raw save refused for stale text and an active standalone vacation script");
     let shared = cache(&alice);

@@ -630,7 +630,11 @@ type Update = Box<dyn FnOnce(&mut State) + Send>;
 const CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn noop() -> Option<Job> { Some(Box::new(|_, _| Ok(()))) }
-fn refuse(st: &mut State, msg: &str) -> Option<Job> { st.status = msg.to_string(); noop() }
+fn refuse(st: &mut State, msg: &str) -> Option<Job> {
+    st.status = msg.to_string();
+    let error = st.status.clone();
+    Some(Box::new(move |_, _| Err(error)))
+}
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -663,7 +667,7 @@ fn enable_encryption(c: &Client, kind: &str, key: &str, append: bool, spam: bool
 /// is still the current one (a reset by closing Settings, signing out or switching accounts bumps
 /// the epoch), so a late answer never writes a secret into another account's page.
 fn run(st: &mut State, work: impl FnOnce(&Client) -> Result<Update, String> + Send + 'static) -> Option<Job> {
-    if st.busy { st.status = "Wait for the previous action to finish.".into(); return noop(); }
+    if st.busy { return refuse(st, "Wait for the previous action to finish."); }
     st.busy = true;
     let (epoch, owner) = (st.epoch, st.owner.clone());
     Some(Box::new(move |c: &Client, k: &Shared| {
@@ -728,7 +732,7 @@ pub fn classify_session(header_pass: &str, typed_current: &str, otp_on: bool) ->
 /// The message when the key was in use: encryption is already off, the key is still there.
 pub fn key_not_deleted(err: &str) -> String { format!("Encryption was turned off, but the key was not deleted: {err}") }
 
-const ENCRYPT_WARNING: &str = "mdmail can show headers the server leaves readable, but it cannot decrypt message content. Keep your private key to read that mail in a compatible app. Press the button again to turn encryption on.";
+const ENCRYPT_WARNING: &str = "You will lose access to the contents of new encrypted mail without your private key. mdmail cannot decrypt message content. Keep your key to read that mail in a compatible app. Turning this off does not decrypt mail already stored. Press the button again to turn encryption on.";
 
 /// A button on the page (`what` is the key after `server.sec.`). Validation problems are written to
 /// the page's status line right away; the job does the server work on a background thread.
@@ -1388,7 +1392,9 @@ mod tests {
     #[test]
     fn password_form_is_checked_before_anything_is_sent() {
         let mut st = page();
-        button(&mut st, "pw.change");
+        let refused = button(&mut st, "pw.change").unwrap();
+        let c = Client::fake("https://mail.example.test", "test", &[], |_| panic!("refusal sent a request"));
+        assert_eq!(refused(&c, &Shared::default()), Err("Enter your current password.".into()));
         assert_eq!(st.status, "Enter your current password.");
         st.pw_cur = "old".into(); st.pw_new = "short".into(); st.pw_confirm = "short".into();
         button(&mut st, "pw.change");

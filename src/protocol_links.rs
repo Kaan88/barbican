@@ -98,6 +98,7 @@ mod registry {
     const URL: &str = "mdmail.Url.webcal";
     const FILE: &str = "mdmail.File.Calendar";
     const APP: &str = "mdmail Calendar";
+    const CALENDAR: &str = r"mdmail\Calendar";
     const CAPS: &str = r"mdmail\Calendar\Capabilities";
 
     pub struct Registration<'a>(&'a str);
@@ -134,12 +135,13 @@ mod registry {
         }
 
         pub fn remove(&self) -> Result<(), String> {
-            use crate::platform::win::{delete_registry_tree, set_string_in};
+            use crate::platform::win::{delete_empty_registry_key, delete_registry_tree, set_string_in};
             let results = [
                 set_string_in(&self.key("RegisteredApplications"), APP, None),
                 delete_registry_tree(&self.key(CAPS)),
                 delete_registry_tree(&self.class(URL)),
                 delete_registry_tree(&self.class(FILE)),
+                delete_empty_registry_key(&self.key(CALENDAR)),
             ];
             results.into_iter().collect()
         }
@@ -160,7 +162,9 @@ mod registry {
         let r = Registration::new(&root);
         assert!(!r.registered());
         let applications = r.key("RegisteredApplications");
+        let calendar = r.key(CALENDAR);
         set_string_in(&applications, "Unrelated test application", Some("unchanged")).unwrap();
+        set_string_in(&calendar, "Unrelated setting", Some("unchanged")).unwrap();
         r.register(Path::new(r"C:\Temp\mdmail-test.exe")).unwrap();
         assert!(r.registered());
         assert_eq!(read_string(&format!(r"{}\URLAssociations", r.key(CAPS)), Some("webcal")).as_deref(), Some(URL));
@@ -171,7 +175,16 @@ mod registry {
         assert!(read_string(&r.key(CAPS), Some("ApplicationName")).is_none());
         assert!(read_string(&r.class(URL), None).is_none() && read_string(&r.class(FILE), None).is_none());
         assert_eq!(read_string(&applications, Some("Unrelated test application")).as_deref(), Some("unchanged"));
+        assert_eq!(read_string(&calendar, Some("Unrelated setting")).as_deref(), Some("unchanged"));
+        set_string_in(&calendar, "Unrelated setting", None).unwrap();
         r.remove().unwrap();
+        use windows::core::PCWSTR;
+        use windows::Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*};
+        let key: Vec<u16> = calendar.encode_utf16().chain([0]).collect();
+        let mut opened = HKEY::default();
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut opened) };
+        if status.is_ok() { unsafe { let _ = RegCloseKey(opened); } }
+        assert_eq!(status, ERROR_FILE_NOT_FOUND);
         delete_registry_tree(&root).unwrap();
         assert!(read_string(&applications, Some("Unrelated test application")).is_none());
     }

@@ -527,10 +527,10 @@ pub fn with_rules(meta: &Value, rules: &[Value]) -> Value {
 /// forwarding, rules (spam guard, active periods), then the external rules verbatim.
 /// `server_ext` is the server's sieveExtensions (spam guard, `:mailboxid`).
 pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> String {
-    generate_meta_with_vacation(meta, external, server_ext, crate::vacation::VACATION_SCRIPT_NAME)
+    generate_meta_with_vacation(meta, external, server_ext, crate::vacation::VACATION_SCRIPT_NAME, false)
 }
 
-pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[String], vacation_script: &str) -> String {
+pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[String], vacation_script: &str, once: bool) -> String {
     let has_ext = |e: &str| server_ext.iter().any(|x| x == e);
     let guard_ok = has_ext("spamtestplus") && has_ext("relational");
     let use_mbid = has_ext("mailboxid");
@@ -601,7 +601,8 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
     if include_vac {
         lines.push(String::new());
         lines.push("# Vacation auto-reply".into());
-        let inc = format!(r#"include :personal :optional "{vacation_script}";"#);
+        let once = if once { " :once" } else { "" };
+        let inc = format!(r#"include :personal :optional{once} "{vacation_script}";"#);
         match &audience {
             Some(a) => {
                 let doms = a["domains"].as_array().map(|d| d.iter().map(|x| format!("\"{}\"", esc(x.as_str().unwrap_or("")))).collect::<Vec<_>>().join(", ")).unwrap_or_default();

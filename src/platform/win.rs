@@ -226,6 +226,23 @@ pub(crate) fn delete_registry_tree(key: &str) -> Result<(), String> {
     else { Err(result.to_hresult().message().to_string()) }
 }
 
+/// Remove an empty HKCU key, including only the key itself. Preserve any values or subkeys.
+pub(crate) fn delete_empty_registry_key(key: &str) -> Result<(), String> {
+    let key = wide(key);
+    let (mut opened, mut subkeys, mut values) = (HKEY::default(), 0u32, 0u32);
+    unsafe {
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut opened);
+        if status == ERROR_FILE_NOT_FOUND { return Ok(()); }
+        status.ok().map_err(|e| e.to_string())?;
+        let info = RegQueryInfoKeyW(opened, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None);
+        let _ = RegCloseKey(opened);
+        info.ok().map_err(|e| e.to_string())?;
+        if subkeys != 0 || values != 0 { return Ok(()); }
+        let status = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()));
+        if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { status.ok().map_err(|e| e.to_string()) }
+    }
+}
+
 /// Whether the installer registered APP_ID (read-only). Toasts under an unregistered id are
 /// dropped by Windows, so without it they go out under PowerShell's id like before.
 pub fn app_id_registered() -> bool {
