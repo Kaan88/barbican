@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.
+
 - Keep opened drafts safe during cleanup, track composer quotes after keyboard edits, respect conversation rights and later moves when undoing mail, retain calendar dropdown focus, show Undo in Files previews, and retry pending notification acknowledgements after restart.
 
 - Automatic assistant actions still ask before saving a memory note, adding a mail filter, moving mail through raw JMAP, or moving, reassigning or deleting a folder through raw JMAP.

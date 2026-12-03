@@ -3967,6 +3967,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == files_view::FILES_CLEAR_TIMER {
+            self.files_clear_timeout(cx);
+            return;
+        }
         if name == crate::ui::composer_spell::TIMER {
             self.check_spelling();
             return;

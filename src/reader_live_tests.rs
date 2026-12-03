@@ -619,6 +619,15 @@ fn live_low_review_regressions() {
             ids(c.mailboxes().unwrap()), ids(notices::list_shares(c).unwrap()), ids(notices::list_events(c).unwrap())]
     };
     let baseline = [snapshot(&alice), snapshot(&bob)];
+    struct TestFolder<'a>(&'a Client, String);
+    impl Drop for TestFolder<'_> {
+        fn drop(&mut self) {
+            if let Err(error) = refresh_loopback(self.0).and_then(|_| self.0.delete_mailbox(&self.1)) {
+                eprintln!("Could not clean up the added folder: {error}");
+            }
+        }
+    }
+    let added = TestFolder(&bob, bob.create_mailbox(&format!("{tag}-added"), None).unwrap());
     let mut drafts = ReviewFixture { client: &alice, ids: vec![] };
     let mut messages = ReviewFixture { client: &bob, ids: vec![] };
     let outgoing = jmap::Outgoing { from: alice.username.clone(), to: bob.username.clone(),
@@ -637,29 +646,32 @@ fn live_low_review_regressions() {
 
     let roles = bob.role_ids().unwrap();
     let inbox = &roles["inbox"];
-    let archive = roles.get("archive").unwrap_or(&roles["sent"]);
-    let ids = messages.create((0..3).map(|i| review_message(&tag, i, true, json!({inbox: true}), false, "2026-12-03T09:00:00Z")).collect());
+    let sent = &roles["sent"];
+    let original = json!({inbox: true, sent: true});
+    let ids = messages.create((0..3).map(|i| review_message(&tag, i, true, original.clone(), false, "2026-12-03T09:00:00Z")).collect());
+    let other_bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
     for (action, role) in [("delete", "trash"), ("spam", "junk")] {
-        let _ = bob.move_to(&ids, inbox).unwrap();
+        let reset = ids.iter().map(|id| (id.clone(), json!({"mailboxIds": original}))).collect();
+        assert_eq!(bob.update("Email/set", &bob.account, reset).unwrap().0, ids.len());
         let mut plan = crate::mail::ApplyPlan { action: action.into(), expanded: true, ids: ids.clone(),
             move_scope: ids.iter().map(|id| (id.clone(), inbox.clone())).collect(), failures: vec![],
             restore_patches: Default::default(), shared: None, permanent: false, read_after: false,
             received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
         crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
         assert!(plan.failures.is_empty(), "{:?}", plan.failures);
-        let (_ok, errors) = bob.update("Email/set", &bob.account, vec![
-            (ids[1].clone(), json!({"mailboxIds": {archive: true}})),
-            (ids[2].clone(), json!({"mailboxIds": {&roles[role]: true, archive: true}})),
+        let add = jmap::mailbox_path(&added.1);
+        let (ok, errors) = other_bob.update("Email/set", &other_bob.account, vec![
+            (ids[1].clone(), json!({"mailboxIds": {&added.1: true}})),
+            (ids[2].clone(), json!({&add: true})),
         ]).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ok, 2, "{errors:?}");
         assert_eq!(crate::ui::window::restore_in_folder_for_test(&bob, role, plan.restore_patches.into_iter().collect()).unwrap(), 1);
         let current = bob.get_all("Email/get", &bob.account, &ids.iter().map(|id| json!(id)).collect::<Vec<_>>(),
             Some(&json!(["id", "mailboxIds"]))).unwrap();
-        for (i, id) in ids.iter().enumerate() {
-            let expected = if i == 1 { archive } else { inbox };
-            assert_eq!(current.iter().find(|m| m["id"] == *id).unwrap()["mailboxIds"], json!({expected: true}));
+        for (id, expected) in ids.iter().zip([original.clone(), json!({&added.1: true}), json!({inbox: true, sent: true, &added.1: true})]) {
+            assert_eq!(current.iter().find(|m| m["id"] == *id).unwrap()["mailboxIds"], expected);
         }
-        eprintln!("PASS live conversation {action}: Undo restored two messages and preserved the later folder move");
+        eprintln!("PASS live conversation {action}: Undo restored both original folders, kept the other client's added folder, and skipped the moved message");
     }
 
     struct Share<'a> { alice: &'a Client, bob: &'a Client, folder: String }
@@ -716,6 +728,7 @@ fn live_low_review_regressions() {
     drop(share);
     drop(messages);
     drop(drafts);
+    drop(added);
     let after = [snapshot(&alice), snapshot(&bob)];
     assert_eq!(after, baseline);
     eprintln!("Fixture counts match (mail, folders, share notices, event notices): Alice {:?}, Bob {:?}",
@@ -971,7 +984,9 @@ fn live_conversation_round_three() {
     assert_eq!(mail::list_counts().0, total - 1);
     mail::apply_remote_record(&alice, &mut deleted.plan).unwrap();
     assert!(deleted.plan.failures.is_empty(), "{:?}", deleted.plan.failures);
-    assert_eq!(deleted.plan.restore_patches[root]["mailboxIds"], json!({inbox: true, archive: true}));
+    assert_eq!(deleted.plan.restore_patches[root], json!({
+        jmap::mailbox_path(trash): null, jmap::mailbox_path(inbox): true, jmap::mailbox_path(archive): true
+    }));
     assert!(read(&ids).iter().all(|m| m["mailboxIds"] == json!({trash: true})));
     assert_eq!(alice.update("Email/set", &alice.account, deleted.plan.restore_patches.into_iter().collect()).unwrap().0, 40);
     assert_eq!(read(std::slice::from_ref(root))[0]["mailboxIds"], json!({inbox: true, archive: true}));

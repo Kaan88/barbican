@@ -2619,6 +2619,16 @@ fn conversation_source_messages(c: &Client, p: &mut ApplyPlan) -> Result<Vec<(Va
     Ok(messages)
 }
 
+/// Invert a move into Trash or Junk by changing only the memberships the move changed.
+fn restore_mailbox_memberships(original: &Value, destination: &str) -> serde_json::Map<String, Value> {
+    let mut restore = serde_json::Map::new();
+    restore.insert(crate::jmap::mailbox_path(destination), Value::Null);
+    for (folder, _) in original.as_object().into_iter().flatten().filter(|(_, on)| **on == true) {
+        restore.insert(crate::jmap::mailbox_path(folder), Value::Bool(true));
+    }
+    restore
+}
+
 fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     let action = p.action.as_str();
     let target_role = match action { "delete" => "trash", "archive" => "archive", "spam" => "junk", "notspam" => "inbox", _ => "" };
@@ -2632,6 +2642,7 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     };
     let read_after = p.read_after;
     let replace_mailboxes = replaces_mailboxes(action);
+    let restore_memberships = matches!(action, "delete" | "spam");
     let archive = action == "archive";
     let marks: &[(&str, bool)] = match action {
         "spam" => &[("$junk", true), ("$notjunk", false)],
@@ -2649,7 +2660,11 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
             let destination = json!({target: true});
             if message["mailboxIds"] != destination {
                 changes.insert("mailboxIds".into(), destination);
-                restore.insert("mailboxIds".into(), message["mailboxIds"].clone());
+                if restore_memberships {
+                    restore = restore_mailbox_memberships(&message["mailboxIds"], target);
+                } else {
+                    restore.insert("mailboxIds".into(), message["mailboxIds"].clone());
+                }
             }
         } else if &source != target {
             let remove = crate::jmap::mailbox_path(&source);
@@ -3704,6 +3719,15 @@ mod tests {
         assert_eq!(row_action_ids("another"), ["another"]);
         unified::forget_boxes(&unified::source_key(login, Some(account)));
         shared_mail::clear();
+    }
+
+    #[test]
+    fn undo_of_a_replacing_move_only_restores_original_memberships() {
+        let original = json!({"inbox": true, "old/~": true, "unrelated": false});
+        assert_eq!(Value::Object(restore_mailbox_memberships(&original, "trash")),
+            json!({"mailboxIds/trash": null, "mailboxIds/inbox": true, "mailboxIds/old~1~0": true}));
+        assert_eq!(Value::Object(restore_mailbox_memberships(&json!({"junk": true, "inbox": true}), "junk")),
+            json!({"mailboxIds/junk": true, "mailboxIds/inbox": true}), "keep a pre-existing destination membership");
     }
 
     #[test]

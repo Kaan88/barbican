@@ -2212,3 +2212,8 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Escape closes an open calendar list and keeps the dropdown focused. Files previews show global toasts and give Ctrl+Z to the latest app action while its Undo is offered. The WebView stays hidden until the previous preview's blank navigation completes.
 - Pending Share and CalendarEvent notice acknowledgements are saved with notification history and retried when the matching login connects.
 - Loopback Stalwart verified protected draft retirement, Delete and Spam Undo after a later move, and restart during a notice acknowledgement retry. Both fixture accounts matched their original object IDs after cleanup. Background light and dark review images are in `../review/img/v32-lows/`.
+
+### v32-lows merge review
+
+- Conversation Delete and Spam Undo check that each message still belongs to Trash or Junk and send per-folder patches. They restore the original memberships and keep any folders added in the meantime. Account-wide Email state changes no longer invalidate the Undo.
+- Files previews replace a WebView whose clear fails or times out after two seconds. A renderer exit during preview shows the fallback. Recovery adds all recovered draft IDs to the protected set before any saves start.

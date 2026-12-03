@@ -70,6 +70,9 @@ pub fn parse_wheel(spec: &str) -> Option<f32> {
 const FILES_TAG: u32 = 1 << 31;
 pub fn file_tag(seq: u64) -> u32 { FILES_TAG | (seq as u32 & !FILES_TAG) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileFailure { Clear, Process }
+
 /// What the view tells the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebEvent {
@@ -240,7 +243,7 @@ pub use imp::MailWeb;
 
 #[cfg(windows)]
 mod imp {
-    use super::{FILES_TAG, WebEvent};
+    use super::{FileFailure, FILES_TAG, WebEvent};
     use crate::ui::{post, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
@@ -249,6 +252,7 @@ mod imp {
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GetAncestor, GetForegroundWindow, IsChild, SetWindowPos,
@@ -257,8 +261,11 @@ mod imp {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     };
-    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, WebResourceRequestedEventHandler};
+    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler, WebResourceRequestedEventHandler};
     use windows::core::{Interface, PWSTR};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
@@ -313,7 +320,7 @@ mod imp {
     const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
 
     #[derive(Clone)]
-    enum FileSurface { Empty, Clearing, ClearFailed, Document, Pdf(Arc<Vec<u8>>) }
+    enum FileSurface { Empty, Clearing(Instant), Failed(FileFailure), Document, Pdf(Arc<Vec<u8>>) }
 
     struct FileContent {
         generation: u64,
@@ -332,7 +339,30 @@ mod imp {
         fn tag(&self) -> u32 { super::file_tag(self.generation) }
         fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
         fn allows_navigation(&self, url: &str) -> bool {
+            if matches!(self.surface, FileSurface::Failed(_)) { return false; }
             if self.url.is_empty() { url == "about:blank" } else { url == self.url }
+        }
+
+        fn fail(&mut self, failure: FileFailure) {
+            self.surface = FileSurface::Failed(failure);
+            self.navigation = None;
+            self.url.clear();
+        }
+
+        fn abandon_clear(&mut self) -> bool {
+            if !matches!(self.surface, FileSurface::Clearing(_)) { return false; }
+            self.fail(FileFailure::Clear);
+            true
+        }
+
+        fn expire_clear(&mut self, now: Instant) -> bool {
+            matches!(self.surface, FileSurface::Clearing(deadline) if now >= deadline) && self.abandon_clear()
+        }
+
+        fn process_failed(&mut self) {
+            if !self.abandon_clear() && !matches!(self.surface, FileSurface::Failed(_)) {
+                self.fail(FileFailure::Process);
+            }
         }
 
         fn navigation_started(&mut self, url: &str, id: u64) {
@@ -343,19 +373,22 @@ mod imp {
         fn navigation_finished(&mut self, id: u64, success: bool) -> Option<bool> {
             if self.navigation != Some(id) { return None; }
             self.navigation = None;
-            let clearing = matches!(self.surface, FileSurface::Clearing);
-            if clearing { self.surface = if success { FileSurface::Empty } else { FileSurface::ClearFailed }; }
+            let clearing = matches!(self.surface, FileSurface::Clearing(_));
+            if clearing {
+                if success { self.surface = FileSurface::Empty; }
+                else { self.abandon_clear(); }
+            }
             Some(clearing)
         }
     }
 
     #[test]
     fn clearing_a_file_waits_for_its_own_navigation() {
-        let mut file = FileContent { surface: FileSurface::Clearing, url: "clear".into(), ..FileContent::default() };
+        let mut file = FileContent { surface: FileSurface::Clearing(Instant::now()), url: "clear".into(), ..FileContent::default() };
         file.navigation_started("clear", 2);
         file.navigation_started("old-preview", 1);
         assert_eq!(file.navigation_finished(1, true), None);
-        assert!(matches!(file.surface, FileSurface::Clearing));
+        assert!(matches!(file.surface, FileSurface::Clearing(_)));
         assert!(!file.allows_navigation("new-preview"));
         assert_eq!(file.navigation_finished(2, true), Some(true));
         assert!(matches!(file.surface, FileSurface::Empty));
@@ -364,6 +397,29 @@ mod imp {
         file.navigation_started("new-preview", 3);
         assert_eq!(file.navigation_finished(2, false), None);
         assert_eq!(file.navigation_finished(3, true), Some(false));
+    }
+
+    #[test]
+    fn a_timed_out_or_crashed_clear_cannot_later_show_the_old_webview() {
+        for process_failed in [false, true] {
+            let now = Instant::now();
+            let deadline = now + std::time::Duration::from_secs(2);
+            let mut file = FileContent { surface: FileSurface::Clearing(deadline), url: "clear".into(), ..FileContent::default() };
+            file.navigation_started("clear", 2);
+            if process_failed { file.process_failed(); }
+            else {
+                assert!(!file.expire_clear(now));
+                assert!(file.expire_clear(deadline));
+            }
+            assert!(matches!(file.surface, FileSurface::Failed(FileFailure::Clear)));
+            assert_eq!(file.navigation_finished(2, true), None);
+            assert!(!file.allows_navigation("clear"));
+        }
+        let mut file = FileContent::default();
+        assert!(!file.expire_clear(Instant::now()), "a timer after a successful clear has nothing to abandon");
+        file.surface = FileSurface::Document;
+        file.process_failed();
+        assert!(matches!(file.surface, FileSurface::Failed(FileFailure::Process)));
     }
 
     fn content(file: &FileView) -> std::sync::MutexGuard<'_, FileContent> {
@@ -391,10 +447,10 @@ mod imp {
                     .header("Cache-Control", "no-store")
                     .header("Content-Security-Policy", "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'")
                     .body(Cow::Owned(bytes.as_ref().clone())).unwrap(),
-                FileSurface::Clearing | FileSurface::Empty => return Response::builder().status(200)
+                FileSurface::Clearing(_) | FileSurface::Empty => return Response::builder().status(200)
                     .header("Content-Type", "text/html; charset=utf-8").header("Cache-Control", "no-store")
                     .body(Cow::Borrowed(b"<!doctype html><title></title>" as &[u8])).unwrap(),
-                FileSurface::ClearFailed => {}
+                FileSurface::Failed(_) => {}
             }
         }
         Response::builder().status(404).body(Cow::Borrowed(&[] as &[u8])).unwrap()
@@ -485,7 +541,7 @@ mod imp {
                 args.Request()?.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
                 let file = content(&resource_file);
-                let internal = uri == file.url;
+                let internal = !file.url.is_empty() && uri == file.url;
                 let web_resource = uri.starts_with("http://") || uri.starts_with("https://");
                 let allowed = internal || web_resource && file.document() && ready.get();
                 drop(file);
@@ -531,6 +587,22 @@ mod imp {
                 Ok(())
             }));
             core.add_NavigationCompleted(&complete, &mut token)?;
+            let failed_file = file.clone();
+            let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE)
+                {
+                    content(&failed_file).process_failed();
+                    post::hop(|_, cx| cx.request_redraw_all());
+                }
+                Ok(())
+            }));
+            core.add_ProcessFailed(&failed, &mut token)?;
         }
         Ok(())
     }
@@ -661,11 +733,18 @@ mod imp {
         pub fn file_visible(&self) -> bool { self._adapter.visible.get() }
 
         pub fn file_clear_ready(&self) -> bool {
-            self.file.as_ref().is_some_and(|file| !matches!(content(file).surface, FileSurface::Clearing | FileSurface::ClearFailed))
+            self.file.as_ref().is_some_and(|file| !matches!(content(file).surface, FileSurface::Clearing(_) | FileSurface::Failed(_)))
         }
 
-        pub fn file_clear_failed(&self) -> bool {
-            self.file.as_ref().is_some_and(|file| matches!(content(file).surface, FileSurface::ClearFailed))
+        pub fn file_failure(&self) -> Option<FileFailure> {
+            match content(self.file.as_ref()?).surface {
+                FileSurface::Failed(failure) => Some(failure),
+                _ => None,
+            }
+        }
+
+        pub fn expire_file_clear(&self, now: Instant) -> bool {
+            self.file.as_ref().is_some_and(|file| content(file).expire_clear(now))
         }
 
         pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>) -> Result<(), String> {
@@ -691,19 +770,20 @@ mod imp {
             Ok(())
         }
 
-        pub fn clear_file(&mut self) {
-            let Some(file) = &self.file else { return };
-            if matches!(content(file).surface, FileSurface::Empty | FileSurface::Clearing | FileSurface::ClearFailed) { return; }
+        pub fn clear_file(&mut self, deadline: Instant) -> bool {
+            let Some(file) = &self.file else { return false };
+            if matches!(content(file).surface, FileSurface::Empty | FileSurface::Clearing(_) | FileSurface::Failed(_)) { return false; }
             self.focus(false);
             self.seq += 1;
             // Keep the child hidden until this blank document commits. A new preview cannot
             // supersede it or expose the previous document while its own navigation starts.
             let url = format!("{FILE_ORIGIN}/clear-{}.html", self.seq);
-            *content(file) = FileContent { surface: FileSurface::Clearing, url: url.clone(), ..FileContent::default() };
+            *content(file) = FileContent { surface: FileSurface::Clearing(deadline), url: url.clone(), ..FileContent::default() };
             self.pending.clear();
             self.locked.set(false);
             unsafe { let _ = self.view.webview().Stop(); }
-            if self.view.load_url(&url).is_err() { content(file).surface = FileSurface::ClearFailed; }
+            if self.view.load_url(&url).is_err() { content(file).abandon_clear(); }
+            true
         }
 
         fn run(&mut self, js: String) {
@@ -931,11 +1011,12 @@ impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
-    pub fn clear_file(&mut self) {}
+    pub fn clear_file(&mut self, _deadline: std::time::Instant) -> bool { false }
     pub fn set_file_undo(&self, _enabled: bool) {}
     pub fn file_visible(&self) -> bool { false }
     pub fn file_clear_ready(&self) -> bool { false }
-    pub fn file_clear_failed(&self) -> bool { false }
+    pub fn file_failure(&self) -> Option<FileFailure> { None }
+    pub fn expire_file_clear(&self, _now: std::time::Instant) -> bool { false }
     pub fn show_file(&mut self, _generation: u64, _html: Option<&str>, _pdf: Option<Vec<u8>>) -> Result<(), String> { Err("no HTML view".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}

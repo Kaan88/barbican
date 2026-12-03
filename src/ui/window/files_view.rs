@@ -35,6 +35,7 @@ enum ConflictButton { All, Skip, Keep, Replace }
 enum StatusButton { Undo, RetiredUndo, Close }
 
 const FILES_STATUS_INSET: f32 = 74.0;
+pub(super) const FILES_CLEAR_TIMER: &str = "mdmail.files-clear";
 
 use crate::ui::files_page::{self, Act, Page};
 
