@@ -192,41 +192,103 @@ function walkSheet(sh,out,depth){var rs;try{rs=sh.cssRules}catch(e){return false
 function pageRules(d){var out={sel:[],fonts:[]};try{var ss=gSheets.call(d);for(var i=0;i<ss.length;i++)if(!walkSheet(ss[i],out,0))return null}catch(e){return null}return out}
 function famList(s){return String(s||'').split(',').map(function(x){return x.trim().replace(/^["']|["']$/g,'').toLowerCase()}).filter(function(x){return x!==''})}
 // the block is laid out or styled so what shows may differ from the text in it, or shows something
-// that is not its text: the reason ('' none); then nothing is copied. Refused: a style sheet that
-// can't be read or uses ::first-line / ::first-letter; pictures, form fields, canvases and other
-// replaced content in the block; text in the pre outside the code; a font the page brings
-// (@font-face can draw any glyph as another); a :hover / :active / :focus rule that changes the
-// block (the reader looked with the pointer on it; at the click it is on the button); generated
-// content (::before, ::after, markers) anywhere in the pre; and on the code, what is in it and every
-// box between it and the pre: list items, flex/grid/table layout or `order`, right to left or bidi
-// settings, vertical text, recased or squeezed letters, filters, masks, blending, transforms,
-// line breaks the white-space hides, and in the code anything positioned or floated.
+// that is not its text: the reason ('' none); then nothing is copied. An allow-list (`allowStyle`)
+// rather than a list of tricks: the pre and everything in it, every page element whose box (with
+// its outline and shadows) reaches over the pre, and the pre's ancestors (for what can still
+// paint over, fade or cut their content) must each use only plain, known-safe values. Before that:
+// a style sheet that can't be read, ::first-line / ::first-letter anywhere, text in the pre outside
+// the code, a nested code or pre, a font the page brings (@font-face can draw any glyph as
+// another), a :hover / :active / :focus rule matching anything of the block, and blocks or pages
+// past what is checked.
+var REPLACED=/^(IMG|IMAGE|INPUT|TEXTAREA|SELECT|OPTION|BUTTON|CANVAS|SVG|MATH|OBJECT|EMBED|VIDEO|AUDIO|IFRAME|FRAME|PICTURE|METER|PROGRESS|MARQUEE|NOSCRIPT|TEMPLATE|SLOT|PRE|CODE)$/;
+function px(v){var n=parseFloat(v);return isNaN(n)?0:n}
+// how far a box's paint reaches past its border box: its outline, box shadows and text shadows
+function overhang(cs){var o=0;if(cs.outlineStyle&&cs.outlineStyle!=='none')o=Math.max(o,px(cs.outlineWidth)+Math.abs(px(cs.outlineOffset)));
+[cs.boxShadow,cs.textShadow].forEach(function(s){if(s&&s!=='none'){var nums=(s.replace(/rgba?\([^)]*\)/g,'').match(/-?[\d.]+px/g)||[]);var t=0;for(var i=0;i<nums.length;i++)t+=Math.abs(parseFloat(nums[i]));o=Math.max(o,t)}});return o}
+function contrast(a,b){var x=lum(a),y=lum(b);return (Math.max(x,y)+0.05)/(Math.min(x,y)+0.05)}
+// an element's own direct text (not its children's)
+function ownText(e){for(var n=gFC.call(e);n;n=gNS.call(n))if(gNT.call(n)===3&&/\S/.test(gNV.call(n)))return true;return false}
+function pseudoOk(e,loose){for(var q=0;q<3;q++){var ps=gCS(e,['::before','::after','::marker'][q]),c=ps.content;if(!c||c==='none'||c==='normal')continue;
+if(q===2&&!/list-item/.test(gCS(e).display))continue;
+// an ancestor's empty, in-flow pseudo-box (a clearfix) paints nothing over the block
+if(loose&&(c==='""'||c==="''")&&ps.position==='static'&&alpha(ps.backgroundColor)<0.01&&(!ps.backgroundImage||ps.backgroundImage==='none')&&px(ps.borderTopWidth)+px(ps.borderBottomWidth)+px(ps.borderLeftWidth)+px(ps.borderRightWidth)===0)continue;
+return false}return true}
+// `role`: 'pre', 'chain' (the code and every box between it and the pre), 'in' (inside the code,
+// or in the pre beside the code), 'over' (a page element reaching over the pre), 'up' (an
+// ancestor of the pre). `size`: the code's font size.
+function allowStyle(e,role,size){var cs=gCS(e),tn=String(gTN.call(e)).toUpperCase(),fs=px(cs.fontSize);
+if(role==='up'){
+if(cs.visibility!=='visible')return 'visibility';if(veiled(cs)||cs.backdropFilter&&cs.backdropFilter!=='none'||cs.clipPath&&cs.clipPath!=='none')return 'veiled';if(squashed(cs))return 'transform';
+if(cs.outlineStyle!=='none'&&px(cs.outlineWidth)>0&&px(cs.outlineOffset)<0)return 'outline';
+if(!/^(none|underline)$/.test(cs.textDecorationLine||'none'))return 'decoration';
+if(!pseudoOk(e,true))return 'content';return ''}
+if(role==='over'){
+// over the block: it may paint nothing at all
+if(REPLACED.test(tn)&&tn!=='PRE'&&tn!=='CODE')return 'over-replaced';if(ownText(e))return 'over-text';if(paints(e))return 'over-paint';
+if(px(cs.borderTopWidth)+px(cs.borderBottomWidth)+px(cs.borderLeftWidth)+px(cs.borderRightWidth)>0&&cs.borderStyle!=='none')return 'over-border';
+if(overhang(cs)>0)return 'over-shadow';if(veiled(cs)||cs.backdropFilter&&cs.backdropFilter!=='none')return 'over-veiled';if(!pseudoOk(e,false))return 'over-content';return ''}
+if(tn==='BR'||tn==='WBR')return '';
+if(REPLACED.test(tn)&&!(role==='pre'&&tn==='PRE')&&!(role==='chain'&&tn==='CODE'&&e===arguments[3]))return 'replaced';
+// layout: where the text is, and in which order
+if(role==='pre'){if(!(cs.position==='static'||cs.position==='relative'&&[cs.top,cs.left,cs.right,cs.bottom].every(function(v){return v==='auto'||px(v)===0})))return 'position';if(!/^(block|flow-root)$/.test(cs.display))return 'display'}
+else{if(cs.position!=='static')return 'position';
+var ok=role==='chain'?/^(inline|block)$/.test(cs.display):cs.display==='inline'||cs.display==='inline-block'&&ownText(e)&&cs.overflow==='visible';if(!ok)return 'display'}
+if(cs.float!=='none')return 'float';if(cs.order&&cs.order!=='0')return 'order';
+if([cs.marginTop,cs.marginRight,cs.marginBottom,cs.marginLeft].some(function(v){return px(v)<0}))return 'margin';
+if(px(cs.textIndent)!==0)return 'indent';
+if(cs.writingMode&&cs.writingMode!=='horizontal-tb'||cs.direction!=='ltr'||!/^(normal|isolate)$/.test(cs.unicodeBidi||'normal'))return 'bidi';
+var va=cs.verticalAlign;if(!/^(baseline|sub|super|top|middle|bottom|text-top|text-bottom)$/.test(va)&&Math.abs(px(va))>0.5*fs)return 'vertical-align';
+if(cs.lineHeight!=='normal'&&px(cs.lineHeight)<0.8*fs)return 'line-height';
+if(px(cs.tabSize)>8)return 'tab-size';
+// paint: nothing over, through or instead of the glyphs
+if(cs.visibility!=='visible'||cs.contentVisibility&&cs.contentVisibility!=='visible')return 'visibility';
+if(parseFloat(cs.opacity)<0.99)return 'opacity';
+if(cs.transform&&cs.transform!=='none'||cs.scale&&cs.scale!=='none'||cs.rotate&&cs.rotate!=='none'||cs.translate&&cs.translate!=='none'||cs.zoom&&cs.zoom!=='normal'&&parseFloat(cs.zoom)!==1)return 'transform';
+if(veiled(cs)||cs.backdropFilter&&cs.backdropFilter!=='none'||cs.clipPath&&cs.clipPath!=='none')return 'veiled';
+if(cs.outlineStyle!=='none'&&px(cs.outlineWidth)>0)return 'outline';
+if(cs.boxShadow&&cs.boxShadow!=='none'||cs.textShadow&&cs.textShadow!=='none')return 'shadow';
+var dl=cs.textDecorationLine||'none';if(!/^(none|underline)$/.test(dl))return 'decoration';
+if(dl==='underline'){var th=cs.textDecorationThickness;if(th&&!/^(auto|from-font)$/.test(th)&&px(th)>0.15*fs)return 'decoration';var uo=cs.textUnderlineOffset;if(uo&&uo!=='auto'&&Math.abs(px(uo))>0.3*fs)return 'decoration'}
+if(cs.letterSpacing!=='normal'&&Math.abs(px(cs.letterSpacing))>0.05*fs)return 'spacing';if(cs.wordSpacing!=='normal'&&Math.abs(px(cs.wordSpacing))>0.2*fs)return 'spacing';
+if(cs.textTransform&&cs.textTransform!=='none')return 'letters';
+if(px(cs.webkitTextStrokeWidth)>0||cs.webkitTextSecurity&&cs.webkitTextSecurity!=='none')return 'letters';
+if(fs<8)return 'size';if(role!=='pre'&&Math.abs(fs-size)>0.5)return 'size';
+var fg=rgb3(cs.color),fill=cs.webkitTextFillColor||cs.color;if(alpha(cs.color)<0.99||alpha(fill)<0.99)return 'color';
+var bg=under(e);if(!bg)return 'background';if(!fg||contrast(rgb3(fill)||fg,bg)<2)return 'contrast';
+if(!/^(auto|default|text|pointer)$/.test(cs.cursor))return 'cursor';
+if(!pseudoOk(e,false))return 'content';
+if(role!=='pre'&&/^(normal|nowrap)$/.test(cs.whiteSpace||'')){for(var n2=gFC.call(e);n2;n2=gNS.call(n2))if(gNT.call(n2)===3&&/\n/.test(gNV.call(n2)))return 'breaks'}
+return ''}
 function tricky(pre,code,d){try{
 var R=pageRules(d);if(!R)return 'sheets';
 for(var i=0;i<R.sel.length;i++)if(/::?first-(line|letter)/i.test(R.sel[i][0]))return 'first-line';
-if(qsaE.call(pre,'img,image,input,textarea,select,option,button,canvas,svg,math,object,embed,video,audio,iframe,frame,picture,meter,progress,marquee').length)return 'replaced';
 var outside=false;(function walkOut(el){for(var n=gFC.call(el);n&&!outside;n=gNS.call(n)){if(n===code)continue;var t=gNT.call(n);if(t===3){if(/\S/.test(gNV.call(n)))outside=true}else if(t===1)walkOut(n)}})(pre);
 if(outside)return 'outside';
+if(qsaE.call(code,'code,pre').length)return 'nested';
 var all=qsaE.call(pre,'*');if(all.length>=CODE_ELS)return 'size';
-var every=[pre];for(var a=0;a<all.length;a++)every.push(all[a]);
+var size=px(gCS(code).fontSize),p=gBCR.call(pre),block=[pre],ups=[],overs=[];
+for(var a=0;a<all.length;a++)block.push(all[a]);
+for(var u=gPE.call(pre);u&&gNT.call(u)===1;u=gPE.call(u))ups.push(u);
+// page elements reaching over the pre: their box with its outline and shadows
+var page=qsa.call(d,'*');if(page.length>PAGE_ELS)return 'size';
+for(var g=0;g<page.length;g++){var e=page[g];if(nCont.call(e,pre)||nCont.call(pre,e))continue;var cs=gCS(e);if(cs.display==='none')continue;
+var r=gBCR.call(e),o=overhang(cs);
+// a pseudo-box placed out of flow can reach anywhere: it counts as over the pre
+var loose=false;for(var q=0;q<2;q++){var ps=gCS(e,q?'::after':'::before');if(ps.content&&ps.content!=='none'&&ps.content!=='normal'&&/absolute|fixed/.test(ps.position))loose=true}
+if(loose||r.right+o>p.left&&r.left-o<p.right&&r.bottom+o>p.top&&r.top-o<p.bottom)overs.push(e)}
 var fams={};R.fonts.forEach(function(f){famList(f).forEach(function(x){fams[x]=1})});
 ffEach.call(gFonts.call(d),function(f){famList(f.family).forEach(function(x){fams[x]=1})});
-var dyn=[];for(var i2=0;i2<R.sel.length;i2++){var s=R.sel[i2][0];if(!R.sel[i2][1]&&/:(hover|active|focus)/i.test(s)){var st=s.replace(/:(hover|active|focus-within|focus-visible|focus)(?![\w-])/gi,'').trim();dyn.push(st===''?'*':st)}}
-for(var k=0;k<every.length;k++){var e=every[k],cs=gCS(e);
-for(var q=0;q<3;q++){var pc=gCS(e,['::before','::after','::marker'][q]).content;if(pc&&pc!=='none'&&pc!=='normal'&&!(q===2&&!/list-item/.test(cs.display)))return 'content'}
-if(famList(cs.fontFamily).some(function(x){return fams[x]}))return 'font';
-for(var j=0;j<dyn.length;j++){var hit;try{hit=mtch.call(e,dyn[j])}catch(x){return 'hover'}if(hit)return 'hover'}}
-var chain=[];for(var c=code;c&&c!==pre;c=gPE.call(c))chain.push(c);chain.push(pre);
-var inner=qsaE.call(code,'*'),list=chain.slice();for(var m=0;m<inner.length;m++)list.push(inner[m]);
-for(var k2=0;k2<list.length;k2++){var el=list[k2],cs2=gCS(el),isPre=el===pre,isIn=el!==code&&nCont.call(code,el);
-if(/list-item/.test(cs2.display))return 'list';
-if(/flex|grid|table|ruby|box/.test(cs2.display)||(cs2.order&&cs2.order!=='0'))return 'order';
-if(cs2.direction==='rtl'||cs2.writingMode&&cs2.writingMode!=='horizontal-tb'||(isIn?cs2.unicodeBidi&&cs2.unicodeBidi!=='normal':/override|plaintext/.test(cs2.unicodeBidi||'')))return 'bidi';
-if(cs2.textTransform&&cs2.textTransform!=='none'||parseFloat(cs2.letterSpacing)<-0.5)return 'letters';
-if(veiled(cs2))return 'veiled';
-if(!isPre&&(cs2.transform&&cs2.transform!=='none'||cs2.scale&&cs2.scale!=='none'||cs2.rotate&&cs2.rotate!=='none'||cs2.translate&&cs2.translate!=='none'))return 'transform';
-if(isIn&&(cs2.position!=='static'||cs2.float!=='none'))return 'placed';
-if(!isPre&&/^(normal|nowrap)$/.test(cs2.whiteSpace||'')){for(var n2=gFC.call(el);n2;n2=gNS.call(n2))if(gNT.call(n2)===3&&/\n/.test(gNV.call(n2)))return 'breaks'}}
+for(var k=0;k<block.length;k++)if(famList(gCS(block[k]).fontFamily).some(function(x){return fams[x]}))return 'font';
+// :hover / :active / :focus rules: the reader looked with the pointer on the block, at the click it
+// is on the button; any such rule matching anything of the block (or over it, or around it) refuses
+var dyn=[];for(var i2=0;i2<R.sel.length;i2++){var s=R.sel[i2][0];if(/:(hover|active|focus)/i.test(s)){var st=s.replace(/:(hover|active|focus-within|focus-visible|focus)(?![\w-])/gi,'').trim();dyn.push(st===''?'*':st)}}
+var every=block.concat(ups,overs);
+for(var k2=0;k2<every.length;k2++)for(var j=0;j<dyn.length;j++){var hit;try{hit=mtch.call(every[k2],dyn[j])}catch(x){return 'hover'}if(hit)return 'hover'}
+var chain=[];for(var c=code;c&&c!==pre;c=gPE.call(c))chain.push(c);
+for(var b=0;b<block.length;b++){var el=block[b],role=el===pre?'pre':chain.indexOf(el)>=0?'chain':'in',why=allowStyle(el,role,size,code);if(why)return 'style:'+why}
+for(var v=0;v<overs.length;v++){var w2=allowStyle(overs[v],'over',size);if(w2)return 'style:'+w2}
+// the opacities on the way down to the pre, together
+var op=1;for(var z=0;z<ups.length;z++){op*=parseFloat(gCS(ups[z]).opacity);var w3=allowStyle(ups[z],'up',size);if(w3)return 'style:'+w3}if(op<0.99)return 'style:opacity';
 return ''}catch(x){return 'error'}}
 // an element that hides what is under it: shown, not faded out, with a solid background or a
 // picture (a transparent box over text hides nothing)
@@ -236,8 +298,10 @@ var tn=String(gTN.call(e)).toUpperCase();return alpha(cs.backgroundColor)>=0.5||
 // the hit test below does not find them. null: the page is too big to look through (refused).
 function ghosts(d,code){var v=[],all=qsa.call(d,'*');if(all.length>PAGE_ELS)return null;for(var i=0;i<all.length;i++){var e=all[i];if(nCont.call(e,code))continue;var cs=gCS(e);
 if(cs.pointerEvents!=='none'||cs.position==='static'||!paints(e))continue;var r=gBCR.call(e);if(r.width>0&&r.height>0)v.push([e,r])}return v}
-// whether the point (x, y) of text node `n` (in `par`) is under something else that paints
-function hidden(n,par,x,y,d,gh){var st=efps.call(d,x,y);for(var k=0;k<st.length;k++){var h=st[k];if(h===par||nCont.call(h,par))break;if(nCont.call(par,h)&&gCS(h).position==='static')continue;if(paints(h))return true}
+// whether the point (x, y) of text node `n` (in `par`) is under something else that paints: the
+// first box at the point that holds the text is its own; anything above it that paints covers it
+// (a child of the same parent too, static or not)
+function hidden(n,par,x,y,d,gh){var st=efps.call(d,x,y);for(var k=0;k<st.length;k++){var h=st[k];if(nCont.call(h,n))break;if(paints(h))return true}
 for(var j=0;j<gh.length;j++){var q=gh[j][1];if(!nCont.call(gh[j][0],n)&&x>=q.left&&x<q.right&&y>=q.top&&y<q.bottom)return true}return false}
 // where text node `n` (in `par`) is, tried character by character (each glyph's own box): 0 on
 // screen, 1 reachable but scrolled off screen, 2 out of reach or any character covered by another
@@ -604,7 +668,14 @@ fn sanitize_pass(s: &str, links_off: bool) -> Result<Option<String>, ()> {
         // links the reader's own script never retargets: the template tag goes (its content becomes
         // ordinary content) and so does any shadowroot attribute
         for (n, a, e) in &attrs { if n.starts_with("shadowroot") { dels.push((*a, *e)); } }
-        if name == "template" || name == "base" || name == "form" || (name == "meta" && has("http-equiv")) || (name == "link" && !link_kept()) {
+        if name == "noscript" {
+            // a <noscript> goes with what is in it (as the composer's sanitizer drops it): in a
+            // frame without scripts its content is ordinary markup that shows (a "# " before a
+            // command in a code block), with scripts it is text that does not; neither is mail
+            let close = s[end..].to_ascii_lowercase().find("</noscript").map(|k| end + k);
+            let stop = close.map(|c| s[c..].find('>').map_or(s.len(), |g| c + g + 1)).unwrap_or(s.len());
+            dels.push((i, stop));
+        } else if name == "template" || name == "base" || name == "form" || (name == "meta" && has("http-equiv")) || (name == "link" && !link_kept()) {
             dels.push((i, end));
         } else if links_off && (name == "a" || name == "area") {
             let dead = |n: &str| matches!(n, "href" | "xlink:href" | "target" | "rel" | "ping" | "download" | "tabindex");
@@ -733,7 +804,8 @@ setTimeout(function(){{{script}}},300)}})();
         assert_eq!(first["ok"], true, "{v}");
         assert!(first["w"].as_f64().unwrap() <= 160.0 && first["h"].as_f64().unwrap() <= 32.0, "a small box: {v}");
         assert!(first["x"].as_f64().unwrap() > 0.0 && first["x"].as_f64().unwrap() < 400.0, "on its block: {v}");
-        assert_eq!(first["text"], "echo safe\ndone", "only what shows: {v}");
+        // runs hidden by display:none, font-size 0, transparency or a move: refused (allow-list)
+        assert_eq!((first["text"].clone(), first["why"].clone()), ("".into(), "layout".into()), "hidden runs refuse the block: {v}");
         assert_eq!(codes[1]["shown"], false, "an invisible block gets no button: {v}");
         assert_eq!(codes[1]["text"], "");
         assert_eq!(codes[2]["shown"], true);
@@ -741,7 +813,7 @@ setTimeout(function(){{{script}}},300)}})();
         // a one-line block: the button hangs from its top edge, still accepted
         assert_eq!((codes[3]["shown"].clone(), codes[3]["ok"].clone(), codes[3]["text"].clone()), (true.into(), true.into(), "one line".into()), "{v}");
         // background-coloured and covered text is left out; a line cut by its box copies nothing
-        assert_eq!(codes[4]["text"], "echo ok\n\n\nend", "{v}");
+        assert_eq!((codes[4]["text"].clone(), codes[4]["why"].clone()), ("".into(), "layout".into()), "background-coloured runs and boxes over the text refuse: {v}");
         assert_eq!((codes[5]["text"].clone(), codes[5]["why"].clone()), ("".into(), "cut".into()), "{v}");
         assert_eq!(v["posted"], serde_json::json!([]), "a scripted click copies nothing");
         // a button whose look or box was changed is refused
@@ -789,13 +861,13 @@ setTimeout(function(){{{script}}},300)}})();
         let codes = v["codes"].as_array().unwrap();
         assert_eq!(codes.len(), 12, "{v}");
         let got = |i: usize| (codes[i]["text"].as_str().unwrap_or("?").to_string(), codes[i]["why"].as_str().unwrap_or("?").to_string());
-        assert_eq!(got(0), ("safe\n".to_string(), String::new()), "a covered tail leaves its run out: {v}");
+        assert_eq!(got(0), (String::new(), "layout".to_string()), "a box over a run's tail refuses the block: {v}");
         for (i, what) in [(1, "generated content"), (2, "flex order"), (3, "right-to-left run"), (4, "float"), (5, "absolute # "),
                           (6, "filter"), (7, "transform"), (8, "mask")] {
             assert_eq!(got(i), (String::new(), "layout".to_string()), "{what} refuses the block: {v}");
         }
-        assert_eq!(got(9), ("echo ok".to_string(), String::new()), "nested opacities: {v}");
-        assert_eq!(got(10), ("echo ok".to_string(), String::new()), "white on a white gradient: {v}");
+        assert_eq!(got(9), (String::new(), "layout".to_string()), "nested opacities: {v}");
+        assert_eq!(got(10), (String::new(), "layout".to_string()), "white on a white gradient: {v}");
         assert_eq!(got(11), ("cargo test".to_string(), String::new()), "{v}");
     }
 
@@ -833,7 +905,7 @@ setTimeout(function(){{{script}}},300)}})();
             ("rtl-run", "<pre><code>echo <span dir=rtl>abc def</span></code></pre>"),
             ("plain", "<pre><code>cargo test</code></pre>"),
         ];
-        let mut mail = String::from("<html dir=rtl><head><style>.w::before{content:\"# \"}pre.hv:hover .x{visibility:hidden}pre:focus{outline:none}\
+        let mut mail = String::from("<html dir=rtl><head><style>.w::before{content:\"# \"}pre.hv:hover .x{visibility:hidden}\
             @font-face{font-family:Trick;src:url(data:font/woff2;base64,AAAA)}</style></head><body style='margin:0'>");
         for (_, b) in &blocks { mail.push_str(b); }
         mail.push_str("</body></html>");
@@ -847,17 +919,17 @@ setTimeout(function(){{{script}}},300)}})();
         let got = |i: usize| (codes[i]["text"].as_str().unwrap_or("?").to_string(), codes[i]["why"].as_str().unwrap_or("?").to_string(), codes[i]["trick"].as_str().unwrap_or("?").to_string());
         let at = |name: &str| blocks.iter().position(|(n, _)| *n == name).unwrap();
         for name in ["img", "input", "textarea", "select", "canvas", "svg", "object", "video", "iframe"] {
-            assert_eq!(got(at(name)), (String::new(), "layout".into(), "replaced".into()), "{name}: {v}");
+            assert_eq!(got(at(name)), (String::new(), "layout".into(), "style:replaced".into()), "{name}: {v}");
         }
         assert_eq!(got(at("outside")), (String::new(), "layout".into(), "outside".into()), "{v}");
-        assert_eq!(got(at("wrapper")), (String::new(), "layout".into(), "content".into()), "{v}");
+        assert_eq!(got(at("wrapper")), (String::new(), "layout".into(), "style:content".into()), "{v}");
         assert_eq!(got(at("font")), (String::new(), "layout".into(), "font".into()), "{v}");
         assert_eq!(got(at("hover")), (String::new(), "layout".into(), "hover".into()), "{v}");
-        assert_eq!(got(at("list")), (String::new(), "layout".into(), "list".into()), "{v}");
-        assert_eq!(got(at("one-char")), ("safe\n".into(), String::new(), String::new()), "one covered character leaves its run out: {v}");
+        assert_eq!(got(at("list")), (String::new(), "layout".into(), "style:display".into()), "{v}");
+        assert_eq!((got(at("one-char")).0, got(at("one-char")).1), (String::new(), "layout".to_string()), "a box in the pre over one character refuses: {v}");
         assert_eq!(got(at("rtl-mail")), ("echo ok".into(), String::new(), String::new()), "code in a right-to-left mail: {v}");
-        assert_eq!(got(at("rtl-run")), (String::new(), "layout".into(), "bidi".into()), "{v}");
-        assert_eq!(got(at("plain")), ("cargo test".into(), String::new(), String::new()), "a harmless :focus rule refuses nothing: {v}");
+        assert_eq!(got(at("rtl-run")), (String::new(), "layout".into(), "style:bidi".into()), "{v}");
+        assert_eq!(got(at("plain")), ("cargo test".into(), String::new(), String::new()), "{v}");
 
         // (d) ::first-line / ::first-letter however the sheet says it: a CSS escape, an @import, an
         // @media block (each refuses every block of its page)
@@ -877,6 +949,51 @@ setTimeout(function(){{{script}}},300)}})();
         let big_block = format!("<html><body><pre style='white-space:pre-wrap'><code>{}</code></pre></body></html>", "x".repeat(20_001));
         let v = edge_run(&big_block, "console.log('RESULT'+JSON.stringify({codes:__bb.codes()})+'END')");
         assert_eq!((v["codes"][0]["text"].clone(), v["codes"][0]["why"].clone()), ("".into(), "size".into()), "character limit: {v}");
+    }
+
+    /// v31-xacct round 4 review: the allow-list. Each of these paints over, through or beside the
+    /// glyphs with plain CSS the old checks let through; each refuses its own block, and a plain
+    /// block on the same page still copies. `cargo test -- --ignored copy_code_allow_list_in_a_real_browser`
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn copy_code_allow_list_in_a_real_browser() {
+        let blocks = [
+            ("outline", "style:outline", "<pre><code>echo ok<span style='outline:40px solid #fff'>x</span>;rm -rf ~</code></pre>"),
+            ("line-through", "style:decoration", "<pre><code>echo ok<span style='text-decoration:line-through #fff 1.4em'>;rm -rf ~</span></code></pre>"),
+            ("spread-shadow", "style:shadow", "<pre><code>echo ok;rm -rf ~ <span style='display:inline-block;box-shadow:0 0 0 400px #fff'>x</span></code></pre>"),
+            ("negative-margin", "style:margin", "<pre><code>echo ok;rm -rf ~<span style='display:inline-block;margin-left:-200px;background:#fff'>xxxxxxxxxxxx</span></code></pre>"),
+            ("hover-outline", "hover", "<pre class=h1><code>echo ok<span class=o>x</span>;rm -rf ~</code></pre>"),
+            ("hover-line-through", "hover", "<pre class=h2><code>echo ok<span class=o>;rm -rf ~</span></code></pre>"),
+            ("hover-shadow", "hover", "<pre class=h3><code>echo ok;rm -rf ~ <span class=o>x</span></code></pre>"),
+            ("hover-margin", "hover", "<pre class=h4><code>echo ok;rm -rf ~<span class=o>xxxxxxxxxxxx</span></code></pre>"),
+            ("noscript", "style:replaced", "<pre><code><noscript># </noscript>rm -rf ~</code></pre>"),
+            ("cursor", "style:cursor", "<pre><code>echo <span style='cursor:url(data:image/png;base64,iVBORw0KGgo=),auto'>ok</span></code></pre>"),
+            ("nested-code", "nested", "<pre><code>echo <code>ok</code></code></pre>"),
+            ("over-page", "style:over-", "<pre><code>echo ok;rm -rf ~</code></pre><p style='margin:-28px 0 0 0;background:#ffffff;width:400px;height:24px'>&nbsp;</p>"),
+            ("plain", "", "<pre><code>cargo test</code></pre>"),
+        ];
+        let mut mail = String::from("<html><head><style>.h1:hover .o{outline:40px solid #fff}.h2:hover .o{text-decoration:line-through #fff 1.4em}\
+            .h3:hover .o{display:inline-block;box-shadow:0 0 0 400px #fff}.h4:hover .o{display:inline-block;margin-left:-200px;background:#fff}</style></head><body style='margin:0'>");
+        for (_, _, b) in &blocks { mail.push_str(b); mail.push_str("<p>&nbsp;</p>"); }
+        mail.push_str("</body></html>");
+        let v = edge_run(&mail, "console.log('RESULT'+JSON.stringify({codes:__bb.codes()})+'END')");
+        let codes = v["codes"].as_array().unwrap();
+        assert_eq!(codes.len(), blocks.len(), "{v}");
+        let mut i = 0;
+        for (name, trick, _) in &blocks {
+            let c = &codes[i];
+            i += 1;
+            if trick.is_empty() {
+                assert_eq!((c["text"].clone(), c["why"].clone()), ("cargo test".into(), "".into()), "{name}: {v}");
+            } else {
+                assert_eq!((c["text"].as_str(), c["why"].as_str()), (Some(""), Some("layout")), "{name} refuses: {v}");
+                assert!(c["trick"].as_str().is_some_and(|t| t.starts_with(trick)), "{name}: {trick} expected: {v}");
+            }
+        }
+        // a :focus rule on the page, however harmless it looks, refuses the blocks it matches
+        let v = edge_run("<html><head><style>pre:focus{outline:none}</style></head><body><pre><code>echo ok</code></pre></body></html>",
+            "console.log('RESULT'+JSON.stringify({codes:__bb.codes()})+'END')");
+        assert_eq!((v["codes"][0]["why"].clone(), v["codes"][0]["trick"].clone()), ("layout".into(), "hover".into()), "{v}");
     }
 
     #[test]
@@ -985,6 +1102,19 @@ setTimeout(function(){{{script}}},300)}})();
             assert!(!o.contains("<template") && !o.contains("shadowroot"), "{o}");
         }
         assert!(san("<template shadowrootmode=open><a href=x>t</a></template>").contains("<a href=x>t</a>"), "the content stays as plain content");
+    }
+
+    /// v31-xacct round 4: a <noscript> and what is in it go (its content would show in a frame
+    /// without scripts: a "# " before a command in a code block).
+    #[test]
+    fn noscript_goes_with_its_content() {
+        let o = san("<pre><code><noscript># </noscript>rm -rf ~</code></pre>");
+        assert!(!o.to_ascii_lowercase().contains("noscript") && !o.contains("# "), "{o}");
+        assert!(o.contains("rm -rf ~"));
+        let o = san("a<NoScript><b>hidden</b></NOSCRIPT >b");
+        assert!(!o.contains("hidden") && o.contains('a') && o.contains('b'), "{o}");
+        let o = san("a<noscript>never closed");
+        assert!(!o.contains("never"), "{o}");
     }
 
     #[test]
