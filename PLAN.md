@@ -133,6 +133,134 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
+## v32-ai — assistant logic
+
+### M7 — folder and compose tools
+
+- Folder actions resolve and pin the account and mailbox before approval. Deleting a folder
+  always asks, includes the approved subfolders and protects system folders.
+- The composer tools share mdmail's quote, recipient and attachment preparation. Send approval
+  shows the resolved sender, To, Cc, Bcc (including identity Bcc) and text. Save writes only a
+  draft. Send creates the draft and submits it together, then marks the original when applicable.
+- Fake JMAP covers folder writes, read marking, default reply recipients, identity selection,
+  draft and submission payloads, and refusal to write when the user skips or actions are off.
+
+### M8 — contacts and mailing lists
+
+- Eight tools use JMAP address books and JSContact cards. Contact and group ids include the
+  login and account. Contact updates patch only the named properties, and get_contact adds
+  a vCard 4.0 rendering. Mailing list members use the contact UIDs on JSContact group cards.
+- Writes pin the selected account and record before presenting approval. Contact deletion
+  always asks. Versions from ContactCard/get protect contact updates and membership edits.
+- The assistant suite passed 197 tests, including fake-server book selection, vCard export,
+  unrelated-field preservation, group add/remove and action refusal.
+
+### M9 — calendar events and tasks
+
+- Seven tools use JMAP calendars and JSCalendar events and tasks, with account-qualified ids.
+  Event lists expand recurring occurrences, represent all-day dates and timed UTC instants,
+  and return the series id used by update and delete.
+- The tools choose a writable calendar for the item kind, default event durations and preserve a
+  duration when moving its start. Write approvals show which calendar and series they affect.
+  Calendar writes explicitly suppress scheduling email and deletion always asks.
+- The assistant suite passed 200 tests. Calendar cases cover dates, time zones, occurrence
+  expansion, task completion, series changes and skipped writes using fake JMAP only.
+
+### M10 — raw JMAP and window tools
+
+- Seven tools complete the 43-tool registry. Raw JMAP uses the selected login, sends a single
+  capability-bearing request with intact result references, and returns method responses and
+  created ids. Uploads take approval in Ask. Blob downloads keep bounded text and indicate
+  truncation. Navigation goes through the Host interface.
+- Raw submission, import and destroy require approval in both action modes. The classifier
+  also catches result-referenced destruction, destructive copy and calendar scheduling mail.
+- The assistant suite passed 204 tests. Raw risk and approval, blob upload and download, and
+  all three window routes used fake JMAP and a recording Host.
+
+### M11 — Claude Code and the MCP bridge
+
+- The bridge subcommand is dispatched before the instance mutex, updater, mailto and profile work.
+  Hub COMPLIANCE.md covers the existing process name. The bridge uses the same executable, so
+  the release manifest, version resource and installer need no separate helper entry.
+- Claude Code uses an isolated working directory and the mdmail-only MCP configuration. Every
+  RPC gets its own token-authenticated request on an ephemeral IPv4 loopback listener. Stop
+  closes the process tree and the bridge. A failed resume falls back to a transcript before any
+  text or tool use has occurred. Progress and approval go through the shared tool runner.
+- Fake Claude tests cover version, recorded stream parsing, fallback, and Windows child-tree
+  cancellation. The real exe's bridge entry was tested with piped stdio and a fake listener.
+  One stale pre-M11 test discovered the installed CLI and sent its literal test prompts `s`
+  and `p` without context or tools. It was replaced and unit-test discovery is now disabled.
+  After that fix the full suite passed 1,988 unit tests and two integration tests, 11 ignored.
+
+### M12 — assistant in the current shell
+
+- The toolkit shell at the lane base had no chat surface or on_ai_reader callback. Its reader
+  menu and Ctrl+Shift+Y now open a small chat dialog using the existing controls. It streams
+  answers, uses the shared approval gate with Stop and Skip, and opens email drafts for review.
+  The full docked panel, writing help and provider setup screens are M13–M15.
+- The core owns conversation history, the frozen system prompt and the once-per-message context.
+  Account changes and Stop cancel pending approvals. The window uses only connected sessions,
+  and the open-message tool does not automatically mark the message as read. Showing folders
+  and opening a composer require the matching account to be active.
+- Removed the dead legacy reader prompts, agent loop and on-disk chat writer. The first pass
+  deferred the extra tools and existing memory notes to the owner. The follow-up below records
+  those decisions. The existing show/hide preference stays in Settings.
+- Local Stalwart accepted and round-tripped a disposable folder, unsent draft, contact, group,
+  event and completed task in Alice's fixture. All six were removed. No live submission was made.
+- Final Windows tests passed 1,986 unit tests and two integration tests, with 11 ignored.
+  The release build emitted zero warnings. The chat and approval dialog passed all 12 light/dark
+  mockshot probes, including Close, Skip and Stop, while the demo stayed in the background.
+
+### M12 follow-up — owner's decisions for §§8.4 and 8.5
+
+- Restore all five mdmail extras: read threads, read and set vacation, list and edit filters,
+  change a display setting, and remember. Rule previews use the same managed Sieve rendering
+  as Settings. The card shows the actual diff and a change after review invalidates the write.
+  Vacation cards show the reply and dates, audience, and any forwarding.
+- Chat history stays in memory. Obsolete chat files are removed once and the log records the
+  cleanup. Old unscoped memory can be deleted in Settings. New notes belong to the signed-in
+  account and stay outside preferences sync and export. The approval card and Settings say
+  that the assistant includes these notes with later chats. The user can view and delete them.
+- Raw JMAP cards show the whole request. Sending, destruction and changes to mail routing or
+  access ask even in Automatic. Assistant-open never sends a receipt automatically.
+- Claude Code reuses its private working directory for a conversation. Closing or resetting
+  the chat, switching accounts, and quitting remove the working directory and its exact
+  transcript directory. If the project path cannot be identified safely, runs use transcript
+  fallback with CLI session persistence off. Explicit executables require approval, and the
+  loopback token is passed in the bridge environment. The merge of origin/main at 64a2952
+  keeps the rule editor, WebView2 environment cleanup, and the original row id for assistant replies.
+- Windows verification passed 2,031 unit tests and two integration tests. The default run
+  skipped 21 tests. The new loopback fixture was run separately and passed. Alice's vacation
+  reply was restored and the test message was deleted. Bob's rules were removed, including the
+  concurrent change used to test stale approval. Automatic Bcc was refused, and opening the
+  receipt-eligible fixture generated no receipt. The throwaway profile verified setting
+  changes and memory deletion.
+- The release build emitted zero warnings. All 12 chat and approval mockshot probes passed in
+  light and dark from the delivered mdmail-ai2.exe. The window stayed in the background.
+  The report and images are in review/img/v32-ai/round2. Claude verification used recorded
+  streams, fake executables and an isolated home. No live provider or installed Claude CLI
+  was used for this round.
+
+### M12 follow-up — Automatic-mode approvals
+
+- Remembering a note and adding any mail filter always require approval. The memory card
+  shows the exact text to be saved, and later chats label it as notes saved for this account.
+- Raw JMAP moves and folder hierarchy or role changes always ask, as does folder deletion.
+  The classifier checks full objects and patch paths, compares method names without regard
+  to case, and covers identity extensions such as ParticipantIdentity.
+- Claude starts in the canonical directory used to locate its transcript. The bridge keeps
+  64 peer slots with a 200 ms handshake deadline so 32 stalled handshakes leave room for
+  the authenticated CLI.
+- Merged origin/main at 72b2947 after the fixes. Both assistant memory and shared-mail
+  Settings rows and actions are available on the merged branch.
+- The Windows suite passed 2,069 unit tests and two integration tests, with 30 ignored by
+  default. The separate loopback fixture passed on Alice and Bob. It reviewed and stored
+  the exact approved memory text, declined a filter with Bob's Sieve script unchanged,
+  refused both raw move forms and removed the test message and note.
+- The release build emitted zero warnings. The verified mdmail-ai3.exe copy passed all 12
+  light and dark chat and approval probes in the background. The mockshot report is in
+  review/img/v32-ai/round3. Claude verification used a fake CLI and an isolated home.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable
@@ -1916,6 +2044,120 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Merged verification: 1,993 unit tests and the version-resource test passed, including every_one_line_field_has_undo (16 ignored). The release build produced zero warnings. All 167 mockshot screens passed across mail, calendar, Settings, Contacts and Files. Four mail density probes first needed their expected label updated from Message list density to Density, as shipped by the merged Settings changes. The four passed on rerun, with their image probes unchanged.
 - Background demo checks covered the task repeat guard, reminder safety, default Enter in custom repeat, event edit, import and subscription, undo after a numeric Tag query, a right press outside Move, and Undo from a Files name field's menu. The background checks recorded no foreground activation. The live Stalwart tests were outside this run.
 
+## v32-push — shared mail, live updates and notification history
+
+- G-061, S-showSharedMailAccounts and S-compactSharedMailboxes. Settings > Appearance controls the Shared section. Compact accounts use their Inbox as the heading and omit empty special folders. A share without an Inbox keeps its account heading. Toolbar position already works and sidebarAccountSwitcher is represented by sidebarAccountHead. Bulwark references: components/layout/sidebar.tsx:2118–2166 and lib/compact-shared-mailbox.ts:18–29.
+- G-066. Visibility and ordering apply per login. Appearance > All mail is available when Unified inbox is enabled. The All, Unread and Starred tabs use the selected own folders. The default is Inbox and custom folders, and an empty selection excludes the personal account. The existing include-group option controls whether shared sources join the aggregate. The per-login folder, visibility and ordering maps stay in the device preferences. Bulwark references: stores/settings-store.ts:899–943 and stores/email-store.ts:2089–2103, 2218–2226.
+- Shared folder pages and their thread keys reuse the unified row reference of login, JMAP account and object id. The reader and shared write queue use that same account. v31-xacct can route the rows unchanged. When integrating v31-xacct, use its per-row write and Undo grouping in place of this lane's single-source guard, keeping the scoped shared picker and converting destination ids at the write boundary.
+- G-044. The window debounces EventSource changes and allows one trailing refresh per busy data source. The existing Contacts, Files and Calendar readers refresh their displayed data. Identity refresh updates the reader address set, Settings and the open From list without rewriting the draft. Bulwark references: hooks/use-calendar-push-refresh.ts:16–35 and stores/email-store.ts:7549–7579.
+- G-045. The centre keeps each share or event independently of toast grouping. It preserves unread state across restarts. The app acknowledges each server object after saving it locally and displaying its toast. Backlog, draft event notices and notices suppressed by Do not disturb are acknowledged quietly. Acknowledging a ShareNotification destroys the notification object and leaves the share in place. Read, dismiss and Clear operate on local history for the signed-in login. Clear has no server effect and needs no confirmation. Bulwark references: components/layout/share-notification-toaster.tsx:105–139 and components/layout/calendar-event-notification-toaster.tsx:32–54.
+- The first round’s loopback Alice/Bob checks confirmed share discovery and revocation, scoped listing and starring, and the read/dismiss sequence for both ShareNotification and CalendarEventNotification. The event was created in a temporary shared calendar with scheduling mail disabled. EventSource reported changes for AddressBook, FileNode, Identity, Calendar and CalendarEvent. The tests checked removal of their fixtures.
+
+### v32-push, round 2
+
+- Shared writes check account and source/destination mailbox rights before optimistic updates. Automatic mark-as-read leaves unread mail alone when the share lacks `maySetSeen`. Shared deletes respect permanent deletion and trash-and-read, and rejected destroys report the count the server actually confirmed.
+- A failed shared account shows an error under its own heading. Appearance rebuilds when account IDs or names change, preserving unapplied input when unread counts refresh. Shared All mail sources use the Inbox and custom-folder default. Each message’s own source resolves its Junk role.
+- Notice flights end even if the initiating session has gone away. Pulls after the initial backlog use JMAP changes or an incremental creation-time filter. The centre persists read and dismissal state per login, and only notices at or after the first pull can toast. Stream reconnect catch-up runs at most once per 15 minutes. StateChange events still trigger coalesced refreshes.
+- The active login string is passed to both the sidebar session and the unified pool, and remembering that session stores the same string. Cross-account unified sources can use a different remembered login string for the same shared JMAP account, because deduplication may retain the route through another login. Distinct sign-in aliases can exist as separate remembered entries. Routing stays as it was pending v31-xacct.
+- Merged main at `946c23c` with toolkit `0ac7189`. This lane adds no one-line fields.
+
+### v32-push, round 3
+
+- Merged main at `6bc7746`. Shared moves use xacct's source plus raw destination ID, and actions and Undo are queued by source. Shared rights are checked before a write, including the chosen destination. Undo validates current shared folder rights. Active mailbox counts skip foreign rows at both update sites.
+- The sidebar loads shared mailboxes into the same source cache used by unified lists. This gives conversation cards their own Trash and Junk roles. Among shared routes to the same server account, unified picks the active login first and uses the same qualified message and thread IDs as its sidebar. A signed-in account's direct personal source retains priority. No client-side thread grouping was changed.
+- Shared delete uses xacct's destroy and trash-read mapping. The decision is captured when the action is confirmed. Destroy requires a server confirmation for each ID, and trash-and-read updates the mailbox and read flag together.
+- Loopback Alice/Bob verified a read-only share with zero Email/set requests and a real same-ID collision with the personal message unchanged. The live checks covered switching during a notice pull, signing out with an undismissed notice, pushes during Calendar editing and edge resizing, contact editing and Files rename, hiding and revoking the open share, forced push disconnects, delete preferences, and the shared All Mail filter. Two shared accounts were used in the demo to check reordering and hiding in both themes. The two logins have only one other shared mail account each.
+- A live CalendarEventNotification was saved and toasted before server acknowledgement. Dismiss then removed just the local entry, and the calendar grant survived. Three forced stream reconnects generated zero JMAP calls during backoff. The final server object and ACL snapshots matched for both accounts, and a scan found no remaining round-three fixtures. Checks passed with 2,023 tests, 23 ignored, a warning-free release build and 24 probes across ten light and dark mockshots.
+
+### v32-push, round 4
+
+- The bell keeps up to 500 server notices per login alongside the 50 ordinary history entries. The initial pull reports older arrivals in one summary. Summaries, capped entries, Do not disturb and hidden draft notices leave the underlying server records alone. A detailed toast or an explicit read or dismissal can acknowledge an individual record. Clear stays local. A queued toast checks which of its entries are still in the bell before displaying.
+- Destroy counts an explicit `notFound` as already gone. Draft discard and Empty Trash use the same checked destroy path.
+- Every reconnect refreshes mail folders, shared mailboxes, notices and identities. Loaded Calendar, Contacts and Files check recorded JMAP states first. Their fallback full reads are limited to one per view per 15 minutes on reconnect. StateChange pushes continue to refresh affected views.
+- The active login stays preferred for shared rows. The row key currently also scopes cached mailbox rights and routes the write and its Undo. Substituting an alternate login in that key would change the sidebar and unified row identities. An independent, permission-checked credential route with matching Undo scope is outside this merge.
+- Merged main at `64a2952` and toolkit `f43818d`. Shared action gating stays in the message, More, card and Tag menus. The toolkit Tag filter, lazy Copy to account, and Settings row construction stay in place. Removed the obsolete signatures button handler.
+- Local Stalwart retained all 80 unseen records after their away summary appeared and the bell saved them. Read-only actions sent no mail writes, and the Shared context menu still opened Appearance. With a real same-ID collision, the shared writes and Undo left the other message untouched. The lazy Copy to account menu opened its destination folders and copied from the selected row's shared account. A stale draft discarded cleanly after Stalwart returned `notFound`. After 180 seconds without network access, the open Calendar and loaded Contacts caught up through `CalendarEvent/changes` and `ContactCard/changes`. Both fixture accounts matched their baseline after cleanup.
+
+### v32-push, final merge review
+
+- Merged main `15f8d82`. The composer keeps its directory, templates, priority and classification, while identity changes update the From list and preserve a chosen sender. Shared-mail and spelling-dictionary settings retain their validation. Shared state and the mention directory both reset on sign-out. The loopback tests use main's connector and the merged draft calls use the current signature.
+- Empty Trash checks for a stalled page of missing IDs and bounds retries from the first result count. An already-removed draft still discards successfully. The bell's Mark all read updates local state only. An individual notice is acknowledged after it is opened, dismissed or fully shown in its own toast. Notice retention uses an ID set to check existing entries.
+
+## v32-flicker — animations and transitions, frame by frame (2026-12-03)
+
+- `tools/flicker/` (README there) records every frame the window draws (`rec start DIR` on the
+  automation channel, `src/ui/framerec.rs`, automation runs only) and every frame DWM composes for
+  it (Windows Graphics Capture), on one QPC clock, then `analyze.py` flags pixels that go somewhere
+  and come back. Cases: Settings hover (slow, fast, in and out), the body menu in the reader and in
+  a conversation card (open, close, click away, repeated parks), list and sidebar hover, row menu
+  and cascade, account menu, toast, palette, shortcuts sheet, notification centre, tooltip, reader
+  switching, Files PDF preview; light and dark at 100 %. Evidence and index:
+  `review/img/flicker/index.md`.
+- Settings categories hover (owner's report): the hover fill faded with `rbox_a` over the side
+  pane, which is frosted chrome while the window has the focus. Below 1 the blend keeps the chrome
+  mark and the compositor shows it as a shade of Mica; at 1 it is an opaque flat pixel, so the row
+  jumped from the backdrop's tint to flat grey on the fade's last frame and back on the first frame
+  of the fade out. `fx::fade_fill` draws the row without and with the fill and mixes them with the
+  painter's key-aware fade. The background test window is never focused, so this is shown by
+  `a_nav_hover_over_frosted_chrome_fades_without_a_step` (toolkit painter, frost key, DWM over):
+  a final step of 8+ levels before, at most 3 per frame after. The folder drop mark uses it too.
+- Message body menu (owner's report): the window's frame is copied with its children clipped out,
+  and the host moves a WebView2 child before copying the new frame. Under a page the window kept
+  the last frame copied while nothing covered it, and WGC caught it for one composed frame: the
+  previous menu inside the page slot when a new one opened, pixel-identical to the frame drawn when
+  the earlier menu closed (3 of 6 trials). The page also came back over the menu as its fade-out
+  started, cutting the menu where it covered the page. Now the pages stay parked under their
+  stills until the popup's fade is done, the fade runs over the still, and `MailWeb::prime`
+  writes the still under the page just before it parks (0 of 6). Card pages and Files previews
+  do the same.
+- Files PDF preview: the view was shown before WebView2 drew, and the Files list showed through
+  it for about 22 ms. `MailWeb::prime_show` writes the frame's pixels under the view before it
+  shows. A popup over the preview flashed the whole Files list for one frame; with the prime it
+  does not (A/B with `MDMAIL_FLICKER_NO_PRIME=1`). The placeholder stays white: a grey one (the
+  viewer's #333333) showed WebView2's light first PDF frame as a flash (4 of 5 runs, 0 of 3 with
+  white); the viewer's own grey before its white page remains (WebView2's).
+- Menus never faded in: the motion read the menu's rectangle before the menu's draw placed it, so
+  the fade ran over an empty rectangle at the window's corner (the stray 14 x 14 redraws) and the
+  menu appeared in one frame. The open menu is placed before the motion step (`WinMenu::place`).
+  With fades working, one over a live Files preview started from the placeholder under it (a white
+  block for a frame): fades skip a live Files page as they skip the reader's and the cards', and
+  the preview stays parked through a popup's fade-out as the pages do.
+- After the reboot: merged origin/main 64a2952 (toolkit f43818d; its host, frost, painter and
+  crossfade code behind these findings is unchanged). The fixed cases were captured again on the
+  merged build and on a baseline of main with only the recorder added (`flicker-m-base`,
+  `flicker-m-fix`): main still flashes under the pages (the first right-click in a fresh message
+  showed "No message selected" inside it for 13 ms; a card page 7 ms; the Files list through a
+  PDF preview at open and under a popup), the merged fix does not. It showed one more: the Files
+  preview coming back from parked had its still dropped a frame early, so the prime wrote a white
+  placeholder under it (one frame); the still is now drawn through the un-park frame (0 of 6).
+- Not changed: a list row's hover cross-fades the date and its hover buttons (by design); leaving
+  an HTML message hides the page at once and the next message fades in from the reader's
+  background (no blank frame beyond the fade's first); a body menu over a live page still opens
+  without a fade, since no still is in the last frame to fade from.
+- Toolkit asks (not edited): present a child's old and new rectangles before `children.apply`
+  moves or shows it (the general fix for what `MailWeb::prime*` works around); make blended fills
+  over frosted chrome key-aware (or document it). Details in the lane report.
+- Not verified: 150 % scale (one 100 % monitor here), the focused window's Mica on a real screen,
+  the keyboard focus returning to a page that stays parked a few frames longer after its menu.
+
+### v32-flicker review fixes and merge of origin/main 72b2947
+
+- A page shown again while parked under a closing popup (theme change, remote content let in)
+  kept a stale still for a popup opened within the fade-out. The pages' shows are recorded when
+  they park (`Shell::page_shows`) and the linger holds only while none changed; a changed page
+  comes back at once (its fade-out is then cut, as before v32-flicker) and the next popup captures
+  it afresh. `park-restyle` in tools/flicker drives it.
+- The Files preview is primed and shown only from a draw call whose damage holds its whole slot;
+  otherwise it waits a frame (redraw of the slot asked).
+- Merged origin/main 72b2947 (v32-composer, v32-push; toolkit still f43818d): only CHANGELOG and
+  PLAN conflicted; the park code in `reading.rs` merged untouched. On the merged build: park-repeat
+  0 flashes in 12 trials (light, dark), card and reader menus 0, Files preview only WebView2's own
+  PDF toolbar and bootstrap frames. Tests 2048 passed; mockshot 80/80 on 20 screens.
+- Found, not changed (also on main): switching the theme with an HTML message open shows the page
+  in the new colours for one frame (8 ms) before its own fade from the old rendering runs (dark,
+  white, grey, then light). It is inside the page (the reader shell's `reshow`/`reveal`, the view
+  stays placed), `theme-reader` in tools/flicker.
+
 ## v32-pin3 (2026-12-03)
 
 - Pin `mdshared-ui`, `mdshared-app` and `mdshared-text` to `3d1bae2`. The toolkit range contains the envelope glyph, the two optional Dropdown behaviors and PropGrid typography. `Dropdown::selected()` keeps its `Option<usize>` signature. mdmail has no callers on that widget.
@@ -1924,3 +2166,11 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Tab and Shift+Tab traverse dropdowns in the event editor, custom repeat, task panel, and calendar import and subscription dialogs. Dragging away before release gives up dropdown focus. Choosing an end condition focuses its date or count field, or the repeat interval for Never.
 - All 39 probes passed across 12 background mockshots. Mockshots and interaction captures in both themes are in `../review/img/v32-pin3/`. Demo interaction checks cover custom repeat re-selection, reminder presets and removal, drag-off, and keyboard navigation. No live Stalwart writes were needed.
 - `cargo test --locked` passed 2,023 unit tests and the version-resource integration test, with 25 ignored. The release build had zero warnings.
+
+### v32-pin3 keyboard review and merge of origin/main c5a3285
+
+- Tab exits either end of the task pane and hands focus to the window. Pending edits still save when focus leaves. The modal event editor and calendar dialogs keep their own Tab cycles.
+- Keyboard picks keep the dropdown focused. If a reminder is added or removed, focus follows the remaining reminder control. Custom repeat Ends moves focus to its companion input.
+- Closed dropdowns pass Ctrl+Enter, Escape, Tab, F6 and window shortcuts through. Arrow keys and ordinary typing cannot change a closed dropdown or reach calendar navigation.
+- The merged `cargo test --locked` run passed 2,076 unit tests and two integration tests, with 30 ignored.
+- The background demo checked both directions out of the task pane, saving a note while tabbing out, keeping the chosen repeat focused, Ctrl+Enter, F6, and the event editor’s modal Tab cycle in both themes.

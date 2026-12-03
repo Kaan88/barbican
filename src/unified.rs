@@ -150,6 +150,14 @@ pub fn cached_client(user: &str) -> Option<Arc<Client>> {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
 }
 
+/// Already-signed-in sessions for the assistant. This never connects a remembered login.
+pub(crate) fn connected_clients() -> Vec<(String, Arc<Client>)> {
+    let mut clients: Vec<_> = POOL.lock().unwrap().as_ref().into_iter().flatten()
+        .filter(|(_, c)| !c.is_rejected()).map(|(user, c)| (user.clone(), c.clone())).collect();
+    clients.sort_by(|a, b| a.0.cmp(&b.0));
+    clients
+}
+
 /// Client for a remembered user, connecting it (blocking) if needed.
 pub fn client(user: &str) -> Option<Arc<Client>> {
     if let Some(c) = cached_client(user) {
@@ -284,6 +292,10 @@ pub fn remember_boxes(key: &str, list: Vec<Value>) {
     SOURCE_BOXES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), list);
 }
 
+pub fn forget_boxes(key: &str) {
+    if let Some(map) = SOURCE_BOXES.lock().unwrap().as_mut() { map.remove(key); }
+}
+
 /// The source key of unified row `id` (None: a plain id of the account on screen).
 pub fn row_source_key(id: &str) -> Option<String> {
     parse_row(id).map(|(user, shared, _)| source_key(user, shared))
@@ -361,7 +373,12 @@ fn users() -> Vec<String> {
     let active = active_user();
     if !cross_account() { return if active.is_empty() { vec![] } else { vec![active] }; }
     let mut all: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect();
-    if !active.is_empty() && !all.contains(&active) { all.insert(0, active); }
+    if !active.is_empty() {
+        all.retain(|user| user != &active);
+        // A shared account reachable through the active login gets the same row ID here as
+        // in its sidebar folder, even if another remembered login was listed first.
+        all.insert(0, active);
+    }
     all
 }
 
@@ -372,7 +389,7 @@ pub fn sources() -> Vec<Source> {
         let Some(c) = client(&user) else { return vec![] };
         let mut v = vec![Source { user: user.clone(), client: c.clone(), account: c.account.clone(), shared: false }];
         if group {
-            for a in shared_accounts(&c.session, &c.account) {
+            for a in shared_accounts(&c.session_snapshot(), &c.account) {
                 v.push(Source { user: user.clone(), client: c.clone(), account: a, shared: true });
             }
         }
@@ -395,13 +412,9 @@ fn dedupe_by<T, K: std::hash::Hash + Eq>(items: Vec<T>, shared: impl Fn(&T) -> b
     items.into_iter().filter(|s| !shared(s) || seen.insert(key(s))).collect()
 }
 
-const MAILBOX_PROPS: [&str; 7] = ["id", "name", "role", "parentId", "unreadEmails", "totalEmails", "myRights"];
-
 /// Mailboxes of a JMAP account through a login's client.
 pub fn mailboxes_of(c: &Client, account: &str) -> Result<Vec<Value>, String> {
-    if account == c.account { return c.mailboxes(); }
-    let r = c.call(json!([["Mailbox/get", {"accountId": account, "ids": null, "properties": MAILBOX_PROPS}, "0"]]))?;
-    Ok(r[0][1]["list"].as_array().cloned().unwrap_or_default())
+    if account == c.account { c.mailboxes() } else { c.scoped(account).mailboxes() }
 }
 
 /// A source's inbox (by role, else a folder named Inbox).
@@ -412,15 +425,36 @@ fn inbox_of(list: &[Value]) -> Option<&Value> {
 
 type SourcePage = (Vec<Value>, usize, HashMap<String, usize>, i64);
 
+fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Value> {
+    let selected = configured.unwrap_or_else(|| crate::shared_mail::default_all_folders(boxes));
+    let conditions: Vec<_> = boxes.iter().filter_map(|b| b["id"].as_str())
+        .filter(|id| selected.iter().any(|s| s == id)).map(|id| json!({"inMailbox": id})).collect();
+    (!conditions.is_empty()).then(|| json!({"operator": "OR", "conditions": conditions}))
+}
+
 /// One page of a source's inbox (optionally narrowed by a text search).
-fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) -> Result<SourcePage, String> {
+fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, all_mail: bool) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
-    let inbox = inbox_of(&boxes).ok_or_else(|| format!("{}: no inbox", src.user))?;
-    let unread = inbox["unreadEmails"].as_i64().unwrap_or(0);
-    let inbox_id = inbox["id"].as_str().unwrap_or("").to_string();
-    let filter = match text {
-        Some(t) => json!({"operator": "AND", "conditions": [{"inMailbox": inbox_id}, {"text": t}]}),
-        None => json!({"inMailbox": inbox_id}),
+    let inbox = inbox_of(&boxes);
+    let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
+    let filter = if all_mail {
+        let mut conditions = Vec::new();
+        let prefs = crate::settings::Settings::load();
+        let configured = (!src.shared).then(|| crate::shared_mail::ids(&prefs, crate::shared_mail::ALL_FOLDERS, &src.client.state_key())).flatten();
+        let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
+        conditions.push(scope);
+        if let Some(t) = text {
+            let role_id = |role: &str| boxes.iter().find(|b| b["role"] == role)
+                .and_then(|b| b["id"].as_str().map(str::to_owned));
+            conditions.push(crate::gsearch::mailbox_search_filter(t, None, role_id));
+        }
+        if conditions.is_empty() { json!({}) } else { json!({"operator": "AND", "conditions": conditions}) }
+    } else {
+        let inbox_id = inbox.and_then(|m| m["id"].as_str()).ok_or_else(|| format!("{}: no inbox", src.user))?;
+        match text {
+            Some(t) => json!({"operator": "AND", "conditions": [{"inMailbox": inbox_id}, {"text": t}]}),
+            None => json!({"inMailbox": inbox_id}),
+        }
     };
     let r = src.client.call(json!([
         ["Email/query", {"accountId": src.account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -448,7 +482,7 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) 
 }
 
 /// Give a fetched message its unified row id (the server id stays in `__id`) and source.
-fn tag_row(m: &mut Value, user: &str, shared: Option<&str>, key: &str) {
+pub fn tag_row(m: &mut Value, user: &str, shared: Option<&str>, key: &str) {
     let real = m["id"].as_str().unwrap_or("").to_string();
     m["__id"] = json!(real);
     m["id"] = json!(row_id(user, shared, &real));
@@ -483,14 +517,14 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
-pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize) -> Result<Page, String> {
+pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, all_mail: bool) -> Result<Page, String> {
     let srcs = sources();
     if srcs.is_empty() { return Err("No account is connected.".into()); }
     let handles: Vec<_> = srcs.into_iter().map(|s| {
         let p = pos.get(&s.key()).copied().unwrap_or(0);
         let l = limit.get(&s.key()).copied().unwrap_or(default_limit).max(1);
         let text = text.clone();
-        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l)))
+        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l, all_mail)))
     }).collect();
     let (mut all, mut total, mut threads, mut errs) = (vec![], 0, HashMap::new(), vec![]);
     let mut counts = HashMap::new();
@@ -626,17 +660,11 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
         "unpin" => set(json!({"keywords/$pinned": null})),
         a if a.starts_with("tag:") => set(json!({format!("keywords/$label:{}", &a[4..]): true})),
         a if a.starts_with("untag:") => set(json!({format!("keywords/$label:{}", &a[6..]): null})),
-        "destroy" => {
-            let r = c.call(json!([["Email/set", {"accountId": account, "destroy": ids}, "d"]]))?;
-            if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-            match r[0][1]["notDestroyed"].as_object() {
-                Some(o) if !o.is_empty() => Err(o.values().map(crate::jmap::set_error).collect::<Vec<_>>().join("; ")),
-                _ => Ok(()),
-            }
-        }
+        "destroy" => c.scoped(account).destroy(ids).map(|_| ()),
         "trash-read" => { let t = role_target("trash")?; set(json!({"mailboxIds": {t: true}, "keywords/$seen": true})) }
-        "delete" | "archive" | "spam" | "notspam" => {
-            let role = match action { "delete" => "trash", "archive" => "archive", "spam" => "junk", _ => "inbox" };
+        "spam" | "notspam" => c.scoped(account).mark_spam(ids, action == "spam"),
+        "delete" | "archive" => {
+            let role = if action == "delete" { "trash" } else { "archive" };
             let t = role_target(role)?;
             set(json!({"mailboxIds": {t: true}}))
         }
@@ -752,6 +780,18 @@ mod tests {
         assert_eq!(shared_accounts(&s, "own"), vec!["grp".to_string()]);
         assert_eq!(source_key("u", Some("grp")), "u#grp");
         assert_eq!(source_key("u", None), "u");
+    }
+
+    #[test]
+    fn all_mail_defaults_exclude_special_folders_for_any_source() {
+        let boxes = vec![json!({"id": "in", "role": "inbox"}), json!({"id": "custom", "role": null}),
+            json!({"id": "trash", "role": "trash"}), json!({"id": "junk", "role": "junk"}),
+            json!({"id": "drafts", "role": "drafts"}), json!({"id": "sent", "role": "sent"})];
+        assert_eq!(all_mail_scope(&boxes, None), Some(json!({"operator": "OR", "conditions": [
+            {"inMailbox": "in"}, {"inMailbox": "custom"}]})));
+        assert_eq!(all_mail_scope(&boxes, Some(vec![])), None);
+        assert_eq!(all_mail_scope(&boxes, Some(vec!["sent".into()])), Some(json!({"operator": "OR", "conditions": [
+            {"inMailbox": "sent"}]})));
     }
 
     #[test]

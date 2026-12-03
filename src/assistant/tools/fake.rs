@@ -18,6 +18,7 @@ pub struct Account {
     pub mailboxes: Vec<Value>,
     pub emails: Vec<Value>,
     pub identities: Vec<Value>,
+    pub objects: HashMap<String, Vec<Value>>,
 }
 
 #[derive(Default)]
@@ -134,6 +135,39 @@ fn patch(e: &mut Value, path: &str, value: &Value) {
     }
 }
 
+fn create_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Map<String, Value> {
+    let mut created = Map::new();
+    let mut next = rows.len() + 1;
+    for (key, value) in args["create"].as_object().into_iter().flatten() {
+        while rows.iter().any(|row| row["id"] == format!("{prefix}{next}")) { next += 1; }
+        let id = format!("{prefix}{next}");
+        let mut row = value.clone();
+        row["id"] = json!(id);
+        rows.push(row);
+        created.insert(key.clone(), json!({"id": id}));
+        next += 1;
+    }
+    created
+}
+
+fn set_rows(rows: &mut Vec<Value>, args: &Value, prefix: &str) -> Value {
+    let created = create_rows(rows, args, prefix);
+    let mut updated = Map::new();
+    let mut destroyed = Vec::new();
+    for (key, fields) in args["update"].as_object().into_iter().flatten() {
+        if let Some(row) = rows.iter_mut().find(|r| r["id"] == key.as_str()) {
+            for (path, value) in fields.as_object().into_iter().flatten() { patch(row, path, value); }
+            updated.insert(key.clone(), Value::Null);
+        }
+    }
+    for key in args["destroy"].as_array().into_iter().flatten() {
+        let before = rows.len();
+        rows.retain(|row| row["id"] != *key);
+        if before != rows.len() { destroyed.push(key.clone()); }
+    }
+    json!({"accountId": args["accountId"], "created": created, "updated": updated, "destroyed": destroyed})
+}
+
 impl Store {
     pub fn new() -> Store {
         Store::default()
@@ -159,6 +193,11 @@ impl Store {
         self
     }
 
+    pub fn object(self, account: &str, kind: &str, value: Value) -> Store {
+        self.inner.lock().unwrap().account_mut(account).objects.entry(kind.into()).or_default().push(value);
+        self
+    }
+
     pub fn blob(self, id: &str, text: &str) -> Store {
         self.inner.lock().unwrap().blobs.insert(id.into(), text.into());
         self
@@ -179,17 +218,27 @@ impl Store {
         let state = self.inner.clone();
         let hook = self.hook.clone();
         let account = account.to_string();
+        let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
         let accounts: Map<String, Value> = self.inner.lock().unwrap().accounts.iter().map(|a| {
             let mut caps = json!({"urn:ietf:params:jmap:mail": {}});
             if !a.identities.is_empty() {
                 caps["urn:ietf:params:jmap:submission"] = json!({});
+            }
+            for (kind, cap) in [
+                ("AddressBook", "urn:ietf:params:jmap:contacts"),
+                ("Calendar", "urn:ietf:params:jmap:calendars"),
+            ] {
+                if a.objects.contains_key(kind) {
+                    caps[cap] = json!({});
+                    if !using.contains(&cap) { using.push(cap); }
+                }
             }
             (a.id.clone(), json!({"name": a.name, "accountCapabilities": caps}))
         }).collect();
         let mut client = crate::jmap::Client::fake(
             "https://mail.example.test",
             account.as_str(),
-            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+            &using,
             move |calls| {
                 let f = hook.lock().unwrap().clone();
                 if let Some(f) = f {
@@ -237,6 +286,8 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
         let id = &call[2];
         let account = args["accountId"].as_str().unwrap_or("").to_string();
         let response = match name {
+            "Core/echo" => json!([name, args, id]),
+            "Email/import" => json!([name, {"accountId": account}, id]),
             "Email/query" => {
                 let acc = state.accounts.iter().find(|a| a.id == account).cloned().unwrap_or_default();
                 let mut ids: Vec<Value> = acc
@@ -299,6 +350,7 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let mut destroyed = Vec::new();
                 let mut not_updated = Map::new();
                 let mut not_destroyed = Map::new();
+                let created = create_rows(&mut acc.emails, args, "draft");
                 if let Some(update) = args["update"].as_object() {
                     for (eid, p) in update {
                         if denied.contains(&(account.clone(), eid.clone())) {
@@ -332,26 +384,41 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                         }
                     }
                 }
-                json!([name, {"accountId": account, "updated": updated, "destroyed": destroyed, "notUpdated": not_updated, "notDestroyed": not_destroyed}, id])
+                json!([name, {"accountId": account, "created": created, "updated": updated, "destroyed": destroyed, "notUpdated": not_updated, "notDestroyed": not_destroyed}, id])
             }
             "Mailbox/set" => {
                 let acc = state.account_mut(&account);
-                let mut created = Map::new();
-                if let Some(create) = args["create"].as_object() {
-                    for (key, m) in create {
-                        let n = acc.mailboxes.len() + 1;
-                        let new_id = format!("mb{n}");
-                        let mut m = m.clone();
-                        m["id"] = Value::String(new_id.clone());
-                        acc.mailboxes.push(m);
-                        created.insert(key.clone(), json!({"id": new_id}));
-                    }
-                }
-                json!([name, {"accountId": account, "created": created, "updated": {}, "destroyed": [], "notCreated": {}, "notUpdated": {}}, id])
+                json!([name, set_rows(&mut acc.mailboxes, args, "mb"), id])
+            }
+            "EmailSubmission/set" => json!([name, {"accountId": account, "created": {"s": {"id": "submission1"}}}, id]),
+            "AddressBook/get" | "ContactCard/get" | "Calendar/get" | "CalendarEvent/get" => {
+                let kind = name.split_once('/').unwrap().0;
+                let acc = state.account_mut(&account);
+                let rows = acc.objects.entry(kind.into()).or_default();
+                let list: Vec<_> = rows.iter().filter(|v| args["ids"].as_array().is_none_or(|ids| ids.contains(&v["id"]))).collect();
+                json!([name, {"accountId": account, "state": "s1", "list": list}, id])
+            }
+            "ContactCard/query" | "CalendarEvent/query" => {
+                let kind = name.split_once('/').unwrap().0;
+                let rows = state.account_mut(&account).objects.entry(kind.into()).or_default();
+                let position = args["position"].as_u64().unwrap_or(0) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(5000) as usize;
+                let ids: Vec<_> = rows.iter().skip(position).take(limit).map(|r| &r["id"]).collect();
+                json!([name, {"accountId": account, "position": position, "total": rows.len(), "ids": ids}, id])
+            }
+            "ContactCard/set" | "CalendarEvent/set" => {
+                let kind = name.split_once('/').unwrap().0;
+                let rows = state.account_mut(&account).objects.entry(kind.into()).or_default();
+                json!([name, set_rows(rows, args, if kind == "ContactCard" { "ct" } else { "ev" }), id])
             }
             "blob/download" => {
                 let text = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
                 json!([name, {"text": text}, id])
+            }
+            "blob/upload" => {
+                let blob = format!("upload{}", state.blobs.len());
+                state.blobs.insert(blob.clone(), args["text"].as_str().unwrap_or("").to_string());
+                json!([name, {"blobId": blob}, id])
             }
             other => panic!("fake: the method {other} is not implemented"),
         };

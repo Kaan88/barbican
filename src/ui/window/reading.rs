@@ -47,6 +47,7 @@ pub enum Pick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Compose(Kind),
+    Assistant,
     Mail(String),
     Move,
     CopyAccount,
@@ -114,8 +115,13 @@ pub struct Rx {
     pub thumbs: ThumbGuard,
     /// Links clicked in the page and what was done with them.
     pub links: Vec<String>,
-    /// A popup covers the page (it is parked, its still drawn).
+    /// A popup covers the page (it is parked, its still drawn), or one that closed still fades.
     pub covered: bool,
+    /// A popup was open in the last frame.
+    pub open_last: bool,
+    /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
+    /// parked has a stale still, so the pages come back rather than linger under it.
+    pub parked_shows: u64,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -269,12 +275,25 @@ impl Shell {
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
         // the page is a native child: left in place it would hide a popup and take its pointer
-        let covered = self.popups().any();
+        let open = self.popups().any();
+        // a popup that closed over the pages fades out where it was (`fx.popup`): they stay parked
+        // under their stills until it has, and for the frame it closed in, so the fade is of the
+        // still and not cut where a page comes back over it, and the last frame copied under the
+        // pages before they return shows them, not the menu (v32-flicker)
+        // A page shown again while parked (a theme change, remote content let in) has a stale
+        // still: no lingering then, so a popup that opens next captures the page afresh
+        let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading())
+            && self.page_shows() == self.rx.parked_shows;
+        self.rx.open_last = open;
+        let covered = open || lingering;
         let shown = self.rx.place == Some(Place::Shown);
+        if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
         if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
             match img {
                 Some(i) => {
+                    // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
+                    if let Some(w) = self.web.as_ref() { w.prime(&i); }
                     self.reader.still = Some(i);
                     self.reader.show_still = true;
                     self.rx.capture = "capture_child (Parent): real pixels".into();
@@ -293,6 +312,9 @@ impl Shell {
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
+        // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
+        // reader's, the cards', the Files preview's) back once nothing fades over them any more
+        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
@@ -316,7 +338,7 @@ impl Shell {
     /// conversation and the thumbnails.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn message_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, id: &str, res: Result<(Arc<Value>, Vec<Value>, Option<crate::Prepared>), String>,
-        plan: MarkRead, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
+        plan: MarkRead, may_send_receipt: bool, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
@@ -331,7 +353,7 @@ impl Shell {
                 self.compose_draft(cx, &m);
                 return cx.request_redraw_all();
             }
-            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client),
+            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client, may_send_receipt),
             Err(_) => self.reader_closed(),
         }
         self.mark_when_shown(cx, id, plan);
@@ -352,7 +374,7 @@ impl Shell {
         }
     }
 
-    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>) {
+    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>, may_send_receipt: bool) {
         if let Some(head) = self.reader.head.as_mut() {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
@@ -374,7 +396,7 @@ impl Shell {
         if self.status != super::dock::PARKED_NOTE { self.status.clear(); }
         match &client {
             Some(c) => {
-                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot());
+                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
                 self.followup(f);
             }
             None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
@@ -663,11 +685,52 @@ impl Shell {
         self.act_in(cx, ids, action, &folder, confirmed)
     }
 
+    pub(super) fn shared_action_error(&self, ids: &[String], action: &str, folder: &str) -> Option<&'static str> {
+        if !matches!(self.session, Session::Live { .. }) || !ids.iter().any(|id| crate::shared_mail::is_shared(id)) { return None; }
+        let target = super::reader_actions::move_target(action).map(|(_, folder)| folder);
+        let groups = mail::role_groups(folder, ids);
+        let action = mail::resolve_toggle(ids, action);
+        let trash_read = settings::str_pref("deleteAction", "trash") == "trash-and-read";
+        for (role, group) in actions::group_actions(groups, &action) {
+            let permanent = action == "delete" && mail::delete_destroys(&role);
+            for (_, source) in super::reader_actions::by_source(&group) {
+                if !crate::shared_mail::is_shared(&source[0]) { continue; }
+                let Ok(client) = self.write_client(&source) else { continue }; // write_plan reports disconnected logins
+                for id in &source {
+                    let m = mail::email(id).or_else(|| mail::conv_message(id));
+                    let opened = self.reader.guard.is_open(id).then(|| self.rx.msg.as_deref()).flatten();
+                    if let Err(error) = crate::shared_mail::check_message(&client, id, m.as_ref().or(opened),
+                        &action, permanent, !permanent && trash_read, target.as_deref())
+                    { return Some(error); }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
+        let id = self.reader.guard.current()?;
+        if !crate::shared_mail::is_shared(id) { return None; }
+        let folder = self.open.as_deref().unwrap_or(mail::CONV);
+        let action = match tool {
+            Tool::Archive => "archive", Tool::Delete => "delete", Tool::Move => "move", Tool::Tag => "tag",
+            Tool::Unread => "unread", Tool::Star => "star",
+            Tool::Spam => if mail::acting_role(folder, &[id.to_string()]) == "junk" { "notspam" } else { "spam" },
+            _ => return None,
+        };
+        self.shared_action_error(&[id.to_string()], action, folder)
+    }
+
     /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
     /// message from its own mailbox, never from the folder the conversation was opened in).
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
         if ids.is_empty() { return false; }
+        if let Some(error) = self.shared_action_error(&ids, action, folder) {
+            self.status = error.into();
+            cx.request_redraw_all();
+            return false;
+        }
         // every account's rows are written through their own login, to their own account, in that
         // account's write lane (`write_client`; a unified row's bare id is some other message in
         // any other account). A login that is not connected here, or a move to a folder of
@@ -824,6 +887,10 @@ impl Shell {
 
     /// A toolbar button.
     pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        if let Some(error) = self.shared_tool_error(t) {
+            self.status = error.into();
+            return cx.request_redraw_all();
+        }
         let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
@@ -932,22 +999,24 @@ impl Shell {
             items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
             items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
         }
+        let folder = self.open.as_deref().unwrap_or(mail::CONV);
+        let enabled = |action| self.shared_action_error(ids, action, folder).is_none();
         let mark_sep = !items.is_empty();
-        let mut mark = Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" });
+        let mut mark = Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" }).enabled(enabled("read"));
         if mark_sep { mark = mark.sep(); }
         items.push(mark.into());
-        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
+        items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").enabled(enabled("star")).into());
         // Pin is a mark like the others: offered wherever the row's own account can be written
         if one && self.can_write_row(&ids[0]) {
             let (key, label) = if first["keywords"]["$pinned"] == true { ("unpin", "Unpin") } else { ("pin", "Pin") };
-            items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).into());
+            items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).enabled(enabled(key)).into());
         }
-        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
+        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")).sep().into());
         let tag_row = items.len();
-        items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).into());
-        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").into());
-        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").into());
-        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").danger());
+        items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")).into());
+        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into());
+        items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
+        items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").enabled(enabled("delete")).danger());
         if !from_list || self.demo || crate::phish::setup_cached().is_some() {
             items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into());
         }
@@ -962,7 +1031,7 @@ impl Shell {
         if !copies.is_empty() {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
-        let tags = self.tag_rows(ids);
+        let tags = if enabled("tag") { self.tag_rows(ids) } else { vec![] };
         Some(items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
@@ -974,15 +1043,17 @@ impl Shell {
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
         let ids = self.targets(false);
         let d = |c: Cmd| Pick::Do(c);
+        let folder = self.open.as_deref().unwrap_or(mail::CONV);
+        let enabled = |action| self.shared_action_error(&ids, action, folder).is_none();
         let mut items = vec![
-            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO),
-            Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG),
+            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")),
+            Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
             let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
             items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
-                if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN));
+                if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN).enabled(enabled("pin")));
         }
         // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file, read
         // through its own login and account (not offered when that login is not connected)
@@ -1013,13 +1084,16 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
+        if !self.demo && !crate::ai::Config::load_local().hidden {
+            items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep());
+        }
         let copies = self.copy_rows(&ids);
         let copy_row = items.len();
         if !copies.is_empty() {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
-        let tags = self.tag_rows(&ids);
+        let tags = if enabled("tag") { self.tag_rows(&ids) } else { vec![] };
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
@@ -1056,6 +1130,10 @@ impl Shell {
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
     pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
+        if let Some(error) = self.shared_action_error(&ids, "tag", self.open.as_deref().unwrap_or(mail::CONV)) {
+            self.status = error.into();
+            return cx.request_redraw_all();
+        }
         let items = self.tag_rows(&ids);
         if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
@@ -1129,6 +1207,7 @@ impl Shell {
                 self.run_search(cx, true);
             }
             Cmd::Mail(a) => { self.act(cx, ids, &a); }
+            Cmd::Assistant => self.ai_toggle(cx),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),
@@ -1173,6 +1252,10 @@ impl Shell {
 
     pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
         if ids.is_empty() { return; }
+        if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
+            self.status = error.into();
+            return cx.request_redraw_all();
+        }
         // the folders of the messages' own account: another account's rows (a unified row of
         // another login or a shared account) move only among that account's folders
         let groups = super::reader_actions::by_source(&ids);
@@ -1182,11 +1265,18 @@ impl Shell {
         }
         let source = groups.into_iter().next().map(|g| g.0).unwrap_or_default();
         let (rows, current): (Vec<(String, String, i32, &'static str)>, String) = if source.is_empty() {
-            (mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect(), self.open.clone().unwrap_or_default())
+            (mail::folder_rows().iter().filter(|f| !mail::is_virtual_folder(&f.id))
+                .map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect(), self.open.clone().unwrap_or_default())
         } else {
             if let Err(why) = self.write_client(&ids) { self.status = why; return cx.request_redraw_all(); }
             let Some(list) = crate::unified::row_boxes(&ids[0]) else { return self.picker_after_folders(cx, ids) };
-            (mail::source_folder_rows(&list).into_iter().map(|(id, name, depth, icon)| (id, name, depth, folder_icon(icon))).collect(), String::new())
+            let shared = crate::shared_mail::is_shared(&ids[0]);
+            let rows = mail::source_folder_rows(&list).into_iter()
+                .filter(|(id, ..)| !shared || list.iter().any(|b| b["id"] == id.as_str() && crate::shared_mail::may_add(b)))
+                .map(|(id, name, depth, icon)| (id, name, depth, folder_icon(icon))).collect();
+            let current = self.open.as_deref().filter(|id| super::reader_actions::write_source(id) == source)
+                .map(crate::unified::real_id).unwrap_or_default().to_string();
+            (rows, current)
         };
         self.rx.hover_pick = None;
         self.fm.moving_folder = None;
@@ -1934,7 +2024,11 @@ impl Shell {
                 let to = rest.trim();
                 if self.tree.folder(to).is_none() { return Some(format!("no folder {to}")); }
                 let ids = self.targets(false);
-                self.act(cx, ids, &format!("move:{to}"));
+                let action = match crate::shared_mail::folder_ref(to) {
+                    Some((_, _, raw)) => super::reader_actions::move_in(&super::reader_actions::write_source(to), raw),
+                    None => format!("move:{to}"),
+                };
+                self.act(cx, ids, &action);
                 format!("ok {}", self.rx.last)
             }
             "tag" => {

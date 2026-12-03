@@ -282,12 +282,19 @@ pub fn landing(view: View, owner: &str, gen: u64) -> bool {
 /// login that is no longer current, or one a newer load has overtaken, changes nothing.
 pub fn load_failed(view: View, owner: &str, gen: u64) {
     if !is_current(owner) { return; }
-    with(|l| l.load_failed(view, owner, gen));
+    with(|l| {
+        if l.newest_load(view, gen) {
+            l.load_failed(view, owner, gen);
+            l.finish(view);
+        }
+    });
 }
 
 /// `view`'s changes cannot be read from the server (a refused push type): nothing keeps it fresh
 /// for the rest of the session, so every visit loads it in full.
 pub fn unfollow(view: View) { with(|l| l.unfollow_for_the_session(view)) }
+
+pub fn push_supported(view: View) -> bool { with(|l| !l.unfollowable.contains(&view)) }
 
 /// A login came up (sign-in, account switch): it takes the views over — the recorded states are
 /// the login that left's, so nothing of them is reused. Called only once the attempt succeeded, so
@@ -357,7 +364,11 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
     if let Some(all) = change["changed"].as_object() {
         for (acc, types) in all {
             if acc == account { continue; }
-            if let Some(t) = types.as_object() { out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned()); }
+            if let Some(t) = types.as_object() {
+                out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned());
+                if t.contains_key("Mailbox") { out.insert("SharedMailbox".into()); }
+                if t.contains_key("Email") || t.contains_key("Thread") { out.insert("SharedEmail".into()); }
+            }
         }
     }
     out
@@ -466,6 +477,7 @@ pub fn view_props(view: View, ty: &str) -> Option<Value> {
     match view {
         View::Calendar => (ty == "Calendar").then(|| json!(crate::calendar::CAL_PROPS.to_vec())),
         View::Files => Some(json!(crate::files::PROPS.to_vec())),
+        View::Contacts if ty == "AddressBook" => Some(json!(["id", "name", "description", "sortOrder", "isDefault", "isSubscribed", "shareWith", "myRights"])),
         View::Contacts | View::Identities => None,
     }
 }
@@ -476,10 +488,12 @@ pub fn view_props(view: View, ty: &str) -> Option<Value> {
 /// Hand the outcome to [`settle`] on the UI thread.
 pub fn run_deltas(view: View, c: &Client) -> Option<Outcome> {
     let owner = c.state_key();
-    if !is_current(&owner) { return None; }
-    let steps = with(|l| l.steps(view, &owner))?;
-    if !with(|l| l.begin(view, Instant::now())) { return None; }
-    Some(run(c, &steps, |ty| view_props(view, ty)))
+    if !current().is_some_and(|active| std::ptr::eq(active.as_ref(), c)) { return None; }
+    let steps = with(|l| {
+        if !l.begin(view, Instant::now()) { return None; }
+        Some(l.steps(view, &owner).filter(|_| l.health(view, &owner).complete))
+    })?;
+    Some(steps.map_or(Outcome::Full, |steps| run(c, &steps, |ty| view_props(view, ty))))
 }
 
 /// A view's delta outcome is in (UI thread): the full load to run, the delta to apply, or a rerun,
@@ -502,7 +516,10 @@ pub fn set_settings_cache(srv: crate::server_settings::Shared) { let _ = SETTING
 pub fn load_identities(c: &Client) -> Result<(Vec<Value>, Option<String>), String> {
     let acc = crate::identities::account(c);
     let r = c.call(json!([["Identity/get", {"accountId": acc, "ids": null}, "i"]]))?;
-    Ok((r[0][1]["list"].as_array().cloned().unwrap_or_default(), r[0][1]["state"].as_str().map(String::from)))
+    let value = &r[0][1];
+    if r[0][0] != "Identity/get" { return Err(crate::jmap::method_error(value)); }
+    let list = value["list"].as_array().cloned().ok_or("Invalid Identity/get response")?;
+    Ok((list, value["state"].as_str().map(String::from)))
 }
 
 /// Identities read for `c` landed (UI thread): kept and recorded, unless the session is no
@@ -965,7 +982,7 @@ mod tests {
             "C": {"ShareNotification": "n1", "Mailbox": "m"}}});
         let mut got: Vec<String> = pushed_types(&ch, "A").into_iter().collect();
         got.sort();
-        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification"]);
+        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification", "SharedEmail", "SharedMailbox"]);
         assert!(pushed_types(&json!({"changed": {}}), "A").is_empty());
     }
 

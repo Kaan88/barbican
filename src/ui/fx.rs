@@ -10,7 +10,7 @@
 //! moment ([`Slot::finish`]): a cross-fade of one region, a pass over it per frame, for
 //! 100-170 ms with the curves below. `window/motion.rs` finds the changes.
 use mdshared_ui::anim::{fluent, Animator, Easing, Edge, PageEffect, PageTransition};
-use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::gfx::{Painter, Rect, Rgb};
 use std::time::Duration;
 
 /// A hover or press state taking over.
@@ -82,6 +82,29 @@ pub fn union(a: Rect, b: Rect) -> Rect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
     Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// A `fill` at `h` of its fade (0 none, 1 all), with `label` over it (v32-flicker): a row's hover
+/// in Settings' list, a folder's drop mark. They sit on the side pane, which is frosted chrome
+/// while the window has the focus: a fill blended at `h` < 1 keeps the chrome's mark and goes to
+/// the compositor as a faint shade of the Mica behind it, while the whole fill at 1 is an opaque
+/// pixel of the flat colour. Drawn that way the row jumped from the backdrop's tint to the flat
+/// grey on the fade's last frame (and back on the first frame of the fade out): the flicker over
+/// Settings' categories. So between
+/// 0 and 1 the row is drawn whole twice, without and with the fill, and the two are mixed by
+/// the painter's fade, which mixes chrome and opaque pixels as the compositor will show them
+/// (`Snapshot::crossfade_keyed`): the row goes from the backdrop to the flat fill without a step.
+pub fn fade_fill(p: &mut Painter, r: Rect, radius: f32, fill: Rgb, h: f32, mut label: impl FnMut(&mut Painter)) {
+    if h > 0.0 && h < 1.0 {
+        label(p);
+        let under = p.snapshot(r);
+        p.rbox(r, radius, fill);
+        label(p);
+        p.fade(&under, h);
+    } else {
+        if h >= 1.0 { p.rbox(r, radius, fill); }
+        label(p);
+    }
 }
 
 #[cfg(test)]

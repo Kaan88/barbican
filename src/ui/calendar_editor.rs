@@ -829,7 +829,7 @@ impl Editor {
             self.end.set_time(Some(time_of(st + Duration::hours(1))));
             if e.date() < s.date() { self.end.set_date(Some(date_of(s.date()))); }
             // a timed event needs a zone; without one it would save as floating time
-            if self.tz.is_none() { self.tz = Some(crate::agent::local_tz().to_string()); }
+            if self.tz.is_none() { self.tz = Some(crate::platform::local_tz().to_string()); }
         }
         if self.focus == Foc::StartTime { self.focus = Foc::StartDate; }
         if self.focus == Foc::EndTime { self.focus = Foc::EndDate; }
@@ -1170,7 +1170,7 @@ impl Editor {
         toggle::draw_toggle(p, pal, tg, &self.all_day, toggle::Look { hovered: self.hover == Some(EHit::AllDay), ..Default::default() });
         p.text(Face::Ui, 13.0, tg.right() + 8.0, y + ROW / 2.0, "All day", pal.text, 60.0);
         self.hits.push((EHit::AllDay, Rect::new(tg.x, y, tg.w + 70.0, ROW)));
-        let hint = if self.all_day.on() { String::new() } else { match &self.tz { Some(z) if z.as_str() != crate::agent::local_tz() => format!("{z} · {}", ce::your_time(self.start_dt(), self.end_dt(), false, z)), _ => String::new() } };
+        let hint = if self.all_day.on() { String::new() } else { match &self.tz { Some(z) if z.as_str() != crate::platform::local_tz() => format!("{z} · {}", ce::your_time(self.start_dt(), self.end_dt(), false, z)), _ => String::new() } };
         if !hint.is_empty() { p.text(Face::Ui, 12.0, x0 + 32.0, y + ROW + 8.0, &hint, pal.muted, 520.0); }
         y += ROW + GAP;
         // repeat and reminders
@@ -1593,7 +1593,7 @@ mod tests {
         let ev = json!({"@type": "Event", "title": "Day", "start": "2026-06-10T00:00:00", "duration": "P1D", "showWithoutTime": true, "calendarIds": {"c1": true}});
         let mut e = Editor::edit(ev, String::new(), None, &cals(), vec![]);
         e.set_all_day_on(false);
-        assert_eq!(e.form().tz.as_deref(), Some(crate::agent::local_tz().as_str()));
+        assert_eq!(e.form().tz.as_deref(), Some(crate::platform::local_tz().as_str()));
     }
 
     #[test]
@@ -1602,7 +1602,7 @@ mod tests {
         let e = Editor::edit(ev, String::new(), None, &cals(), vec![]);
         assert_eq!(e.tz.as_deref(), Some("America/New_York"));
         let hint = ce::your_time(e.start_dt(), e.end_dt(), false, "America/New_York");
-        if crate::agent::local_tz() == "America/New_York" { assert!(hint.is_empty()); } else { assert!(hint.starts_with("Your time: "), "{hint}"); }
+        if crate::platform::local_tz() == "America/New_York" { assert!(hint.is_empty()); } else { assert!(hint.starts_with("Your time: "), "{hint}"); }
     }
 
     /// Against the local Stalwart (alice): an event in another zone opens on its own clock with
@@ -1616,7 +1616,7 @@ mod tests {
         let acc = c.account_for("urn:ietf:params:jmap:calendars");
         let l = crate::calendar::fetch_all(&c).expect("loaded");
         let sid = l.cals.iter().find(|c| c["isDefault"] == true).or(l.cals.first()).and_then(|c| c["id"].as_str()).expect("a calendar").to_string();
-        let local = crate::agent::local_tz();
+        let local = crate::platform::local_tz();
         let zone = if local == "America/New_York" { "Asia/Tokyo" } else { "America/New_York" };
         let id = ce::create(&c, &acc, json!({"@type": "Event", "title": "Zone probe", "start": "2030-06-10T09:00:00", "duration": "PT1H", "timeZone": zone, "calendarIds": {sid.clone(): true}}), false).expect("event created");
         let tid = ce::create(&c, &acc, json!({"@type": "Task", "title": "Task probe", "calendarIds": {sid.clone(): true}}), false).expect("task created");

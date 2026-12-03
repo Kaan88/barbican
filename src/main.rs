@@ -27,7 +27,6 @@ mod admin;
 mod dashboard;
 mod automation;
 mod otp;
-mod agent;
 mod ai;
 mod assistant;
 mod bodycache;
@@ -69,6 +68,7 @@ mod rte;
 mod mail;
 mod undo;
 mod unified;
+mod shared_mail;
 mod oauth;
 mod profile;
 mod redirect;
@@ -864,11 +864,10 @@ fn body_html(m: &Value) -> String {
 /// inboxes (Bulwark searchUnifiedEmails); the Scheduled view lists held sends.
 pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (Some(m), t) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
-        (Some(m), None) if m == unified::FOLDER_ID => json!({"unified": true}),
         (Some(m), None) => json!({"inMailbox": m}),
         _ => json!({}),
     }
@@ -878,7 +877,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
 /// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
 pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (Some(m), Some(t)) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
         (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
         (m, None) => folder_filter_for(m, None),
     }
@@ -950,6 +949,17 @@ fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, automat
 }
 
 fn main() -> std::io::Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // Claude starts another copy of this exe with stdio pipes. Dispatch before the
+    // instance mutex, the updater and any profile or window initialization.
+    if args.first().is_some_and(|arg| arg == "--ai-mcp-bridge") {
+        return assistant::bridge::stdio(&args[1..]);
+    }
+    struct ClaudeCleanup;
+    impl Drop for ClaudeCleanup {
+        fn drop(&mut self) { assistant::claude::shutdown(); }
+    }
+    let _claude_cleanup = ClaudeCleanup;
     // before anything (and any thread) starts: no WebView2 switch from the user's environment
     for name in webview_env_to_clear(std::env::vars_os().map(|(k, _)| k), automation::enabled()) {
         // SAFETY: nothing else runs yet in this process (no thread is started before this point)
@@ -961,13 +971,16 @@ fn main() -> std::io::Result<()> {
     let first = platform::first_instance();
     if first && profile::is_default(profile::current()) && updater::on_start() { return Ok(()); }
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
-    let link = instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>());
+    let link = instance::launch_arg(&args.iter().filter_map(|arg| arg.to_str().map(str::to_owned)).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
-        Start::Window { demo } => ui::run(demo),
+        Start::Window { demo } => {
+            if !demo { assistant::memory::remove_old_chats(); }
+            ui::run(demo)
+        },
         Start::DemoRefused => {
             platform::attach_parent_console();
             eprintln!("MDMAIL_DEMO runs only with MDMAIL_AUTOMATION=1 on a test profile (MDMAIL_PROFILE); not starting on this profile.");

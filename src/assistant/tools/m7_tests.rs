@@ -1,0 +1,107 @@
+use super::{fake, run_tool, Ctx, Host, Outcome};
+use crate::assistant::{config::{Actions, Settings}, Cancel, ToolCall};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+fn run(ctx: &Ctx, name: &str, args: Value) -> Result<Outcome, String> {
+    run_tool(&ToolCall { id: "test".into(), name: name.into(), args, invalid: false }, ctx)
+}
+
+fn context(store: &fake::Store, actions: Actions, host: Arc<dyn Host>) -> Ctx {
+    let mut settings = Settings::default();
+    settings.actions = actions;
+    Ctx::new(&settings, host, Arc::new(fake::mail(store, vec![])), Cancel::new())
+}
+
+#[test]
+fn folders_resolve_and_use_mailbox_patches_and_email_updates() {
+    let s = fake::store();
+    let h = Arc::new(fake::TestHost::new(true));
+    let c = context(&s, Actions::Ask, h.clone());
+    assert_eq!(run(&c, "create_folder", json!({"parent": "Ann Example", "name": "New"})).unwrap().content, "Created /New.");
+    assert!(s.calls("Mailbox/set")[0]["create"]["n"]["parentId"].is_null());
+    assert_eq!(run(&c, "rename_folder", json!({"folder": "/New", "name": "Renamed"})).unwrap().content, "Renamed to /Renamed.");
+    assert_eq!(run(&c, "move_folder", json!({"folder": "/Renamed", "destination": "/Inbox"})).unwrap().content, "Moved to /Inbox/Renamed.");
+    let calls = s.calls("Mailbox/set");
+    let id = s.mailboxes("a").into_iter().find(|f| f["name"] == "Renamed").unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(calls[1]["update"][&id], json!({"name": "Renamed"}));
+    assert_eq!(calls[2]["update"][&id], json!({"parentId": "inbox"}));
+    run(&c, "mark_folder_read", json!({"folder": "Inbox"})).unwrap();
+    assert_eq!(s.email_of("a", "M1")["keywords"]["$seen"], true);
+    assert_eq!(s.email_of("a", "M2")["keywords"]["$seen"], true);
+    assert!(s.email_of("a", "M3")["keywords"]["$seen"].is_null());
+    run(&c, "delete_folder", json!({"folder": "/Inbox/Renamed"})).unwrap();
+    assert_eq!(s.calls("Mailbox/set")[3]["destroy"], json!([id]));
+    assert_eq!(s.calls("Mailbox/set")[3]["onDestroyRemoveEmails"], true);
+    assert!(h.asked().iter().all(|c| c.always));
+    assert_eq!(h.asked().last().unwrap().confirm_label.as_deref(), Some("Delete folder"));
+}
+
+fn drafts() -> fake::Store {
+    fake::store()
+        .mailbox("a", json!({"id": "drafts", "name": "Drafts", "role": "drafts"}))
+        .identity("a", json!({"id": "i2", "name": "Sales", "email": "sales@example.test",
+            "bcc": [{"email": "archive@example.test"}]}))
+}
+
+fn compose_args() -> Value {
+    json!({"to": ["to@example.test"], "cc": ["CC <cc@example.test>"], "bcc": ["blind@example.test"],
+        "subject": "Sample", "body": "Hello\nHere is the update.", "from": "i2"})
+}
+
+#[test]
+fn draft_and_send_use_the_approved_body_recipients_and_identity() {
+    let s = drafts();
+    let h = Arc::new(fake::TestHost::new(true));
+    let c = context(&s, Actions::Ask, h.clone());
+    assert_eq!(run(&c, "save_draft", compose_args()).unwrap(), Outcome::ok("Saved to Drafts."));
+    assert!(s.calls("EmailSubmission/set").is_empty());
+    assert_eq!(run(&c, "send_message", compose_args()).unwrap(), Outcome::ok("Sent."));
+    let mail = &s.calls("Email/set")[1]["create"]["d"];
+    assert_eq!(mail["from"][0]["email"], "sales@example.test");
+    assert_eq!(mail["cc"][0]["email"], "cc@example.test");
+    assert_eq!(mail["bcc"][0]["email"], "blind@example.test");
+    assert_eq!(mail["keywords"]["$draft"], true);
+    let submission = &s.calls("EmailSubmission/set")[0]["create"]["s"];
+    assert_eq!(submission["emailId"], "#d");
+    assert_eq!(submission["identityId"], "i2");
+    assert!(submission["envelope"]["rcptTo"].as_array().unwrap().iter().any(|r| r["email"] == "archive@example.test"));
+    let card = &h.asked()[1];
+    assert_eq!(card.confirm_label.as_deref(), Some("Send"));
+    for text in ["Hello", "sales@example.test", "cc@example.test", "blind@example.test", "archive@example.test"] {
+        assert!(card.details.as_deref().unwrap().contains(text));
+    }
+}
+
+#[test]
+fn skipping_or_switching_actions_off_never_writes() {
+    for mode in [Actions::Ask, Actions::Auto, Actions::Off] {
+        let store = drafts();
+        let h = Arc::new(fake::TestHost::new(false));
+        let c = context(&store, mode, h.clone());
+        run(&c, "send_message", compose_args()).unwrap();
+        run(&c, "delete_folder", json!({"folder": "Clients"})).unwrap();
+        if mode != Actions::Auto {
+            run(&c, "save_draft", compose_args()).unwrap();
+            run(&c, "create_folder", json!({"parent": "Inbox", "name": "Skipped"})).unwrap();
+        }
+        assert!(store.calls("Email/set").is_empty());
+        assert!(store.calls("EmailSubmission/set").is_empty());
+        assert!(store.calls("Mailbox/set").is_empty());
+        assert_eq!(h.asked().is_empty(), mode == Actions::Off);
+    }
+}
+
+#[test]
+fn reply_defaults_are_resolved_before_send_approval() {
+    let s = drafts();
+    let h = Arc::new(fake::TestHost::new(true));
+    let c = context(&s, Actions::Auto, h.clone());
+    let out = run(&c, "send_message", json!({"replyTo": fake::message("M2"), "body": "Yes."})).unwrap();
+    assert_eq!(out.content, "Sent.");
+    let cards = h.asked();
+    assert!(cards[0].always);
+    let body = cards[0].details.as_deref().unwrap();
+    assert!(body.contains("bob@example.test") && body.contains("Re: Invoice 42") && body.contains("Yes."));
+    assert_eq!(s.calls("Email/set")[0]["create"]["d"]["to"][0]["email"], "bob@example.test");
+}

@@ -19,6 +19,10 @@ const LIST_KEYS: [&str; 12] = [
 impl Shell {
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self) {
+        // A later chat uses the settings the user is about to edit, even if a
+        // navigation tool hid the dialog with a conversation still in memory.
+        self.ai.reset();
+        self.ai.open = false;
         let (store, account) = match &self.session {
             Session::Live { client, .. } => (!crate::automation::enabled(), settings::Account::from_client(Some(client))),
             Session::Demo { account } => (false, settings::Account {
@@ -271,7 +275,9 @@ impl Shell {
                 if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
-            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" => self.folders_changed(cx),
+            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "showSharedMailAccounts"
+            | "compactSharedMailboxes" | "enableUnifiedMailbox" => self.folders_changed(cx),
+            "unifiedCrossAccount" | "includeGroupInUnified" if mail::showing_unified() => self.reload_list(),
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
             // what a list row shows: the rows are built again from the same messages
             k if LIST_KEYS.contains(&k) => {
@@ -290,7 +296,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "showSharedMailAccounts"] { self.settings_applied(cx, key); }
         // the same page, read again (open_settings keeps it)
         if self.settings_page.is_some() { self.open_settings(); }
     }
@@ -320,6 +326,16 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("memory.delete") => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    self.status = match page.delete_memory(k) {
+                        Ok(()) => "Deleted assistant memory.".into(),
+                        Err(e) => format!("Could not delete assistant memory: {e}"),
+                    };
+                    cx.request_redraw_all();
+                }
+            }
+            k if k.starts_with(crate::shared_mail::ACTION) => self.shared_setting(cx, k),
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();

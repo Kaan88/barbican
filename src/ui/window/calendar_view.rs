@@ -19,19 +19,19 @@ use chrono::{Local, NaiveDate, NaiveDateTime};
 pub(super) struct CalUi {
     pub page: Option<Page>,
     /// Calendars and events as `calendar::fetch_all` (or the demo) hold them.
-    cals: Vec<Value>,
+    pub(super) cals: Vec<Value>,
     events: Vec<Value>,
     /// The subscription calendars' ids.
     subs: Vec<String>,
     /// Calendars outside `cals` (the birthday calendar) the user hid.
     hidden_extra: HashSet<String>,
     prefs: Option<calendar::CalPrefs>,
-    loaded: bool,
-    loading: bool,
+    pub(super) loaded: bool,
+    pub(super) loading: bool,
     no_calendar: bool,
     error: Option<String>,
     /// A reload was asked for while one ran.
-    again: bool,
+    pub(super) again: bool,
     search_event: Option<String>,
     pending_import: Option<std::path::PathBuf>,
     /// Demo ids of events made by the editor.
@@ -274,6 +274,8 @@ impl Shell {
                 else if again || !self.cal.loaded {
                     self.cal.loading = true;
                     let c = client.clone();
+                    let view = crate::livesync::View::Calendar;
+                    let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
                         let res = calendar::fetch_all(&c);
                         let recs = cal_extra::subscriptions(&c);
@@ -282,8 +284,21 @@ impl Shell {
                             if !sh.is_live(&c) { return; }
                             sh.cal.loading = false;
                             match res {
-                                Ok(l) => { sh.cal.cals = l.cals; sh.cal.events = l.events; sh.cal.subs = subs; sh.cal.sub_recs = recs; sh.cal.loaded = true; sh.cal.error = None; }
-                                Err(e) => sh.cal.error = Some(e),
+                                Ok(l) => {
+                                    if crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen) {
+                                        sh.pim_reconnect_pending.insert(view);
+                                    }
+                                    sh.cal.cals = l.cals;
+                                    sh.cal.events = l.events;
+                                    sh.cal.subs = subs;
+                                    sh.cal.sub_recs = recs;
+                                    sh.cal.loaded = true;
+                                    sh.cal.error = None;
+                                }
+                                Err(e) => {
+                                    crate::livesync::load_failed(view, &c.state_key(), gen);
+                                    sh.cal.error = Some(e);
+                                }
                             }
                             sh.cal_sync();
                             sh.cal_open_pending_file();
@@ -291,6 +306,7 @@ impl Shell {
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
                             else { sh.cal_feeds(None); }
+                            sh.retry_pim_after_load(cx, view);
                             cx.request_redraw_all();
                         });
                     });
@@ -299,6 +315,14 @@ impl Shell {
             _ => {}
         }
         self.cal_sync();
+    }
+
+    pub(super) fn apply_calendar_push(&mut self, cx: &mut Cx<'_, Msg>, c: &jmap::Client, ds: &[crate::livesync::Applied]) {
+        let colors = settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(Value::Null);
+        calendar::apply_deltas(&mut self.cal.cals, &mut self.cal.events, &calendar::calendar_accounts(c),
+            &c.account_for(calendar::CAL), &c.username, &colors, ds);
+        self.cal_sync();
+        if ds.iter().any(|(_, _, _, delta)| !delta.fetched.is_empty() || !delta.destroyed.is_empty()) { self.fetch_reminders(cx, true); }
     }
 
     /// Puts the demo account's calendars and events in.
@@ -457,7 +481,7 @@ impl Shell {
     fn cal_open_new(&mut self, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) -> Result<(), String> {
         if !self.cal.cals.iter().any(|c| cal_editor::writable(c, self.cal.subs.contains(&c["id"].as_str().unwrap_or("").to_string()))) { return Err("There is no calendar to add an event to.".into()); }
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
-        let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::agent::local_tz(), None);
+        let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::platform::local_tz(), None);
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
@@ -1404,7 +1428,7 @@ mod tests {
 
         // G-102: an edge drag's resize, saved as the editor saves
         let acc = alice.account_for(calendar::CAL);
-        let tz = crate::agent::local_tz();
+        let tz = crate::platform::local_tz();
         let id = cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": format!("{tag}resize"), "title": "Resize probe", "start": "2030-06-11T10:00:00", "duration": "PT1H",
             "timeZone": tz, "calendarIds": {calendar::server_ref(&alice, &target).1: true}}), false).expect("event");
         let l = calendar::fetch_all(&alice).unwrap();

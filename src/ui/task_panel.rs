@@ -193,7 +193,7 @@ impl TaskPanel {
     pub fn flush(&mut self) -> TAct {
         if self.locked { return TAct::None; }
         let cur = self.form();
-        let patch = cal_extra::task_patch(&self.base, &cur, &crate::agent::local_tz());
+        let patch = cal_extra::task_patch(&self.base, &cur, &crate::platform::local_tz());
         if patch.is_empty() { return TAct::None; }
         self.base = TaskForm { title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.clone() }, ..cur };
         TAct::Patch(self.id.clone(), patch)

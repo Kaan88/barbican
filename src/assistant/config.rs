@@ -716,8 +716,8 @@ pub fn chat(
             a.chat(system, history, tools, cancel, on_text)
         }
         Kind::OpenAi => OpenAi::new(&p.base_url, &p.model, s.openai_key.trim()).chat(system, history, tools, cancel, on_text),
-        // milestone M11
-        Kind::Claude => Err(ProviderError::new("Claude on this computer is not available in mdmail yet.")),
+        Kind::Claude if tools.is_empty() => super::claude::complete(s, p, system, history, cancel, on_text),
+        Kind::Claude => Err(ProviderError::new("Claude Code tools need the assistant's tool context.")),
     }
 }
 
@@ -737,14 +737,28 @@ pub const TEST_PROMPT: &str = "Reply with the single word OK.";
 pub fn test_connection(s: &Settings, kind: Kind, cancel: &Cancel) -> (String, bool) {
     let provider = pick_provider(s, Some(kind.id())).filter(|p| p.kind == kind);
     let Some(provider) = provider else {
-        let text = if kind == Kind::Anthropic { "Fill in the address and the key first." } else { "Fill in the address and the model first." };
+        let text = match kind {
+            Kind::Anthropic => "Fill in the address and the key first.",
+            Kind::OpenAi => "Fill in the address and the model first.",
+            Kind::Claude => "Turn on Claude on this computer first.",
+        };
         return (text.into(), false);
     };
+    let version = if kind == Kind::Claude {
+        match super::claude::ping(s, cancel) {
+            Ok((version, _)) => Some(version),
+            Err(e) => return (e.message, false),
+        }
+    } else { None };
     match complete(s, &provider, TEST_SYSTEM, TEST_PROMPT, cancel, &mut |_| {}) {
         Ok(text) => {
             let said: String = text.trim().chars().take(40).collect();
             let said = if said.is_empty() { "nothing".to_string() } else { said };
-            (format!("Works ({} said: {said}).", provider.model), true)
+            let result = match version {
+                Some(v) => format!("Works: {v}, {} said “{said}”.", provider.model),
+                None => format!("Works ({} said: {said}).", provider.model),
+            };
+            (result, true)
         }
         Err(e) => (e.message, false),
     }
@@ -1376,9 +1390,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_is_not_wired_yet() {
+    fn tests_never_discover_the_installed_claude() {
         let s = Settings { claude_local: true, ..Settings::default() };
         let p = pick_provider(&s, None).unwrap();
-        assert!(complete(&s, &p, "s", "p", &Cancel::new(), &mut |_| {}).is_err());
+        let error = complete(&s, &p, "system", "prompt", &Cancel::new(), &mut |_| {}).unwrap_err();
+        assert!(error.message.contains("wasn't found"));
     }
 }

@@ -297,11 +297,15 @@ pub(crate) fn int_pref(key: &str, default: i64) -> i64 { get_int(&current(), key
 /// Write the prefs file whole or not at all: a temporary file in the same folder, renamed over it
 /// (a crash or a full disk mid-write leaves the old file, never half of one).
 pub(crate) fn write_file(p: &std::path::Path, prefs: &Map<String, Value>) -> std::io::Result<()> {
+    let text = serde_json::to_string(prefs).map_err(std::io::Error::other)?;
+    write_text(p, &text)
+}
+
+pub(crate) fn write_text(p: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = p.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     std::fs::create_dir_all(dir)?;
-    let text = serde_json::to_string(prefs).map_err(std::io::Error::other)?;
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "prefs.json".into());
     // a name of its own per write: tests write the shared file from several threads
     let tmp = dir.join(format!("{name}.{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
@@ -432,7 +436,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 21] = [
+pub const NOT_APPLICABLE: [(&str, &str); 19] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -447,8 +451,6 @@ pub const NOT_APPLICABLE: [(&str, &str); 21] = [
     ("messageListOrderScope", "the list order presets are not offered, so there is no scope to choose"),
     ("sidebarAccountSwitcher", "the same switch as 'Show account header in sidebar' (sidebarAccountHead)"),
     ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
-    ("showSharedMailAccounts", "shared mailboxes are not listed in the sidebar yet"),
-    ("compactSharedMailboxes", "shared mailboxes are not listed in the sidebar yet"),
     // v28-settings: rows that showed a choice and changed nothing
     ("interfaceLayout", "nothing moves with it here; its one effect, Bulwark's unread-first Inbox, is the Inbox type row"),
     ("visualAlerts", "no visual alert is built (no flashing title, no reminder that stays)"),
@@ -470,6 +472,9 @@ pub const ROW_DEFAULTS: [(&str, bool); 2] = [
     // the day and week views show the whole day until the user limits them
     ("calendarLimitHours", false),
 ];
+
+pub(crate) const ASSISTANT_TOGGLES: [&str; 6] = ["groupListByDate", "showPreview", "showTagChips",
+    "showAttachmentChips", "showVerificationCodes", "tintListRowsByTag"];
 
 /// The default a toggle row shows and its readers use: [`ROW_DEFAULTS`], else the schema's.
 pub fn default_bool(key: &str) -> bool {
@@ -603,7 +608,7 @@ type Group = (&'static str, &'static str, &'static [&'static str]);
 const APPEARANCE: [Group; 6] = [
     ("Theme", "", &["theme"]),
     ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
-    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
+    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead", "showSharedMailAccounts", "compactSharedMailboxes"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
     ("Shape", "How round the corners are and how much popup menus lift off the page.", &["cornerRadius", "menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "includeGroupInUnified", "tintListRowsByAccount"]),
@@ -923,7 +928,8 @@ impl Settings {
                 _ if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
-                _ if k == "nestedTags" => v.is_boolean(),
+                _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
+                _ if matches!(k.as_str(), crate::shared_mail::HIDDEN | crate::shared_mail::ORDER | crate::shared_mail::ALL_FOLDERS) => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
@@ -1129,17 +1135,14 @@ impl Settings {
                 out.push(row("section", "", "AI service", "Nothing goes to the AI service until you ask the assistant something."));
                 out.push(select("ai.provider", "Service", "", &["OpenAI-compatible (OpenAI, Ollama, LM Studio, vLLM)", "Anthropic"], cfg.provider));
                 out.push(text("text", "ai.base", "API address", "Ends in /v1.", &cfg.base));
-                out.push(text("password", "ai.key", "API key", &format!("Kept in {}. Ollama needs any non-empty key.", crate::platform::keystore_name()), &cfg.key));
+                out.push(text("password", "ai.key", "API key", &format!("Kept in {}. Leave it empty for services such as Ollama that accept requests without a key.", crate::platform::keystore_name()), &cfg.key));
                 out.push(text("text", "ai.model", "Model", "Leave empty to use the default model.", &cfg.model));
-                out.push(toggle("ai.visible", "Show the assistant next to messages", "The assistant panel and the quick actions above an open message.", !cfg.hidden));
-                out.push(select("ai.actions", "Actions", "Let the assistant archive, move and mark messages, add events and contacts, and open replies for you. Ask me first shows each action for your OK; Automatic does it right away. Sending always asks.", &["Off", "Ask me first", "Automatic"], cfg.actions));
+                out.push(toggle("ai.visible", "Show the AI assistant", "Open it from the message menu or with Ctrl+Shift+Y.", !cfg.hidden));
+                out.push(select("ai.actions", "Actions", "Ask me first shows each change for your approval. Automatic applies most changes right away. Sending and deleting always ask.", &["Off", "Ask me first", "Automatic"], cfg.actions));
                 out.push(row("section", "", "Standing instructions", "Added to every request, so the assistant knows how you like things done."));
                 out.push(text("textarea", "ai.instructions", "Your instructions", "For example: I am a teacher; keep my emails short and warm.", &cfg.instructions));
-                out.push(row("section", "", "Saved prompts", "One per line as  Name: what to ask.  They show as chips and as /name in the chat."));
+                out.push(row("section", "", "Saved prompts", "One per line as Name: what to ask. Enter /name in the assistant to use one."));
                 out.push(text("textarea", "ai.prompts", "Prompts", "", &cfg.prompts));
-                out.push(row("section", "", "Memory", "Short notes the assistant keeps about your preferences."));
-                out.push(toggle("ai.memory", "Remember notes", "", cfg.memory_on));
-                out.push(text("textarea", "ai.memoryText", "Remembered notes", "Edit or clear them.", &Config::memory()));
                 out.push(row("section", "", "Translation", ""));
                 out.push(text("text", "ai.lang", "Translate into", "", &cfg.lang));
             }
@@ -1318,6 +1321,18 @@ impl Settings {
     }
 
     /// Apply a change. Desktop keys go to the assistant/reader config, others to prefs.json.
+    pub(crate) fn set_assistant_flag(&mut self, key: &str, before: &Value, after: &Value) -> Result<(), String> {
+        if !ASSISTANT_TOGGLES.contains(&key) || !after.is_boolean() {
+            return Err("The assistant can only change a listed display setting.".into());
+        }
+        if json!(self.flag(key)) != *before {
+            return Err("The setting changed after the approval card was prepared.".into());
+        }
+        if unsaved_session() { return Err("Settings are currently read-only.".into()); }
+        self.set(key, after.clone(), &mut Config::default());
+        Ok(())
+    }
+
     pub fn set(&mut self, key: &str, value: Value, cfg: &mut Config) {
         match key {
             "ai.provider" => {
@@ -1338,8 +1353,6 @@ impl Settings {
             "ai.actions" => cfg.actions = value.as_i64().unwrap_or(1) as i32,
             "ai.instructions" => cfg.instructions = value.as_str().unwrap_or("").into(),
             "ai.prompts" => cfg.prompts = value.as_str().unwrap_or("").into(),
-            "ai.memory" => cfg.memory_on = value.as_bool().unwrap_or(true),
-            "ai.memoryText" => { Config::set_memory(value.as_str().unwrap_or("")); return; }
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
             "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(false)); return; }
@@ -1408,6 +1421,7 @@ impl Settings {
             }
         }
         cfg.save();
+        cfg.save_shared_assistant_setting(key);
     }
 
     /// Bulwark hoverActions (default delete, star, markRead, archive).

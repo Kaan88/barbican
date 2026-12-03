@@ -444,10 +444,7 @@ impl Shell {
         // was open): the old one fades out where it was as the new one fades in
         if let (Some(a), Some(b)) = (menu_before, menu_now) {
             if a != b && last.overlay == keys.overlay && !keys.overlay.0 && !keys.overlay.1 {
-                let over_page = self.reader.html && self.reader_shown() && self.view == RailItem::Mail
-                    && (self.rx.place == Some(crate::ui::webview::Place::Shown) || self.reader.show_still)
-                    && self.reader.web_slot().is_some_and(|wr| meets(fx::union(a, b), wr))
-                    || self.over_card_page(fx::union(a, b));
+                let over_page = self.over_live_page(fx::union(a, b)) || self.over_card_page(fx::union(a, b));
                 if !over_page { self.fx.popup.begin(cx.anim(), p, inflate(fx::union(a, b), 14.0)); }
             }
         }
@@ -462,12 +459,11 @@ impl Shell {
                 (true, Some(m)) => inflate(fx::union(m, menu_before.unwrap_or(m)), 14.0),
                 _ => Rect::new(0.0, 0.0, w, h),
             };
-            // the page of an HTML message is WebView2's, not in the bitmap: a fade from this
-            // frame's pixels would start from a blank reader, so over the page there is none
-            let over_page = self.reader.html && self.reader_shown() && self.view == RailItem::Mail
-                && (self.rx.place == Some(crate::ui::webview::Place::Shown) || self.reader.show_still)
-                && self.reader.web_slot().is_some_and(|wr| meets(r, wr))
-                || self.over_card_page(r);
+            // the page of an HTML message is WebView2's, not in the bitmap: a fade from the last
+            // frame's pixels would start from a blank reader, so over a live page there is none (a
+            // popup opening over it). A popup closing over the page fades: the page was parked
+            // under its still and stays so until the fade is done (`web_before_draw`)
+            let over_page = self.over_live_page(r) || self.over_card_page(r);
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
         if last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view || last.admin_page != keys.admin_page {
@@ -516,12 +512,24 @@ impl Shell {
         }
     }
 
-    /// Whether `r` meets a conversation card's page on screen (WebView2's, not in the bitmap: a
-    /// fade from this frame's pixels over it would draw under the page).
+    /// Whether `r` meets a conversation card's page that was live in the last frame (WebView2's,
+    /// not in the bitmap: a fade from the last frame's pixels over it would start from a blank
+    /// card). A page parked under its still in the last frame is in the bitmap (v32-flicker).
     fn over_card_page(&self, r: Rect) -> bool {
-        self.reader_shown() && self.view == RailItem::Mail && (self.reader.card_stills || !self.reader.card_slots.is_empty())
-            && self.reader.card_slots.iter().any(|s| meets(r, s.slot))
+        self.reader_shown() && self.view == RailItem::Mail && self.live_card_page_meets(r)
     }
+
+    /// Whether `r` meets the open message's page, or the Files preview's, while it was live in
+    /// the last frame (see [`Self::over_card_page`]).
+    fn over_live_page(&self, r: Rect) -> bool {
+        self.reader.html && self.reader_shown() && self.view == RailItem::Mail
+            && self.rx.place == Some(crate::ui::webview::Place::Shown)
+            && self.reader.web_slot().is_some_and(|wr| meets(r, wr))
+            || self.live_files_page_meets(r)
+    }
+
+    /// A popup's fade (in or out) is running (`web_before_draw` keeps the pages parked under it).
+    pub(super) fn popup_fading(&self) -> bool { self.fx.popup.running() }
 
     /// The skeletons' phase: the pulse sampled every `PULSE_MS` (about 20 frames a second, a slow
     /// breath needs no more), the next sample asked for as a wake-up, not as a continuous

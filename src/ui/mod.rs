@@ -44,6 +44,7 @@ pub mod empty;
 pub mod caret;
 pub mod fieldstyle;
 pub mod fx;
+pub mod framerec;
 pub mod folder_tree;
 pub mod icons;
 pub mod layout;
@@ -66,7 +67,6 @@ pub mod tips;
 pub mod webview;
 pub mod window;
 
-use std::collections::HashSet;
 
 /// The window's size at first and its least size, logical px.
 pub const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -78,8 +78,6 @@ pub enum Msg {
     Automation(String, std::sync::mpsc::Sender<String>),
     /// Work for the UI thread: a load that landed, a session that came up.
     Run(Box<dyn FnOnce(&mut window::Shell, &mut mdshared_ui::host::Cx<'_, Msg>) + Send>),
-    /// Data types a push StateChange named (coalesced by `timers::Timer::Push`).
-    Push(HashSet<String>),
     /// A batch of avatar worker answers is ready.
     SenderPictures,
     /// End the program (the automation channel's `tray quit`).

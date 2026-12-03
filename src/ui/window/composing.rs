@@ -125,6 +125,7 @@ pub struct CompState {
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
     pub ids_pending: Option<compose::ReplyFrom>,
+    ids_reply: Option<compose::ReplyFrom>,
     /// Quitting waits for the draft save.
     pub quitting: bool,
     /// A save at quit failed or took too long: a quit before this quits anyway.
@@ -185,6 +186,49 @@ impl Shell {
         o.subject = subject.into();
         if !body.is_empty() { crate::rte::set_doc(crate::rte::model::Doc::from_text(body)); }
         self.open_composer(cx, "New message", "", o, true);
+    }
+
+    pub(super) fn assistant_compose(&mut self, cx: &mut Cx<'_, Msg>, args: &serde_json::Value) -> Result<(), String> {
+        if self.composer.is_some() { return Err("Close or park the current composer first.".into()); }
+        let p = &args["_prepared"];
+        let Session::Live { client, .. } = &self.session else { return Err("The sending account is no longer connected.".into()); };
+        if p["account"] != client.account { return Err("Switch to the sending account first.".into()); }
+        let kind = if args["replyTo"].is_object() {
+            if args["replyAll"] == true { ComposeKind::ReplyAll } else { ComposeKind::Reply }
+        } else if args["forward"].is_object() { ComposeKind::Forward }
+        else { ComposeKind::New };
+        let original = p.get("original").filter(|m| m.is_object());
+        let (me, _) = self.compose_login();
+        let mut opening = compose::start(kind, original, &me, &self.me());
+        let str_ = |k| p[k].as_str().unwrap_or_default().to_owned();
+        opening.to = str_("to");
+        opening.cc = str_("cc");
+        opening.bcc = str_("bcc");
+        opening.subject = str_("subject");
+        let body = args["body"].as_str().unwrap_or_default();
+        if !body.is_empty() {
+            let mut doc = crate::rte::model::Doc::from_text(body);
+            if original.is_some() { doc.blocks.extend(crate::rte::doc().blocks); }
+            crate::rte::set_doc(doc);
+        }
+        if let Some(identity) = p["identity"].as_str() { compose::choose_identity(identity); }
+        let title = match kind {
+            ComposeKind::New => "New message", ComposeKind::Reply => "Reply",
+            ComposeKind::ReplyAll => "Reply all", ComposeKind::Forward => "Forward",
+        };
+        self.open_composer(cx, title, original.and_then(|m| m["id"].as_str()).unwrap_or_default(), opening, true);
+        Ok(())
+    }
+
+    pub(super) fn assistant_draft_card(&mut self, cx: &mut Cx<'_, Msg>, text: &str, reply: Option<(&str, &serde_json::Value)>) {
+        let Some((row, message)) = reply else { return self.compose_new(cx, "", "", "", "", text); };
+        if self.composer_busy(cx) { return; }
+        self.compose_answer(cx, actions::Kind::Reply, row, message);
+        let mut doc = crate::rte::model::Doc::from_text(text);
+        doc.blocks.extend(crate::rte::doc().blocks);
+        crate::rte::set_doc(doc);
+        if let Some(c) = self.composer.as_mut() { c.body_dirty = true; }
+        cx.request_redraw_all();
     }
 
     /// A new message with the open message attached as .eml. `source`: the message's own client
@@ -578,6 +622,7 @@ impl Shell {
     /// its signature.
     pub(super) fn load_identities(&mut self, reply: compose::ReplyFrom) {
         let (login, base) = self.compose_login();
+        self.comp.ids_reply = Some(reply.clone());
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
@@ -622,6 +667,23 @@ impl Shell {
                 // a From the user picked (or a parked or recovered draft had) stays, by its address
                 if let Some(k) = self.composer.as_mut() { keep_chosen_from(k, idx); if !k.from_chosen { k.from_index = idx; } }
             }
+        }
+    }
+
+    pub(super) fn compose_identities_changed(&mut self, ids: &[Value]) {
+        if self.composer.is_none() || self.comp.ids_pending.is_some() { return; }
+        let Some(reply) = self.comp.ids_reply.clone() else { return };
+        self.comp.ids_error = None;
+        let (login, base) = self.compose_login();
+        let before = compose::from_list();
+        let (idx, over) = compose::set_identities(&login, &base, ids, &reply);
+        // An already rendered From menu holds indices into the old list.
+        if before != compose::from_list() { self.menu = None; }
+        let Some(k) = self.composer.as_mut() else { return };
+        keep_chosen_from(k, idx);
+        if !k.from_chosen {
+            k.from_index = idx;
+            if k.from_override.is_none() { k.from_override = over; }
         }
     }
 
@@ -1853,6 +1915,8 @@ impl Shell {
     }
 
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai.reset();
+        self.ai.open = false;
         // a settings text row being typed is applied first
         self.leave_settings();
         self.save_layout(cx);
