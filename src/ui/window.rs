@@ -1377,7 +1377,8 @@ impl Shell {
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // the folder counts follow at once (they did not before U5)
-        let deltas = mail::email(id).filter(|m| m["keywords"]["$seen"].as_bool() != Some(true))
+        // (not for another account's row: its folders are not the ones counted here)
+        let deltas = mail::email(id).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
             .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
         mail::adjust_counts(&deltas);
         if !deltas.is_empty() { self.folders_changed(cx); }
@@ -1387,7 +1388,14 @@ impl Shell {
             // in the account's write lane: a Mark unread pressed right after goes after it; the
             // row's own login and account (`row_client`), never the same id in the active one
             let c = client.clone();
-            let Some(owner) = self.row_client(id) else { mail::settle(&revert, false); return; };
+            // that login is not connected: the row is unread again on screen too, nothing is sent
+            let Some(owner) = self.row_client(id) else {
+                crate::ui::actions::undo_counts(&deltas);
+                mail::settle(&revert, false);
+                self.rows_put_back();
+                cx.request_redraw_all();
+                return;
+            };
             crate::writeq::seen(crate::writeq::global(), &owner, id, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
@@ -3401,6 +3409,8 @@ impl App for Shell {
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
         self.restore_window(cx);
+        // a test run's window can't be activated at all (the owner's rule: it stays behind)
+        if self.background { self.no_activate(cx); }
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
         // mailto: links from later launches come here (`instance`, the single-instance handoff)

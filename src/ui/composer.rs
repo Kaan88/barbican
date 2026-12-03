@@ -119,6 +119,11 @@ pub struct MentionList {
 
 /// The composer's state on screen.
 pub struct Composer {
+    /// The answered message's attachments could not be carried into the account that sends
+    /// (a reply or forward of another account's message), and why: Send asks "Send without the
+    /// attachments?" until it is answered. Kept on the composer, so it goes with it when it is
+    /// parked and resumed and into the recovered draft.
+    pub missing: Option<String>,
     /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
     /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
     pub inline: Option<InlineHead>,
@@ -257,6 +262,7 @@ impl Composer {
         let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
+            missing: None,
             inline: None,
             quiet: Vec::new(),
             priority: 0,
@@ -492,6 +498,7 @@ impl Composer {
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             priority: self.priority,
+            missing_attachments: self.missing.clone(),
             ..Fields::default()
         }
     }
@@ -905,7 +912,7 @@ impl Composer {
 
 /// What a send warning is about: the setting its "Don't warn me" check turns off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm }
+pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm, Missing }
 
 impl WarnKind {
     pub fn key(self) -> &'static str {
@@ -915,6 +922,8 @@ impl WarnKind {
             WarnKind::Attachment => "attachmentReminderEnabled",
             WarnKind::External => crate::trust::RECIPIENT_CONFIRM_KEY,
             WarnKind::Confirm => "sendConfirmation",
+            // asked each time: no setting turns it off
+            WarnKind::Missing => "",
         }
     }
     pub fn check_label(self) -> &'static str {
@@ -924,6 +933,7 @@ impl WarnKind {
             WarnKind::Attachment => "Don't warn me about attachments again",
             WarnKind::External => "Don't warn me about recipients outside my organisation again",
             WarnKind::Confirm => "Don't ask before sending again",
+            WarnKind::Missing => "",
         }
     }
 }
@@ -1055,15 +1065,25 @@ impl SendWarn {
 
     /// The dialog's title.
     pub fn heading(&self) -> &'static str {
-        if self.kind == WarnKind::Confirm { "Send this message?" } else { "Send this message anyway?" }
+        if self.kind == WarnKind::Confirm { "Send this message?" } else if self.kind == WarnKind::Missing { "Send without the attachments?" } else { "Send this message anyway?" }
     }
 
     /// Tab (or Shift+Tab) in the dialog.
     pub fn step(&mut self, forward: bool) {
-        let order = [Part::WarnDont, Part::WarnBack, Part::WarnSend];
-        let i = order.iter().position(|p| *p == self.focus).unwrap_or(1) as i32;
-        self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(3) as usize];
+        // a warning no setting turns off has no check to stop on
+        let order: &[Part] = if self.kind == WarnKind::Missing { &[Part::WarnBack, Part::WarnSend] } else { &[Part::WarnDont, Part::WarnBack, Part::WarnSend] };
+        let n = order.len() as i32;
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(n as usize - 2) as i32;
+        self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize];
         self.kbd = true;
+    }
+
+    /// The original's attachments could not be copied into the account that sends (a reply or
+    /// forward of another account's message, `Shell::carry_answered`): Send asks first, Back to
+    /// editing the default; asked every time until the composer is sent or changed.
+    pub fn missing(why: &str, at: Option<i64>) -> SendWarn {
+        SendWarn { kind: WarnKind::Missing, title: "The original's attachments are not attached.".into(), msg: why.to_string(), at,
+            dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None }
     }
 }
 
@@ -1085,7 +1105,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let bar = (w.kind != WarnKind::Confirm).then(|| {
         let b = InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false);
         match w.kind {
-            WarnKind::Attachment => b.icon(icons::CLIP),
+            WarnKind::Attachment | WarnKind::Missing => b.icon(icons::CLIP),
             WarnKind::External => b.icon(mdshared_ui::glyph::GLOBE),
             _ => b,
         }
@@ -1093,7 +1113,8 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
     // kit `.dlg-body`: the title (17 px, a 25 px line), 14 px between its rows, the check row 30 px
     let title_h = 25.0;
-    let check_h = 30.0;
+    // a warning no setting turns off has no "Don't warn me" check
+    let check_h = if w.kind == WarnKind::Missing { 0.0 } else { 30.0 };
     let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
     let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
     overlay::draw_backdrop(p, pal, window.w, window.h);
@@ -1110,16 +1131,18 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     // the check: "Don't warn me ... again"
     let label = w.kind.check_label();
     let cr = Rect::new(x - 4.0, y, p.measure(Face::Ui, 13.0, label) + 34.0, check_h);
-    if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
-    let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
-    if w.dont {
-        p.rbox(bx, 4.0, pal.accent);
-        p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
-    } else {
-        p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+    if !label.is_empty() {
+        if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
+        let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
+        if w.dont {
+            p.rbox(bx, 4.0, pal.accent);
+            p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
+        } else {
+            p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+        }
+        p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
+        c.parts.push((Part::WarnDont, cr));
     }
-    p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
-    c.parts.push((Part::WarnDont, cr));
     // the footer: Back to editing, Send anyway
     let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
     let sw = overlay::dialog_button_w(p, "Send anyway") + 20.0;
@@ -2015,6 +2038,15 @@ mod tests {
         assert_eq!(w.focus, Part::WarnDont);
         w.step(false);
         assert_eq!(w.focus, Part::WarnSend);
+        // v31-xacct: the original's attachments were not copied: asked each time, no check to
+        // turn it off, Back to editing first
+        let mut w = SendWarn::missing("Not copied: plan.pdf: no connection", None);
+        assert_eq!((w.kind, w.kind.key(), w.kind.check_label(), w.focus), (WarnKind::Missing, "", "", Part::WarnBack));
+        assert_eq!(w.heading(), "Send without the attachments?");
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnSend);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnBack, "no check to stop on");
     }
 
     #[test]

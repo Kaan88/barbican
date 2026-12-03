@@ -155,7 +155,8 @@ impl Shell {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone())
                     .filter(|i| mail::email(i).is_some_and(|m| m["keywords"]["$seen"] != true)).collect();
                 let n = ids.len();
-                if n > 0 { self.act(cx, ids, "read!"); }
+                // refused (a login of those rows is not connected): the reason stays on screen
+                if n > 0 && !self.act(cx, ids, "read!") { return; }
                 self.status = marked_note(n);
             }
         }

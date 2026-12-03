@@ -11,12 +11,139 @@ pub(super) fn row_source(id: &str, active: &str) -> (Option<String>, Option<Stri
     (mail::owner(id).filter(|o| o != active), mail::shared_account(id))
 }
 
+/// The client that reaches list row `id` (`Shell::row_client`): the session's own (`session`,
+/// signed in as `active`) or the row's other login (`login`: a connected one by name), scoped to
+/// the shared account the row came from. Every read and write of the row goes through it, so a
+/// mark-read on opening and a later action share one write lane (`writeq::key`).
+pub(super) fn route(session: &Arc<jmap::Client>, active: &str, id: &str, login: impl Fn(&str) -> Option<Arc<jmap::Client>>) -> Option<Arc<jmap::Client>> {
+    let (other, shared) = row_source(id, active);
+    let c = match other {
+        Some(o) => login(&o)?,
+        None => session.clone(),
+    };
+    Some(match shared { Some(a) if a != c.account => Arc::new(c.scoped(&a)), _ => c })
+}
+
+/// A connected login of the unified pool by name (not one the server turned down).
+pub(super) fn pool_login(login: &str) -> Option<Arc<jmap::Client>> {
+    crate::unified::cached(login).filter(|c| !c.is_rejected())
+}
+
+/// The client the writes on rows `ids` go through (all of one account, [`by_source`]): the rows'
+/// own login (`login` finds a connected one by name) addressed to their account ([`route`]), so
+/// its write lane is that account's (`writeq::key`). `session` (signed in as `active`) is used
+/// only for the account on screen's own rows. Err: why nothing can be written.
+pub(super) fn owner_of(session: &Arc<jmap::Client>, active: &str, ids: &[String], login: impl Fn(&str) -> Option<Arc<jmap::Client>>) -> Result<Arc<jmap::Client>, String> {
+    let Some(first) = ids.first() else { return Err("Nothing selected.".into()) };
+    let src = write_source(first);
+    if ids.iter().any(|i| write_source(i) != src) { return Err("These messages are in different accounts.".into()); }
+    route(session, active, first, login).ok_or_else(|| not_connected(&mail::owner(first).unwrap_or_default()))
+}
+
+/// The server write of an action made locally on rows `ids` (`Shell::applied`): through their
+/// own client ([`owner_of`]), in that account's lane, after its earlier writes. Err: nothing was
+/// queued (why).
+pub(super) fn queue_mail(q: &crate::writeq::Queues, session: &Arc<jmap::Client>, active: &str, ids: &[String], plan: mail::ApplyPlan,
+                         login: impl Fn(&str) -> Option<Arc<jmap::Client>>, done: impl FnOnce(mail::ApplyPlan, crate::writeq::Res) + Send + 'static) -> Result<(), String> {
+    let owner = owner_of(session, active, ids, login)?;
+    crate::writeq::mail(q, &owner, plan, false, done);
+    Ok(())
+}
+
+/// What undoing move `u` sends, account by account ([`by_source`]): each group's rows and the
+/// patch that puts each message back into the folders it was in. The account on screen's
+/// messages go back only into folders still there (`loaded`; else the Inbox, `inbox`); another
+/// account's folders (a unified row) are not loaded here and are taken as they were. A message
+/// left with no folder is not sent (an empty set is refused).
+pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: Option<&str>) -> Vec<(Vec<String>, Vec<(String, Value)>)> {
+    by_source(&u.ids()).into_iter().map(|(src, ids)| {
+        let patches = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))).filter_map(|(_, m)| {
+            let id = m["id"].as_str()?;
+            let p = if !src.is_empty() { crate::undo::restore_patch(m, &u.action, u.read_after) } else { crate::undo::restore_patch_in(m, &u.action, u.read_after, loaded, inbox)? };
+            p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
+        }).collect();
+        (ids, patches)
+    }).collect()
+}
+
+/// One account's part of an undone move ([`undo_groups`]): through the rows' own client
+/// ([`owner_of`]) in its lane. `phish`: only while the reported messages are still in Junk.
+/// Err: nothing was queued (why).
+pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Client>, active: &str, ids: &[String], patches: Vec<(String, Value)>, phish: bool,
+                            login: impl Fn(&str) -> Option<Arc<jmap::Client>>, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Result<(), String> {
+    let owner = owner_of(session, active, ids, login)?;
+    crate::writeq::other(q, &owner, move |w: &jmap::Client| {
+        // the client is scoped to the rows' account: its own id is theirs
+        let acct = w.account.clone();
+        if phish {
+            let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
+            let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
+            let current = w.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
+            if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
+                return Err("A reported message is no longer in Junk.".into());
+            }
+        }
+        let (_, bad) = w.update("Email/set", &acct, patches)?;
+        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+    }, done);
+    Ok(())
+}
+
 /// Whether any of `ids` is a unified-inbox row of a login other than `active`.
+#[cfg(test)]
 pub(super) fn other_login_rows(ids: &[String], active: &str) -> bool {
     ids.iter().any(|id| row_source(id, active).0.is_some())
 }
 
-pub(super) const OTHER_LOGIN: &str = "Messages of another account can't be changed from here. Switch to that account to change them.";
+/// The account a list row's message is in, as far as writes go: "" for the account on screen
+/// (a plain id, or a unified row of the active login's own account), else the unified source
+/// (`unified::source_key`: another login, or a shared account).
+pub(super) fn write_source(id: &str) -> String {
+    if mail::foreign(id) { crate::unified::row_source_key(id).unwrap_or_default() } else { String::new() }
+}
+
+/// `ids` split by the account they are in ([`write_source`]), each group in list order, the
+/// groups in the order their first row came. A selection over several logins is written login
+/// by login, each through its own client and write lane.
+pub(super) fn by_source(ids: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for id in ids {
+        let k = write_source(id);
+        match out.iter_mut().find(|(s, _)| *s == k) { Some((_, v)) => v.push(id.clone()), None => out.push((k, vec![id.clone()])) }
+    }
+    out
+}
+
+/// " in <login>" (" in <login>'s shared account") for rows of another account, "" for the account
+/// on screen: what a failure of one account's part of a selection names.
+pub(super) fn account_note(ids: &[String]) -> String {
+    let Some(id) = ids.first().filter(|i| mail::foreign(i)) else { return String::new() };
+    let login = mail::owner(id).unwrap_or_default();
+    if mail::shared_account(id).is_some() { format!(" in {login}'s shared account") } else { format!(" in {login}") }
+}
+
+/// Why rows of `login` can't be changed now: that login is not connected here.
+pub(super) fn not_connected(login: &str) -> String {
+    format!("{login} is not connected right now, so its messages can't be changed. Nothing was changed.")
+}
+
+/// Why a move to a folder of another account is refused (the sidebar and the picker of the
+/// account on screen hold its own folders only).
+pub(super) const OTHER_ACCOUNT_FOLDER: &str = "Messages can only be moved to folders of their own account. Use Copy to account to put a copy in another account.";
+
+/// A move to folder `folder` of source `source` ([`write_source`]; "" the account on screen),
+/// as an action: what the picker built for that account's folders gives `act_in`.
+pub(super) fn move_in(source: &str, folder: &str) -> String {
+    if source.is_empty() { format!("move:{folder}") } else { format!("movein:{source}\u{1f}{folder}") }
+}
+
+/// The account and folder of a move action: `move:<id>` is a folder of the account on screen,
+/// `movein:<source>\u{1f}<id>` one of `source`'s. None for any other action.
+pub(super) fn move_target(action: &str) -> Option<(String, String)> {
+    if let Some(f) = action.strip_prefix("move:") { return Some((String::new(), f.to_string())); }
+    let (src, f) = action.strip_prefix("movein:")?.split_once('\u{1f}')?;
+    Some((src.to_string(), f.to_string()))
+}
 
 #[cfg(test)]
 mod row_source_tests {
@@ -37,6 +164,401 @@ mod row_source_tests {
         assert!(!other_login_rows(&["m1".into(), mine.clone(), group], active));
         assert!(other_login_rows(&[mine, other], active));
     }
+
+    type Calls = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A client of `account` whose requests are recorded in `log` (method, accountId, args);
+    /// Mailbox/get answers an Inbox and a Trash of that account.
+    fn recording(account: &str, log: &Calls) -> Arc<jmap::Client> {
+        let (log, acct) = (log.clone(), account.to_string());
+        Arc::new(jmap::Client::fake("https://mail.example.test", account, &[], move |calls| {
+            let mut out = Vec::new();
+            for c in calls.as_array().cloned().unwrap_or_default() {
+                log.lock().unwrap().push(c.clone());
+                let name = c[0].as_str().unwrap_or("").to_string();
+                out.push(match name.as_str() {
+                    "Mailbox/get" => json!([name, {"list": [{"id": "in", "role": "inbox", "name": "Inbox"}, {"id": format!("trash-{acct}"), "role": "trash", "name": "Trash"}], "state": "s"}, c[2]]),
+                    _ => json!([name, {"updated": {}}, c[2]]),
+                });
+            }
+            Ok(out)
+        }))
+    }
+
+    fn plan(action: &str, shared: Option<&str>) -> mail::ApplyPlan {
+        mail::ApplyPlan { action: action.into(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, received: vec![],
+            archive_mode: "single".into(), removed: false, close_reader: false, open_next: None }
+    }
+
+    /// v31-xacct: a shared account's row is marked read on opening and then marked unread: both
+    /// go through the row's own client, in the shared account's one write lane, in that order,
+    /// and never to the account on screen (before, the action went through the active
+    /// account's lane and could overtake the mark-read, or change its own message "m1").
+    #[test]
+    fn a_shared_rows_mark_read_and_next_action_share_one_lane_in_order() {
+        let log: Calls = Default::default();
+        let session = recording("A", &log);
+        let row = crate::unified::row_id("alice@example.test", Some("G"), "m1");
+        let no_other = |_: &str| -> Option<Arc<jmap::Client>> { None };
+        let seen_c = route(&session, "alice@example.test", &row, no_other).expect("the shared account");
+        let act_c = route(&session, "alice@example.test", &row, no_other).expect("the shared account");
+        assert_eq!(crate::writeq::key(&seen_c), crate::writeq::key(&act_c));
+        assert_eq!(crate::writeq::key(&act_c), "https://mail.example.test|G");
+        let q = crate::writeq::Queues::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t1 = tx.clone();
+        crate::writeq::seen(&q, &seen_c, &row, move |r| { let _ = t1.send(("seen", r)); });
+        crate::writeq::mail(&q, &act_c, plan("unread", Some("G")), false, move |_, r| { let _ = tx.send(("unread", r)); });
+        let done: Vec<_> = (0..2).map(|_| rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a write finished")).collect();
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), ["seen", "unread"]);
+        assert!(done.iter().all(|d| d.1.is_ok()), "{done:?}");
+        let calls = log.lock().unwrap().clone();
+        let sets: Vec<_> = calls.iter().filter(|c| c[0] == "Email/set").collect();
+        assert_eq!(sets.len(), 2, "{calls:?}");
+        assert!(calls.iter().all(|c| c[1]["accountId"] == "G"), "only the shared account: {calls:?}");
+        assert_eq!(sets[0][1]["update"]["m1"], json!({"keywords/$seen": true}));
+        assert_eq!(sets[1][1]["update"]["m1"], json!({"keywords/$seen": null}));
+    }
+
+    /// v31-xacct: Delete on another login's unified row goes through that login, to its own
+    /// account's Trash; the account on screen (whose "m1" is some other message) gets nothing.
+    #[test]
+    fn another_logins_delete_goes_to_its_own_account_only() {
+        let (alice_log, bob_log): (Calls, Calls) = Default::default();
+        let alice = recording("A", &alice_log);
+        let bob = recording("B", &bob_log);
+        let row = crate::unified::row_id("bob@example.test", None, "m1");
+        let b2 = bob.clone();
+        let c = route(&alice, "alice@example.test", &row, move |o| (o == "bob@example.test").then(|| b2.clone())).expect("bob is connected");
+        assert!(Arc::ptr_eq(&c, &bob));
+        // bob not connected: no client, so nothing can be written (`write_client` refuses)
+        assert!(route(&alice, "alice@example.test", &row, |_| None).is_none());
+        mail::apply_remote(&c, &plan("delete", None)).expect("moved to bob's Trash");
+        assert!(alice_log.lock().unwrap().is_empty(), "nothing reached the account on screen");
+        let calls = bob_log.lock().unwrap().clone();
+        assert!(calls.iter().all(|c| c[1]["accountId"] == "B"), "{calls:?}");
+        let set = calls.iter().find(|c| c[0] == "Email/set").expect("one write");
+        assert_eq!(set[1]["update"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["m1".to_string()]));
+        assert_eq!(set[1]["update"]["m1"]["mailboxIds"], json!({"trash-B": true}));
+    }
+
+    /// A shared account's message deleted from its Trash is destroyed there (it was moved to Trash
+    /// again before, a no-op), through the login scoped to that account.
+    #[test]
+    fn a_shared_rows_delete_for_good_destroys_in_that_account() {
+        let log: Calls = Default::default();
+        let session = recording("A", &log);
+        let row = crate::unified::row_id("alice@example.test", Some("G"), "m1");
+        let c = route(&session, "alice@example.test", &row, |_| None).expect("the shared account");
+        let mut p = plan("delete", Some("G"));
+        p.permanent = true;
+        mail::apply_remote(&c, &p).expect("destroyed");
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0][0].clone(), calls[0][1]["accountId"].clone(), calls[0][1]["destroy"].clone()), (json!("Email/set"), json!("G"), json!(["m1"])));
+    }
+
+    /// v31-xacct live: alice on screen, bob signed in beside her (the unified pool's two logins).
+    /// Bob's tagged message, deleted from alice's unified view, goes to bob's Trash through bob's
+    /// lane and nothing of alice's changes; Undo brings it back through the same login; its read
+    /// receipt goes out from bob and flags bob's message; a forward of it from alice's composer
+    /// carries its attachment into alice's account and sends. Run with the loopback passwords in
+    /// MDMAIL_TEST_ALICE_PASSWORD / MDMAIL_TEST_BOB_PASSWORD.
+    #[test]
+    #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+    fn live_cross_account_writes() {
+        const URL: &str = "http://127.0.0.1:18090";
+        let connect = |user: &str, var: &str| -> Arc<jmap::Client> {
+            let pw = std::env::var(var).expect("the loopback test password");
+            let mut c = jmap::Client::connect(URL, user, &pw, "").expect("loopback sign-in");
+            for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
+                if let Some(path) = c.session[key].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/")) { c.session[key] = json!(format!("{URL}/{path}")); }
+            }
+            c.set_live_session(c.session.clone());
+            Arc::new(c)
+        };
+        let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+        let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+        let tag = format!("v31xacct{}", chrono::Utc::now().timestamp_millis());
+        let tagged = |c: &jmap::Client| -> Vec<Value> {
+            let ids = c.query_all("Email/query", &c.account, json!({})).unwrap_or_default();
+            c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "subject", "keywords", "mailboxIds", "from"]))).unwrap_or_default()
+                .into_iter().filter(|m| m["subject"].as_str().is_some_and(|s| s.contains(&tag))).collect()
+        };
+        let total = |c: &jmap::Client| -> u64 { c.call(json!([["Email/query", {"accountId": c.account, "limit": 0, "calculateTotal": true}, "t"]])).unwrap()[0][1]["total"].as_u64().unwrap() };
+        struct Clean<'a>(Vec<(&'a jmap::Client, Box<dyn Fn(&jmap::Client) -> Vec<Value> + 'a>)>);
+        impl Drop for Clean<'_> {
+            fn drop(&mut self) {
+                for (c, find) in &self.0 {
+                    let ids: Vec<String> = find(c).iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                    if !ids.is_empty() { eprintln!("cleaned {} tagged messages of {}", c.destroy(&ids).unwrap_or(0), c.username); }
+                }
+            }
+        }
+        let (alice_before, bob_before) = (total(&alice), total(&bob));
+        let _clean = Clean(vec![(alice.as_ref(), Box::new(tagged)), (bob.as_ref(), Box::new(tagged))]);
+
+        // bob's messages: ask for a receipt to alice, have an attachment
+        let inbox = bob.role_ids().unwrap()["inbox"].clone();
+        let trash = bob.role_ids().unwrap()["trash"].clone();
+        let a_inbox = alice.role_ids().unwrap()["inbox"].clone();
+        // Stalwart's ids are an account's own counters ((thread << 32) | document, in its base 32:
+        // a-z then 7 9 2 0 1 3), so two
+        // accounts repeat each other's ids once their counters meet. Bob's tagged messages go in
+        // (in batches while far behind) until one of them has the id of a tagged message of alice's:
+        // the case the old routing got wrong (the write went to alice's message of that id)
+        let num = |id: &str| id.bytes().try_fold(0u64, |n, c| "abcdefghijklmnopqrstuvwxyz792013".bytes().position(|x| x == c).map(|d| n * 32 + d as u64));
+        let mut next = 0usize;
+        // made on the server (`Email/set` create with its parts inline): no upload, so Stalwart's
+        // quota of temporary uploads is not used up
+        let mut import = |c: &jmap::Client, mbox: &str, n: usize| -> Vec<String> {
+            let mut create = serde_json::Map::new();
+            for k in 0..n {
+                let i = next + k;
+                create.insert(format!("m{k}"), json!({"mailboxIds": {mbox: true}, "keywords": {}, "from": [{"name": "Alice", "email": "alice@barbican.test"}],
+                    "to": [{"email": "bob@barbican.test"}], "subject": format!("{tag} plan {i}"), "messageId": [format!("{tag}.{i}@barbican.test")],
+                    "header:Disposition-Notification-To:asText": "alice@barbican.test",
+                    "bodyStructure": {"type": "multipart/mixed", "subParts": [{"partId": "t", "type": "text/plain"},
+                        {"partId": "a", "type": "text/plain", "name": "plan.txt", "disposition": "attachment"}]},
+                    "bodyValues": {"t": {"value": "The plan."}, "a": {"value": format!("step one {tag}")}}}));
+            }
+            next += n;
+            let r = c.call(json!([["Email/set", {"accountId": c.account, "create": create}, "c"]])).unwrap();
+            (0..n).map(|k| r[0][1]["created"][format!("m{k}")]["id"].as_str().unwrap_or_else(|| panic!("created: {}", r[0][1])).to_string()).collect()
+        };
+        let mut alice_tagged: Vec<String> = import(&alice, &a_inbox, 1);
+        let mut bob_tagged: Vec<String> = Vec::new();
+        let mut bid = String::new();
+        for _ in 0..400 {
+            let (a_top, b_top) = (num(alice_tagged.last().unwrap()).unwrap(), bob_tagged.last().and_then(|i| num(i)).unwrap_or(0));
+            if let Some(same) = bob_tagged.iter().find(|b| alice_tagged.contains(b)) { bid = same.clone(); break; }
+            if b_top < a_top {
+                // documents (the low half) apart: a batch while far, then one by one
+                let gap = ((a_top & 0xffff_ffff).saturating_sub(b_top & 0xffff_ffff)) as usize;
+                bob_tagged.extend(import(&bob, &inbox, if gap > 40 { (gap - 20).min(200) } else { 1 }));
+            } else {
+                alice_tagged.extend(import(&alice, &a_inbox, 1));
+            }
+        }
+        let collided = !bid.is_empty();
+        if collided { eprintln!("COLLISION: bob's tagged message {bid} has the id of alice's tagged message {bid} ({} bob imports)", bob_tagged.len()); }
+        else { eprintln!("no id collision (bob {}, alice {})", bob_tagged.last().cloned().unwrap_or_default(), alice_tagged.last().cloned().unwrap_or_default()); bid = bob_tagged[0].clone(); }
+        // the message of alice's that has the same short id: it must not change
+        let alice_same = || alice.get_all("Email/get", &alice.account, &[json!(bid)], Some(&json!(["id", "mailboxIds", "keywords"]))).unwrap();
+        let alice_same_before = alice_same();
+        assert_eq!(!alice_same_before.is_empty(), collided);
+        eprintln!("bob's message {bid}; alice has a message with the same id: {}", !alice_same_before.is_empty());
+        let alice_mid = total(&alice);
+        let alice_tagged_before = tagged(&alice);
+
+        // alice's unified view lists bob's row (bob's folders known, as the unified fetch keeps them)
+        let row = crate::unified::row_id("bob@barbican.test", None, &bid);
+        crate::unified::remember_boxes("bob@barbican.test", crate::unified::mailboxes_of(&bob, &bob.account).unwrap());
+        mail::install_mailboxes(&alice.account, &alice.account, alice.mailboxes().unwrap());
+        let listed = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["id", "subject", "mailboxIds", "keywords", "threadId", "receivedAt"]))).unwrap();
+        assert!(listed.len() == 1 && listed[0]["subject"].as_str().unwrap().contains(&tag), "only the tagged message");
+        let mut as_row = listed[0].clone();
+        as_row["id"] = json!(row);
+        let load = mail::start_list(json!({"unified": true}));
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails: vec![as_row], total: 1, ..Default::default() });
+        let b2 = bob.clone();
+        let login = move |o: &str| (o == "bob@barbican.test").then(|| b2.clone());
+        let c = route(&alice, "alice@barbican.test", &row, login.clone()).expect("bob connected");
+        assert_eq!(c.account, bob.account);
+
+        // Delete, through the window's path (`applied` -> `queue_mail`)
+        let ids = vec![row.clone()];
+        let mut p = crate::ui::actions::run_confirmed(&ids, "delete", crate::unified::FOLDER_ID, "", &ids);
+        // the plan holds only the tagged message, and goes to bob's Trash, not for good
+        assert_eq!(p.plan.ids, vec![bid.clone()]);
+        assert!(!p.plan.permanent);
+        let u = p.undo.take().expect("the delete can be undone");
+        let q = crate::writeq::Queues::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t1 = tx.clone();
+        queue_mail(&q, &alice, "alice@barbican.test", &ids, p.plan, login.clone(), move |_, r| { let _ = t1.send(r); }).expect("queued");
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().expect("deleted");
+        let now = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["mailboxIds"]))).unwrap();
+        assert_eq!(now[0]["mailboxIds"], json!({&trash: true}), "in bob's Trash");
+        assert_eq!(alice_same(), alice_same_before, "alice's message with the same id is untouched");
+        assert_eq!(total(&alice), alice_mid, "nothing of alice's changed");
+        assert_eq!(tagged(&alice), alice_tagged_before, "alice's tagged messages untouched");
+        eprintln!("PASS delete of bob's row went to bob's Trash only");
+
+        // Undo, through the window's path (`undo_move` -> `undo_groups` + `queue_restore`)
+        let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        let groups = undo_groups(&u, &loaded, mail::role_folder("inbox").as_deref());
+        assert_eq!(groups.len(), 1);
+        for (group, patches) in groups {
+            let t2 = tx.clone();
+            queue_restore(&q, &alice, "alice@barbican.test", &group, patches, false, login.clone(), move |r| { let _ = t2.send(r); }).expect("queued");
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().expect("undone");
+        let back = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["mailboxIds"]))).unwrap();
+        assert_eq!(back[0]["mailboxIds"], json!({&inbox: true}), "back in bob's Inbox");
+        assert_eq!(alice_same(), alice_same_before);
+        eprintln!("PASS undo restored it through bob");
+
+        // a mark, through the same path: bob's message starred, alice's untouched
+        let p = crate::ui::actions::run_resolved(&ids, "star", crate::unified::FOLDER_ID, "", &ids);
+        let t3 = tx.clone();
+        queue_mail(&q, &alice, "alice@barbican.test", &ids, p.plan, login.clone(), move |_, r| { let _ = t3.send(r); }).expect("queued");
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().expect("starred");
+        let starred = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["keywords"]))).unwrap();
+        assert_eq!(starred[0]["keywords"]["$flagged"], true);
+        assert_eq!(alice_same(), alice_same_before);
+        eprintln!("PASS star of bob's row reached bob's message only");
+
+        // the read receipt: from bob, flagging bob's message (the banner's `on_server` clients)
+        let mut m = bob.email_body(&bid).unwrap();
+        m["id"] = json!(row);
+        crate::mdn::send(&bob, &c, &m, false).expect("receipt sent");
+        let flagged = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["keywords"]))).unwrap();
+        assert_eq!(flagged[0]["keywords"]["$mdnsent"], true, "bob's message flagged");
+        assert_eq!(alice_same(), alice_same_before, "no $mdnsent on alice's message with the same id");
+        let t0 = std::time::Instant::now();
+        let receipt = loop {
+            let got: Vec<Value> = tagged(&alice).into_iter().filter(|x| x["from"][0]["email"] == "bob@barbican.test").collect();
+            if !got.is_empty() || t0.elapsed() > std::time::Duration::from_secs(30) { break got; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        assert_eq!(receipt.len(), 1, "alice got bob's receipt");
+        let sent = bob.role_ids().unwrap()["sent"].clone();
+        assert!(tagged(&bob).iter().any(|x| x["mailboxIds"][&sent] == true), "the receipt is in bob's Sent");
+        eprintln!("PASS read receipt went out from bob and flagged bob's message");
+
+        // Forward from alice's composer: bob's attachment carried into alice's account, then sent
+        let body = bob.email_body(&bid).unwrap();
+        crate::compose::reset();
+        crate::compose::start(crate::compose::ComposeKind::Forward, Some(&body), "alice@barbican.test", &[]);
+        crate::compose::not_answering();
+        let (atts, inline) = crate::compose::take_carried();
+        assert_eq!(atts.len(), 1);
+        let carried: Vec<jmap::Attachment> = atts.into_iter().map(|mut a| {
+            a.blob_id = crate::reader::carry_blob(&c, &alice, &alice.account, &json!({"blobId": a.blob_id, "name": a.name, "type": a.mime})).expect("carried");
+            a
+        }).collect();
+        crate::compose::put_carried(carried, inline);
+        let mut o = crate::compose::outgoing(&Default::default());
+        crate::compose::reset();
+        o.from = "alice@barbican.test".into();
+        o.to = "bob@barbican.test".into();
+        o.subject = format!("Fwd: {tag} plan");
+        assert_eq!(o.answering, None);
+        alice.send_message(&o).expect("the forward sends with the carried attachment");
+        let t0 = std::time::Instant::now();
+        let fwd = loop {
+            let got: Vec<Value> = tagged(&bob).into_iter().filter(|x| x["subject"].as_str().is_some_and(|s| s.starts_with("Fwd:")) && x["mailboxIds"][&inbox] == true).collect();
+            if !got.is_empty() || t0.elapsed() > std::time::Duration::from_secs(30) { break got; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        let fwd = bob.email_body(fwd[0]["id"].as_str().expect("bob got the forward")).unwrap();
+        let att = fwd["attachments"].as_array().and_then(|a| a.iter().find(|x| x["name"] == "plan.txt")).expect("the attachment arrived").clone();
+        let bytes = bob.download(att["blobId"].as_str().unwrap(), "plan.txt", "text/plain").unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!("step one {tag}")));
+        eprintln!("PASS forward of bob's message from alice carried its attachment");
+
+        // round 4: a reply whose attachments were not copied in, saved to alice's Drafts, keeps
+        // its mark through the server (read back as a draft opened again reads it)
+        let mut d = jmap::Outgoing { from: "alice@barbican.test".into(), to: "bob@barbican.test".into(), subject: format!("Re: {tag} draft"), text: "Here.".into(), ..Default::default() };
+        d.missing_attachments = Some("plan.txt: the other account did not answer".into());
+        let draft = alice.save_draft(&d, None).expect("draft saved");
+        let back = alice.email_body(&draft).unwrap();
+        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.txt: the other account did not answer"));
+        eprintln!("PASS a draft keeps its missing-attachments mark on the server");
+
+        drop(_clean);
+        assert!(tagged(&alice).is_empty() && tagged(&bob).is_empty(), "every tagged message is gone");
+        assert_eq!((total(&alice), total(&bob)), (alice_before, bob_before), "both accounts back as they were");
+        // the colliding message of alice's was a tagged one of this test: gone with the rest; an
+        // untagged one would still be there as it was
+        if collided { assert!(alice_same().is_empty()); } else { assert_eq!(alice_same(), alice_same_before); }
+        eprintln!("PASS both accounts restored");
+    }
+
+    /// v31-xacct review: the window's own write path (`Shell::applied` -> `queue_mail`,
+    /// `Shell::undo_move` -> `undo_groups` + `queue_restore`) with alice on screen and bob's row
+    /// listed beside her own message of the same id "m1": Delete, its Undo and a Star all reach
+    /// bob's account only. It fails if either path used the session's client.
+    #[test]
+    fn the_window_write_path_sends_another_accounts_row_only_to_it() {
+        let (alice_log, bob_log): (Calls, Calls) = Default::default();
+        let alice = recording("A", &alice_log);
+        let bob = recording("B", &bob_log);
+        mail::install_mailboxes("A", "A", vec![json!({"id": "in", "role": "inbox", "name": "Inbox"}), json!({"id": "trash-A", "role": "trash", "name": "Trash"})]);
+        crate::unified::remember_boxes("xpath-bob@example.test", vec![json!({"id": "in", "role": "inbox", "name": "Inbox"}), json!({"id": "trash-B", "role": "trash", "name": "Trash"})]);
+        let row = crate::unified::row_id("xpath-bob@example.test", None, "m1");
+        let load = mail::start_list(json!({"unified": true}));
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails: vec![
+            json!({"id": "m1", "threadId": "t1", "mailboxIds": {"in": true}, "keywords": {}}),
+            json!({"id": row, "threadId": "t2", "mailboxIds": {"in": true}, "keywords": {}}),
+        ], total: 2, ..Default::default() });
+        let b2 = bob.clone();
+        let login = move |o: &str| (o == "xpath-bob@example.test").then(|| b2.clone());
+        let q = crate::writeq::Queues::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let ids = vec![row.clone()];
+        // Delete, as act_in makes it
+        let mut p = crate::ui::actions::run_confirmed(&ids, "delete", crate::unified::FOLDER_ID, "", &ids);
+        assert!(!p.plan.permanent, "bob's row acts from bob's Inbox");
+        let u = p.undo.take().expect("a delete can be undone");
+        let t = tx.clone();
+        queue_mail(&q, &alice, "alice@example.test", &ids, p.plan, login.clone(), move |_, r| { let _ = t.send(r); }).expect("queued");
+        // its Undo, as undo_move sends it
+        for (group, patches) in undo_groups(&u, &["in".to_string(), "trash-A".to_string()], Some("in")) {
+            let t = tx.clone();
+            queue_restore(&q, &alice, "alice@example.test", &group, patches, false, login.clone(), move |r| { let _ = t.send(r); }).expect("queued");
+        }
+        // a mark
+        let p = crate::ui::actions::run_resolved(&ids, "star", crate::unified::FOLDER_ID, "", &ids);
+        let t = tx.clone();
+        queue_mail(&q, &alice, "alice@example.test", &ids, p.plan, login.clone(), move |_, r| { let _ = t.send(r); }).expect("queued");
+        for _ in 0..3 { rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a write finished").expect("written"); }
+        assert!(alice_log.lock().unwrap().is_empty(), "nothing reached the account on screen: {:?}", alice_log.lock().unwrap());
+        let calls = bob_log.lock().unwrap().clone();
+        assert!(calls.iter().all(|c| c[1]["accountId"] == "B"), "{calls:?}");
+        let sets: Vec<&Value> = calls.iter().filter(|c| c[0] == "Email/set").collect();
+        assert_eq!(sets.len(), 3, "{calls:?}");
+        for s in &sets { assert_eq!(s[1]["update"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["m1".to_string()]), "{s}"); }
+        assert_eq!(sets[0][1]["update"]["m1"]["mailboxIds"], json!({"trash-B": true}), "to bob's Trash");
+        assert_eq!(sets[1][1]["update"]["m1"]["mailboxIds"], json!({"in": true}), "back to bob's Inbox");
+        assert_eq!(sets[2][1]["update"]["m1"], json!({"keywords/$flagged": true}), "starred in bob's account");
+        // a login that is not connected: nothing is queued, the reason is given
+        let none = |_: &str| -> Option<Arc<jmap::Client>> { None };
+        let p = crate::ui::actions::run_resolved(&ids, "unstar", crate::unified::FOLDER_ID, "", &ids);
+        let err = queue_mail(&q, &alice, "alice@example.test", &ids, p.plan, none, |_, _| {}).unwrap_err();
+        assert!(err.contains("xpath-bob@example.test is not connected"), "{err}");
+        assert!(alice_log.lock().unwrap().is_empty());
+    }
+
+    /// v31-xacct review: a selection split into groups gets one toast for all of it.
+    #[test]
+    fn a_split_selections_toast_counts_all_of_it() {
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(crate::ui::actions::undo_text("delete", &ids, 3), "3 messages moved to Trash");
+        crate::unified::remember_boxes("xtoast@example.test", vec![json!({"id": "f9", "name": "Receipts"})]);
+        let other = vec![crate::unified::row_id("xtoast@example.test", None, "x1")];
+        assert_eq!(crate::ui::actions::undo_text("move:f9", &other, 2), "2 messages moved to Receipts");
+    }
+
+    /// A selection is written account by account; a move names the account its folder is in.
+    #[test]
+    fn a_selection_splits_by_account_and_a_move_names_its_account() {
+        let bob1 = crate::unified::row_id("bob@example.test", None, "b1");
+        let bob2 = crate::unified::row_id("bob@example.test", None, "b2");
+        let group = crate::unified::row_id("bob@example.test", Some("G"), "g1");
+        let ids = vec!["p1".to_string(), bob1.clone(), group.clone(), "p2".into(), bob2.clone()];
+        let groups = by_source(&ids);
+        assert_eq!(groups.len(), 3, "{groups:?}");
+        assert_eq!(groups[0], (String::new(), vec!["p1".to_string(), "p2".into()]));
+        assert_eq!(groups[1], ("bob@example.test".to_string(), vec![bob1, bob2]));
+        assert_eq!(groups[2], ("bob@example.test#G".to_string(), vec![group]));
+        assert_eq!(move_target("move:f1"), Some((String::new(), "f1".into())));
+        let a = move_in("bob@example.test", "f9");
+        assert_eq!(move_target(&a), Some(("bob@example.test".into(), "f9".into())));
+        assert_eq!(move_in("", "f1"), "move:f1");
+        assert_eq!(move_target("archive"), None);
+    }
 }
 
 impl Shell {
@@ -45,17 +567,50 @@ impl Shell {
     /// live session, or that login is not connected here (what needs it is not offered).
     pub(super) fn row_client(&self, id: &str) -> Option<Arc<jmap::Client>> {
         let Session::Live { client, user } = &self.session else { return None };
-        let (other, shared) = row_source(id, user);
-        let login = match other {
-            Some(o) => crate::unified::cached(&o).filter(|c| !c.is_rejected())?,
-            None => client.clone(),
-        };
-        Some(match shared { Some(a) if a != login.account => Arc::new(login.scoped(&a)), _ => login })
+        route(client, user, id, pool_login)
     }
 
     /// The open message's own client ([`Self::row_client`] of the row it was opened from).
     pub(super) fn reader_client(&self) -> Option<Arc<jmap::Client>> {
         self.row_client(self.reader.guard.current()?)
+    }
+
+    /// The client the writes on rows `ids` go through (all of one account: [`by_source`]): the
+    /// rows' own login, addressed to their account ([`Self::row_client`]), so its write lane is
+    /// that account's (`writeq::key`). Err: why nothing can be written (that login is not
+    /// connected here, or the rows are of several accounts).
+    pub(super) fn write_client(&self, ids: &[String]) -> Result<Arc<jmap::Client>, String> {
+        let Session::Live { client, user } = &self.session else { return Err("Not signed in.".into()) };
+        owner_of(client, user, ids, pool_login)
+    }
+
+    /// The open message's own login, not scoped to a shared account: what sends for it (a read
+    /// receipt, an unsubscribe mail) from that login's identities and Sent folder. None: no live
+    /// session, or that login is not connected here.
+    pub(super) fn reader_login_client(&self) -> Option<Arc<jmap::Client>> {
+        let Session::Live { client, user } = &self.session else { return None };
+        let id = self.reader.guard.current()?;
+        match row_source(id, user).0 {
+            Some(o) => crate::unified::cached(&o).filter(|c| !c.is_rejected()),
+            None => Some(client.clone()),
+        }
+    }
+
+    /// Before an action on `ids` is made locally: every account it writes to can be reached, and a
+    /// move goes to a folder of the rows' own account. Ok: the action as each group is to run it
+    /// (`movein:` becomes `move:`); Err: why nothing is done.
+    pub(super) fn write_plan(&self, ids: &[String], action: &str) -> Result<String, String> {
+        if matches!(self.session, Session::Live { .. }) {
+            for (_, g) in by_source(ids) { self.write_client(&g)?; }
+        }
+        match move_target(action) {
+            Some((src, folder)) => {
+                // the picker and the sidebar of one account: its folder ids mean nothing elsewhere
+                if ids.iter().any(|i| write_source(i) != src) { return Err(OTHER_ACCOUNT_FOLDER.into()); }
+                Ok(format!("move:{folder}"))
+            }
+            None => Ok(action.to_string()),
+        }
     }
 
     pub(super) fn row_action(&mut self, cx: &mut Cx<'_, Msg>, index: usize, action: mlist::RowAction) {
@@ -96,10 +651,15 @@ impl Shell {
     }
 
     /// A message's Copy code button: the text that showed in the block goes to the clipboard,
-    /// and the toast shows the start of it.
-    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {
-        self.status = if crate::platform::copy_text(text) { reader::copied_code_text(text) } else { "Could not copy the code.".into() };
-        self.rx.last = format!("copy code {}", text.len());
+    /// and the toast shows its start, its end and its line count (`reader::code_copy`). `off`:
+    /// how much of it was scrolled off screen; `why`: the page refused it (text cut off by its box).
+    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str, off: usize, why: &str) {
+        let res = if why.is_empty() { reader::code_copy(text, off) } else { Err(reader::code_refused(why)) };
+        self.status = match res {
+            Ok((toast, copy)) => if crate::platform::copy_text(&copy) { toast } else { "Could not copy the code.".into() },
+            Err(why) => why,
+        };
+        self.rx.last = format!("copy code {} off {off} {why}", text.len());
         cx.request_redraw_all();
     }
 

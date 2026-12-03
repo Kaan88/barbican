@@ -24,6 +24,16 @@ fn hwnd_of(window: &winit::window::Window) -> Option<isize> {
 fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
 
 impl Shell {
+    /// The window can't be activated (`platform::win::no_activate`): a background run only.
+    pub(super) fn no_activate(&self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        if let Some(h) = hwnd_of(cx.window()) { crate::platform::win::no_activate(h); }
+        #[cfg(not(windows))]
+        let _ = cx;
+    }
+}
+
+impl Shell {
     /// From `App::start`: the notification handler, the installer's quit signal and the tray.
     pub(super) fn start_desktop(&mut self) {
         notify::set_handler(|a| { post::hop(move |sh, cx| sh.toast_activated(cx, a)); });

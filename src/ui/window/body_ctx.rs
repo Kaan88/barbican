@@ -40,11 +40,14 @@ fn fetch_current(pending: Option<&(u64, String)>, n: u64, of: &str, shown: &str)
     pending.is_some_and(|(m, id)| *m == n && id == of) && shown == of
 }
 
-/// Whether the fetched message (its server id) is the reader's open row (a unified row's id
-/// carries its login in front of the server id; a plain row's is the server id itself).
-fn page_is_open(msg_id: Option<&str>, row: Option<&str>) -> bool {
-    match (msg_id, row) {
-        (Some(m), Some(r)) => crate::unified::real_id(m) == crate::unified::real_id(r),
+/// Whether the message the page shows is the reader's open row. `shown_row`: the row it was shown
+/// for (`Shell::show_body` keeps it), compared exactly: bob's M7 is not alice's M7. Without one,
+/// the fetched message's server id against the row's (a unified row's id carries its login and
+/// account in front of the server id; a plain row's is the server id itself).
+fn page_is_open(shown_row: Option<&str>, msg_id: Option<&str>, row: Option<&str>) -> bool {
+    match (shown_row, msg_id, row) {
+        (Some(s), _, Some(r)) => s == r,
+        (None, Some(m), Some(r)) => crate::unified::real_id(m) == crate::unified::real_id(r),
         _ => false,
     }
 }
@@ -101,7 +104,7 @@ impl Shell {
             BodyPage::Reader => {
                 let view = self.web.as_ref().map(|w| w.seq()).unwrap_or(0);
                 // the reader shows the message the page is of (not the next one, loading)
-                let same = page_is_open(self.rx.msg.as_ref().and_then(|m| m["id"].as_str()), self.reader.guard.current());
+                let same = page_is_open(self.rx.shown_row.as_deref(), self.rx.msg.as_ref().and_then(|m| m["id"].as_str()), self.reader.guard.current());
                 (same && report_current(self.rx.seq, self.rx.seq, self.rx.revealed, view)).then_some(self.rx.seq)
             }
             // the card page's latest show (not the last revealed: a page being replaced is not it)
@@ -365,7 +368,8 @@ impl Shell {
             BodyCmd::ReplyQuote => {
                 let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".into(); return cx.request_redraw_all() };
                 crate::compose::quote_only_next(Some(&hit.selection));
-                self.compose_answer(cx, Kind::Reply, &m);
+                let id = match &page { BodyPage::Reader => self.reader.guard.current().unwrap_or("").to_string(), BodyPage::Card(id) => id.clone() };
+                self.compose_answer(cx, Kind::Reply, &id, &m);
                 // a reply that could not start (a draft is saving) does not keep the quote for the next
                 crate::compose::quote_only_next(None);
                 self.body.last = "Reply quoting the selection".into();
@@ -615,14 +619,19 @@ mod tests {
     #[test]
     fn a_unified_row_page_is_the_open_message() {
         let row = crate::unified::row_id("ada@example.com", None, "M7");
-        assert!(page_is_open(Some("M7"), Some(&row)));
-        assert!(page_is_open(Some("M7"), Some("M7")), "a plain row");
-        assert!(!page_is_open(Some("M8"), Some(&row)), "the next message loading");
-        assert!(!page_is_open(Some("M7"), Some(&crate::unified::row_id("ada@example.com", None, "M9"))));
-        assert!(!page_is_open(None, Some(&row)));
-        assert!(!page_is_open(Some("M7"), None));
+        assert!(page_is_open(None, Some("M7"), Some(&row)));
+        assert!(page_is_open(None, Some("M7"), Some("M7")), "a plain row");
+        assert!(!page_is_open(None, Some("M8"), Some(&row)), "the next message loading");
+        assert!(!page_is_open(None, Some("M7"), Some(&crate::unified::row_id("ada@example.com", None, "M9"))));
+        assert!(!page_is_open(None, None, Some(&row)));
+        assert!(!page_is_open(None, Some("M7"), None));
         let shared = crate::unified::row_id("ada@example.com", Some("g1"), "M7");
-        assert!(page_is_open(Some("M7"), Some(&shared)));
+        assert!(page_is_open(None, Some("M7"), Some(&shared)));
+        // the row the page was shown for, exactly: bob's M7 is not alice's M7
+        let bob = crate::unified::row_id("bob@example.com", None, "M7");
+        assert!(page_is_open(Some(&row), Some("M7"), Some(&row)));
+        assert!(!page_is_open(Some(&bob), Some("M7"), Some(&row)), "another account's message of the same id");
+        assert!(!page_is_open(Some(&row), Some("M7"), Some("M7")), "the plain row of the account on screen");
     }
     use crate::ui::body_menu::Link;
     use crate::ui::webview::{link_action, LinkAct};
