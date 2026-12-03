@@ -27,6 +27,7 @@ pub mod agent;
 pub mod anthropic;
 pub mod bridge;
 pub mod claude;
+pub(crate) mod memory;
 mod claude_process;
 pub mod config;
 pub mod context;

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- The assistant can read threads, manage out-of-office replies and mail filters, change display preferences, and save account-specific notes you can view or delete in Settings. Mail routing and sharing changes always ask first. Opening a message from chat leaves read receipts to you.
+
 - The AI assistant uses the new streaming engine. Open it from a message’s More menu or with Ctrl+Shift+Y. It can look up and change mail, contacts and calendars, open drafts for review, and run Claude Code through mdmail’s local bridge. Sending and deleting always require approval.
 
 - Ctrl+Z and Ctrl+Y undo and redo typing in one-line boxes (search, subject, names, the calendar's fields, the sign-in boxes; a hidden password keeps no undo). In a message's menu, Tag opens the tags beside it and ticking one leaves the menu open; a tag's Colour opens its colours beside it. The Menu key opens the same menus as Shift+F10, and both now open the selected message's menu in the list. The event editor's start and end times open a list of times every quarter hour. Read-only values in Settings (your address, the server) are plain text instead of buttons, and your addresses' Edit buttons line up. Email and web links on a contact underline when you point at them. Tooltips, menus and dialogs use the toolkit's own drawing at the same strength of shadow (the soft and strong menu shadows as before), Copy to account opens the accounts beside it and a folder's Import and Export open their formats beside them, a dragged message card stays inside the window at its edges, and the text caret keeps its size.

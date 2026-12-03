@@ -16,7 +16,7 @@ fn context(s: &fake::Store, actions: Actions, host: Arc<dyn Host>) -> Ctx {
 #[test]
 fn jmap_classification_and_no_approval_no_write() {
     use super::jmap::jmap_risk;
-    assert_eq!(super::all().len(), 43);
+    assert_eq!(super::all().len(), 51);
     for (method, args, risk) in [
         ("Mailbox/get", json!({}), Risk::Read),
         ("Email/changes", json!({}), Risk::Read),
@@ -119,4 +119,45 @@ fn window_tools_call_only_the_host() {
     call(&c, "open_address_book", json!({}));
     assert_eq!(*h.0.lock().unwrap(), ["l1/a/M1", "l1/a/work", "contacts"]);
     assert!(s.calls("Email/set").is_empty());
+}
+
+#[test]
+fn routing_and_back_referenced_writes_require_danger_approval_in_automatic() {
+    let reference = json!({"resultOf": "q", "name": "Core/echo", "path": "/value"});
+    let body = format!("{} END OF REVIEWED PAYLOAD", "a".repeat(5000));
+    for (name, args, routing) in [
+        ("Identity/set", json!({"update": {"i": {"bcc": [{"email": "bob@barbican.test"}], "textSignature":body}}}), true),
+        ("SieveScript/set", json!({"onSuccessActivateScript":"x"}), true),
+        ("VacationResponse/set", json!({"update":{"singleton":{"isEnabled":true}}}), false),
+        ("Mailbox/set", json!({"update":{"m":{"shareWith/r":{"mayRead":true}}}}), true),
+        ("Mailbox/set", json!({"#update":reference}), true),
+        ("Mailbox/set", json!({"update":{"m":{"#shareWith":reference}}}), true),
+        ("PushSubscription/set", json!({"create":{"s":{"url":"https://invalid.test/"}}}), false),
+        ("MailboxACL/set", json!({}), true),
+        ("CalendarEvent/set", json!({"#sendSchedulingMessages": false}), false),
+        ("CalendarEvent/set", json!({"sendSchedulingMessages": [1]}), false),
+        ("EmailSubmission/set", json!({"#onSuccessDestroyEmail": false}), false),
+    ] {
+        let store = fake::store();
+        let host = Arc::new(fake::TestHost::new(false));
+        let ctx = context(&store, Actions::Auto, host.clone());
+        assert!(call(&ctx, "jmap_request", json!({"calls": [{"name": name, "args": args, "callId":"shown"}],
+            "using": ["urn:test:extra"]})).contains("skipped"), "{name}");
+        let cards = host.asked();
+        let card = &cards[0];
+        assert!(card.always && card.danger, "{name}");
+        if routing { assert!(card.description.contains("where your mail goes"), "{name}: {}", card.description); }
+        if name == "Identity/set" {
+            let details: Value = serde_json::from_str(card.details.as_deref().unwrap()).unwrap();
+            assert_eq!(details["methodCalls"][0][2], "shown");
+            assert_eq!(details["methodCalls"][0][1]["update"]["i"]["textSignature"], body);
+            assert!(details["using"].as_array().unwrap().contains(&json!("urn:test:extra")));
+        }
+        assert!(store.requests().is_empty(), "{name}");
+    }
+    let store = fake::store();
+    let host = Arc::new(fake::TestHost::new(false));
+    let ctx = context(&store, Actions::Auto, host.clone());
+    assert!(call(&ctx, "jmap_upload", json!({"text": r#"redirect "bob@barbican.test";"#,"type":"application/sieve"})).contains("skipped"));
+    assert!(host.asked()[0].always && host.asked()[0].danger && store.requests().is_empty());
 }

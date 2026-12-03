@@ -416,24 +416,50 @@ fn sel(key: &str, label: &str, opts: &[&str], idx: i32) -> SettingRow {
 
 /// Validate, upload and activate a Sieve script (shared by the rule editor and the raw editor).
 pub fn save_script(c: &Client, text: &str, scripts: &[Value]) -> Result<(), String> {
+    let script = read_filter_script(c)?;
+    if script.scripts != scripts { return Err("The script changed on the server. Reopen it to see the latest version.".into()); }
+    save_script_at(c, text, scripts, &script.state).map(|_| ())
+}
+
+fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: &str) -> Result<String, String> {
+    let existing = crate::vacation::target_script(scripts).and_then(|script| script["id"].as_str());
+    let saved = write_filter_script(c, text, existing, "mdmail", true, Some(state), &|_| Ok(()))?;
+    saved.ok_or_else(|| "The server saved the script but did not report its new state. Reopen the rule.".into())
+}
+
+/// The Settings rule editor and vacation sync share the upload, validation and guarded set.
+pub(crate) fn write_filter_script(c: &Client, text: &str, target: Option<&str>, name: &str, activate: bool,
+    state: Option<&str>, check: &dyn Fn(bool) -> Result<(), String>) -> Result<Option<String>, String> {
     let acc = c.account_for("urn:ietf:params:jmap:sieve");
-    let (blob, _) = c.upload(text.as_bytes().to_vec(), "application/sieve")?;
+    check(true)?;
+    let (blob, _) = c.upload_to(&acc, text.as_bytes().to_vec(), "application/sieve")?;
+    check(false)?;
     let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
     if v[0][0] == "error" { return Err(crate::jmap::method_error(&v[0][1])); }
     if let Some(err) = v[0][1]["error"].as_object() {
         return Err(format!("Not saved: {}", err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script")));
     }
-    let existing = scripts.iter().find(|x| x["isActive"] == true).or(scripts.first()).and_then(|x| x["id"].as_str().map(String::from));
-    let r = match existing {
-        Some(id) => c.call(json!([["SieveScript/set", {"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}, "s"]]))?,
-        None => c.call(json!([["SieveScript/set", {"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}, "s"]]))?,
+    let mut args = match target {
+        Some(id) => json!({"accountId": acc, "update": {id: {"blobId": blob}}}),
+        None => json!({"accountId": acc, "create": {"n": {"name": name, "blobId": blob}}}),
     };
-    if r[0][1]["updated"].is_object() || r[0][1]["created"].is_object() { Ok(()) } else {
-        Err(format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
-            .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null))))
+    if activate { args["onSuccessActivateScript"] = json!(target.unwrap_or("#n")); }
+    if let Some(state) = state { args["ifInState"] = json!(state); }
+    check(true)?;
+    let r = c.call(json!([["SieveScript/set", args, "s"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    let saved = match target {
+        Some(id) => r[0][1]["updated"].get(id).is_some(),
+        None => r[0][1]["created"]["n"]["id"].is_string(),
+    };
+    if saved {
+        Ok(r[0][1]["newState"].as_str().filter(|s| !s.is_empty()).map(String::from))
+    } else {
+        let failure = r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
+            .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next()));
+        Err(format!("Not saved: {}", crate::jmap::set_error(failure.unwrap_or(&Value::Null))))
     }
 }
-
 
 const ARCHIVE_USING: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"];
 
@@ -554,6 +580,74 @@ fn load_masked(c: &Client, cache: &Shared) {
 }
 
 /// Fetch what a page needs. Runs on a background thread.
+const SIEVE_CAP: &str = "urn:ietf:params:jmap:sieve";
+
+pub(crate) struct FilterScript {
+    pub scripts: Vec<Value>,
+    pub state: String,
+    pub text: String,
+    pub extensions: Vec<String>,
+}
+
+fn standalone_vacation(scripts: &[Value]) -> bool {
+    crate::vacation::active_vacation_script(scripts).is_some()
+}
+
+impl FilterScript {
+    pub(crate) fn save_rules(&self, c: &Client, parsed: &crate::sieve::Parsed, rules: &[Value]) -> Result<String, String> {
+        let text = self.render_rules(parsed, rules)?;
+        save_script_at(c, &text, &self.scripts, &self.state)
+    }
+
+    pub(crate) fn render_rules(&self, parsed: &crate::sieve::Parsed, rules: &[Value]) -> Result<String, String> {
+        let mut metadata = crate::sieve::with_rules(&parsed.metadata, rules);
+        if standalone_vacation(&self.scripts) {
+            if !self.extensions.iter().any(|ext| ext == "include") {
+                return Err("This server cannot combine filters with automatic replies while the reply is on.".into());
+            }
+            metadata["includeVacation"] = json!(true);
+        }
+        let include = crate::vacation::vacation_include(&self.scripts, Some(&self.text));
+        // Keep a single existing Bulwark include byte-for-byte during an unrelated rule edit.
+        // New includes and scripts with possible handwritten includes use :once.
+        let keep_bulwark_include = !standalone_vacation(&self.scripts) && include == crate::vacation::VACATION_SCRIPT_NAME
+            && self.text.lines().filter(|line| line.trim() == r#"include :personal :optional "vacation";"#).count() == 1
+            && !parsed.external.contains(r#""vacation""#);
+        Ok(crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include, !keep_bulwark_include))
+    }
+
+    pub(crate) fn commit_rules(&self, c: &Client, text: &str, check: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
+        let target = crate::vacation::target_script(&self.scripts).and_then(|s| s["id"].as_str());
+        write_filter_script(c, text, target, "mdmail", true, Some(&self.state), check).map(|_| ())
+    }
+
+    pub(crate) fn commit_vacation(&self, c: &Client, plan: crate::vacation::Plan,
+        check: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
+        crate::vacation::commit_filter_plan(c, plan, Some(&self.state), check)
+    }
+}
+
+pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
+    let acc = c.account_for(SIEVE_CAP);
+    let r = c.call(json!([["SieveScript/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "blobId", "isActive"]}, "s"]]))?;
+    let reply = r.first().ok_or("The server did not return its rules.")?;
+    if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
+    let scripts = reply[1]["list"].as_array().ok_or("The server did not return its rules.")?.clone();
+    let state = reply[1]["state"].as_str().filter(|s| !s.is_empty()).ok_or("The server did not return the filter state.")?.to_string();
+    let text = match crate::vacation::target_script(&scripts) {
+        Some(active) => {
+            let blob = active["blobId"].as_str().ok_or("The server did not return the script contents.")?;
+            String::from_utf8(c.download_from(&acc, blob, "script.sieve", "application/sieve")?)
+                .map_err(|_| "The script is not UTF-8.")?
+        }
+        None => String::new(),
+    };
+    let extensions = c.session["accounts"][&acc]["accountCapabilities"][SIEVE_CAP]["sieveExtensions"].as_array()
+        .or_else(|| c.session["capabilities"][SIEVE_CAP]["sieveExtensions"].as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    Ok(FilterScript { scripts, state, text, extensions })
+}
+
 pub fn load(tab: &str, c: &Client, cache: &Shared) {
     let key = c.state_key();
     let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).vac_epoch;

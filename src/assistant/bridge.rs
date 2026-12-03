@@ -6,13 +6,13 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const NAME: &str = "mdmail";
 const FRAME_LIMIT: usize = super::sse::MAX_EVENT;
-const HANDSHAKE: Duration = Duration::from_millis(800);
+const HANDSHAKE: Duration = Duration::from_millis(200);
 const CALL_WAIT: Duration = Duration::from_secs(3600);
 const TOKEN_LENGTH: usize = 48;
 
@@ -53,26 +53,36 @@ impl Server {
         let handling = busy.clone();
         let used = used_tool.clone();
         let thread = std::thread::Builder::new().name("assistant-mcp".into()).spawn(move || {
+            let serial = Arc::new(Mutex::new(()));
+            let mut workers = Vec::<JoinHandle<()>>::new();
             while !ctx.signal.is_cancelled() && ctx.is_valid() {
                 match listener.accept() {
                     Ok((socket, _)) => {
-                        let _ = connection(socket, &expected, |rpc| {
-                            dispatch(rpc, &tools, |call| {
-                                used.store(true, Ordering::Release);
-                                handling.store(true, Ordering::Release);
-                                let result = tools::run_tool(&call, &ctx).unwrap_or_else(|message| {
-                                    Outcome::error(tools::cap(&format!("Failed: {message}"), tools::MAX_RESULT))
-                                });
-                                let _ = step.send((call, result.clone()));
-                                handling.store(false, Ordering::Release);
-                                result
-                            })
-                        });
+                        workers.retain(|worker| !worker.is_finished());
+                        if workers.len() >= 32 { continue; }
+                        let (expected, tools, ctx, step) = (expected.clone(), tools.clone(), ctx.clone(), step.clone());
+                        let (used, handling, serial) = (used.clone(), handling.clone(), serial.clone());
+                        if let Ok(worker) = std::thread::Builder::new().name("assistant-mcp-peer".into()).spawn(move || {
+                            let _ = connection(socket, &expected, |rpc| {
+                                dispatch(rpc, &tools, |call| {
+                                    let _serial = serial.lock().unwrap_or_else(|e| e.into_inner());
+                                    used.store(true, Ordering::Release);
+                                    handling.store(true, Ordering::Release);
+                                    let result = tools::run_tool(&call, &ctx).unwrap_or_else(|message| {
+                                        Outcome::error(tools::cap(&format!("Failed: {message}"), tools::MAX_RESULT))
+                                    });
+                                    let _ = step.send((call, result.clone()));
+                                    handling.store(false, Ordering::Release);
+                                    result
+                                })
+                            });
+                        }) { workers.push(worker); }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
                     Err(_) => break,
                 }
             }
+            for worker in workers { let _ = worker.join(); }
         })?;
         Ok(Self { port, token, busy, used_tool, cancel, thread: Some(thread) })
     }
@@ -204,11 +214,11 @@ fn serve(mut input: impl BufRead, mut output: impl Write, port: u16, token: &str
 
 /// Takes the already-recognized CLI arguments. Invalid input never falls through to the GUI.
 pub fn stdio(args: &[std::ffi::OsString]) -> io::Result<()> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Use --ai-mcp-bridge <port> <token>.");
-    let [port, token] = args else { return Err(invalid()); };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "The MCP bridge needs a port and a valid MDMAIL_MCP_TOKEN.");
+    let [port] = args else { return Err(invalid()); };
     let port = port.to_str().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0).ok_or_else(invalid)?;
-    let token = token.to_str().filter(|t| valid_token(t)).ok_or_else(invalid)?;
-    serve(io::stdin().lock(), io::stdout().lock(), port, token)
+    let token = std::env::var("MDMAIL_MCP_TOKEN").ok().filter(|t| valid_token(t)).ok_or_else(invalid)?;
+    serve(io::stdin().lock(), io::stdout().lock(), port, &token)
 }
 
 #[cfg(test)]
@@ -234,6 +244,13 @@ mod tests {
         }
         assert!(host.asked().is_empty() && store.requests().is_empty());
 
+        // An unauthenticated socket withholding its frame must not delay an independent peer.
+        let stalled = TcpStream::connect(([127, 0, 0, 1], server.port)).unwrap();
+        let ping_start = Instant::now();
+        let reply = exchange(server.port, &json!({"token": server.token, "rpc": rpc(9, "ping", json!({}))})).unwrap();
+        assert_eq!(reply["id"], 9);
+        assert!(ping_start.elapsed() < HANDSHAKE);
+        drop(stalled);
         let init = rpc(1, "initialize", json!({"protocolVersion": "2025-03-26"}));
         let list = rpc(3, "tools/list", json!({}));
         let unknown = rpc(5, "bogus", json!({}));
@@ -248,7 +265,7 @@ mod tests {
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "mdmail");
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 43);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(lines[2]["id"], 2);
         assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("skipped"));
         assert_eq!(lines[3]["error"]["code"], -32601);

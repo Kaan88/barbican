@@ -86,6 +86,15 @@ pub trait Mail: Send + Sync + 'static {
     fn is_live(&self, login: &Arc<Login>) -> bool {
         self.logins().iter().any(|l| Arc::ptr_eq(l, login))
     }
+    /// The selected account's PC-local notes.
+    fn memories(&self) -> Result<Vec<String>, String> { Ok(vec![]) }
+    fn remember(&self, _note: &str) -> Result<(), String> { Err("Memory is unavailable here.".into()) }
+
+    /// Settings the assistant may change on this profile.
+    fn setting(&self, _key: &str) -> Result<Value, String> { Err("This setting is unavailable here.".into()) }
+    fn change_setting(&self, _key: &str, _old: &Value, _new: &Value) -> Result<(), String> {
+        Err("This setting is unavailable here.".into())
+    }
     /// The user's tags: key, name, colour.
     fn tags(&self) -> Vec<TagDef>;
     /// Create a tag; returns its key (its id).
@@ -413,6 +422,15 @@ impl Target {
             ctx.checkpoint()?;
         }
         Ok(out)
+    }
+
+    /// A shared writer with several requests, each observed by the same stop and login guard.
+    pub(super) fn guarded<T>(&self, ctx: &Ctx, work: impl FnOnce(&dyn Fn(bool) -> Result<(), String>) -> Result<T, String>) -> Result<T, String> {
+        let _turn = self.source.queue.enter(ctx)?;
+        work(&|write| {
+            if !ctx.mail.is_live(&self.source) { return Err(LOGGED_OUT.into()); }
+            ctx.begin(write)
+        })
     }
 
     /// One JMAP method per dispatch, with a checkpoint between requests. Do not put a multi-call
@@ -1125,6 +1143,38 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         out.push('\n');
         out.push_str(&all_headers(&m));
     }
+    Ok(Outcome::ok(out))
+}
+
+pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let id = one_message(a, "id")?;
+    let t = resolve(ctx.mail.as_ref(), id.message())?;
+    let message = message_get(ctx, &t, &id, json!({"properties": ["id", "threadId"]}))?;
+    let thread = message["threadId"].as_str().ok_or("This message has no thread id.")?;
+    let threads = t.get(ctx, "Thread/get", json!({"ids": [thread], "properties": ["id", "emailIds"]}))?;
+    let ids = threads.first().and_then(|v| v["emailIds"].as_array()).ok_or("The thread could not be read.")?;
+    let folders = ctx.folders.get(ctx)?;
+    let mut properties = context::EMAIL_PROPERTIES.to_vec();
+    properties.push("mailboxIds");
+    let mut out = String::new();
+    for batch in ids.iter().take(MAX_IDS).cloned().collect::<Vec<_>>().chunks(t.client.max_get().max(1).min(10)) {
+        let mut got = t.get(ctx, "Email/get", json!({"ids": batch, "properties": properties,
+            "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": crate::jmap::OPEN_BODY_MAX_BYTES}))?;
+        for id in batch {
+            let Some(index) = got.iter().position(|m| m["id"] == *id) else { continue; };
+            let m = got.swap_remove(index);
+            let r = MessageRef { login: &t.login, account: &t.account, id: id.as_str().unwrap_or_default() };
+            let folder = folder_of(&m, &folders, &t.login, &t.account);
+            let block = context::message_for_model(&m, r, folder.map(|f| f.path.as_str()));
+            if out.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
+                out.push_str("More messages in this thread were omitted.\n");
+                return Ok(Outcome::ok(out));
+            }
+            out.push_str(&block);
+            out.push_str("\n\n");
+        }
+    }
+    if ids.len() > MAX_IDS { out.push_str("More messages in this thread were omitted."); }
     Ok(Outcome::ok(out))
 }
 

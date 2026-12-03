@@ -23,13 +23,19 @@ pub(super) fn tools() -> Vec<Tool> {
         read("search_contacts", "Find contacts by name, address or company. Returns ids for get_contact/update_contact.",
             obj(json!({"query": p()}), &["query"]), search),
         read("get_contact", "Get one contact with its full vCard.", obj(json!({"id": id()}), &["id"]), get),
-        change("create_contact", "Add a contact.", obj(json!({
+        Tool {
+            details: Some(|a| Some(super::json(&a["_set"]["create"]["c"]))),
+            ..change("create_contact", "Add a contact.", obj(json!({
             "name": p(), "email": p(), "phone": p(), "organization": p(), "title": p(),
             "note": p(), "addressBook": str_("Address book name or id, optional.")
-        }), &["name"]), describe_create, create),
-        change("update_contact", "Change a contact. Give only fields to replace. Emails and phones replace the whole list.",
+        }), &["name"]), describe_create, create)
+        },
+        Tool {
+            details: Some(|a| Some(super::json(&a["_set"]["update"]))),
+            ..change("update_contact", "Change a contact. Give only fields to replace. Emails and phones replace the whole list.",
             obj(json!({"id": id(), "name": p(), "emails": str_list(""), "phones": str_list(""),
-                "organization": p(), "title": p(), "note": p()}), &["id"]), describe_update, update),
+                "organization": p(), "title": p(), "note": p()}), &["id"]), describe_update, update)
+        },
         Tool {
             risk: RiskOf::Fixed(Risk::Confirm), describe: Some(describe_delete),
             confirm_label: Some(|_| Some("Delete contact".into())),

@@ -16,8 +16,41 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, 
 use chrono_tz::Tz;
 use serde_json::{json, Value};
 
+pub const MESSAGE_TEMPLATES: [&str; 3] = ["Brief absence", "Returning on a date", "Limited email access"];
+
+/// Built-in starting points for the standard VacationResponse fields.
+pub fn message_template(index: usize, destination: &Value) -> Option<(&'static str, String)> {
+    let end = destination["toDate"].as_str().and_then(moment_instant)
+        .map(|d| d.with_timezone(&user_tz()).format("%A, %-d %B").to_string());
+    let returning = end.map_or_else(|| "I don’t have a confirmed return date. I’ll get back to you once I’m available.".into(), |day| format!("I’ll reply when I return on {day}."));
+    let body = match index {
+        0 => "I’m out of the office and will reply when I return.".into(),
+        1 => format!("I’m out of the office. {returning}"),
+        2 => "I’m away with limited access to email. My reply may take longer than usual.".into(),
+        _ => return None,
+    };
+    Some(("Out of office", format!("Thank you for your message.\n\n{body}")))
+}
+
 /// The name of the script Stalwart manages for VacationResponse (Bulwark VACATION_SCRIPT_NAME).
 pub const VACATION_SCRIPT_NAME: &str = "vacation";
+pub const MANAGED_SCRIPT_NAME: &str = "managed";
+
+/// Both names are reserved for server-managed replies; neither is a filter write target.
+pub fn is_vacation_script(script: &Value) -> bool {
+    matches!(script["name"].as_str(), Some(VACATION_SCRIPT_NAME | MANAGED_SCRIPT_NAME))
+}
+
+pub fn active_vacation_script(scripts: &[Value]) -> Option<&str> {
+    scripts.iter().find(|s| is_vacation_script(s) && s["isActive"] == true)?.get("name")?.as_str()
+}
+
+pub fn vacation_include(scripts: &[Value], target_text: Option<&str>) -> &'static str {
+    if active_vacation_script(scripts) == Some(MANAGED_SCRIPT_NAME)
+        || target_text.is_some_and(|text| text.lines().any(|line| matches!(line.trim(),
+            r#"include :personal :optional "managed";"# | r#"include :personal :optional :once "managed";"#)))
+    { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME }
+}
 /// Stalwart refuses a subject of 512 bytes or more and a body of 2048 or more (vacation-settings.tsx).
 pub const SUBJECT_MAX: usize = 511;
 pub const BODY_MAX: usize = 2047;
@@ -91,7 +124,8 @@ fn same_audience(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// What the vacation page needs from the account's filters script.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filters {
-    /// The filters script runs the server's vacation script (VacationResponse then reads "off").
+    /// The filters script includes the legacy vacation script. Older servers report "off" in
+    /// VacationResponse even when that include runs the reply.
     pub includes_vacation: bool,
     pub forward: Option<Value>,
     pub forward_available: bool,
@@ -103,7 +137,7 @@ pub struct Filters {
 
 /// The script Bulwark writes: the active one that is not the vacation script, else the first.
 pub fn target_script(scripts: &[Value]) -> Option<&Value> {
-    let filters = || scripts.iter().filter(|s| s["name"] != VACATION_SCRIPT_NAME);
+    let filters = || scripts.iter().filter(|s| !is_vacation_script(s));
     filters().find(|s| s["isActive"] == true).or_else(|| filters().next())
 }
 
@@ -123,11 +157,13 @@ pub fn read_filters(scripts: &[Value], target_text: Option<&str>, ext: &[String]
     let meta = parsed.as_ref().filter(|p| !p.locked).map(|p| &p.metadata);
     let forward = meta.and_then(|m| m.get("vacationForward")).filter(|f| sieve::valid_forward(f)).cloned();
     let audience = meta.and_then(|m| m.get("vacationAudience")).filter(|a| sieve::valid_audience(a)).cloned();
-    let vacation_script = scripts.iter().find(|s| s["name"] == VACATION_SCRIPT_NAME);
+    let include_name = vacation_include(scripts, target_text);
+    let vacation_script = scripts.iter().find(|s| is_vacation_script(s) && s["name"] == include_name);
     let filters_active = target.is_some_and(|t| t["isActive"] == true);
     let vacation_active = vacation_script.is_some_and(|s| s["isActive"] == true);
     Filters {
-        includes_vacation: vacation_script.is_some() && filters_active && meta.is_some_and(|m| m["includeVacation"] == true),
+        includes_vacation: include_name == VACATION_SCRIPT_NAME && vacation_script.is_some() && filters_active
+            && meta.is_some_and(|m| m["includeVacation"] == true),
         forward_available: usable && (can_forward(ext, max_redirects) || forward.as_ref().is_some_and(|f| f["enabled"] == true)),
         audience_available: usable && has_ext(ext, "envelope"),
         not_running: !filters_active && (forward.as_ref().is_some_and(|f| f["enabled"] == true) || (audience.is_some() && vacation_active)),
@@ -185,7 +221,7 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     let forwarding = next_forward.as_ref().is_some_and(|f| f["enabled"] == true);
     let target_active = target.is_some_and(|t| t["isActive"] == true);
     if req.enabled {
-        let vacation_active = scripts.iter().any(|s| s["name"] == VACATION_SCRIPT_NAME && s["isActive"] == true);
+        let vacation_active = active_vacation_script(scripts).is_some();
         let took_over = vacation_active && !target_active;
         let needs_filters = has_rules || forwarding || next_audience.is_some();
         if !changed && !(took_over && needs_filters) { return Ok(Plan::Nothing); }
@@ -199,7 +235,7 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     match &next_forward { Some(f) => m["vacationForward"] = f.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationForward")); } }
     match &next_audience { Some(a) => m["vacationAudience"] = a.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationAudience")); } }
     let external = readable.map(|p| p.external.clone()).unwrap_or_default();
-    let content = sieve::generate_meta(&m, &external, ext);
+    let content = sieve::generate_meta_with_vacation(&m, &external, ext, vacation_include(scripts, target_text), true);
     Ok(Plan::Write { target: target.and_then(|t| t["id"].as_str().map(String::from)), content, activate: req.enabled || forwarding || target_active })
 }
 
@@ -234,28 +270,13 @@ pub fn load_filters(c: &Client) -> Option<Filters> {
 pub fn sync_filters(c: &Client, req: &SyncRequest) -> Result<(), String> {
     let Some((scripts, ext, _)) = read_sieve(c)? else { return Ok(()) };
     let text = target_content(c, &scripts)?;
-    let Plan::Write { target, content, activate } = plan_sync(req, &scripts, text.as_deref(), &ext)? else { return Ok(()) };
-    let acc = c.account_for("urn:ietf:params:jmap:sieve");
-    let (blob, _) = c.upload(content.into_bytes(), "application/sieve")?;
-    let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
-    if let Some(err) = v[0][1]["error"].as_object() {
-        return Err(format!("Not saved: {}", err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script")));
-    }
-    let r = match target {
-        Some(id) => {
-            let mut args = json!({"accountId": acc, "update": { id.clone(): {"blobId": blob} }});
-            if activate { args["onSuccessActivateScript"] = json!(id); }
-            c.call(json!([["SieveScript/set", args, "s"]]))?
-        }
-        None => {
-            let mut args = json!({"accountId": acc, "create": {"n": {"name": "filters", "blobId": blob}}});
-            if activate { args["onSuccessActivateScript"] = json!("#n"); }
-            c.call(json!([["SieveScript/set", args, "s"]]))?
-        }
-    };
-    if r[0][1]["updated"].is_object() || r[0][1]["created"].is_object() { return Ok(()); }
-    Err(format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
-        .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null))))
+    let plan = plan_sync(req, &scripts, text.as_deref(), &ext)?;
+    commit_filter_plan(c, plan, None, &|_| Ok(()))
+}
+
+pub(crate) fn commit_filter_plan(c: &Client, plan: Plan, state: Option<&str>, check: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
+    let Plan::Write { target, content, activate } = plan else { return Ok(()); };
+    crate::server_settings::write_filter_script(c, &content, target.as_deref(), "filters", activate, state, check).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -934,6 +955,17 @@ mod tests {
     fn script(id: &str, name: &str, active: bool) -> Value { json!({"id": id, "name": name, "isActive": active, "blobId": format!("b{id}")}) }
 
     #[test]
+    fn a_managed_script_with_any_id_is_never_the_filter_write_target() {
+        let managed = script("other-id", "managed", true);
+        let legacy = script("legacy", "vacation", false);
+        assert!(target_script(&[managed.clone(), legacy.clone()]).is_none());
+        let scripts = [managed, legacy, script("rules", "my rules", false)];
+        assert_eq!(active_vacation_script(&scripts), Some("managed"));
+        assert_eq!(target_script(&scripts).unwrap()["id"], "rules");
+        assert_eq!(vacation_include(&scripts[1..], Some(r#"include :personal :optional :once "managed";"#)), "managed");
+    }
+
+    #[test]
     fn forwarding_writes_the_include_and_the_block() {
         let scripts = vec![script("1", "vacation", true)];
         let fwd = json!({"enabled": true, "to": "ann@example.test", "keepCopy": true});
@@ -979,7 +1011,7 @@ mod tests {
         // the vacation script took over from the filters: the include puts them back
         let Plan::Write { target, content, activate } = plan_sync(&on, &scripts, Some(&base), &ext()).unwrap() else { panic!() };
         assert_eq!(target.as_deref(), Some("2"));
-        assert!(activate && content.contains(r#"include :personal :optional "vacation";"#) && content.contains("# Rule: News"));
+        assert!(activate && content.contains(r#"include :personal :optional :once "vacation";"#) && content.contains("# Rule: News"));
         // switched off again: the include goes, the filters stay active
         let scripts = vec![script("1", "vacation", false), script("2", "filters", true)];
         let off = SyncRequest { enabled: false, ..on };
@@ -1201,7 +1233,7 @@ mod tests {
         let Plan::Write { target, content, activate } = plan_sync(&on, &scripts, Some(hand), &ext()).unwrap() else { panic!("the hand-written rules must be put back in front of the vacation script") };
         assert_eq!(target.as_deref(), Some("2"));
         assert!(activate);
-        assert!(content.contains(r#"include :personal :optional "vacation";"#), "{content}");
+        assert!(content.contains(r#"include :personal :optional :once "vacation";"#), "{content}");
         assert!(content.contains(r#"fileinto "News";"#), "{content}");
         // its require is kept, so the script validates
         let require = content.lines().find(|l| l.starts_with("require")).unwrap();

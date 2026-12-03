@@ -144,6 +144,14 @@ impl AppMail {
     }
 
     fn active(&self) -> bool { app::is_current(self.generation) }
+
+    fn memory_client(&self) -> Result<&jmap::Client, String> {
+        let (user, client, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
+        if !self.active() || client.is_rejected() || !crate::unified::cached_client(user).is_some_and(|c| Arc::ptr_eq(client, &c)) {
+            return Err(tools::LOGGED_OUT.into());
+        }
+        Ok(client)
+    }
 }
 
 impl Mail for AppMail {
@@ -153,6 +161,46 @@ impl Mail for AppMail {
             (!client.is_rejected() && crate::unified::cached_client(user).is_some_and(|current| Arc::ptr_eq(client, &current)))
                 .then(|| login.clone())
         }).collect()
+    }
+
+    fn memories(&self) -> Result<Vec<String>, String> {
+        let c = self.memory_client()?;
+        let key = ai::memory::account_key(&c.base, &c.username);
+        ai::memory::Store::profile().notes(&key).map_err(|e| e.to_string())
+    }
+
+    fn remember(&self, note: &str) -> Result<(), String> {
+        let c = self.memory_client()?;
+        let key = ai::memory::account_key(&c.base, &c.username);
+        ai::memory::Store::profile().add(&key, note).map_err(|e| e.to_string())
+    }
+
+    fn setting(&self, key: &str) -> Result<Value, String> {
+        if !self.active() { return Err(tools::LOGGED_OUT.into()); }
+        Ok(json!(settings::flag_pref(key)))
+    }
+
+    fn change_setting(&self, key: &str, old: &Value, new: &Value) -> Result<(), String> {
+        let mut result = Err(tools::LOGGED_OUT.into());
+        settings::with_live(|s| {
+            if !self.active() { return; }
+            if json!(s.flag(key)) != *old {
+                result = Err("The setting changed after the approval card was prepared.".into());
+                return;
+            }
+            s.set(key, new.clone(), &mut crate::ai::Config::default());
+            result = Ok(());
+        });
+        if result.is_ok() {
+            let (key, generation) = (key.to_owned(), self.generation);
+            post::hop(move |sh, cx| {
+                if app::is_current(generation) {
+                    sh.settings_applied(cx, &key);
+                    cx.request_redraw_all();
+                }
+            });
+        }
+        result
     }
 
     fn tags(&self) -> Vec<crate::tags::TagDef> { crate::tags::defs() }
@@ -244,7 +292,7 @@ impl tools::Host for UiHost {
                 return Err("Close or park the composer to show that message.".into());
             }
             sh.ai.open = false;
-            sh.open_message_with_read(cx, &id, false);
+            sh.open_message_with_policy(cx, &id, false, false);
             Ok(())
         })
     }

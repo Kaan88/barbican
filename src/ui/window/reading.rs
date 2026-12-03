@@ -309,7 +309,7 @@ impl Shell {
     /// conversation and the thumbnails.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn message_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, id: &str, res: Result<(Arc<Value>, Vec<Value>, Option<crate::Prepared>), String>,
-        plan: MarkRead, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
+        plan: MarkRead, may_send_receipt: bool, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
@@ -324,7 +324,7 @@ impl Shell {
                 self.compose_draft(cx, &m);
                 return cx.request_redraw_all();
             }
-            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client),
+            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client, may_send_receipt),
             Err(_) => self.reader_closed(),
         }
         self.mark_when_shown(cx, id, plan);
@@ -339,7 +339,7 @@ impl Shell {
         }
     }
 
-    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>) {
+    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>, may_send_receipt: bool) {
         if let Some(head) = self.reader.head.as_mut() {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
@@ -360,7 +360,7 @@ impl Shell {
         if self.status != super::dock::PARKED_NOTE { self.status.clear(); }
         match &client {
             Some(c) => {
-                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot());
+                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
                 self.followup(f);
             }
             None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),

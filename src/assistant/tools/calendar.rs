@@ -29,9 +29,12 @@ pub(super) fn tools() -> Vec<Tool> {
             obj(json!({"from": p(), "to": p(), "calendar": p(), "text": str_("Match title, place or notes.")}), &[]), events),
         read("list_tasks", "List tasks (to-dos) with ids.",
             obj(json!({"includeCompleted": bool_("")}), &[]), tasks),
-        action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true.",
+        Tool {
+            details: Some(|a| a["description"].as_str().filter(|text| !text.is_empty()).map(str::to_owned)),
+            ..action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true.",
             obj(json!({"title": p(), "start": p(), "end": p(), "allDay": bool_(""), "location": p(),
-                "description": p(), "calendar": p()}), &["title", "start"]), Risk::Change, describe_event, create),
+                "description": p(), "calendar": p()}), &["title", "start"]), Risk::Change, describe_event, create)
+        },
         action("create_task", "Add a task, optionally with a due date or time in ISO 8601.",
             obj(json!({"title": p(), "due": p(), "description": p(), "calendar": p()}), &["title"]),
             Risk::Change, describe_task, create),

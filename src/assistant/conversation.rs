@@ -30,12 +30,13 @@ pub struct Conversation {
     system: String,
     sent: SentContext,
     history: Vec<Entry>,
+    claude: super::claude::Session,
 }
 
 impl Conversation {
     pub fn new(settings: Settings, identity: &str) -> Self {
         let system = super::prompts::system_prompt(&settings, identity);
-        Self { settings, system, sent: SentContext::default(), history: vec![] }
+        Self { settings, system, sent: SentContext::default(), history: vec![], claude: super::claude::Session::default() }
     }
 
     pub fn send(&mut self, provider: &Provider, ctx: &Ctx, text: &str,
@@ -52,6 +53,8 @@ impl Conversation {
     fn send_inner(&mut self, provider: &Provider, ctx: &Ctx, text: &str,
         open: Option<OpenMessage<'_>>, selection: &str, emit: &mut dyn FnMut(AnswerEvent)) -> Result<(), ProviderError> {
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
+        let claude_path = (provider.kind == super::config::Kind::Claude)
+            .then(|| self.claude.authorize(&self.settings, Some(ctx), &ctx.signal)).transpose()?;
         // Commit sentContext alongside the user history; a canceled context read
         // cannot prevent a later turn from sending the actual message.
         let mut sent = self.sent.clone();
@@ -61,7 +64,13 @@ impl Conversation {
             })?;
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
         self.sent = sent;
-        self.history.push(Entry::User { text: turn });
+        let notes = ctx.mail.memories().unwrap_or_default();
+        let with_memory = if notes.is_empty() { turn.clone() } else {
+            let notes = serde_json::to_string(&notes).unwrap_or_default().replace('<', "\\u003c");
+            format!("User-approved notes from this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
+        };
+        let index = self.history.len();
+        self.history.push(Entry::User { text: with_memory });
         struct Events<'a>(&'a mut dyn FnMut(AnswerEvent));
         impl Sink for Events<'_> {
             fn turn_start(&mut self) { (self.0)(AnswerEvent::TurnStart); }
@@ -70,7 +79,14 @@ impl Conversation {
                 (self.0)(AnswerEvent::Step { call: call.clone(), result: result.clone() });
             }
         }
-        agent::run(provider, &self.system, &mut self.history, ctx, &mut Events(emit))
+        let result = if let Some(path) = claude_path {
+            self.claude.run_authorized(&path, &self.settings, provider, &self.system, &self.history, Some(ctx), &ctx.signal, &mut Events(emit))
+                .map(|answer| self.history.push(Entry::Assistant(answer.turn)))
+        } else {
+            agent::run(provider, &self.system, &mut self.history, ctx, &mut Events(emit))
+        };
+        self.history[index] = Entry::User { text: turn };
+        result
     }
 }
 

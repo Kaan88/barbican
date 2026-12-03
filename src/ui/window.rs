@@ -1306,10 +1306,10 @@ impl Shell {
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
     /// message from the demo or a worker, and the mark as read by the setting.
     fn open_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        self.open_message_with_read(cx, id, true);
+        self.open_message_with_policy(cx, id, true, true);
     }
 
-    fn open_message_with_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool) {
+    fn open_message_with_policy(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool) {
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -1336,10 +1336,10 @@ impl Shell {
                     let id = id.to_string();
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
-                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, hide_inline, None));
+                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, None));
                     });
                 } else {
-                    self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                    self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None);
                 }
             }
             Session::Live { client, .. } => {
@@ -1348,7 +1348,7 @@ impl Shell {
                 // account or another login): never the same id in the active account
                 let Some(c) = self.row_client(id) else {
                     let res = Err("That account is not connected.".to_string());
-                    return self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                    return self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None);
                 };
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
@@ -1360,7 +1360,7 @@ impl Shell {
                     });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&session) { return; }
-                        sh.message_landed(cx, seq, &id, res, plan, hide_inline, Some(c.clone()));
+                        sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, Some(c.clone()));
                     });
                 });
             }

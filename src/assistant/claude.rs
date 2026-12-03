@@ -2,11 +2,9 @@
 use super::agent::Sink;
 use super::bridge::{self, Server};
 use super::claude_process::Process;
-#[cfg(not(test))]
-use super::claude_process::hidden;
 use super::config::{Provider, Settings};
 use super::history::{AssistantTurn, ChatOutcome, Entry, Raw};
-use super::tools::{self, Ctx, Outcome};
+use super::tools::{self, Approve, Ctx, Outcome};
 use super::{Cancel, ProviderError, ToolCall};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -14,7 +12,7 @@ use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{atomic::Ordering, mpsc, Arc, Mutex};
+use std::sync::{atomic::Ordering, mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(25);
@@ -34,29 +32,46 @@ fn find(path: &str) -> Result<PathBuf, ProviderError> {
         });
         if !allowed { return Err(ProviderError::new(NOT_FOUND)); }
     }
-    if explicit.is_file() { return explicit.canonicalize().map_err(io_error); }
+    if !path.trim().is_empty() {
+        if !explicit.is_absolute() || !explicit.is_file() || (cfg!(windows) && !windows_cli(explicit)) {
+            return Err(ProviderError::new("The configured Claude executable must be an existing absolute path."));
+        }
+        return explicit.canonicalize().map_err(io_error);
+    }
     discover()
 }
 
 #[cfg(test)]
 fn discover() -> Result<PathBuf, ProviderError> { Err(ProviderError::new(NOT_FOUND)) }
 
+fn windows_cli(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ["exe", "cmd", "bat"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
 #[cfg(not(test))]
 fn discover() -> Result<PathBuf, ProviderError> {
-    let locator = if cfg!(windows) { "where.exe" } else { "which" };
-    let mut command = Command::new(locator);
-    if let Ok(out) = hidden(&mut command).arg("claude").output() {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let candidates: Vec<_> = stdout.lines().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| p.is_file()).collect();
-        let exe = candidates.iter().find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")));
-        if let Some(path) = exe.or_else(|| candidates.first()) { return path.canonicalize().map_err(io_error); }
+    let cwd = std::env::current_dir().and_then(|p| p.canonicalize()).ok();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<_> = std::env::split_paths(&path).filter(|p| p.is_absolute())
+        .filter_map(|p| p.canonicalize().ok()).filter(|p| Some(p) != cwd.as_ref()).collect();
+    if let Some(home) = user_home() {
+        if let Ok(dir) = home.join(".local").join("bin").canonicalize() {
+            if Some(&dir) != cwd.as_ref() { dirs.push(dir); }
+        }
     }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
-    if let Some(path) = home.map(|p| PathBuf::from(p).join(".local").join("bin").join(name)).filter(|p| p.is_file()) {
-        return path.canonicalize().map_err(io_error);
+    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd", "claude.bat"] } else { &["claude"] };
+    for name in names {
+        for dir in &dirs {
+            let path = dir.join(name);
+            if path.is_file() { return path.canonicalize().map_err(io_error); }
+        }
     }
     Err(ProviderError::new(NOT_FOUND))
+}
+
+#[cfg(not(test))]
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
 struct Scratch(PathBuf);
@@ -146,6 +161,145 @@ cat "$dir/ok.jsonl"
     }
 }
 
+#[derive(Default)]
+pub(super) struct Session {
+    workspace: Option<Arc<Workspace>>,
+    approved_cli: Option<PathBuf>,
+}
+
+struct Workspace {
+    scratch: Scratch,
+    project: Option<PathBuf>,
+    #[cfg(test)]
+    home: Option<PathBuf>,
+    active: Mutex<Option<Cancel>>,
+    finished: Mutex<()>,
+}
+
+fn workspaces() -> &'static Mutex<(bool, Vec<Weak<Workspace>>)> {
+    static LIVE: OnceLock<Mutex<(bool, Vec<Weak<Workspace>>)>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new((false, vec![])))
+}
+
+/// Cancel a running Claude process and let its process-tree guard finish before cleaning files.
+pub(crate) fn shutdown() {
+    let mut live = workspaces().lock().unwrap_or_else(|e| e.into_inner());
+    live.0 = true;
+    for workspace in live.1.iter().filter_map(Weak::upgrade) {
+        if let Some(cancel) = workspace.active.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { cancel.cancel(); }
+        let _finished = workspace.finished.lock().unwrap_or_else(|e| e.into_inner());
+        workspace.cleanup();
+    }
+}
+
+fn standard_path(p: &Path) -> Option<&str> {
+    let s = p.to_str()?;
+    #[cfg(windows)]
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    Some(s)
+}
+
+fn project_path(cwd: &Path, home: &Path) -> Option<PathBuf> {
+    let absolute = cwd.canonicalize().ok()?;
+    let path = standard_path(&absolute)?;
+    // Claude versions hash longer slugs. Disable session persistence if the exact key is unknown.
+    if path.encode_utf16().count() > 200 || !home.is_absolute() { return None; }
+    let slug: String = path.encode_utf16().map(|ch| {
+        u8::try_from(ch).ok().filter(u8::is_ascii_alphanumeric).map_or('-', char::from)
+    }).collect();
+    let nonce = cwd.parent()?.file_name()?.to_str()?;
+    if !nonce.starts_with("mdmail-claude-") || !slug.ends_with(&format!("{nonce}-cwd")) { return None; }
+    Some(home.join(".claude").join("projects").join(slug))
+}
+
+fn plain_dir(path: &Path) -> bool {
+    let Ok(info) = fs::symlink_metadata(path) else { return false; };
+    if !info.is_dir() || info.file_type().is_symlink() { return false; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 { return false; }
+    }
+    true
+}
+
+impl Workspace {
+    fn new(home: Option<&Path>) -> io::Result<Arc<Self>> {
+        let scratch = Scratch::new()?;
+        let cwd = scratch.0.join("cwd");
+        fs::create_dir(&cwd)?;
+        let project = home.and_then(|home| project_path(&cwd, home))
+            // Never take ownership of a preexisting transcript entry.
+            .filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        let workspace = Arc::new(Self { scratch, project, active: Mutex::new(None), finished: Mutex::new(()),
+            #[cfg(test)]
+            home: home.map(Path::to_path_buf),
+        });
+        let mut live = workspaces().lock().unwrap_or_else(|e| e.into_inner());
+        if live.0 { return Err(io::Error::other("The app is closing.")); }
+        live.1.retain(|w| w.strong_count() > 0);
+        live.1.push(Arc::downgrade(&workspace));
+        Ok(workspace)
+    }
+
+    fn cleanup(&self) {
+        if let Some(project) = &self.project {
+            if let Some(projects) = project.parent() {
+                if let Some(config) = projects.parent() {
+                    if config.file_name().is_some_and(|s| s == ".claude") && projects.file_name().is_some_and(|s| s == "projects")
+                        && plain_dir(config) && plain_dir(projects) && plain_dir(project) {
+                        let _ = fs::remove_dir_all(project);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.scratch.0);
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) { self.cleanup(); }
+}
+
+impl Session {
+    pub(super) fn authorize(&mut self, settings: &Settings, ctx: Option<&Ctx>, cancel: &Cancel) -> Result<PathBuf, ProviderError> {
+        if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+        let path = find(&settings.claude_path)?;
+        if !settings.claude_path.trim().is_empty() && (!cfg!(test) || ctx.is_some()) && self.approved_cli.as_ref() != Some(&path) {
+            let ctx = ctx.ok_or_else(|| ProviderError::new("Confirm the configured Claude executable in an assistant chat."))?;
+            let location = path.to_string_lossy();
+            if !ctx.host.approve("Run this Claude executable on your computer? It will receive this conversation.",
+                Approve { name: "Claude executable", details: Some(location.into_owned()), confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel) {
+                return Err(ProviderError::new("The Claude executable was not approved."));
+            }
+            self.approved_cli = Some(path.clone());
+        }
+        if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+        Ok(path)
+    }
+
+    pub(super) fn run_authorized(&mut self, path: &Path, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
+        ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
+        if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+        if self.workspace.is_none() {
+            #[cfg(test)]
+            let home: Option<PathBuf> = None;
+            #[cfg(not(test))]
+            let home = user_home();
+            self.workspace = Some(Workspace::new(home.as_deref()).map_err(io_error)?);
+        }
+        let workspace = self.workspace.as_ref().unwrap();
+        let live = workspaces().lock().unwrap_or_else(|e| e.into_inner());
+        if live.0 { return Err(ProviderError::aborted()); }
+        let _finished = workspace.finished.lock().unwrap_or_else(|e| e.into_inner());
+        *workspace.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        drop(live);
+        let result = run_with_path(path, workspace, settings, provider, system, history, ctx, cancel, sink);
+        *workspace.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        result
+    }
+}
+
 fn base_command(path: &Path, scratch: &Scratch) -> io::Result<Command> {
     let cwd = scratch.0.join("cwd");
     fs::create_dir_all(&cwd)?;
@@ -155,7 +309,8 @@ fn base_command(path: &Path, scratch: &Scratch) -> io::Result<Command> {
     // or the surrounding agent's Claude session marker through to the child.
     for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
         "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
+        "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_PROJECT_DIR_NAME", "MDMAIL_MCP_TOKEN"] {
         c.env_remove(key);
     }
     Ok(c)
@@ -164,6 +319,10 @@ fn base_command(path: &Path, scratch: &Scratch) -> io::Result<Command> {
 pub fn ping(settings: &Settings, cancel: &Cancel) -> Result<(String, PathBuf), ProviderError> {
     if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
     let path = find(&settings.claude_path)?;
+    #[cfg(not(test))]
+    if !settings.claude_path.trim().is_empty() {
+        return Err(ProviderError::new("Confirm the configured Claude executable in an assistant chat before running it."));
+    }
     let version = ping_path(&path, cancel)?;
     Ok((version, path))
 }
@@ -345,14 +504,14 @@ fn command(path: &Path, scratch: &Scratch, system: &str, model: &str, effort: &s
     cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--system-prompt-file"]).arg(system_file)
         .args(["--tools", "", "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config"]);
-    if !model.is_empty() && model != "default" { cmd.args(["--model", model]); }
+    if !model.is_empty() && model != "default" { cmd.arg(format!("--model={model}")); }
     if ["low", "medium", "high", "xhigh", "max"].contains(&effort) { cmd.args(["--effort", effort]); }
     if let Some(session) = session { cmd.args(["--resume", session]); }
     if let Some(server) = server {
         let config_file = scratch.0.join("mcp.json");
         let config = json!({"mcpServers": {(bridge::NAME): {"type": "stdio",
             "command": std::env::current_exe().map_err(io_error)?,
-            "args": ["--ai-mcp-bridge", server.port.to_string(), server.token]}}});
+            "args": ["--ai-mcp-bridge", server.port.to_string()], "env": {"MDMAIL_MCP_TOKEN": server.token}}}});
         fs::write(&config_file, config.to_string()).map_err(io_error)?;
         cmd.arg("--mcp-config").arg(config_file).args(["--allowedTools", "mcp__mdmail"]);
     }
@@ -425,19 +584,22 @@ impl Sink for Observed<'_> {
     fn step(&mut self, call: &ToolCall, result: &Outcome) { self.sink.step(call, result); }
 }
 
-fn run_with_path(path: &Path, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
+fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
     tools_ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
-    let (mut text, mut resume) = prompt(history, true)?;
+    let persistence = workspace.project.is_some() || cfg!(test);
+    let (mut text, mut resume) = prompt(history, persistence)?;
     let defs = tools_ctx.map(|ctx| tools::tools_for(&ctx.settings)).unwrap_or_default();
     loop {
         if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-        let scratch = Scratch::new().map_err(io_error)?;
         let (tx, rx) = mpsc::channel();
         let server = match tools_ctx.filter(|_| !defs.is_empty()) {
             Some(ctx) => Some(Server::start(ctx, &defs, tx).map_err(io_error)?),
             None => None,
         };
-        let mut cmd = command(path, &scratch, system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
+        let mut cmd = command(path, &workspace.scratch, system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
+        if !persistence { cmd.arg("--no-session-persistence"); }
+        #[cfg(test)]
+        if let Some(home) = &workspace.home { cmd.env("HOME", home).env("USERPROFILE", home); }
         let mut observed = Observed { sink, text: false };
         let result = run_child(&mut cmd, text, server.as_ref(), cancel, rx, &mut observed);
         let used_tool = server.as_ref().map(|s| s.used_tool.clone());
@@ -460,9 +622,9 @@ fn run_with_path(path: &Path, settings: &Settings, provider: &Provider, system: 
 
 pub fn run(settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
     ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
-    if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-    let path = find(&settings.claude_path)?;
-    run_with_path(&path, settings, provider, system, history, ctx, cancel, sink)
+    let mut session = Session::default();
+    let path = session.authorize(settings, ctx, cancel)?;
+    session.run_authorized(&path, settings, provider, system, history, ctx, cancel, sink)
 }
 
 pub fn complete(settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
@@ -473,4 +635,55 @@ pub fn complete(settings: &Settings, provider: &Provider, system: &str, history:
         fn step(&mut self, _: &ToolCall, _: &Outcome) {}
     }
     run(settings, provider, system, history, None, cancel, &mut TextOnly(on_text))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn fake_home_session_keeps_one_working_folder_and_removes_only_its_project() {
+    use super::claude_tests::Record;
+    let fake = TestScratch::new();
+    let home = fake.path().join("home");
+    let projects = home.join(".claude").join("projects");
+    let other = projects.join("unrelated");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("session.jsonl"), "must stay").unwrap();
+    let cli = fake.path().join("claude.cmd");
+    fs::write(&cli, "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0session.ps1\" %*\r\n").unwrap();
+    let script = r#"
+$cwd = [IO.Directory]::GetCurrentDirectory()
+$slug = [regex]::Replace($cwd, '[^A-Za-z0-9]', '-')
+$bucket = Join-Path (Join-Path $env:USERPROFILE '.claude\projects') $slug
+$file = Join-Path $bucket 'resume-fixture.jsonl'
+$prompt = [Console]::In.ReadToEnd()
+if ($args -contains '--resume') {
+    if (!(Test-Path -LiteralPath $file) -or $prompt -ne 'second') { exit 7 }
+} else {
+    if ($prompt -ne 'first') { exit 8 }
+}
+if (!($args -contains '--model=fixture')) { exit 9 }
+[void][IO.Directory]::CreateDirectory($bucket)
+[IO.File]::AppendAllText($file, $prompt)
+[Console]::WriteLine('{"type":"system","subtype":"init","session_id":"resume-fixture"}')
+[Console]::WriteLine('{"type":"result","subtype":"success","result":"answer"}')
+"#;
+    fs::write(fake.path().join("session.ps1"), script).unwrap();
+    let workspace = Workspace::new(Some(&home)).unwrap();
+    let cwd = workspace.scratch.0.clone();
+    let project = workspace.project.clone().unwrap();
+    let mut session = Session { workspace: Some(workspace), approved_cli: None };
+    let settings = Settings { claude_path: cli.to_string_lossy().into_owned(), ..Settings::default() };
+    let provider = Provider { id: "fixture".into(), kind: super::config::Kind::Claude, label: "Claude".into(),
+        title: None, model: "fixture".into(), base_url: String::new() };
+    let mut history = vec![Entry::User { text: "first".into() }];
+    let mut sink = Record::default();
+    let cancel = Cancel::new();
+    let cli = session.authorize(&settings, None, &cancel).unwrap();
+    history.push(Entry::Assistant(session.run_authorized(&cli, &settings, &provider, "test system", &history, None, &cancel, &mut sink).unwrap().turn));
+    assert!(project.join("resume-fixture.jsonl").is_file(), "fixture wrote its project slug");
+    history.push(Entry::User { text: "second".into() });
+    session.run_authorized(&cli, &settings, &provider, "test system", &history, None, &cancel, &mut sink).unwrap();
+    assert_eq!(fs::read_to_string(project.join("resume-fixture.jsonl")).unwrap(), "firstsecond");
+    drop(session);
+    assert!(!cwd.exists() && !project.exists());
+    assert_eq!(fs::read_to_string(other.join("session.jsonl")).unwrap(), "must stay");
 }

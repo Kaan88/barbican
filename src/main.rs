@@ -916,6 +916,11 @@ fn main() -> std::io::Result<()> {
     if args.first().is_some_and(|arg| arg == "--ai-mcp-bridge") {
         return assistant::bridge::stdio(&args[1..]);
     }
+    struct ClaudeCleanup;
+    impl Drop for ClaudeCleanup {
+        fn drop(&mut self) { assistant::claude::shutdown(); }
+    }
+    let _claude_cleanup = ClaudeCleanup;
     // an update the user approved ("Install next time") installs before anything else (only when
     // no other mdmail runs: the installer would replace it while it is open). first_instance()
     // takes the instance mutex for the life of the process; only the default profile installs.
@@ -928,7 +933,10 @@ fn main() -> std::io::Result<()> {
     // the demo data source runs only there (ui::demo::enabled)
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
-        Start::Window { demo } => ui::run(demo),
+        Start::Window { demo } => {
+            if !demo { assistant::memory::remove_old_chats(); }
+            ui::run(demo)
+        },
         Start::DemoRefused => {
             platform::attach_parent_console();
             eprintln!("MDMAIL_DEMO runs only with MDMAIL_AUTOMATION=1 on a test profile (MDMAIL_PROFILE); not starting on this profile.");

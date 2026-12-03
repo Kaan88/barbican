@@ -299,6 +299,15 @@ impl Shell {
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
+            k if k.starts_with("memory.delete") => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    self.status = match page.delete_memory(k) {
+                        Ok(()) => "Deleted assistant memory.".into(),
+                        Err(e) => format!("Could not delete assistant memory: {e}"),
+                    };
+                    cx.request_redraw_all();
+                }
+            }
             "signout" => { self.leave_settings(); self.sign_out(cx); }
             // Composing > Edit signatures: a signature is edited with its address
             "signatures.open" => {

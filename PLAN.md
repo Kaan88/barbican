@@ -212,6 +212,24 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   The release build emitted zero warnings. The chat and approval dialog passed all 12 light/dark
   mockshot probes, including Close, Skip and Stop, while the demo stayed in the background.
 
+### M12 follow-up — owner's decisions for §§8.4 and 8.5
+
+- Restore all five mdmail extras: read threads, read and set vacation, list and edit filters,
+  change a display setting, and remember. Rule previews use the same managed Sieve rendering
+  as Settings. The card shows the actual diff and a change after review invalidates the write.
+  Vacation cards show the reply and dates, audience, and any forwarding.
+- Chat history stays in memory. Obsolete chat files are removed once and the log records the
+  cleanup. Old unscoped memory can be deleted in Settings. New notes belong to the signed-in
+  account and stay outside preferences sync and export. The approval card and Settings say
+  that the assistant includes these notes with later chats. The user can view and delete them.
+- Raw JMAP cards show the whole request. Sending, destruction and changes to mail routing or
+  access ask even in Automatic. Assistant-open never sends a receipt automatically.
+- Claude Code reuses its private working directory for a conversation. Closing or resetting
+  the chat, switching accounts, and quitting remove the working directory and its exact
+  transcript directory. If the project path cannot be identified safely, runs use transcript
+  fallback with CLI session persistence off. Explicit executables require approval, and the
+  loopback token is passed in the bridge environment.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

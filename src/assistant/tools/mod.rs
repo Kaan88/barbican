@@ -19,6 +19,7 @@ mod contacts;
 mod calendar;
 mod jmap;
 mod records;
+mod extras;
 mod writing;
 
 #[cfg(test)]
@@ -495,6 +496,7 @@ pub fn all() -> &'static [Tool] {
         tools.extend(contacts::tools());
         tools.extend(calendar::tools());
         tools.extend(jmap::tools());
+        tools.extend(extras::tools());
         tools
     })
 }

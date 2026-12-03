@@ -26,7 +26,7 @@ pub(super) fn tools() -> Vec<Tool> {
             obj(json!({}), &[]), accounts),
         Tool {
             risk: RiskOf::PerCall(jmap_risk), describe: Some(describe_jmap),
-            details: Some(|a| Some(cap(&pretty(&a["calls"]), 4000))),
+            details: Some(|a| Some(pretty(&a["_request"]))),
             confirm_label: Some(|a| Some(if a["calls"].as_array().is_some_and(|calls| calls.iter().any(sends)) { "Send" } else { "Do it" }.into())),
             timeout_ms: Some(90_000),
             ..read("jmap_request", "Run JMAP method calls in one request, including ResultReferences. Changes follow the action setting. Sending or destroying always requires a click.",
@@ -38,7 +38,7 @@ pub(super) fn tools() -> Vec<Tool> {
         read("jmap_download", "Download a JMAP blob as text.",
             obj(json!({"account": account(), "blobId": p(), "accountId": p(), "type": p()}), &["blobId"]), download),
         Tool {
-            risk: RiskOf::Fixed(Risk::Change), describe: Some(describe_upload),
+            risk: RiskOf::Fixed(Risk::Confirm), describe: Some(describe_upload),
             details: Some(|a| Some(cap(str_arg(a, "text"), 4000))), timeout_ms: Some(90_000),
             ..read("jmap_upload", "Upload text as a JMAP blob and get its blobId for a later request.",
                 obj(json!({"account": account(), "text": p(), "type": p(), "accountId": p()}), &["text"]), upload)
@@ -134,10 +134,6 @@ fn pinned(a: &Value, ctx: &Ctx) -> Result<Target, String> {
     Ok(t)
 }
 
-fn sends(call: &Value) -> bool {
-    str_arg(call, "name") == "EmailSubmission/set" || call["args"]["sendSchedulingMessages"] == true
-}
-
 fn truthy(v: &Value) -> bool {
     if let Some(values) = v.as_array() { return !values.is_empty(); }
     if let Some(value) = v.as_str() { return !value.is_empty(); }
@@ -145,18 +141,71 @@ fn truthy(v: &Value) -> bool {
     *v != false && !v.is_null()
 }
 
+fn any_key(value: &Value, want: &impl Fn(&str, &Value, bool) -> bool) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(raw, v)| {
+            let key = raw.strip_prefix('#').unwrap_or(raw);
+            let reference = key != raw;
+            key.split('/').any(|part| {
+                want(&part.trim_start_matches('#').to_ascii_lowercase(), v, reference || part.starts_with('#'))
+            }) || any_key(v, want)
+        }),
+        Value::Array(values) => values.iter().any(|v| any_key(v, want)),
+        _ => false,
+    }
+}
+
+fn sends(call: &Value) -> bool {
+    str_arg(call, "name") == "EmailSubmission/set" || any_key(&call["args"], &|key, v, reference| {
+        key == "sendschedulingmessages" && (reference || truthy(v))
+    })
+}
+
+fn read_method(method: &str) -> bool {
+    matches!(method, "get" | "query" | "changes" | "queryChanges" | "parse" | "lookup" | "validate" | "getAvailability" | "echo")
+}
+
+fn routing(call: &Value) -> Option<&'static str> {
+    let (kind, method) = str_arg(call, "name").split_once('/')?;
+    if read_method(method) { return None; }
+    match kind.to_ascii_lowercase().as_str() {
+        "identity" => Some("Changes where your mail goes or where recipients reply."),
+        "sievescript" => Some("Changes mail filtering and can change where your mail goes."),
+        "vacationresponse" => Some("Changes automatic replies sent from this account."),
+        "pushsubscription" => Some("Changes where this account sends push notifications."),
+        _ => {
+            let routing_term = |key: &str| {
+                ["share", "sharing", "forward", "redirect", "acl", "permission", "delegat", "subscription", "accesscontrol"]
+                    .iter().any(|term| key.contains(term))
+            };
+            if routing_term(&kind.to_ascii_lowercase()) || routing_term(&method.to_ascii_lowercase())
+                || any_key(&call["args"], &|key, _, _| routing_term(key)) {
+                Some("Changes where your mail goes or who can access it.")
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub(super) fn jmap_risk(a: &Value) -> Risk {
     let mut risk = Risk::Read;
     for call in a["calls"].as_array().into_iter().flatten() {
         let name = str_arg(call, "name");
         let method = name.rsplit_once('/').map_or("", |(_, method)| method);
-        let args = &call["args"];
-        if sends(call) || name == "Email/import" || matches!(method, "destroy" | "delete" | "purge")
-            || ["destroy", "#destroy", "onDestroyRemoveEmails", "onSuccessDestroyOriginal", "onSuccessDestroyEmail",
-                "#onSuccessDestroyEmail"].iter().any(|k| truthy(&args[*k])) {
+        if sends(call) || routing(call).is_some() || name == "Email/import"
+            || matches!(method, "destroy" | "delete" | "purge")
+            || any_key(&call["args"], &|key, value, reference| {
+                matches!(key, "destroy" | "ondestroyremoveemails" | "onsuccessdestroyoriginal" | "onsuccessdestroyemail")
+                    && (reference || truthy(value))
+            }) {
             return Risk::Confirm;
         }
-        if !matches!(method, "get" | "query" | "changes" | "queryChanges" | "parse" | "lookup" | "validate" | "getAvailability" | "echo") {
+        if !read_method(method) {
+            // A whole referenced write might contain sharing or forwarding fields.
+            if any_key(&call["args"], &|key, _, reference| reference && matches!(key, "create" | "update")) {
+                return Risk::Confirm;
+            }
             risk = Risk::Change;
         }
     }
@@ -190,7 +239,7 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
 
 fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let t = select(a, ctx)?;
-    normalized_calls(a, t.client.max_calls())?;
+    a["_request"] = request_body(a, &t)?;
     let count = |v: &Value| v.as_array().map(Vec::len).or_else(|| v.as_object().map(|o| o.len())).unwrap_or(0);
     let calls = a["calls"].as_array().ok_or("Give JMAP calls.")?;
     let names: Vec<_> = calls.iter().map(|call| {
@@ -201,21 +250,35 @@ fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
                 count(&args["destroy"]) + usize::from(truthy(&args["#destroy"])))
         } else { name.to_owned() }
     }).collect();
-    let warning = if calls.iter().any(sends) { " — this SENDS mail" } else { "" };
-    let description = format!("JMAP on {}: {}{warning}", login_label(&t), names.join(", "));
+    let mut warnings = vec![];
+    if calls.iter().any(|call| {
+        let method = str_arg(call, "name").split_once('/').map_or("", |(_, method)| method);
+        !read_method(method) && any_key(&call["args"], &|key, _, reference| reference && matches!(key, "create" | "update"))
+    }) { warnings.push("Referenced changes may change where your mail goes or who can access it."); }
+    if calls.iter().any(sends) { warnings.push("This SENDS mail."); }
+    for warning in calls.iter().filter_map(routing) {
+        if !warnings.contains(&warning) { warnings.push(warning); }
+    }
+    let description = format!("JMAP on {}: {}. {}", login_label(&t), names.join(", "), warnings.join(" "));
     a["_target"] = records::pin(&t);
     Ok(description)
 }
 
-fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let write = jmap_risk(a).is_action();
-    let t = if write { pinned(a, ctx)? } else { select(a, ctx)? };
+fn request_body(a: &Value, t: &Target) -> Result<Value, String> {
     let calls = normalized_calls(a, t.client.max_calls())?;
     let mut using = t.client.caps.clone();
     for capability in str_list_arg(a, "using") {
         if !using.contains(&capability) { using.push(capability); }
     }
-    let r = t.send(ctx, write, || t.client.assistant_request(&using, &calls))?;
+    Ok(json!({"using": using, "methodCalls": calls}))
+}
+
+fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let write = jmap_risk(a).is_action();
+    let t = if write { pinned(a, ctx)? } else { select(a, ctx)? };
+    let payload = if write { a["_request"].clone() } else { request_body(a, &t)? };
+    let using: Vec<String> = serde_json::from_value(payload["using"].clone()).map_err(|e| e.to_string())?;
+    let r = t.send(ctx, write, || t.client.assistant_request(&using, &payload["methodCalls"]))?;
     Ok(Outcome::ok(pretty(&json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]}))))
 }
 
@@ -226,7 +289,7 @@ fn mime<'a>(a: &'a Value, fallback: &'a str) -> &'a str {
 fn describe_upload(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let text = a["text"].as_str().ok_or("Give text to upload.")?;
     let t = select(a, ctx)?;
-    let description = format!("Upload {} characters ({}) to {}", text.chars().count(), mime(a, "text/plain"), login_label(&t));
+    let description = format!("Upload {} characters ({}) to {}. A mail script can change where your mail goes.", text.chars().count(), mime(a, "text/plain"), login_label(&t));
     a["_target"] = records::pin(&t);
     Ok(description)
 }

@@ -1,0 +1,352 @@
+//! mdmail-specific tools sharing the existing Settings and server writers.
+use super::mail::{self, str_arg, Target};
+use super::{bool_, json as show, obj, records, str_, Ctx, Outcome, Risk, RiskOf, Tool};
+use crate::{filters_x as rules, server_settings as server, sieve, vacation};
+use serde_json::{json, Value};
+
+const SIEVE: &str = "urn:ietf:params:jmap:sieve";
+const VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
+const TOGGLES: [&str; 7] = ["groupListByDate", "showPreview", "showTagChips", "showAttachmentChips",
+    "showVerificationCodes", "tintListRowsByTag", "showAccountDot"];
+
+pub(super) fn tools() -> Vec<Tool> {
+    let p = || str_("");
+    let read = |name, description, parameters, run| Tool {
+        name, description, parameters, run: Some(run), risk: RiskOf::Fixed(Risk::Read),
+        describe: None, details: None, confirm_label: None, timeout_ms: None,
+    };
+    let write = |name, description, parameters, risk, describe, run| Tool {
+        risk, describe: Some(describe), details: Some(|a| a["_details"].as_str().map(str::to_owned)),
+        timeout_ms: Some(60_000), ..read(name, description, parameters, run)
+    };
+    let confirm = RiskOf::Fixed(Risk::Confirm);
+    let change = RiskOf::Fixed(Risk::Change);
+    vec![
+        read("read_thread", "Read the conversation containing a message. Give its id from search_mail or list_messages.",
+            obj(json!({"id": mail::ref_schema()}), &["id"]), mail::read_thread),
+        read("get_vacation", "Read this account's out-of-office reply, dates, audience and forwarding.", obj(json!({}), &[]), get_vacation),
+        write("set_vacation", "Change this account's out-of-office reply. Omitted fields keep their values; use null to clear a date or forwarding.",
+            obj(json!({
+                "enabled": bool_("Whether to send automatic replies."), "subject": p(), "body": p(),
+                "from_date": {"type": ["string", "null"], "description": "ISO 8601 date or time."},
+                "to_date": {"type": ["string", "null"], "description": "ISO 8601 date or time."},
+                "audience": {"type": "string", "enum": ["everyone", "internal", "external"]},
+                "forward": {"type": ["object", "null"], "properties": {"enabled": bool_(""), "to": p(), "keepCopy": bool_("")}, "required": ["enabled", "to", "keepCopy"]}
+            }), &[]), confirm, prepare_vacation, set_vacation),
+        read("list_filters", "List the current account's mail filter rules and their ids.", obj(json!({}), &[]), list_filters),
+        write("add_filter_rule", "Add one rule using the Settings rule editor's condition and action types.",
+            obj(json!({
+                "name": p(), "field": {"type": "string", "enum": rules::FIELDS.map(|f| f.0)},
+                "comparator": p(), "value": p(), "header": p(), "action": {"type": "string", "enum": rules::ACTS.map(|f| f.0)},
+                "action_value": str_("For move/copy give a folder path or id. For forwarding give an email address."),
+                "keepCopy": bool_("Keep a local copy when forwarding."), "stop": bool_(""), "includeSpam": bool_(""),
+                "from_date": p(), "to_date": p()
+            }), &["name", "field", "action"]), RiskOf::PerCall(add_risk), prepare_add, save_filter),
+        write("remove_filter_rule", "Remove a filter rule by id or unambiguous name from list_filters.",
+            obj(json!({"id": p(), "name": p()}), &[]), confirm, prepare_remove, save_filter),
+        write("change_setting", "Change a display preference that appears in Settings.",
+            obj(json!({"key": {"type": "string", "enum": TOGGLES}, "value": bool_("")}), &["key", "value"]),
+            change, prepare_setting, change_setting),
+        write("remember", "Save one short note for this account to be sent with later chats.",
+            obj(json!({"note": {"type": "string", "maxLength": super::super::memory::MAX_NOTE}}), &["note"]),
+            change, prepare_memory, remember),
+    ]
+}
+
+fn active(ctx: &Ctx, cap: &str) -> Result<Target, String> {
+    let login = ctx.mail.logins().into_iter().next().ok_or(super::LOGGED_OUT)?;
+    if !login.client.has(cap) { return Err("This account does not support this setting.".into()); }
+    Ok(Target::for_account(login.clone(), &login.client.account_for(cap)))
+}
+
+fn describe_account(t: &Target) -> String { mail::account_name(&t.client, &t.account) }
+
+fn list_filters(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = active(ctx, SIEVE)?;
+    let script = t.send(ctx, false, || server::read_filter_script(&t.client))?;
+    let parsed = sieve::parse(&script.text);
+    let list = parsed.metadata["rules"].as_array().into_iter().flatten().map(|r| json!({
+        "id": r["id"], "name": r["name"], "enabled": r["enabled"], "summary": rules::summary(r)
+    })).collect::<Vec<_>>();
+    Ok(Outcome::ok(show(&json!({"rules": list, "editable": !parsed.locked,
+        "script": if parsed.locked { Some(&script.text) } else { None }}))))
+}
+
+fn add_risk(a: &Value) -> Risk {
+    if matches!(str_arg(a, "action"), "forward" | "discard" | "reject") { Risk::Confirm } else { Risk::Change }
+}
+
+fn prepare_add(a: &mut Value, ctx: &Ctx) -> Result<String, String> { prepare_filter(a, ctx, true) }
+fn prepare_remove(a: &mut Value, ctx: &Ctx) -> Result<String, String> { prepare_filter(a, ctx, false) }
+
+fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String> {
+    let t = active(ctx, SIEVE)?;
+    if records::is_read_only(&t) { return Err("This account is read-only.".into()); }
+    let script = t.send(ctx, false, || server::read_filter_script(&t.client))?;
+    let parsed = sieve::parse(&script.text);
+    if parsed.locked { return Err("The script was edited by hand. Open the Settings script editor to change it.".into()); }
+    let mut list = parsed.metadata["rules"].as_array().cloned().unwrap_or_default();
+    let rule = if add {
+        let field = str_arg(a, "field");
+        let kind = str_arg(a, "action");
+        if !rules::FIELDS.iter().any(|f| f.0 == field) || !crate::sieve::action_offered(kind, &script.extensions)
+            || !rules::ACTS.iter().any(|action| action.0 == kind) {
+            return Err("Use a condition and action available in the Settings rule editor.".into());
+        }
+        let value = str_arg(a, "action_value").trim();
+        let mut folders = vec![];
+        let mut mailbox = String::new();
+        if matches!(kind, "move" | "copy") {
+            let all = ctx.folders.get(ctx)?;
+            let local: Vec<_> = all.iter().filter(|f| f.login == t.login && f.account == t.client.account_for("urn:ietf:params:jmap:mail")).cloned().collect();
+            let selected = mail::folder_or_throw(&local, value)?;
+            mailbox = selected.id.clone();
+            let path = selected.path.strip_prefix('/').unwrap_or(&selected.path).to_owned();
+            folders.push((mailbox.clone(), path));
+        }
+        let cmp = a["comparator"].as_str().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rules::comparators(field).first().copied().unwrap_or("any"));
+        if field != "all" && !rules::comparators(field).contains(&cmp) {
+            return Err("This comparison is unavailable for the selected field.".into());
+        }
+        let cond = rules::Cond { field: field.into(), cmp: cmp.into(), value: str_arg(a, "value").into(), header: str_arg(a, "header").into() };
+        let act = rules::Act { kind: kind.into(), value: value.into(), mailbox, keep_copy: a["keepCopy"] == true };
+        let rule = rules::build_rule(&Value::Null, None, str_arg(a, "name"), false, &[cond], &[act], &folders,
+            a["stop"] == true, a["includeSpam"] == true, str_arg(a, "from_date"), str_arg(a, "to_date"))?;
+        list.push(rule.clone());
+        rule
+    } else {
+        let id = str_arg(a, "id");
+        let name = str_arg(a, "name").trim();
+        let matches: Vec<_> = list.iter().enumerate().filter_map(|(i, r)| {
+            let found = if id.is_empty() { !name.is_empty() && str_arg(r, "name").eq_ignore_ascii_case(name) } else { r["id"] == id };
+            found.then_some(i)
+        }).collect();
+        let [index] = matches.as_slice() else { return Err("Give a unique rule id or name from list_filters.".into()); };
+        list.remove(*index)
+    };
+    let text = script.render_rules(&parsed, &list)?;
+    let verb = if add { "Add" } else { "Remove" };
+    let effect = match str_arg(a, "action") {
+        "forward" if add => " This changes where your mail goes.",
+        "discard" if add => " This silently discards matching mail.",
+        "reject" if add => " This rejects matching mail and can send a rejection response.",
+        _ => "",
+    };
+    let message = format!("{verb} filter rule “{}” on {}. {effect}", str_arg(&rule, "name"), describe_account(&t));
+    let details = format!("{}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
+    a["_target"] = records::pin(&t);
+    a["_script"] = json!({"state": script.state, "before": script.text, "after": text, "rule": rule["id"], "add": add});
+    a["_details"] = json!(details);
+    Ok(message)
+}
+
+fn sieve_diff(old: &str, new: &str) -> String {
+    let old: Vec<_> = old.lines().collect();
+    let new: Vec<_> = new.lines().collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[prefix..old.len()-suffix], &new[prefix..new.len()-suffix]);
+    let mut diff = format!("--- Current Sieve\n+++ Proposed Sieve\n@@ line {} @@\n", prefix + 1);
+    for (lines, sign) in [(old, '-'), (new, '+')] {
+        for line in lines { diff.push(sign); diff.push_str(line); diff.push('\n'); }
+    }
+    diff
+}
+
+fn save_filter(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = records::approved(ctx, SIEVE, &a["_target"])?;
+    let edit = &a["_script"];
+    vacation::serialized(&t.client, || t.guarded(ctx, |check| {
+        check(false)?;
+        let script = server::read_filter_script(&t.client)?;
+        if script.state != str_arg(edit, "state") || script.text != str_arg(edit, "before") {
+            return Err("The Sieve script changed after approval. Review the rule again.".into());
+        }
+        script.commit_rules(&t.client, str_arg(edit, "after"), check)?;
+        Ok(())
+    }))?;
+    Ok(Outcome::ok(show(&json!({"id": edit["rule"], "saved": true, "added": edit["add"]}))))
+}
+
+fn vacation_response(t: &Target, ctx: &Ctx) -> Result<(Value, Value), String> {
+    let got = t.request(ctx, "VacationResponse/get", json!({"ids": ["singleton"]}))?;
+    let reply = got["list"].as_array().and_then(|l| l.first()).filter(|v| v.is_object())
+        .ok_or("The server did not return this account's out-of-office reply.")?;
+    Ok((reply.clone(), got["state"].clone()))
+}
+
+fn vacation_filters(t: &Target, ctx: &Ctx) -> Result<Option<server::FilterScript>, String> {
+    if !t.client.has(SIEVE) { return Ok(None); }
+    let script = t.send(ctx, false, || server::read_filter_script(&t.client))?;
+    Ok(Some(script))
+}
+
+fn filters(t: &Target, script: Option<&server::FilterScript>) -> vacation::Filters {
+    let acc = t.client.account_for(SIEVE);
+    let max = t.client.session["accounts"][&acc]["accountCapabilities"][SIEVE]["maxNumberRedirects"].as_i64();
+    script.map(|s| vacation::read_filters(&s.scripts, Some(&s.text), &s.extensions, max)).unwrap_or_default()
+}
+
+fn vacation_view(reply: &Value, audience: Option<&Value>, forward: Option<&Value>, enabled: bool) -> Value {
+    let audience = match vacation::audience_choice(audience) { 1 => "internal", 2 => "external", _ => "everyone" };
+    json!({"enabled": enabled, "subject": reply["subject"], "body": reply["textBody"], "htmlBody": reply["htmlBody"],
+        "from_date": reply["fromDate"], "to_date": reply["toDate"], "audience": audience, "forward": forward})
+}
+
+fn get_vacation(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = active(ctx, VACATION)?;
+    let (reply, _) = vacation_response(&t, ctx)?;
+    let script = vacation_filters(&t, ctx)?;
+    let f = filters(&t, script.as_ref());
+    Ok(Outcome::ok(show(&vacation_view(&reply, f.audience.as_ref(), f.forward.as_ref(), reply["isEnabled"] == true || f.includes_vacation))))
+}
+
+fn choice(a: &Value, t: &Target, ctx: &Ctx, current: &vacation::Filters) -> Result<Option<Value>, String> {
+    let Some(choice) = a.get("audience") else { return Ok(current.audience.clone()); };
+    let code = match choice.as_str() {
+        Some("everyone") => return Ok(None),
+        Some("internal") => 1,
+        Some("external") => 2,
+        _ => return Err("Choose everyone, internal, or external.".into()),
+    };
+    if !current.audience_available { return Err("This account cannot limit the reply audience.".into()); }
+    let account = t.client.account_for("urn:ietf:params:jmap:submission");
+    let identities = t.send(ctx, false, || t.client.scoped(&account).identities())?;
+    let mut addresses = vec![t.client.username.clone()];
+    addresses.extend(identities.iter().filter_map(|v| v["email"].as_str().map(str::to_owned)));
+    vacation::audience_for(code, &vacation::own_domains(&addresses)).map(Some).ok_or("The account has no domains for this audience.".into())
+}
+
+fn prepare_vacation(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let t = active(ctx, VACATION)?;
+    if records::is_read_only(&t) { return Err("This account is read-only.".into()); }
+    let (before, state) = vacation_response(&t, ctx)?;
+    let script = vacation_filters(&t, ctx)?;
+    let f = filters(&t, script.as_ref());
+    let mut after = before.clone();
+    let mut patch = serde_json::Map::new();
+    let enabled = a.get("enabled").map(|v| v.as_bool().ok_or("Give enabled as true or false.")).transpose()?
+        .unwrap_or(before["isEnabled"] == true || f.includes_vacation);
+    if a.get("enabled").is_some() { patch.insert("isEnabled".into(), json!(enabled)); }
+    for (arg, key) in [("subject", "subject"), ("body", "textBody")] {
+        if let Some(v) = a.get(arg) {
+            let text = v.as_str().ok_or("Give the reply subject and body as text.")?;
+            patch.insert(key.into(), json!(text));
+            if arg == "body" { patch.insert("htmlBody".into(), Value::Null); }
+        }
+    }
+    for (arg, key) in [("from_date", "fromDate"), ("to_date", "toDate")] {
+        if let Some(v) = a.get(arg) {
+            let date = match v {
+                Value::Null => None,
+                Value::String(s) => vacation::parse_moment(s, vacation::user_tz()).map_err(|()| "Give an ISO 8601 date or time.")?,
+                _ => return Err("Give a date, time, or null.".into()),
+            };
+            patch.insert(key.into(), json!(date));
+        }
+    }
+    for (k, v) in &patch { after[k] = v.clone(); }
+    let from = after["fromDate"].as_str();
+    let until = after["toDate"].as_str();
+    if from.and_then(vacation::moment_instant).zip(until.and_then(vacation::moment_instant)).is_some_and(|(f, u)| f >= u) {
+        return Err("The reply must end after it starts.".into());
+    }
+    vacation::check_message(enabled, str_arg(&after, "subject"), str_arg(&after, "textBody"), after["htmlBody"].as_str())?;
+    let audience = choice(a, &t, ctx, &f)?;
+    let forward = match a.get("forward") {
+        None => f.forward.clone(),
+        Some(Value::Null) => None,
+        Some(v) => {
+            let to = str_arg(v, "to").trim();
+            let (Some(enabled), Some(keep)) = (v["enabled"].as_bool(), v["keepCopy"].as_bool()) else {
+                return Err("Give enabled and keepCopy as true or false.".into());
+            };
+            if !f.forward_available || !server::forward_usable(to) { return Err("Forwarding needs a usable email address and server support.".into()); }
+            Some(json!({"enabled": enabled, "to": to, "keepCopy": keep}))
+        }
+    };
+    let forward = forward.as_ref().map(|v| vacation::with_period(v, from, until));
+    let req = vacation::SyncRequest { enabled, forward: Some(forward.clone()), audience: Some(audience.clone()), from, until };
+    if let Some(s) = &script {
+        vacation::plan_sync(&req, &s.scripts, Some(&s.text), &s.extensions)?;
+    }
+    if patch.is_empty() && forward == f.forward && audience == f.audience { return Err("Give at least one out-of-office change.".into()); }
+    let snapshot = script.as_ref().map(|s| json!({"state": s.state, "text": s.text}));
+    let description = format!("Change the out-of-office settings on {}. Automatic replies are {}.{}",
+        describe_account(&t), if enabled { "on" } else { "off" },
+        if forward.as_ref().is_some_and(|v| v["enabled"] == true) { " Forwarding changes where your mail goes." } else { "" });
+    a["_details"] = json!(show(&vacation_view(&after, audience.as_ref(), forward.as_ref(), enabled)));
+    a["_target"] = records::pin(&t);
+    a["_prepared"] = json!({"patch": patch, "before": before, "state": state, "sieve": snapshot,
+        "enabled": enabled, "forward": forward, "audience": audience, "from": from, "until": until});
+    Ok(description)
+}
+
+fn set_vacation(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = records::approved(ctx, VACATION, &a["_target"])?;
+    let p = &a["_prepared"];
+    vacation::serialized(&t.client, || {
+        let (before, state) = vacation_response(&t, ctx)?;
+        let script = vacation_filters(&t, ctx)?;
+        if before != p["before"] || state != p["state"] || script.as_ref().map(|s| json!({"state": s.state,"text":s.text})).unwrap_or(Value::Null) != p["sieve"] {
+            return Err("The out-of-office settings changed after approval. Review them again.".into());
+        }
+        let reply_wrote = p["patch"].as_object().is_some_and(|m| !m.is_empty());
+        if reply_wrote {
+            let mut args = json!({"accountId": t.account, "update": {"singleton": p["patch"]}});
+            if let Some(state) = state.as_str().filter(|s| !s.is_empty()) { args["ifInState"] = json!(state); }
+            let r = t.send(ctx, true, || t.client.call(json!([["VacationResponse/set", args, "v"]])))?;
+            if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+            if r[0][1]["updated"].get("singleton").is_none() { return Err(crate::jmap::set_error(&r[0][1]["notUpdated"]["singleton"])); }
+        }
+        if let Some(script) = script {
+            let req = vacation::SyncRequest { enabled: p["enabled"] == true,
+                forward: Some(p.get("forward").filter(|v| !v.is_null()).cloned()),
+                audience: Some(p.get("audience").filter(|v| !v.is_null()).cloned()), from: p["from"].as_str(), until: p["until"].as_str() };
+            let result = t.guarded(ctx, |check| {
+                check(false)?;
+                let fresh = server::read_filter_script(&t.client)?;
+                if fresh.text != script.text { return Err("The filter script changed at the server.".into()); }
+                if !reply_wrote && fresh.state != script.state { return Err("The filter script changed at the server.".into()); }
+                let plan = vacation::plan_sync(&req, &fresh.scripts, Some(&fresh.text), &fresh.extensions)?;
+                fresh.commit_vacation(&t.client, plan, check)
+            });
+            if let Err(e) = result { return Err(if reply_wrote { format!("The reply was saved, but its filters part was not: {e}") } else { e }); }
+        }
+        Ok(Outcome::ok("Out-of-office settings saved."))
+    })
+}
+
+fn prepare_setting(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let key = str_arg(a, "key").to_owned();
+    if !TOGGLES.contains(&key.as_str()) || !a["value"].is_boolean() {
+        return Err("Choose a listed display setting and give a boolean value.".into());
+    }
+    let old = ctx.mail.setting(&key)?;
+    if old == a["value"] { return Err("That setting already has this value.".into()); }
+    a["_details"] = json!(format!("{key}\nCurrent value: {old}\nNew value: {}", a["value"]));
+    a["_old"] = old;
+    Ok(format!("Change Settings preference {key}"))
+}
+
+fn change_setting(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    ctx.begin(true)?;
+    ctx.mail.change_setting(str_arg(a, "key"), &a["_old"], &a["value"])?;
+    Ok(Outcome::ok("Setting changed."))
+}
+
+fn prepare_memory(a: &mut Value, _: &Ctx) -> Result<String, String> {
+    let note = str_arg(a, "note").trim();
+    if note.is_empty() || note.chars().count() > super::super::memory::MAX_NOTE {
+        return Err("Use between 1 and 300 characters for a note.".into());
+    }
+    a["_details"] = json!(note);
+    Ok("Store this note on this PC for this account and send it to the AI provider with later chats?".into())
+}
+
+fn remember(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    ctx.begin(true)?;
+    ctx.mail.remember(str_arg(a, "_details"))?;
+    Ok(Outcome::ok("Saved in Settings under Assistant memory."))
+}
