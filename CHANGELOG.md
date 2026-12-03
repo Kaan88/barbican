@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Resizing keeps the AI assistant and its pending approvals, and restores draft previews without opening the composer. The compact reader gives Escape to the active control first, supports Alt+Left for Back, and keeps keyboard navigation and overflow actions in sync.
+
 - Mail folds the folder sidebar in smaller windows and opens messages in a full-width reader with Back. Mail, Calendar, Contacts and Files move controls that run out of room into keyboard-accessible More menus.
 
 - Reopening a draft without a signature marker or separator requires a selection for AI rewriting. Composer Undo follows the editor's own undo step after a context menu and keeps autosave in sync.

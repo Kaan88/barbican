@@ -30,6 +30,7 @@ pub enum Pick {
     WritingChoice(crate::ui::composer_writing::Choice, usize),
     AssistantSettingsModel(usize),
     File(crate::ui::files_page::Tool),
+    FileSelection(crate::ui::files_page::Tool, Arc<crate::ui::files_page::MenuSelection>),
     /// An entry of a Contacts menu (an index into the page's menu).
     Contact(u32),
     /// An address's overflow menu on the Account page: the settings button it presses
@@ -52,6 +53,7 @@ pub enum Pick {
 pub enum Cmd {
     Compose(Kind),
     ReaderTool(Tool),
+    ReaderSeen(bool),
     ListTab(super::list_head::Tab),
     Assistant,
     Mail(String),
@@ -353,7 +355,7 @@ impl Shell {
     /// conversation and the thumbnails.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn message_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, id: &str, res: Result<(Arc<Value>, Vec<Value>, Option<crate::Prepared>), String>,
-        plan: MarkRead, may_send_receipt: bool, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
+        plan: MarkRead, may_send_receipt: bool, hide_inline: bool, client: Option<Arc<jmap::Client>>, mode: OpenMode) {
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
@@ -362,8 +364,8 @@ impl Shell {
             // login's own account (a unified row of another login or a shared account would be
             // saved and sent through this one). Rich drafts stay in the reader so their formatting
             // and inline images are preserved.
-            Ok((m, _, _)) if m["keywords"]["$draft"].as_bool() == Some(true) && self.composer.is_none() && self.view == RailItem::Mail
-                && self.draft_is_ours(id) && crate::compose::composer_draft(&m) => {
+            Ok((m, _, _)) if activates_draft(mode, &m) && self.composer.is_none() && self.view == RailItem::Mail
+                && self.draft_is_ours(id) => {
                 self.reader_closed();
                 self.compose_draft(cx, &m);
                 return cx.request_redraw_all();
@@ -1168,19 +1170,21 @@ impl Shell {
         let overflow = self.reader.hidden_tools();
         let message = menu_message(&ids, |id| mail::email(id), self.rx.msg.as_deref());
         let junk = mail::acting_role(folder, &ids) == "junk";
+        let mark_seen = message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true);
         let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         let mut tag_row = None;
         for t in overflow.iter().copied().chain([Tool::Move, Tool::Tag].into_iter().filter(|t| !overflow.contains(t))) {
             let cmd = match t {
                 Tool::Move => Cmd::Move,
                 Tool::Tag => { tag_row = Some(items.len()); Cmd::Tag }
+                Tool::Unread => Cmd::ReaderSeen(mark_seen),
                 _ => Cmd::ReaderTool(t),
             };
             let label = match t {
                 Tool::Move => "&Move to…",
                 Tool::Tag => "&Tag",
                 Tool::Star if message.as_ref().is_some_and(|m| m["keywords"]["$flagged"] == true) => "Unstar",
-                Tool::Unread if message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true) => "Mark as read",
+                Tool::Unread => reader_seen_action(mark_seen).0,
                 Tool::Spam if junk => "Not spam",
                 _ => t.label(),
             };
@@ -1323,6 +1327,30 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn reader_seen_menu_state(&self) -> Option<bool> {
+        let id = self.rx.menu_for.first()?;
+        if !self.reader.guard.is_open(id) { return None; }
+        menu_message(&self.rx.menu_for, mail::email, self.rx.msg.as_deref())
+            .map(|m| m["keywords"]["$seen"] != true)
+    }
+
+    pub(super) fn reader_seen_menu_needs_refresh(&self) -> bool {
+        let Some(menu) = &self.menu else { return false };
+        let Some(shown) = menu.root().items.iter().find_map(|item| match item.id {
+            Pick::Do(Cmd::ReaderSeen(seen)) => Some(seen),
+            _ => None,
+        }) else { return false };
+        self.reader_seen_menu_state().is_some_and(|seen| seen != shown)
+    }
+
+    pub(super) fn refresh_reader_seen_menu(&mut self) {
+        if !self.reader_seen_menu_needs_refresh() { return; }
+        let Some(seen) = self.reader_seen_menu_state() else { return };
+        if let Some(menu) = self.menu.as_mut() {
+            menu.each_level(|level| update_reader_seen_row(&mut level.items, seen));
+        }
+    }
+
     /// The tag rows of the open menu, at every level, as the messages it acts on have them now:
     /// ticked where the first one has the tag, and the row's id the press that turns it over. A
     /// Tag submenu opened again (it is made afresh from the menu's tree) shows the state too.
@@ -1345,6 +1373,11 @@ impl Shell {
         match c {
             Cmd::ReaderTool(t) if self.reader.guard.is_open(reader_id) => self.tool(cx, t),
             Cmd::ReaderTool(_) => {}
+            Cmd::ReaderSeen(seen) => {
+                if self.reader.guard.is_open(reader_id) {
+                    if let Some(ids) = live { self.act(cx, ids, reader_seen_action(seen).1, false); }
+                }
+            }
             Cmd::ListTab(t) => self.head_part(cx, super::list_head::HeadPart::Tab(t)),
             Cmd::Compose(k) => match live {
                 Some(l) => self.compose_for(cx, k, l.into_iter().next()),
@@ -2327,6 +2360,42 @@ fn tag_of(id: &Pick) -> Option<String> {
 
 /// Whether the message `m` has tag `tag` (its `$label:` keyword).
 fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
+
+fn activates_draft(mode: OpenMode, message: &Value) -> bool {
+    mode == OpenMode::Activate && message["keywords"]["$draft"] == true && crate::compose::composer_draft(message)
+}
+
+fn reader_seen_action(seen: bool) -> (&'static str, &'static str) {
+    if seen { ("Mark as read", "read!") } else { ("Mark as unread", "unread!") }
+}
+
+fn update_reader_seen_row(items: &mut [Item<Pick>], seen: bool) {
+    if let Some(item) = items.iter_mut().find(|item| matches!(item.id, Pick::Do(Cmd::ReaderSeen(_)))) {
+        item.id = Pick::Do(Cmd::ReaderSeen(seen));
+        item.label = reader_seen_action(seen).0.into();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn layout_preview_keeps_an_editable_draft_in_the_reader() {
+    let draft = json!({"keywords": {"$draft":true}, "textBody":[{"partId":"1","type":"text/plain"}]});
+    assert!(activates_draft(OpenMode::Activate, &draft));
+    assert!(!activates_draft(OpenMode::LayoutPreview, &draft));
+}
+
+#[cfg(test)]
+#[test]
+fn delayed_read_refreshes_the_visible_command_without_inverting_a_captured_choice() {
+    let (label, _) = reader_seen_action(true);
+    let mut items = vec![Item::new(Pick::Do(Cmd::ReaderSeen(true)), label)];
+    let shown = items[0].id.clone();
+    update_reader_seen_row(&mut items, false);
+    assert_eq!(items[0].label, "Mark as unread");
+    assert_eq!(items[0].id, Pick::Do(Cmd::ReaderSeen(false)));
+    let Pick::Do(Cmd::ReaderSeen(seen)) = shown else { panic!("expected an explicit read action"); };
+    assert_eq!(reader_seen_action(seen).1, "read!");
+}
 
 fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
     if from_list {

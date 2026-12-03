@@ -117,6 +117,14 @@ pub enum Act {
     Say(String),
     /// A menu of tools under a rect (the details' More, the sort button, a right click).
     Menu(Rect, Vec<MenuEntry>),
+    SelectionMenu(Rect, Vec<MenuEntry>, MenuSelection),
+}
+
+/// The selection whose overflow actions were drawn, pinned through the lifetime of the menu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuSelection {
+    cwd: String,
+    ids: Vec<String>,
 }
 
 /// One row of a menu the page asks the window for.
@@ -212,7 +220,7 @@ pub struct Page {
     sort: (SortKey, Dir),
     more_rect: Option<Rect>,
     toolbar_more: Option<(Rect, Vec<MenuEntry>)>,
-    selection_more: Option<(Rect, Vec<MenuEntry>)>,
+    selection_more: Option<(Rect, Vec<MenuEntry>, MenuSelection)>,
     sort_rect: Option<Rect>,
     /// The tiles per row of the grid as last drawn.
     cols: usize,
@@ -381,6 +389,17 @@ impl Page {
         v
     }
 
+    pub fn matches_menu_selection(&self, selection: &MenuSelection) -> bool {
+        self.cwd == selection.cwd && selection.ids.len() > 1
+            && self.selected_keys.len() == selection.ids.len()
+            && selection.ids.iter().all(|id| self.selected_keys.contains(id) && files::node(id).is_some())
+    }
+
+    pub fn selection_tool(&mut self, tool: Tool, selection: &MenuSelection) -> Act {
+        if !self.matches_menu_selection(selection) { return Act::None; }
+        self.tool(tool)
+    }
+
     /// Runs a toolbar button.
     pub fn tool(&mut self, t: Tool) -> Act {
         let keys = self.selection();
@@ -400,7 +419,11 @@ impl Page {
             (Tool::Open, Some((k, _, false))) if !self.in_trash() => Act::Open(k),
             (Tool::Star, Some((k, _, _))) if !self.in_trash() => { files::toggle_star(&k); self.refresh(); Act::Redraw }
             (Tool::ToolbarMore, _) => self.toolbar_more.clone().map_or(Act::None, |(r, items)| Act::Menu(r, items)),
-            (Tool::SelectionMore, _) => self.selection_more.clone().map_or(Act::None, |(r, items)| Act::Menu(r, items)),
+            (Tool::SelectionMore, _) => match self.selection_more.as_ref() {
+                Some((r, items, selection)) if self.matches_menu_selection(selection) =>
+                    Act::SelectionMenu(*r, items.clone(), selection.clone()),
+                _ => Act::None,
+            },
             (Tool::More, _) => match self.more_rect { Some(r) => Act::Menu(r, self.row_menu()), None => Act::None },
             (Tool::Sort, _) => match self.sort_rect { Some(r) => Act::Menu(r, self.sort_menu()), None => Act::None },
             (Tool::SortName, _) => { self.set_sort(SortKey::Name); Act::Redraw }
@@ -1089,7 +1112,8 @@ impl Page {
                     danger: t == Tool::Delete,
                     ..MenuEntry::new(t, if t == Tool::Delete && self.in_trash() { "Delete for good" } else { t.label() })
                 }).collect();
-                self.selection_more = Some((rect, items));
+                let selection = MenuSelection { cwd: self.cwd.clone(), ids: self.selection() };
+                self.selection_more = Some((rect, items, selection));
                 let hit = Hit::Tool(Tool::SelectionMore);
                 button::draw_with_icon(p, pal, rect, Some(icons::MORE), "", button::Kind::Subtle, button::Look { hovered: self.hover == Some(hit), ..Default::default() });
                 self.hits.push((hit, rect));
@@ -1730,6 +1754,23 @@ mod tests {
         );
         menu.step(true);
         assert_eq!(menu.activate().map(|(tool, _)| tool), Some(Tool::NewFolder));
+    }
+
+    #[test]
+    fn selection_more_cannot_act_on_the_remaining_files_after_live_removal() {
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        page.select_all();
+        let selection = MenuSelection { cwd: page.cwd.clone(), ids: page.selection() };
+        assert!(page.matches_menu_selection(&selection));
+        assert_eq!(page.selection_tool(Tool::Delete, &selection), Act::DeleteMany(selection.ids.clone()));
+        // Apply a removal to the store first, even before the page has repainted or refreshed.
+        files::install(vec![json!({"id":"f2","parentId":null,"name":"notes.txt","@type":"File"})], "A");
+        assert_eq!(page.selection_tool(Tool::Delete, &selection), Act::None);
+        page.refresh();
+        assert!(!page.matches_menu_selection(&selection));
+        assert_eq!(page.selection_tool(Tool::Delete, &selection), Act::None);
     }
 
     #[test]

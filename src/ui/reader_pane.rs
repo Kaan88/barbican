@@ -769,6 +769,11 @@ impl Reader {
 
     pub fn tool_rect(&self, t: Tool) -> Option<Rect> { self.geo.tools.iter().find(|(x, _)| *x == t).map(|(_, r)| *r) }
 
+    pub(super) fn tool_in_view(&self, t: Tool, pane: Rect) -> Option<Rect> {
+        self.tool_rect(t).filter(|r| r.x >= pane.x && r.y >= pane.y
+            && r.right() <= pane.right() && r.bottom() <= pane.bottom())
+    }
+
     pub fn view(&self) -> Rect { self.geo.view }
 
     /// The pane's other part at a point (banner buttons, cards, conversation rows).
@@ -2161,6 +2166,16 @@ mod tests {
     }
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_toolbar_scrolled_out_of_its_pane_is_not_keyboard_visible() {
+        let mut reader = Reader::new();
+        let pane = Rect::new(300.0, 40.0, 400.0, 450.0);
+        for (y, visible) in [(39.0, false), (40.0, true), (180.0, true), (480.0, false)] {
+            reader.geo.tools = vec![(Tool::More, Rect::new(655.0, y, 32.0, 32.0))];
+            assert_eq!(reader.tool_in_view(Tool::More, pane).is_some(), visible);
+        }
+    }
 
     #[test]
     fn the_same_message_landing_twice_keeps_its_page() {

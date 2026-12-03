@@ -2391,6 +2391,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ## v33-smallwin — small-window mail layout
 
 - Mail folds the folder sidebar at 900 logical pixels and switches to a single pane below 760. The strip can temporarily expand to reach nested folders. A click or Enter opens the full-width reader. Back and Escape bring back the selected row. Widening restores the saved splitters and the manual fold preference.
-- The reader and list headers, Calendar view selector and date controls, Contacts list and detail actions, and Files toolbar and selection actions fit their available width and feed overflow into More. The assistant uses the available width down to its minimum and closes with focus returned to Mail when the space runs out.
+- The reader and list headers, Calendar view selector and date controls, Contacts list and detail actions, and Files toolbar and selection actions fit their available width and feed overflow into More. The assistant uses the available width down to its minimum.
 - The toolkit could provide a width-aware command bar that takes measured action widths and priorities, preserves display order, and exposes a keyboard-focusable More anchor with the overflow actions.
 - Windows verification passed 2,205 unit tests and two integration tests, with 38 ignored, and a warning-free release build. All 32 mockshot probes passed across ten light and dark captures at 1280, 900, 700 and 520 logical pixels. The background demo verified splitter restoration, focus transitions, assistant fit, and keyboard selection of overflowed actions in all four views. Review images are in `../review/img/v33-smallwin/`.
+
+### Small-window review round
+
+- Mail enters folded and single-pane layouts at the original thresholds and widens out of them at 916 and 776 logical pixels. Startup reads the restored window's native client size before the first draw.
+- Width can hide the assistant without closing it or answering approvals. It reappears without taking focus. Restoring a split preview preserves the assistant run and previews a highlighted draft without activating the composer.
+- Escape closes the active popup first and respects the focused search field, assistant and composer. Alt+Left and Back return from the full-width reader. A composer that replaces the reader keeps its own Escape close and draft-save behavior, and Alt+Left leaves the composer in place.
+- Reader toolbar stops share reader shortcuts and leave the tab order when scrolled out of view. More refreshes the displayed read action and invokes the explicitly chosen mark. Report phishing keeps its selection menu when enabled. Files selection menus close when their pinned selection changes and validate the same file IDs at dispatch.
+- The full Windows suite passed 2,214 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 32 mockshot probes and the focused review interactions passed in the background Windows demo in light and dark at 100% scaling. Captured the compact first frame restored at 520 × 560. Review images are in `../review/img/v33-smallwin/round2/`.

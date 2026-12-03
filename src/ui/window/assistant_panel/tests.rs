@@ -345,3 +345,31 @@ fn pane_shortcut_refocuses_before_it_closes() {
     assert_eq!(panel_shortcut(true, false), Shortcut::Focus);
     assert_eq!(panel_shortcut(true, true), Shortcut::Close);
 }
+
+
+#[test]
+fn width_hiding_preserves_the_run_and_all_approval_replies() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+    let card = || approval_event("Send the update", tools::Approve {
+        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+    });
+    let (event, reply) = card();
+    panel.event(event);
+    assert!(panel.set_width_fit(false));
+    assert!(panel.open && panel.width_hidden && panel.accepts_approval());
+    let (queued, queued_reply) = card();
+    panel.event(queued);
+    assert_eq!(panel.log.pending, Some(0));
+    assert!(panel.set_width_fit(true));
+    assert!(panel.view.reveal_pending && panel.open && !panel.width_hidden);
+    assert!(panel.set_width_fit(false));
+    panel.preview_changed(); // a different message preview can appear as the split returns
+    assert!(panel.set_width_fit(true));
+    let run = panel.run.as_ref().unwrap();
+    assert!(!run.cancel.is_cancelled() && !run.approval_scope.is_cancelled());
+    assert_eq!(panel.log.pending, Some(0));
+    assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(queued_reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+}

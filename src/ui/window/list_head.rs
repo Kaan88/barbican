@@ -230,7 +230,7 @@ impl Shell {
                     Item::new(Pick::Do(cmd.clone()), a.label()).icon(a.icon()).enabled(self.selection_action_allowed(&cmd, &ids))
                 }).collect();
                 // as the list's own menu: only once a report address is set (Settings > Security)
-                if self.demo || crate::phish::setup_cached().is_some() {
+                if self.selection_has_phish() {
                     items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
                 }
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
@@ -382,6 +382,10 @@ impl Shell {
         self.head_geo.push((HeadPart::Filters, r));
     }
 
+    fn selection_has_phish(&self) -> bool {
+        self.demo || crate::phish::setup_cached().is_some()
+    }
+
     fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {
         let pal = self.col.pal;
         let m = self.m;
@@ -405,8 +409,7 @@ impl Shell {
         let by = (head.cy() - BTN / 2.0).round();
         // the buttons that fit; the rest go into a "..." menu at the end
         let room = clear.x - SEL_GAP - x;
-        let slots = ((room / (BTN + SEL_GAP)).floor().max(0.0)) as usize;
-        let shown = if slots >= SelAct::ALL.len() { SelAct::ALL.len() } else { slots.saturating_sub(1) };
+        let (shown, show_more) = selection_tools(room, self.selection_has_phish());
         self.sel_hidden = SelAct::ALL[shown..].to_vec();
         let ids = self.targets(true);
         let has_shared = ids.iter().any(|id| crate::shared_mail::is_shared(id));
@@ -421,7 +424,7 @@ impl Shell {
             }
             x += BTN + SEL_GAP;
         }
-        if !self.sel_hidden.is_empty() {
+        if show_more {
             let more_x = x.min(clear.x - SEL_GAP - BTN);
             self.icon_button(p, Rect::new(more_x, by, BTN, BTN), HeadPart::SelMore, icons::MORE);
         }
@@ -451,4 +454,20 @@ impl Shell {
 
 fn marked_note(n: usize) -> String {
     match n { 0 => "Nothing to mark as read.".into(), 1 => "Marked 1 as read.".into(), n => format!("Marked {} as read.", fmt_count(n)) }
+}
+
+fn selection_tools(room: f32, menu_only: bool) -> (usize, bool) {
+    let slot = BTN + SEL_GAP;
+    let shown = layout::toolbar_prefix(room, &[slot; SelAct::ALL.len()], slot, menu_only);
+    (shown, menu_only || shown < SelAct::ALL.len())
+}
+
+#[cfg(test)]
+#[test]
+fn selection_keeps_more_for_report_phishing_when_all_the_buttons_fit() {
+    let slot = BTN + SEL_GAP;
+    let wide = slot * (SelAct::ALL.len() + 1) as f32;
+    assert_eq!(selection_tools(wide, true), (6, true));
+    assert_eq!(selection_tools(wide - slot, true), (5, true));
+    assert_eq!(selection_tools(wide, false), (6, false));
 }

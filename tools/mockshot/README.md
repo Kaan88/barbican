@@ -54,3 +54,7 @@ Files whose steps cannot reach the state yet say `steps unverified` at the top.
 
 A probe that fails on the mock is reported as a bad probe: fix the probe, not the app. The demo
 text differs from the mock's, so geometry and colour decide, not content.
+
+For a startup layout capture, seed the test profile's `shell.json` before launching
+and set `MDMAIL_STARTUP_SHOT` to a PNG path inside `MDMAIL_SHOTS_DIR`. In background
+automation mode this writes the first complete frame.

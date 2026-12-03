@@ -63,6 +63,7 @@ impl Run {
 
 pub(super) struct Panel {
     pub open: bool,
+    width_hidden: bool,
     prompt: TextArea,
     settings: config::Settings,
     providers: Vec<config::Provider>,
@@ -88,6 +89,7 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             open: false,
+            width_hidden: false,
             prompt: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus)
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
@@ -130,9 +132,19 @@ impl Panel {
         self.open && self.run.as_ref().is_none_or(|r| !r.cancel.is_cancelled() && !r.approval_scope.is_cancelled())
     }
 
+    fn set_width_fit(&mut self, fits: bool) -> bool {
+        let hidden = self.open && !fits;
+        if self.width_hidden == hidden { return false; }
+        self.width_hidden = hidden;
+        if hidden { self.view.hide(); }
+        else { self.view.reveal_pending = self.log.pending.is_some(); }
+        true
+    }
+
     fn hide(&mut self) {
         self.stop();
         self.open = false;
+        self.width_hidden = false;
         self.view.hide();
     }
 
@@ -144,6 +156,10 @@ impl Panel {
 
     fn context_changed(&mut self) {
         self.deny_approvals();
+        self.preview_changed();
+    }
+
+    fn preview_changed(&mut self) {
         self.supersede_navigation();
         if let Some(run) = self.run.as_mut() { run.passage_subject = None; }
         self.selection = None;
@@ -153,6 +169,7 @@ impl Panel {
     fn suspend(&mut self) {
         self.context_changed();
         self.open = false;
+        self.width_hidden = false;
         self.view.hide();
     }
 
@@ -554,7 +571,7 @@ impl Shell {
     }
 
     pub(super) fn ai_focus_pane(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.declare_focus(self.frame(cx).search.is_some());
+        self.declare_focus(&self.frame(cx));
         self.focus.focus(Fid::Assistant);
         self.ai.view.focus = Some(Hit::Prompt);
         self.ai.view.reveal_pending = true;
@@ -591,14 +608,15 @@ impl Shell {
         if settings.hidden { return; }
         if self.view != RailItem::Mail { self.go_view(cx, RailItem::Mail); }
         if self.view != RailItem::Mail || self.composer.is_some() { return; }
-        if !self.assistant_fits(cx) {
-            self.status = "Widen the window to open the AI assistant.".into();
-            return cx.request_redraw_all();
-        }
         self.menu = None;
         self.ai.configure(settings);
         self.ai.open = true;
         self.ai.view.invalidate_geometry();
+        self.ai_sync_width(cx);
+        if !self.ai_visible() {
+            self.status = "The AI assistant will open when the window is wide enough.".into();
+            return cx.request_redraw_all();
+        }
         if self.ai.run.is_some() { self.ai_wake(cx); }
         self.ai_focus_pane(cx);
     }
@@ -628,9 +646,26 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn ai_visible(&self) -> bool {
-        self.ai.open && self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
+    pub(super) fn ai_available_view(&self) -> bool {
+        self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
     }
+
+    pub(super) fn ai_visible(&self) -> bool {
+        self.ai.open && self.ai_available_view() && !self.ai.width_hidden
+    }
+
+    pub(super) fn ai_sync_width(&mut self, cx: &mut Cx<'_, Msg>) {
+        let fits = self.assistant_fits(cx);
+        if !self.ai.set_width_fit(fits) { return; }
+        if !fits {
+            self.ai_clear_focus(cx);
+        } else if self.ai.run.is_some() {
+            self.ai_wake(cx);
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn ai_preview_changed(&mut self) { self.ai.preview_changed(); }
 
     pub(super) fn ai_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {
         if !self.demo || !crate::automation::enabled() { return "error demo only".into(); }
@@ -643,7 +678,7 @@ impl Shell {
                 self.ai_send(cx);
             }
             "state" => return json!({
-                "open": self.ai_visible(), "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
+                "open": self.ai_visible(), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),

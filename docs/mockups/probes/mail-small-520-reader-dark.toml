@@ -3,7 +3,7 @@ theme = "dark"
 demo = "mockups"
 size = [520, 520]
 compact = "reader"
-steps = ["head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true", "select 0", "key Enter", "sleep 0.8", "shell ?? \"reading\":true", "key Shift+Tab", "shell ?? \"focus\":\"ReaderTool(More)\"", "key Enter", "shell ?? \"menu\":true", "key Escape", "shell ?? \"menu\":false", "key Escape", "shell ?? \"reading\":false", "shell ?? \"focus\":\"List\"", "key Enter", "sleep 0.6", "click 145 62", "shell ?? \"reading\":false", "key Enter", "shell ?? \"reading\":true", "hover 2 39", "sleep 0.8"]
+steps = ["head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true", "select 0", "key Enter", "sleep 0.8", "shell ?? \"reading\":true", "key Shift+Tab", "shell ?? \"focus\":\"ReaderTool(More)\"", "key Enter", "shell ?? \"menu\":true", "key Escape", "shell ?? \"menu\":false", "key Escape", "shell ?? \"reading\":false", "shell ?? \"focus\":\"List\"", "key Enter", "sleep 0.3", "key Shift+Tab", "key j", "sleep 0.3", "shell ?? \"reader_subject\":\"Re: Venue for the team offsite\"", "key Shift+Tab", "key k", "sleep 0.3", "shell ?? \"reader_subject\":\"Q3 planning: draft agenda for Thursday\"", "key Alt+Left", "shell ?? \"reading\":false", "key Enter", "sleep 0.6", "click 145 62", "shell ?? \"reading\":false", "key Enter", "shell ?? \"reading\":true", "hover 2 39", "sleep 0.8"]
 
 [[probe]]
 id = "small.content"

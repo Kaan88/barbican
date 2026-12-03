@@ -101,11 +101,36 @@ pub(super) struct Responsive {
 }
 
 impl Responsive {
+    const SIDEBAR: f32 = 900.0;
+    const SINGLE: f32 = 760.0;
+    const RELEASE_MARGIN: f32 = 16.0;
+
     pub fn at(width: f32) -> Self {
-        Self { fold: width <= 900.0, single: width < 760.0 }
+        Self { fold: width <= Self::SIDEBAR, single: width < Self::SINGLE }
+    }
+
+    /// Keep the compact layout until there is room beyond the entry threshold.
+    pub fn resized(self, width: f32) -> Self {
+        let enter = Self::at(width);
+        Self {
+            fold: enter.fold || (self.fold && width < Self::SIDEBAR + Self::RELEASE_MARGIN),
+            single: enter.single || (self.single && width < Self::SINGLE + Self::RELEASE_MARGIN),
+        }
     }
 
     pub fn list_only(self, pane_off: bool) -> bool { self.single || pane_off }
+}
+
+/// Read the native client area after placement. The host caches its size until the first resize
+/// event, which can arrive after the initial draw.
+pub(super) fn client_size(window: &winit::window::Window, fallback: (f32, f32)) -> (f32, f32) {
+    let size = window.inner_size();
+    if size.width == 0 || size.height == 0 { return fallback; }
+    logical_client_size(size.width, size.height, window.scale_factor())
+}
+
+fn logical_client_size(w: u32, h: u32, scale: f64) -> (f32, f32) {
+    ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32)
 }
 
 /// A temporary sidebar presentation can use the saved open width or the strip without changing
@@ -369,6 +394,29 @@ mod tests {
         assert!(!Responsive::at(760.0).single);
         assert!(Responsive::at(759.0).list_only(false));
         assert!(Responsive::at(1280.0).list_only(true));
+    }
+
+    #[test]
+    fn compact_modes_survive_small_resizes_around_their_entry_thresholds() {
+        let mut layout = Responsive::at(1280.0);
+        for width in [900.0, 901.0, 899.0, 915.0] {
+            layout = layout.resized(width);
+            assert!(layout.fold);
+        }
+        layout = layout.resized(916.0);
+        assert!(!layout.resized(901.0).fold);
+        for width in [759.0, 760.0, 759.0, 775.0] {
+            layout = layout.resized(width);
+            assert!(layout.single);
+        }
+        assert!(!layout.resized(776.0).resized(760.0).single);
+    }
+
+    #[test]
+    fn restored_client_pixels_choose_the_first_layout_at_native_scale() {
+        let size = logical_client_size(780, 780, 1.5);
+        assert_eq!(size, (520.0, 520.0));
+        assert_eq!(Responsive::at(size.0), Responsive { fold: true, single: true });
     }
 
     #[test]
