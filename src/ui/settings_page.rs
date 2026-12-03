@@ -470,10 +470,11 @@ impl Page {
     /// and the like come from the server).
     fn rows_of(&self, s: &Settings, id: &str, cfg: &crate::ai::Config) -> Vec<SettingRow> {
         let srv = self.srv.clone();
-        let rows = s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+        let mut rows = s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
             Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
             None => offline_rows(part).unwrap_or(rows),
         });
+        if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
         without_store_rows(rows, self.store)
     }
 

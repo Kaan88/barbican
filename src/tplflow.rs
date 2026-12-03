@@ -53,11 +53,16 @@ pub fn apply(t: &Value, values: &HashMap<String, String>, plain_draft: bool, sub
     let r = render(t, values, plain_draft);
     let blocks = if r.html { rte::html::import(&r.body) } else { rte::html::import_text(&r.body) };
     rte::insert_blocks(blocks);
+    applied(t, &r, subject_empty)
+}
+
+/// Fields inserted alongside the body, shared by the text area and the RTE.
+pub fn applied(t: &Value, r: &Rendered, subject_empty: bool) -> Applied {
     let addrs = |k: &str| t["defaultRecipients"][k].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     let new = crate::compose::is_new_message();
     let some = |s: String| (new && !s.is_empty()).then_some(s);
     Applied {
-        subject: (subject_empty && !r.subject.is_empty()).then_some(r.subject),
+        subject: (subject_empty && !r.subject.is_empty()).then(|| r.subject.clone()),
         to: some(addrs("to")),
         cc: some(addrs("cc")),
         bcc: some(addrs("bcc")),
@@ -87,14 +92,11 @@ pub fn fill_values(t: &Value, sender_name: &str) -> (Vec<String>, HashMap<String
 /// Inline (cid) images are left out, as they cannot live in an 8 KB entry: the flag says some were.
 pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Fields, bool) {
     let html = !plain;
-    let mut dropped = false;
-    let body = if html {
-        let mut d = rte::doc();
-        let before = d.blocks.len();
-        d.blocks.retain(|b| !matches!(&b.kind, rte::model::Kind::Image(i) if i.cid.is_some()));
-        dropped = d.blocks.len() != before;
-        rte::html::export(&d)
-    } else { rte::to_text() };
+    let mut d = rte::doc();
+    let before = d.blocks.len();
+    d.blocks.retain(|b| !matches!(&b.kind, rte::model::Kind::Image(i) if i.cid.is_some()));
+    let dropped = d.blocks.len() != before;
+    let body = if html { rte::html::export(&d) } else { rte::html::to_text(&d) };
     (templates::Fields { name: name.to_string(), subject: subject.to_string(), body, html, ..Default::default() }, dropped)
 }
 
@@ -102,11 +104,15 @@ pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Field
 pub fn save_draft(c: &crate::jmap::Client, name: &str, plain: bool, subject: &str) -> Result<String, String> {
     if let Some(e) = templates::validate_name(name) { return Err(e.to_string()); }
     let (f, dropped) = draft_fields(plain, subject, name);
-    templates::build(None, &f, "1970-01-01T00:00:00.000Z", || "x".into())?;
+    save_fields(c, &f, dropped)
+}
+
+pub fn save_fields(c: &crate::jmap::Client, f: &templates::Fields, dropped: bool) -> Result<String, String> {
+    templates::build(None, f, "1970-01-01T00:00:00.000Z", || "x".into())?;
     if !templates::supported(c) {
         return Err("This server keeps no metadata, so it cannot store templates (Stalwart 1.0 or later does).".into());
     }
-    match templates::save(c, None, &f) {
+    match templates::save(c, None, f) {
         Ok(()) if dropped => Ok("Saved as template (images are not saved in templates)".into()),
         Ok(()) => Ok("Saved as template".into()),
         Err(e) => Err(format!("Template not saved: {e}")),

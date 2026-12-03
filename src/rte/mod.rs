@@ -113,7 +113,7 @@ pub fn image_pixels(img: &ImageData) -> Option<Raster> {
 /// Inline images of the document as (cid, blob id, mime, name, size); images still uploading have no blob id.
 pub fn inline_images() -> Vec<(String, Option<String>, String, String, usize)> {
     with(|e| e.doc.blocks.iter().filter_map(|b| match &b.kind {
-        Kind::Image(i) if i.cid.is_some() => Some((i.cid.clone().unwrap(), i.blob_id.clone(), i.mime.clone(), i.name.clone(), i.bytes.as_ref().map(|b| b.len()).unwrap_or(0))),
+        Kind::Image(i) if i.cid.is_some() => Some((i.cid.clone().unwrap(), i.blob_id.clone(), i.mime.clone(), i.name.clone(), i.bytes.as_ref().map(|b| b.len()).unwrap_or(i.size))),
         _ => None,
     }).collect())
 }
@@ -167,6 +167,18 @@ fn new_cid() -> String {
     format!("img{}@mdmail", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+/// Remove internal composer image markers.
+pub fn strip_image_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    image_markers().replace_all(text, "")
+}
+
+pub fn image_markers() -> &'static regex::Regex {
+    static MARKERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"▧[\u{fe00}-\u{fe0f}]+").unwrap()
+    });
+    &MARKERS
+}
+
 /// Insert an image (pasted, dropped or picked) at the caret as a cid image. Returns the new cid,
 /// which the caller uploads and then records with `set_image_blob`.
 pub fn insert_image_bytes(bytes: Vec<u8>, mime: &str, name: &str) -> Result<String, String> {
@@ -174,7 +186,7 @@ pub fn insert_image_bytes(bytes: Vec<u8>, mime: &str, name: &str) -> Result<Stri
     let cid = new_cid();
     // large images are shown at most 600 px wide (the sent file keeps full resolution)
     let (dw, dh) = if w > 600 { (600, (h as f32 * 600.0 / w as f32) as u32) } else { (0, 0) };
-    let img = ImageData { src: String::new(), cid: Some(cid.clone()), blob_id: None, mime: mime.into(), name: name.into(), width: dw, height: dh, bytes: Some(Arc::new(bytes)), alt: name.into() };
+    let img = ImageData { src: String::new(), cid: Some(cid.clone()), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(Arc::new(bytes)), alt: name.into() };
     IMAGES.with(|m| m.borrow_mut().insert(image_key(&img), (im, w, h)));
     with(|e| e.insert_image(img));
     Ok(cid)
