@@ -29,6 +29,10 @@ gets `evidence/<case>-<seq>-fNNNNN-seq.png` (before | run | after, cropped) and 
 a hover passing a row in a fast move, a toast sliding in and a selection changing colour are
 excursions too.
 
+`theme-repeat`, `theme-card` and `theme-files` (v32-flicker2) switch light -> dark and back with a
+page open (the reader's, a conversation card's, a Files preview), each switch its own recording
+(`<surface>-to-dark-K`, `-to-light-K`, `FLICKER_TRIALS`, default 6).
+
 `MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) turns off `MailWeb::prime`/`prime_show`, for
 the before/after of the pages' park and show.
 

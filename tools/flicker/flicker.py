@@ -379,6 +379,49 @@ def case_theme_reader(r):
     r.record("theme-reader", toggle)
 
 
+def theme_trials(r, prefix):
+    """Light -> dark and dark -> light, each its own recording (`to-dark-K`, `to-light-K`),
+    FLICKER_TRIALS times (v32-flicker2): the open pages must cut or cross-fade, never show the new
+    colours for a frame and then the old ones."""
+    r.s("theme light"); time.sleep(1.2)
+    for k in range(int(os.environ.get("FLICKER_TRIALS", "6"))):
+        for t in ("dark", "light"):
+            def flip():
+                time.sleep(0.2)
+                r.s(f"theme {t}"); time.sleep(0.9)
+            r.record(f"{prefix}to-{t}-{k}", flip)
+            time.sleep(0.4)
+
+
+def case_theme_repeat(r):
+    r.s("open 2")
+    time.sleep(2.5)
+    theme_trials(r, "reader-")
+
+
+def case_theme_card(r):
+    """A conversation with an expanded card page (and the open message's page in its card)."""
+    r.s("open 8")
+    time.sleep(2.5)
+    ids = [c["id"] for c in r.j("reader")["conv"]["cards"]]
+    cid = next(i for i in ids if i.endswith("-m104"))
+    r.s(f"thread {ids.index(cid)}")
+    time.sleep(2.0)
+    theme_trials(r, "card-")
+
+
+def case_theme_files(r):
+    """A Files preview (WebView2: a PDF, a page) open while the theme changes."""
+    r.s("files open")
+    time.sleep(1.5)
+    names = r.s("files rows").split(" | ")
+    pick = next((i for e in (".pdf", ".html", ".eml", ".txt") for i, n in enumerate(names) if n.lower().endswith(e)), 0)
+    r.s(f"files select {pick}"); time.sleep(0.2)
+    r.s("files activate"); time.sleep(2.0)
+    print("    preview:", r.s("files preview state")[:200])
+    theme_trials(r, "files-")
+
+
 def case_card_bodymenu(r):
     r.s("open 8")
     time.sleep(2.5)
@@ -487,6 +530,9 @@ CASES = {
     "park-changed": ("mockups-html", case_park_changed),
     "park-restyle": ("mockups-html", case_park_restyle),
     "theme-reader": ("mockups-html", case_theme_reader),
+    "theme-repeat": ("mockups-html", case_theme_repeat),
+    "theme-card": ("mockups-html", case_theme_card),
+    "theme-files": ("mockups-html", case_theme_files),
     "list": ("mockups-html", case_list),
     "overlays": ("mockups-html", case_overlays),
 }
