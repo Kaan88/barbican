@@ -388,7 +388,11 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 
 impl Shell {
     pub fn new(demo: bool) -> Shell {
-        let m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
+        let mut m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
+        let prefs = settings::Settings::load();
+        m.apply_readability(&prefs);
+        let mut mlist = MessageList::new(mail::row_height(&prefs), m.list_head);
+        mlist.set_row_scale(m.text_scale);
         let theme = settings::str_pref("theme", "dark");
         let system_dark = crate::platform::system_dark();
         let (mut side, mut list) = layout::splitters(&m);
@@ -444,7 +448,7 @@ impl Shell {
             toasts: toasts::Toasts::new(),
             tips: tips::Tips::default(),
             dock: dock::Dock::default(),
-            mlist: MessageList::new(mail::row_height(&settings::Settings::load()), m.list_head),
+            mlist,
             reader: Reader::new(),
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
             forced: states::Forced::Off,
@@ -490,7 +494,7 @@ impl Shell {
             other_reminders: HashMap::new(),
             rang: HashMap::new(),
             ov: Default::default(),
-            mailto: crate::instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
+            mailto: crate::instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
             retention_at: None,
         }
     }
@@ -1843,12 +1847,14 @@ impl Shell {
         // the mockup's popup: an "Accounts" heading, then a two-line row per account (a tile with
         // the initials, the name over the address, the unread count at the right)
         let mut items: Vec<MarkedItem<Pick>> = vec![Item::new(Pick::Acct(Acct::Manage), "Accounts").heading()];
-        items.extend(self.accounts.iter().enumerate().map(|(i, a)| {
-            let hint = if a.unread > 0 { a.unread.to_string() } else { String::new() };
-            Item::new(Pick::Acct(Acct::Switch(i)), menu::escape_access(&a.name)).hint(hint).radio(i == self.active)
-                .detail(a.email.clone())
-                .lead(menu::Lead::Tile { text: initials(&a.name), fill: self.col.tile(&a.name) })
-        }));
+        if !settings::bool_pref("hideAccountSwitcher", false) {
+            items.extend(self.accounts.iter().enumerate().map(|(i, a)| {
+                let hint = if a.unread > 0 { a.unread.to_string() } else { String::new() };
+                Item::new(Pick::Acct(Acct::Switch(i)), menu::escape_access(&a.name)).hint(hint).radio(i == self.active)
+                    .detail(a.email.clone())
+                    .lead(menu::Lead::Tile { text: initials(&a.name), fill: self.col.tile(&a.name) })
+            }));
+        }
         items.push(Item::new(Pick::Acct(Acct::Add), "Add account").icon(icons::PLUS).sep().into());
         items.push(Item::new(Pick::Acct(Acct::Manage), "Manage accounts").icon(icons::GEAR).into());
         items.push(Item::new(Pick::Acct(Acct::Unified), "Unified inbox").checked(crate::unified::enabled()).into());

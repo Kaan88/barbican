@@ -33,6 +33,7 @@ pub(super) struct CalUi {
     /// A reload was asked for while one ran.
     again: bool,
     search_event: Option<String>,
+    pending_import: Option<std::path::PathBuf>,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
     /// This login's webcal subscriptions as `cal_extra::subscriptions` keeps them (address,
@@ -188,6 +189,31 @@ impl Shell {
         self.focus.focus(Fid::Calendar);
     }
 
+    pub(super) fn open_calendar_link(&mut self, feed: Option<&str>, file: Option<std::path::PathBuf>) {
+        if self.cal.modal() {
+            self.status = "Finish the open calendar editor before opening another link.".into();
+            return;
+        }
+        self.open_calendar();
+        if self.cal.no_calendar {
+            self.status = "This account has no calendar support.".into();
+        } else if let Some(feed) = feed {
+            use crate::ui::cal_dialogs::{Dialog, Dlg, SubDlg};
+            if let Some(page) = &mut self.cal.page {
+                page.menu_close();
+                page.dlg = Some(Dlg::new(Dialog::Subscribe(SubDlg::new("", feed, "", None, 60))));
+            }
+        } else {
+            self.cal.pending_import = file;
+            self.cal_open_pending_file();
+        }
+    }
+
+    fn cal_open_pending_file(&mut self) {
+        if self.cal.loading { return; }
+        if let Some(path) = self.cal.pending_import.take() { self.cal_import_path(path); }
+    }
+
     pub(super) fn open_global_event(&mut self, id: &str, date: &str) {
         self.open_calendar();
         if let Some(page) = self.cal.page.as_mut() {
@@ -233,6 +259,7 @@ impl Shell {
                             sh.cal.loading = false;
                             sh.cal_install_demo(account, today);
                             sh.cal_sync();
+                            sh.cal_open_pending_file();
                             cx.request_redraw_all();
                         });
                     });
@@ -259,6 +286,7 @@ impl Shell {
                                 Err(e) => sh.cal.error = Some(e),
                             }
                             sh.cal_sync();
+                            sh.cal_open_pending_file();
                             if sh.status == REREAD { sh.status.clear(); }
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
@@ -695,7 +723,10 @@ impl Shell {
     /// the demo reads it here), then the import dialog shows what is in it.
     fn cal_import_pick(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        let path = files[0].clone();
+        self.cal_import_path(files[0].clone());
+    }
+
+    fn cal_import_path(&mut self, path: std::path::PathBuf) {
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Bulwark MAX_FILE_SIZE (10 MB) and its .ics / .ical / .ifb check
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();

@@ -376,6 +376,7 @@ pub fn mail_note(batch: &[NewMail], account: &str, sound: bool, archive: bool) -
 /// Show the message in notifications (sender, subject, preview): off keeps them out of toasts,
 /// which Windows can show on the lock screen (mdmail's own; Bulwark has none).
 pub const PREVIEW_KEY: &str = "desktop.notificationPreview";
+pub const DEVICE_KEY: &str = "desktop.notificationsEnabled";
 
 /// A mail note with its message left out: only how many came, with the buttons and the click as
 /// they were (the window opens the message itself).
@@ -437,6 +438,7 @@ fn keep_live<T>(live: &mut Vec<(String, T)>, key: String, value: T, cap: usize) 
 
 /// Show a notification (from any thread).
 pub fn show(n: Note) {
+    if !crate::settings::bool_pref(DEVICE_KEY, true) { return; }
     if crate::automation::enabled() {
         let mut s = SHOWN.lock().unwrap();
         s.push(n);

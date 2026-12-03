@@ -105,6 +105,7 @@ pub enum LinkAct {
     Browser(String),
     /// Opens the composer with this mailto: link.
     Compose(String),
+    Calendar(String),
     /// Nothing (the message's links are off, or the scheme is not one we follow).
     Refuse,
 }
@@ -118,6 +119,7 @@ pub fn link_action(url: &str, links_off: bool) -> LinkAct {
     let l = u.to_ascii_lowercase();
     if l.starts_with("http://") || l.starts_with("https://") { return LinkAct::Browser(u.to_string()); }
     if crate::mailto::parse(u).is_some() { return LinkAct::Compose(u.to_string()); }
+    if crate::protocol_links::feed(u).is_some() { return LinkAct::Calendar(u.into()); }
     LinkAct::Refuse
 }
 

@@ -885,10 +885,11 @@ pub fn attachment_names(m: &Value, hide_inline: bool) -> Vec<String> {
 
 /// Bulwark density: extra-compact / compact / regular / comfortable, as a row height.
 pub fn row_height(p: &crate::settings::Settings) -> f32 {
-    match p.str("density", "regular").as_str() {
+    let height = match p.str("density", "regular").as_str() {
         // the kit's .mrow.dense/.xdense (one line, no gap), .mrow (76 + 2 gap), .relaxed (40 px avatar)
         "extra-compact" => 26.0, "compact" => 32.0, "comfortable" => 86.0, _ => 78.0,
-    }
+    };
+    height * crate::a11y::font_scale(&p.str("fontSize", "medium")).max(1.0)
 }
 
 /// Every row of the list, from one read of the settings. A preview cache entry for a message the

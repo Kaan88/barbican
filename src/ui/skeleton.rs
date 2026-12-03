@@ -45,15 +45,16 @@ pub struct RowGeo {
 /// The kit's `.mrow`: padding 9 (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines;
 /// below 40 px the one-line `.mrow.dense`.
 pub fn row_geo(r: Rect, m: &Metrics) -> RowGeo {
-    let dense = r.h < 40.0;
+    let scale = m.text_scale.max(1.0);
+    let dense = r.h < 40.0 * scale;
     let b = Rect::new(r.x + 6.0, r.y, r.w - 14.0, if dense { r.h } else { r.h - 2.0 });
     let right = b.right() - 10.0;
     if dense {
         return RowGeo { b, dense, right, lines: [b.cy(); 3], avatar: Rect::new(b.x + 14.0, b.cy(), 0.0, 0.0), text_x: b.x + 14.0 };
     }
-    let relaxed = r.h >= 84.0;
+    let relaxed = r.h >= 84.0 * scale;
     let pad = if relaxed { 13.0 } else { 9.0 };
-    let line = 19.0;
+    let line = 19.0 * scale;
     let y1 = b.y + pad + line / 2.0;
     let side = if relaxed { 40.0 } else { m.list_avatar };
     let avatar = Rect::new(b.x + 14.0, b.y + pad + 2.0, side, side);
