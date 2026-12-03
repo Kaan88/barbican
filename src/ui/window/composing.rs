@@ -1353,11 +1353,7 @@ impl Shell {
         let has_spelling = spelling.is_some();
         let (range, word) = spelling.unwrap_or_default();
         let area = composer.body_area(&self.m, cx.scale());
-        if let Some(gfx) = cx.gfx().filter(|_| pointer) {
-            // Keep the text area's right-click selection and paste position.
-            composer.body.secondary_press(gfx, area, (x, y));
-            composer.body.close_menu();
-        }
+        composer.prepare_body_menu(cx.gfx().filter(|_| pointer).map(|gfx| (gfx, area, (x, y))));
         let item = |action, label: &str| Item::new(Pick::Spelling(range.clone(), word.clone(), action), menu::escape_access(label)).into();
         let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         if has_spelling {
@@ -1417,14 +1413,13 @@ impl Shell {
         if !live && !fixture { return; }
         if !c.writing_enabled && !fixture { return; }
         c.writing_enabled = true;
-        c.body.close_menu();
+        c.prepare_body_menu(None);
         c.ghost = None;
         c.mention = None;
         c.sugg = None;
         let settings = if live { crate::assistant::config::Settings::load() } else { Default::default() };
         if settings.hidden { return; }
-        let identity_pending = self.comp.ids_pending.is_some() || self.comp.ids_error.is_some();
-        let mut popup = writing::Popup::new(c.writing_target(identity_pending), settings, fixture);
+        let mut popup = writing::Popup::new(c.writing_target(), settings, fixture);
         if let Some(job) = popup.open_job(entry) { popup.start(job); }
         c.writing = Some(popup);
         self.focus.focus(Fid::Comp(CPart::Ai));
@@ -2116,6 +2111,7 @@ impl Shell {
         k.check_armed();
         // the keyboard left a recipient field: what is typed there becomes a chip
         if k.last_focus != now {
+            if k.last_focus == Some(CPart::Body) || now == Some(CPart::Body) { k.seal_body_edit(); }
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
             k.last_focus = now;
         }

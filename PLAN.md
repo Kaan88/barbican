@@ -148,7 +148,7 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - Review verification passed 2,117 unit tests and two integration tests (36 ignored). All eight light and dark background screens passed 22 probes, including park and resume after a writing result. The release build emitted zero warnings. Fetch confirmed origin/main still at b97dd9c.
 
 - Signature blocks carry their boundary through saved drafts and recovery. AI Replace keeps that boundary with or without the separator and uses the HTML signature that was inserted. Copied inline images have a separate projection at every occurrence. Rich Undo snapshots have their own byte budget and follow the text area's reachable undo and redo states. The toolkit could expose a stable undo-step ID and notify the app when it trims history.
-- Older drafts recover a signature boundary from either current identity signature at the end of the body. Writing help asks for a selection when it cannot locate a possible signature. At 500 undo steps, the composer drops old steps while keeping word-level typing groups.
+- Reopened drafts require a selection unless they have a structural signature marker or a separator. A matching identity signature still protects the selected range. The composer follows the position returned by the editor's own Undo and Redo and seals typing when its menu opens or focus changes.
 - Display messages redact full keys of any length and prefixes of 16 characters or more before truncation. Fetched models drop IDs that contain a full key and mask full keys in display names. Assistant Settings saves user-typed model IDs as entered.
 
 ## v32-ai — assistant logic
