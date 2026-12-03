@@ -316,8 +316,8 @@ impl Shell {
         match res {
             // a draft opens in the composer (Bulwark), unless one is open already; only the active
             // login's own account (a unified row of another login or a shared account would be
-            // saved and sent through this one) and only a plain one (the composer has no rich text:
-            // an HTML draft would lose its formatting and images)
+            // saved and sent through this one). Rich drafts stay in the reader so their formatting
+            // and inline images are preserved.
             Ok((m, _, _)) if m["keywords"]["$draft"].as_bool() == Some(true) && self.composer.is_none() && self.view == RailItem::Mail
                 && self.draft_is_ours(id) && crate::compose::composer_draft(&m) => {
                 self.reader_closed();

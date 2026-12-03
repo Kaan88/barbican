@@ -1,6 +1,6 @@
 //! Spell checking with the Windows spell checker (ISpellChecker, the engine Edge and
-//! WebView2 use), in the writing language from settings. Results are cached per text,
-//! so only changed paragraphs are checked again while typing.
+//! WebView2 use) or with Hunspell on Linux, in the writing language from settings.
+//! The composer's spelling worker keeps results outside the edit in its cached snapshot.
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};

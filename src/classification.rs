@@ -64,6 +64,10 @@ pub fn send_subject(subject: &str, label: Option<Label>) -> String {
 }
 
 fn unprefix(subject: &str) -> String {
+    // Replies and forwards may use another client's language or a reply count.
+    static REPLY_OR_FORWARD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:re|aw|antw|sv|yn|yanit|odp|ответ|resp|vá|回复|回覆|답장|res|fwd|fw|wg|tr|vs|enc|rvf|rv|inol|pd|pr|ilt|İlt|пересл|пер|转发|轉寄|전달)(?:\[[0-9]+\]|\*[0-9]*)?\s*[:：]").unwrap()
+    });
     let mut rest = subject.trim_start();
     let mut kept = String::new();
     let mut removed = false;
@@ -75,11 +79,10 @@ fn unprefix(subject: &str) -> String {
                 continue;
             }
         }
-        let Some((kind, tail)) = rest.split_once(':') else { break };
-        if !["re", "fwd", "fw"].iter().any(|r| kind.eq_ignore_ascii_case(r)) { break; }
-        kept.push_str(kind);
-        kept.push_str(": ");
-        rest = tail.trim_start();
+        let Some(prefix) = REPLY_OR_FORWARD.find(rest) else { break };
+        kept.push_str(prefix.as_str());
+        kept.push(' ');
+        rest = rest[prefix.end()..].trim_start();
     }
     if !removed { return subject.to_string(); }
     kept.push_str(rest);
@@ -99,6 +102,7 @@ mod tests {
         }
         assert_eq!(send_subject(subject, Some(Label::Confidential)), "[Confidential] Re: Fwd: Budget");
         assert_eq!(send_subject("Re: [Project] [Confidential] Budget", None), "Re: [Project] [Confidential] Budget");
+        assert_eq!(send_subject("Re[2]: AW: 回复： [Confidential] Budget", None), "Re[2]: AW: 回复： Budget");
     }
 
     #[test]

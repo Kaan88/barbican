@@ -41,19 +41,21 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
     let mut number = 1;
     for block in &mut doc.blocks {
         if matches!(&block.kind, Kind::Image(i) if i.cid.is_some() && i.blob_id.is_some()) {
-            let (marker, ordinal) = loop {
-                // A single grapheme. Variation selectors give identical-looking symbols
-                // stable identities without exposing editable digits in the body.
-                let ordinal = number;
+            let marker = loop {
+                // A process-wide token prevents clipboard text from naming a different draft's
+                // image. The square and its variation selectors form one editable grapheme.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let token = NEXT.fetch_add(1, Ordering::Relaxed);
                 let mut marker = String::from("▧");
-                for digit in format!("{number:x}").chars() {
+                for digit in format!("{:08x}{token:016x}", std::process::id()).chars() {
                     marker.push(char::from_u32(0xfe00 + digit.to_digit(16).unwrap()).unwrap());
                 }
-                number += 1;
-                if !plain.contains(&marker) { break (marker, ordinal); }
+                if !plain.contains(&marker) { break marker; }
             };
             let original = std::mem::replace(block, Block::para(&marker));
-            images.push(InlineImage { marker, number: ordinal, block: original, thumbnail: None });
+            images.push(InlineImage { marker, number, block: original, thumbnail: None });
+            number += 1;
         }
     }
     let (text, quote) = crate::rte::quote::QuoteView::lift(&doc);
@@ -649,7 +651,6 @@ impl Composer {
     fn restore_inline_blocks(&self, doc: &mut crate::rte::model::Doc) {
         use crate::rte::model::{Block, Kind};
         let markers = crate::rte::image_markers();
-        let mut kept = std::collections::HashSet::new();
         let mut blocks = Vec::with_capacity(doc.blocks.len());
         for mut block in std::mem::take(&mut doc.blocks) {
             if let Kind::Quoted { html, text, .. } = &mut block.kind {
@@ -670,10 +671,8 @@ impl Composer {
             for token in markers.find_iter(&text) {
                 written.push_str(&text[start..token.start()]);
                 if let Some(image) = self.images.iter().find(|image| image.marker == token.as_str()) {
-                    if kept.insert(image.marker.as_str()) {
-                        if !written.is_empty() { blocks.push(Block::para(&std::mem::take(&mut written))); }
-                        blocks.push(image.block.clone());
-                    }
+                    if !written.is_empty() { blocks.push(Block::para(&std::mem::take(&mut written))); }
+                    blocks.push(image.block.clone());
                 }
                 start = token.end();
             }
@@ -1754,6 +1753,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let n = c.spelling.issues().len();
         let label = match n {
             0 if !crate::settings::bool_pref("spellCheck", true) => "Spelling underlines are off".into(),
+            0 if c.spelling.pending() => "Checking spelling…".into(),
             0 => "No spelling issues".into(),
             1 => "1 spelling issue".into(),
             _ => format!("{n} spelling issues"),
@@ -2110,6 +2110,8 @@ mod tests {
 
     #[test]
     fn reopened_draft_body_edits_keep_cid_blobs_at_their_markers() {
+        let _scope = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
         let message = serde_json::json!({
             "id": "draft", "subject": "Picture", "htmlBody": [{"partId":"h", "type":"text/html"}],
             "bodyValues": {"h":{"value":"<p>First</p><img src=\"cid:test@example.test\"><p>Last</p>"}},
@@ -2119,7 +2121,8 @@ mod tests {
         assert!(compose::composer_draft(&message));
         assert_eq!(compose::draft_priority(&message), 1);
         for rich in ["<p><strong>Bold</strong></p>", "<p><a href='https://example.test'>Link</a></p>",
-            "<p style='color:red'>Style</p>", "<ul><li>List</li></ul>", "<table><tr><td>Cell</td></tr></table>",
+            "<p style='color:red'>Style</p>", "<style>p { color: red }</style><p>CSS</p>",
+            "<ul><li>List</li></ul>", "<table><tr><td>Cell</td></tr></table>",
             "<h1>Heading</h1>", "<blockquote><h2>Quote</h2></blockquote>"] {
             let mut outside = message.clone();
             outside["bodyValues"]["h"]["value"] = serde_json::json!(format!("{rich}<img src=\"cid:test@example.test\">"));
@@ -2165,7 +2168,9 @@ mod tests {
         let saved = compose::outgoing(&c.form());
         assert_eq!(saved.inline.len(), 1);
         assert!(!saved.text.contains("Inline image") && !saved.text.contains(&marker));
-        assert!(!saved.html.unwrap().contains("Inline image"));
+        let html = saved.html.unwrap();
+        assert!(!html.contains("Inline image"));
+        assert_eq!(html.matches("cid:test@example.test").count(), 2, "both markers refer to the same MIME part");
     }
 
     #[test]

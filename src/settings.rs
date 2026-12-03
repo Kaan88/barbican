@@ -921,13 +921,9 @@ impl Settings {
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
                 Some("text" | "password") => v.is_string() || v.is_number(),
-                Some("spellingDictionary") => v.as_object().is_some_and(|langs|
-                    langs.len() <= 100 && langs.iter().all(|(lang, words)|
-                        !lang.is_empty() && lang.len() <= 40 && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                        && words.as_object().is_some_and(|words| words.len() <= 20_000 && words.iter().all(|(word, added)|
-                            !word.is_empty() && word.len() <= 256 && !word.chars().any(|c| c.is_whitespace() || c.is_control()) && added == &Value::Bool(true)
-                        ))
-                    )),
+                Some("spellingDictionary") => v.as_object().is_some_and(|languages| languages.values().all(|words|
+                    words.as_object().is_some_and(|words| words.values().all(|added| added == &Value::Bool(true)))
+                )),
                 Some("textarea") => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some(_) => false,
             };

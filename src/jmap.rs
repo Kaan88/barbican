@@ -1415,7 +1415,26 @@ impl Client {
 
     /// Build the Email/set create object for a message.
     fn build_email(&self, o: &Outgoing, ident: &Value, mailbox: &str, draft: bool) -> R<Value> {
-        build_email_object(o, ident, mailbox, draft, &self.username)
+        let Some(id) = o.replaces_draft.as_deref().filter(|_| !o.inline.is_empty()) else {
+            return build_email_object(o, ident, mailbox, draft, &self.username);
+        };
+        // An extracted MIME blob can be tied to the email that held it. The
+        // composer, especially a restored slot, can still carry the blob ID of
+        // an earlier draft that a successful save has since retired.
+        let saved = self.get_all("Email/get", &self.account, &[json!(id)], Some(&json!(["attachments"])))?;
+        let mut outgoing = o.clone();
+        let parts = saved.first().and_then(|m| m["attachments"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
+        for (cid, image) in &mut outgoing.inline {
+            if let Some(blob) = parts.iter().find_map(|part| {
+                let stored_cid = part["cid"].as_str()?.trim_matches(['<', '>']);
+                let stored_blob = part["blobId"].as_str().filter(|blob| !blob.is_empty())?;
+                (stored_cid == cid && part["type"].as_str() == Some(image.mime.as_str())
+                    && (image.size == 0 || part["size"].as_u64() == Some(image.size as u64))).then_some(stored_blob)
+            }) {
+                image.blob_id = blob.to_string();
+            }
+        }
+        build_email_object(&outgoing, ident, mailbox, draft, &self.username)
     }
 
     /// The identity a message goes out through. With a From override (Bulwark
@@ -1495,19 +1514,25 @@ impl Client {
             let kw = if o.forwarding { "$forwarded" } else { "$answered" };
             calls.push(json!(["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]));
         }
-        let r = self.call(Value::Array(calls))?;
-        let draft_copy = created_id(&r[0][1], "d")?;
-        let failure = &r[1][1]["notCreated"]["s"];
+        let r = self.request(Value::Array(calls))?;
+        // If creating the copy fails, a later submission reference to it can
+        // also fail. Report the MIME creation error that caused both failures.
+        let draft_response = r.first().ok_or("The server did not answer the draft request.")?;
+        if draft_response[0] == "error" { return Err(method_error(&draft_response[1])); }
+        let draft_copy = created_id(&draft_response[1], "d")?;
+        let submit_response = r.get(1).ok_or("The server did not answer the send request.")?;
+        if submit_response[0] == "error" { return Err(method_error(&submit_response[1])); }
+        let failure = &submit_response[1]["notCreated"]["s"];
         if let Some(limit) = rejected_hold_limit(failure) {
             self.hold_limit.fetch_min(limit, std::sync::atomic::Ordering::Relaxed);
             return Err(hold_limit_error(limit));
         }
-        let sid = match created_id(&r[1][1], "s") {
+        let sid = match created_id(&submit_response[1], "s") {
             Ok(sid) => sid,
             // a server that only takes the identity's own address as MAIL FROM (RFC 8621
             // §7.5 forbiddenMailFrom; Stalwart answers forbiddenFrom): the copy in Drafts is
             // submitted once more with the identity's address (Bulwark sendEmail)
-            Err(_) if mail_from_refused(&r[1][1]["notCreated"]["s"]) && !mail_from.eq_ignore_ascii_case(&identity_mail_from) => {
+            Err(_) if mail_from_refused(failure) && !mail_from.eq_ignore_ascii_case(&identity_mail_from) => {
                 let r2 = self.call(json!([["EmailSubmission/set", {
                     "accountId": sub_acc,
                     "create": {"s": submission(&draft_copy, &identity_mail_from)},
@@ -1775,6 +1800,12 @@ pub struct Outgoing {
     /// The chosen identity's id: two identities may share one address ("Alice Test" and "Alice
     /// Sales"), and the address alone would always pick the first.
     pub identity_id: Option<String>,
+}
+
+/// One MIME part per CID, even if multiple body images refer to it.
+pub(crate) fn unique_inline(parts: impl Iterator<Item = (String, Attachment)>) -> Vec<(String, Attachment)> {
+    let mut seen = std::collections::HashSet::new();
+    parts.filter(|(cid, _)| seen.insert(cid.clone())).collect()
 }
 
 /// The Email/set create object for a message (a draft or a message to send).

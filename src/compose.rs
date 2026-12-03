@@ -736,7 +736,7 @@ pub fn composer_draft(m: &Value) -> bool {
         && b.runs.iter().all(|run| run.marks.is_plain());
     // Historical mdmail reply drafts keep their original quote island intact. The exact
     // exporter wrapper and plain text around it are required, including when the quote has CIDs.
-    if html.starts_with(rte::html::WRAP_OPEN) && rte::html::is_own_quote(&html)
+    if rte::html::plain_quote_draft(&html)
         && blocks.iter().any(|b| matches!(b.kind, Kind::Quoted { .. }))
         && blocks.iter().all(|b| plain(b) || matches!(b.kind, Kind::Quoted { .. })) {
         return true;
@@ -775,8 +775,9 @@ fn quoted_inline_of(doc: &Doc, inline: &[(String, Attachment)]) -> Vec<(String, 
 /// The inline images a message goes out with: those of the editor that have an uploaded blob, then
 /// the kept inline parts of a quoted original. Images still uploading have no blob and are left out.
 fn outgoing_inline(images: Vec<(String, Option<String>, String, String, usize)>, quoted: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
-    images.into_iter().filter_map(|(cid, blob, mime, name, size)| Some((cid, Attachment { blob_id: blob?, name, mime, size })))
-        .chain(quoted.iter().cloned()).collect()
+    let uploaded = images.into_iter().filter_map(|(cid, blob, mime, name, size)|
+        Some((cid, Attachment { blob_id: blob?, name, mime, size })));
+    crate::jmap::unique_inline(uploaded.chain(quoted.iter().cloned()))
 }
 
 /// Importance takes precedence when a producer sets both headers (Outlook and mdmail).

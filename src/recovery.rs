@@ -110,10 +110,11 @@ impl Entry {
     /// What a save of a recovered draft sends.
     pub fn to_outgoing(&self) -> Outgoing {
         let (doc, quoted, complete) = self.document();
-        let inline = doc.blocks.iter().filter_map(|b| {
+        let images = doc.blocks.iter().filter_map(|b| {
             let crate::rte::model::Kind::Image(i) = &b.kind else { return None };
             Some((i.cid.clone()?, Attachment { blob_id: i.blob_id.clone()?, name: i.name.clone(), mime: i.mime.clone(), size: i.size }))
-        }).chain(quoted).collect();
+        });
+        let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
             html: self.html.as_ref().filter(|_| complete)
                 .map(|_| crate::rte::strip_image_markers(&crate::rte::html::export(&doc)).into_owned()),

@@ -75,6 +75,8 @@ impl Spelling {
 
     pub fn invalidate(&mut self) { self.view = None; self.marks.clear(); }
 
+    pub fn pending(&self) -> bool { !self.matches(&self.checked) }
+
     pub fn issues(&self) -> &[Range<usize>] {
         if self.matches(&self.checked) { &self.checked.issues } else { &[] }
     }
@@ -125,8 +127,8 @@ fn collect(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usi
         let steps = ((right - left) / (2.0 * px)).ceil().max(1.0) as usize;
         let point = |i: usize| (left + (right - left) * i as f32 / steps as f32, y + (i % 2) as f32 * 1.5 * px);
         let mut path: Vec<_> = (0..=steps).map(point).collect();
-        path.extend((0..=steps).rev().map(|i| { let (x, y) = point(i); (x, y + px) }));
-        let underline = Rect::new(left, y, right - left, 3.0 * px);
+        path.extend((0..=steps).rev().map(|i| { let (x, y) = point(i); (x, y + 1.6 * px) }));
+        let underline = Rect::new(left, y, right - left, 3.2 * px);
         out.push(Mark { issue: first, rect, underline, path });
     }
 }

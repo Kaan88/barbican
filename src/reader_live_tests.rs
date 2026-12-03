@@ -136,10 +136,14 @@ fn live_composer_parity() {
         .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).unwrap();
     assert_eq!(alice.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
     let mut invalid = restored.clone();
+    invalid.inline[0].0 = "new-missing-image@barbican.test".into();
     invalid.inline[0].1.blob_id = "invalid-blob-id".into();
+    invalid.html = invalid.html.map(|html| html.replace(&cid, &invalid.inline[0].0));
+    invalid.replaces_draft = Some(restored_id.clone());
     assert!(alice.save_draft(&invalid, Some(&restored_id)).is_err());
     assert!(matching(&alice, &tag).iter().any(|m| m["id"] == restored_id));
     edited.replaces_draft = Some(restored_id);
+    edited.hold_seconds = 5;
     eprintln!("PASS terminated editor child, restored CID draft with identical image bytes; failed replacement left it intact.");
     alice.send_message(&edited).expect("send the tagged test message");
     let mut received = None;

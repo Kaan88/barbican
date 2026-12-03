@@ -438,7 +438,16 @@ impl Shell {
                 let c = client.clone();
                 std::thread::spawn(move || {
                     let src = crate::chips::fetch_sources(&c);
-                    post::hop(move |sh, _cx| { if sh.is_live(&c) { let src = Rc::new(src); sh.cal_sources_arrived(&src); sh.comp.rcpt = Some(src); } });
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        let src = Rc::new(src);
+                        sh.cal_sources_arrived(&src);
+                        sh.comp.rcpt = Some(src);
+                        if sh.focus.focused() == Some(Fid::Comp(CPart::Body)) {
+                            sh.refresh_composer_mentions();
+                            cx.request_redraw_all();
+                        }
+                    });
                 });
             }
             Session::Demo { .. } => self.comp.rcpt = Some(Rc::new(demo::recipients())),
@@ -469,7 +478,7 @@ impl Shell {
                         if !sh.is_live(&c) { return; }
                         sh.comp.mention_directory_loading = false;
                         sh.comp.mention_directory = result.ok();
-                        if sh.composer.as_ref().is_some_and(|k| k.mention.is_some()) {
+                        if sh.focus.focused() == Some(Fid::Comp(CPart::Body)) {
                             sh.refresh_composer_mentions();
                             cx.request_redraw_all();
                         }
@@ -1182,19 +1191,25 @@ impl Shell {
 
     fn composer_spell_menu(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
         use composer::SpellAction;
-        let Some((range, word)) = self.composer.as_ref().and_then(|c| c.spelling_at(x, y)) else { return false };
+        let Some(composer) = self.composer.as_mut() else { return false };
+        let Some((range, word)) = composer.spelling_at(x, y) else { return false };
+        let area = composer.body_area(&self.m, cx.scale());
+        if let Some(gfx) = cx.gfx() {
+            // Keep the text area's right-click selection and paste position.
+            composer.body.secondary_press(gfx, area, (x, y));
+            composer.body.close_menu();
+            composer.spelling.invalidate();
+        }
         let item = |action, label: &str| Item::new(Pick::Spelling(range.clone(), word.clone(), action), menu::escape_access(label)).into();
         let mut items: Vec<MarkedItem<Pick>> = crate::rte::spell::suggestions(&word).into_iter()
             .take(6).map(|s| item(SpellAction::Replace(s.clone()), &s)).collect();
         items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
-        if let Some(c) = self.composer.as_ref() {
-            items.extend(c.body.context_menu().into_iter().enumerate().map(|(i, row)| {
-                let mut item = Item::new(Pick::Spelling(range.clone(), word.clone(), SpellAction::Edit(row.id)), row.label)
-                    .enabled(row.enabled);
-                item.separator_before = i == 0 || row.separator_before;
-                item.into()
-            }));
-        }
+        items.extend(composer.body.context_menu().into_iter().enumerate().map(|(i, row)| {
+            let mut item = Item::new(Pick::Spelling(range.clone(), word.clone(), SpellAction::Edit(row.id)), row.label)
+                .enabled(row.enabled);
+            item.separator_before = i == 0 || row.separator_before;
+            item.into()
+        }));
         let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
         m.set_high_contrast(cx.high_contrast());
         self.menu = Some(m.into());
@@ -1218,6 +1233,7 @@ impl Shell {
             SpellAction::Edit(action) => {
                 use mdshared_ui::textarea::MenuAction;
                 let changed = c.body.apply_menu(action);
+                if changed { c.spelling.invalidate(); }
                 if changed && !matches!(action, MenuAction::Copy | MenuAction::SelectAll) {
                     c.body_dirty = true;
                     c.track_quote();
