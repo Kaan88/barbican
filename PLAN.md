@@ -229,6 +229,17 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   fallback with CLI session persistence off. Explicit executables require approval, and the
   loopback token is passed in the bridge environment. The merge of origin/main at 64a2952
   keeps the rule editor, WebView2 environment cleanup, and the original row id for assistant replies.
+- Windows verification passed 2,031 unit tests and two integration tests. The default run
+  skipped 21 tests. The new loopback fixture was run separately and passed. Alice's vacation
+  reply was restored and the test message was deleted. Bob's rules were removed, including the
+  concurrent change used to test stale approval. Automatic Bcc was refused, and opening the
+  receipt-eligible fixture generated no receipt. The throwaway profile verified setting
+  changes and memory deletion.
+- The release build emitted zero warnings. All 12 chat and approval mockshot probes passed in
+  light and dark from the delivered mdmail-ai2.exe. The window stayed in the background.
+  The report and images are in review/img/v32-ai/round2. Claude verification used recorded
+  streams, fake executables and an isolated home. No live provider or installed Claude CLI
+  was used for this round.
 
 ## Slint removal
 

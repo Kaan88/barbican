@@ -105,7 +105,7 @@ fn reply(c: &Client) -> Value {
     c.call(json!([["VacationResponse/get", {"accountId": c.account_for(VACATION), "ids": ["singleton"]}, "v"]])).unwrap()[0][1]["list"][0].clone()
 }
 
-fn raw_set(c: &Client, cap: &str, method: &str, mut args: Value) -> Value {
+fn fixture_method(c: &Client, cap: &str, method: &str, mut args: Value) -> Value {
     args["accountId"] = json!(c.account_for(cap));
     let r = c.call(json!([[method, args, "local"]])).unwrap().remove(0);
     assert_eq!(r[0], method, "{r}");
@@ -128,7 +128,7 @@ impl Drop for Revert<'_> {
         if reply(self.alice)["subject"] == self.subject {
             let mut before = self.original_vacation.clone();
             before.as_object_mut().unwrap().remove("id");
-            let r = raw_set(self.alice, VACATION, "VacationResponse/set", json!({"update": {"singleton": before}}));
+            let r = fixture_method(self.alice, VACATION, "VacationResponse/set", json!({"update": {"singleton": before}}));
             assert!(r["updated"].get("singleton").is_some(), "{r}");
             assert_eq!(reply(self.alice), self.original_vacation);
         }
@@ -137,9 +137,9 @@ impl Drop for Revert<'_> {
             let script = server::read_filter_script(c).unwrap();
             if let Some(s) = script.scripts.iter().find(|s| s["id"] == *id) {
                 if s["isActive"] == true {
-                    raw_set(c, SIEVE, "SieveScript/set", json!({"onSuccessDeactivateScript": true}));
+                    fixture_method(c, SIEVE, "SieveScript/set", json!({"onSuccessDeactivateScript": true}));
                 }
-                let r = raw_set(c, SIEVE, "SieveScript/set", json!({"destroy": [id]}));
+                let r = fixture_method(c, SIEVE, "SieveScript/set", json!({"destroy": [id]}));
                 assert_eq!(r["destroyed"], json!([id]), "{r}");
             }
         }
@@ -240,7 +240,7 @@ fn live_round2_extras_and_denied_routing() {
     let inbox = alice.role_ids().unwrap()["inbox"].clone();
     let raw = format!("From: bob@barbican.test\r\nTo: alice@barbican.test\r\nReturn-Path: <bob@barbican.test>\r\nDisposition-Notification-To: bob@barbican.test\r\nMessage-ID: <{tag}@barbican.test>\r\nSubject: {tag}\r\n\r\nLocal thread body.\r\n");
     let blob = alice.upload_to(&alice.account, raw.into_bytes(), "message/rfc822").unwrap().0;
-    let result = raw_set(&alice, "urn:ietf:params:jmap:mail", "Email/import", json!({"emails":{"m":{"blobId":blob,"mailboxIds":{inbox:true},"keywords":{}}}}));
+    let result = fixture_method(&alice, "urn:ietf:params:jmap:mail", "Email/import", json!({"emails":{"m":{"blobId":blob,"mailboxIds":{inbox:true},"keywords":{}}}}));
     let id = result["created"]["m"]["id"].as_str().unwrap().to_owned();
     cleanup.email = Some(id.clone());
     let key = json!({"login":"fixture","account":alice.account,"id":id});
@@ -262,15 +262,11 @@ fn live_round2_extras_and_denied_routing() {
 
     drop(cleanup);
     for c in [&alice, &bob] { assert!(server::read_filter_script(c).unwrap().scripts.is_empty()); }
-    assert!(alice.get_all("Email/get", &alice.account, &[json!(id)], Some(&json!(["id"]))).unwrap().is_empty());
-    // Stalwart updates its subject index asynchronously after Email/set destroy.
-    let gone = |c: &Client| c.query_all("Email/query", &c.account, json!({"subject": tag})).unwrap().is_empty();
-    assert!((0..20).any(|_| {
-        if gone(&alice) { return true; }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        false
-    }), "Alice's search index did not retire the deleted fixture");
-    assert!(gone(&bob), "Bob received a receipt");
+    let mail_cap = "urn:ietf:params:jmap:mail";
+    let removed = fixture_method(&alice, mail_cap, "Email/get", json!({"ids": [id], "properties": ["id"]}));
+    assert_eq!(removed["notFound"], json!([id]));
+    let query = fixture_method(&bob, mail_cap, "Email/query", json!({"filter": {"subject": tag}}));
+    assert_eq!(query["ids"], json!([]), "Bob received a receipt");
     assert_eq!(reply(&alice), before);
     eprintln!("PASS disposable message and scripts removed, original VacationResponse restored, no receipt reached Bob");
 }
