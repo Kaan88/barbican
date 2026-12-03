@@ -1,6 +1,6 @@
 //! Raw JMAP and window navigation tools (5.10–5.11).
 use super::mail::{self, str_arg, str_list_arg, BlobText, Login, Target};
-use super::{cap, json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, MAX_RESULT};
+use super::{json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, MAX_RESULT};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ pub(super) fn tools() -> Vec<Tool> {
             obj(json!({"account": account(), "blobId": p(), "accountId": p(), "type": p()}), &["blobId"]), download),
         Tool {
             risk: RiskOf::Fixed(Risk::Confirm), describe: Some(describe_upload),
-            details: Some(|a| Some(cap(str_arg(a, "text"), 4000))), timeout_ms: Some(90_000),
+            details: Some(|a| a["text"].as_str().map(str::to_owned)), timeout_ms: Some(90_000),
             ..read("jmap_upload", "Upload text as a JMAP blob and get its blobId for a later request.",
                 obj(json!({"account": account(), "text": p(), "type": p(), "accountId": p()}), &["text"]), upload)
         },
@@ -297,7 +297,7 @@ fn describe_upload(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
 fn upload(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = pinned(a, ctx)?;
     let typ = mime(a, "text/plain");
-    let data = str_arg(a, "text").as_bytes().to_vec();
+    let data = a["text"].as_str().ok_or("The reviewed upload is missing.")?.as_bytes().to_vec();
     let (blob, size) = t.send(ctx, true, || t.client.upload_to(&t.account, data, typ))?;
     Ok(Outcome::ok(pretty(&json!({"accountId": t.account, "blobId": blob, "type": typ, "size": size}))))
 }

@@ -184,12 +184,7 @@ impl Mail for AppMail {
         let mut result = Err(tools::LOGGED_OUT.into());
         settings::with_live(|s| {
             if !self.active() { return; }
-            if json!(s.flag(key)) != *old {
-                result = Err("The setting changed after the approval card was prepared.".into());
-                return;
-            }
-            s.set(key, new.clone(), &mut crate::ai::Config::default());
-            result = Ok(());
+            result = s.set_assistant_flag(key, old, new);
         });
         if result.is_ok() {
             let (key, generation) = (key.to_owned(), self.generation);
@@ -292,7 +287,7 @@ impl tools::Host for UiHost {
                 return Err("Close or park the composer to show that message.".into());
             }
             sh.ai.open = false;
-            sh.open_message_with_policy(cx, &id, false, false);
+            sh.open_message_with_policy(cx, &id, false, crate::reader::ASSISTANT_AUTO_RECEIPT);
             Ok(())
         })
     }

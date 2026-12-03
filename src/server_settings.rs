@@ -629,7 +629,12 @@ impl FilterScript {
 }
 
 pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
+    read_filter_script_guarded(c, &|_| Ok(()))
+}
+
+pub(crate) fn read_filter_script_guarded(c: &Client, check: &dyn Fn(bool) -> Result<(), String>) -> Result<FilterScript, String> {
     let acc = c.account_for(SIEVE_CAP);
+    check(false)?;
     let r = c.call(json!([["SieveScript/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "blobId", "isActive"]}, "s"]]))?;
     let reply = r.first().ok_or("The server did not return its rules.")?;
     if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
@@ -638,6 +643,7 @@ pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
     let text = match crate::vacation::target_script(&scripts) {
         Some(active) => {
             let blob = active["blobId"].as_str().ok_or("The server did not return the script contents.")?;
+            check(false)?;
             String::from_utf8(c.download_from(&acc, blob, "script.sieve", "application/sieve")?)
                 .map_err(|_| "The script is not UTF-8.")?
         }

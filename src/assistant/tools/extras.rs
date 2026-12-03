@@ -6,8 +6,7 @@ use serde_json::{json, Value};
 
 const SIEVE: &str = "urn:ietf:params:jmap:sieve";
 const VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
-const TOGGLES: [&str; 7] = ["groupListByDate", "showPreview", "showTagChips", "showAttachmentChips",
-    "showVerificationCodes", "tintListRowsByTag", "showAccountDot"];
+use crate::settings::ASSISTANT_TOGGLES;
 
 pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
@@ -45,7 +44,7 @@ pub(super) fn tools() -> Vec<Tool> {
         write("remove_filter_rule", "Remove a filter rule by id or unambiguous name from list_filters.",
             obj(json!({"id": p(), "name": p()}), &[]), confirm, prepare_remove, save_filter),
         write("change_setting", "Change a display preference that appears in Settings.",
-            obj(json!({"key": {"type": "string", "enum": TOGGLES}, "value": bool_("")}), &["key", "value"]),
+            obj(json!({"key": {"type": "string", "enum": ASSISTANT_TOGGLES}, "value": bool_("")}), &["key", "value"]),
             change, prepare_setting, change_setting),
         write("remember", "Save one short note for this account to be sent with later chats.",
             obj(json!({"note": {"type": "string", "maxLength": super::super::memory::MAX_NOTE}}), &["note"]),
@@ -63,7 +62,7 @@ fn describe_account(t: &Target) -> String { mail::account_name(&t.client, &t.acc
 
 fn list_filters(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = active(ctx, SIEVE)?;
-    let script = t.send(ctx, false, || server::read_filter_script(&t.client))?;
+    let script = t.guarded(ctx, |check| server::read_filter_script_guarded(&t.client, check))?;
     let parsed = sieve::parse(&script.text);
     let list = parsed.metadata["rules"].as_array().into_iter().flatten().map(|r| json!({
         "id": r["id"], "name": r["name"], "enabled": r["enabled"], "summary": rules::summary(r)
@@ -82,7 +81,7 @@ fn prepare_remove(a: &mut Value, ctx: &Ctx) -> Result<String, String> { prepare_
 fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String> {
     let t = active(ctx, SIEVE)?;
     if records::is_read_only(&t) { return Err("This account is read-only.".into()); }
-    let script = t.send(ctx, false, || server::read_filter_script(&t.client))?;
+    let script = t.guarded(ctx, |check| server::read_filter_script_guarded(&t.client, check))?;
     let parsed = sieve::parse(&script.text);
     if parsed.locked { return Err("The script was edited by hand. Open the Settings script editor to change it.".into()); }
     let mut list = parsed.metadata["rules"].as_array().cloned().unwrap_or_default();
@@ -157,13 +156,14 @@ fn sieve_diff(old: &str, new: &str) -> String {
 fn save_filter(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = records::approved(ctx, SIEVE, &a["_target"])?;
     let edit = &a["_script"];
+    let before = edit["before"].as_str().ok_or("The reviewed script is unavailable.")?;
+    let after = edit["after"].as_str().ok_or("The proposed script is unavailable.")?;
     vacation::serialized(&t.client, || t.guarded(ctx, |check| {
-        check(false)?;
-        let script = server::read_filter_script(&t.client)?;
-        if script.state != str_arg(edit, "state") || script.text != str_arg(edit, "before") {
+        let script = server::read_filter_script_guarded(&t.client, check)?;
+        if script.state != str_arg(edit, "state") || script.text != before {
             return Err("The Sieve script changed after approval. Review the rule again.".into());
         }
-        script.commit_rules(&t.client, str_arg(edit, "after"), check)?;
+        script.commit_rules(&t.client, after, check)?;
         Ok(())
     }))?;
     Ok(Outcome::ok(show(&json!({"id": edit["rule"], "saved": true, "added": edit["add"]}))))
@@ -178,7 +178,7 @@ fn vacation_response(t: &Target, ctx: &Ctx) -> Result<(Value, Value), String> {
 
 fn vacation_filters(t: &Target, ctx: &Ctx) -> Result<Option<server::FilterScript>, String> {
     if !t.client.has(SIEVE) { return Ok(None); }
-    let script = t.send(ctx, false, || server::read_filter_script(&t.client))?;
+    let script = t.guarded(ctx, |check| server::read_filter_script_guarded(&t.client, check))?;
     Ok(Some(script))
 }
 
@@ -189,9 +189,10 @@ fn filters(t: &Target, script: Option<&server::FilterScript>) -> vacation::Filte
 }
 
 fn vacation_view(reply: &Value, audience: Option<&Value>, forward: Option<&Value>, enabled: bool) -> Value {
+    let domains = audience.and_then(|a| a.get("domains"));
     let audience = match vacation::audience_choice(audience) { 1 => "internal", 2 => "external", _ => "everyone" };
     json!({"enabled": enabled, "subject": reply["subject"], "body": reply["textBody"], "htmlBody": reply["htmlBody"],
-        "from_date": reply["fromDate"], "to_date": reply["toDate"], "audience": audience, "forward": forward})
+        "from_date": reply["fromDate"], "to_date": reply["toDate"], "audience": audience, "audienceDomains": domains, "forward": forward})
 }
 
 fn get_vacation(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -240,7 +241,13 @@ fn prepare_vacation(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         if let Some(v) = a.get(arg) {
             let date = match v {
                 Value::Null => None,
-                Value::String(s) => vacation::parse_moment(s, vacation::user_tz()).map_err(|()| "Give an ISO 8601 date or time.")?,
+                Value::String(s) => {
+                    let parsed = match vacation::moment_instant(s) {
+                        Some(date) => Some(date),
+                        None => vacation::parse_moment_dt(s, vacation::user_tz()).map_err(|()| "Give an ISO 8601 date or time.")?,
+                    };
+                    parsed.map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                }
                 _ => return Err("Give a date, time, or null.".into()),
             };
             patch.insert(key.into(), json!(date));
@@ -252,7 +259,8 @@ fn prepare_vacation(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if from.and_then(vacation::moment_instant).zip(until.and_then(vacation::moment_instant)).is_some_and(|(f, u)| f >= u) {
         return Err("The reply must end after it starts.".into());
     }
-    vacation::check_message(enabled, str_arg(&after, "subject"), str_arg(&after, "textBody"), after["htmlBody"].as_str())?;
+    vacation::check_message(enabled, after["subject"].as_str().unwrap_or_default(),
+        after["textBody"].as_str().unwrap_or_default(), after["htmlBody"].as_str())?;
     let audience = choice(a, &t, ctx, &f)?;
     let forward = match a.get("forward") {
         None => f.forward.clone(),
@@ -305,9 +313,9 @@ fn set_vacation(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
                 forward: Some(p.get("forward").filter(|v| !v.is_null()).cloned()),
                 audience: Some(p.get("audience").filter(|v| !v.is_null()).cloned()), from: p["from"].as_str(), until: p["until"].as_str() };
             let result = t.guarded(ctx, |check| {
-                check(false)?;
-                let fresh = server::read_filter_script(&t.client)?;
-                if fresh.text != script.text { return Err("The filter script changed at the server.".into()); }
+                let fresh = server::read_filter_script_guarded(&t.client, check)?;
+                let target_id = |s: &server::FilterScript| vacation::target_script(&s.scripts).map(|v| v["id"].clone());
+                if fresh.text != script.text || target_id(&fresh) != target_id(&script) { return Err("The filter script changed at the server.".into()); }
                 if !reply_wrote && fresh.state != script.state { return Err("The filter script changed at the server.".into()); }
                 let plan = vacation::plan_sync(&req, &fresh.scripts, Some(&fresh.text), &fresh.extensions)?;
                 fresh.commit_vacation(&t.client, plan, check)
@@ -320,7 +328,7 @@ fn set_vacation(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 
 fn prepare_setting(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let key = str_arg(a, "key").to_owned();
-    if !TOGGLES.contains(&key.as_str()) || !a["value"].is_boolean() {
+    if !ASSISTANT_TOGGLES.contains(&key.as_str()) || !a["value"].is_boolean() {
         return Err("Choose a listed display setting and give a boolean value.".into());
     }
     let old = ctx.mail.setting(&key)?;
@@ -350,3 +358,7 @@ fn remember(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     ctx.mail.remember(str_arg(a, "_details"))?;
     Ok(Outcome::ok("Saved in Settings under Assistant memory."))
 }
+
+#[cfg(test)]
+#[path = "extras_tests.rs"]
+mod tests;

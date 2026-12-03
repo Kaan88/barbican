@@ -202,10 +202,9 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   Account changes and Stop cancel pending approvals. The window uses only connected sessions,
   and the open-message tool does not automatically mark the message as read. Showing folders
   and opening a composer require the matching account to be active.
-- Removed the dead legacy reader prompts, agent loop and on-disk chat writer. Owner decisions
-  for review: omit the extra thread/vacation/filter/settings and remember tools, leave any
-  existing memory notes on disk without sending them, and keep new mdmail chat history in memory.
-  The existing show/hide preference stays in Settings.
+- Removed the dead legacy reader prompts, agent loop and on-disk chat writer. The first pass
+  deferred the extra tools and existing memory notes to the owner. The follow-up below records
+  those decisions. The existing show/hide preference stays in Settings.
 - Local Stalwart accepted and round-tripped a disposable folder, unsent draft, contact, group,
   event and completed task in Alice's fixture. All six were removed. No live submission was made.
 - Final Windows tests passed 1,986 unit tests and two integration tests, with 11 ignored.
@@ -228,7 +227,8 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   the chat, switching accounts, and quitting remove the working directory and its exact
   transcript directory. If the project path cannot be identified safely, runs use transcript
   fallback with CLI session persistence off. Explicit executables require approval, and the
-  loopback token is passed in the bridge environment.
+  loopback token is passed in the bridge environment. The merge of origin/main at 64a2952
+  keeps the rule editor, WebView2 environment cleanup, and the original row id for assistant replies.
 
 ## Slint removal
 

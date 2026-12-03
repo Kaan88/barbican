@@ -471,6 +471,9 @@ pub const ROW_DEFAULTS: [(&str, bool); 2] = [
     ("calendarLimitHours", false),
 ];
 
+pub(crate) const ASSISTANT_TOGGLES: [&str; 6] = ["groupListByDate", "showPreview", "showTagChips",
+    "showAttachmentChips", "showVerificationCodes", "tintListRowsByTag"];
+
 /// The default a toggle row shows and its readers use: [`ROW_DEFAULTS`], else the schema's.
 pub fn default_bool(key: &str) -> bool {
     if let Some((_, v)) = ROW_DEFAULTS.iter().find(|d| d.0 == key) { return *v; }
@@ -1308,6 +1311,18 @@ impl Settings {
     }
 
     /// Apply a change. Desktop keys go to the assistant/reader config, others to prefs.json.
+    pub(crate) fn set_assistant_flag(&mut self, key: &str, before: &Value, after: &Value) -> Result<(), String> {
+        if !ASSISTANT_TOGGLES.contains(&key) || !after.is_boolean() {
+            return Err("The assistant can only change a listed display setting.".into());
+        }
+        if json!(self.flag(key)) != *before {
+            return Err("The setting changed after the approval card was prepared.".into());
+        }
+        if unsaved_session() { return Err("Settings are currently read-only.".into()); }
+        self.set(key, after.clone(), &mut Config::default());
+        Ok(())
+    }
+
     pub fn set(&mut self, key: &str, value: Value, cfg: &mut Config) {
         match key {
             "ai.provider" => {

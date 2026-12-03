@@ -441,6 +441,9 @@ pub struct Followup {
     pub files: bool,
 }
 
+/// Assistant navigation exposes a receipt for manual review, without an automatic send.
+pub(crate) const ASSISTANT_AUTO_RECEIPT: bool = false;
+
 /// The open message is shown: work out its banners and what loads in the background.
 pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot, may_send_receipt: bool) -> Followup {
     let headers = m["headers"].as_array().cloned().unwrap_or_default();

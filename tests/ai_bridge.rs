@@ -5,11 +5,30 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+fn bridge() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mdmail"));
+    cmd.env("MDMAIL_PROFILE", "test-ai-bridge").env_remove("MDMAIL_MCP_TOKEN")
+        .env("MDMAIL_DEMO", "mockups").env("MDMAIL_AUTOMATION", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
 #[test]
 fn bridge_subcommand_speaks_json_rpc_on_piped_stdio() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let token = "af".repeat(24);
+    listener.set_nonblocking(true).unwrap();
+    // Refuse before opening a socket, including when the old argument supplies the token.
+    for args in [vec!["--ai-mcp-bridge", &port], vec!["--ai-mcp-bridge", &port, &token]] {
+        let result = bridge().args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(!result.status.success());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
     // The mock listener verifies the wire protocol's token. Unit tests exercise the real
     // in-process server's authentication and tool gating.
     let expected = token.clone();
@@ -32,16 +51,8 @@ fn bridge_subcommand_speaks_json_rpc_on_piped_stdio() {
         assert_eq!(v["rpc"]["method"], "tools/list");
         writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}})).unwrap();
     });
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mdmail"));
-    cmd.env("MDMAIL_PROFILE", "test-ai-bridge")
-        .env("MDMAIL_DEMO", "mockups").env("MDMAIL_AUTOMATION", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd.args(["--ai-mcp-bridge", &port, &token]).stdin(Stdio::piped())
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = bridge().args(["--ai-mcp-bridge", &port]).env("MDMAIL_MCP_TOKEN", &token)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
     ready.join().unwrap();
     let response = child.wait_with_output().unwrap();

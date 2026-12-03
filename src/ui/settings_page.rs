@@ -1242,6 +1242,31 @@ const METER_W: f32 = 220.0;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn assistant_memory_rows_show_the_active_accounts_note_and_delete_it() {
+        use crate::assistant::memory;
+        let store = memory::Store::profile();
+        let account = settings::Account { email: "memory-ui-alice@example.test".into(),
+            server: "https://memory-ui.example.test".into(), auth: "Test".into(), ..Default::default() };
+        let key = memory::account_key(&account.server, &account.email);
+        let other = memory::account_key(&account.server, "memory-ui-bob@example.test");
+        let note = "Use a short greeting.";
+        let hidden = "Use a longer greeting.";
+        store.add(&key, note).unwrap();
+        store.add(&other, hidden).unwrap();
+        let mut page = Page::new(true, account);
+        assert!(page.open_id("ai"));
+        let row = page.rows.iter().find(|r| r.kind == "memory-note").unwrap();
+        let action = row.key.clone();
+        assert_eq!(row.text, note);
+        assert!(!page.rows.iter().any(|r| r.text == hidden));
+        page.delete_memory(&action).unwrap();
+        assert!(store.notes(&key).unwrap().is_empty());
+        assert_eq!(store.notes(&other).unwrap(), [hidden]);
+        store.delete(&other, hidden).unwrap();
+    }
+
     use super::*;
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }

@@ -15,6 +15,9 @@ pub(crate) struct Store(PathBuf);
 impl Store {
     pub(crate) fn profile() -> Self { Self(crate::config_dir()) }
 
+    #[cfg(test)]
+    pub(crate) fn fixture(path: &Path) -> Self { Self(path.into()) }
+
     fn read(&self) -> io::Result<Map<String, Value>> {
         match fs::read(self.0.join(FILE)) {
             Ok(data) => Ok(serde_json::from_slice(&data)?),

@@ -209,7 +209,14 @@ fn project_path(cwd: &Path, home: &Path) -> Option<PathBuf> {
     }).collect();
     let nonce = cwd.parent()?.file_name()?.to_str()?;
     if !nonce.starts_with("mdmail-claude-") || !slug.ends_with(&format!("{nonce}-cwd")) { return None; }
-    Some(home.join(".claude").join("projects").join(slug))
+    let config = home.join(".claude");
+    let projects = config.join("projects");
+    for dir in [&config, &projects] {
+        if !plain_dir(dir) && !fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return None;
+        }
+    }
+    Some(projects.join(slug))
 }
 
 fn plain_dir(path: &Path) -> bool {
