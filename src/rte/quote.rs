@@ -158,23 +158,82 @@ fn floor(t: &str, mut i: usize) -> usize {
     i
 }
 
+fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
+    let qi = blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }))?;
+    let cite = matches!(blocks[qi].kind, Kind::Quoted { cite: true, .. });
+    let para = |i: usize| blocks[i].kind == Kind::Para && !blocks[i].signature;
+    let mut lead = qi;
+    if cite {
+        if qi > 0 && para(qi - 1) && is_attribution(&blocks[qi - 1].text()) { lead -= 1; }
+    } else if qi > 0 && para(qi - 1) && blocks[qi - 1].text().starts_with("From:") {
+        lead -= 1;
+        if qi > 1 && para(qi - 2) && blocks[qi - 2].text().starts_with("----------") { lead -= 1; }
+    }
+    Some((lead, qi))
+}
+
+/// Byte ranges of visible blocks on either side of the quote, in the same projection as lift.
+fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut append = |blocks: &[Block], index: usize, mut offset: usize| {
+        for (part, value) in html::text_parts(&Doc { blocks: blocks.to_vec() }) {
+            let end = offset + clean(&value).len();
+            if offset <= text.len() { out.push((index + part, offset..end.min(text.len()))); }
+            offset = end + 1;
+        }
+    };
+    if let Some((lead, quote)) = quote_blocks(&doc.blocks) {
+        append(&doc.blocks[..lead], 0, 0);
+        let tail = &doc.blocks[quote + 1..];
+        let len = clean(&blocks_text(tail)).trim_end_matches('\n').len();
+        append(tail, quote + 1, text.len().saturating_sub(len));
+    } else {
+        append(&doc.blocks, 0, 0);
+    }
+    out
+}
+
+pub(crate) fn signature_bytes(doc: &Doc, text: &str) -> Option<std::ops::Range<usize>> {
+    if !doc.blocks.iter().any(|block| block.signature) { return None; }
+    let mut blocks = visible_blocks(doc, text).into_iter().filter(|(i, _)| doc.blocks[*i].signature);
+    let (_, first) = blocks.next()?;
+    let end = blocks.last().map_or(first.end, |(_, part)| part.end);
+    Some(first.start..end)
+}
+
+pub(crate) fn mark_signature_bytes(doc: &mut Doc, projected: &Doc, text: &str, signature: std::ops::Range<usize>) {
+    for (i, part) in visible_blocks(projected, text) {
+        if part.start < signature.end && part.end > signature.start { doc.blocks[i].signature = true; }
+    }
+}
+
+/// Follow protected signature content through an ordinary edit of the text area.
+pub(crate) fn shift_signature(mut signature: std::ops::Range<usize>, edit: (usize, usize, usize)) -> std::ops::Range<usize> {
+    let (p, old_end, new_end) = edit;
+    signature.start = if p <= signature.start && signature.start < old_end { p } else { shift(signature.start, edit, true) };
+    signature.end = if p < signature.end && signature.end <= old_end { new_end } else { shift(signature.end, edit, false) };
+    signature
+}
+
 impl QuoteView {
+    pub(crate) fn snapshot_bytes(&self) -> usize {
+        let lead = self.origin.lead.iter().map(|line| line.len() + std::mem::size_of::<String>()).sum::<usize>();
+        let toggled = self.toggled.as_ref().map_or(0, |pair| {
+            std::mem::size_of::<(Snap, Snap)>() + pair.0.text.len() + pair.0.hidden.len()
+                + pair.1.text.len() + pair.1.hidden.len()
+        });
+        std::mem::size_of::<Self>() + lead + self.origin.html.len() + self.origin.text.len()
+            + self.hidden.len() + self.last.len() + toggled
+    }
+
     /// Takes the quote out of `doc`: the text for the text area (the quote folded away when
     /// the document has it folded) and the quote's view, if the document has one.
     pub fn lift(doc: &Doc) -> (String, Option<QuoteView>) {
         let blocks = &doc.blocks;
-        let Some(qi) = blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. })) else {
+        let Some((ls, qi)) = quote_blocks(blocks) else {
             return (html::to_text(doc), None);
         };
         let Kind::Quoted { html: qhtml, text: qtext, open, cite } = blocks[qi].kind.clone() else { unreachable!() };
-        let para = |i: usize| blocks[i].kind == Kind::Para;
-        let mut ls = qi;
-        if cite {
-            if qi > 0 && para(qi - 1) && is_attribution(&blocks[qi - 1].text()) { ls = qi - 1; }
-        } else if qi > 0 && para(qi - 1) && blocks[qi - 1].text().starts_with("From:") {
-            ls = qi - 1;
-            if qi > 1 && para(qi - 2) && blocks[qi - 2].text().starts_with("----------") { ls = qi - 2; }
-        }
         let origin = Origin { lead: blocks[ls..qi].iter().map(|b| clean(&b.text())).collect(), html: qhtml, text: clean(&qtext), cite };
         let a = blocks_text(&blocks[..ls]);
         let mut tail = &blocks[qi + 1..];

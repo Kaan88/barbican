@@ -92,8 +92,8 @@ pub(crate) fn js_string(v: &Value) -> String {
 
 /// `errorFrom(response)`: the error for a non-OK answer. If the body is JSON the message is
 /// `error.message`, else `message`, else `error`, else the body text; a non-string is
-/// JSON-stringified; cut to 500 characters; falling back to the status text or
-/// `Request failed`. The text is `"<status>: <message>"`.
+/// JSON-stringified, falling back to the status text or `Request failed`. The provider keeps
+/// the full error for retry decisions and redacts it before applying the display limit.
 pub fn error_from(status: u16, status_text: &str, body: &str) -> ProviderError {
     let mut message = Value::String(body.to_string());
     if let Ok(Value::Object(json)) = serde_json::from_str::<Value>(body) {
@@ -110,7 +110,6 @@ pub fn error_from(status: u16, status_text: &str, body: &str) -> ProviderError {
         other => other.to_string(),
     };
     let message = [message.as_str(), status_text].into_iter().find(|s| !s.is_empty()).unwrap_or("Request failed");
-    let message: String = message.chars().take(500).collect();
     ProviderError::http(status, format!("{status}: {message}"))
 }
 
@@ -168,7 +167,7 @@ mod tests {
     #[test]
     fn error_message_is_cut_to_500_characters() {
         let long = "é".repeat(600);
-        let m = msg(400, "", &long);
+        let m = super::super::http::display_error(error_from(400, "", &long), &super::super::redact::Redactor::new([])).message;
         assert_eq!(m.chars().count(), "400: ".len() + 500);
     }
 

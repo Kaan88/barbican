@@ -298,6 +298,7 @@ impl Shell {
             CPartTip::ImageNext => "Next inline image".into(),
             CPartTip::Templates => "Templates".into(),
             CPartTip::Proofread => "Proofread spelling".into(),
+            CPartTip::Ai => "AI writing help".into(),
             CPartTip::SpellingPrev => "Previous spelling issue".into(),
             CPartTip::SpellingNext => "Next spelling issue".into(),
             CPartTip::Classification => "Classification label".into(),

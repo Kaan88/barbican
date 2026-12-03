@@ -1,0 +1,30 @@
+mock = "settings-assistant"
+theme = "dark"
+demo = "mockups"
+steps = ["settings tab ai", "sleep 0.7", "settings rows ?? ai.test.openai"]
+
+[[probe]]
+id = "M15.page"
+pkg = "M15"
+kind = "color"
+at = [1190, 650]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "M15.services"
+pkg = "M15"
+kind = "present"
+rect = [330, 180, 1100, 680]
+token = "--popup"
+ctol = 3
+min = 1000
+
+[[probe]]
+id = "M15.save"
+pkg = "M15"
+kind = "present"
+rect = [309, 750, 404, 795]
+token = "--accent"
+ctol = 5
+min = 600

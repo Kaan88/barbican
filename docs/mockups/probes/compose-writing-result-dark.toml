@@ -1,0 +1,30 @@
+mock = "compose-writing"
+theme = "dark"
+demo = "mockups"
+steps = ["composer new Ada Fernwood <ada@example.com>", "composer set subject Updated plan", "composer set body Thanks for the plan. Could we meet Friday?", "sleep 0.3", "composer ai-menu", "sleep 0.3", "menu-pick AI writing help ?? submenu", "menu-pick Improve writing", "sleep 0.4", "click 937 393", "composer state ?? Friday works for me", "key Ctrl+Z", "composer state ?? Thanks for the plan. Could we meet Friday?", "composer ai-menu", "key Escape", "key Ctrl+Shift+Z", "composer state ?? Friday works for me", "key Ctrl+Z", "composer state ?? Thanks for the plan. Could we meet Friday?", "composer ai improve", "composer park ?? parked", "composer resume 0", 'composer state ?? "writing":false', "composer ai improve", "sleep 0.6"]
+
+[[probe]]
+id = "M14.popup"
+pkg = "M14"
+kind = "color"
+at = [1190, 151]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "M14.field"
+pkg = "M14"
+kind = "present"
+rect = [875, 182, 1220, 326]
+token = "--field"
+ctol = 3
+min = 1000
+
+[[probe]]
+id = "M14.action"
+pkg = "M14"
+kind = "present"
+rect = [880, 241, 1060, 414]
+token = "--accent"
+ctol = 5
+min = 500

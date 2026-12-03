@@ -2134,6 +2134,9 @@ impl Shell {
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::Classification(label) => return self.composer_classify(cx, label),
             Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
+            Pick::Writing(entry) => return self.open_writing(cx, entry, false),
+            Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
+            Pick::AssistantSettingsModel(i) => return self.choose_claude_settings_model(cx, i),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
@@ -3720,6 +3723,7 @@ impl App for Shell {
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
+        if self.writing_event(cx, &event) { self.after(cx); return; }
         if self.ai_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
@@ -4004,6 +4008,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == super::composer_writing::TIMER {
+            self.tick_writing(cx);
+            return;
+        }
         if name == files_view::FILES_CLEAR_TIMER {
             self.files_clear_timeout(cx);
             return;
@@ -4036,6 +4044,9 @@ impl App for Shell {
             return self.after(cx);
         }
         if self.picker_timer(cx, name) { return self.after(cx); }
+        if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
+            if popup.timer(cx, name) { return self.after(cx); }
+        }
         if self.panel_timer(cx, name) { return self.after(cx); }
         if self.ai_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
@@ -4228,6 +4239,7 @@ impl App for Shell {
         self.draw_overlays(cx, p);
         // the tag ticks as the messages have them now (a reopened Tag submenu included)
         self.sync_tag_rows();
+        self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)

@@ -133,6 +133,24 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
+## v32-aisettings — assistant setup and writing help
+
+- M15 replaces the legacy provider rows with the v2 provider slots in Settings. Save commits the form. Test buttons use the draft values with a 30-second deadline. Anthropic fetches and filters its model list, and Claude Code offers model suggestions and an optional executable path. Model visibility uses the same keys as the assistant menu. Provider keys stay in the profile keystore with their origin bindings. The existing account-scoped memory notes remain on this page.
+- M14 adds the composer's AI button and writing context-menu commands. The popup can draft, rewrite or translate using the selected service, shows plain streamed text and supports Stop, Retry, Copy and Replace. Replace checks the captured draft and uses the rich-text document. The composer restores formatting on Undo and Redo. Quotes, signatures and inline images mark protected boundaries for replacement.
+- The desktop Settings shell supplies the card layout and the existing multi-line editor for instructions and saved prompts. The toolkit could supply editable combo boxes, text-field suffix controls, checkboxes and colored action feedback in forms, and an anchored popover with keyboard focus and text input.
+
+- Windows verification passed 2,106 unit tests and two integration tests (36 ignored) with a warning-free release build. The writing popup and assistant settings passed 22 probes across eight light and dark background captures. The result probes open the writing context menu, replace the draft and undo the replacement. Provider checks use loopback HTTP and the fake Claude CLI.
+
+- Review fixes gate chat memory and the remember tool, preserve signed-off signature blocks, and tie rich-text snapshots to undo states. Parking or closing the composer discards its writing run. Drafts with inline images can be rewritten one selected passage at a time, so an image and the passages around it are kept.
+- Provider keys carry their keystore origin in memory and the form clears them when an address changes. Debug output hides key fields even while a Settings field is revealed.
+- `assistant::config::update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String>` migrates the legacy provider slot and credential before applying a v2 edit. The M13 Effort control can use this helper to avoid replacing the migrated setup.
+
+- Review verification passed 2,117 unit tests and two integration tests (36 ignored). All eight light and dark background screens passed 22 probes, including park and resume after a writing result. The release build emitted zero warnings. Fetch confirmed origin/main still at b97dd9c.
+
+- Signature blocks carry their boundary through saved drafts and recovery. AI Replace keeps that boundary with or without the separator and uses the HTML signature that was inserted. Copied inline images have a separate projection at every occurrence. Rich Undo snapshots have their own byte budget and follow the text area's reachable undo and redo states. The toolkit could expose a stable undo-step ID and notify the app when it trims history.
+- Reopened drafts require a selection unless they have a structural signature marker or a separator. A matching identity signature still protects the selected range. The composer follows the position returned by the editor's own Undo and Redo and seals typing when its menu opens or focus changes.
+- Display messages redact full keys of any length and prefixes of 16 characters or more before truncation. Fetched models drop IDs that contain a full key and mask full keys in display names. Assistant Settings saves user-typed model IDs as entered.
+
 ## v32-ai — assistant logic
 
 ### M7 — folder and compose tools

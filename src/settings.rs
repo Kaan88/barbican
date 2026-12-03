@@ -820,6 +820,7 @@ impl Settings {
     pub fn export(&self) -> Value {
         let desktop: Value = std::fs::read_to_string(crate::config_dir().join("settings.json")).ok()
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+        let desktop = crate::assistant::config::backup_value(desktop);
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
         for key in crate::folders::APPEARANCE_KEYS {
@@ -1131,21 +1132,7 @@ impl Settings {
                 out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
                 out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
-            "ai" => {
-                out.push(row("section", "", "AI service", "Nothing goes to the AI service until you ask the assistant something."));
-                out.push(select("ai.provider", "Service", "", &["OpenAI-compatible (OpenAI, Ollama, LM Studio, vLLM)", "Anthropic"], cfg.provider));
-                out.push(text("text", "ai.base", "API address", "Ends in /v1.", &cfg.base));
-                out.push(text("password", "ai.key", "API key", &format!("Kept in {}. Leave it empty for services such as Ollama that accept requests without a key.", crate::platform::keystore_name()), &cfg.key));
-                out.push(text("text", "ai.model", "Model", "Leave empty to use the default model.", &cfg.model));
-                out.push(toggle("ai.visible", "Show the AI assistant", "Open it from the message menu or with Ctrl+Shift+Y.", !cfg.hidden));
-                out.push(select("ai.actions", "Actions", "Ask me first shows each change for your approval. Automatic applies most changes right away. Sending and deleting always ask.", &["Off", "Ask me first", "Automatic"], cfg.actions));
-                out.push(row("section", "", "Standing instructions", "Added to every request, so the assistant knows how you like things done."));
-                out.push(text("textarea", "ai.instructions", "Your instructions", "For example: I am a teacher; keep my emails short and warm.", &cfg.instructions));
-                out.push(row("section", "", "Saved prompts", "One per line as Name: what to ask. Enter /name in the assistant to use one."));
-                out.push(text("textarea", "ai.prompts", "Prompts", "", &cfg.prompts));
-                out.push(row("section", "", "Translation", ""));
-                out.push(text("text", "ai.lang", "Translate into", "", &cfg.lang));
-            }
+            "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file(), &[false; 2])),
             // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
             "backup" => {
                 out.push(row("section", "", "Settings sync", ""));
@@ -1344,7 +1331,7 @@ impl Settings {
                 }
             }
             "ai.base" => cfg.edit_base(value.as_str().unwrap_or("")),
-            "ai.key" => cfg.key = value.as_str().unwrap_or("").trim().into(),
+            "ai.key" => cfg.set_key(value.as_str().unwrap_or("")),
             "ai.model" => {
                 let m = value.as_str().unwrap_or("").trim();
                 cfg.model = if m.is_empty() { crate::ai::DEFAULTS[cfg.provider as usize].1.into() } else { m.into() };

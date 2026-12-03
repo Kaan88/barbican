@@ -57,6 +57,24 @@ fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
     assert!(fallback.ends_with("follow-up"));
 }
 
+#[test]
+fn settings_tests_the_fake_cli_and_reports_its_version() {
+    let dir = claude::TestScratch::new();
+    std::fs::write(dir.path().join("ok.jsonl"), r#"{"type":"result","subtype":"success","result":"OK","is_error":false}"#).unwrap();
+    let mut settings = Settings {
+        claude_local: true,
+        claude_path: dir.fake_cli().to_string_lossy().into_owned(),
+        claude_model: "default".into(),
+        ..Default::default()
+    };
+    let check = crate::ui::assistant_settings::Check::Connection(Kind::Claude);
+    let mut progress = Vec::new();
+    let result = check.run(&mut settings, &Cancel::new(), &mut |m| progress.push(m));
+    assert_eq!(progress, ["Found test-cli 1.0. Asking default…"]);
+    assert_eq!(result, ("Works: test-cli 1.0, default said “OK”.".into(), true));
+    assert!(std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap().contains("Reply with the single word OK."));
+}
+
 #[cfg(windows)]
 #[test]
 fn stop_kills_the_fake_cli_and_its_child() {

@@ -12,6 +12,7 @@ use crate::ui::composer::{self, Composer, Fld, Part as CPart};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 use crate::ui::actions;
 use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
+use crate::ui::composer_writing as writing;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -796,7 +797,12 @@ impl Shell {
         }
         if let Event::Press { x, y, button: Button::Right, .. } = *event {
             if !busy && self.composer.as_ref().is_some_and(|c| !c.any_menu_open())
-                && self.composer_spell_menu(cx, x, y) { return true; }
+                && self.composer_body_menu(cx, x, y, true) { return true; }
+        }
+        if !busy && focused == Some(CPart::Body) && (matches!(event, Event::MenuKey { .. })
+            || matches!(event, Event::Key(key) if key.name == Some(KeyName::F(10)) && key.mods.shift)) {
+            let r = self.composer.as_ref().unwrap().parts_rect(CPart::Body);
+            if self.composer_body_menu(cx, r.x + 16.0, r.y + 16.0, false) { return true; }
         }
         // a pointer over the open suggestion list is the list's, not the field or body under it
         let over_sugg = match *event {
@@ -867,7 +873,7 @@ impl Shell {
             let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
                 AreaOutcome::Edited
             } else if !on_pill {
-                k.body.on_event(cx, area, focused == Some(CPart::Body), event)
+                k.body_event(cx, area, focused == Some(CPart::Body), event)
             } else { AreaOutcome::Unused };
             match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
@@ -1113,6 +1119,7 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
             CPart::Templates => self.composer_templates(cx),
+            CPart::Ai => self.open_writing(cx, writing::Entry::Open, false),
             CPart::Proofread => if let Some(k) = self.composer.as_mut() { k.proofreading = !k.proofreading; },
             CPart::SpellingPrev | CPart::SpellingNext => {
                 if let Some(k) = self.composer.as_mut() { k.spelling_step(part == CPart::SpellingNext); }
@@ -1343,29 +1350,39 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn composer_spell_menu(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
+    fn composer_body_menu(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, pointer: bool) -> bool {
         use composer::SpellAction;
+        use mdshared_ui::submenu::MarkedNode;
         let Some(composer) = self.composer.as_mut() else { return false };
-        let Some((range, word)) = composer.spelling_at(x, y) else { return false };
+        if !composer.parts_rect(CPart::Body).contains(x, y) || composer.body.preedit().is_some() { return false; }
+        let spelling = pointer.then(|| composer.spelling_at(x, y)).flatten();
+        let has_spelling = spelling.is_some();
+        let (range, word) = spelling.unwrap_or_default();
         let area = composer.body_area(&self.m, cx.scale());
-        if let Some(gfx) = cx.gfx() {
-            // Keep the text area's right-click selection and paste position.
-            composer.body.secondary_press(gfx, area, (x, y));
-            composer.body.close_menu();
-        }
+        composer.prepare_body_menu(cx.gfx().filter(|_| pointer).map(|gfx| (gfx, area, (x, y))));
         let item = |action, label: &str| Item::new(Pick::Spelling(range.clone(), word.clone(), action), menu::escape_access(label)).into();
-        let mut items: Vec<MarkedItem<Pick>> = crate::rte::spell::suggestions(&word).into_iter()
-            .take(6).map(|s| item(SpellAction::Replace(s.clone()), &s)).collect();
-        items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
+        let mut items: Vec<MarkedItem<Pick>> = Vec::new();
+        if has_spelling {
+            items.extend(crate::rte::spell::suggestions(&word).into_iter()
+                .take(6).map(|s| item(SpellAction::Replace(s.clone()), &s)));
+            items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
+        }
         items.extend(composer.body.context_menu().into_iter().enumerate().map(|(i, row)| {
             let mut item = Item::new(Pick::Spelling(range.clone(), word.clone(), SpellAction::Edit(row.id)), row.label)
                 .enabled(row.enabled);
-            item.separator_before = i == 0 || row.separator_before;
+            item.separator_before = (i == 0 && has_spelling) || row.separator_before;
             item.into()
         }));
-        let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m.into());
+        if composer.writing_enabled {
+            let mut nodes: Vec<_> = items.into_iter().map(MarkedNode::new).collect();
+            let writing = writing::CONTEXT.iter().map(|(label, entry)| MarkedNode::new(Item::new(Pick::Writing(*entry), *label))).collect();
+            nodes.push(MarkedNode::submenu(Item::new(Pick::Writing(writing::Entry::Open), "AI writing help").sep(), writing));
+            self.menu = Some(super::winmenu::WinMenu::tree(nodes, (x, y), 180.0, cx.high_contrast()));
+        } else {
+            let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
+            m.set_high_contrast(cx.high_contrast());
+            self.menu = Some(m.into());
+        }
         self.focus.focus(Fid::Comp(CPart::Body));
         cx.request_redraw_all();
         true
@@ -1384,7 +1401,7 @@ impl Shell {
             SpellAction::Ignore => crate::rte::spell::ignore(word),
             SpellAction::Edit(action) => {
                 use mdshared_ui::textarea::MenuAction;
-                let changed = c.body.apply_menu(action);
+                let changed = c.body_menu_action(action);
                 if changed && !matches!(action, MenuAction::Copy | MenuAction::SelectAll) {
                     c.body_dirty = true;
                     c.track_quote();
@@ -1393,6 +1410,92 @@ impl Shell {
             }
         }
         cx.request_redraw_all();
+    }
+
+    pub(super) fn open_writing(&mut self, cx: &mut Cx<'_, Msg>, entry: writing::Entry, fixture: bool) {
+        let Some(c) = self.composer.as_mut().filter(|c| c.busy.is_none() && !composer::modal_open(c)) else { return };
+        let fixture = (fixture || c.writing_enabled) && self.demo && demo::mockups() && crate::automation::enabled();
+        let live = matches!(self.session, Session::Live { .. }) && !crate::automation::enabled();
+        if !live && !fixture { return; }
+        if !c.writing_enabled && !fixture { return; }
+        c.writing_enabled = true;
+        c.prepare_body_menu(None);
+        c.ghost = None;
+        c.mention = None;
+        c.sugg = None;
+        let settings = if live { crate::assistant::config::Settings::load() } else { Default::default() };
+        if settings.hidden { return; }
+        let mut popup = writing::Popup::new(c.writing_target(), settings, fixture);
+        if let Some(job) = popup.open_job(entry) { popup.start(job); }
+        c.writing = Some(popup);
+        self.focus.focus(Fid::Comp(CPart::Ai));
+        self.tick_writing(cx);
+    }
+
+    pub(super) fn composer_writing_choice(&mut self, cx: &mut Cx<'_, Msg>, choice: writing::Choice, index: usize) {
+        if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
+            popup.choose(choice, index);
+            cx.request_redraw_all();
+        }
+    }
+
+    pub(super) fn writing_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.menu.is_some() || self.view != RailItem::Mail { return false; }
+        let Some(c) = self.composer.as_mut() else { return false };
+        let Some(popup) = c.writing.as_mut() else { return false };
+        if !matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }
+            | Event::Release { .. } | Event::PointerMove { .. } | Event::Wheel { .. }) {
+            return false;
+        }
+        match popup.event(cx, event) {
+            writing::Action::Stay => {}
+            writing::Action::Close => {
+                c.suspend_writing();
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            writing::Action::Settings => {
+                c.suspend_writing();
+                if self.park(cx) {
+                    self.open_settings();
+                    if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
+                }
+            }
+            writing::Action::Start(job) => popup.start(job),
+            writing::Action::Replace => {
+                let mut popup = c.writing.take().unwrap();
+                if popup.can_replace() && c.apply_writing(&popup.target, popup.result()) {
+                    self.focus.focus(Fid::Comp(CPart::Body));
+                } else {
+                    popup.replace_failed();
+                    c.writing = Some(popup);
+                }
+            }
+            writing::Action::Choose(choice, anchor) => {
+                let items = popup.choice_rows(choice).into_iter().enumerate().map(|(i, label)| {
+                    Item::new(Pick::WritingChoice(choice, i), menu::escape_access(&label))
+                }).collect();
+                self.menu = Some(Menu::new(items, anchor.x, anchor.bottom(), false).min_width(anchor.w).into());
+            }
+        }
+        self.tick_writing(cx);
+        true
+    }
+
+    pub(super) fn tick_writing(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
+            popup.tick();
+            if popup.running() { cx.timer_at(writing::TIMER, writing::tick_after(cx.now())); }
+            else { cx.cancel_timer(writing::TIMER); }
+        } else { cx.cancel_timer(writing::TIMER); }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn draw_writing(&mut self, p: &mut Painter, pal: &mdshared_ui::theme::Palette, window: Rect) {
+        if self.view != RailItem::Mail { return; }
+        if let Some(c) = self.composer.as_mut() {
+            let anchor = c.parts_rect(CPart::Ai);
+            if let Some(popup) = c.writing.as_mut() { popup.draw(p, pal, window, anchor); }
+        }
     }
 
     /// The From menu (mockup compose-identities): the identities with their addresses, the
@@ -1778,6 +1881,10 @@ impl Shell {
     pub(super) fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
         if self.compose_offline() { return cx.request_redraw_all(); }
         let Some(k) = self.composer.as_mut() else { return };
+        if close {
+            k.suspend_writing();
+            cx.cancel_timer(writing::TIMER);
+        }
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
@@ -1850,6 +1957,8 @@ impl Shell {
 
     /// Close: an untouched composer goes; one with content is saved as a draft first.
     fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(c) = &mut self.composer { c.suspend_writing(); }
+        cx.cancel_timer(writing::TIMER);
         let blank = self.composer.as_ref().is_none_or(|k| k.is_blank());
         if blank && crate::autosave::in_flight() { crate::autosave::queue(crate::autosave::Queued::Discard); }
         if blank { return self.compose_discard(cx); }
@@ -1858,6 +1967,8 @@ impl Shell {
 
     /// Discard: the composer goes, and its saved draft with it.
     pub(super) fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(c) = &mut self.composer { c.suspend_writing(); }
+        cx.cancel_timer(writing::TIMER);
         if crate::autosave::in_flight() {
             crate::autosave::queue(crate::autosave::Queued::Discard);
             if let Some(k) = self.composer.as_mut() { k.busy = Some("Discarding\u{2026}"); }
@@ -2006,6 +2117,7 @@ impl Shell {
         k.check_armed();
         // the keyboard left a recipient field: what is typed there becomes a chip
         if k.last_focus != now {
+            if k.last_focus == Some(CPart::Body) || now == Some(CPart::Body) { k.seal_body_edit(); }
             if let Some(CPart::Field(f)) = k.last_focus { k.blur(f); }
             k.last_focus = now;
         }
@@ -2018,6 +2130,22 @@ impl Shell {
         let fld = |s: &str| match s { "to" => Some(Fld::To), "cc" => Some(Fld::Cc), "bcc" => Some(Fld::Bcc), "subject" => Some(Fld::Subject), _ => None };
         match verb {
             "new" => { self.compose_new(cx, arg, "", "", "", ""); "ok".into() }
+            "ai-menu" if self.demo && demo::mockups() => {
+                let Some(c) = self.composer.as_mut() else { return "error no composer".into() };
+                c.writing_enabled = true;
+                let rect = c.parts_rect(CPart::Body);
+                if self.composer_body_menu(cx, rect.x + 183.0, rect.y + 55.0, false) { "ok".into() }
+                else { "error no composer body menu".into() }
+            }
+            "ai" if self.demo && demo::mockups() => {
+                let entry = match arg {
+                    "improve" => writing::Entry::Rewrite("improve"),
+                    "translate" => writing::Entry::Translate,
+                    _ => writing::Entry::Open,
+                };
+                self.open_writing(cx, entry, true);
+                if self.composer.as_ref().is_some_and(|c| c.writing.is_some()) { "ok".into() } else { "error no writing popup".into() }
+            }
             "state" => {
                 let Some(k) = self.composer.as_ref() else { return serde_json::json!({"open": false, "status": self.status, "undo": self.undo.is_some(), "undo_link": self.undo_offered()}).to_string() };
                 serde_json::json!({
@@ -2042,6 +2170,7 @@ impl Shell {
                     "focus": format!("{:?}", self.focus.focused()),
                     "missing": k.missing, "gen": k.gen,
                     "warn": k.warn.as_ref().map(|w| format!("{:?}", w.kind)),
+                    "writing": k.writing.is_some(),
                 }).to_string()
             }
             // the answered message's attachments could not be copied in (as `carry_answered` marks
@@ -2063,7 +2192,7 @@ impl Shell {
                 let (f, text) = arg.split_once(' ').unwrap_or((arg, ""));
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 if f == "body" {
-                    k.body.set_text(&text.replace("\\n", "\n"));
+                    k.set_body_text(&text.replace("\\n", "\n"));
                     k.track_quote();
                     k.body_dirty = true;
                     cx.request_redraw_all();

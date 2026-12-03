@@ -1,6 +1,7 @@
 //! The HTTP pieces every provider shares: the client, the redirect rules, sending with Stop, and
 //! the error built from a non-OK answer (spec 3.1 "HTTP errors").
 use super::error::{error_from, ProviderError};
+use super::redact::Redactor;
 use super::sse::{until_cancelled, Cancel};
 
 /// How much of an error answer's body is read. The message is cut to 500 characters, but the
@@ -105,4 +106,15 @@ pub(crate) async fn error_of(mut resp: reqwest::Response, cancel: &Cancel) -> Re
     // `response.text()` failed: the extension goes on with an empty text
     let body = read_body(&mut resp, cancel, MAX_ERROR_BODY).await?.unwrap_or_default();
     Ok(error_from(status, &text, &String::from_utf8_lossy(&body)))
+}
+
+/// Clean the original message, including strings escaped in a JSON error, before clipping it.
+pub(super) fn display_error(mut error: ProviderError, redactor: &Redactor) -> ProviderError {
+    if let Some((status, message)) = error.message.split_once(": ").filter(|_| error.status.is_some()) {
+        let safe = redactor.json_text(message);
+        error.message = redactor.text(&format!("{status}: {safe}")).chars().take(505).collect();
+    } else {
+        error.message = redactor.json_text(&error.message);
+    }
+    error
 }

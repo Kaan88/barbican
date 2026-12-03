@@ -26,6 +26,9 @@ pub enum Pick {
     From(usize),
     Classification(Option<crate::classification::Label>),
     Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
+    Writing(crate::ui::composer_writing::Entry),
+    WritingChoice(crate::ui::composer_writing::Choice, usize),
+    AssistantSettingsModel(usize),
     File(crate::ui::files_page::Tool),
     /// An entry of a Contacts menu (an index into the page's menu).
     Contact(u32),

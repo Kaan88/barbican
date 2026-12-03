@@ -16,9 +16,9 @@ pub struct Config {
     pub hidden: bool,
     pub render_mode: i32, // 0 WebView2, 2 plain text (see [`render_mode_of`])
     pub remote_images: bool,
-    /// The address before the edit in progress in the settings page (`ai.base`), none when no
-    /// edit is: see [`Config::commit_base`]
-    pub base_edit_from: Option<String>,
+    /// Only edits of the compatibility key field may write the legacy slot.
+    pub key_edited: bool,
+    pub key_origin: Option<String>,
 }
 
 /// "Show email content with" as stored (`renderMode`): 0 WebView2, 2 plain text. 1 was the light
@@ -41,11 +41,6 @@ fn path() -> std::path::PathBuf {
 
 const SECRET: &str = "ai-api-key";
 
-/// The key from its entry: `{"key": …}`, or an older bare key.
-fn key_of(text: &str) -> String {
-    serde_json::from_str::<Value>(text).ok().and_then(|v| v["key"].as_str().map(String::from)).unwrap_or_else(|| text.to_string())
-}
-
 impl Config {
     /// This reader preference shares the old config file, but changing it needs no AI key.
     pub fn save_show_clean_spam(show: bool) {
@@ -61,7 +56,8 @@ impl Config {
         // the first load is at startup, before a settings file can be imported: a key entry an
         // earlier build wrote without its origin is bound to the address it is used with now
         crate::assistant::config::bind_unbound_keys();
-        Config { key: crate::secrets::get(SECRET).map(|s| key_of(&s)).unwrap_or_default(), ..Config::load_local() }
+        let (key, origin) = crate::assistant::config::legacy_key();
+        Config { key, key_origin: origin, ..Config::load_local() }
     }
 
     /// The file's part only: the key is left empty and the keystore is not read (the settings
@@ -90,36 +86,28 @@ impl Config {
             hidden: shared["hidden"].as_bool().or_else(|| v["hidden"].as_bool()).unwrap_or(false),
             render_mode: render_mode_of(v["renderMode"].as_i64().unwrap_or(0)),
             remote_images: v["remoteImages"].as_bool().unwrap_or(false),
-            base_edit_from: None,
+            key_edited: false,
+            key_origin: None,
         }
     }
 
-    /// A committed change of the address (a service switch): the stored key moves with it to the
-    /// new origin. Imports and sync never edit `ai.` settings, and the assistant may not.
+    /// An address change clears the compatibility form's cached key.
     pub fn set_base(&mut self, base: &str) {
-        self.base = base.trim().into();
-        self.base_edit_from = None;
-        crate::assistant::config::rebind_old_key(&self.key, &self.base);
+        let base = base.trim();
+        if self.base != base {
+            self.set_key("");
+            self.base = base.into();
+        }
     }
 
-    /// One keystroke in the address field: saved as typed, but the stored key stays bound where
-    /// it was until the edit is committed ([`Config::commit_base`]), so a stray keystroke in an
-    /// imported address never moves the key there.
     pub fn edit_base(&mut self, base: &str) {
-        if self.base_edit_from.is_none() {
-            self.base_edit_from = Some(self.base.clone());
-        }
-        self.base = base.trim().into();
+        self.set_base(base);
     }
 
-    /// The address field accepted or left: when the edit changed the address, the stored key
-    /// moves with it to the new origin; entering and leaving the field unchanged moves nothing.
-    pub fn commit_base(&mut self) {
-        if let Some(from) = self.base_edit_from.take() {
-            if from.trim() != self.base {
-                crate::assistant::config::rebind_old_key(&self.key, &self.base);
-            }
-        }
+    pub fn set_key(&mut self, key: &str) {
+        self.key = key.trim().into();
+        self.key_origin = Some(crate::assistant::config::origin_of(&self.base));
+        self.key_edited = true;
     }
 
     pub fn save(&self) {
@@ -136,14 +124,21 @@ impl Config {
                 if let (Some(o), Some(own)) = (v.as_object_mut(), own.as_object()) {
                     for (k, val) in own { o.insert(k.clone(), val.clone()); }
                 }
-                if let Err(e) = crate::assistant::config::write_file(&v) { eprintln!("{e}"); }
+                if let Err(e) = crate::assistant::config::write_file(&v) { eprintln!("{e}"); return; }
             }
-            Err(e) => eprintln!("{e}"),
+            Err(e) => { eprintln!("{e}"); return; }
         }
-        // {"key", "origin"}: the stored key keeps the origin it is bound to, a changed key is
-        // bound to this address (src/assistant/config.rs). Failures only print, as the file's do:
-        // returning them is left to M12, when the new settings page replaces this one.
-        if !crate::assistant::config::save_old_key(&self.key, &self.base) { eprintln!("The AI key could not be saved."); }
+        if self.key_edited {
+            let origin = crate::assistant::config::origin_of(&self.base);
+            let ok = if self.key.is_empty() {
+                crate::secrets::delete(SECRET);
+                crate::secrets::get(SECRET).is_none()
+            } else {
+                self.key_origin.as_ref() == Some(&origin)
+                    && crate::assistant::config::save_entered_legacy_key(&self.key, &origin)
+            };
+            if !ok { eprintln!("The AI key could not be saved."); }
+        }
     }
 
     /// The old Settings form shares these controls with a v2 profile. Keep the current
@@ -233,11 +228,12 @@ mod save_tests {
         let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(path());
         // saved for one address; an imported file then points the earlier settings elsewhere
-        let c = Config { base: "https://home.example.test/v1".into(), key: "sk-stored-ai".into(), ..Config::default() };
+        let mut c = Config { base: "https://home.example.test/v1".into(), ..Config::default() };
+        c.set_key("sk-stored-ai");
         c.save();
         let v: Value = serde_json::from_str(&crate::secrets::get(SECRET).unwrap()).unwrap();
         assert_eq!(v, json!({"key": "sk-stored-ai", "origin": "https://home.example.test"}));
-        let moved = Config { base: "https://elsewhere.example.test/v1".into(), ..c.clone() };
+        let mut moved = Config { base: "https://elsewhere.example.test/v1".into(), ..Config::load() };
         assert_eq!(
             crate::assistant::config::check_old_key(&moved.key, &moved.base, crate::assistant::config::Kind::OpenAi).unwrap_err(),
             "The OpenAI-compatible API key was saved for https://home.example.test, but the address is now https://elsewhere.example.test. If you did not change it (an import can), set it back to https://home.example.test. To use https://elsewhere.example.test, clear the key and enter it again."
@@ -245,7 +241,8 @@ mod save_tests {
         // saving it there keeps the origin; only a changed key binds to the new address
         moved.save();
         assert!(crate::secrets::get(SECRET).unwrap().contains("\"origin\":\"https://home.example.test\""));
-        Config { key: "sk-stored-ai2".into(), ..moved.clone() }.save();
+        moved.set_key("sk-stored-ai2");
+        moved.save();
         assert!(crate::secrets::get(SECRET).unwrap().contains("\"origin\":\"https://elsewhere.example.test\""));
         crate::secrets::delete(SECRET);
         let _ = std::fs::remove_file(path());

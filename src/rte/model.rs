@@ -93,6 +93,8 @@ impl Align {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Block {
     pub kind: Kind,
+    /// This block was inserted as part of the sender's signature.
+    pub signature: bool,
     pub align: Align,
     /// Nesting level for list items (0 = top level).
     pub indent: u8,
@@ -100,7 +102,7 @@ pub struct Block {
 }
 
 impl Block {
-    pub fn new(kind: Kind) -> Self { Block { kind, align: Align::Left, indent: 0, runs: vec![] } }
+    pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![] } }
     pub fn para(text: &str) -> Self { Self::with_text(Kind::Para, text, Marks::default()) }
     pub fn with_text(kind: Kind, text: &str, marks: Marks) -> Self {
         let mut b = Block::new(kind);
@@ -350,6 +352,7 @@ impl Doc {
             } else {
                 // merge the tail of the last block into the first
                 let tail = { let l = self.blocks[b.b].len(); self.blocks[b.b].cut(b.o, l) };
+                self.blocks[a.b].signature |= self.blocks[b.b].signature && !tail.is_empty();
                 self.blocks[a.b].insert_runs(a.o, tail);
                 remove.push(b.b);
             }
@@ -389,7 +392,10 @@ impl Doc {
             Kind::Heading(_) if tail.is_empty() => Kind::Para,
             k => k.clone(),
         };
-        let mut nb = Block { kind, align: blk.align, indent: blk.indent, runs: tail };
+        let signature = blk.signature;
+        // Splitting at the signature's start inserts a new ordinary paragraph above it.
+        if p.o == 0 && !tail.is_empty() { blk.signature = false; }
+        let mut nb = Block { kind, signature, align: blk.align, indent: blk.indent, runs: tail };
         nb.normalize();
         self.blocks.insert(p.b + 1, nb);
         Pos::new(p.b + 1, 0)

@@ -28,6 +28,7 @@ const POLL: Duration = Duration::from_millis(20);
 pub struct Cancel {
     flag: Arc<AtomicBool>,
     parent: Option<Arc<Cancel>>,
+    deadline: Option<Instant>,
 }
 
 impl Cancel {
@@ -40,7 +41,16 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::SeqCst) || self.parent.as_ref().is_some_and(|c| c.is_cancelled())
+        self.flag.load(Ordering::SeqCst) || self.timed_out() || self.parent.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Some(Instant::now() + timeout);
+        self
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
     }
 
     /// Stop one tool without stopping the entire conversation; conversation Stop still reaches it.

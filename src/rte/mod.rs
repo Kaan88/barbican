@@ -60,6 +60,43 @@ pub fn ai_source() -> (String, bool) {
 
 pub fn ai_replace(text: &str, whole: bool) { with(|e| e.replace_text(text, whole)); }
 
+/// Map a range in the composer's plain preview back into the rich document. Quote offsets
+/// are resolved by the composer, so only the prefix before the reply boundary is editable here.
+pub(crate) fn replace_projected(
+    doc: Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
+) -> Option<Doc> {
+    let mut offset = 0;
+    let mut start = None;
+    let mut end = None;
+    for (index, part) in html::text_parts(projected) {
+        let part = quote::clean(&part);
+        let block = &doc.blocks[index];
+        let last = offset + part.len();
+        let mapped = |point: usize| {
+            if !(offset..=last).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() {
+                return None;
+            }
+            let raw = block.text();
+            let from = point - offset;
+            if from == 0 { return Some(Pos::new(index, 0)); }
+            if from == part.len() { return Some(Pos::new(index, raw.len())); }
+            let prefix = part.strip_suffix(&raw)?.len();
+            let byte = from.checked_sub(prefix)?;
+            raw.is_char_boundary(byte).then(|| Pos::new(index, byte))
+        };
+        if body.get(offset..last) != Some(part.as_str()) { break; }
+        start = start.or_else(|| mapped(range.start));
+        end = end.or_else(|| mapped(range.end));
+        if start.is_some() && end.is_some() { break; }
+        offset = last + 1;
+    }
+    let (a, b) = (start?, end?);
+    if doc.blocks[a.b..=b.b].iter().any(|b| b.kind.is_atomic() || b.kind.is_cell()) { return None; }
+    let mut editor = Editor::new(doc);
+    editor.replace_suggestion(a, b, text);
+    Some(editor.doc)
+}
+
 pub fn undo() { with(|e| e.undo()); }
 
 /// The HTML source of the editable part of the document (the source view).
