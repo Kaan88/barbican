@@ -1465,7 +1465,7 @@ impl Shell {
         if r.calendar { self.fetch_reminders(cx, true); }
         if r.notices { self.pull_notices(); }
         // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
-        if r.list { self.sync_list(); }
+        if r.list || (types.contains(crate::livesync::SHARED_MAIL) && mail::showing_aggregate_mail()) { self.sync_list(); }
         cx.request_redraw_all();
     }
 

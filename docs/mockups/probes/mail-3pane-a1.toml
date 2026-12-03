@@ -1,7 +1,8 @@
 # The A1 accept lines of mail-3pane on the mockup demo (MDMAIL_DEMO=mockups): the open message is the mock's own (Ada Fernwood, a quote, three attachment cards, no banner), so the app and the mock share their y bands.
 mock = "mail-3pane"
 theme = "dark"
-steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "open 0", "sleep 1.5"]
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off",
+         "settings tab reading", "settings set disableThreading off", "settings close", "open 0", "sleep 1.5"]
 
 [[probe]]
 id = "A1.page-left"

@@ -489,8 +489,10 @@ pub fn hit_folder(m: &Value, prefer: &[String]) -> String {
 
 pub fn search_mail(c: &crate::jmap::Client, p: &Parsed, roles: &std::collections::HashMap<String, String>, prefer: &[String], folder_name: impl Fn(&str) -> String) -> Result<Vec<Hit>, String> {
     let filter = global_mail_filter(p, |r| roles.get(r).cloned());
+    let mut query = json!({"accountId": c.account, "filter": filter, "sort": crate::jmap::list_sort(), "limit": REMOTE_LIMIT});
+    if crate::mail::collapse_threads(&filter) { query["collapseThreads"] = json!(true); }
     let r = c.call(json!([
-        ["Email/query", {"accountId": c.account, "filter": filter, "sort": crate::jmap::list_sort(), "limit": REMOTE_LIMIT}, "q"],
+        ["Email/query", query, "q"],
         ["Email/get", {"accountId": c.account, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
             "properties": ["id", "subject", "from", "receivedAt", "mailboxIds", "preview"]}, "g"]
     ]))?;

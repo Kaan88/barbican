@@ -835,6 +835,9 @@ fn body_html(m: &Value) -> String {
 /// The list query for a folder and/or a search: a search in All inboxes stays within the merged
 /// inboxes (Bulwark searchUnifiedEmails); the Scheduled view lists held sends.
 pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -> Value {
+    if let Some(m) = mailbox.as_deref().filter(|id| unified::parse_row(id).is_some_and(|(_, a, _)| a.is_some())) {
+        return mail::folder_filter(m, text.as_deref());
+    }
     match (mailbox, text) {
         (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),

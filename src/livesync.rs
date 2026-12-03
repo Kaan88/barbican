@@ -349,6 +349,7 @@ pub fn retry_without_more(more: bool, opened: bool, err: Option<&str>) -> bool {
 /// Types that live in the calendars, contacts and files accounts too (shared ones included), not
 /// only in the mail account a StateChange is otherwise read for.
 pub const SHARED_TYPES: [&str; 7] = ["Calendar", "CalendarEvent", "AddressBook", "ContactCard", "FileNode", "ShareNotification", "CalendarEventNotification"];
+pub const SHARED_MAIL: &str = "SharedMail";
 
 /// The types a StateChange reports: every type of the mail `account`, and those of
 /// [`SHARED_TYPES`] in any account (a shared calendar's account, a calendars account of its own).
@@ -357,7 +358,12 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
     if let Some(all) = change["changed"].as_object() {
         for (acc, types) in all {
             if acc == account { continue; }
-            if let Some(t) = types.as_object() { out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned()); }
+            if let Some(t) = types.as_object() {
+                out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned());
+                if ["Email", "Thread", "Mailbox"].iter().any(|k| t.contains_key(*k)) {
+                    out.insert(SHARED_MAIL.into());
+                }
+            }
         }
     }
     out
@@ -965,7 +971,7 @@ mod tests {
             "C": {"ShareNotification": "n1", "Mailbox": "m"}}});
         let mut got: Vec<String> = pushed_types(&ch, "A").into_iter().collect();
         got.sort();
-        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification"]);
+        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification", SHARED_MAIL]);
         assert!(pushed_types(&json!({"changed": {}}), "A").is_empty());
     }
 

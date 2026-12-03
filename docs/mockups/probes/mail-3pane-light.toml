@@ -2,7 +2,9 @@
 mock = "mail-3pane"
 theme = "light"
 demo = "mockups"
-steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "theme dark", "open 0", "sleep 1.5", "theme light", "sleep 1.5"]
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off",
+         "settings tab reading", "settings set disableThreading off", "settings close",
+         "theme dark", "open 0", "sleep 1.5", "theme light", "sleep 1.5"]
 
 [[probe]]
 id = "A1.page-left"

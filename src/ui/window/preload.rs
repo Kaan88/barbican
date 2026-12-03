@@ -82,6 +82,11 @@ impl Shell {
                 }
             }
             Session::Live { client, .. } => {
+                if load.filter["unified"] == true && crate::unified::cross_account() {
+                    crate::unified::warm_up(Some(Arc::new(|| {
+                        post::post(Msg::Push(HashSet::from([crate::livesync::SHARED_MAIL.to_string()])));
+                    })));
+                }
                 let c = client.clone();
                 let epoch = listcache::with(|l| l.epoch());
                 let key = listcache::key(&c.state_key(), &load.filter, load.unread_first, load.collapse);

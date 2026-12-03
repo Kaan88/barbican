@@ -820,7 +820,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let x = geo.text_x;
     // the letters of the first two words, as the reader and the switcher draw them
     let pic = (st.check <= 0.0 && !st.avatar_hot).then(|| sender_look.picture(&row.avatar_sender)).flatten();
-    draw_avatar_check(p, cols, geo.avatar, &row.sender, &super::reader_pane::initials(&row.sender), st.check, st.avatar_hot && st.check <= 0.0, pic.as_ref());
+    draw_avatar_check(p, cols, geo.avatar, &row.sender, &row.initials, st.check, st.avatar_hot && st.check <= 0.0, pic.as_ref());
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
@@ -907,6 +907,14 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
     if row.attach {
         p.icon(icons::CLIP, 13.0, mx - 6.0, y, pal.muted);
         mx -= step;
+    }
+    if row.conversation.is_some() {
+        for (on, icon) in [(row.answered, icons::REPLY), (row.forwarded, icons::FWD)] {
+            if on {
+                p.icon(icon, 13.0, mx - 6.0, y, pal.muted);
+                mx -= step;
+            }
+        }
     }
     mx
 }

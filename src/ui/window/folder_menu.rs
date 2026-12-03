@@ -1018,7 +1018,9 @@ impl Shell {
                 let body = self.list_body(&f);
                 let rows: Vec<Value> = self.mlist.visible_rows().into_iter().filter_map(|r| {
                     let rect = self.mlist.row_rect(body, r)?;
-                    Some(json!({"r": r, "id": self.mlist.rows.get(r).map(|m| m.id.clone()), "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
+                    let row = self.mlist.rows.get(r)?;
+                    Some(json!({"r": r, "id": row.id, "sender": row.sender, "threads": row.threads,
+                        "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
                 }).collect();
                 Value::Array(rows).to_string()
             }

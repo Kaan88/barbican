@@ -214,15 +214,17 @@ impl BodyCache {
     /// A local action changed messages (read, flag, tag): the cached bodies and the rows of
     /// cached conversations take the change too, in whichever account holds them. `ids` are
     /// list ids; `real` maps one to the server's id (conversation rows use those).
-    pub fn patch_local(&mut self, ids: &[String], real: impl Fn(&str) -> String, f: &dyn Fn(&mut Value)) {
-        for ((_, id), (v, _)) in self.bodies.iter_mut() {
-            if ids.iter().any(|i| i == id) { f(Arc::make_mut(v)); }
+    pub fn patch_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String, f: &dyn Fn(&mut Value)) {
+        let named: Vec<_> = ids.iter().filter_map(|id| Some((account(id)?, id))).collect();
+        for ((acc, id), (v, _)) in self.bodies.iter_mut() {
+            if named.iter().any(|(a, i)| a == acc && *i == id) { f(Arc::make_mut(v)); }
         }
-        let real: Vec<String> = ids.iter().map(|i| real(i)).collect();
-        for (rows, _) in self.threads.values_mut() {
-            if rows.iter().any(|r| r["id"].as_str().is_some_and(|x| real.iter().any(|i| i == x))) {
+        let real: Vec<_> = named.into_iter().map(|(a, id)| (a, real(id))).collect();
+        for ((acc, _), (rows, _)) in self.threads.iter_mut() {
+            let matches = |row: &Value| real.iter().any(|(a, id)| a == acc && row["id"] == id.as_str());
+            if rows.iter().any(matches) {
                 for r in Arc::make_mut(rows).iter_mut() {
-                    if r["id"].as_str().is_some_and(|x| real.iter().any(|i| i == x)) { f(r); }
+                    if matches(r) { f(r); }
                 }
             }
         }
@@ -230,12 +232,13 @@ impl BodyCache {
 
     /// Messages left the list by a local action (moved, deleted): their bodies go, and so do
     /// the conversations they were in (re-read on the next open).
-    pub fn remove_local(&mut self, ids: &[String], real: impl Fn(&str) -> String) {
-        let keys: Vec<Key> = self.bodies.keys().filter(|(_, id)| ids.iter().any(|i| i == id)).cloned().collect();
+    pub fn remove_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String) {
+        let named: Vec<_> = ids.iter().filter_map(|id| Some((account(id)?, id))).collect();
+        let keys: Vec<Key> = self.bodies.keys().filter(|(acc, id)| named.iter().any(|(a, i)| a == acc && *i == id)).cloned().collect();
         for (a, id) in keys { self.remove(&a, &id); }
-        let real: Vec<String> = ids.iter().map(|i| real(i)).collect();
+        let real: Vec<_> = named.into_iter().map(|(a, id)| (a, real(id))).collect();
         let gone: Vec<Key> = self.threads.iter()
-            .filter(|(_, (rows, _))| rows.iter().any(|r| r["id"].as_str().is_some_and(|x| real.iter().any(|i| i == x))))
+            .filter(|((acc, _), (rows, _))| rows.iter().any(|r| real.iter().any(|(a, id)| a == acc && r["id"] == id.as_str())))
             .map(|(k, _)| k.clone()).collect();
         for (a, t) in gone { self.drop_thread(&a, &t); }
     }
@@ -377,16 +380,20 @@ mod tests {
         c.put("a", "u:1", msg("1", "x"));
         c.put("b", "2", msg("2", "y"));
         c.put_thread("a", "t1", vec![json!({"id": "1", "keywords": {}}), json!({"id": "3", "keywords": {}})]);
+        c.put_thread("b", "t1", vec![json!({"id": "1", "keywords": {}}), json!({"id": "3", "keywords": {}})]);
         let real = |i: &str| i.trim_start_matches("u:").to_string();
-        c.patch_local(&["u:1".to_string()], real, &|m: &mut Value| m["keywords"]["$seen"] = json!(true));
+        let account = |id: &str| Some(if id == "2" { "b" } else { "a" }.to_string());
+        c.patch_local(&["u:1".to_string()], account, real, &|m: &mut Value| m["keywords"]["$seen"] = json!(true));
         assert_eq!(c.get("a", "u:1").unwrap()["keywords"]["$seen"], true);
         let t = c.thread("a", "t1").unwrap();
         assert_eq!(t[0]["keywords"]["$seen"], true, "the strip's row follows");
         assert!(t[1]["keywords"]["$seen"].is_null());
-        c.remove_local(&["3".to_string()], real);
+        assert!(c.thread("b", "t1").unwrap()[0]["keywords"]["$seen"].is_null());
+        c.remove_local(&["3".to_string()], account, real);
         assert!(c.thread("a", "t1").is_none(), "a conversation that lost a message is re-read");
+        assert!(c.thread("b", "t1").is_some());
         assert!(c.contains("a", "u:1") && c.contains("b", "2"));
-        c.remove_local(&["2".to_string()], real);
+        c.remove_local(&["2".to_string()], account, real);
         assert!(!c.contains("b", "2"));
     }
 

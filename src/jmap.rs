@@ -889,14 +889,14 @@ impl Client {
 
     fn folder_list_sort(&self, collapse: bool) -> Value {
         let mut sort = list_sort();
-        // Sorting a collapsed query on the per-message pin can pick an older reply
-        // as the representative. The representative must be the newest in the view.
-        if collapse { return sort; }
+        // For a collapsed query the pin ranks the thread, leaving the newest
+        // message first among its own replies.
+        let property = if collapse { "someInThreadHaveKeyword" } else { "hasKeyword" };
         let account = &self.session["accounts"][&self.account]["accountCapabilities"]["urn:ietf:params:jmap:mail"];
         let server = &self.session["capabilities"]["urn:ietf:params:jmap:mail"];
-        let supported = [account, server].iter().any(|cap| cap["emailQuerySortOptions"].as_array().is_some_and(|opts| opts.iter().any(|v| v == "hasKeyword")));
+        let supported = [account, server].iter().any(|cap| cap["emailQuerySortOptions"].as_array().is_some_and(|opts| opts.iter().any(|v| v == property)));
         if supported {
-            sort.as_array_mut().unwrap().insert(0, json!({"property": "hasKeyword", "keyword": "$pinned", "isAscending": false}));
+            sort.as_array_mut().unwrap().insert(0, json!({"property": property, "keyword": "$pinned", "isAscending": false}));
         }
         sort
     }
@@ -921,8 +921,8 @@ impl Client {
                 ["Thread/get", {"accountId": self.account, "ids": []}, "t"]]))?;
             if r[0][0] == "error" {
                 if anchor.is_some() && r[0][1]["type"] == "anchorNotFound" { return self.list_page_sorted(filter, position, None, limit, sort, collapse); }
-                if sort[0]["property"] == "hasKeyword" && r[0][1]["type"] == "unsupportedSort" {
-                    return self.list_page_sorted(filter, position, anchor, limit, list_sort(), collapse);
+                if sort[0]["property"] != "receivedAt" && r[0][1]["type"] == "unsupportedSort" {
+                    return self.list_without_pin_sort(filter, position, anchor, limit, collapse);
                 }
                 return Err(method_error(&r[0][1]));
             }
@@ -959,8 +959,8 @@ impl Client {
         if r[0][0] == "error" && anchor.is_some() && r[0][1]["type"] == "anchorNotFound" {
             return self.list_page_sorted(filter, position, None, limit, sort, collapse);
         }
-        if r[0][0] == "error" && r[0][1]["type"] == "unsupportedSort" && sort[0]["property"] == "hasKeyword" {
-            return self.list_page_sorted(filter, position, anchor, limit, list_sort(), collapse);
+        if r[0][0] == "error" && r[0][1]["type"] == "unsupportedSort" && sort[0]["property"] != "receivedAt" {
+            return self.list_without_pin_sort(filter, position, anchor, limit, collapse);
         }
         if let Some(err) = r.iter().find(|x| x[0] == "error") { return Err(method_error(&err[1])); }
         let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
@@ -979,6 +979,14 @@ impl Client {
             thread_state: r[2][1]["state"].as_str().map(String::from),
             can_calculate_changes: r[0][1]["canCalculateChanges"].as_bool().unwrap_or(false),
         })
+    }
+
+    fn list_without_pin_sort(&self, filter: Value, pos: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> R<ListPage> {
+        let mut page = self.list_page_sorted(filter, pos, anchor, limit, list_sort(), collapse)?;
+        // This state belongs to the fallback sort, so don't feed it to the
+        // preferred sort's queryChanges.
+        page.can_calculate_changes = false;
+        Ok(page)
     }
 
     /// Fetch the other messages of the returned threads, then intersect them with
@@ -1002,7 +1010,8 @@ impl Client {
                 if let Some(t) = m["threadId"].as_str() { groups.entry(t.to_string()).or_default().push(m); }
             }
         }
-        let me = self.session["username"].as_str().unwrap_or(&self.username);
+        let login = crate::unified::login_of(self);
+        let me = if login.contains('@') { login.as_str() } else { self.session["username"].as_str().unwrap_or(&self.username) };
         for row in rows {
             let members = row["threadId"].as_str().and_then(|t| groups.remove(t)).unwrap_or_default();
             crate::thread_rows::attach(row, members, me);
@@ -1068,7 +1077,15 @@ impl Client {
             apply_list_delta(&mut rows, &mut total, &mut HashMap::new(), &delta);
             if rows.len() < loaded.len().min(total) { return Ok(None); }
             // A keyword or mailbox change to an older reply may leave the query id
-            // unchanged. Refresh its thread membership as part of the same delta.
+            // unchanged. Refresh those threads too, and leave unrelated cached rows alone.
+            let created: Vec<_> = ec.created.iter().filter(|id| !delta.emails.contains_key(*id)).cloned().map(Value::from).collect();
+            let created = self.get_all("Email/get", acc, &created, Some(&json!(["id", "threadId"])))?;
+            let touched: std::collections::HashSet<_> = delta.emails.values().chain(&created).filter_map(crate::thread_rows::key)
+                .chain(delta.threads.keys().map(String::as_str)).collect();
+            let destroyed: std::collections::HashSet<_> = ec.destroyed.iter().map(String::as_str).collect();
+            rows.retain(|m| !crate::thread_rows::is_conversation(m)
+                || crate::thread_rows::key(m).is_some_and(|t| touched.contains(t))
+                || crate::thread_rows::members(m).any(|m| m["id"].as_str().is_some_and(|id| destroyed.contains(id))));
             let ids: Vec<_> = rows.iter().filter_map(|m| m["threadId"].as_str()).collect::<std::collections::BTreeSet<_>>()
                 .into_iter().map(Value::from).collect();
             let threads = self.get_all("Thread/get", acc, &ids, None)?;

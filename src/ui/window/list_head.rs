@@ -131,7 +131,7 @@ impl Shell {
     /// then the list and the counts are fetched again.
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
         let filter = mail::list_filter();
-        let virtual_list = filter["unified"] == true || filter["scheduled"] == true;
+        let virtual_list = mail::is_virtual(&filter);
         match &self.session {
             Session::Live { client, .. } if !virtual_list => {
                 let c = client.clone();

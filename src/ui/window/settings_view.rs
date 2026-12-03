@@ -273,6 +273,9 @@ impl Shell {
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
         for key in ["theme", "accent", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
+        if !mail::list_filter().is_null() && mail::list_collapsed() != mail::collapse_threads(&mail::list_filter()) {
+            self.settings_applied(cx, "disableThreading");
+        }
         // the same page, read again (open_settings keeps it)
         if self.settings_page.is_some() { self.open_settings(); }
     }

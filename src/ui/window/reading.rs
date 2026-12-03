@@ -916,8 +916,8 @@ impl Shell {
     pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedNode<Pick>>> {
         // the menu's own message: the list's copy, or the open message only when it is that one
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
-        let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
-        let unread = first["keywords"]["$seen"].as_bool() != Some(true);
+        let flagged = crate::thread_rows::any_keyword(&first, "$flagged");
+        let unread = crate::thread_rows::unread(&first);
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
@@ -935,7 +935,7 @@ impl Shell {
         items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
         // Pin is a mark like the others: offered wherever the row's own account can be written
         if one && self.can_write_row(&ids[0]) {
-            let (key, label) = if first["keywords"]["$pinned"] == true { ("unpin", "Unpin") } else { ("pin", "Pin") };
+            let (key, label) = if crate::thread_rows::any_keyword(&first, "$pinned") { ("unpin", "Unpin") } else { ("pin", "Pin") };
             items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).into());
         }
         items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).sep().into());
@@ -1071,7 +1071,7 @@ impl Shell {
         // the list's copy, or the open message when it is that one (not in the list's copy)
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
         let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
-            let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
+            let on = first.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, &format!("$label:{}", t.id)));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
             if i < 9 { it = it.hint((i + 1).to_string()); }

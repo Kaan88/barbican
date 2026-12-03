@@ -396,6 +396,10 @@ pub fn mailbox_list() -> Vec<Value> { BOXES.with(|b| b.borrow().list.clone()) }
 pub fn list_filter() -> Value { LIST.with(|l| l.borrow().filter.clone()) }
 
 pub fn mailbox_role(id: &str) -> String {
+    if let Some((_, Some(_), real)) = crate::unified::parse_row(id) {
+        return crate::unified::row_boxes(id).into_iter().flatten().find(|m| m["id"] == real)
+            .and_then(|m| m["role"].as_str().map(String::from)).unwrap_or_default();
+    }
     BOXES.with(|b| b.borrow().list.iter().find(|m| m["id"] == id).and_then(|m| m["role"].as_str()).unwrap_or("").to_string())
 }
 
@@ -664,6 +668,7 @@ pub struct Mail {
     pub flagged: bool,
     pub pinned: bool,
     pub answered: bool,
+    pub forwarded: bool,
     pub draft: bool,
     pub checked: bool,
     pub tags: Vec<Color>,
@@ -693,6 +698,7 @@ impl Mail {
 struct RowCtx {
     lp: ListPrefs,
     junk: bool,
+    recipients: bool,
     tdefs: Vec<crate::tags::TagDef>,
     unified: bool,
     mark: &'static str,
@@ -702,10 +708,12 @@ impl RowCtx {
     fn new(p: &crate::settings::Settings, st: &ListState) -> RowCtx {
         let lp = list_prefs_from(p);
         let junk = filter_in_junk(&st.filter);
+        let recipients = crate::thread_rows::filter_mailbox(&st.filter)
+            .is_some_and(|id| matches!(mailbox_role(id).as_str(), "sent" | "drafts"));
         let tdefs = crate::tags::parse(p.prefs.get("emailKeywords"));
         let unified = st.filter["unified"] == true;
         let mark = if unified { account_mark(p) } else { "none" };
-        RowCtx { lp, junk, tdefs, unified, mark }
+        RowCtx { lp, junk, recipients, tdefs, unified, mark }
     }
 }
 
@@ -740,12 +748,16 @@ fn prune_previews<'a>(keep: impl Iterator<Item = &'a str>) {
 /// One row's data from one message. `t` is the parsed received time (computed once for the header), `header` the group
 /// header, `checked` the selection state.
 fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str, checked: bool, ctx: &RowCtx) -> Mail {
-    let s = crate::thread_rows::participants(m).unwrap_or_else(|| sender(m));
+    let s = crate::thread_rows::participants(m, ctx.recipients).unwrap_or_else(|| sender(m));
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
     let tag_ids: std::collections::BTreeSet<&str> = crate::thread_rows::members(m)
-        .flat_map(|m| m["keywords"].as_object().into_iter().flat_map(|o| o.keys()))
-        .filter_map(|k| k.strip_prefix("$label:")).collect();
+        .flat_map(|m| m["keywords"].as_object().into_iter().flat_map(|o| o.iter()))
+        .filter_map(|(k, on)| {
+            if crate::thread_rows::is_conversation(m) {
+                (*on == true).then(|| k.strip_prefix("$label:").or_else(|| k.strip_prefix("$color:"))).flatten()
+            } else { k.strip_prefix("$label:") }
+        }).collect();
     let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(&ctx.tdefs, k)).collect();
     let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(&ctx.tdefs, k)).collect();
     // the row's tint (below) still follows the first tag when the chips are hidden
@@ -784,6 +796,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         flagged: crate::thread_rows::any_keyword(m, "$flagged"),
         pinned: crate::thread_rows::any_keyword(m, "$pinned"),
         answered: crate::thread_rows::any_keyword(m, "$answered"),
+        forwarded: crate::thread_rows::any_keyword(m, "$forwarded"),
         draft: kw["$draft"].as_bool() == Some(true),
         checked,
         tags,
@@ -813,7 +826,7 @@ fn build_rows_from(st: &ListState, start: usize, mut last: String, ctx: &RowCtx)
     st.emails[start..].iter().enumerate().map(|(j, m)| {
         let i = start + j;
         let t = parse_time(&m["receivedAt"]);
-        let g = if m["keywords"]["$pinned"] == true { "Pinned".into() } else { t.as_ref().map(group_label).unwrap_or_default() };
+        let g = if crate::thread_rows::any_keyword(m, "$pinned") { "Pinned".into() } else { t.as_ref().map(group_label).unwrap_or_default() };
         let header = if st.unread_first.is_some() {
             // Bulwark unread-first Inbox: the unread section, then everything else
             if i == 0 && st.section > 0 { "Unread".to_string() } else if i == st.section { "Everything else".to_string() } else { String::new() }
@@ -829,7 +842,7 @@ fn header_at(st: &ListState, i: usize, ctx: &RowCtx) -> String {
     }
     if !ctx.lp.group_by_date { return String::new(); }
     let g = |idx: usize| st.emails.get(idx).map(|m| {
-        if m["keywords"]["$pinned"] == true { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
+        if crate::thread_rows::any_keyword(m, "$pinned") { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
     }).unwrap_or_default();
     let cur = g(i);
     let prev = if i > 0 { g(i - 1) } else { String::new() };
@@ -1003,7 +1016,7 @@ pub fn append_rows(rows: &mut Vec<Mail>, start: usize) -> bool {
 
 pub type Page = Result<crate::jmap::ListPage, String>;
 
-fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true }
+pub fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true || filter["__sharedAccount"].is_string() }
 
 fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) -> crate::jmap::ListPage {
     crate::jmap::ListPage { emails, total, threads, ..Default::default() }
@@ -1072,17 +1085,11 @@ fn fetch_unread_conversations(c: &Client, filter: &Value, size: usize, n: usize)
         let tids: Vec<_> = missing.iter().map(|m| m["threadId"].clone()).collect();
         let threads = c.get_all("Thread/get", &c.account, &tids, None)?;
         c.fill_conversations(&c.account, filter, &mut missing, &threads)?;
-        for row in missing {
-            let newest = crate::thread_rows::members(&row).max_by_key(|m| crate::thread_rows::timestamp(m)).unwrap();
-            let mut selected = if newest["id"] != row["id"] {
-                let messages = c.get_all("Email/get", &c.account, &[newest["id"].clone()], Some(&crate::jmap::email_list_properties()))?;
-                messages.into_iter().next().unwrap_or_else(|| row.clone())
-            } else { row.clone() };
-            c.fill_conversations(&c.account, filter, std::slice::from_mut(&mut selected), &threads.iter()
-                .filter(|t| t["id"] == row["threadId"]).cloned().collect::<Vec<_>>())?;
-            c.annotate_sender(&mut selected, false);
-            selected["__unreadSection"] = json!(true);
-            section.push(selected);
+        for mut row in missing {
+            crate::thread_rows::put_newest_first(&mut row);
+            c.annotate_sender(&mut row, false);
+            row["__unreadSection"] = json!(true);
+            section.push(row);
         }
     }
     section.sort_by_key(|m| std::cmp::Reverse(crate::thread_rows::timestamp(m)));
@@ -1100,7 +1107,14 @@ fn fetch(c: &Client, filter: Value, n: usize, loaded: &[Value], collapse: bool) 
     } else if filter["unified"] == true {
         let limits = crate::unified::positions(loaded).into_iter().map(|(k, v)| (k, v.max(page_size()))).collect();
         crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size(), collapse).map(plain)
-    } else { c.list_page(filter, 0, None, n, collapse) }
+    } else { scoped_list_page(c, filter, 0, None, n, collapse) }
+}
+
+fn scoped_list_page(c: &Client, filter: Value, pos: usize, anchor: Option<&str>, n: usize, collapse: bool) -> Page {
+    if let (Some(login), Some(account)) = (filter["__sharedLogin"].as_str(), filter["__sharedAccount"].as_str()) {
+        return crate::unified::fetch_shared(c, login, account, &filter["filter"], pos, n, collapse).map(plain);
+    }
+    c.list_page(filter, pos, anchor, n, collapse)
 }
 
 fn unified_text(filter: &Value) -> Option<String> {
@@ -1317,6 +1331,13 @@ mod role_tests {
 /// The list filter for a folder (virtual folders included), optionally searched.
 pub fn folder_filter(folder: &str, text: Option<&str>) -> Value {
     let text = text.map(str::trim).filter(|t| !t.is_empty());
+    if let Some((login, Some(account), id)) = crate::unified::parse_row(folder) {
+        let boxes = crate::unified::row_boxes(folder).unwrap_or_default();
+        let filter = text.map_or_else(|| json!({"inMailbox": id}), |t| crate::gsearch::mailbox_search_filter(t, Some(id), |role| {
+            boxes.iter().find(|m| m["role"] == role)?.get("id")?.as_str().map(String::from)
+        }));
+        return json!({"__sharedAccount": account, "__sharedLogin": login, "filter": filter});
+    }
     match (folder, text) {
         (crate::unified::FOLDER_ID, t) => json!({"unified": true, "text": t}),
         ("__scheduled", _) => json!({"scheduled": true}),
@@ -1330,6 +1351,13 @@ pub fn folder_filter(folder: &str, text: Option<&str>) -> Value {
 
 /// Whether the shown list is the unified one.
 pub fn showing_unified() -> bool { LIST.with(|l| l.borrow().filter["unified"] == true) }
+
+pub fn showing_aggregate_mail() -> bool {
+    LIST.with(|l| {
+        let l = l.borrow();
+        l.filter["unified"] == true || l.filter["__sharedAccount"].is_string()
+    })
+}
 
 /// Forget the open list and invalidate every page still in flight: a new list, as at sign-out
 /// (which also empties the model itself) or when the unified folder is turned off. The generation
@@ -1430,7 +1458,7 @@ pub fn first_page_snapshot() -> Option<(Value, Option<usize>, crate::jmap::ListP
         if l.loading || l.uncacheable || l.emails.is_empty() || !l.filter["text"].is_null() || l.filter["unified"] == true { return None; }
         let n = page_size().max(l.section);
         let emails: Vec<Value> = l.emails.iter().take(n).cloned().collect();
-        let threads = emails.iter().filter_map(|m| m["threadId"].as_str()).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
+        let threads = emails.iter().filter_map(crate::thread_rows::key).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
         let s = l.sync.as_ref();
         let page = crate::jmap::ListPage {
             total: l.total, threads, emails,
@@ -1535,7 +1563,7 @@ pub fn fetch_more(c: &Client, m: &MoreLoad) -> Page {
         // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
         Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.collapse).map(plain),
         // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
-        None => c.list_page(m.filter.clone(), m.pos, m.anchor.as_deref(), page_size(), m.collapse),
+        None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size(), m.collapse),
     }
 }
 
@@ -1561,7 +1589,7 @@ pub fn more_loaded(m: &MoreLoad, res: Page) -> (MoreLanded, Vec<String>) {
         // re-queries in full
         if l.sync.as_ref().map(|s| Some(&s.query)) != Some(p.query_state.as_ref()) { l.sync = None; }
         let before = l.emails.len();
-        let replaced = m.collapse && (m.unified.is_some() || m.unread_first.is_some());
+        let replaced = m.collapse && (m.unified.is_some() || m.unread_first.is_some() || m.filter["__sharedAccount"].is_string());
         let landed = if replaced {
             let fresh = p.emails;
             let before = std::mem::replace(&mut l.emails, fresh.clone());
@@ -1801,6 +1829,13 @@ pub fn all_conversation_rows(ids: &[String]) -> bool {
     })
 }
 
+fn cache_account(id: &str) -> Option<String> {
+    match crate::unified::parse_row(id) {
+        Some((login, shared, _)) => crate::unified::cached_client(login).map(|c| c.key_for(shared.unwrap_or(&c.account))),
+        None => Some(folder_scope()),
+    }
+}
+
 /// Update a message locally (optimistic UI). The reader's cached copies (bodies, conversation
 /// rows, the open message) take the change too.
 pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
@@ -1814,10 +1849,12 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
             }
         }
     });
-    crate::bodycache::with(|b| b.patch_local(ids, |i| crate::unified::real_id(i).to_string(), &f));
+    crate::bodycache::with(|b| b.patch_local(ids, cache_account, |i| crate::unified::real_id(i).to_string(), &f));
     crate::CUR_MSG.with(|x| {
         if let Some((m, _)) = x.borrow_mut().as_mut() {
-            if ids.iter().any(|i| m["id"] == i.as_str() || m["id"] == crate::unified::real_id(i)) { f(Arc::make_mut(m)); }
+            if let Some(id) = m["__rowId"].as_str().or_else(|| m["id"].as_str()) {
+                if ids.iter().any(|i| i == id) { f(Arc::make_mut(m)); }
+            }
         }
     });
 }
@@ -1825,7 +1862,7 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
 /// Drop messages from the list (moved or deleted): the unread-first section, the total and the
 /// selection follow.
 pub fn remove_local(ids: &[String]) {
-    crate::bodycache::with(|b| b.remove_local(ids, |i| crate::unified::real_id(i).to_string()));
+    crate::bodycache::with(|b| b.remove_local(ids, cache_account, |i| crate::unified::real_id(i).to_string()));
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         let before = l.emails.len();
@@ -2401,13 +2438,23 @@ pub fn action_target(action: &str) -> Option<String> {
 /// Mark the row as read locally (the reader opened it).
 pub fn mark_read_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(true));
-    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = false; }
+    refresh_conversation_unread(rows, id);
 }
 
 /// Undoes [`mark_read_local`] (the server did not take the mark).
 pub fn mark_unread_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(false));
-    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = true; }
+    refresh_conversation_unread(rows, id);
+}
+
+fn refresh_conversation_unread(rows: &mut [Mail], id: &str) {
+    LIST.with(|l| {
+        let l = l.borrow();
+        let Some(message) = l.emails.iter().find(|m| crate::thread_rows::members(m).any(|e| e["id"] == id)) else { return; };
+        if let Some(row) = rows.iter_mut().find(|r| message["id"] == r.id) {
+            row.unread = crate::thread_rows::unread(message);
+        }
+    });
 }
 
 /// Previews often pad with invisible characters (zero-width, soft hyphen, combining grapheme

@@ -24,6 +24,22 @@ pub fn is_conversation(row: &Value) -> bool {
     row.get("__threadMembers").is_some()
 }
 
+pub fn put_newest_first(row: &mut Value) {
+    let Some(others) = row.get_mut("__threadMembers").and_then(Value::as_array_mut) else { return; };
+    let Some((i, at)) = others.iter().map(timestamp).enumerate().max_by_key(|(_, at)| *at) else { return; };
+    let latest = others.remove(i);
+    if at <= timestamp(row) {
+        row["__threadMembers"].as_array_mut().unwrap().push(latest);
+        return;
+    }
+    let me = row["__threadMe"].as_str().unwrap_or("").to_string();
+    let mut old = std::mem::replace(row, latest);
+    let Value::Array(mut siblings) = old.as_object_mut().unwrap().remove("__threadMembers").unwrap() else { unreachable!() };
+    old.as_object_mut().unwrap().remove("__threadMe");
+    siblings.push(old);
+    attach(row, siblings, &me);
+}
+
 pub fn timestamp(m: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str()?).ok()
 }
@@ -49,20 +65,22 @@ pub fn collapse(mut emails: Vec<Value>, me: &str) -> Vec<Value> {
     rows
 }
 
-pub fn participants(row: &Value) -> Option<String> {
-    if siblings(row).is_empty() { return None; }
+pub fn participants(row: &Value, recipients: bool) -> Option<String> {
+    if !is_conversation(row) || (!recipients && siblings(row).is_empty()) { return None; }
     let me = row["__threadMe"].as_str().unwrap_or("");
     let mut timeline: Vec<_> = members(row).collect();
-    timeline.sort_by_key(|m| timestamp(m));
+    timeline.sort_by_key(|m| std::cmp::Reverse(timestamp(m)));
     let mut seen = HashSet::new();
-    let people: Vec<_> = timeline.into_iter().flat_map(|m| m["from"].as_array().into_iter().flatten())
+    let people: Vec<_> = timeline.into_iter().flat_map(|m| {
+        m[if recipients { "to" } else { "from" }].as_array().into_iter().flatten().take(if recipients { usize::MAX } else { 1 })
+    })
         .filter_map(|a| {
             let email = a["email"].as_str()?.trim();
             if email.is_empty() || !seen.insert(email.to_ascii_lowercase()) { return None; }
             if email.eq_ignore_ascii_case(me) { return Some("me"); }
             let name = a["name"].as_str().unwrap_or("").trim();
-            Some(if name.is_empty() { email } else { name })
-        }).collect();
+            Some(if name.is_empty() { email.split('@').next().unwrap_or(email) } else { name })
+        }).take(4).collect();
     (!people.is_empty()).then(|| people.join(", "))
 }
 
@@ -72,6 +90,15 @@ pub fn unread(row: &Value) -> bool {
 
 pub fn any_keyword(row: &Value, kw: &str) -> bool {
     members(row).any(|m| m["keywords"][kw] == true)
+}
+
+pub fn filter_mailbox(filter: &Value) -> Option<&str> {
+    filter["inMailbox"].as_str().or_else(|| {
+        if filter["operator"] != "AND" { return None; }
+        let mut mailboxes = filter["conditions"].as_array()?.iter().filter_map(filter_mailbox);
+        let id = mailboxes.next()?;
+        mailboxes.all(|other| other == id).then_some(id)
+    })
 }
 
 /// Evaluate the structural filters used in mail views. Text matching belongs to the
@@ -135,7 +162,7 @@ mod tests {
         let rows = collapse(vec![old, latest], "mine@example.test");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "two");
-        assert_eq!(participants(&rows[0]).as_deref(), Some("Someone, me"));
+        assert_eq!(participants(&rows[0], false).as_deref(), Some("me, Someone"));
         assert!(unread(&rows[0]));
         assert!(any_keyword(&rows[0], "$flagged"));
         assert_eq!(rows[0]["keywords"]["$flagged"], false);
