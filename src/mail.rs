@@ -2383,11 +2383,33 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
         p.failures = c.email_set_report(&updates, &[]);
     } else if p.permanent {
-        p.failures = c.email_set_report(&[], &p.ids);
+        let messages = conversation_source_messages(c, p)?;
+        let ids = messages.into_iter().filter_map(|(m, _)| m["id"].as_str().map(String::from)).collect::<Vec<_>>();
+        p.failures.extend(c.email_set_report(&[], &ids));
     } else if crate::undo::moves(&p.action) || p.action.starts_with("moveto:") {
         scoped_move(c, p)?;
     } else { return apply_remote(c, p); }
     Ok(())
+}
+
+fn conversation_source_messages(c: &Client, p: &mut ApplyPlan) -> Result<Vec<(Value, String)>, String> {
+    let ids: Vec<_> = p.ids.iter().cloned().map(Value::from).collect();
+    let fresh = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
+    let mut by_id: HashMap<_, _> = fresh.into_iter().filter_map(|m| Some((m["id"].as_str()?.to_string(), m))).collect();
+    let sources: HashMap<_, _> = p.move_scope.iter().map(|(id, src)| (id.as_str(), src)).collect();
+    let mut messages = Vec::new();
+    for id in &p.ids {
+        let Some(message) = by_id.remove(id) else {
+            p.failures.push((id.clone(), "The message no longer exists.".into()));
+            continue;
+        };
+        let Some(source) = sources.get(id.as_str()).filter(|source| message["mailboxIds"][source.as_str()] == true) else {
+            p.failures.push((id.clone(), "The message has left its original folder.".into()));
+            continue;
+        };
+        messages.push((message, (*source).clone()));
+    }
+    Ok(messages)
 }
 
 fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
@@ -2408,25 +2430,14 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
         _ if read_after => &[("$seen", true)],
         _ => &[],
     };
-    let ids: Vec<_> = p.ids.iter().cloned().map(Value::from).collect();
-    let fresh = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
-    let by_id: HashMap<_, _> = fresh.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
-    let sources: HashMap<_, _> = p.move_scope.iter().map(|(id, src)| (id.as_str(), src)).collect();
     let mut updates = Vec::new();
-    for id in &p.ids {
-        let Some(message) = by_id.get(id.as_str()) else {
-            p.failures.push((id.clone(), "The message no longer exists.".into()));
-            continue;
-        };
-        let Some(source) = sources.get(id.as_str()).filter(|source| message["mailboxIds"][source.as_str()] == true) else {
-            p.failures.push((id.clone(), "The message has left its original folder.".into()));
-            continue;
-        };
+    for (message, source) in conversation_source_messages(c, p)? {
+        let Some(id) = message["id"].as_str() else { continue; };
         let Some(target) = targets.get(id) else { continue; };
         let mut changes = serde_json::Map::new();
         let mut restore = serde_json::Map::new();
-        if *source != target {
-            let remove = crate::jmap::mailbox_path(source);
+        if &source != target {
+            let remove = crate::jmap::mailbox_path(&source);
             let add = crate::jmap::mailbox_path(target);
             changes.insert(remove.clone(), Value::Null);
             changes.insert(add.clone(), json!(true));
@@ -2439,10 +2450,10 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
             restore.insert(path, if message["keywords"][keyword] == true { json!(true) } else { Value::Null });
         }
         if !changes.is_empty() {
-            updates.push((id.clone(), Value::Object(changes)));
-            p.restore_patches.insert(id.clone(), Value::Object(restore));
+            updates.push((id.to_string(), Value::Object(changes)));
+            p.restore_patches.insert(id.to_string(), Value::Object(restore));
         } else {
-            p.failures.push((id.clone(), "The message is already in the destination folder.".into()));
+            p.failures.push((id.to_string(), "The message is already in the destination folder.".into()));
         }
     }
     p.failures.extend(c.email_set_report(&updates, &[]));

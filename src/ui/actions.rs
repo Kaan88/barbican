@@ -121,7 +121,7 @@ pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str,
     let read_after = action == "delete" && delete_how == "trash-and-read";
     // the folder counts on screen are the active account's: another account's message (a unified
     // row) is in folders of its own, whose ids may be the same short ids as folders here
-    let move_scope = if expanded && !permanent && (crate::undo::moves(&action) || action.starts_with("moveto:")) {
+    let move_scope = if expanded && (crate::undo::moves(&action) || action.starts_with("moveto:")) {
         mail::conversation_move_scope(ids)
     } else { vec![] };
     let target = mail::action_target(&action);
@@ -129,7 +129,7 @@ pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str,
         msgs.iter().filter_map(|m| {
             let id = m["id"].as_str()?;
             let mut count = m.clone();
-            if let Some((_, source)) = move_scope.iter().find(|(raw, _)| raw == crate::unified::real_id(id)) {
+            if let Some((_, source)) = move_scope.iter().find(|(raw, _)| !permanent && raw == crate::unified::real_id(id)) {
                 if let Some(boxes) = count["mailboxIds"].as_object_mut() {
                     boxes.retain(|folder, _| folder == source || target.as_ref() == Some(folder));
                 }

@@ -211,17 +211,22 @@ fn live_conversation_rows() {
 
     let trash_a = create(6, trash, true, &format!("Re: {subject}"), false, true, false);
     let trash_b = create(7, trash, true, &format!("Re: {subject}"), false, true, false);
+    let stale_trash = create(8, trash, true, &format!("Re: {subject}"), false, true, false);
     install(json!({"inMailbox": trash}));
-    let ids = mail::action_ids(std::slice::from_ref(&trash_b));
-    assert_eq!(ids.iter().cloned().collect::<std::collections::BTreeSet<_>>(), [trash_a.clone(), trash_b.clone()].into_iter().collect());
+    let ids = mail::action_ids(std::slice::from_ref(&stale_trash));
+    assert_eq!(ids.iter().cloned().collect::<std::collections::BTreeSet<_>>(), [trash_a.clone(), trash_b.clone(), stale_trash.clone()].into_iter().collect());
+    assert_eq!(alice.move_to(std::slice::from_ref(&stale_trash), archive).unwrap().0, 1);
     let mut planned = actions::run_resolved_rows(&ids, "delete", trash, "", &ids, true);
     assert!(planned.plan.permanent);
     assert!(planned.undo.is_none());
     mail::apply_remote_record(&alice, &mut planned.plan).unwrap();
-    assert!(planned.plan.failures.is_empty(), "{:?}", planned.plan.failures);
+    assert_eq!(planned.plan.failures.len(), 1);
+    assert_eq!(planned.plan.failures[0].0, stale_trash);
     let survivors = read(&ids);
     cleanup.ids.retain(|id| !ids.contains(id) || survivors.iter().any(|m| m["id"] == *id));
-    assert!(survivors.is_empty());
+    assert_eq!(survivors.len(), 1);
+    assert_eq!(survivors[0]["id"], stale_trash);
+    assert_eq!(survivors[0]["mailboxIds"], json!({archive: true}));
     assert_eq!(read(&[root.clone(), second.clone(), reply.clone(), sent_id, different]).len(), 5);
     eprintln!("PASS permanent Trash Delete destroyed both Trash replies and preserved the conversation elsewhere");
 
