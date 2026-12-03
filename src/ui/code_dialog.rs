@@ -78,10 +78,11 @@ fn lay(p: &mut Painter, preview: &Preview, cell: f32, show_points: bool) -> Laid
             let w = if s.look == Look::Tab {
                 tab_stop - x.rem_euclid(tab_stop)
             } else {
-                let key = (s.text.as_str(), s.look == Look::Unicode);
+                let with_points = show_points && matches!(s.look, Look::Unicode | Look::AsciiWithMarks);
+                let key = (s.text.as_str(), with_points);
                 let mut measure = || {
                     let glyph = p.measure(Face::Mono, FONT, &s.text);
-                    let points = if show_points && s.look == Look::Unicode {
+                    let points = if with_points {
                         p.measure(Face::Mono, FONT, &s.code_points()).ceil()
                     } else { 0.0 };
                     (glyph, points)
@@ -375,7 +376,7 @@ impl CodeDialog {
         }
         let legend = if self.preview.non_ascii == 0 { LEGEND.into() } else {
             let toggle = if self.show_points { "Hide" } else { "Show" };
-            format!("{LEGEND}   F2 {toggle} code points")
+            format!("{LEGEND}\nPlain underline for ASCII with combining marks   F2 {toggle} code points")
         };
         let legend_h = p.paragraph_height(Face::Ui, 12.0, w, &legend);
         p.paragraph(Face::Ui, 12.0, x, y, w, &legend, muted);
@@ -420,12 +421,18 @@ impl CodeDialog {
                 let clip = p.clip(Rect::new(sx, band, sw, LINE_H));
                 match s.look {
                     Look::Text => { p.text(Face::Mono, FONT, sx, cy, &s.text, pal.text, f32::INFINITY); }
-                    Look::Unicode => {
+                    Look::Unicode | Look::AsciiWithMarks => {
                         let glyph_w = if self.show_points { p.measure(Face::Mono, FONT, &s.text).max(s.width as f32 * self.cell).ceil() }
                             else { sw };
                         let mark_w = (glyph_w - 1.0).max(1.0);
-                        p.fill_a(Rect::new(sx, cy - 8.0, mark_w, 16.0), pal.accent, if pal.dark { 0.24 } else { 0.16 });
-                        if hc { p.fill(Rect::new(sx, cy + 7.0, mark_w, 1.0), pal.text); }
+                        if s.look == Look::AsciiWithMarks {
+                            let ink = if hc { pal.text } else if pal.dark { mdshared_ui::theme::DARK.accent }
+                                else { mdshared_ui::theme::LIGHT.accent };
+                            p.fill(Rect::new(sx, cy + 7.0, mark_w, 2.0), ink);
+                        } else {
+                            p.fill_a(Rect::new(sx, cy - 8.0, mark_w, 16.0), pal.accent, if pal.dark { 0.24 } else { 0.16 });
+                            if hc { p.fill(Rect::new(sx, cy + 7.0, mark_w, 1.0), pal.text); }
+                        }
                         p.text(Face::Mono, FONT, sx, cy, &s.text, pal.text, f32::INFINITY);
                         if self.show_points {
                             p.text(Face::Mono, FONT, sx + glyph_w, cy, &s.code_points(), muted, f32::INFINITY);
@@ -772,9 +779,9 @@ mod tests {
                 let px = draw_palette(&mut d, &mut gfx, &pal, hc);
                 let g = d.geo.unwrap();
                 let segs = &d.laid.as_ref().unwrap().segs[0];
-                let x = (g.code.x + LEFT + 2.0) as u32;
+                let x = (g.code.x.round() + LEFT + 2.0) as u32;
                 let ux = x + segs[1].0 as u32;
-                let cy = (g.code.y + 6.0 + LINE_H / 2.0) as u32;
+                let cy = (g.code.y.round() + 6.0 + LINE_H / 2.0) as u32;
                 assert_eq!(at(&px, x, cy - 7), pal.field);
                 assert_ne!(at(&px, ux, cy - 7), pal.field);
                 if hc { assert_eq!(at(&px, ux, cy + 7), pal.text); }
@@ -783,19 +790,51 @@ mod tests {
     }
 
     #[test]
+    fn macron_filename_pair_marks_ascii_and_non_ascii_bases_differently() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for dark in [false, true] {
+            let pal = crate::ui::metrics::branded(dark);
+            for hc in [false, true] {
+                let mut d = dialog(".\\l\u{0304}\u{0196}\u{0304}.ps1\n.\\\u{0196}\u{0304}l\u{0304}.ps1");
+                let px = draw_palette(&mut d, &mut gfx, &pal, hc);
+                let g = d.geo.unwrap();
+                let laid = d.laid.as_ref().unwrap();
+                let ink = if hc { pal.text } else if dark { mdshared_ui::theme::DARK.accent }
+                    else { mdshared_ui::theme::LIGHT.accent };
+                for (i, (ascii, non_ascii)) in [(1, 2), (2, 1)].into_iter().enumerate() {
+                    let x = |s: usize| (g.code.x.round() + LEFT + laid.segs[i][s].0) as u32;
+                    let cy = (g.code.y.round() + 6.0 + LINE_H * (i as f32 + 0.5)) as u32;
+                    let has_plain_background = |s: usize| {
+                        let end = x(s) + (laid.segs[i][s].1 - 1.0) as u32;
+                        (cy - 6..cy + 6).any(|y| (x(s)..end).any(|x| at(&px, x, y) == pal.field))
+                    };
+                    assert!(has_plain_background(ascii));
+                    assert!(!has_plain_background(non_ascii));
+                    assert_eq!(at(&px, x(ascii) + 2, cy + 8), ink);
+                    assert_eq!(at(&px, x(non_ascii) + 2, cy + 8), pal.field);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_code_point_toggle_remeasures_the_row_and_keeps_the_original_text() {
         let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let mut d = dialog("x\u{0196}y");
+        let text = "l\u{0304}\u{0196}\u{0304}";
+        let mut d = dialog(text);
         draw(&mut d, &mut gfx, false);
         let width = d.laid.as_ref().unwrap().rows[0];
+        let spans = d.laid.as_ref().unwrap().segs[0].clone();
         let time = later(&d);
         assert_eq!(d.key(&KeyName::F(2), Mods::default(), false, time, true), None);
         assert!(d.show_points && d.laid.is_none());
         assert_eq!(d.key(&KeyName::F(2), Mods::default(), true, time, true), None);
         assert!(d.show_points);
         draw(&mut d, &mut gfx, false);
-        assert!(d.laid.as_ref().unwrap().rows[0] > width + d.cell * 7.0);
-        assert_eq!(d.preview.text, "x\u{0196}y");
+        for (span, old) in d.laid.as_ref().unwrap().segs[0].iter().zip(spans) {
+            assert!(span.1 > old.1 + d.cell * 7.0);
+        }
+        assert_eq!(d.preview.text, text);
         assert_eq!(d.key(&KeyName::F(2), Mods::default(), false, time, true), None);
         draw(&mut d, &mut gfx, false);
         assert_eq!(d.laid.as_ref().unwrap().rows[0], width);

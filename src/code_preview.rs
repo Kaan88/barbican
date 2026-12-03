@@ -22,8 +22,9 @@
 //!   change how the text reads where it is pasted);
 //! - unattached combining marks, long stacks and marks that can compose or reorder under NFC:
 //!   `‹+U+0301›` (with counts for consecutive identical marks);
-//! - every visible non-ASCII character: the original glyph on a tinted background, with optional
-//!   code point labels. ASCII resemblance only changes the summary;
+//! - visible non-ASCII bases: the original grapheme on a tinted background. ASCII bases with
+//!   combining marks keep a plain background and get an underline. Both have optional code point
+//!   labels. ASCII resemblance only changes the summary;
 //! - right-to-left letters are drawn one by one, in the order they are copied (no reordering);
 //! - a line break at the very end (pasted into a terminal it runs the line): `↵`, and said.
 //!
@@ -52,8 +53,10 @@ const CHUNK: usize = 128;
 pub enum Look {
     /// The text itself.
     Text,
-    /// The original visible glyphs of a grapheme containing non-ASCII characters.
+    /// A tinted grapheme with a non-ASCII base.
     Unicode,
+    /// An underlined grapheme with an ASCII base and non-ASCII marks.
+    AsciiWithMarks,
     /// A mark for white space (a tab, a space at a line end, a long blank run, the final line break).
     Space,
     /// A tab arrow, ending at the next measured tab stop.
@@ -176,7 +179,7 @@ fn looks_like_ascii(c: char) -> bool {
         | '\u{201c}' | '\u{201d}' | '\u{2024}' | '\u{2025}' | '\u{2212}' | '\u{ff01}'..='\u{ff5e}') { return true; }
     let mut utf8 = [0; 4];
     let mut skeleton = unicode_security::skeleton(c.encode_utf8(&mut utf8)).peekable();
-    skeleton.peek().is_some() && skeleton.all(|part| part.is_ascii_alphanumeric())
+    skeleton.peek().is_some() && skeleton.all(|part| part.is_ascii_graphic())
 }
 
 /// A right-to-left letter (Hebrew, Arabic, Syriac, Thaana, NKo, ... and their presentation
@@ -357,7 +360,8 @@ fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
                 let width = if rtl(c) { 1 } else { cells(c) };
                 let ambiguous = !ComposingNormalizerBorrowed::new_nfc().is_normalized(&text)
                     || (j > i + 1 && v[i + 1..j].iter().copied().all(combining) && ambiguous_marks(c, &v[i + 1..j]));
-                segs.push(Seg { col, width, text, look: Look::Unicode });
+                let look = if c.is_ascii() { Look::AsciiWithMarks } else { Look::Unicode };
+                segs.push(Seg { col, width, text, look });
                 col += width;
                 if ambiguous && j > i + 1 {
                     hidden += j - i - 1;
@@ -508,6 +512,33 @@ mod tests {
             }
             assert!(p.summary().contains("some look like ASCII letters or punctuation"));
         }
+    }
+
+    #[test]
+    fn ascii_operator_skeletons_trigger_the_lookalike_summary() {
+        for c in ['\u{02c3}', '\u{2215}', '\u{ff5c}', '\u{0589}', '\u{037e}'] {
+            let text = format!("x {c} y");
+            let p = preview(text.clone()).unwrap();
+            assert_eq!(p.text, text);
+            assert!(p.lookalikes, "U+{:04X}", c as u32);
+            assert!(p.summary().contains("some look like ASCII letters or punctuation"));
+        }
+        assert!(!preview("x > / | : ; y".into()).unwrap().lookalikes);
+    }
+
+    #[test]
+    fn combining_marks_preserve_the_base_scalars_preview_styles() {
+        let text = ".\\l\u{0304}\u{0196}\u{0304}.ps1\n.\\\u{0196}\u{0304}l\u{0304}.ps1";
+        let p = preview(text.into()).unwrap();
+        assert_eq!(p.text, text);
+        assert_eq!(p.non_ascii, 6);
+        for (r, line) in p.rows.iter().zip(text.lines()) { assert_eq!(row_text(r), line); }
+        let first = &p.rows[0].segs;
+        let second = &p.rows[1].segs;
+        assert_eq!((first[1].look, first[2].look), (Look::AsciiWithMarks, Look::Unicode));
+        assert_eq!((second[1].look, second[2].look), (Look::Unicode, Look::AsciiWithMarks));
+        assert_eq!(first[1].code_points(), " ‹U+0304›");
+        assert_eq!(first[2].code_points(), " ‹U+0196› ‹U+0304›");
     }
 
     #[test]

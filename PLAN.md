@@ -2108,6 +2108,13 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Origin/main remained `b97dd9c` after fetching. The full suite passed 2,136 unit tests and two integration tests. Eight Copy code tests passed, including five in headless Edge. The live test was skipped because the test passwords were absent. The release built with zero warnings.
 - All 26 probes passed across four background dialog captures in light, dark and More contrast. The sample includes the Latin iota path, Greek filename, and German, Turkish and Chinese comments. A separate background check showed and hid the F2 labels while preserving the original text. The foreground watchers recorded no activation. Images are in `../review/img/v32-copycode8/`.
 
+### v32-copycode recheck of 39e004b
+
+- The grapheme's base determines the mark. A non-ASCII base gets a full tint, and an ASCII base with combining marks keeps its plain background and gets a two-pixel underline. More contrast uses the text colour for the underline and keeps the tinted box on non-ASCII bases. The two macron filenames show the treatments in opposite order. F2 labels the code points in both cases and Copy preserves the original text.
+- The summary checks visible ASCII symbols in the bundled confusables skeleton, including operator lookalikes. The skeleton changes the warning wording only.
+- Origin/main stayed at `b97dd9c` after fetching. The full suite passed 2,139 unit tests and two integration tests. All eight Copy code tests passed, including five in headless Edge. The live test was skipped because test passwords were absent. The release built with zero warnings.
+- All 28 mockshot probes passed across four background captures with the filename pair visible and the code point labels off. The foreground watcher recorded no activation. Comparisons are in `../review/img/v32-copycode9/`.
+
 ## v31-pin2: toolkit Q1–Q8 (2026-12-03)
 
 - Pin Cargo.toml and Cargo.lock from 0ac7189 to f43818dfb6c31b84beef3e31d90246824a0c1ca3.

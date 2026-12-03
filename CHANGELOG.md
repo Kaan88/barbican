@@ -15,6 +15,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Copy code tints visible non-ASCII text while keeping its original glyphs. The summary counts non-ASCII characters and flags possible ASCII lookalikes. F2 shows their exact code points.
 
+- Copy code underlines combining marks on ASCII bases and tints graphemes with non-ASCII bases. The lookalike warning now includes ASCII operators and punctuation.
+
 - Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.
 
 - Keep opened drafts safe during cleanup, track composer quotes after keyboard edits, respect conversation rights and later moves when undoing mail, retain calendar dropdown focus, show Undo in Files previews, and retry pending notification acknowledgements after restart.
