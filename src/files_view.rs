@@ -723,7 +723,7 @@ pub enum Shown {
     Text(String, bool),
     /// an .eml's or HTML file's page (doc_page) and its body as it came (the text shown when
     /// there is no web view)
-    Doc { page: String, body: String, head: Option<EmlHead> },
+    Doc { page: String, body: String, head: Option<EmlHead>, cut: bool },
     Error(String),
 }
 
@@ -821,11 +821,13 @@ pub fn eml_preview(m: &Value) -> Shown {
         if !value.is_empty() { header.push_str(&format!("<div><strong>{label}</strong> {}</div>", crate::esc(value))); }
     }
     header.push_str("</header><hr>");
+    let cut = crate::reader::displayed_truncated(m);
+    if cut { header.push_str(&format!("<p><strong>{}</strong></p>", crate::esc(CUT_NOTE))); }
     // An imported message can claim any From address. Apply only the reader's global
     // allow policy until the sender can be authenticated.
     let allow = files_allow_remote();
     let body = crate::body_html(m);
-    Shown::Doc { page: doc_page_with_remote(&body, allow, &header), body, head: Some(head) }
+    Shown::Doc { page: doc_page_with_remote(&body, allow, &header), body, head: Some(head), cut }
 }
 
 fn files_allow_remote() -> bool {
@@ -847,7 +849,7 @@ pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
         Kind::Pdf => Shown::Error("This file does not have a PDF header.".into()),
         Kind::Html => {
             let (body, _) = decode_text(bytes, mime, MAX_HTML_BYTES as usize);
-            Shown::Doc { page: doc_page_with_remote(&body, files_allow_remote(), ""), body, head: None }
+            Shown::Doc { page: doc_page_with_remote(&body, files_allow_remote(), ""), body, head: None, cut: false }
         }
         Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
         _ if binary_text(bytes, mime) => Shown::Error("This file contains binary data. Download it to open it.".into()),
@@ -902,6 +904,16 @@ Attachments: a.pdf (1 KB)
 "), "{t}");
         assert!(t.contains("Hello there") && !t.contains("Cc:"), "{t}");
         assert_eq!(doc_text("<p>x</p>", None), "x");
+    }
+
+    #[test]
+    fn an_eml_preview_reports_a_body_truncated_by_email_parse() {
+        let mut m = json!({"textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "beginning", "isTruncated": true}}});
+        assert!(matches!(eml_preview(&m), Shown::Doc { page, cut: true, .. }
+            if page.find(CUT_NOTE).zip(page.find("beginning</pre>")).is_some_and(|(note, body)| note < body)));
+        m["bodyValues"]["1"]["isTruncated"] = json!(false);
+        assert!(matches!(eml_preview(&m), Shown::Doc { page, cut: false, .. } if !page.contains(CUT_NOTE)));
     }
 
     fn e(name: &str, dir: bool, size: u64, modified: i64) -> Entry { Entry::new(name, dir, size, modified) }

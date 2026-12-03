@@ -30,6 +30,7 @@ pub(super) struct FilePreview {
     web_error: Option<String>,
     still: Option<crate::ui_types::Raster>,
     covered_still: Option<crate::ui_types::Raster>,
+    cover_capture: Option<u64>,
     text_layout: TextLayout,
     fallback_text: Option<String>,
     text_draw_us: u128,
@@ -58,7 +59,7 @@ impl FilePreview {
         self.scroll = (self.scroll + by).clamp(0.0, self.scroll_limit);
     }
 
-    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page) {
+    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, toast: bool) {
         self.hits.clear();
         let pal = &mdshared_ui::theme::DARK;
         let r = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
@@ -92,6 +93,7 @@ impl FilePreview {
         let strip_h = if self.image() && self.order.len() > 1 { 84.0 } else { 0.0 };
         let details = if self.details { stage.w.min(280.0) } else { 0.0 };
         let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
+        if self.use_web && toast { body.h = (r.bottom() - FILES_STATUS_INSET - 8.0 - body.y).clamp(0.0, body.h); }
         if self.image() && body.w > 820.0 {
             body = Rect::new(body.cx() - 410.0, body.y, 820.0, body.h);
         }
@@ -109,9 +111,10 @@ impl FilePreview {
                 p.fill(body, [255, 255, 255]);
                 if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
             }
-            Some(Shown::Doc { body: html, head, .. }) => {
+            Some(Shown::Doc { body: html, head, cut, .. }) => {
                 let text = self.fallback_text.get_or_insert_with(|| model::doc_text(html, head.as_ref()));
-                self.scroll_limit = Self::draw_text(p, body, text, "WebView2 could not display this document.", &mut self.scroll, &mut self.text_layout);
+                let note = if *cut { model::CUT_NOTE } else { "WebView2 could not display this document." };
+                self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll, &mut self.text_layout);
             }
             Some(Shown::Pdf(_)) => p.text_center(Face::Ui, 14.0, body, "WebView2 could not display this PDF. Download it to open it.", pal.text),
             None => p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted),
@@ -232,7 +235,7 @@ impl Shell {
         let sub = model::preview_sub(&name, &mime, size);
         self.files.preview = Some(FilePreview {
             key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false,
-            web_error: None, still: None, covered_still: None, text_layout: TextLayout::default(),
+            web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, shot: None,
             scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
         });
@@ -326,6 +329,15 @@ impl Shell {
             }
             WebEvent::Preview(seq, result) => {
                 let Some(preview) = self.files.preview.as_mut() else { return; };
+                if preview.cover_capture == Some(seq) {
+                    preview.cover_capture = None;
+                    if self.files.preview_web_place == Place::Parked {
+                        preview.covered_still = result.ok().and_then(|png| image::load_from_memory(&png).ok())
+                            .map(|image| Arc::new(image.into_rgba8()));
+                        cx.request_redraw_all();
+                    }
+                    return;
+                }
                 if preview.shot.as_ref().is_none_or(|shot| shot.0 != seq) { return; }
                 let (_, path, reply) = preview.shot.take().unwrap();
                 match result.and_then(|png| image::load_from_memory(&png).map_err(|e| e.to_string())) {
@@ -367,8 +379,28 @@ impl Shell {
         if let Some(preview) = self.files.preview.as_mut() { preview.still = None; }
     }
 
-    fn files_preview_covered(&self) -> bool {
-        !self.status.is_empty() || self.files_can_undo() || self.popups().any()
+    pub(in crate::ui::window) fn files_has_preview(&self) -> bool {
+        self.view == RailItem::Files && self.files.preview.is_some()
+    }
+
+    fn files_preview_covered(&self, slot: Rect) -> bool {
+        let popups = self.popups();
+        popups.modal || popups.field_menu || popups.menu.is_some_and(|menu| menu == Rect::default()
+            || (slot.x < menu.right() && menu.x < slot.right() && slot.y < menu.bottom() && menu.y < slot.bottom()))
+    }
+
+    fn files_capture_cover(&mut self, cx: &mut Cx<'_, Msg>, covered: bool) {
+        let Some(preview) = self.files.preview.as_mut() else { return; };
+        if !covered {
+            preview.covered_still = None;
+            preview.cover_capture = None;
+        } else if self.files.preview_web_place == Place::Shown && !preview.start_web
+            && preview.covered_still.is_none() && preview.cover_capture.is_none() {
+            if let Some(web) = self.files.preview_web.as_mut() {
+                preview.covered_still = web.capture(cx).and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
+                if preview.covered_still.is_none() { preview.cover_capture = web.preview().ok(); }
+            }
+        }
     }
 
     pub(in crate::ui::window) fn files_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -376,20 +408,17 @@ impl Shell {
             self.files_close_preview(cx);
             return;
         }
-        let covered = self.files_preview_covered();
-        if let Some(preview) = self.files.preview.as_mut() {
-            if !covered { preview.covered_still = None; }
-            else if self.files.preview_web_place == Place::Shown && !preview.start_web && preview.covered_still.is_none() {
-                preview.covered_still = self.files.preview_web.as_ref().and_then(|w| w.capture(cx))
-                    .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
-            }
+        if let Some(preview) = &self.files.preview {
+            let covered = self.files_preview_covered(preview.slot);
+            self.files_capture_cover(cx, covered);
         }
     }
 
     pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>) {
-        let covered = self.files_preview_covered();
+        let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
+        let covered = self.files_preview_covered(slot);
+        if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
-            let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
             let use_web = self.files.preview.as_ref().is_some_and(|p| p.use_web);
             let place = webview::placement(slot, use_web, covered);
             if place != Place::Shown && self.files.preview_web_place == Place::Shown {
@@ -464,8 +493,9 @@ impl Shell {
     }
 
     pub(super) fn draw_files_preview(&mut self, p: &mut Painter, f: &Frame) {
+        let toast = !self.status.is_empty() || self.files_can_undo();
         if let (Some(preview), Some(page)) = (self.files.preview.as_mut(), self.files.page.as_mut()) {
-            preview.draw(p, f, self.pointer, page);
+            preview.draw(p, f, self.pointer, page, toast);
         }
     }
 
@@ -498,6 +528,8 @@ impl Shell {
                 "web_started": p.use_web && !p.start_web, "views": self.files.preview_web_starts,
                 "scroll": p.scroll, "scroll_limit": p.scroll_limit, "text_draw_us": p.text_draw_us,
                 "placement": format!("{:?}", self.files.preview_web_place),
+                "slot_bottom": p.slot.bottom(), "covered_still": p.covered_still.is_some(),
+                "download_rect": p.hits.iter().find(|(control, _)| *control == Control::Download).map(|(_, r)| [r.cx(), r.cy()]),
                 "kind": match p.shown { None => "loading", Some(Shown::Image(_)) => "image", Some(Shown::Text(..)) => "text",
                     Some(Shown::Doc { .. }) => "document", Some(Shown::Pdf(_)) => "pdf", Some(Shown::Error(_)) => "error" }
             }).to_string()).unwrap_or_else(|| "closed".into()),
@@ -528,7 +560,7 @@ impl Shell {
             key: "automation-fixture".into(), name: label, sub: crate::human_size(meta.len()),
             order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
             use_web: false, start_web: false, navigation_posted: false, web_error: None,
-            still: None, covered_still: None, text_layout: TextLayout::default(), fallback_text: None,
+            still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
             text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false,
             hits: vec![], pressed: None,
         });
@@ -537,12 +569,13 @@ impl Shell {
             let mut bytes = Vec::new();
             let shown = match std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes)) {
                 Ok(_) if kind == Kind::Eml => {
-                    let raw = String::from_utf8_lossy(&bytes);
-                    let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                    let body = bytes.windows(4).position(|separator| separator == b"\r\n\r\n")
+                        .map_or(&[][..], |i| &bytes[i + 4..]);
+                    let shown = String::from_utf8_lossy(&body[..body.len().min(model::TEXT_SHOW_BYTES)]);
                     model::eml_preview(&json!({
                         "subject": "Files preview fixture",
                         "htmlBody": [{"partId": "1", "type": "text/html"}],
-                        "bodyValues": {"1": {"value": body}}
+                        "bodyValues": {"1": {"value": shown, "isTruncated": body.len() > model::TEXT_SHOW_BYTES}}
                     }))
                 }
                 Ok(_) => model::preview_bytes(&bytes, mime, kind),

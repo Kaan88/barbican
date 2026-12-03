@@ -1785,3 +1785,21 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
   All 50 probes passed for the eight Files mockshots. Alice and Bob fixtures were removed after
   loopback checks, including the 40 MiB EML and Trash Undo to several folders. Native input into the
   PDF viewer and native file picker remain unverified under the background-only test rule.
+
+### v32-files2 recheck of 7b22300
+
+- Files result and Undo toasts reserve a strip below the PDF and HTML WebView. The toast close
+  button and Undo take input before the preview. An overlapping popup parks the child and can use
+  WebView2 CapturePreview if the host grab is unavailable. Timed toasts still expire, and toasts
+  set to stay until closed can be dismissed from an open preview.
+- Only the Undo expiry timer retires its hit area. The retired area lasts at most one second and
+  any pointer movement clears it. The WebView only accepts top-level `about:blank` when empty.
+  Truncated EML bodies show the download notice in the WebView and the plain-text fallback.
+- Files ZIP jobs track their own `.mdmail-zip.part` files. Cancel removes the part as the worker
+  stops, and normal exit or an account reset removes it through the same job. Existing sibling
+  files are preserved. A forced process termination can still leave a partial ZIP.
+- Background demo verified timed and persistent PDF download toasts, popup parking, Back history
+  between HTML and PDF, the EML truncation notice, Undo and the post-expiry pointer move, and
+  cancellation and normal exit during an 80 MiB ZIP. No foreground or focus hits in 2,845 samples.
+  Full test results were 1,977 main tests and one integration test passed. The release build had
+  zero warnings and all 50 probes passed across eight light and dark Files mockshots.

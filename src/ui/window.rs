@@ -3880,7 +3880,7 @@ impl App for Shell {
         }
         self.sync_toasts(cx);
         let toast_page = self.toast_page(&f, w, h);
-        self.draw_toasts(p, cx.anim(), toast_page);
+        if !self.files_has_preview() { self.draw_toasts(p, cx.anim(), toast_page); }
         self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
