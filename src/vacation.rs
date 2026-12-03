@@ -270,28 +270,13 @@ pub fn load_filters(c: &Client) -> Option<Filters> {
 pub fn sync_filters(c: &Client, req: &SyncRequest) -> Result<(), String> {
     let Some((scripts, ext, _)) = read_sieve(c)? else { return Ok(()) };
     let text = target_content(c, &scripts)?;
-    let Plan::Write { target, content, activate } = plan_sync(req, &scripts, text.as_deref(), &ext)? else { return Ok(()) };
-    let acc = c.account_for("urn:ietf:params:jmap:sieve");
-    let (blob, _) = c.upload(content.into_bytes(), "application/sieve")?;
-    let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
-    if let Some(err) = v[0][1]["error"].as_object() {
-        return Err(format!("Not saved: {}", err.get("description").and_then(|d| d.as_str()).unwrap_or("invalid script")));
-    }
-    let r = match target {
-        Some(id) => {
-            let mut args = json!({"accountId": acc, "update": { id.clone(): {"blobId": blob} }});
-            if activate { args["onSuccessActivateScript"] = json!(id); }
-            c.call(json!([["SieveScript/set", args, "s"]]))?
-        }
-        None => {
-            let mut args = json!({"accountId": acc, "create": {"n": {"name": "filters", "blobId": blob}}});
-            if activate { args["onSuccessActivateScript"] = json!("#n"); }
-            c.call(json!([["SieveScript/set", args, "s"]]))?
-        }
-    };
-    if r[0][1]["updated"].is_object() || r[0][1]["created"].is_object() { return Ok(()); }
-    Err(format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
-        .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null))))
+    let plan = plan_sync(req, &scripts, text.as_deref(), &ext)?;
+    commit_filter_plan(c, plan, None, &|_| Ok(()))
+}
+
+pub(crate) fn commit_filter_plan(c: &Client, plan: Plan, state: Option<&str>, check: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
+    let Plan::Write { target, content, activate } = plan else { return Ok(()); };
+    crate::server_settings::write_filter_script(c, &content, target.as_deref(), "filters", activate, state, check).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -584,7 +569,7 @@ pub fn check_message(enabled: bool, subject: &str, text: &str, html: Option<&str
 // ---------------------------------------------------------------------------------------------
 
 /// The user's time zone (the system's), UTC when unknown.
-pub fn user_tz() -> Tz { crate::agent::local_tz().parse().unwrap_or(chrono_tz::UTC) }
+pub fn user_tz() -> Tz { crate::platform::local_tz().parse().unwrap_or(chrono_tz::UTC) }
 
 /// The first moment of `day` in `tz`: midnight, or, where the clocks go forward at midnight
 /// (America/Santiago, America/Havana...), the first time of the day that exists.

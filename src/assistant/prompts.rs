@@ -50,7 +50,7 @@ pub fn system_prompt(s: &Settings, identity: &str) -> String {
 /// 14:05 (Europe/Istanbul).` (`toLocaleString("en-GB", …)` with the weekday and month in full,
 /// a 24-hour two-digit time, and the IANA zone).
 pub fn now_line() -> String {
-    let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
+    let zone = crate::platform::local_tz();
     now_line_at(&chrono::Local::now(), &zone)
 }
 

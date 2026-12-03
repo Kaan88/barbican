@@ -8,18 +8,29 @@ const URL: &str = "http://127.0.0.1:18090";
 fn connect(user: &str, password_var: &str) -> Client {
     let password = std::env::var(password_var).expect("set the loopback test account's password");
     let mut c = Client::connect(URL, user, &password, "").expect("loopback sign-in");
+    c.session = loopback_urls(c.session);
+    c.set_live_session(c.session.clone());
+    c
+}
+
+fn loopback_urls(mut session: Value) -> Value {
     // Redirect only the fixture's known localhost aliases to its test listener. After a
     // restart Stalwart may advertise the default HTTPS session URLs until setup settles.
     for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        let path = c.session[key].as_str().and_then(|url| {
+        let path = session[key].as_str().and_then(|url| {
             url.strip_prefix("http://localhost:18090/").or_else(|| url.strip_prefix("https://localhost/"))
         });
         if let Some(path) = path {
-            c.session[key] = json!(format!("{URL}/{path}"));
+            session[key] = json!(format!("{URL}/{path}"));
         }
     }
-    c.set_live_session(c.session.clone());
-    c
+    session
+}
+
+fn refresh_loopback(c: &Client) -> Result<(), String> {
+    c.refresh_session()?;
+    c.set_live_session(loopback_urls(c.session_snapshot()));
+    Ok(())
 }
 
 #[test]
@@ -57,7 +68,8 @@ fn live_shared_mailbox() {
         assert!(result[0][1]["updated"].get(&folder).is_some(), "ACL update: {:?}", result[0][1]["notUpdated"]);
     };
     grant(json!({"mayReadItems": true, "maySetSeen": true, "maySetKeywords": true}));
-    let shared = crate::shared_mail::fetch(&alice, true).expect("rediscover shares through Alice");
+    refresh_loopback(&alice).unwrap();
+    let shared = crate::shared_mail::fetch(&alice, false).expect("rediscover shares through Alice");
     assert!(shared.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
     let user = "alice@barbican.test";
     let row_folder = crate::unified::row_id(user, Some(&bob.account), &folder);
@@ -86,13 +98,15 @@ fn live_shared_mailbox() {
     crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
     assert!(crate::notices::center(|c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read), false));
     crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge the test share on the server");
-    assert!(crate::shared_mail::fetch(&alice, true).unwrap().iter().any(|a| a.id == bob.account
+    refresh_loopback(&alice).unwrap();
+    assert!(crate::shared_mail::fetch(&alice, false).unwrap().iter().any(|a| a.id == bob.account
         && a.boxes.iter().any(|b| b["id"] == folder.as_str())), "acknowledging a notice leaves the ACL in place");
     crate::notices::center(|c| c.remove(&entry.id), true);
     assert!(find_notices().is_empty());
     eprintln!("PASS live share notice is retained, marked read and acknowledged on dismissal");
     grant(Value::Null);
-    let after = crate::shared_mail::fetch(&alice, true).expect("rediscover after revoke");
+    refresh_loopback(&alice).unwrap();
+    let after = crate::shared_mail::fetch(&alice, false).expect("rediscover after revoke");
     assert!(!after.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
     drop(cleanup);
     assert!(matching(&bob, &tag).is_empty());
@@ -594,6 +608,11 @@ fn live_shared_conversation_rights() {
     use crate::{mail, shared_mail, ui::actions, unified};
     use std::{collections::{HashMap, HashSet}, sync::Arc};
 
+    struct RestoreShares<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for RestoreShares<F> {
+        fn drop(&mut self) { (self.0)(); }
+    }
+
     let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     let user = "bob@barbican.test";
     let bob = Arc::new(connect(user, "MDMAIL_TEST_BOB_PASSWORD"));
@@ -611,34 +630,38 @@ fn live_shared_conversation_rights() {
         .unwrap()[0][1]["list"][0]["shareWith"][&bob.account].clone();
     let original_trash_share = share(&trash);
     let share_path = format!("shareWith/{}", bob.account);
-    let grant = |id: &str, rights: Value| {
+    let set_grant = |id: &str, rights: Value| -> Result<(), String> {
         let r = alice.call(json!([["Mailbox/set", {"accountId": alice.account, "update": {
             id: {&share_path: rights}
-        }}, "share"]])).unwrap();
-        assert!(r[0][1]["updated"].get(id).is_some(), "ACL update: {}", r[0][1]["notUpdated"]);
+        }}, "share"]]))?;
+        if r[0][1]["updated"].get(id).is_some() { Ok(()) }
+        else { Err(format!("ACL update: {}", r[0][1]["notUpdated"])) }
     };
+    let grant = |id, rights| set_grant(id, rights).unwrap();
     // Only notices for the test folders or the changed grant, and only IDs absent at baseline.
     let created_folders = std::cell::RefCell::new(Vec::<String>::new());
-    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
-    cleanup.extra.push(Box::new(|| {
+    let cleanup = RestoreShares(|| {
+        if let Err(error) = set_grant(&trash, original_trash_share.clone()) {
+            eprintln!("Could not restore Alice's test Trash grant: {error}");
+        }
+        for id in created_folders.borrow().iter().rev() {
+            if let Err(error) = alice.delete_mailbox(id) { eprintln!("Could not remove temporary folder {id}: {error}"); }
+        }
+        if let Err(error) = refresh_loopback(&bob) { eprintln!("Could not refresh Bob's fixture session: {error}"); }
         let mut owned = created_folders.borrow().clone();
         owned.push(trash.clone());
-        let ids: Vec<_> = crate::notices::list_shares(&bob).unwrap().into_iter()
+        let notices = match crate::notices::list_shares(&bob) {
+            Ok(notices) => notices,
+            Err(error) => { eprintln!("Could not read test share notices during cleanup: {error}"); return; }
+        };
+        let ids: Vec<_> = notices.into_iter()
             .filter(|n| n["objectAccountId"] == alice.account && owned.iter().any(|id| n["objectId"] == *id))
             .filter_map(|n| n["id"].as_str().filter(|id| !before[1].2.contains(*id)).map(str::to_owned))
             .collect();
         for calls in crate::notices::destroy_calls("ShareNotification", &bob.account, &ids, bob.max_set()) {
-            bob.request(calls).expect("remove only new test share notices");
+            if let Err(error) = bob.request(calls) { eprintln!("Could not remove test share notices: {error}"); }
         }
-    }));
-    cleanup.extra.push(Box::new(|| {
-        if share(&trash) != original_trash_share {
-            grant(&trash, original_trash_share.clone());
-        }
-        for id in created_folders.borrow().iter().rev() {
-            alice.delete_mailbox(id).expect("remove temporary shared folder");
-        }
-    }));
+    });
     let create_folder = |name| {
         let id = alice.create_mailbox(&format!("{tag}-{name}"), None).unwrap();
         created_folders.borrow_mut().push(id.clone());
@@ -668,7 +691,10 @@ fn live_shared_conversation_rights() {
         .map(|m| (m["id"].as_str().unwrap().to_owned(), m["mailboxIds"].clone())).collect::<HashMap<_, _>>();
     let initial = snapshot();
     unified::set_active(user, bob.clone());
-    let refresh_rights = || shared_mail::install(bob.state_key(), user.into(), shared_mail::fetch(&bob, true).unwrap());
+    let refresh_rights = || {
+        refresh_loopback(&bob).unwrap();
+        shared_mail::install(bob.state_key(), user.into(), shared_mail::fetch(&bob, false).unwrap());
+    };
     refresh_rights();
     let folder = unified::row_id(user, Some(&alice.account), &source);
     let filter = mail::folder_filter(&folder, None);
@@ -687,17 +713,21 @@ fn live_shared_conversation_rights() {
     };
     assert_eq!(mail::action_ids(selection).len(), 32);
     check(&mail::action_ids(selection), "delete", None).expect("only loaded members are writable");
-    let partial = mail::partial_conversations(selection).pop().expect("40-message conversation is partial");
     let scoped = bob.scoped(&alice.account);
-    let mut members = scoped.complete_conversation(&partial["__conversationFilter"], partial["threadId"].as_str().unwrap()).unwrap();
-    members.retain(|m| m["id"] != unified::real_id(&row));
-    let key = unified::source_key(user, Some(&alice.account));
-    for m in &mut members {
-        unified::tag_row(m, user, Some(&alice.account), &key);
-        m["__viewMailbox"] = json!(source);
-    }
-    assert!(mail::complete_conversations(generation, vec![(row.clone(), members)]));
-    let selected = mail::action_ids(selection);
+    let hydrate = |row: &str, generation| {
+        let selection = [row.to_owned()];
+        let partial = mail::partial_conversations(&selection).pop().expect("40-message conversation is partial");
+        let mut members = scoped.complete_conversation(&partial["__conversationFilter"], partial["threadId"].as_str().unwrap()).unwrap();
+        members.retain(|m| m["id"] != unified::real_id(row));
+        let key = unified::source_key(user, Some(&alice.account));
+        for m in &mut members {
+            unified::tag_row(m, user, Some(&alice.account), &key);
+            m["__viewMailbox"] = json!(source);
+        }
+        assert!(mail::complete_conversations(generation, vec![(row.into(), members)]));
+        mail::action_ids(&selection)
+    };
+    let selected = hydrate(&row, generation);
     assert_eq!(selected.len(), 40);
     assert!(check(&selected, "delete", None).unwrap_err().contains("remove mail"));
     assert_eq!(snapshot(), initial, "the refused Delete must leave all 40 messages unchanged");
@@ -721,7 +751,8 @@ fn live_shared_conversation_rights() {
     assert_eq!(snapshot(), initial, "Undo must restore both of the oldest message's original folders");
     eprintln!("PASS Bob's shared Delete filed all 40 in Alice's Trash only and Undo restored every original folder");
 
-    load();
+    let (row, generation) = load();
+    let selected = hydrate(&row, generation);
     check(&selected, "move", Some(target.as_str())).expect("writable move target");
     let undo = run(&selected, &format!("move:{target}"));
     assert_eq!(undo.len(), 40);
@@ -733,6 +764,7 @@ fn live_shared_conversation_rights() {
     assert!(shared_mail::check_restore(&scoped, &undo).unwrap_err().contains("restore mail"));
     assert_eq!(snapshot(), moved, "the refused Undo must leave all 40 messages in place");
     grant(&source, rights(true, true));
+    refresh_rights();
     shared_mail::check_restore(&scoped, &undo).expect("restore with rejoin permission restored");
     assert_eq!(scoped.update("Email/set", &alice.account, undo).unwrap(), (40, vec![]));
     assert_eq!(snapshot(), initial);

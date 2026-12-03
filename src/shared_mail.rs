@@ -219,12 +219,12 @@ pub fn check_restore(c: &Client, patches: &[(String, Value)]) -> Result<(), Stri
             }
         }
         let full = patch["mailboxIds"].as_object().into_iter().flatten()
-            .filter(|(_, member)| **member == true).map(|(id, _)| id.clone());
+            .filter(|(id, member)| **member == true && current["mailboxIds"][*id] != true)
+            .map(|(id, _)| id.clone());
         let sparse = patch.as_object().into_iter().flatten().filter(|(_, member)| **member == true)
             .filter_map(|(key, _)| key.strip_prefix("mailboxIds/"))
             .map(|id| id.replace("~1", "/").replace("~0", "~"));
-        if !full.chain(sparse).all(|id|
-            current["mailboxIds"][&id] == true || folder(&id).is_some_and(|b| may_add(&b))) {
+        if !full.chain(sparse).all(|id| folder(&id).is_some_and(|b| may_add(&b))) {
             return Err("You don’t have permission to restore mail to its original shared folders.".into());
         }
     }
@@ -438,6 +438,7 @@ mod tests {
         let writable = crate::jmap::mailbox_path("writable/~");
         assert!(check_restore(&c, &[("m".into(), json!({&locked: true, "mailboxIds/target": null}))])
             .unwrap_err().contains("restore mail"));
+        assert!(check_restore(&c, &[("m".into(), json!({"mailboxIds/target": true}))]).is_err());
         assert!(check_restore(&c, &[("m".into(), json!({writable: true, locked: null, "mailboxIds/target": null}))]).is_ok());
     }
 

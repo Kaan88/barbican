@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>AI assistant approval</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="kit.css">
+<link rel="stylesheet" href="mail-assistant.css">
+</head>
+<body>
+<div class="stage"><div class="win">
+  <iframe class="reference-mail" title="Mail reader"></iframe>
+  <div class="backdrop assistant-backdrop">
+    <div class="dialog assistant-dialog assistant-approval">
+      <header class="assistant-head"><h1 class="dlg-title">Approve action</h1></header>
+      <div class="assistant-log"><p class="dlg-text">Create tag “Project review”</p></div>
+      <footer class="dlg-foot">
+        <span class="btn std left assistant-send">Stop</span>
+        <span class="btn std assistant-skip">Skip</span><span class="btn accent assistant-accept">Do it</span>
+      </footer>
+    </div>
+  </div>
+</div></div>
+<script>
+const theme = location.hash === "#dark" ? "dark" : "light";
+document.documentElement.dataset.theme = theme;
+document.querySelector("iframe").src = "mail-3pane.html#" + theme;
+</script>
+</body>
+</html>

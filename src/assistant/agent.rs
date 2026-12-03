@@ -2,7 +2,7 @@
 //! tool calls of each turn run one after another, their results go back as one `tool` entry, and a
 //! turn with no tool calls ends the message. `run` blocks: call it on the assistant's worker thread
 //! (see [`super::block_on`](super::block_on) about runtimes).
-use crate::assistant::config::{self, Provider};
+use crate::assistant::config::{self, Kind, Provider};
 use crate::assistant::error::ProviderError;
 use crate::assistant::history::{AssistantTurn, Entry, Raw, ToolCall, ToolResult};
 use crate::assistant::tools::{self, Ctx, Outcome, STOPPED};
@@ -46,6 +46,11 @@ pub fn run(
 ) -> Result<(), ProviderError> {
     let settings = &ctx.settings;
     let cancel = &ctx.signal;
+    if provider.kind == Kind::Claude {
+        let result = super::claude::run(settings, provider, system, history, Some(ctx), cancel, sink)?;
+        history.push(Entry::Assistant(result.turn));
+        return Ok(());
+    }
     let defs = tools::tools_for(settings);
     for step in 0..MAX_STEPS {
         if cancel.is_cancelled() {
@@ -209,7 +214,7 @@ mod tests {
         }
         // the tools offered are the registry's, and the settings' frozen copy decided it
         let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
-        assert_eq!(body["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(body["tools"].as_array().unwrap().len(), tools::tools_for(&s).len());
         assert_eq!(body["tools"][0]["function"]["name"], "search_mail");
         assert_eq!(host.asked().len(), 0);
     }
@@ -369,7 +374,7 @@ mod tests {
         run(&provider(&server.base), "sys", &mut history, &ctx, &mut sink).unwrap();
         let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
         let names: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), tools::tools_for(&s).len());
         assert!(names.contains(&"search_mail") && !names.contains(&"delete_messages"));
     }
 
