@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Animations no longer flicker: the hover over Settings' categories (and a folder's drop mark) fades into the window's Mica backdrop without a jump at the end; right-clicking in a message, in a conversation message or over a Files preview no longer flashes an old menu, a blank page or the Files list for a frame, and the menu fades away over the message instead of being cut off by it; a PDF preview opens on the viewer's grey instead of showing the Files list and then white; menus fade in as they open (they appeared at once).
+- Animations no longer flicker: the hover over Settings' categories (and a folder's drop mark) fades into the window's Mica backdrop without a jump at the end; right-clicking in a message, in a conversation message or over a Files preview no longer flashes an old menu, a blank page or the Files list for a frame, and the menu fades away over the message instead of being cut off by it; a PDF preview no longer shows the Files list through it while it opens; menus fade in as they open (they appeared at once).
 - Calendar dropdowns apply a choice only while the list is open. Enter returns to the dialog’s default action after a choice, and custom repeat keeps input inside its dialog. Settings undo stays with its own field, digits work in the Tag filter, and contact labels and copy icons use their original sizes.
 
 - Task due times have a quarter-hour list in the chosen clock format. One-line edit menus offer Undo and Redo where available, Tag can filter its list, and Copy to account opens the destination's folders in the same menu. Rail tips sit beside their controls, and contact details and calendar dropdowns use the toolkit controls.

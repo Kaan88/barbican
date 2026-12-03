@@ -1899,13 +1899,25 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
   writes the still under the page just before it parks (0 of 6). Card pages and Files previews
   do the same.
 - Files PDF preview: the view was shown before WebView2 drew, and the Files list showed through
-  it for about 22 ms, then a white placeholder against the viewer's grey. `MailWeb::prime_show`
-  writes the frame's pixels under the view before it shows; the PDF placeholder is the viewer's
-  #333333. A popup over the preview flashed the whole Files list for one frame; with the prime it
-  does not (A/B with `MDMAIL_FLICKER_NO_PRIME=1`).
+  it for about 22 ms. `MailWeb::prime_show` writes the frame's pixels under the view before it
+  shows. A popup over the preview flashed the whole Files list for one frame; with the prime it
+  does not (A/B with `MDMAIL_FLICKER_NO_PRIME=1`). The placeholder stays white: a grey one (the
+  viewer's #333333) showed WebView2's light first PDF frame as a flash (4 of 5 runs, 0 of 3 with
+  white); the viewer's own grey before its white page remains (WebView2's).
 - Menus never faded in: the motion read the menu's rectangle before the menu's draw placed it, so
   the fade ran over an empty rectangle at the window's corner (the stray 14 x 14 redraws) and the
   menu appeared in one frame. The open menu is placed before the motion step (`WinMenu::place`).
+  With fades working, one over a live Files preview started from the placeholder under it (a white
+  block for a frame): fades skip a live Files page as they skip the reader's and the cards', and
+  the preview stays parked through a popup's fade-out as the pages do.
+- After the reboot: merged origin/main 64a2952 (toolkit f43818d; its host, frost, painter and
+  crossfade code behind these findings is unchanged). The fixed cases were captured again on the
+  merged build and on a baseline of main with only the recorder added (`flicker-m-base`,
+  `flicker-m-fix`): main still flashes under the pages (the first right-click in a fresh message
+  showed "No message selected" inside it for 13 ms; a card page 7 ms; the Files list through a
+  PDF preview at open and under a popup), the merged fix does not. It showed one more: the Files
+  preview coming back from parked had its still dropped a frame early, so the prime wrote a white
+  placeholder under it (one frame); the still is now drawn through the un-park frame (0 of 6).
 - Not changed: a list row's hover cross-fades the date and its hover buttons (by design); leaving
   an HTML message hides the page at once and the next message fades in from the reader's
   background (no blank frame beyond the fade's first); a body menu over a live page still opens

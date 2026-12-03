@@ -396,7 +396,10 @@ impl Shell {
 
     fn files_capture_cover(&mut self, cx: &mut Cx<'_, Msg>, covered: bool) {
         let Some(preview) = self.files.preview.as_mut() else { return; };
-        if !covered {
+        // the frame the preview comes back in still draws its still: `prime_show` writes that frame
+        // under the view, and WebView2 takes a frame to draw again after it was parked (a white
+        // placeholder flashed there, v32-flicker); it goes once the view was shown
+        if !covered && self.files.preview_web_place != Place::Parked {
             preview.covered_still = None;
             preview.cover_capture = None;
         } else if self.files.preview_web_place == Place::Shown && !preview.start_web
@@ -445,6 +448,9 @@ impl Shell {
             }
             web.place(cx, slot, place);
             self.files.preview_web_place = place;
+            // back from parked with its still drawn once more (`files_capture_cover`): the next
+            // frame lets the still go, so the next park takes a new one
+            if place == Place::Shown && self.files.preview.as_ref().is_some_and(|p| p.covered_still.is_some()) { cx.request_redraw(slot); }
             if place == Place::Shown && (cx.focused() || crate::automation::enabled()) {
                 if let Some(p) = self.files.preview.as_mut().filter(|p| p.start_web && !p.navigation_posted) {
                     p.navigation_posted = true;
