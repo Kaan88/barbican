@@ -21,7 +21,6 @@ pub struct Spelling {
     body_revision: u64,
     wanted_body: Option<u64>,
     views: std::collections::VecDeque<(View, Vec<Mark>)>,
-    last_band: Range<usize>,
 }
 
 pub(super) type Scrollbars = (Option<(Rect, Rect)>, Option<(Rect, Rect)>);
@@ -119,9 +118,17 @@ impl Spelling {
             None => {
                 let mut marks = Vec::new();
                 let issues = self.checked.issues.as_ref();
-                let band = visible_issues(p, body, area, issues, &self.last_band);
-                for i in band.clone() { collect_word(p, body, area, i, issues[i].clone(), &mut marks); }
-                self.last_band = band;
+                let visible = body.visible_range(p.gfx, area);
+                if !visible.is_empty() {
+                    let first = issues.partition_point(|issue| issue.end <= visible.start);
+                    let end = issues.partition_point(|issue| issue.start < visible.end);
+                    if first < end {
+                        let rects = body.range_rects_many(p.gfx, area, &issues[first..end]);
+                        for (i, word) in rects.into_iter().enumerate() {
+                            collect_word(p.px(), area, first + i, word, &mut marks);
+                        }
+                    }
+                }
                 self.views.push_front((view, marks));
                 self.views.truncate(4);
             }
@@ -137,57 +144,9 @@ impl Spelling {
     }
 }
 
-/// Use one word's geometry to classify its line, even in a long wrapped paragraph.
-/// The toolkit returns no geometry at all for a completely offscreen paragraph.
-/// In that case test the remaining portion of the search for visible text.
-fn visible_issues(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>], previous: &Range<usize>) -> Range<usize> {
-    visible_issue_band(issues, previous, area.rect, |range| body.range_rects(p.gfx, area, range))
-}
-
-fn visible_issue_band(issues: &[Range<usize>], previous: &Range<usize>, view: Rect, mut rects: impl FnMut(Range<usize>) -> Vec<Rect>) -> Range<usize> {
-    let top = view.y;
-    let bottom = view.bottom();
-    let intersects = |r: &Rect| r.bottom() > top && r.y < bottom;
-    let start = partition_near(issues.len(), previous.start, |i, rest| {
-        let rs = rects(issues[i].clone());
-        if rs.is_empty() {
-            !rects(issues[rest.start].start..issues[i].end).iter().any(intersects)
-        } else { rs.iter().all(|r| r.bottom() <= top) }
-    });
-    let end = partition_near(issues.len(), previous.end, |i, rest| {
-        let rs = rects(issues[i].clone());
-        if rs.is_empty() {
-            rects(issues[i].start..issues[rest.end - 1].end).iter().any(intersects)
-        } else { rs.iter().any(|r| r.y < bottom) }
-    });
-    start..end
-}
-
-/// An edit usually leaves either edge in the same place. Confirm each old
-/// edge before probing farther, since the toolkit reshapes a paragraph for
-/// each range request.
-fn partition_near(len: usize, previous: usize, mut before_edge: impl FnMut(usize, Range<usize>) -> bool) -> usize {
-    let hint = previous.min(len);
-    let mut start = 0;
-    let mut end = len;
-    if hint > 0 && !before_edge(hint - 1, start..end) {
-        end = hint - 1;
-    } else if hint < len && before_edge(hint, start..end) {
-        start = hint + 1;
-    } else {
-        return hint;
-    }
-    while start < end {
-        let middle = start + (end - start) / 2;
-        if before_edge(middle, start..end) { start = middle + 1; } else { end = middle; }
-    }
-    start
-}
-
-fn collect_word(p: &mut Painter, body: &mut TextArea, area: Area, issue: usize, range: Range<usize>, out: &mut Vec<Mark>) {
-    for rect in body.range_rects(p.gfx, area, range) {
+fn collect_word(px: f32, area: Area, issue: usize, rects: Vec<Rect>, out: &mut Vec<Mark>) {
+    for rect in rects {
         if rect.bottom() <= area.rect.y || rect.y >= area.rect.bottom() { continue; }
-        let px = p.px();
         let left = rect.x.max(area.rect.x);
         let right = rect.right().min(area.rect.right());
         if right <= left { continue; }
@@ -284,29 +243,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn viewport_edges_are_found_with_any_previous_position() {
-        for hint in 0..=10 {
-            for edge in 0..=9 {
-                assert_eq!(partition_near(9, hint, |i, search| { assert!(search.contains(&i)); i < edge }), edge);
-            }
+    fn scrolled_spelling_marks_keep_their_original_issue_indexes() {
+        use mdshared_ui::{gfx::{Face, Gfx}, textarea::Outcome};
+        let text = "mispelled words on wrapped lines. ".repeat(100);
+        let mut body = TextArea::with_text(&text);
+        let area = Area::new(Rect::new(0.0, 0.0, 170.0, 80.0), Face::Ui, 14.0, 1.0);
+        let mut gfx = Gfx::new();
+        assert_eq!(body.wheel(&mut gfx, area, (40.0, 40.0), (0.0, -250.0)), Outcome::Redraw);
+        let mut spelling = Spelling::default();
+        assert!(spelling.want());
+        let mut checked = spelling.snapshot(&text);
+        checked.issues = text.match_indices("mispelled").map(|(at, word)| at..at + word.len()).collect();
+        assert!(spelling.accept(checked));
+        let bars = body.bars(&mut gfx, area);
+        let mut bmp = mdshared_text::Bitmap::new(170, 80);
+        spelling.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mut body, area, bars, [255, 0, 0]);
+        let marks = &spelling.views[0].1;
+        assert!(marks.first().is_some_and(|mark| mark.issue > 0));
+        let mut expected = Vec::new();
+        for (i, issue) in spelling.issues().iter().enumerate() {
+            collect_word(1.0, area, i, body.range_rects(&mut gfx, area, issue.clone()), &mut expected);
         }
+        assert_eq!(
+            marks.iter().map(|m| (m.issue, m.rect)).collect::<Vec<_>>(),
+            expected.iter().map(|m| (m.issue, m.rect)).collect::<Vec<_>>(),
+        );
     }
-
-    #[test]
-    fn a_view_inside_one_wrapped_paragraph_skips_entire_offscreen_paragraphs() {
-        let issues: Vec<_> = (0..10).map(|i| (i * 5)..(i * 5 + 4)).collect();
-        let viewport = Rect::new(0.0, 40.0, 200.0, 25.0);
-        // The toolkit reports geometry for lines of the intersecting paragraph,
-        // including its offscreen lines, and none for the paragraphs before and after.
-        for hint in [0..1, 3..4, 8..10] {
-            let band = visible_issue_band(&issues, &hint, viewport, |range| {
-                (2..8).filter(|i| range.start < issues[*i].end && issues[*i].start < range.end)
-                    .map(|i| Rect::new(0.0, i as f32 * 10.0, 20.0, 10.0)).collect()
-            });
-            assert_eq!(band, 4..7);
-        }
-    }
-
     #[test]
     fn a_long_paragraph_edit_rechecks_only_surrounding_words() {
         let original = "mispelled correctly ".repeat(6_000);

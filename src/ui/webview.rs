@@ -892,13 +892,9 @@ mod imp {
             Some((img.width, img.height, img.rgba))
         }
 
-        /// Writes `still` (RGBA, the view's size) into the window's own pixels under the view, just
-        /// before the view is parked (v32-flicker). The window's frame is copied to the screen with
-        /// its children clipped out, so under a shown view its pixels are whatever was last copied
-        /// there while nothing covered it: the frame that showed the last menu, or the reader as it
-        /// loaded. The host moves the view away before it copies the new frame, and the compositor
-        /// can show those old pixels for a frame in between (a flash of an old menu or of a blank
-        /// page under a new menu). With the still painted there first, that frame shows the page.
+        /// Writes the Files preview's RGBA still under its WebView just before it parks.
+        /// The v32-flicker workaround is kept for Files while its PDF captures still show
+        /// startup flashes. The native toolkit reveal covers the reader and cards.
         /// Nothing when the view's place on screen does not match the still's size.
         pub fn prime(&self, still: &(u32, u32, Vec<u8>)) {
             use windows::Win32::Foundation::{POINT, RECT};

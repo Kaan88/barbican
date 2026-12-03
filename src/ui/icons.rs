@@ -2,6 +2,8 @@
 //! Copied from the approved mockups (`docs/mockups/icons.css`), which take them from the
 //! toolkit's `glyph.rs` or draw them on the same grid; the comment says which.
 
+pub use mdshared_ui::glyph::{BOX, CLOCK, FILTER, GEAR, LOCK, SHIELD};
+
 /// invented
 pub const MAIL: &str = "M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM1.8 4.3L8 9l6.2-4.7";
 /// invented
@@ -16,8 +18,6 @@ pub const HEART: &str = "M8 13.5L2.8 8.4a3 3 0 0 1 4.3-4.3L8 5l.9-.9a3 3 0 0 1 4
 pub const FLAG: &str = "M4 14V2.5h8l-1.5 2.8L12 8H4";
 pub const BRIEFCASE: &str = "M2 5h12v8H2zM6 5V3h4v2M2 8.5h12M7 8.5v1h2v-1";
 pub const MESSAGE: &str = "M2.5 3h11v8.5H7L4 14v-2.5H2.5zM5 6h6M5 8.5h4";
-/// examples/purge_mockup.rs
-pub const GEAR: &str = "M5.8 8a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0zM8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4";
 /// invented
 pub const INBOX: &str = "M2 9.5l1.8-6a.6 .6 0 0 1 .6-.5h7.2a.6 .6 0 0 1 .6 .5L14 9.5V13a.5 .5 0 0 1-.5 .5h-11A.5 .5 0 0 1 2 13zM2 9.5h3.5l1 1.8h3l1-1.8H14";
 /// invented
@@ -28,8 +28,6 @@ pub const DRAFT: &str = "M8 14.5H4a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5h5L12.5 
 pub const SENT: &str = "M2 2.5l12 5.5-12 5.5 2-5.5zM4 8h5";
 /// invented
 pub const SEND: &str = "M2 2.5l12 5.5-12 5.5 2-5.5zM4 8h5";
-/// invented
-pub const CLOCK: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 4.5V8l2.5 1.5";
 /// invented
 pub const ARCHIVE: &str = "M2 3h12v3H2zM3 6v7h10V6M6.5 8.5h3";
 /// invented
@@ -66,8 +64,6 @@ pub const MORE: &str = "M3.075 8a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0zM7.
 pub const RELOAD: &str = "M11.9 4.1A5.5 5.5 0 1 0 13.5 8M12.5 1.5v3h-3";
 /// invented
 pub const TAG: &str = "M2 2.5v5l6.5 6.5 5-5L7 2.5zM4.6 5a.5 .5 0 1 0 1 0a.5 .5 0 1 0-1 0z";
-/// examples/purge_mockup.rs
-pub const SHIELD: &str = "M8 1.8l5.2 1.9v4c0 3.2-2.2 5.5-5.2 6.6-3-1.1-5.2-3.4-5.2-6.6v-4z";
 /// invented
 pub const CLIP: &str = "M13 7.5L8 12.5a3 3 0 0 1-4.3-4.3l5.5-5.5a2 2 0 0 1 2.8 2.8L6.6 10.9a1 1 0 0 1-1.4-1.4l4.7-4.7";
 /// toolkit glyph.rs
@@ -139,16 +135,10 @@ pub const DOT: &str = "M5.5 8a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0z";
 
 /// Mockups' `ic-sliders` (Advanced search).
 pub const SLIDERS: &str = "M2.5 4.5h2M8 4.5h5.5M2.5 11.5h5.5M11.5 11.5h2M4.75 4.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM8.25 11.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
-/// Mockups' `ic-filter` (the results' Filters button).
-pub const FILTER: &str = "M2.5 3h11L9.5 8v5l-3-1.5V8z";
 /// docs/mockups/icons.css
 pub const GLOBE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM2 8h12M8 2C6 3.6 5 5.6 5 8s1 4.4 3 6c2-1.6 3-3.6 3-6s-1-4.4-3-6z";
 /// docs/mockups/icons.css
-pub const LOCK: &str = "M4 7h8a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5v-6A.5 .5 0 0 1 4 7zM5.5 7V5a2.5 2.5 0 0 1 5 0v2";
-/// docs/mockups/icons.css
 pub const LIGHTNING: &str = "M9 1.5L3.5 9H8l-1 5.5L12.5 7H8z";
-/// docs/mockups/icons.css
-pub const BOX: &str = "M2 3h12v3H2zM3 6v7h10V6M6.5 8.5h3";
 /// docs/mockups/icons.css
 pub const MONITOR: &str = "M2 3h12a.5 .5 0 0 1 .5 .5v7.5a.5 .5 0 0 1-.5 .5H2a.5 .5 0 0 1-.5-.5V3.5A.5 .5 0 0 1 2 3zM6 14h4M8 11.5V14";
 /// docs/mockups/icons.css

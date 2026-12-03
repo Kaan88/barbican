@@ -3278,8 +3278,8 @@ impl Shell {
             self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
-                // its accent mark fades over the frosted pane without a step at the end (`fx::fade_fill`)
-                super::fx::fade_fill(p, Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0), |_| {});
+                // The drop mark has no label and can blend directly over frosted chrome.
+                p.rbox_a_over_chrome(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
             }
             let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as

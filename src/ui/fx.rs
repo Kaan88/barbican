@@ -85,7 +85,7 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 }
 
 /// A `fill` at `h` of its fade (0 none, 1 all), with `label` over it (v32-flicker): a row's hover
-/// in Settings' list, a folder's drop mark. They sit on the side pane, which is frosted chrome
+/// in Settings' list. It sits on the side pane, which is frosted chrome
 /// while the window has the focus: a fill blended at `h` < 1 keeps the chrome's mark and goes to
 /// the compositor as a faint shade of the Mica behind it, while the whole fill at 1 is an opaque
 /// pixel of the flat colour. Drawn that way the row jumped from the backdrop's tint to the flat
