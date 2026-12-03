@@ -58,7 +58,7 @@ mod sys {
 
     /// Keeps COM loaded for the rest of the process (a reference on the MTA, never released).
     /// While a checker is alive, a thread without COM that asks for a WinRT factory
-    /// (iana-time-zone's Calendar, behind `agent::local_tz`) gets it without taking a COM
+    /// (iana-time-zone's Calendar, behind `platform::local_tz`) gets it without taking a COM
     /// reference of its own (windows-core only pins the MTA when the call fails as
     /// uninitialized), and windows-core caches that factory in a static. When the thread that
     /// created the checker was the process's only apartment and ends, COM unloads
@@ -284,10 +284,10 @@ mod tests {
             go_rx.recv().unwrap();
         });
         ready.recv().unwrap();
-        let first = crate::agent::local_tz();
+        let first = crate::platform::local_tz();
         go.send(()).unwrap();
         t.join().unwrap();
-        assert_eq!(crate::agent::local_tz(), first);
+        assert_eq!(crate::platform::local_tz(), first);
     }
 
     #[cfg(windows)]

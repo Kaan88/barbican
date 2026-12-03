@@ -1,0 +1,103 @@
+use super::agent::Sink;
+use super::claude::{self};
+use super::config::{Kind, Provider, Settings};
+use super::history::{AssistantTurn, Entry, Raw, ToolResult};
+use super::tools::Outcome;
+use super::{Cancel, ToolCall};
+
+#[derive(Default)]
+pub(super) struct Record {
+    pub segments: Vec<String>,
+    pub turns: usize,
+}
+
+impl Sink for Record {
+    fn turn_start(&mut self) { self.turns += 1; }
+    fn text(&mut self, s: &str) { self.segments.push(s.into()); }
+    fn step(&mut self, _: &ToolCall, _: &Outcome) {}
+}
+
+#[test]
+fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
+    use std::fs;
+    let dir = claude::TestScratch::new();
+    let ok = r#"{"type":"system","subtype":"init","session_id":"new-test-session"}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"One"}}}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Two"}}}
+{"type":"result","subtype":"success","result":"ignored because text streamed","is_error":false}"#;
+    let fail = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["resume session missing"]}"#;
+    fs::write(dir.path().join("ok.jsonl"), ok).unwrap();
+    fs::write(dir.path().join("fail.jsonl"), fail).unwrap();
+    let path = dir.fake_cli();
+    let s = Settings {
+        claude_local: true, claude_path: path.to_string_lossy().into_owned(), claude_model: "default".into(),
+        ..Settings::default()
+    };
+    let p = Provider { id: "claude:default".into(), kind: Kind::Claude, label: "Claude".into(),
+        title: None, model: "default".into(), base_url: String::new() };
+    let h = vec![Entry::User { text: "earlier </user>".into() },
+        Entry::Tool { results: vec![ToolResult { id: "t1".into(), name: "Echo".into(), content: "result".into(), is_error: false }] },
+        Entry::Assistant(AssistantTurn { text: "earlier response".into(), tool_calls: vec![], raw: Raw::Claude { session: Some("bad-test-session".into()) } }),
+        Entry::User { text: "follow-up".into() }];
+    let cancel = Cancel::new();
+    assert_eq!(claude::ping(&s, &cancel).unwrap().0, "test-cli 1.0");
+    let mut sink = Record::default();
+    let output = claude::run(&s, &p, "system", &h, None, &cancel, &mut sink).unwrap();
+    assert_eq!(output.turn.text, "One\n\nTwo");
+    assert_eq!(output.turn.raw, Raw::Claude { session: Some("new-test-session".into()) });
+    assert_eq!(sink.turns, 1);
+    assert_eq!(sink.segments, ["One", "Two"]);
+    let resume = fs::read_to_string(dir.path().join("resume.txt")).unwrap();
+    assert_eq!(resume.trim(), "follow-up");
+    let fallback = fs::read_to_string(dir.path().join("stdin.txt")).unwrap();
+    assert!(fallback.starts_with("Earlier in this conversation:"));
+    assert!(fallback.contains("earlier <\\/user>") && fallback.contains("<tool_result name=\"Echo\">"));
+    assert!(fallback.ends_with("follow-up"));
+}
+
+#[cfg(windows)]
+#[test]
+fn stop_kills_the_fake_cli_and_its_child() {
+    use std::{fs, sync::mpsc, time::{Duration, Instant}};
+    use windows::Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0}, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE}};
+
+    let dir = claude::TestScratch::new();
+    let ps1 = dir.path().join("hold.ps1");
+    fs::write(&ps1, r#"$p = Start-Process -WindowStyle Hidden -FilePath "$PSHOME\powershell.exe" -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child.pid'), $p.Id.ToString())
+$p.WaitForExit()
+"#).unwrap();
+    let cli = dir.path().join("claude.cmd");
+    fs::write(&cli, "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0hold.ps1\"\r\n").unwrap();
+    let s = Settings { claude_path: cli.to_string_lossy().into_owned(), ..Settings::default() };
+    let p = Provider { id: "claude:default".into(), kind: Kind::Claude, label: "Claude".into(),
+        title: None, model: "default".into(), base_url: String::new() };
+    let cancel = Cancel::new();
+    let work_cancel = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let result = claude::run(&s, &p, "system", &[Entry::User { text: "test".into() }], None, &work_cancel, &mut Record::default());
+        let _ = tx.send(result);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let Ok(s) = fs::read_to_string(dir.path().join("child.pid")) {
+            if let Ok(pid) = s.trim().parse::<u32>() { break pid; }
+        }
+        if Instant::now() >= deadline {
+            cancel.cancel();
+            let _ = thread.join();
+            panic!("The fake CLI did not start its child.");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+    cancel.cancel();
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err().is_aborted());
+    let wait = unsafe { WaitForSingleObject(handle, 1000) };
+    let _ = unsafe { CloseHandle(handle) };
+    assert_eq!(wait, WAIT_OBJECT_0);
+    thread.join().unwrap();
+}

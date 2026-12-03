@@ -172,6 +172,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // an address: an action row with a help line, drawn by the form with its Edit button, its
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
         "identity" => Row::action(id, r.label.clone(), r.text.clone()),
+        "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
         "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
         // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
@@ -220,7 +221,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "calendar" => "Views, working days, invitations and tasks, and your calendars.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
-        "ai" => "The assistant's service, instructions, prompts and memory.",
+        "ai" => "The assistant's service, instructions and prompts.",
         "backup" => "Settings sync, backup, fixing problems, updates and the version.",
         _ => "",
     }
@@ -474,8 +475,46 @@ impl Page {
             Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
             None => offline_rows(part).unwrap_or(rows),
         });
+        if id == "ai" && self.store && !self.account.email.is_empty() {
+            let store = crate::assistant::memory::Store::profile();
+            let account = self.memory_account();
+            let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
+                kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
+            };
+            rows.push(row("section", String::new(), "Assistant memory", "", ""));
+            rows.push(row("value", String::new(), "These notes are stored on this PC for this account and sent to your AI provider with later chats.", "", ""));
+            match store.notes(&account) {
+                Ok(notes) if notes.is_empty() => rows.push(row("value", String::new(), "No saved notes.", "", "")),
+                Ok(notes) => for (i, note) in notes.iter().enumerate() {
+                    rows.push(row("memory-note", format!("memory.delete.{i}"), "Saved note", note, note));
+                },
+                Err(_) => rows.push(row("value", String::new(), "Could not read saved notes.", "", "")),
+            }
+            if store.has_legacy() {
+                rows.push(row("button", "memory.delete-legacy".into(), "Old notes from before account memory", "", "Delete old notes"));
+            }
+        }
         if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
         without_store_rows(rows, self.store)
+    }
+
+    fn memory_account(&self) -> String {
+        crate::assistant::memory::account_key(&self.account.server, &self.account.email)
+    }
+
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
+        if !self.store || self.tab_id() != "ai" || self.account.email.is_empty() {
+            return Err("Assistant memory is unavailable here.".into());
+        }
+        let store = crate::assistant::memory::Store::profile();
+        let result = if key == "memory.delete-legacy" {
+            store.delete_legacy()
+        } else {
+            let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
+            store.delete(&self.memory_account(), &row.text)
+        };
+        self.load();
+        result.map_err(|e| e.to_string())
     }
 
     /// What the inline form draws beyond its rows: each group's description under its heading,
@@ -669,7 +708,7 @@ impl Page {
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
-                    "button" => Act::Button(r.key.clone()),
+                    "button" | "memory-note" => Act::Button(r.key.clone()),
                     // an address's Edit, or its overflow button (the window's menu under it)
                     "identity" => match self.form.take_control_press() {
                         Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
@@ -1204,6 +1243,31 @@ const METER_W: f32 = 220.0;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn assistant_memory_rows_show_the_active_accounts_note_and_delete_it() {
+        use crate::assistant::memory;
+        let store = memory::Store::profile();
+        let account = settings::Account { email: "memory-ui-alice@example.test".into(),
+            server: "https://memory-ui.example.test".into(), auth: "Test".into(), ..Default::default() };
+        let key = memory::account_key(&account.server, &account.email);
+        let other = memory::account_key(&account.server, "memory-ui-bob@example.test");
+        let note = "Use a short greeting.";
+        let hidden = "Use a longer greeting.";
+        store.add(&key, note).unwrap();
+        store.add(&other, hidden).unwrap();
+        let mut page = Page::new(true, account);
+        assert!(page.open_id("ai"));
+        let row = page.rows.iter().find(|r| r.kind == "memory-note").unwrap();
+        let action = row.key.clone();
+        assert_eq!(row.text, note);
+        assert!(!page.rows.iter().any(|r| r.text == hidden));
+        page.delete_memory(&action).unwrap();
+        assert!(store.notes(&key).unwrap().is_empty());
+        assert_eq!(store.notes(&other).unwrap(), [hidden]);
+        store.delete(&other, hidden).unwrap();
+    }
+
     use super::*;
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }

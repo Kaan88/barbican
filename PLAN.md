@@ -133,6 +133,134 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
+## v32-ai — assistant logic
+
+### M7 — folder and compose tools
+
+- Folder actions resolve and pin the account and mailbox before approval. Deleting a folder
+  always asks, includes the approved subfolders and protects system folders.
+- The composer tools share mdmail's quote, recipient and attachment preparation. Send approval
+  shows the resolved sender, To, Cc, Bcc (including identity Bcc) and text. Save writes only a
+  draft. Send creates the draft and submits it together, then marks the original when applicable.
+- Fake JMAP covers folder writes, read marking, default reply recipients, identity selection,
+  draft and submission payloads, and refusal to write when the user skips or actions are off.
+
+### M8 — contacts and mailing lists
+
+- Eight tools use JMAP address books and JSContact cards. Contact and group ids include the
+  login and account. Contact updates patch only the named properties, and get_contact adds
+  a vCard 4.0 rendering. Mailing list members use the contact UIDs on JSContact group cards.
+- Writes pin the selected account and record before presenting approval. Contact deletion
+  always asks. Versions from ContactCard/get protect contact updates and membership edits.
+- The assistant suite passed 197 tests, including fake-server book selection, vCard export,
+  unrelated-field preservation, group add/remove and action refusal.
+
+### M9 — calendar events and tasks
+
+- Seven tools use JMAP calendars and JSCalendar events and tasks, with account-qualified ids.
+  Event lists expand recurring occurrences, represent all-day dates and timed UTC instants,
+  and return the series id used by update and delete.
+- The tools choose a writable calendar for the item kind, default event durations and preserve a
+  duration when moving its start. Write approvals show which calendar and series they affect.
+  Calendar writes explicitly suppress scheduling email and deletion always asks.
+- The assistant suite passed 200 tests. Calendar cases cover dates, time zones, occurrence
+  expansion, task completion, series changes and skipped writes using fake JMAP only.
+
+### M10 — raw JMAP and window tools
+
+- Seven tools complete the 43-tool registry. Raw JMAP uses the selected login, sends a single
+  capability-bearing request with intact result references, and returns method responses and
+  created ids. Uploads take approval in Ask. Blob downloads keep bounded text and indicate
+  truncation. Navigation goes through the Host interface.
+- Raw submission, import and destroy require approval in both action modes. The classifier
+  also catches result-referenced destruction, destructive copy and calendar scheduling mail.
+- The assistant suite passed 204 tests. Raw risk and approval, blob upload and download, and
+  all three window routes used fake JMAP and a recording Host.
+
+### M11 — Claude Code and the MCP bridge
+
+- The bridge subcommand is dispatched before the instance mutex, updater, mailto and profile work.
+  Hub COMPLIANCE.md covers the existing process name. The bridge uses the same executable, so
+  the release manifest, version resource and installer need no separate helper entry.
+- Claude Code uses an isolated working directory and the mdmail-only MCP configuration. Every
+  RPC gets its own token-authenticated request on an ephemeral IPv4 loopback listener. Stop
+  closes the process tree and the bridge. A failed resume falls back to a transcript before any
+  text or tool use has occurred. Progress and approval go through the shared tool runner.
+- Fake Claude tests cover version, recorded stream parsing, fallback, and Windows child-tree
+  cancellation. The real exe's bridge entry was tested with piped stdio and a fake listener.
+  One stale pre-M11 test discovered the installed CLI and sent its literal test prompts `s`
+  and `p` without context or tools. It was replaced and unit-test discovery is now disabled.
+  After that fix the full suite passed 1,988 unit tests and two integration tests, 11 ignored.
+
+### M12 — assistant in the current shell
+
+- The toolkit shell at the lane base had no chat surface or on_ai_reader callback. Its reader
+  menu and Ctrl+Shift+Y now open a small chat dialog using the existing controls. It streams
+  answers, uses the shared approval gate with Stop and Skip, and opens email drafts for review.
+  The full docked panel, writing help and provider setup screens are M13–M15.
+- The core owns conversation history, the frozen system prompt and the once-per-message context.
+  Account changes and Stop cancel pending approvals. The window uses only connected sessions,
+  and the open-message tool does not automatically mark the message as read. Showing folders
+  and opening a composer require the matching account to be active.
+- Removed the dead legacy reader prompts, agent loop and on-disk chat writer. The first pass
+  deferred the extra tools and existing memory notes to the owner. The follow-up below records
+  those decisions. The existing show/hide preference stays in Settings.
+- Local Stalwart accepted and round-tripped a disposable folder, unsent draft, contact, group,
+  event and completed task in Alice's fixture. All six were removed. No live submission was made.
+- Final Windows tests passed 1,986 unit tests and two integration tests, with 11 ignored.
+  The release build emitted zero warnings. The chat and approval dialog passed all 12 light/dark
+  mockshot probes, including Close, Skip and Stop, while the demo stayed in the background.
+
+### M12 follow-up — owner's decisions for §§8.4 and 8.5
+
+- Restore all five mdmail extras: read threads, read and set vacation, list and edit filters,
+  change a display setting, and remember. Rule previews use the same managed Sieve rendering
+  as Settings. The card shows the actual diff and a change after review invalidates the write.
+  Vacation cards show the reply and dates, audience, and any forwarding.
+- Chat history stays in memory. Obsolete chat files are removed once and the log records the
+  cleanup. Old unscoped memory can be deleted in Settings. New notes belong to the signed-in
+  account and stay outside preferences sync and export. The approval card and Settings say
+  that the assistant includes these notes with later chats. The user can view and delete them.
+- Raw JMAP cards show the whole request. Sending, destruction and changes to mail routing or
+  access ask even in Automatic. Assistant-open never sends a receipt automatically.
+- Claude Code reuses its private working directory for a conversation. Closing or resetting
+  the chat, switching accounts, and quitting remove the working directory and its exact
+  transcript directory. If the project path cannot be identified safely, runs use transcript
+  fallback with CLI session persistence off. Explicit executables require approval, and the
+  loopback token is passed in the bridge environment. The merge of origin/main at 64a2952
+  keeps the rule editor, WebView2 environment cleanup, and the original row id for assistant replies.
+- Windows verification passed 2,031 unit tests and two integration tests. The default run
+  skipped 21 tests. The new loopback fixture was run separately and passed. Alice's vacation
+  reply was restored and the test message was deleted. Bob's rules were removed, including the
+  concurrent change used to test stale approval. Automatic Bcc was refused, and opening the
+  receipt-eligible fixture generated no receipt. The throwaway profile verified setting
+  changes and memory deletion.
+- The release build emitted zero warnings. All 12 chat and approval mockshot probes passed in
+  light and dark from the delivered mdmail-ai2.exe. The window stayed in the background.
+  The report and images are in review/img/v32-ai/round2. Claude verification used recorded
+  streams, fake executables and an isolated home. No live provider or installed Claude CLI
+  was used for this round.
+
+### M12 follow-up — Automatic-mode approvals
+
+- Remembering a note and adding any mail filter always require approval. The memory card
+  shows the exact text to be saved, and later chats label it as notes saved for this account.
+- Raw JMAP moves and folder hierarchy or role changes always ask, as does folder deletion.
+  The classifier checks full objects and patch paths, compares method names without regard
+  to case, and covers identity extensions such as ParticipantIdentity.
+- Claude starts in the canonical directory used to locate its transcript. The bridge keeps
+  64 peer slots with a 200 ms handshake deadline so 32 stalled handshakes leave room for
+  the authenticated CLI.
+- Merged origin/main at 72b2947 after the fixes. Both assistant memory and shared-mail
+  Settings rows and actions are available on the merged branch.
+- The Windows suite passed 2,069 unit tests and two integration tests, with 30 ignored by
+  default. The separate loopback fixture passed on Alice and Bob. It reviewed and stored
+  the exact approved memory text, declined a filter with Bob's Sieve script unchanged,
+  refused both raw move forms and removed the test message and note.
+- The release build emitted zero warnings. The verified mdmail-ai3.exe copy passed all 12
+  light and dark chat and approval probes in the background. The mockshot report is in
+  review/img/v32-ai/round3. Claude verification used a fake CLI and an isolated home.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

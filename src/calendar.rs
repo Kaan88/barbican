@@ -345,7 +345,7 @@ pub struct Loaded { pub cals: Vec<Value>, pub events: Vec<Value>, pub states: Ve
 /// A shared account that fails is skipped (the load is then not complete); the primary account
 /// failing is an error.
 pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
-    let tz = crate::agent::local_tz();
+    let tz = crate::platform::local_tz();
     let primary = c.account_for(CAL);
     let mut states: Vec<(String, String, String)> = vec![];
     let mut complete = true;

@@ -7,6 +7,13 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Automatic assistant actions still ask before saving a memory note, adding a mail filter, moving mail through raw JMAP, or moving, reassigning or deleting a folder through raw JMAP.
+
+- The assistant can read threads, manage out-of-office replies and mail filters, change display preferences, and save account-specific notes you can view or delete in Settings. Mail routing and sharing changes always ask first. Opening a message from chat leaves read receipts to you.
+
+- The AI assistant uses the new streaming engine. Open it from a message’s More menu or with Ctrl+Shift+Y. It can look up and change mail, contacts and calendars, open drafts for review, and run Claude Code through mdmail’s local bridge. Sending and deleting always require approval.
+
+
 - Composer uses the shared text caret and edit-menu rows. Reopened replies retain the missing-attachments warning and their inline images, and draft cleanup skips open and parked drafts.
 - Composer review follow-up: preserve literal placeholder text and quoted CID images, including raster images sent as octet-stream, clean up failed sends and retry draft deletions, preserve ordinary label-like subjects, and reuse spelling geometry until the viewport or checked text changes.
 - Composer review fixes: rich drafts with inline images open in the reader. Plain drafts retain their images through edits and crash recovery. Spelling runs in the background, keeps the standard edit menu and includes personal dictionaries in Settings backups. Mentions include recent recipients, and changing or clearing a classification removes the old subject prefix.
