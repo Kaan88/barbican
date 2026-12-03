@@ -19,7 +19,7 @@ fn connect(user: &str, password_var: &str) -> Client {
 }
 
 fn matching(c: &Client, tag: &str) -> Vec<Value> {
-    let ids = c.query_all("Email/query", &c.account, json!({"subject": tag})).expect("query tagged mail");
+    let ids = c.query_all("Email/query", &c.account, json!({"filter": {"subject": tag}})).expect("query tagged mail");
     c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "subject", "keywords", "mailboxIds", "blobId"])))
         .expect("read tagged mail").into_iter().filter(|m| m["subject"].as_str().is_some_and(|s| s.contains(tag))).collect()
 }
@@ -56,7 +56,7 @@ fn live_composer_recheck() {
     };
     let draft = alice.save_draft(&outgoing, None).unwrap();
     let drafts = alice.role_ids().unwrap().remove("drafts").unwrap();
-    let draft_ids = || alice.query_all("Email/query", &alice.account, json!({"inMailbox": drafts})).unwrap();
+    let draft_ids = || alice.query_all("Email/query", &alice.account, json!({"filter": {"inMailbox": drafts}})).unwrap();
     let before = draft_ids();
     outgoing.replaces_draft = Some(draft.clone());
     outgoing.send_at = Some((chrono::Utc::now() + chrono::Duration::days(8)).timestamp_millis());
@@ -74,8 +74,13 @@ fn live_composer_recheck() {
     for account in [&alice, &bob] {
         let tagged = body_tag.clone();
         cleanup.extra.push(Box::new(move || {
-            let ids = account.query_all("Email/query", &account.account, json!({"body": tagged})).unwrap()
-                .into_iter().filter_map(|id| id.as_str().map(String::from)).collect::<Vec<_>>();
+            let ids = account.query_all("Email/query", &account.account, json!({"filter": {"body": tagged}})).unwrap()
+                .into_iter().filter_map(|id| {
+                    let id = id.as_str()?;
+                    let mail = account.email_full(id, false).ok()?;
+                    (mail["subject"] == "[Internal] x" && crate::body_text(&mail).1.trim() == tagged)
+                        .then(|| id.to_string())
+                }).collect::<Vec<_>>();
             if !ids.is_empty() { assert_eq!(account.destroy(&ids).unwrap(), ids.len()); }
         }));
     }
@@ -85,7 +90,7 @@ fn live_composer_recheck() {
     }).unwrap();
     let receive = |client: &Client, filter: Value| {
         for _ in 0..80 {
-            let ids = client.query_all("Email/query", &client.account, filter.clone()).unwrap();
+            let ids = client.query_all("Email/query", &client.account, json!({"filter": filter})).unwrap();
             if let Some(id) = ids.first().and_then(Value::as_str) { return client.email_full(id, false).unwrap(); }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }

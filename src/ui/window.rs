@@ -3745,7 +3745,7 @@ impl App for Shell {
                 if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
             }
             let area = k.body_area(&self.m, cx.scale());
-            if k.body.on_timer(cx, area, name).taken() { k.spelling.invalidate(); return self.after(cx); }
+            if k.body.on_timer(cx, area, name).taken() { return self.after(cx); }
         }
         // the pages' text boxes, the palette's query, the notes (`window/textboxes.rs`)
         if self.text_timer(cx, name) { return self.after(cx); }

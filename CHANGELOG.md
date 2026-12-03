@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Composer review follow-up: preserve literal placeholder text and quoted CID images, retry draft cleanup, preserve ordinary label-like subjects, and reuse spelling geometry until the viewport or checked text changes.
+- Composer review follow-up: preserve literal placeholder text and quoted CID images, including raster images sent as octet-stream, clean up failed sends and retry draft deletions, preserve ordinary label-like subjects, and reuse spelling geometry until the viewport or checked text changes.
 - Composer review fixes: rich drafts with inline images open in the reader. Plain drafts retain their images through edits and crash recovery. Spelling runs in the background, keeps the standard edit menu and includes personal dictionaries in Settings backups. Mentions include recent recipients, and changing or clearing a classification removes the old subject prefix.
 - Composer: spelling suggestions and proofreading navigation, templates with placeholder fill and quick save, inline image previews in reopened drafts, custom schedule dates and times, saved draft priority, classification labels, and directory mentions.
 - Shift+F10 or the Menu key on a message's Actions button opens that message's own menu, as Enter does (it opened the menu for every checked message); the calendar subscription dialog's boxes have undo.

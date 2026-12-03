@@ -20,11 +20,11 @@ pub struct Spelling {
     pub checked: Checked,
     body_revision: u64,
     wanted_body: Option<u64>,
-    view: Option<View>,
-    marks: Vec<Mark>,
+    views: std::collections::VecDeque<(View, Vec<Mark>)>,
+    last_band: Range<usize>,
 }
 
-type Scrollbars = (Option<(Rect, Rect)>, Option<(Rect, Rect)>);
+pub(super) type Scrollbars = (Option<(Rect, Rect)>, Option<(Rect, Rect)>);
 
 #[derive(PartialEq)]
 struct View {
@@ -94,7 +94,7 @@ impl Spelling {
 
     pub fn body_changed(&mut self) { self.body_revision = self.body_revision.wrapping_add(1); }
 
-    fn invalidate(&mut self) { self.view = None; self.marks.clear(); }
+    fn invalidate(&mut self) { self.views.clear(); }
 
     pub fn pending(&self) -> bool { !self.matches(&self.checked) }
 
@@ -103,22 +103,31 @@ impl Spelling {
     }
 
     pub fn at(&self, x: f32, y: f32) -> Option<Range<usize>> {
-        let hit = self.marks.iter().find(|m| m.rect.contains(x, y))?;
+        let hit = self.views.front()?.1.iter().find(|m| m.rect.contains(x, y))?;
         self.issues().get(hit.issue).cloned()
     }
 
-    pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, ink: Rgb) {
+    pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, bars: Scrollbars, ink: Rgb) {
         if body.preedit().is_some() || self.issues().is_empty() { return; }
-        let view = View { area: area.rect, size: area.size, scale: p.scale, bars: body.bars(p.gfx, area) };
-        let clip = p.clip(area.rect);
-        if self.view.as_ref() != Some(&view) {
-            self.marks.clear();
-            let issues = self.checked.issues.as_ref();
-            let band = visible_issues(p, body, area, issues);
-            for i in band { collect_word(p, body, area, i, issues[i].clone(), &mut self.marks); }
-            self.view = Some(view);
+        let view = View { area: area.rect, size: area.size, scale: p.scale, bars };
+        let existing = self.views.iter().position(|(key, _)| *key == view);
+        match existing {
+            Some(0) => {}
+            Some(i) => {
+                if let Some(view) = self.views.remove(i) { self.views.push_front(view); }
+            }
+            None => {
+                let mut marks = Vec::new();
+                let issues = self.checked.issues.as_ref();
+                let band = visible_issues(p, body, area, issues, &self.last_band);
+                for i in band.clone() { collect_word(p, body, area, i, issues[i].clone(), &mut marks); }
+                self.last_band = band;
+                self.views.push_front((view, marks));
+                self.views.truncate(4);
+            }
         }
-        for mark in &self.marks {
+        let clip = p.clip(area.rect);
+        for mark in &self.views[0].1 {
             let (left, top, right, bottom) = p.dev_rect(mark.underline);
             if left < clip.2 && top < clip.3 && right > clip.0 && bottom > clip.1 {
                 p.polygon(&mark.path, ink);
@@ -132,13 +141,34 @@ impl Spelling {
 /// the viewport with prefix and suffix probes, then get individual word
 /// rectangles only for that band. The probes also work inside a wrapped
 /// paragraph longer than the viewport.
-fn visible_issues(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>]) -> Range<usize> {
+fn visible_issues(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>], previous: &Range<usize>) -> Range<usize> {
     let Some((first, last)) = issues.first().zip(issues.last()) else { return 0..0 };
     let mut shows = |range| body.range_rects(p.gfx, area, range).iter()
         .any(|r| r.bottom() > area.rect.y && r.y < area.rect.bottom());
-    let start = issues.partition_point(|issue| !shows(first.start..issue.end));
-    let end = issues.partition_point(|issue| shows(issue.start..last.end));
+    let start = partition_near(issues.len(), previous.start, |i| !shows(first.start..issues[i].end));
+    let end = partition_near(issues.len(), previous.end, |i| shows(issues[i].start..last.end));
     start..end
+}
+
+/// An edit usually leaves either edge in the same place. Confirm each old
+/// edge before probing farther, since the toolkit reshapes a paragraph for
+/// each range request.
+fn partition_near(len: usize, previous: usize, mut before_edge: impl FnMut(usize) -> bool) -> usize {
+    let hint = previous.min(len);
+    let mut start = 0;
+    let mut end = len;
+    if hint > 0 && !before_edge(hint - 1) {
+        end = hint - 1;
+    } else if hint < len && before_edge(hint) {
+        start = hint + 1;
+    } else {
+        return hint;
+    }
+    while start < end {
+        let middle = start + (end - start) / 2;
+        if before_edge(middle) { start = middle + 1; } else { end = middle; }
+    }
+    start
 }
 
 fn collect_word(p: &mut Painter, body: &mut TextArea, area: Area, issue: usize, range: Range<usize>, out: &mut Vec<Mark>) {
@@ -238,6 +268,15 @@ pub fn check(before: &Checked, mut next: Checked) -> Checked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_edges_are_found_with_any_previous_position() {
+        for hint in 0..=10 {
+            for edge in 0..=9 {
+                assert_eq!(partition_near(9, hint, |i| i < edge), edge);
+            }
+        }
+    }
 
     #[test]
     fn a_long_paragraph_edit_rechecks_only_surrounding_words() {

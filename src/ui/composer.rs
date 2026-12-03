@@ -1827,7 +1827,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // v29-caret's text-height caret; the line it stands in places the suggestion
     let lined = super::caret::draw_area_lined(p, &mut c.body, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
     let caret = lined.map(|l| l.1);
-    c.spelling.draw(p, &mut c.body, body_area, pal.danger);
+    let bars = c.body.bars(p.gfx, body_area);
+    c.spelling.draw(p, &mut c.body, body_area, bars, pal.danger);
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
     // the body without the keyboard drops it too (it is not shown, and Tab is not its)
@@ -1844,7 +1845,9 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let prefix = &c.body.text()[c.body.text()[..at].rfind('\n').map_or(0, |i| i + 1)..at];
         draw_ghost(p, inner, m.composer_text_size(), line, prefix, &shown, &colors);
     }
-    c.body.draw_bars(p, pal, body_area, hot(Part::Body));
+    let scrollbar_active = hot(Part::Body) || c.body.is_dragging();
+    if let Some((track, thumb)) = bars.0 { mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, scrollbar_active); }
+    if let Some((track, thumb)) = bars.1 { mdshared_ui::scroll::draw_hscrollbar(p, pal, track, thumb, scrollbar_active); }
     p.restore(clip);
     // the keyboard's place in the body (keyboard or high contrast): an accent bar down its left
     // edge, unlike a form row's underline

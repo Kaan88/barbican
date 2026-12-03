@@ -73,7 +73,7 @@ fn unprefix(subject: &str) -> String {
     let mut removed = false;
     loop {
         if let Some((label, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            if Label::from_name(label.trim_end_matches(':').trim_end()).is_some_and(|l| l.sensitivity().is_some()) {
+            if Label::from_name(label).is_some_and(|l| l.sensitivity().is_some()) {
                 removed = true;
                 let tail = tail.trim_start();
                 rest = tail.strip_prefix(':').unwrap_or(tail).trim_start();

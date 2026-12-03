@@ -909,7 +909,7 @@ pub fn plain_image_draft(html: &str) -> bool {
 
 fn cid_pattern() -> &'static regex::Regex {
     static CID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\bcid:([^\s"'<>();]+)"#).unwrap()
+        regex::Regex::new(r#"(?i)\bcid:([^\s"'<>();,]+)"#).unwrap()
     });
     &CID
 }

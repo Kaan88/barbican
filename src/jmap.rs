@@ -1564,41 +1564,31 @@ impl Client {
             format!("mailboxIds/{sent}"): true,
             "keywords/$draft": null
         }});
-        let mut calls = vec![
-            json!(["Email/set", {"accountId": self.account, "create": {"d": email}}, "e"]),
-            json!(["EmailSubmission/set", {
-                "accountId": sub_acc,
-                "create": {"s": submission("#d", &mail_from)},
-                "onSuccessUpdateEmail": on_success
-            }, "s"]),
-        ];
-        if let Some(orig) = &o.answering {
-            let kw = if o.forwarding { "$forwarded" } else { "$answered" };
-            calls.push(json!(["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]));
-        }
-        let r = self.request(Value::Array(calls))?;
-        // If creating the copy fails, a later submission reference to it can
-        // also fail. Report the MIME creation error that caused both failures.
+        // Learn the copy's ID before submitting it so even a failed submission
+        // request leaves a known draft to clean up.
+        let r = self.call(json!([["Email/set", {"accountId": self.account, "create": {"d": email}}, "e"]]))?;
         let draft_response = r.first().ok_or("The server did not answer the draft request.")?;
-        if draft_response[0] == "error" { return Err(method_error(&draft_response[1])); }
         let draft_copy = created_id(&draft_response[1], "d")?;
+        let submit = |sender: &str| -> R<Value> {
+            let r = self.call(json!([["EmailSubmission/set", {
+                "accountId": sub_acc,
+                "create": {"s": submission(&draft_copy, sender)},
+                "onSuccessUpdateEmail": on_success
+            }, "s"]]))?;
+            r.into_iter().next().and_then(|reply| reply.get(1).cloned())
+                .ok_or_else(|| "The server did not answer the send request.".into())
+        };
         let submitted = (|| -> R<String> {
-            let submit_response = r.get(1).ok_or("The server did not answer the send request.")?;
-            if submit_response[0] == "error" { return Err(method_error(&submit_response[1])); }
-            let failure = &submit_response[1]["notCreated"]["s"];
+            let submit_response = submit(&mail_from)?;
+            let failure = &submit_response["notCreated"]["s"];
             if let Some(limit) = rejected_hold_limit(failure) {
                 self.hold_limit.fetch_min(limit, std::sync::atomic::Ordering::Relaxed);
                 return Err(hold_limit_error(limit));
             }
-            match created_id(&submit_response[1], "s") {
+            match created_id(&submit_response, "s") {
                 // Retry a rejected MAIL FROM with the identity's own address (RFC 8621 §7.5).
                 Err(_) if mail_from_refused(failure) && !mail_from.eq_ignore_ascii_case(&identity_mail_from) => {
-                    let r2 = self.call(json!([["EmailSubmission/set", {
-                        "accountId": sub_acc,
-                        "create": {"s": submission(&draft_copy, &identity_mail_from)},
-                        "onSuccessUpdateEmail": on_success
-                    }, "s"]]))?;
-                    created_id(&r2[0][1], "s")
+                    created_id(&submit(&identity_mail_from)?, "s")
                 }
                 result => result,
             }
@@ -1610,6 +1600,10 @@ impl Client {
                 return Err(error);
             }
         };
+        if let Some(orig) = &o.answering {
+            let kw = if o.forwarding { "$forwarded" } else { "$answered" };
+            let _ = self.call(json!([["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]]));
+        }
         if let Some(old) = o.replaces_draft.as_deref().filter(|old| *old != draft_copy) { self.retire_draft(old); }
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
@@ -2430,6 +2424,38 @@ pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "typ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_cleanup_retries_per_id_failures_and_keeps_the_current_copy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server = attempts.clone();
+        let client = Client::fake("http://example.test", "a", &[], move |calls| {
+            let call = &calls[0];
+            match call[0].as_str().unwrap() {
+                "Email/get" => {
+                    assert_eq!(call[1]["ids"], json!(["retired"]));
+                    Ok(vec![json!(["Email/get", {"list": [{"keywords": {"$draft": true}}]}, "g0"])])
+                }
+                "Email/set" => {
+                    assert_eq!(call[1]["destroy"], json!(["retired"]));
+                    let body = if server.fetch_add(1, Ordering::Relaxed) == 0 {
+                        json!({"notDestroyed": {"retired": {"type": "serverFail"}}})
+                    } else {
+                        json!({"destroyed": ["retired"]})
+                    };
+                    Ok(vec![json!(["Email/set", body, "d"])])
+                }
+                other => panic!("unexpected test call {other}"),
+            }
+        });
+        client.retire_draft("retired");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        client.retry_retired_drafts("new", Some("open"));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        client.retry_retired_drafts("newer", None);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn a_probe_without_credentials_accepts_a_jmap_server_only() {
