@@ -69,7 +69,8 @@ impl Shell {
             None => false,
             // a login of its rows not connected: refused before anything changes, and it stays
             Some(Err((seq, why))) => {
-                let mut skipped = skip;
+                // only what is still refused stays skipped (a login back meanwhile: in order again)
+                let mut skipped: Vec<u64> = skip.into_iter().filter(|s| matches!(self.undo_stack.get(*s), Some(Entry::Mail(u)) if self.undo_refused(u).is_some())).collect();
                 skipped.push(seq);
                 self.rx.undo_skip = (skipped, Some(now));
                 self.status = format!("{why} Press Ctrl+Z again to skip it; Undo on its toast still works.");
@@ -253,14 +254,21 @@ pub(super) fn undo_refusal(u: &MailUndo, write_ok: impl Fn(&[String]) -> Result<
 }
 
 /// What Ctrl+Z takes: the newest entry still undoable, past those in `skip` (refused by the
-/// Ctrl+Z just before). Ok(its number) to undo it, Err((its number, why)) when it is refused
-/// (`refused`; it stays on the stack), None: nothing to undo.
+/// Ctrl+Z just before) while they are still refused: one whose login is back is in order again,
+/// so nothing is undone out of order after a quick reconnect. Ok(its number) to undo it,
+/// Err((its number, why)) when it is refused (`refused`; it stays on the stack), None: nothing.
 pub(super) fn undo_pick(stack: &undo::Stack, now: Instant, send_live: bool, skip: &[u64], refused: impl Fn(&MailUndo) -> Option<String>) -> Option<Result<u64, (u64, String)>> {
-    let (seq, e) = stack.candidates(now, send_live).into_iter().find(|(s, _)| !skip.contains(s))?;
-    Some(match e {
-        Entry::Mail(u) => match refused(u) { Some(why) => Err((seq, why)), None => Ok(seq) },
-        Entry::Send => Ok(seq),
-    })
+    for (seq, e) in stack.candidates(now, send_live) {
+        match e {
+            Entry::Mail(u) => match refused(u) {
+                Some(_) if skip.contains(&seq) => continue,
+                Some(why) => return Some(Err((seq, why))),
+                None => return Some(Ok(seq)),
+            },
+            Entry::Send => return Some(Ok(seq)),
+        }
+    }
+    None
 }
 
 /// The status line for an undo the server refused: the server's reasons without the message ids
@@ -323,9 +331,11 @@ mod tests {
         assert_eq!(undo_pick(&stack, now, false, &[], refused), Some(Err((newer, "Could not undo: away".into()))));
         assert!(stack.contains(newer), "the refused entry stays");
         assert_eq!(undo_pick(&stack, now, false, &[newer], refused), Some(Ok(older)), "skipped to the next");
-        assert_eq!(undo_pick(&stack, now, false, &[newer, older], refused), None);
+        assert_eq!(undo_pick(&stack, now, false, &[newer, older], refused), Some(Ok(older)), "a skip of one that is not refused does not hold");
         // its toast's Undo still finds it
         assert!(stack.get(newer).is_some());
+        // its login back: the skipped entry is the newest to undo again, before the older one
+        assert_eq!(undo_pick(&stack, now, false, &[newer], |_| None), Some(Ok(newer)), "in order again after a reconnect");
     }
 
     #[test]

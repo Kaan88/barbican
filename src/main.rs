@@ -148,6 +148,23 @@ fn csp_with(images: bool, script: Option<&str>) -> String {
 }
 
 #[cfg(test)]
+mod webview_env_tests {
+    use super::webview_env_to_clear;
+    use std::ffi::OsString;
+
+    /// Outside the automation mode every WEBVIEW2_ variable goes (any case); others stay; the
+    /// automation mode keeps them all.
+    #[test]
+    fn webview_switches_from_the_environment_are_dropped() {
+        let names = || ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "webview2_browser_executable_folder", "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER", "PATH", "MDMAIL_PROFILE", "XWEBVIEW2_Y"]
+            .iter().map(OsString::from).collect::<Vec<_>>().into_iter();
+        let gone: Vec<String> = webview_env_to_clear(names(), false).into_iter().map(|n| n.to_string_lossy().into_owned()).collect();
+        assert_eq!(gone, ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "webview2_browser_executable_folder", "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER"]);
+        assert!(webview_env_to_clear(names(), true).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod csp_tests {
     #[test]
     fn blocked_remote_content_includes_stylesheets_and_fonts() {
@@ -914,7 +931,22 @@ mod search_scope_tests {
     }
 }
 
+/// The process's `WEBVIEW2_*` variables to drop before any WebView2 starts: all of them outside
+/// the automation mode (a test profile). From the user's environment they would reach every page
+/// this app shows: `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=...` opens a
+/// debugging port onto the mail on screen; others choose the browser binary, its data folder or a
+/// script debugger. The automation mode keeps them (`tools/cdp_bodymenu.py` drives the page so).
+fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, automation: bool) -> Vec<std::ffi::OsString> {
+    if automation { return Vec::new(); }
+    names.filter(|n| n.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")).collect()
+}
+
 fn main() -> std::io::Result<()> {
+    // before anything (and any thread) starts: no WebView2 switch from the user's environment
+    for name in webview_env_to_clear(std::env::vars_os().map(|(k, _)| k), automation::enabled()) {
+        // SAFETY: nothing else runs yet in this process (no thread is started before this point)
+        unsafe { std::env::remove_var(&name); }
+    }
     // an update the user approved ("Install next time") installs before anything else (only when
     // no other mdmail runs: the installer would replace it while it is open). first_instance()
     // takes the instance mutex for the life of the process; only the default profile installs.

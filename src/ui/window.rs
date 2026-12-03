@@ -579,7 +579,7 @@ impl Shell {
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
         let Some(a) = demo::accounts().into_iter().nth(account) else { return };
-        self.drop_composer();
+        self.drop_composer(cx);
         self.session = Session::Demo { account };
         self.active = account;
         crate::set_own_addresses(vec![a.email.clone()]);
@@ -676,13 +676,13 @@ impl Shell {
 
     /// The session's composer and held message go with the session (nothing of one account
     /// may be saved or sent through another).
-    fn drop_composer(&mut self) {
+    fn drop_composer(&mut self, cx: &mut Cx<'_, Msg>) {
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
         // parked drafts are this account's (on its server: a switch waits until they are saved)
         self.dock = dock::Dock::default();
-        self.files_reset();
+        self.files_reset(cx);
         self.cal_reset();
         self.contacts_reset();
         crate::avatars::forget_memory();
@@ -702,7 +702,7 @@ impl Shell {
     }
 
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
-        self.drop_composer();
+        self.drop_composer(cx);
         // the list of the session that ended, and every page of it still on its way
         mail::forget_list();
         self.timers.cancel(Timer::Push);
@@ -728,7 +728,7 @@ impl Shell {
 
     /// What the account that was shown leaves behind when another takes over.
     fn account_left(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.drop_composer();
+        self.drop_composer(cx);
         mail::forget_list();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
@@ -781,7 +781,7 @@ impl Shell {
         // whatever ends the session ends its composer (nothing of it may go out through another);
         // signing out on purpose also forgets the account's recovered drafts (`crate::recovery`)
         crate::recovery::forget_account(&self.compose_login().0);
-        self.drop_composer();
+        self.drop_composer(cx);
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
             Session::Live { user, .. } => {
@@ -891,7 +891,7 @@ impl Shell {
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
     fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: Result<mail::MailboxLoad, String>, names: Vec<String>) {
-        self.drop_composer();
+        self.drop_composer(cx);
         let client = s.client.clone();
         self.accounts = names.iter().map(|n| Account { name: n.clone(), email: n.clone(), unread: 0 }).collect();
         self.active = names.iter().position(|n| *n == s.user).unwrap_or_else(|| {
@@ -1963,7 +1963,18 @@ impl Shell {
     /// the selection when the row is in it, else that row alone). A held key opens it once. True:
     /// taken.
     fn list_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
-        if !is_shift_f10(k) || k.repeat || !matches!(self.focus.focused(), Some(Fid::List | Fid::RowActions)) || self.modal_open() { return false; }
+        if !is_shift_f10(k) || k.repeat || self.modal_open() { return false; }
+        match list_menu_key_target(self.focus.focused(), self.mlist.sel.cursor()) {
+            ListMenuKey::Nothing => return false,
+            // the keyboard on a row's Actions button: that row's own menu, as Enter there (the
+            // button is that row's even when the row is part of a checked selection)
+            ListMenuKey::RowActions(i) => {
+                self.row_action(cx, i, mlist::RowAction::More);
+                cx.request_redraw_all();
+                return true;
+            }
+            ListMenuKey::Context => {}
+        }
         let f = self.frame(cx);
         let Some(row) = self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&f), r)) else { return false };
         if self.mlist.context_key().is_none() { return false; }
@@ -2402,7 +2413,7 @@ impl Shell {
         Some(match cmd {
             "screenshot" if !rest.is_empty() => match shot::check(rest) {
                 // the page's pixels are WebView2's: its own picture is drawn in first
-                Ok(path) if self.shot_waits(path.clone(), reply) => return None,
+                Ok(path) if self.files_shot_waits(path.clone(), reply) || self.shot_waits(path.clone(), reply) => return None,
                 Ok(path) => {
                     self.shots.push((path, reply.clone()));
                     // answered with the next whole frame, or with an error when none comes
@@ -3399,6 +3410,8 @@ impl App for Shell {
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
         self.restore_window(cx);
+        // a test run's window can't be activated at all (the owner's rule: it stays behind)
+        if self.background { self.no_activate(cx); }
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
         // mailto: links from later launches come here (`instance`, the single-instance handoff)
@@ -3424,6 +3437,7 @@ impl App for Shell {
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
+        if self.files_overlay_event(cx, &event) { self.after(cx); return; }
         // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
         if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
@@ -3765,6 +3779,8 @@ impl App for Shell {
                 }
             }
             Some(Timer::Toast) => self.toast_tick(cx),
+            Some(Timer::FilesUndo) => self.files_undo_expired(cx),
+            Some(Timer::FilesThumb) => cx.request_redraw_all(),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
@@ -3797,6 +3813,11 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
+            if event.state == winit::event::ElementState::Released
+                && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
+            self.files_enter_released();
+        }
         // the host reduces no move: the window's place is saved after one
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
             self.timers.arm(Timer::SaveLayout, cx.now());
@@ -3809,6 +3830,7 @@ impl App for Shell {
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
         self.web_before_draw(cx);
+        self.files_before_draw(cx);
         let (w, h) = cx.size();
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
@@ -3869,11 +3891,12 @@ impl App for Shell {
         }
         self.sync_toasts(cx);
         let toast_page = self.toast_page(&f, w, h);
-        self.draw_toasts(p, cx.anim(), toast_page);
+        if !self.files_has_preview() { self.draw_toasts(p, cx.anim(), toast_page); }
         self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
         self.draw_tip(p, w, h);
+        self.draw_files_overlays(p, &f);
         self.draw_modals(cx, p);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);
@@ -3915,6 +3938,7 @@ impl App for Shell {
                 // spent: when it fires it is no longer ours (`Timers::fired`)
                 self.timers.cancel(Timer::Shot);
                 self.shots_done();
+                self.files_shot_done();
                 cx.request_redraw_all();
             } else {
                 cx.request_redraw_all();
@@ -3922,6 +3946,7 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
+        self.files_place_preview(cx);
     }
 }
 
@@ -3942,11 +3967,47 @@ fn held_menu_key(name: &KeyName, repeat: bool) -> bool {
 }
 
 /// Shift+F10 with neither Ctrl nor Alt: the keyboard's context-menu key.
+/// What Shift+F10 (or the Menu key) opens in the message list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListMenuKey {
+    /// The cursor row's Actions menu, for that row alone (the keyboard is on its Actions button).
+    RowActions(usize),
+    /// The right-click rule (`context_key`): the selection when the cursor row is in it.
+    Context,
+    Nothing,
+}
+
+/// The menu key's target in the list: on a row's Actions button that row's own menu, as Enter
+/// on it opens; on the list the right-click rule.
+fn list_menu_key_target(focus: Option<Fid>, cursor: Option<usize>) -> ListMenuKey {
+    match (focus, cursor) {
+        (Some(Fid::RowActions), Some(i)) => ListMenuKey::RowActions(i),
+        (Some(Fid::List), _) => ListMenuKey::Context,
+        _ => ListMenuKey::Nothing,
+    }
+}
+
 pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
 
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
     format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
+}
+
+#[cfg(test)]
+mod list_menu_key_tests {
+    use super::{list_menu_key_target, Fid, ListMenuKey};
+
+    /// A, B, C checked, the cursor on B, the keyboard on B's Actions button: Shift+F10 / the Menu
+    /// key open B's own Actions menu (what Enter there opens), never the whole selection's.
+    #[test]
+    fn the_menu_key_on_an_actions_button_is_that_rows_alone() {
+        assert_eq!(list_menu_key_target(Some(Fid::RowActions), Some(1)), ListMenuKey::RowActions(1));
+        assert_eq!(list_menu_key_target(Some(Fid::List), Some(1)), ListMenuKey::Context, "on the list: the right-click rule");
+        assert_eq!(list_menu_key_target(Some(Fid::RowActions), None), ListMenuKey::Nothing);
+        assert_eq!(list_menu_key_target(Some(Fid::Reader), Some(1)), ListMenuKey::Nothing);
+        assert_eq!(list_menu_key_target(None, Some(1)), ListMenuKey::Nothing);
+    }
 }
 
 #[cfg(test)]

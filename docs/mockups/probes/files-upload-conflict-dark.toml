@@ -1,0 +1,26 @@
+mock = "files-upload-conflict"
+theme = "dark"
+demo = "mockups"
+steps = ["files open", "files cd fd-offsite", "files details off", "files view grid", "sleep 1", "pick lake-house.jpg|lake-house-2.jpg|map-route.png", "files tool Upload", "files conflict state ?? lake-house.jpg", "sleep 1", "click 430 475"]
+
+[[probe]]
+id = "C4.conflict-card-left"
+pkg = "C4"
+kind = "edge"
+axis = "x"
+line = 325
+from = 385
+to = 420
+token = "--popup"
+ctol = 3
+expect = 401
+tol = 2
+
+[[probe]]
+id = "C4.conflict-replace"
+pkg = "C4"
+kind = "present"
+rect = [790, 485, 874, 555]
+token = "--accent"
+ctol = 3
+min = 600

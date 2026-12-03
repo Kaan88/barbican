@@ -40,6 +40,18 @@ fn fetch_current(pending: Option<&(u64, String)>, n: u64, of: &str, shown: &str)
     pending.is_some_and(|(m, id)| *m == n && id == of) && shown == of
 }
 
+/// Whether the message the page shows is the reader's open row. `shown_row`: the row it was shown
+/// for (`Shell::show_body` keeps it), compared exactly: bob's M7 is not alice's M7. Without one,
+/// the fetched message's server id against the row's (a unified row's id carries its login and
+/// account in front of the server id; a plain row's is the server id itself).
+fn page_is_open(shown_row: Option<&str>, msg_id: Option<&str>, row: Option<&str>) -> bool {
+    match (shown_row, msg_id, row) {
+        (Some(s), _, Some(r)) => s == r,
+        (None, Some(m), Some(r)) => crate::unified::real_id(m) == crate::unified::real_id(r),
+        _ => false,
+    }
+}
+
 /// The address a link row opens (a web link, or a mail link's `mailto:`).
 fn link_url(link: Option<&Link>) -> Option<String> {
     match link? { Link::Web(u) => Some(u.clone()), Link::Mail { url, .. } => Some(url.clone()) }
@@ -92,7 +104,7 @@ impl Shell {
             BodyPage::Reader => {
                 let view = self.web.as_ref().map(|w| w.seq()).unwrap_or(0);
                 // the reader shows the message the page is of (not the next one, loading)
-                let same = self.rx.msg.as_ref().and_then(|m| m["id"].as_str()) == self.reader.guard.current();
+                let same = page_is_open(self.rx.shown_row.as_deref(), self.rx.msg.as_ref().and_then(|m| m["id"].as_str()), self.reader.guard.current());
                 (same && report_current(self.rx.seq, self.rx.seq, self.rx.revealed, view)).then_some(self.rx.seq)
             }
             // the card page's latest show (not the last revealed: a page being replaced is not it)
@@ -109,8 +121,16 @@ impl Shell {
         }
     }
 
+    /// The page's message as the list knows it (its row id: a unified row's carries its login),
+    /// for the menu's targets (`rx.menu_for`), its staleness check and the picture fetch: the
+    /// reader's open row, or the card's own id. The message actions then take the list's way
+    /// (`act`, `act_in`, `ask_phishing`: another login's row is routed or refused there).
     fn body_page_msg_id(&self, page: &BodyPage) -> String {
-        self.body_page_msg(page).and_then(|m| m["id"].as_str().map(String::from)).unwrap_or_default()
+        match page {
+            BodyPage::Reader => self.reader.guard.current().map(String::from)
+                .or_else(|| self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from))).unwrap_or_default(),
+            BodyPage::Card(id) => id.clone(),
+        }
     }
 
     /// The message's links are off (reported as phishing).
@@ -144,6 +164,9 @@ impl Shell {
 
     /// The keyboard into the page, or out of it to the window.
     fn body_page_focus(&self, page: &BodyPage, into: bool) {
+        // a background (automation) window never moves native focus (`ui::background`): WebView2's
+        // focus move would bring it to the front, as the reader's own F6 path knows
+        if self.background { return; }
         match page {
             BodyPage::Reader => if let Some(w) = &self.web { w.focus(into); },
             BodyPage::Card(id) => if let Some(w) = self.card_page_web(id) { w.focus(into); },
@@ -590,7 +613,27 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_show, fetch_current, link_url, name_of, report_current};
+    use super::{card_show, fetch_current, link_url, name_of, page_is_open, report_current};
+
+    /// A unified-inbox row's page: the fetched message has the server id, the reader's open row
+    /// the row id with its login; it is the same message (before, every report of it was dropped).
+    #[test]
+    fn a_unified_row_page_is_the_open_message() {
+        let row = crate::unified::row_id("ada@example.com", None, "M7");
+        assert!(page_is_open(None, Some("M7"), Some(&row)));
+        assert!(page_is_open(None, Some("M7"), Some("M7")), "a plain row");
+        assert!(!page_is_open(None, Some("M8"), Some(&row)), "the next message loading");
+        assert!(!page_is_open(None, Some("M7"), Some(&crate::unified::row_id("ada@example.com", None, "M9"))));
+        assert!(!page_is_open(None, None, Some(&row)));
+        assert!(!page_is_open(None, Some("M7"), None));
+        let shared = crate::unified::row_id("ada@example.com", Some("g1"), "M7");
+        assert!(page_is_open(None, Some("M7"), Some(&shared)));
+        // the row the page was shown for, exactly: bob's M7 is not alice's M7
+        let bob = crate::unified::row_id("bob@example.com", None, "M7");
+        assert!(page_is_open(Some(&row), Some("M7"), Some(&row)));
+        assert!(!page_is_open(Some(&bob), Some("M7"), Some(&row)), "another account's message of the same id");
+        assert!(!page_is_open(Some(&row), Some("M7"), Some("M7")), "the plain row of the account on screen");
+    }
     use crate::ui::body_menu::Link;
     use crate::ui::webview::{link_action, LinkAct};
 

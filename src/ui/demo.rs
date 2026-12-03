@@ -610,6 +610,46 @@ pub fn inbox_unread(account: usize) -> i64 {
     mailboxes(account).iter().find(|m| m["role"] == "inbox").and_then(|m| m["unreadEmails"].as_i64()).unwrap_or(0)
 }
 
+/// The coloured image samples used by the Files mockups.
+pub fn files_picture(name: &str) -> Option<crate::ui_types::Raster> {
+    let (start, end): ([u8; 3], [u8; 3]) = match name {
+        "lake-house.jpg" => ([143, 179, 217], [43, 74, 107]),
+        "lake-house-2.jpg" => ([169, 214, 176], [44, 94, 59]),
+        "map-route.png" => ([240, 224, 160], [122, 96, 32]),
+        _ => return None,
+    };
+    let picture = image::RgbaImage::from_fn(320, 211, |x, y| {
+        let t = 0.77 * y as f32 / 210.0 + 0.23 * x as f32 / 319.0;
+        let [r, g, b] = std::array::from_fn(|i| (f32::from(start[i]) * (1.0 - t) + f32::from(end[i]) * t).round() as u8);
+        image::Rgba([r, g, b, 255])
+    });
+    Some(std::sync::Arc::new(picture))
+}
+
+/// A one-page PDF for the background Files demo.
+pub fn files_pdf() -> Vec<u8> {
+    use std::fmt::Write;
+    let stream = "BT /F1 20 Tf 65 720 Td (Venue quotes) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len() + 1),
+    ];
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        let _ = writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1);
+    }
+    let xref = pdf.len();
+    pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets { let _ = writeln!(pdf, "{offset:010} 00000 n "); }
+    let _ = writeln!(pdf, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF");
+    pdf.into_bytes()
+}
+
 /// The account's files (FileNode, the draft-18 shape Stalwart sends): a few folders, files of
 /// the common types, and one item in the trash. The second account has none (an empty drive);
 /// the third has no file storage at all (the view's note).
@@ -643,7 +683,7 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
         file("ff-7", Some("fd-photos"), "Harbour.jpg", 3_204_998, 3),
         file("ff-8", Some("fd-photos"), "Team lunch.png", 1_877_002, 14),
         file("ff-9", Some("fd-trash"), "old draft.txt", 912, 2),
-        file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30),
+        shared(file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30)),
         file("fo-2", Some("fd-offsite"), "lake-house-2.jpg", 1_900_000, 30),
         shared(file("fo-3", Some("fd-offsite"), "venue-quotes.pdf", 412_000, 29)),
         file("fo-4", Some("fd-offsite"), "budget-offsite.xlsx", 64_000, 23),

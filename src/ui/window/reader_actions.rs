@@ -459,6 +459,15 @@ mod row_source_tests {
         assert!(String::from_utf8_lossy(&bytes).contains(&format!("step one {tag}")));
         eprintln!("PASS forward of bob's message from alice carried its attachment");
 
+        // round 4: a reply whose attachments were not copied in, saved to alice's Drafts, keeps
+        // its mark through the server (read back as a draft opened again reads it)
+        let mut d = jmap::Outgoing { from: "alice@barbican.test".into(), to: "bob@barbican.test".into(), subject: format!("Re: {tag} draft"), text: "Here.".into(), ..Default::default() };
+        d.missing_attachments = Some("plan.txt: the other account did not answer".into());
+        let draft = alice.save_draft(&d, None).expect("draft saved");
+        let back = alice.email_body(&draft).unwrap();
+        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.txt: the other account did not answer"));
+        eprintln!("PASS a draft keeps its missing-attachments mark on the server");
+
         drop(_clean);
         assert!(tagged(&alice).is_empty() && tagged(&bob).is_empty(), "every tagged message is gone");
         assert_eq!((total(&alice), total(&bob)), (alice_before, bob_before), "both accounts back as they were");

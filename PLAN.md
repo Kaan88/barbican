@@ -1578,6 +1578,22 @@ Owner: "still no context menu on mail body". WebView2's menu is off in the reade
 3. The keyboard goes back to the page after the menu (Escape, a click beside it, a copy) when the page's show is still on screen (`body_page_show`, placed or parked under the menu: `card_show`), not only when it is placed: before, a page parked under the menu never got it back. Reader and card pages.
 4. Shift+F10 on a card drawn as text: the card whose text was last pressed in (`sel_card`), else the conversation ring's card, opens its menu at its caret line (`reader_pane::card_caret_point`); the ring on a card with a page opens that page's.
 
+### v29-bodymenu: real right-click fix (v32-bodyfix, 2026-12-03)
+
+Owner: with a real account, a right-click in an HTML mail did nothing. The automation never used the page's `contextmenu` listener (`body at` calls `__bb.ctxAt` straight into `hit()`), so its mistakes shipped unseen.
+- Root cause 1 (every page, reader and cards, mouse and Menu key): `body_menu::JS` saved `isTrusted`'s getter off `Event.prototype`. `isTrusted` is [LegacyUnforgeable]: an own, non-configurable accessor of each event, with none on the prototype; the saved getter was undefined, `cm` threw at its first line into its own `catch`, nothing was posted, and WebView2's own menu is off. Now `tr(e)` reads the event's own descriptor (`Object.getOwnPropertyDescriptor(e,'isTrusted')`), which a message cannot shadow. Checked live: in the WebView2, `Event.prototype` has no `isTrusted` and a new event has its own.
+- Pointer or keyboard is the event's own word now: Chromium gives the right button's `contextmenu` `button` 2 and the keyboard's (the Menu key, Shift+F10) -1. The old guess (a right button in the last 1.5 s, from mousedown/mouseup listeners that never ran either) put a Menu key pressed soon after a right-click at the page's corner. Those listeners are gone.
+- Root cause 2 (unified-inbox rows): the reader's open row id carries its login, the fetched message has the server id, so `body_page_show` never matched and every report of such a page was dropped. It compares through `unified::real_id` now (`page_is_open`), and `body_page_msg_id` is the list's row id (the reader's open row, a card's own id): `rx.menu_for`, the staleness check, the picture fetch and the message actions take the list's ids and the list's way (`act`, `act_in`, `ask_phishing`, `card_act`), where another login's row is refused today and routed by v31-xacct.
+- A background (automation) window never moves native focus from the menu (`body_page_focus`), as the reader's F6 path already does: WebView2's focus move brought the test window to the front.
+- Other page scripts checked for the same mistake: every other saved getter (SHELL_JS, the reader tools, the body menu) is an ordinary prototype accessor; the code-copy button reads `e.isTrusted` off the event itself. Nothing else threw this way.
+- Proof with real trusted input: `tools/cdp_bodymenu.py EXE OUTDIR [--expect-closed]` starts the demo (`mockups-html`, background window, throwaway profile) with WebView2 remote debugging (`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port`) and sends CDP `Input.dispatchMouseEvent` (right button) and `Input.dispatchKeyEvent` (ContextMenu, Shift+F10) into the reader's page (row 2) and a conversation card's page (row 8, `-m104`), checking the `body` probe each time. CDP keys reach the renderer past WebView2's accelerator hook, so its Shift+F10 is Blink's keyboard `contextmenu` like the Menu key (the app's own Shift+F10 path is `body key`). Before (the owner's mdmail-pin4, same page code as main 3239f22): `--expect-closed` passes, every case stays closed. After: every case opens, pointer at the clicked point, keyboard under the selection or focus, the window never in front. Rerun it after any change to the page scripts. Not covered live: a unified row (the demo has no unified inbox; `a_unified_row_page_is_the_open_message`).
+
+#### v32-bodyfix round 2 (after v30-pin)
+
+- Merged main 946c23c (v30-pin: the body menu as a submenu tree): only CHANGELOG conflicted; `tools/cdp_bodymenu.py` after the merge: all six cases open, the window never in front.
+- The menu key on a row's Actions button (`list_menu_key`, `list_menu_key_target`): Shift+F10 or the Menu key there opens that row's own Actions menu (`row_action(More)`), as Enter on it does; on the list itself the right-click rule stays (`context_key`: the selection when the cursor row is in it). Before, with A, B and C checked and the keyboard on B's Actions button, Enter acted on B and the Menu key on all three.
+- Undo in every one-line field the app makes: the calendar subscription dialog's address and name had none (`cal_dialogs::SubDlg`). A guard test (`textin::tests::every_one_line_field_has_undo`) fails on any `FramedField::new()` / `TextField::new()` in the sources without `with_undo()` / `set_undo(true)` in that statement (an exception says `// no undo:` and why). Not reachable from the app (toolkit asks): the settings form's text rows (`settings::Form`, its fields private) and the command palette's search (`palette::Palette`); the Move picker's "Find a folder" is no text field (a typed `String`, no caret), so it has no undo either.
+
 ## v31-calhook: calendar hookups (v31-calhook, 2026-12-02)
 
 ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c first: none was done (S-keyless-049 had no key at all). Mockups: `cal-allday`, `cal-more`, `cal-import`, `cal-subscribe`, `mail-invite-cancel`, `mail-invite-counter` (built from the approved cal-week and mail-reader-banners), probes for each, light and dark.
@@ -1729,6 +1745,78 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - A refused undo says that a second Ctrl+Z skips it; a second Ctrl+Z within 5 s goes to the next entry, and the refused one stays for its toast's Undo (`undoing::undo_pick`). Unit tests for the refusal itself (`undo_refusal`) and the skip.
 - Tests: `copy_code_round3_in_a_real_browser` (headless Edge) has its own case for each of the above (img, input, textarea, select, canvas, svg, object, video, iframe, text outside the code, generated content on a wrapper, a page font, a :hover rule, a list item, one covered character, code in a right-to-left mail, a right-to-left run, a harmless :focus rule, and on pages of their own an escaped `::first-l\69ne`, an `@import`ed and an `@media` `::first-line`/`::first-letter`, a page of 20001 elements and a block of 20001 characters). Mockshot probes `compose-send-missing` and `-light` for the dialog.
 - Not tested: a cross-origin sheet that can't be read (it needs a remote server; the code refuses on the read error).
+
+### v31-xacct round 4 (review fixes; merged origin/main 3ba9311, v32-bodyfix)
+
+- Copy code checks an allow-list instead of a list of tricks (`allowStyle` in `mailview.rs`): the pre and everything in it, the pre's ancestors, and every page element whose box with its outline and shadows reaches over the pre. In the block: static position (the pre may be `relative` in place), no float, `inline`/`block` (the code), `inline` inside it (`inline-block` only with its own text and visible overflow), no `order`, no negative margin or text indent, horizontal left-to-right, `unicode-bidi` normal or isolate, plain `vertical-align`, a line height of at least 0.8em, tab size up to 8, visible, opacity 1, no transform (or zoom), filter, backdrop-filter, mask, clip-path or blending, no outline, box shadow or text shadow, text decoration none or an underline at most 0.15em thick and near its line, letter spacing within 0.05em and word spacing within 0.2em, no text transform, stroke or text security, one font size (at least 8px) through the code, opaque text with at least 2:1 contrast against the solid background it is on (any background picture or gradient refuses), cursors auto/default/text/pointer, no generated content, no replaced, form, `noscript`, `template` or `slot` element, no nested `code` or `pre`, line breaks that show. Over the pre: nothing that paints (a background, a border, its own text, a shadow, an outline, a picture, a filter, generated content); a pseudo-box placed out of flow anywhere counts as over it. The ancestors: visible, the opacities together at least 0.99, no filter, mask, clip-path, blending or squashing transform, no outline drawn inward, decoration none or underline, no generated content (an empty in-flow clearfix is let through). Any `:hover`/`:active`/`:focus` rule matching the block, an ancestor or an element over it refuses, whatever it sets (the harmless-rule exception is gone). Earlier refusals stay (unreadable sheets, `::first-line`, text beside the code, page fonts, limits, cut text). The cover test no longer skips a static child of the text's parent: the first box at the point that holds the text is its own, anything above it that paints covers it. The mail sanitizer drops `<noscript>` with its content, as the composer's does.
+- Tests: `copy_code_allow_list_in_a_real_browser` (headless Edge) has a block per hole: a 40px white outline beside the text, a 1.4em white line-through, a spread box shadow on a later inline-block, a static inline-block with a negative margin and a white background, the four as `:hover` rules, `<noscript># </noscript>` in the code, `cursor:url(...)`, a nested `code`, a page element pulled over the pre with a negative margin, and on its own page a `pre:focus{outline:none}` rule; a plain block on the same page still copies. The earlier Edge tests now expect refusals where they expected hidden runs to be left out.
+- "Send without the attachments?" survives Drafts: the mark is part of the composer's content (`Fields::missing_attachments`, in `content_key`, so a change writes the draft and the recovered copy again) and a saved draft keeps it in a private header (`X-Mdmail-Missing-Attachments`, drafts only: a send builds its message afresh and never carries it); opening the draft again restores it (`compose::missing_mark`). Live: a draft saved on the loopback server reads back with the mark.
+- Ctrl+Z skips a refused undo only while it is still refused: once its login is back it is the next one again, so nothing is undone out of order.
+- Background (automation) windows: the reader's F6 no longer moves native focus, and the window gets `WS_EX_NOACTIVATE` at start, so neither a click nor WebView2's own focus move can activate it.
+- v32-bodyfix follow-ups: the reader's page counts as the open message only for the row it was shown for (`Rx::shown_row`, compared exactly; the server id only when none was kept), so a body-menu action under Select all can't reach the other account's message with the same id; the shell document takes a trusted keyboard `contextmenu` (the Menu key after F6 into the page) and opens the open message's menu, while a right-click there (a Copy code button) opens nothing; the undo guard test reads whole statements with comments and strings blanked, accepts `with_undo()`/`set_undo(true)` only in the statement that makes the field (or `set_undo(true)` on the bound name in the very next statement), and also catches `FramedField::default()`; outside automation mode every `WEBVIEW2_*` variable is dropped at start before any WebView2 exists, so the environment can't open a remote debugging port or swap the browser (`tools/cdp_bodymenu.py` runs in automation mode and keeps working).
+
+## v32-files — Files depth (2026-12-03)
+
+- G-013 previews supported raster images and text in Files. HTML and EML use the locked reader shell
+  with scripts disabled. Imported EML uses the global remote-content policy without trusting a From
+  header from a file. The reader's global policy also governs remote resources in standalone HTML.
+  Windows PDF preview serves one capped file from
+  memory to WebView2 and falls back to Download if the runtime cannot display it.
+- G-015 adds on-screen thumbnail loading for list, grid and image preview. Selection is keyed by
+  file ID and supports Ctrl, Shift and keyboard range selection. Sort and search work in both views.
+  Bulk move, ZIP and delete are available from the selection menu. Trash moves offer Undo and
+  permanent deletion requires confirmation. G-102 reuses the mail drag model for Files row and
+  sidebar folder targets.
+- G-016 adds Replace, Keep both, Skip and apply to all. Replace preserves the node and its shares
+  and checks the file and server state before updating. G-017 adds selection and folder ZIPs.
+  G-018 creates empty text files. G-019 applies the download filename settings to Files and ZIPs.
+  After export continues to apply to mail and mailbox exports.
+- Owner decisions: initial keyboard focus is Keep both on a conflict and Cancel on a delete.
+  In-app raster decoding covers PNG, JPEG, WebP, GIF, BMP and ICO. SVG and AVIF keep their external
+  open behavior. Windows WebView2 provides PDF rendering. Public file links, file links in mail,
+  Files sync and WOPI are cut.
+- Loopback FileNode workers verified on alice and bob for empty text, all conflict choices, blob
+  replacement, moves, ZIP, Trash and restore, and HTML and EML payloads. Fixtures were removed.
+  Background UI checks exercised range selection, ZIP, both drag targets, delete and Undo,
+  upload conflict choices and preview for raster images, text, PDF, HTML and EML.
+
+### v32-files review of 847d98c
+
+- Files reuses one hidden WebView2. The native child shows without activation, and PDF navigation
+  starts after the host places it. Closing, switching or parking it returns focus when Files owns
+  the keyboard. Left and Right move between previews. Links use the reader's click-time policy,
+  and automation records external-open requests. Toasts draw above the preview.
+- The Files Trash toast and its Undo action expire together at 15 seconds. A retired Undo click is
+  consumed. Delete counts successful moves and purges, skipped items and failures separately. Stale
+  selection hits are ignored. ZIP shows byte progress and can be cancelled before the archive is
+  saved. A failed thumbnail fetch can retry, and preview size errors identify the file type.
+- Text lays out a capped prefix and repaints the visible lines. Image dimensions and decoder
+  allocations are bounded, including for PNG images embedded in ICO. EML parsing runs on a worker.
+  Closing the native picker with Enter requires a release before Enter can answer a conflict.
+  Files loads and preview callbacks from the previous account are discarded after a switch.
+- Merged main at 946c23c with toolkit 0ac7189. The new Files name fields use the toolkit's typing
+  undo. The background monitor saw zero window or keyboard focus changes to mdmail on both builds.
+  All 50 probes passed for the eight Files mockshots. Alice and Bob fixtures were removed after
+  loopback checks, including the 40 MiB EML and Trash Undo to several folders. Native input into the
+  PDF viewer and native file picker remain unverified under the background-only test rule.
+
+### v32-files2 recheck of 7b22300
+
+- Files result and Undo toasts reserve a strip below the PDF and HTML WebView. The toast close
+  button and Undo take input before the preview. An overlapping popup parks the child and can use
+  WebView2 CapturePreview if the host grab is unavailable. Timed toasts still expire, and toasts
+  set to stay until closed can be dismissed from an open preview.
+- Only the Undo expiry timer retires its hit area. The retired area lasts at most one second and
+  any pointer movement clears it. The WebView only accepts top-level `about:blank` when empty.
+  Truncated EML bodies show the download notice in the WebView and the plain-text fallback.
+- Files ZIP jobs track their own `.mdmail-zip.part` files. Cancel removes the part as the worker
+  stops, and normal exit or an account reset removes it through the same job. Existing sibling
+  files are preserved. A forced process termination can still leave a partial ZIP.
+- Background demo verified timed and persistent PDF download toasts, popup parking, Back history
+  between HTML and PDF, the EML truncation notice, Undo and the post-expiry pointer move, and
+  cancellation and normal exit during an 80 MiB ZIP. No foreground or focus hits in 2,845 samples.
+  Full test results were 1,977 main tests and one integration test passed. The release build had
+  zero warnings and all 50 probes passed across eight light and dark Files mockshots.
 
 ### v32-threads — conversation rows (S-disableThreading)
 

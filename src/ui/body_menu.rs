@@ -56,10 +56,14 @@ gType=g(NP,'nodeType'),gPar=g(NP,'parentElement'),gOwner=g(NP,'ownerDocument'),g
 gAHref=g(HTMLAnchorElement.prototype,'href'),gArHref=g(HTMLAreaElement.prototype,'href'),
 gISrc=g(HTMLImageElement.prototype,'currentSrc'),gINW=g(HTMLImageElement.prototype,'naturalWidth'),gIDone=g(HTMLImageElement.prototype,'complete'),
 gText=g(HTMLElement.prototype,'innerText'),gTC=g(NP,'textContent'),gCD=g(HTMLIFrameElement.prototype,'contentDocument'),
-gTrusted=g(EvP,'isTrusted'),gTarget=g(EvP,'target'),prevent=EvP.preventDefault,gX=g(MP,'clientX'),gY=g(MP,'clientY'),gBtn=g(MP,'button'),
-addL=EventTarget.prototype.addEventListener,stringify=JSON.stringify,now=Date.now,
-MAXSEL=1000000,MAXURL=4096,MAXTXT=1000,MAXIMG=8388608,MAXREP=9500000,lastR=0;
+gopd=Object.getOwnPropertyDescriptor,gTarget=g(EvP,'target'),prevent=EvP.preventDefault,gX=g(MP,'clientX'),gY=g(MP,'clientY'),gBtn=g(MP,'button'),
+addL=EventTarget.prototype.addEventListener,stringify=JSON.stringify,
+MAXSEL=1000000,MAXURL=4096,MAXTXT=1000,MAXIMG=8388608,MAXREP=9500000;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
+// whether an event came from the user: `isTrusted` is [LegacyUnforgeable], an own non-configurable
+// accessor of each event (Event.prototype has none: a getter saved from there is undefined and
+// throws), read off the event through the saved descriptor reader
+function tr(e){try{var d=gopd(e,'isTrusted'),gt=d&&d.get;return !!gt&&gt.call(e)===true}catch(x){return false}}
 // a cut that ends in the first half of a surrogate pair drops that half (a lone one is no text)
 function cut(s,n){s=typeof s==='string'?s:'';if(s.length<=n)return s;s=s.slice(0,n);var c=s.charCodeAt(s.length-1);return c>=0xD800&&c<=0xDBFF?s.slice(0,-1):s}
 function el(n){try{return !n?null:gType.call(n)===1?n:gPar.call(n)}catch(e){return null}}
@@ -78,11 +82,16 @@ try{var im=closest.call(e0,'img');if(im){var src=gISrc.call(im);if(typeof src===
 if(v.length>MAXSEL){v=cut(v,MAXSEL);o.tr=1}o.sel=v;
 var j=stringify(o);if(j.length>MAXREP){o.img='';j=stringify(o);if(j.length>MAXREP){o.sel='';o.tr=1;j=stringify(o)}}
 post('ctx:'+j)}
-// a right button that just went down or up: the menu is the pointer's (else the keyboard's: the Menu key)
-function md(e){try{if(gTrusted.call(e)&&gBtn.call(e)===2)lastR=now()}catch(x){}}
-function cm(e){try{if(!gTrusted.call(e))return;prevent.call(e);var t=gTarget.call(e),d=gOwner.call(t)||t,kb=now()-lastR>1500,
+// the right button's menu has `button` 2; the keyboard's (the Menu key, Shift+F10) has -1 and
+// opens under the selection, or under the focused element
+function cm(e){try{if(!tr(e))return;prevent.call(e);var t=gTarget.call(e),d=gOwner.call(t)||t,kb=gBtn.call(e)!==2,
 p=kb?anchor(d):[gX.call(e),gY.call(e)];hit(d,t,p[0],p[1],kb)}catch(x){}}
-B.menuAttach=function(d){try{addL.call(d,'mousedown',md,true);addL.call(d,'mouseup',md,true);addL.call(d,'contextmenu',cm,true)}catch(e){}};
+B.menuAttach=function(d){try{addL.call(d,'contextmenu',cm,true)}catch(e){}};
+// the shell's own document: the keyboard is there after F6 into the page (the Menu key, Shift+F10)
+// and a right-click lands there over a Copy code button. A trusted keyboard one opens the open
+// message's menu as from its page; the right button's opens nothing (a button has no menu)
+function shellCm(e){try{if(!tr(e))return;prevent.call(e);if(gBtn.call(e)!==2)B.menuKey()}catch(x){}}
+addL.call(document,'contextmenu',shellCm,true);
 // from the keyboard the target is the selection's (a link or quote it is in), else the focused element
 B.menuKey=function(){var cd=doc();if(!cd)return;var d=cd[1];try{var a=gActive.call(d)||gBody.call(d),s=gSel.call(d);
 if(s&&!gColl.call(s)&&gCount.call(s)>0)a=gCAC.call(rangeAt.call(s,0));var p=anchor(d);hit(d,a,p[0],p[1],true)}catch(e){}};
@@ -918,7 +927,19 @@ mod tests {
         }
         assert!(missing.is_empty(), "{missing:?}");
         // only trusted events, reported through the shell's channel; nothing read off a message object directly
-        assert!(js.contains("if(!gTrusted.call(e))return;prevent.call(e)"));
+        assert!(js.contains("if(!tr(e))return;prevent.call(e)"));
+        // `isTrusted` is each event's own property (unforgeable): never a getter saved off
+        // Event.prototype (it has none there; calling it threw and no real right-click ever opened the menu)
+        assert!(js.contains("function tr(e){try{var d=gopd(e,'isTrusted'),gt=d&&d.get;return !!gt&&gt.call(e)===true}catch(x){return false}}"));
+        // v31-xacct: the shell's own document takes the keyboard's menu too (after F6), trusted only
+        assert!(js.contains("function shellCm(e){try{if(!tr(e))return;prevent.call(e);if(gBtn.call(e)!==2)B.menuKey()}catch(x){}}"));
+        assert!(js.contains("addL.call(document,'contextmenu',shellCm,true);"));
+        assert!(!js.contains("g(EvP,'isTrusted')") && !js.contains("gTrusted"));
+        // pointer or keyboard by the event itself (Chromium: the right button's has button 2, the
+        // Menu key's and Shift+F10's -1), never by a recent right button (a right-click, Escape and
+        // the Menu key within a moment opened at the page's corner)
+        assert!(js.contains("kb=gBtn.call(e)!==2"));
+        assert!(!js.contains("lastR") && !js.contains("function md("));
         for bad in ["d.body", "d.getSelection", "a.href", "im.src", "e.target", "eval(", "Function(", "innerHTML"] { assert!(!js.contains(bad), "{bad}"); }
     }
 }

@@ -494,6 +494,7 @@ impl Composer {
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             priority: self.priority,
+            missing_attachments: self.missing.clone(),
             ..Fields::default()
         }
     }

@@ -52,6 +52,10 @@ pub struct Fields {
     pub tag_ids: Vec<String>,
     /// What is typed in To, Cc and Bcc and not a chip yet ([`check_send`] commits it).
     pub typed: [String; 3],
+    /// The answered message's attachments could not be copied in (`Composer::missing`): why. Part
+    /// of the content (`content_key`), so the draft and the recovered copy are written again
+    /// when it comes or goes.
+    pub missing_attachments: Option<String>,
 }
 
 impl Fields {
@@ -820,6 +824,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             forwarding: s.forwarding,
             replaces_draft: s.draft_id.clone(),
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
+            missing_attachments: f.missing_attachments.clone(),
             hold_seconds: 0,
             send_at: None,
             read_receipt: f.read_receipt,
@@ -862,7 +867,16 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
     (&o.keywords, o.read_receipt, o.priority).hash(&mut h);
+    o.missing_attachments.hash(&mut h);
     h.finish()
+}
+
+/// The missing-attachments mark a saved draft keeps (`jmap::MISSING_HEADER`), if any.
+pub fn missing_mark(m: &Value) -> Option<String> {
+    let direct = m[format!("header:{}:asText", crate::jmap::MISSING_HEADER)].as_str().map(String::from);
+    direct.or_else(|| m["headers"].as_array()?.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(crate::jmap::MISSING_HEADER)))
+        .and_then(|h| h["value"].as_str()).map(|v| v.trim().to_string()))
+        .filter(|v| !v.is_empty())
 }
 
 /// Upload files to attach (picked or dropped): the attachments made, and the error that stopped
@@ -2307,6 +2321,14 @@ mod parked_state_tests {
     /// v31-xacct: a forward of another account's message carries the original's attachments as
     /// blobs of that account; the window takes them out, carries them and puts them back as blobs
     /// of the sending account, and nothing is marked forwarded here (its id is another message).
+    #[test]
+    fn a_missing_attachments_mark_is_part_of_the_content() {
+        let f = Fields { to: "a@b.c".into(), subject: "Re: x".into(), ..Default::default() };
+        let marked = Fields { missing_attachments: Some("plan.pdf".into()), ..f.clone() };
+        assert_ne!(content_key(&f), content_key(&marked), "the draft and its recovered copy are written again");
+        assert_eq!(outgoing(&marked).missing_attachments.as_deref(), Some("plan.pdf"));
+    }
+
     #[test]
     fn another_accounts_forward_takes_its_blobs_out_and_back() {
         reset();

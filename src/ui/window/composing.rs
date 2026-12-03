@@ -284,7 +284,7 @@ impl Shell {
     pub(super) fn mark_missing(&mut self, gen: u64, why: &str) {
         if let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) { k.missing = Some(why.to_string()); return; }
         let g = crate::parked::resolve_gen(&self.dock.renames, gen);
-        if let Some(s) = self.dock.slots.iter_mut().find(|s| s.comp.gen == g || s.comp.gen == gen) { s.comp.missing = Some(why.to_string()); }
+        if let Some(s) = self.dock.slots.iter_mut().find(|s| s.comp.gen == g || s.comp.gen == gen) { s.comp.missing = Some(why.to_string()); s.out.missing_attachments = Some(why.to_string()); }
     }
 
     /// The open composer waits for an answered message's attachments (`carry_answered`).
@@ -340,6 +340,8 @@ impl Shell {
         if self.composer_busy(cx) { return; }
         let (o, _inline) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
+        // a reply saved while its answered message's attachments were missing: Send still asks
+        if let Some(k) = self.composer.as_mut() { k.missing = compose::missing_mark(m); }
         if let Some(k) = self.composer.as_ref() {
             let f = k.saved_form();
             crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
