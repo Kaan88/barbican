@@ -2381,3 +2381,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Conversation Delete and Spam Undo check that each message still belongs to Trash or Junk and send per-folder patches. They restore the original memberships and keep any folders added in the meantime. Account-wide Email state changes no longer invalidate the Undo.
 - Files previews replace a WebView whose clear fails or times out after two seconds. A renderer exit during preview shows the fallback. Recovery adds all recovered draft IDs to the protected set before any saves start.
+
+## v33-parity (2026-12-04)
+
+- Re-checked the 98 open rows at main `cb34cd1` against Rust call sites and the catalogue's Bulwark references and lane notes. Before, 181 done, 54 partial, 39 missing, 5 unverified and 65 wont-do. After, 255 done, 23 partial, 1 missing, 0 unverified and 65 wont-do. Rows already done or wont-do were kept. Confirmed the existing conversation grouping row against the collapsed-query code and the demo.
+- Dumped all 15 Settings pages with the current debug build in mockups mode on a throwaway profile. The window stayed in the background. The provider rows were demo fixtures. No Credential Manager or real Claude CLI access.
+- Updated the active backlog in ROADMAP.md and GAPS.md. The coordinator's briefs folder holds the remaining lanes in priority order. The catalogue and privacy checks passed. No code or build inputs changed, so cargo test was skipped.
